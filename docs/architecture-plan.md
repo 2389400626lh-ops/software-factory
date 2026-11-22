@@ -1257,7 +1257,7 @@ triage ✓ ─ plan (skipped: low) ─ implement ✓ (2 attempts) ─ verify ✓
 | Runtime | Bun runs the TypeScript and compiles it into a single-file binary for macOS, Linux and Windows. Claude Code ships the same way ([Bun](https://bun.sh/blog/bun-joins-anthropic)). Code stays runtime-neutral (Hono for HTTP, an adapter for SQLite), and CI also runs on Node LTS, so we keep a way out. |
 | Contracts | JSON Schema is the source of truth for config, events and the worker protocol. TypeScript types are generated from it, plus Go types for `factory-net`. A worker in another language could therefore be written later without changing the coordinator. |
 | Storage | SQLite locally (`bun:sqlite`, or `node:sqlite` on Node) and Postgres hosted, through a query builder that supports both dialects (e.g. Kysely). CI runs the full suite on both. PGlite is worth evaluating if dialect drift bites. |
-| UI | React and Vite, adapting T3 Code's components (§7.2) |
+| UI | React and Vite, adapting T3 Code's components (§7.2). Design system: [affectUI](https://www.affectui.com/design-system), with tokens as CSS variables in light and dark and components installed through the shadcn CLI. Pro components stay out of the public tree unless their license allows redistribution |
 | Blobs | Local filesystem or S3-compatible storage (S3, R2, MinIO), with an option to use the customer's own bucket |
 | Policy | CEL, embedded. CEL's reference implementation is in Go, so we pick a TypeScript implementation that passes the official conformance suite in CI ([@bufbuild/cel](https://github.com/bufbuild/cel-es) is a candidate), with cel-go compiled to Wasm as the fallback. Rego through `conftest` |
 | MCP | Official MCP SDK auth providers; agentgateway; our broker |
