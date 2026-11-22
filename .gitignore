@@ -1,0 +1,15 @@
+node_modules/
+dist/
+coverage/
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-journal
+*.db
+.factory-local/
+# Private working material, kept out of the repo because it will be open-sourced
+research_notes/
+reports/

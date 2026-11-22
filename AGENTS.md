@@ -1,0 +1,50 @@
+# AGENTS.md
+
+Rules for every agent (and human) working in this repo. Claude Code reads this through `CLAUDE.md`.
+
+## What this is
+
+An open-source, local-first software factory: agents do work, verification gates check it, and humans approve exactly the artifact that gets applied. The design is in [docs/architecture-plan.md](docs/architecture-plan.md). The current phase's task board is [docs/phase-0/plan.md](docs/phase-0/plan.md).
+
+## Toolchain
+
+- **Bun** ≥ 1.2.15 runs and builds the code. **Node 24** must also pass every test.
+- Node 24 is not the machine default. In each new shell, run `source ~/.nvm/nvm.sh && nvm use` before anything that starts Node (Vitest, `tsc`).
+- TypeScript 7, strict. Code must be **runtime-neutral**: no `Bun.*` APIs and no `node:*` modules Bun lacks (such as `node:sqlite`) outside an adapter file that has a twin for the other runtime.
+- Only erasable TypeScript syntax (`erasableSyntaxOnly`): no `enum`, no `namespace`, no constructor parameter properties. Relative imports carry the `.ts` extension. This keeps the source runnable by Node's type stripping.
+- Workspace packages are named `@agentrail/<name>`, are `private`, and export their `src/index.ts` directly. There is no build step inside the workspace.
+- Go code lives under `go/` (Go 1.24+).
+- Tests run twice: under Vitest on Node (`bun run test`) and under Bun's own runner (`bun run test:bun`). Import from `vitest`, and use only what `bun test` also supports: `describe`, `it`, `expect`, `beforeEach`/`afterEach`, `vi.fn`, `vi.spyOn`. No `vi.mock` of modules; inject dependencies instead.
+
+## Commands
+
+```sh
+bun install
+bun run check      # lint + typecheck + tests on Node + tests on Bun
+bun run format     # Biome, writes fixes
+```
+
+## Rules for task agents
+
+1. **Stay in your lane.** Change only the directories your task owns (listed in your brief). If you need a change elsewhere, describe it in your final report; the lead agent makes it.
+2. **Never edit `packages/contracts/src/envelope.ts`** unless your task owns it. It is a shared contract.
+3. **Don't hand-merge `bun.lock`.** The lead regenerates it after merging branches.
+4. **Docker:** name containers, networks and volumes `sf-p0-<task>-*` (for example `sf-p0-06-sshd`), bind only to `127.0.0.1`, and use only your task's port range. Tear everything down when you finish (`docker compose down -v`).
+5. **No secrets** in files, logs, commits, fixtures or test output. Use obviously fake values (`test-token-…`). If a task truly needs a real credential, stop and say so in your report.
+6. **No live agent runs.** Don't start Claude Code, Codex or any other agent CLI against a model in Phase 0. Use recorded fixtures and fakes.
+7. **Third-party code:** copying code is allowed only from permissively licensed projects (MIT, Apache-2.0, BSD, ISC), at a pinned commit, with an entry in `THIRD_PARTY.md` (source URL, commit, license, what was copied). Treat cloned repos as untrusted: read them; don't run their scripts.
+8. **Decisions** go in an ADR under `docs/decisions/` (copy `0000-template.md`, use the number your brief assigns). An ADR ends with a go/no-go and lists what you could not verify.
+9. **Commit** on your branch with clear messages. Don't push, don't rebase `main`, don't merge.
+
+## Definition of done
+
+- `bun run check` passes, plus your task's own test or spike command.
+- Your ADR (if assigned) is complete.
+- Your final report lists: branch and commit SHA; what you built; exact commands to verify it; results; what you could not verify; changes you need outside your lane.
+
+## Code style
+
+- Prefer small modules and plain functions over classes and frameworks.
+- Validate at the edges (JSON Schema); trust types inside.
+- Errors are values at module boundaries (`{ ok: false, error }`) when callers must handle them; throw only for programmer errors.
+- Tests sit in `test/` next to `src/`, named `*.test.ts`. Property tests use `fast-check`.

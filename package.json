@@ -1,0 +1,30 @@
+{
+  "name": "software-factory",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*",
+    "spikes/*"
+  ],
+  "packageManager": "bun@1.2.15",
+  "engines": {
+    "node": ">=24",
+    "bun": ">=1.2.15"
+  },
+  "scripts": {
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:bun": "bun test packages apps",
+    "check": "bun run lint && bun run typecheck && bun run test && bun run test:bun"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.8",
+    "@types/bun": "^1.4.5",
+    "@types/node": "^24",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.1"
+  }
+}

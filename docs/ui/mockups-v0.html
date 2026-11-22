@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Factory UI sketches v0</title>
+<style>
+  :root {
+    --fg: var(--foreground, #1b1d21);
+    --mute: var(--muted-foreground, #6b7079);
+    --panel: var(--card, #ffffff);
+    --line: var(--border, #e3e5e8);
+    --soft: var(--secondary, #f3f4f6);
+    --ok: var(--success, #1f9d55);
+    --bad: var(--destructive, #d64545);
+    --warn: var(--warning, #c98a00);
+    --inf: var(--info, #3b7ddd);
+    --acc: var(--primary, #2f6fde);
+    --acc-fg: var(--primary-foreground, #fff);
+    --r: var(--radius, 10px);
+    --mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    --sans: var(--font-sans, Inter, system-ui, sans-serif);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: var(--sans); color: var(--fg); font-size: 12px; line-height: 1.45; }
+  .cap { margin: 22px 2px 8px; }
+  .cap:first-child { margin-top: 2px; }
+  .cap b { font-size: 13px; }
+  .cap span { color: var(--mute); display: block; margin-top: 2px; }
+  .frame { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .mute { color: var(--mute); }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); } .inf { color: var(--inf); }
+  .chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); font-size: 10.5px; white-space: nowrap; }
+  .chip.low { color: var(--ok); } .chip.high { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); }
+  .btn { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); font-size: 11px; color: var(--fg); white-space: nowrap; }
+  .btn.pri { background: var(--acc); border-color: var(--acc); color: var(--acc-fg); }
+  kbd { font-family: var(--mono); font-size: 9.5px; padding: 0 4px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; color: var(--mute); background: var(--soft); }
+  .btn.pri kbd { background: transparent; color: inherit; border-color: color-mix(in srgb, var(--acc-fg) 45%, transparent); }
+
+  /* stage rail, reused everywhere */
+  .rail { display: inline-flex; align-items: center; gap: 0; }
+  .rail i { width: 7px; height: 7px; border-radius: 50%; display: inline-block; border: 1.5px solid var(--mute); }
+  .rail i.d { background: var(--ok); border-color: var(--ok); }
+  .rail i.s { border-style: dashed; }
+  .rail i.n { background: var(--acc); border-color: var(--acc); box-shadow: 0 0 0 3px color-mix(in srgb, var(--acc) 25%, transparent); }
+  .rail i.f { background: var(--bad); border-color: var(--bad); }
+  .rail em { width: 9px; height: 1.5px; background: var(--line); display: inline-block; }
+
+  /* app shell */
+  .shell { display: grid; grid-template-columns: 132px 1fr; min-height: 300px; }
+  .nav { border-right: 1px solid var(--line); padding: 10px 8px; background: var(--soft); }
+  .nav .team { font-weight: 600; padding: 2px 6px 10px; display: flex; justify-content: space-between; }
+  .nav a { display: flex; justify-content: space-between; padding: 4px 6px; border-radius: 6px; color: var(--fg); text-decoration: none; }
+  .nav a.on { background: var(--panel); border: 1px solid var(--line); font-weight: 600; }
+  .nav .n { color: var(--mute); font-family: var(--mono); }
+  .nav .sep { height: 1px; background: var(--line); margin: 8px 4px; }
+  .main { min-width: 0; }
+  .bar { display: flex; align-items: center; justify-content: space-between; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+  .bar h3 { margin: 0; font-size: 13px; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; font-size: 11px; }
+  .seg span { padding: 2px 8px; } .seg span.on { background: var(--soft); font-weight: 600; }
+  .sec { padding: 6px 12px 2px; font-size: 10.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--mute); font-weight: 600; }
+  .row { display: grid; grid-template-columns: 14px 1fr auto; gap: 8px; padding: 6px 12px; border-top: 1px solid transparent; align-items: start; }
+  .row.sel { background: color-mix(in srgb, var(--acc) 8%, transparent); box-shadow: inset 2px 0 0 var(--acc); }
+  .row .t { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .m { color: var(--mute); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 1px; }
+  .row .ic { font-size: 12px; line-height: 18px; text-align: center; }
+  .row .act { display: flex; gap: 5px; align-items: center; }
+  .foot { padding: 7px 12px; border-top: 1px solid var(--line); color: var(--mute); display: flex; gap: 12px; flex-wrap: wrap; }
+
+  /* decision view */
+  .dhead { padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  .dhead .t { font-size: 13.5px; font-weight: 650; }
+  .dhead .m { color: var(--mute); margin-top: 3px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .rail.big { margin-top: 9px; gap: 0; flex-wrap: wrap; row-gap: 4px; }
+  .rail.big .st { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; }
+  .rail.big em { width: 16px; margin: 0 5px; }
+  .dgrid { display: grid; grid-template-columns: 1.35fr 1fr; }
+  .dcol { padding: 10px 14px; min-width: 0; }
+  .dcol + .dcol { border-left: 1px solid var(--line); }
+  .h { font-size: 10.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--mute); font-weight: 600; margin: 2px 0 6px; }
+  .bind { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--soft); margin-bottom: 10px; }
+  .bind .k { display: grid; grid-template-columns: 70px 1fr; gap: 2px 8px; }
+  .gate { display: grid; grid-template-columns: 14px 116px 1fr; gap: 6px; padding: 4px 0; border-bottom: 1px dashed var(--line); align-items: baseline; }
+  .gate:last-child { border-bottom: 0; }
+  .gate .g { font-family: var(--mono); font-size: 11px; }
+  .claim { border-left: 2px solid var(--warn); padding: 4px 8px; margin: 8px 0; background: color-mix(in srgb, var(--warn) 7%, transparent); }
+  .file { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 11px; padding: 2px 0; }
+  .acts { display: flex; gap: 6px; flex-wrap: wrap; padding: 10px 14px; border-top: 1px solid var(--line); align-items: center; }
+  .policy { color: var(--mute); font-size: 11px; margin-left: auto; }
+
+  /* fanout view */
+  .tbl { width: 100%; border-collapse: collapse; }
+  .tbl th { text-align: left; font-size: 10.5px; color: var(--mute); font-weight: 600; padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  .tbl td { padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .tbl tr.keep td:first-child { box-shadow: inset 2px 0 0 var(--ok); }
+  .tbl tr.out td { color: var(--mute); }
+  .bar2 { height: 6px; border-radius: 3px; background: var(--soft); position: relative; width: 70px; display: inline-block; vertical-align: middle; margin-left: 6px; }
+  .bar2 b { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--ok); }
+  .fgrid { display: grid; grid-template-columns: 1fr 210px; }
+  .side { border-left: 1px solid var(--line); padding: 10px 12px; }
+  .note { padding: 5px 0; border-bottom: 1px dashed var(--line); }
+  .note:last-child { border-bottom: 0; }
+  .pulse { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--acc); box-shadow: 0 0 0 3px color-mix(in srgb, var(--acc) 25%, transparent); }
+
+  @media (max-width: 620px) {
+    .shell { grid-template-columns: 1fr; } .nav { display: none; }
+    .dgrid, .fgrid { grid-template-columns: 1fr; }
+    .dcol + .dcol, .side { border-left: 0; border-top: 1px solid var(--line); }
+    .policy { margin-left: 0; }
+  }
+</style>
+</head>
+<body>
+
+<div class="cap"><b>1 · Inbox: "what needs me?"</b><span>The home screen is a queue of decisions, not a chat list. It is team-wide, and each row carries enough evidence to decide a low-risk item without opening it.</span></div>
+<div class="frame shell">
+  <div class="nav">
+    <div class="team">acme <span class="mute">▾</span></div>
+    <a class="on" href="#">Needs you <span class="n">7</span></a>
+    <a href="#">Runs <span class="n">23</span></a>
+    <a href="#">Work items</a>
+    <a href="#">Workflows</a>
+    <a href="#">Review queue <span class="n">4</span></a>
+    <a href="#">Insights</a>
+    <div class="sep"></div>
+    <a href="#">Runners <span class="n ok">●3</span></a>
+    <a href="#">Connections</a>
+  </div>
+  <div class="main">
+    <div class="bar"><h3>Needs you</h3><div class="seg"><span>Team</span><span class="on">Mine</span></div></div>
+
+    <div class="sec">Approvals for you · 2</div>
+    <div class="row sel">
+      <div class="ic ok">●</div>
+      <div><div class="t">#482 Fix null check in invoice export</div>
+        <div class="m"><span class="mono">dev.issue-to-pr v7</span><span class="chip low">low</span><span class="rail"><i class="d"></i><em></em><i class="s"></i><em></em><i class="d"></i><em></em><i class="d"></i><em></em><i class="n"></i><em></em><i></i><em></em><i></i></span><span class="ok">gates 7/7</span><span class="mono">$2.10 · 14m</span></div></div>
+      <div class="act"><span class="btn pri">Approve <kbd>A</kbd></span><span class="btn">Open <kbd>O</kbd></span></div>
+    </div>
+    <div class="row">
+      <div class="ic bad">●</div>
+      <div><div class="t">Bump RDS instance class (orders-db)</div>
+        <div class="m"><span class="mono">devops.plan-apply v3</span><span class="chip high">high</span><span class="warn">gates 5/6 · 1 advisory</span><span>2 of {platform} · you + 1 more</span><span>escalates in 22h</span></div></div>
+      <div class="act"><span class="btn">Open <kbd>O</kbd></span></div>
+    </div>
+
+    <div class="sec">Changed since you approved · 1</div>
+    <div class="row">
+      <div class="ic warn">↻</div>
+      <div><div class="t">#471 Retry webhook delivery with backoff</div>
+        <div class="m"><span class="warn">your approval went stale: rebased with new code</span><span class="mono">+4 −1 in 1 file</span></div></div>
+      <div class="act"><span class="btn">Review interdiff</span></div>
+    </div>
+
+    <div class="sec">Questions · 1</div>
+    <div class="row">
+      <div class="ic inf">?</div>
+      <div><div class="t">"Should exports include archived invoices?"</div>
+        <div class="m"><span class="mono">pm.spec</span><span>asked 2h ago · run is waiting</span></div></div>
+      <div class="act"><span class="btn">Answer</span></div>
+    </div>
+
+    <div class="sec">Blocked · 3</div>
+    <div class="row">
+      <div class="ic bad">✕</div>
+      <div><div class="t">#477 Paginate audit log</div>
+        <div class="m"><span class="bad mono">gate_failed</span><span>fail_to_pass: new test already passes on base · 2/2 retries used</span></div></div>
+      <div class="act"><span class="btn">Guide</span><span class="btn">Take over</span></div>
+    </div>
+    <div class="row">
+      <div class="ic warn">⚑</div>
+      <div><div class="t">sre.investigate · checkout latency p99</div>
+        <div class="m"><span class="warn mono">needs_connection</span><span>Sentry isn't connected for this team</span></div></div>
+      <div class="act"><span class="btn">Connect</span></div>
+    </div>
+    <div class="row">
+      <div class="ic mute">⏸</div>
+      <div><div class="t">#486 Upgrade pg driver</div>
+        <div class="m"><span class="mono">no_capacity</span><span>pool=cloud is full (4/4) · next slot ≈ 9m</span></div></div>
+      <div class="act"><span class="btn">Re-route</span></div>
+    </div>
+    <div class="foot"><span><kbd>J</kbd> <kbd>K</kbd> move</span><span><kbd>A</kbd> approve</span><span><kbd>O</kbd> open</span><span><kbd>X</kbd> select</span><span><kbd>⌘K</kbd> commands</span><span style="margin-left:auto">live · synced 2s ago</span></div>
+  </div>
+</div>
+
+<div class="cap"><b>2 · Decision view: approve an exact artifact, evidence first</b><span>You approve a hash, not a PR title. The gates' proof sits above the agent's own story, and the agent's claims are labeled as unverified. How much friction an approval takes depends on the risk tier.</span></div>
+<div class="frame">
+  <div class="dhead">
+    <div class="t">#482 Fix null check in invoice export</div>
+    <div class="m"><span class="mono">run r_8f2c · dev.issue-to-pr v7</span><span class="chip low">low risk</span><span>awaiting you (CODEOWNERS /billing)</span><span class="mono">$2.10 · 14m agent / 3h wall</span></div>
+    <div class="rail big">
+      <span class="st"><i class="d"></i>triage</span><em></em>
+      <span class="st mute"><i class="s"></i>plan · skipped (low)</span><em></em>
+      <span class="st"><i class="d"></i>implement ×2</span><em></em>
+      <span class="st"><i class="d"></i>verify</span><em></em>
+      <span class="st"><b><i class="n"></i> review</b></span><em></em>
+      <span class="st mute"><i></i>merge</span><em></em>
+      <span class="st mute"><i></i>live</span>
+    </div>
+  </div>
+  <div class="dgrid">
+    <div class="dcol">
+      <div class="h">You are approving</div>
+      <div class="bind">
+        <div class="k"><span class="mute">PR</span><span class="mono">#913 @ 7c2e1d4</span>
+          <span class="mute">artifact</span><span class="mono">sha256:a3f9…0e1c</span>
+          <span class="mute">base</span><span class="mono">main @ 91b0c2f</span></div>
+        <div class="mute" style="margin-top:4px">If any of these change, your approval goes stale and the item comes back to you with an interdiff.</div>
+      </div>
+      <div class="h">Evidence · verified in a fresh sandbox</div>
+      <div class="gate"><span class="ok">✓</span><span class="g">required_checks</span><span>CI 3/3 green on 7c2e1d4</span></div>
+      <div class="gate"><span class="ok">✓</span><span class="g">tests</span><span>412 passed · 0 flaky</span></div>
+      <div class="gate"><span class="ok">✓</span><span class="g">fail_to_pass</span><span><span class="mono">export_handles_null_customer</span> fails on base, passes on head</span></div>
+      <div class="gate"><span class="ok">✓</span><span class="g">diff_limits</span><span class="mono">+38 −6 in 2 files</span></div>
+      <div class="gate"><span class="ok">✓</span><span class="g">protected_paths</span><span>no protected files touched</span></div>
+      <div class="gate"><span class="ok">✓</span><span class="g">secret_scan</span><span>clean</span></div>
+      <div class="gate"><span class="warn">!</span><span class="g">ai_review</span><span>advisory · reviewer from another vendor · 1 finding: "log when customer is null"</span></div>
+    </div>
+    <div class="dcol">
+      <div class="h">Agent says <span class="warn">· unverified</span></div>
+      <div class="claim">Root cause: <span class="mono">customer</span> is null for deleted accounts; export assumed it was always set.</div>
+      <div class="h" style="margin-top:10px">Files</div>
+      <div class="file"><span>billing/export.ts</span><span><span class="ok">+31</span> <span class="bad">−6</span></span></div>
+      <div class="file"><span>billing/export.test.ts</span><span><span class="ok">+7</span></span></div>
+      <div class="h" style="margin-top:10px">History</div>
+      <div class="mute">Attempt 1 failed <span class="mono">tests</span> (2 failures) → feedback sent → attempt 2 passed all gates.</div>
+    </div>
+  </div>
+  <div class="acts">
+    <span class="btn pri">Approve <kbd>A</kbd></span><span class="btn">Request changes <kbd>R</kbd></span><span class="btn">View diff <kbd>D</kbd></span><span class="btn">Take over</span>
+    <span class="policy">low: one click (or Slack) · medium: must open the diff · high: typed reason + 2 people, web only</span>
+  </div>
+</div>
+
+<div class="cap"><b>3 · Many agents on one task: a live fanout</b><span>A perf.optimize run in its second generation. The candidates race each other in separate sandboxes and are scored by the same gates. They share a blackboard of what has already failed, and one that games the benchmark is shown as disqualified, not hidden.</span></div>
+<div class="frame">
+  <div class="dhead">
+    <div class="t">Speed up CSV parser (parse_rows)</div>
+    <div class="m"><span class="mono">perf.optimize v1 · generation 2 of 4 · width 6</span><span>baseline 1.00× · A/A noise ±0.8%</span><span>min effect 3%</span><span class="mono">$11.40 so far</span></div>
+  </div>
+  <div class="fgrid">
+    <div style="overflow-x:auto">
+      <table class="tbl">
+        <tr><th>#</th><th>Idea</th><th>quick_bench</th><th>Gates</th><th>Diff</th></tr>
+        <tr class="keep"><td class="mono">b2</td><td>Arena allocator for row buffers</td><td class="mono">1.34× ±.05<span class="bar2"><b style="width:68%"></b></span></td><td class="ok">✓ 5/5</td><td class="mono">91</td></tr>
+        <tr class="keep"><td class="mono">b6</td><td>Lookup table for delimiters</td><td class="mono">1.29× ±.03<span class="bar2"><b style="width:58%"></b></span></td><td class="ok">✓ 5/5</td><td class="mono">40</td></tr>
+        <tr class="keep"><td class="mono">b1</td><td>SIMD scan for quotes</td><td class="mono">1.21× ±.03<span class="bar2"><b style="width:42%"></b></span></td><td class="ok">✓ 5/5</td><td class="mono">84</td></tr>
+        <tr><td class="mono">b4</td><td>Branchless field compare</td><td class="mono">1.06× ±.04<span class="bar2"><b style="width:12%"></b></span></td><td class="ok">✓ 5/5</td><td class="mono">22</td></tr>
+        <tr><td class="mono">b5</td><td>Batch UTF-8 validation</td><td><span class="pulse"></span> <span class="mute">running on mini-2</span></td><td class="mute">3/5</td><td class="mono">57</td></tr>
+        <tr class="out"><td class="mono">b3</td><td>Memoize tokenizer</td><td class="mono">—</td><td class="bad">✕ differential_test<br><span class="mono">seed 9137</span></td><td class="mono">63</td></tr>
+        <tr class="out"><td class="mono">b7</td><td>Cache parsed fixture</td><td class="mono bad">2.90×</td><td class="bad">✕ protected_paths<br><span>edited bench/</span></td><td class="mono">12</td></tr>
+      </table>
+    </div>
+    <div class="side">
+      <div class="h">Blackboard · shared by siblings</div>
+      <div class="note"><span class="mono mute">b3</span> memoizing breaks on multi-byte quotes; don't retry</div>
+      <div class="note"><span class="mono mute">b1</span> profile: 61% of time in quote scanning</div>
+      <div class="note"><span class="mono mute">b2</span> allocations drop 9× with the arena; peak RSS +3%</div>
+      <div class="h" style="margin-top:10px">Next</div>
+      <div class="mute">The top 3 (Pareto on speed vs diff size) seed generation 3. The winner is then re-measured: 50 interleaved runs on a dedicated bench machine, with held-out inputs.</div>
+    </div>
+  </div>
+  <div class="acts"><span class="btn">Watch b5 terminal</span><span class="btn">Stop search</span><span class="btn">Send b2 to confirm now</span><span class="policy">The guard on peak RSS is +10% maximum</span></div>
+</div>
+
+</body>
+</html>
