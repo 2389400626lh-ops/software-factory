@@ -139,3 +139,136 @@ describe("typed CEL", () => {
     });
   });
 });
+
+describe("dynamic CEL", () => {
+  it("binds nested JSON through dynamic variables, list elements and map values", () => {
+    const checked = compile("[data.nested, xs[0].nested, lookup['key'].nested]", {
+      variables: { data: "dyn", xs: ["dyn"], lookup: ["map", "dyn"] },
+      expect: "any",
+    });
+    expect(checked.ok).toBe(true);
+    if (!checked.ok) return;
+    const object = { nested: [null, true, "x", 3, 0.5, { z: 2, a: 1 }] };
+    const expected = [
+      null,
+      true,
+      "x",
+      3n,
+      0.5,
+      new Map([
+        ["a", 1n],
+        ["z", 2n],
+      ]),
+    ];
+    const result = evaluate(checked.program, {
+      data: object,
+      xs: [object],
+      lookup: { key: object },
+    });
+    expect(result).toEqual({ ok: true, value: [expected, expected, expected] });
+    expect(
+      evaluate(checked.program, { data: object, xs: [object], lookup: [object] }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: "invalid_bindings" },
+    });
+  });
+
+  it("binds named and additional fields in open records", () => {
+    const checked = compile("report.count == 2 && has(report.extra) && report.extra.ok", {
+      variables: { report: ["record", { count: "int" }, "dyn"] },
+    });
+    expect(checked.ok).toBe(true);
+    if (!checked.ok) return;
+    expect(evaluate(checked.program, { report: { count: 2, extra: { ok: true } } })).toEqual({
+      ok: true,
+      value: true,
+    });
+    expect(evaluate(checked.program, { report: { count: 2 } })).toEqual({ ok: true, value: false });
+    expect(evaluate(checked.program, { report: { count: 2.5 } })).toMatchObject({
+      ok: false,
+      error: { code: "invalid_bindings" },
+    });
+  });
+
+  it("keeps numeric types distinct at runtime", () => {
+    const env = { variables: { value: "dyn" }, expect: "any" } as const;
+    const types = compile("[type(value.i), type(value.d), type(value.big)]", env);
+    expect(types.ok).toBe(true);
+    if (types.ok) {
+      expect(
+        evaluate(types.program, { value: { i: -9007199254740991, d: 0.5, big: 2 ** 53 } }),
+      ).toEqual({
+        ok: true,
+        value: [{ type: "int" }, { type: "double" }, { type: "double" }],
+      });
+    }
+    const mixed = compile("value + 1.0", env);
+    expect(mixed.ok).toBe(true);
+    if (mixed.ok) {
+      expect(evaluate(mixed.program, { value: 1 })).toMatchObject({
+        ok: false,
+        error: { code: "evaluation", message: expect.stringContaining("no such overload") },
+      });
+      expect(evaluate(mixed.program, { value: 0.5 })).toEqual({ ok: true, value: 1.5 });
+    }
+  });
+
+  it("checks a dynamic result against the site's expected type at evaluation", () => {
+    const checked = compile("data.enabled", { variables: { data: "dyn" } });
+    expect(checked.ok).toBe(true);
+    if (!checked.ok) return;
+    expect(checked.program.outputType).toBe("dyn");
+    expect(evaluate(checked.program, { data: { enabled: true } })).toEqual({
+      ok: true,
+      value: true,
+    });
+    expect(evaluate(checked.program, { data: { enabled: "true" } })).toMatchObject({
+      ok: false,
+      error: { code: "evaluation", message: "expected bool result, got string" },
+    });
+    expect(evaluate(checked.program, { data: {} })).toMatchObject({
+      ok: false,
+      error: { code: "evaluation" },
+    });
+  });
+
+  it("enforces the cost limit in dynamic list comprehensions", () => {
+    const checked = compile("xs.all(x, xs.all(y, x == x && y == y))", {
+      variables: { xs: ["dyn"] },
+    });
+    expect(checked.ok).toBe(true);
+    if (!checked.ok) return;
+    expect(evaluate(checked.program, { xs: Array(300).fill({ n: 1 }) })).toMatchObject({
+      ok: false,
+      error: { code: "cost_limit" },
+    });
+    expect(compile("xs.all(x, true)", { variables: { xs: "dyn" } }).ok).toBe(false);
+    expect(compile("xs.all(x, true)", { variables: { xs: ["map", "dyn"] } }).ok).toBe(false);
+  });
+
+  it("bounds dynamic request size, value depth and expanded output", () => {
+    const checked = compile("xs.map(x, xs.map(y, data))", {
+      variables: { xs: ["dyn"], data: "dyn" },
+      expect: "any",
+    });
+    expect(checked.ok).toBe(true);
+    if (!checked.ok) return;
+    expect(evaluate(checked.program, { xs: [], data: "a".repeat(256 * 1024) })).toMatchObject({
+      ok: false,
+      error: { message: "CEL request exceeds 256 KiB" },
+    });
+    let nested: unknown = null;
+    for (let i = 0; i < 100; i++) nested = { child: nested };
+    expect(evaluate(checked.program, { xs: [], data: nested })).toMatchObject({
+      ok: false,
+      error: { code: "invalid_bindings", message: expect.stringContaining("maximum depth") },
+    });
+    expect(
+      evaluate(checked.program, { xs: Array(24).fill(null), data: { text: "a".repeat(1024) } }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: "output_limit" },
+    });
+  });
+});

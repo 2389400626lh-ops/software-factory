@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
+import commonSchema from "../../../schemas/v1beta1/common.schema.json";
+import workItemSchema from "../../../schemas/v1beta1/work-item.schema.json";
 import {
   checkExpression,
+  compile,
+  evaluate,
   fromJsonSchema,
   fromValue,
   intersect,
@@ -48,10 +52,12 @@ describe("JSON Schema to CEL", () => {
   it("is dyn where the schema is open", () => {
     expect(fromJsonSchema({})).toBe("dyn");
     expect(fromJsonSchema(true)).toBe("dyn");
-    expect(fromJsonSchema({ type: "object" })).toBe("dyn");
-    expect(fromJsonSchema({ type: "object", additionalProperties: { type: "string" } })).toBe(
-      "dyn",
-    );
+    expect(fromJsonSchema({ type: "object" })).toEqual(["map", "dyn"]);
+    expect(fromJsonSchema({ type: "object", additionalProperties: { type: "string" } })).toEqual([
+      "map",
+      "string",
+    ]);
+    expect(fromJsonSchema({ type: "object", additionalProperties: false })).toEqual({});
     expect(fromJsonSchema({ type: "array" })).toEqual(["dyn"]);
     expect(fromJsonSchema({ oneOf: [{ type: "string" }, { type: "integer" }] })).toBe("dyn");
     expect(fromJsonSchema({ oneOf: [{ type: "string" }, { type: "string", minLength: 1 }] })).toBe(
@@ -92,14 +98,81 @@ describe("values to CEL", () => {
 });
 
 describe("shapes to engine declarations", () => {
-  it("drops open fields and reports their paths", () => {
+  it("retains open fields and reports their paths", () => {
     expect(toDeclaration({ a: "string", b: "dyn", c: ["dyn"] }, "x")).toEqual({
-      declaration: { a: "string" },
+      declaration: { a: "string", b: "dyn", c: ["dyn"] },
       open: ["x.b", "x.c[]"],
     });
     const { variables, open } = toVariables({ plan: { touches_iam: "bool" }, event: "dyn" });
-    expect(variables).toEqual({ plan: { touches_iam: "bool" } });
+    expect(variables).toEqual({ plan: { touches_iam: "bool" }, event: "dyn" });
     expect(open).toEqual(["event"]);
+  });
+
+  it("lists the v1beta1 WorkItem fields newly accessible through dynamic declarations", () => {
+    const schemas = [workItemSchema, commonSchema].map((schema) => ({ id: schema.$id, schema }));
+    const { variables, open } = toVariables({
+      work: fromJsonSchema(workItemSchema, { base: workItemSchema.$id, schemas }),
+    });
+    expect(open).toEqual(["work.params.*"]);
+    const check = (expression: string) =>
+      checkExpression({ expression, site: "condition", expect: "bool", variables });
+    expect(
+      check("work.params.flags.enabled == true && work.source.type == 'webhook'"),
+    ).toMatchObject({
+      ok: true,
+    });
+    expect(
+      check("work.params.flags.enabled == true && work.source.typo == 'webhook'"),
+    ).toMatchObject({
+      ok: false,
+      message: "undefined field 'typo'",
+    });
+    const bindings = { work: { params: { "team-id": "infra" } } };
+    for (const env of [{ variables }, {}]) {
+      const checked = compile("work.params['team-id'] == 'infra'", env);
+      expect(checked.ok).toBe(true);
+      if (checked.ok)
+        expect(evaluate(checked.program, bindings)).toEqual({ ok: true, value: true });
+    }
+  });
+
+  it("exposes artifact metadata and preserves declared fields in an explicitly open record", () => {
+    const { variables, open } = toVariables({
+      report: fromJsonSchema({
+        type: "object",
+        properties: {
+          metadata: { type: "object", additionalProperties: true },
+          annotations: { type: "array", items: {} },
+          summary: {
+            type: "object",
+            properties: { count: { type: "integer" } },
+            additionalProperties: true,
+          },
+        },
+        additionalProperties: false,
+      }),
+    });
+    expect(open).toEqual(["report.metadata.*", "report.annotations[]", "report.summary.*"]);
+    const check = (expression: string) =>
+      checkExpression({ expression, site: "condition", expect: "bool", variables });
+    expect(
+      check("report.metadata.team == 'infra' && report.summary.extra && report.annotations[0].ok"),
+    ).toMatchObject({ ok: true });
+    expect(
+      check("report.summary.extra == true && report.summary.count.startsWith('x')"),
+    ).toMatchObject({
+      ok: false,
+    });
+  });
+
+  it("widens deeply nested schema tails within the engine declaration depth limit", () => {
+    let schema: Record<string, unknown> = { type: "integer" };
+    for (let i = 0; i < 20; i++) {
+      schema = { type: "object", properties: { child: schema } };
+    }
+    const { variables, open } = toVariables({ data: fromJsonSchema(schema) });
+    expect(open).toEqual([`data${".child".repeat(16)}`]);
+    expect(compile("data.child", { variables, expect: "any" }).ok).toBe(true);
   });
 
   it("produces declarations the checker accepts", () => {
