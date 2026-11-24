@@ -1,0 +1,64 @@
+import { createHash } from "node:crypto";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { createGitHubClient, readPullRequest, staticToken } from "../src/index.ts";
+import { createFakeGitHub } from "../src/testing/index.ts";
+import { base, fixture, head, slug, unwrap } from "./fixtures.ts";
+
+let fake: Awaited<ReturnType<typeof createFakeGitHub>>,
+  seed: ReturnType<typeof fixture>,
+  client: ReturnType<typeof createGitHubClient>;
+beforeEach(async () => {
+  seed = fixture();
+  fake = await createFakeGitHub({ repos: [seed.repo], pageSize: 1 });
+  client = createGitHubClient({ ...fake, tokenProvider: staticToken("test-token-read") });
+});
+afterEach(async () => {
+  await fake.close();
+});
+it("maps all pages and hashes exactly the manifest pointer", async () => {
+  const { change, reader } = unwrap(await readPullRequest(client, slug, 7));
+  const canonical = `{"baseCommit":"${base}","baseRef":"main","branch":"topic","commit":"${head}","pullRequest":{"number":7,"url":"${fake.baseUrl}/${slug}/pull/7"},"repo":"factory/demo"}`;
+  expect(change.artifactHash).toBe(
+    `sha256:${createHash("sha256").update(canonical).digest("hex")}`,
+  );
+  expect(change.labels).toEqual(["verify"]);
+  expect(change.author.kind).toBe("bot");
+  expect(change.files).toEqual([
+    { path: "new", previousPath: "old", status: "renamed", added: 2, removed: 1, binary: false },
+    { path: "bin", status: "added", added: 0, removed: 0, binary: true },
+  ]);
+  expect(await reader.patch()).toBe(seed.pr.diff);
+  expect(await reader.patch()).toBe(seed.pr.diff);
+  expect(fake.requests.filter((r) => r.path.includes("/compare/"))).toHaveLength(1);
+  expect(new TextDecoder().decode((await reader.readFile("base", "old")) ?? undefined)).toBe(
+    "before",
+  );
+  expect(new TextDecoder().decode((await reader.readFile("head", "new")) ?? undefined)).toBe(
+    "after",
+  );
+  for (const path of ["old", "bin", "large"])
+    expect(await reader.readFile("head", path)).toBe(null);
+});
+it("rejects truncated and over-cap file lists", async () => {
+  seed.pr.changedFiles = 3;
+  expect(await readPullRequest(client, slug, 7)).toMatchObject({
+    ok: false,
+    error: { message: "Incomplete pull request file list" },
+  });
+  seed.pr.changedFiles = 3001;
+  expect((await readPullRequest(client, slug, 7)).ok).toBe(false);
+});
+it("rejects a head change during pagination", async () => {
+  const racing = createGitHubClient({
+    ...fake,
+    tokenProvider: staticToken("test-token-read"),
+    fetch: (url, init) => {
+      if (String(url).includes("/files?")) seed.pr.head.sha = "c".repeat(40);
+      return fetch(url, init);
+    },
+  });
+  expect(await readPullRequest(racing, slug, 7)).toMatchObject({
+    ok: false,
+    error: { message: "Pull request changed while listing files" },
+  });
+});

@@ -88,6 +88,14 @@
         "@agentrail/contracts": "workspace:*",
       },
     },
+    "packages/github": {
+      "name": "@agentrail/github",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/gates": "workspace:*",
+      },
+    },
     "packages/harness": {
       "name": "@agentrail/harness",
       "version": "0.0.0",
@@ -182,6 +190,8 @@
     "@agentrail/core": ["@agentrail/core@workspace:packages/core"],
 
     "@agentrail/gates": ["@agentrail/gates@workspace:packages/gates"],
+
+    "@agentrail/github": ["@agentrail/github@workspace:packages/github"],
 
     "@agentrail/harness": ["@agentrail/harness@workspace:packages/harness"],
 

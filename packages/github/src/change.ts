@@ -1,0 +1,194 @@
+import { createHash } from "node:crypto";
+import type { Change, ChangeFile, ChangeReader } from "@agentrail/gates";
+import {
+  array,
+  count,
+  failure,
+  type GitHubClient,
+  object,
+  type Result,
+  repoPath,
+  string,
+  success,
+} from "./client.ts";
+
+export function sha(value: unknown) {
+  const s = string(value);
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(s)) throw Error();
+  return s;
+}
+function revision(value: unknown) {
+  const v = object(value);
+  return { ref: string(v.ref), sha: sha(v.sha) };
+}
+function parsePR(value: unknown) {
+  const pr = object(value),
+    base = object(pr.base),
+    repo = object(base.repo),
+    user = object(pr.user);
+  const slug = string(repo.full_name);
+  repoPath(slug);
+  const fork = object(pr.head).repo;
+  const headSlug = fork == null ? slug : string(object(fork).full_name);
+  repoPath(headSlug);
+  if (typeof pr.draft !== "boolean") throw Error();
+  const login = string(user.login);
+  return {
+    base: revision(base),
+    head: revision(pr.head),
+    repo: { slug, url: string(repo.clone_url) },
+    headSlug,
+    pullRequest: {
+      number: count(pr.number),
+      url: string(pr.html_url),
+      title: string(pr.title),
+      body: pr.body === null ? "" : string(pr.body),
+      draft: pr.draft,
+    },
+    author: {
+      login,
+      kind: user.type === "Bot" || login.endsWith("[bot]") ? ("bot" as const) : ("user" as const),
+    },
+    labels: array(pr.labels).map((l) => string(object(l).name)),
+    changedFiles: count(pr.changed_files),
+  };
+}
+function parseFile(value: unknown): ChangeFile {
+  const f = object(value),
+    raw = string(f.status);
+  const status = raw === "copied" ? "added" : raw === "changed" ? "modified" : raw;
+  if (status !== "added" && status !== "removed" && status !== "modified" && status !== "renamed")
+    throw Error();
+  const added = count(f.additions),
+    removed = count(f.deletions);
+  return {
+    path: string(f.filename),
+    status,
+    added,
+    removed,
+    binary: f.patch == null && added === 0 && removed === 0 && status !== "renamed",
+    ...(status === "renamed" ? { previousPath: string(f.previous_filename) } : {}),
+  };
+}
+export function gitPointer(
+  change: Pick<Change, "repo" | "base" | "head"> & { pullRequest: { number: number; url: string } },
+) {
+  return {
+    baseCommit: change.base.sha,
+    baseRef: change.base.ref,
+    branch: change.head.ref,
+    commit: change.head.sha,
+    pullRequest: { number: change.pullRequest.number, url: change.pullRequest.url },
+    repo: change.repo.slug,
+  };
+}
+export async function readPullRequest(
+  client: GitHubClient,
+  slug: string,
+  number: number,
+  signal?: AbortSignal,
+): Promise<Result<{ change: Change; reader: ChangeReader }>> {
+  let root: string;
+  try {
+    root = repoPath(slug);
+  } catch {
+    return failure("Invalid repository slug");
+  }
+  if (!Number.isSafeInteger(number) || number < 1) return failure("Invalid pull request number");
+  const path = `${root}/pulls/${number}`,
+    opts = signal ? { signal } : {};
+  const first = await client.request(path, parsePR, opts);
+  if (!first.ok) return first;
+  const { changedFiles, headSlug, ...pr } = first.value;
+  if (pr.pullRequest.number !== number || pr.repo.slug.toLowerCase() !== slug.toLowerCase())
+    return failure("Unexpected pull request identity");
+  if (changedFiles > 3000) return failure("Pull request exceeds the GitHub 3000-file limit");
+  const files = await client.pages(
+    `${path}/files?per_page=100`,
+    (v) => array(v).map(parseFile),
+    opts,
+  );
+  if (!files.ok) return files;
+  if (
+    files.value.length !== changedFiles ||
+    new Set(files.value.map((f) => f.path)).size !== changedFiles
+  )
+    return failure("Incomplete pull request file list");
+  const last = await client.request(path, parsePR, opts);
+  if (!last.ok) return last;
+  const canonical = JSON.stringify(gitPointer(pr));
+  if (
+    JSON.stringify(gitPointer(last.value)) !== canonical ||
+    last.value.changedFiles !== changedFiles
+  )
+    return failure("Pull request changed while listing files");
+  const change: Change = {
+    ...pr,
+    files: files.value,
+    artifactHash: `sha256:${createHash("sha256").update(canonical).digest("hex")}`,
+  };
+  return success({ change, reader: createChangeReader(client, change, headSlug, signal) });
+}
+export function createChangeReader(
+  client: GitHubClient,
+  change: Change,
+  headSlug = change.repo.slug,
+  signal?: AbortSignal,
+): ChangeReader {
+  const root = repoPath(change.repo.slug),
+    opts = signal ? { signal } : {};
+  let diff: string | undefined;
+  const cache = new Map<string, Uint8Array | null>();
+  return {
+    async patch() {
+      if (diff !== undefined) return diff;
+      const r = await client.request(
+        `${root}/compare/${change.base.sha}...${change.head.sha}`,
+        string,
+        { ...opts, accept: "application/vnd.github.diff" },
+      );
+      if (!r.ok) throw Error(r.error.message);
+      diff = r.value;
+      return diff;
+    },
+    async readFile(rev, path) {
+      const parts = path.split("/");
+      if (parts.some((s) => !s || s === "." || s === "..")) throw Error("Invalid repository path");
+      const key = `${rev}/${path}`;
+      if (cache.has(key)) return cache.get(key)?.slice() ?? null;
+      const r = await client.request(
+        repoPath(rev === "head" ? headSlug : change.repo.slug) +
+          "/contents/" +
+          parts.map(encodeURIComponent).join("/") +
+          "?ref=" +
+          change[rev].sha,
+        (value) => {
+          if (Array.isArray(value)) return null;
+          const f = object(value);
+          if (f.type !== "file" || count(f.size) > 1024 * 1024 || f.encoding === "none")
+            return null;
+          if (f.encoding !== "base64") throw Error();
+          const bytes = Buffer.from(string(f.content), "base64");
+          if (bytes.length !== f.size) throw Error();
+          if (bytes.includes(0)) return null;
+          try {
+            new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+          } catch {
+            return null;
+          }
+          return Uint8Array.from(bytes);
+        },
+        opts,
+      );
+      if (
+        !r.ok &&
+        r.error.status !== 404 &&
+        !(r.error.status === 403 && /too large|larger than|exceeds.*size/i.test(r.error.message))
+      )
+        throw Error(r.error.message);
+      const bytes = r.ok ? r.value : null;
+      cache.set(key, bytes);
+      return bytes?.slice() ?? null;
+    },
+  };
+}
