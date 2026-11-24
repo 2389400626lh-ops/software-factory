@@ -1,0 +1,8 @@
+{
+  "kind": "LedgerEntry",
+  "why": "An entry id that is not derived from the run id, so two machines would disagree on it.",
+  "error": {
+    "pointer": "/id",
+    "keyword": "pattern"
+  }
+}

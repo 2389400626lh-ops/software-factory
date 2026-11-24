@@ -1,0 +1,8 @@
+{
+  "kind": "LedgerEntry",
+  "why": "An outcome the ledger does not define. 'merged' is how it was determined, not what happened to the work.",
+  "error": {
+    "pointer": "/outcome/value",
+    "keyword": "enum"
+  }
+}

@@ -1,0 +1,538 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/factory/v1beta1/ledger-entry.schema.json",
+  "title": "LedgerEntry",
+  "description": "Record: one finished run or verification in the run ledger (architecture plan §5.2, §5.5, §5.10 item 7). A projection of the event log that can always be rebuilt, and the unit a GitHub Action run exports as JSONL and a laptop imports later. Entries with the same id are merged by a total order (packages/ledger README, 'Import').",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "version",
+    "runId",
+    "workItem",
+    "workflow",
+    "taskKind",
+    "source",
+    "outcome",
+    "gates",
+    "attempts",
+    "cost",
+    "time",
+    "createdAt",
+    "updatedAt",
+    "provenance"
+  ],
+  "properties": {
+    "id": {
+      "$ref": "#/$defs/LedgerEntryId"
+    },
+    "version": {
+      "description": "Revision of this entry. It grows as more of the run's events are folded in: the number of ledger-relevant events for the run and its work item. On import, entries with the same id are ordered by outcome finality, then version.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "runId": {
+      "$ref": "common.schema.json#/$defs/RunId"
+    },
+    "workItem": {
+      "$ref": "#/$defs/LedgerWorkItem"
+    },
+    "workflow": {
+      "$ref": "#/$defs/LedgerWorkflow"
+    },
+    "taskKind": {
+      "$ref": "#/$defs/TaskKind"
+    },
+    "source": {
+      "$ref": "#/$defs/ChangeSource"
+    },
+    "verifyOnly": {
+      "description": "True when the run only verified a change someone else authored (gate passes triggered by 'verify_only').",
+      "type": "boolean"
+    },
+    "outcome": {
+      "$ref": "#/$defs/LedgerOutcome"
+    },
+    "gates": {
+      "description": "One row per gate that ran, sorted by gate name.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/LedgerGate"
+      }
+    },
+    "attempts": {
+      "$ref": "#/$defs/LedgerAttempts"
+    },
+    "cost": {
+      "$ref": "#/$defs/LedgerCost"
+    },
+    "time": {
+      "$ref": "#/$defs/LedgerTime"
+    },
+    "createdAt": {
+      "description": "When the run was created.",
+      "$ref": "common.schema.json#/$defs/Timestamp"
+    },
+    "finishedAt": {
+      "description": "When the outcome was determined, or for a pending verification, when its last gate pass completed.",
+      "$ref": "common.schema.json#/$defs/Timestamp"
+    },
+    "updatedAt": {
+      "description": "The latest event time folded into this entry.",
+      "$ref": "common.schema.json#/$defs/Timestamp"
+    },
+    "provenance": {
+      "$ref": "#/$defs/LedgerProvenance"
+    }
+  },
+  "$defs": {
+    "LedgerEntryId": {
+      "description": "'le_' followed by the run id without its 'r_' prefix. Derived from the run, so the same run gives the same id on every machine.",
+      "type": "string",
+      "pattern": "^le_[A-Za-z0-9]{1,40}$"
+    },
+    "LedgerWorkItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/WorkItemId"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "externalId": {
+          "description": "The source's own id, such as '#913'.",
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "repo": {
+          "description": "'<owner>/<name>'.",
+          "type": "string",
+          "minLength": 1
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "LedgerWorkflow": {
+      "description": "The workflow template the run was pinned to (run.created).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "digest"],
+      "properties": {
+        "name": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "digest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      }
+    },
+    "TaskKind": {
+      "description": "The kind of task, the key Insights groups by.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "basis"],
+      "properties": {
+        "value": {
+          "description": "Such as 'bugfix', 'docs', 'deps': the same form as a work item's class. 'unclassified' when nothing said.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,62}$"
+        },
+        "basis": {
+          "description": "Where the value came from: the work item's class (set by triage or intake), a 'kind:<value>' label or a known label, or nothing.",
+          "type": "string",
+          "enum": ["work_item_class", "label", "unclassified"]
+        }
+      }
+    },
+    "ChangeSource": {
+      "description": "Who or what authored the change: an agent harness the factory ran, a bot whose PR was verified, or a person.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["harness", "bot", "human", "unknown"]
+        },
+        "harness": {
+          "description": "For 'harness': the harness of the run's agent stages, such as 'claude-code'.",
+          "$ref": "common.schema.json#/$defs/Harness"
+        },
+        "models": {
+          "description": "For 'harness': the models the agent stages used, sorted.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "login": {
+          "description": "For 'bot' and 'human': the forge login, such as 'copilot-swe-agent[bot]'.",
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "harness"
+              }
+            }
+          },
+          "then": {
+            "required": ["harness"]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": ["bot", "human"]
+              }
+            }
+          },
+          "then": {
+            "required": ["login"]
+          }
+        }
+      ]
+    },
+    "LedgerOutcomeValue": {
+      "description": "'accepted_untouched': the version that was merged or applied is the first version that passed the gates. 'accepted_after_edits': it was merged or applied, but changed after that pass (more pushes, an approver's edit, requested changes). 'rejected': closed or rejected. 'abandoned': the run ended without a decision (failed, canceled, expired, no_op). 'reverted': accepted, then reverted. 'pending': not decided yet, such as a verified PR still open.",
+      "type": "string",
+      "enum": [
+        "pending",
+        "accepted_untouched",
+        "accepted_after_edits",
+        "rejected",
+        "abandoned",
+        "reverted"
+      ]
+    },
+    "LedgerOutcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "basis", "edits", "decidedBy"],
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/LedgerOutcomeValue"
+        },
+        "basis": {
+          "description": "How the value was determined. 'change_merged', 'change_closed' and 'change_reverted' come from change.* events the forge observer writes; 'effect_applied' from an effector's effect.succeeded; 'approval' from an approval decision; 'run_status' from the run's final status; 'none' while pending.",
+          "type": "string",
+          "enum": [
+            "change_merged",
+            "change_closed",
+            "change_reverted",
+            "effect_applied",
+            "approval",
+            "run_status",
+            "none"
+          ]
+        },
+        "eventId": {
+          "description": "The event that determined the value.",
+          "$ref": "event-envelope.schema.json#/$defs/EventId"
+        },
+        "determinedAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "reason": {
+          "description": "The final run status or the reason code behind the value, such as 'canceled' or 'approval_rejected'.",
+          "$ref": "common.schema.json#/$defs/Code"
+        },
+        "acceptedAs": {
+          "description": "For 'reverted': how it had been accepted.",
+          "type": "string",
+          "enum": ["accepted_untouched", "accepted_after_edits"]
+        },
+        "edits": {
+          "description": "Changes after the first version that passed every mandatory gate: new artifact versions (not counting clean rebases that carried approval over) plus approvers' 'edit' decisions.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "decidedBy": {
+          "description": "Who made the decision: 'human' when a person approved, edited, rejected, merged or closed it; 'auto' when the autonomy policy approved it; 'none' when nobody decided (pending, abandoned, or merged by a bot).",
+          "type": "string",
+          "enum": ["human", "auto", "none"]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "value": {
+                "const": "pending"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "basis": {
+                "const": "none"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "value": {
+                "not": {
+                  "const": "reverted"
+                }
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": ["acceptedAs"]
+            }
+          }
+        }
+      ]
+    },
+    "FingerprintCount": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fingerprint", "count"],
+      "properties": {
+        "fingerprint": {
+          "type": "string",
+          "minLength": 1
+        },
+        "count": {
+          "description": "How many results in this run carried it.",
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "LedgerGate": {
+      "description": "One gate across every pass of the run.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "gate",
+        "kind",
+        "enforcement",
+        "result",
+        "executions",
+        "failures",
+        "fingerprints",
+        "flaky"
+      ],
+      "properties": {
+        "gate": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "kind": {
+          "$ref": "gate.schema.json#/$defs/GateKind"
+        },
+        "enforcement": {
+          "$ref": "gate.schema.json#/$defs/Enforcement"
+        },
+        "result": {
+          "description": "The gate's latest result, after waivers and resolved inconclusives.",
+          "$ref": "gate.schema.json#/$defs/GateResult"
+        },
+        "executions": {
+          "description": "Results recorded, cached ones included.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "failures": {
+          "description": "Results that were 'fail' or 'error'.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "fingerprints": {
+          "description": "Failure fingerprints, sorted by fingerprint.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FingerprintCount"
+          }
+        },
+        "flaky": {
+          "description": "A test failed and then passed on an automatic rerun in at least one result.",
+          "type": "boolean"
+        },
+        "flakyTests": {
+          "description": "The tests named by findings on flaky results, sorted.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "LedgerAttempts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent", "gatePasses", "retries"],
+      "properties": {
+        "agent": {
+          "description": "Agent stage attempts started. 0 for a verify-only run.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "gatePasses": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retries": {
+          "description": "Retries scheduled (stage.retry_scheduled), for any cause.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "ModelCost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model", "usd"],
+      "properties": {
+        "model": {
+          "description": "'<vendor>/<model>', or 'unknown' when the stage did not say.",
+          "type": "string",
+          "minLength": 1
+        },
+        "usd": {
+          "type": "number",
+          "minimum": 0
+        },
+        "inputTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "LedgerCost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["usd", "byModel"],
+      "properties": {
+        "usd": {
+          "type": "number",
+          "minimum": 0
+        },
+        "inputTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "byModel": {
+          "description": "Sorted by model.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ModelCost"
+          }
+        }
+      }
+    },
+    "LedgerTime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["wallClockMs"],
+      "properties": {
+        "agentActiveMs": {
+          "description": "Time agent stages spent working, excluding waits on people.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "wallClockMs": {
+          "description": "From run creation to finishedAt (or updatedAt while pending).",
+          "type": "integer",
+          "minimum": 0
+        },
+        "humanReviewMs": {
+          "description": "Time people spent reviewing, when a client measured it. No catalog event carries it yet.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "approvalLatencyMs": {
+          "description": "From the first approval request to the decision. For a verify-only run: from the first satisfied gate pass to the merge or close.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "LedgerProvenance": {
+      "description": "Where the entry was produced.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "node"],
+      "properties": {
+        "kind": {
+          "description": "'coordinator': a local or hosted coordinator's event log. 'github_action': a 'factory gate run' inside a GitHub Actions workflow run.",
+          "type": "string",
+          "enum": ["coordinator", "github_action"]
+        },
+        "node": {
+          "description": "The node whose log recorded the run.",
+          "$ref": "event-envelope.schema.json#/$defs/NodeId"
+        },
+        "repo": {
+          "description": "'<owner>/<name>' of the repository the workflow ran in.",
+          "type": "string",
+          "minLength": 1
+        },
+        "workflowRunId": {
+          "description": "The GitHub Actions run id.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "workflowRunAttempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "github_action"
+              }
+            }
+          },
+          "then": {
+            "required": ["repo", "workflowRunId"]
+          }
+        }
+      ]
+    }
+  }
+}

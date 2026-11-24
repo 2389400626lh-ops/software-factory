@@ -22,6 +22,7 @@ import type {
   WorkItemId,
 } from "./common.ts";
 import type { Enforcement, GateKind } from "./gate.ts";
+import type { LedgerEntry } from "./ledger-entry.ts";
 import type { StageKind } from "./stage.ts";
 import type { WorkItem } from "./work-item.ts";
 
@@ -79,7 +80,10 @@ export type FactoryEvent =
   | FanoutIntegratedEvent
   | LoopIterationStartedEvent
   | LoopCompletedEvent
-  | BlackboardNoteAppendedEvent;
+  | BlackboardNoteAppendedEvent
+  | ChangeResolvedEvent
+  | ChangeRevertedEvent
+  | LedgerEntryImportedEvent;
 
 export type EventType =
   | "intake.event_received"
@@ -130,7 +134,10 @@ export type EventType =
   | "fanout.integrated"
   | "loop.iteration_started"
   | "loop.completed"
-  | "blackboard.note_appended";
+  | "blackboard.note_appended"
+  | "change.resolved"
+  | "change.reverted"
+  | "ledger.entry_imported";
 
 /**
  * The exact template a run executes: its name, version and the digest of its effective, merged
@@ -1101,4 +1108,90 @@ export type BlackboardNoteAppendedEvent = EventEnvelope & {
   type: "blackboard.note_appended";
   typeVersion: 1;
   payload: BlackboardNoteAppendedPayload;
+};
+
+export type ChangeResolvedPayload = {
+  runId: RunId;
+  /** 'merged': the change landed on its base branch. 'closed': it was closed without merging. */
+  resolution: "merged" | "closed";
+  /** The change's head commit when it was merged or closed. */
+  headSha: GitSha;
+  /**
+   * The artifact version of that head, when the observer computed it. A hash no gate pass saw
+   * counts as an edit after the passing version.
+   */
+  artifactHash?: Sha256;
+  /** The merge commit, for 'merged'. */
+  mergeSha?: GitSha;
+  /** Who merged or closed it. */
+  by?: Principal;
+  url?: string;
+  /**
+   * How the observer learned of it: a forge webhook, polling, or a GitHub Action triggered by the
+   * close.
+   */
+  observedVia: "webhook" | "poll" | "action";
+};
+
+/**
+ * A change the run produced or verified, such as a pull request, was merged or closed outside the
+ * factory's own effectors. The ledger derives verify-only outcomes from it.
+ */
+export type ChangeResolvedEvent = EventEnvelope & {
+  type: "change.resolved";
+  typeVersion: 1;
+  payload: ChangeResolvedPayload;
+  actor: {
+    kind: "system";
+  };
+};
+
+export type ChangeRevertedPayload = {
+  runId: RunId;
+  /** The commit that reverted the change. */
+  revertSha?: GitSha;
+  /** Who reverted it. */
+  by?: Principal;
+  url?: string;
+  /**
+   * 'revert_watch': the run's revert-watch timer window found it. 'observer': the forge observer
+   * matched a revert commit or PR. 'person': someone marked it.
+   */
+  detectedBy: "revert_watch" | "observer" | "person";
+  reason?: Code;
+};
+
+/**
+ * A change the run landed was reverted. The ledger records the outcome as 'reverted' and earned
+ * autonomy demotes on it.
+ */
+export type ChangeRevertedEvent = EventEnvelope & {
+  type: "change.reverted";
+  typeVersion: 1;
+  payload: ChangeRevertedPayload;
+  actor: {
+    kind: "system" | "user";
+  };
+};
+
+export type LedgerEntryImportedPayload = {
+  entry: LedgerEntry;
+  /** The name of the JSONL file it came from, such as a GitHub Actions artifact. */
+  file?: string;
+  /** SHA-256 of that file. */
+  fileDigest?: Sha256;
+};
+
+/**
+ * A ledger entry produced elsewhere, such as by 'factory gate run' in a GitHub Action, was
+ * imported. Importing appends only entries that change the ledger, so the ledger stays rebuildable
+ * from the log.
+ */
+export type LedgerEntryImportedEvent = EventEnvelope & {
+  type: "ledger.entry_imported";
+  typeVersion: 1;
+  payload: LedgerEntryImportedPayload;
+  actor: {
+    kind: "user" | "system";
+  };
 };

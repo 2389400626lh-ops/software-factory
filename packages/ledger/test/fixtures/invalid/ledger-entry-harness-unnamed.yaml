@@ -1,0 +1,19 @@
+# INVALID: A change authored by an agent harness that does not name the harness.
+id: le_c0p1
+version: 9
+runId: r_c0p1
+workItem: { id: w_c0p1, title: Fix rounding in invoice totals }
+workflow:
+  name: dev.verify-pr
+  version: 3
+  digest: "sha256:00d100d100d100d100d100d100d100d100d100d100d100d100d100d100d100d1"
+taskKind: { value: bugfix, basis: label }
+gates: []
+attempts: { agent: 0, gatePasses: 3, retries: 0 }
+time: { wallClockMs: 3480000 }
+createdAt: "2026-11-20T14:03:00Z"
+updatedAt: "2026-11-20T15:01:00Z"
+source: { kind: harness, models: [anthropic/claude-opus-5-5] }
+cost: { usd: 1.2, byModel: [{ model: anthropic/claude-opus-5-5, usd: 1.2 }] }
+outcome: { value: accepted_untouched, basis: effect_applied, edits: 0, decidedBy: human }
+provenance: { kind: coordinator, node: laptop-1 }
