@@ -127,7 +127,7 @@ describe("upstream failures fail closed", () => {
     expect(result.body.error).toBe("invalid_target");
     expect(world.audit.at(-1)?.reason).toBe("upstream grant_rejected");
     expect(await world.vault.get(TRACKER_GRANT)).toBeUndefined();
-    expect(await world.broker.preflight(BOT, [TRACKER])).toEqual([
+    expect(await world.broker.preflight(BOT, [{ resource: TRACKER, scopes: [] }])).toEqual([
       { resource: TRACKER, subject: BOT, reason: "needs_connection" },
     ]);
   });

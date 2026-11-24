@@ -1,7 +1,8 @@
 /**
  * The simulated upstream authorization server, as a process. It trusts one
  * confidential client, the broker, whose public key it fetches from the
- * broker's JWKS. Its signing key is generated here and never leaves memory.
+ * broker's JWKS, and lets each MCP server introspect the tokens issued for it.
+ * Its signing key is generated here and never leaves memory.
  */
 import { keyResolver, serve } from "@agentrail/broker";
 import { createSimulatedAuthorizationServer } from "@agentrail/broker/testing";
@@ -11,6 +12,7 @@ import {
   env,
   log,
   PORTS,
+  RESOURCE_SERVERS,
   UPSTREAM_AS_ISSUER,
   UPSTREAM_TOKEN_TTL_SECONDS,
 } from "./config.ts";
@@ -23,6 +25,12 @@ const server = await createSimulatedAuthorizationServer({
       keys: keyResolver({ url: `${BROKER_ISSUER}/.well-known/jwks.json` }),
     },
   ],
+  // The MCP servers may ask whether a token issued for them is still live.
+  resourceServers: RESOURCE_SERVERS.map((server) => ({
+    clientId: server.clientId,
+    keys: keyResolver({ url: server.jwksUrl }),
+    resource: server.resource,
+  })),
   accessTokenTtlSeconds: UPSTREAM_TOKEN_TTL_SECONDS,
 });
 

@@ -4,8 +4,9 @@
  * nothing, so this is the evidence that each test in the ADR's threat table is
  * load-bearing.
  *
- * Needs the stack from ../run.sh to be up (run.sh --mutations does that).
- * Every file is restored afterwards, also on failure.
+ * Needs the stack from ../run.sh to be up, with the negative-control overlay
+ * (run.sh --mutations does that). Every file is restored afterwards, also on
+ * failure.
  */
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -33,6 +34,8 @@ interface Mutation {
   readonly edits: readonly Edit[];
   /** Containers that must restart to pick the change up. */
   readonly restart?: readonly string[];
+  /** Compose services that must be recreated, for a change to the compose file itself. */
+  readonly recreate?: readonly string[];
   readonly suite: "unit" | "e2e";
   /** A test that must fail. Matched against the runner's output. */
   readonly killedBy: string;
@@ -92,7 +95,7 @@ const MUTATIONS: readonly Mutation[] = [
       },
       {
         file: "packages/broker/src/upstream.ts",
-        find: "      revokedRuns.add(runId);",
+        find: "      endedRuns.add(runId);",
         replace: "",
       },
     ],
@@ -223,8 +226,9 @@ const MUTATIONS: readonly Mutation[] = [
     edits: [
       {
         file: "packages/broker/src/upstream.ts",
-        find: "    const next = previous.then(task, task);",
-        replace: "    const next = task();",
+        find: "      if (!queue.busy) {\n        start(connection, queue, waiter);\n        return;\n      }\n      waiter.timer",
+        replace:
+          "      if (Date.now() > 0) {\n        start(connection, queue, waiter);\n        return;\n      }\n      waiter.timer",
       },
     ],
     suite: "unit",
@@ -247,8 +251,8 @@ const MUTATIONS: readonly Mutation[] = [
     edits: [
       {
         file: "packages/broker/src/upstream.ts",
-        find: "        if (revokedRuns.has(request.runId)) {",
-        replace: '        if (revokedRuns.has("")) {',
+        find: '    if (endedRuns.has(request.runId)) return refuse("run_ended", "run ended during refresh");',
+        replace: "",
       },
     ],
     suite: "unit",
@@ -259,8 +263,8 @@ const MUTATIONS: readonly Mutation[] = [
     edits: [
       {
         file: "packages/broker/src/broker.ts",
-        find: "      const { revoked, failed } = await tokens.revokeRun(runId);",
-        replace: "      const { revoked, failed } = { revoked: 0, failed: 0 };",
+        find: "      const result = { known, ...(await tokens.revokeRun(runId)) };",
+        replace: "      const result = { known, revoked: 0, failed: 0, pending: 0 };",
       },
     ],
     suite: "unit",
@@ -278,24 +282,270 @@ const MUTATIONS: readonly Mutation[] = [
     suite: "unit",
     killedBy: "never reports a lifetime beyond the run's, the upstream's or the cap",
   },
+  // ---- Added with P0-20: the controls the P0-14b review found unmutated, and
+  // ---- one mutation for each finding that was fixed.
+  {
+    name: "gateway: runs without a session key (session ids become readable)",
+    edits: [
+      {
+        file: "spikes/gateway/docker-compose.yaml",
+        find: "    env_file: ./.run/keys/gateway.env\n",
+        replace: "",
+      },
+    ],
+    recreate: ["gateway"],
+    suite: "e2e",
+    killedBy: "session ids are opaque",
+  },
+  {
+    name: "gateway: the access log prints the path with its query string (default)",
+    edits: [
+      {
+        file: "spikes/gateway/gateway/config.yaml",
+        find: "      remove:\n        - http.path\n      add:\n        http.path: request.path\n",
+        replace: "      add:\n        sf.unused: request.method\n",
+      },
+    ],
+    restart: ["sf-p0-08-gateway"],
+    suite: "e2e",
+    killedBy: "a token put in a query string never reaches the gateway's access log",
+  },
+  {
+    name: "gateway: the default config also carries a route without rules (GW-01)",
+    edits: [
+      {
+        file: "spikes/gateway/gateway/config.yaml",
+        find: "          - name: mcp\n            matches:\n              - path:\n                  exact: /mcp\n",
+        replace:
+          "          - name: extra\n            matches:\n              - path:\n                  exact: /extra/mcp\n            backends:\n              - mcp:\n                  targets:\n                    - name: tracker\n                      mcp:\n                        host: http://upstream-tracker:59040/mcp\n          - name: mcp\n            matches:\n              - path:\n                  exact: /mcp\n",
+      },
+    ],
+    suite: "e2e",
+    killedBy: "has one port, one listener and one route, with every control on and nothing else",
+  },
+  {
+    name: "upstream server: trusts a signed token without asking whether it was revoked (GW-02)",
+    edits: [
+      {
+        file: "packages/broker/src/testing/resource-server.ts",
+        find: '  if (!active) return err({ ...seen, reason: "revoked" });\n',
+        replace: "",
+      },
+    ],
+    restart: ["sf-p0-08-upstream-tracker", "sf-p0-08-upstream-wiki"],
+    suite: "e2e",
+    killedBy: "an upstream token that outlives its run is refused by the upstream server itself",
+  },
+  {
+    name: "broker: accepts an upstream token of any lifetime (GW-02)",
+    edits: [
+      {
+        file: "packages/broker/src/upstream.ts",
+        find: "    if (lifetime > maxTtl) {",
+        replace: "    if (lifetime > Number.MAX_SAFE_INTEGER) {",
+      },
+    ],
+    suite: "unit",
+    killedBy: "refuses a token that outlives the bound set for its upstream, and revokes it",
+  },
+  {
+    name: "broker: revokes only the token it last cached when a run ends (GW-03)",
+    edits: [
+      {
+        file: "packages/broker/src/upstream.ts",
+        find: "      cache.delete(runId);\n      return retire([...(outstanding.get(runId) ?? [])]);",
+        replace:
+          "      const cached = [...(cache.get(runId)?.values() ?? [])].map((entry) => entry.issuance);\n      cache.delete(runId);\n      return retire(cached);",
+      },
+    ],
+    suite: "unit",
+    killedBy: "accounts for every live issuance across an early refresh and run teardown",
+  },
+  {
+    name: "broker: forgets a token whose revocation failed (GW-04)",
+    edits: [
+      {
+        file: "packages/broker/src/upstream.ts",
+        find: "        if (done) forget(issuance);",
+        replace: "        forget(issuance);",
+      },
+    ],
+    suite: "unit",
+    killedBy: "finishes outstanding revocations when teardown is retried after recovery",
+  },
+  {
+    name: "broker: treats a scope that is not a string as an omitted scope (GW-05)",
+    edits: [
+      {
+        file: "packages/broker/src/upstream.ts",
+        find: "    if (fields.scope !== undefined) {",
+        replace: '    if (typeof fields.scope === "string") {',
+      },
+    ],
+    suite: "unit",
+    killedBy: "rejects a token response with a present but incorrectly typed scope",
+  },
+  {
+    name: "broker: repeats the provider's error text in its audit detail (GW-06)",
+    edits: [
+      {
+        file: "packages/broker/src/upstream.ts",
+        find: '      const known = typeof fields.error === "string" && OAUTH_ERROR_CODES.has(fields.error);',
+        replace: '      const known = typeof fields.error === "string";',
+      },
+    ],
+    suite: "unit",
+    killedBy: "keeps provider diagnostic strings out of error details passed to the audit sink",
+  },
+  {
+    name: "broker: preflight checks that a connection exists, not its scopes (GW-07)",
+    edits: [
+      {
+        file: "packages/broker/src/broker.ts",
+        find: "        const missingScopes = scopes.filter((scope) => !granted.includes(scope));",
+        replace: "        const missingScopes = scopes.filter(() => false);",
+      },
+    ],
+    suite: "unit",
+    killedBy: "blocks run start when the stored grant lacks a scope required by the profile",
+  },
+  {
+    name: "broker: keeps serving cached tokens after a connection's grant is replaced (GW-08)",
+    edits: [
+      {
+        file: "packages/broker/src/upstream.ts",
+        find: "      const dropped = invalidate(connection);\n      // The write takes",
+        replace: "      const dropped: Issuance[] = [];\n      // The write takes",
+      },
+    ],
+    suite: "unit",
+    killedBy: "revalidates cached scope after a connection is replaced with a narrower grant",
+  },
+  {
+    name: "broker: caches a token whose grant was replaced while it was being fetched (GW-08)",
+    edits: [
+      {
+        file: "packages/broker/src/upstream.ts",
+        find: '    if (!current()) return refuse("unavailable", "connection changed during refresh");\n',
+        replace: "",
+      },
+    ],
+    suite: "unit",
+    killedBy:
+      "discards a refresh that was in flight when the grant changed, and keeps the new grant",
+  },
+  {
+    // Two layers stop a queued request of an ended run: it is cancelled when
+    // the run ends, and it checks again when its turn comes. Either alone is enough.
+    name: "broker: a queued request still refreshes after its run ended (GW-09, both layers)",
+    edits: [
+      {
+        file: "packages/broker/src/upstream.ts",
+        find: '          giveUp(queue, waiter, { code: "run_ended", detail: "run ended" });',
+        replace: "",
+      },
+      {
+        file: "packages/broker/src/upstream.ts",
+        find: '        if (endedRuns.has(request.runId)) return fail("run_ended", "run ended");\n        // Another caller',
+        replace: "        // Another caller",
+      },
+    ],
+    suite: "unit",
+    killedBy: "discards an ended run's queued refresh before spending another provider call",
+  },
+  {
+    name: "broker: lets a request wait for its connection without limit (GW-09)",
+    edits: [
+      {
+        file: "packages/broker/src/upstream.ts",
+        find: "        maxQueueWaitMs,\n      );",
+        replace: "        2 ** 30,\n      );",
+      },
+    ],
+    suite: "unit",
+    killedBy: "refuses a request whose turn does not come in time, and never sends it",
+  },
+  {
+    name: "model proxy: reserves budget for a revoked run (MP-01)",
+    edits: [
+      {
+        file: "packages/model-proxy/src/registry.ts",
+        find: '    if (s.revoked) return { ok: false, code: "revoked", reason: "run revoked" };\n',
+        replace: "",
+      },
+    ],
+    suite: "unit",
+    killedBy: "checks run liveness at budget reservation before dispatch",
+  },
+  {
+    name: "model proxy: claims a run only after hashing its token (MP-02)",
+    edits: [
+      {
+        file: "packages/model-proxy/src/registry.ts",
+        find: "    this.#byRun.set(grant.runId, { state });\n    const bytes =",
+        replace: "    const bytes =",
+      },
+      {
+        file: "packages/model-proxy/src/registry.ts",
+        find: "    this.#byHash.set(hash, state);\n    return token;",
+        replace:
+          "    this.#byRun.set(grant.runId, { state });\n    this.#byHash.set(hash, state);\n    return token;",
+      },
+    ],
+    suite: "unit",
+    killedBy: "issues at most one model credential across concurrent coordinator retries",
+  },
+  {
+    name: "model proxy: charges nothing when a successful answer reports no usage (MP-03)",
+    edits: [
+      {
+        file: "packages/model-proxy/src/proxy.ts",
+        find: "  if (!billed || (reported !== undefined && final && totalTokens(reported) > 0)) {",
+        replace: "  if (billed || !billed) {",
+      },
+    ],
+    suite: "unit",
+    killedBy: "accounts for billable output when a successful response omits usage",
+  },
 ];
 
+// Compose runs the gateways as the invoking user (see docker-compose.yaml).
+const ENV = {
+  ...process.env,
+  SF_UID: process.env.SF_UID ?? String(process.getuid?.() ?? 1000),
+  SF_GID: process.env.SF_GID ?? String(process.getgid?.() ?? 1000),
+};
+
 function run(command: string, args: readonly string[], cwd: string) {
-  const result = spawnSync(command, args, { cwd, encoding: "utf8", env: process.env });
+  const result = spawnSync(command, args, {
+    cwd,
+    encoding: "utf8",
+    env: ENV,
+    maxBuffer: 64 * 1024 * 1024,
+  });
   return { status: result.status ?? 1, output: `${result.stdout}\n${result.stderr}` };
 }
+
+const COMPOSE = [
+  "compose",
+  "-f",
+  "docker-compose.yaml",
+  "-f",
+  "negative-controls/docker-compose.yaml",
+];
 
 async function waitForStack(): Promise<void> {
   for (let attempt = 0; attempt < 120; attempt++) {
     try {
-      const [gateway, broker, tracker, wiki] = await Promise.all([
+      const [gateway, negative, broker, tracker, wiki] = await Promise.all([
         fetch("http://127.0.0.1:59000/mcp", { method: "POST" }),
+        fetch("http://127.0.0.1:59002/no-rules/mcp", { method: "POST" }),
         fetch("http://127.0.0.1:59020/healthz"),
         fetch("http://127.0.0.1:59040/healthz"),
         fetch("http://127.0.0.1:59041/healthz"),
       ]);
       // The broker reports healthy before it has stored its connections; give it a moment.
-      if (gateway.status === 401 && broker.ok && tracker.ok && wiki.ok) {
+      if (gateway.status === 401 && negative.status === 401 && broker.ok && tracker.ok && wiki.ok) {
         await new Promise((resolve) => setTimeout(resolve, 1500));
         return;
       }
@@ -307,17 +557,30 @@ async function waitForStack(): Promise<void> {
   throw new Error("stack did not come back up");
 }
 
-async function restart(containers: readonly string[]): Promise<void> {
-  if (containers.length === 0) return;
-  const result = run("docker", ["restart", ...containers], SPIKE);
-  if (result.status !== 0) throw new Error(`docker restart failed: ${result.output}`);
+/** Makes the running stack match the files on disk: restarts containers, recreates services. */
+async function reload(mutation: Mutation): Promise<void> {
+  const restart = mutation.restart ?? [];
+  const recreate = mutation.recreate ?? [];
+  if (restart.length === 0 && recreate.length === 0) return;
+  if (restart.length > 0) {
+    const result = run("docker", ["restart", ...restart], SPIKE);
+    if (result.status !== 0) throw new Error(`docker restart failed: ${result.output}`);
+  }
+  if (recreate.length > 0) {
+    const result = run(
+      "docker",
+      [...COMPOSE, "up", "-d", "--force-recreate", "--no-deps", ...recreate],
+      SPIKE,
+    );
+    if (result.status !== 0) throw new Error(`docker compose up failed: ${result.output}`);
+  }
   await waitForStack();
 }
 
 function test(suite: Mutation["suite"]) {
   return suite === "unit"
-    ? run("bun", ["test", "packages/broker"], REPO)
-    : run("bun", ["test", "./test"], SPIKE);
+    ? run("bun", ["test", "packages/broker", "packages/model-proxy"], REPO)
+    : run("bun", ["test", "./test", "./negative-controls"], SPIKE);
 }
 
 function apply(edit: Edit, source: string, mutation: string): string {
@@ -343,11 +606,11 @@ for (const mutation of MUTATIONS) {
   let outcome: ReturnType<typeof test>;
   try {
     for (const [path, contents] of mutated) writeFileSync(path, contents);
-    await restart(mutation.restart ?? []);
+    await reload(mutation);
     outcome = test(mutation.suite);
   } finally {
     for (const [path, contents] of originals) writeFileSync(path, contents);
-    await restart(mutation.restart ?? []);
+    await reload(mutation);
   }
   // Bun prints each failure where it happens and again in its summary.
   const failures = [

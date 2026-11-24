@@ -2,7 +2,7 @@ import { errors, type JWTPayload, jwtVerify, SignJWT } from "jose";
 import type { ReplayCache } from "./client-auth.ts";
 import { type KeyResolver, SIGNING_ALG, type SigningKey } from "./keys.ts";
 import { err, ok, type Result } from "./result.ts";
-import { isAbsoluteUri } from "./run-token.ts";
+import { type AllowedServer, isAbsoluteUri, isScopeToken } from "./run-token.ts";
 
 /**
  * Run lifecycle commands from the coordinator to the broker.
@@ -23,11 +23,32 @@ export type AdminCommand =
         readonly exp: number;
         /** The subject whose connections the run uses: `bot:<team>`. */
         readonly actor: string;
-        /** Upstream resources the run needs. Checked before the run starts (preflight). */
-        readonly resources: readonly string[];
+        /**
+         * The upstream connections the run needs, each with the scopes its
+         * profile uses there. Checked against the stored grants before the run
+         * starts (preflight).
+         */
+        readonly resources: readonly RequiredConnection[];
       };
     }
   | { readonly cmd: "run.end"; readonly run: { readonly id: string } };
+
+/** One upstream server a run needs, and the scopes it needs there. */
+export interface RequiredConnection {
+  /** The upstream MCP server's canonical URI. */
+  readonly resource: string;
+  readonly scopes: readonly string[];
+}
+
+/** What a run token's `allowed` claim needs connected: the `resources` of its `run.start`. */
+export function requiredConnections(
+  allowed: Readonly<Record<string, AllowedServer>>,
+): RequiredConnection[] {
+  return Object.values(allowed).map((server) => ({
+    resource: server.resource,
+    scopes: [...server.scopes],
+  }));
+}
 
 export const ADMIN_COMMAND_TYP = "broker-admin+jwt";
 const MAX_COMMAND_LIFETIME_SECONDS = 120;
@@ -110,6 +131,14 @@ function parseCommand(payload: JWTPayload): AdminCommand | undefined {
   if (typeof jti !== "string" || jti === "") return undefined;
   if (typeof exp !== "number" || !Number.isSafeInteger(exp)) return undefined;
   if (typeof actor !== "string" || actor === "") return undefined;
-  if (!Array.isArray(resources) || !resources.every(isAbsoluteUri)) return undefined;
-  return { cmd: "run.start", run: { id: fields.id, jti, exp, actor, resources } };
+  if (!Array.isArray(resources)) return undefined;
+  const required: RequiredConnection[] = [];
+  for (const entry of resources) {
+    if (typeof entry !== "object" || entry === null) return undefined;
+    const { resource, scopes } = entry as Record<string, unknown>;
+    if (!isAbsoluteUri(resource)) return undefined;
+    if (!Array.isArray(scopes) || !scopes.every(isScopeToken)) return undefined;
+    required.push({ resource, scopes });
+  }
+  return { cmd: "run.start", run: { id: fields.id, jti, exp, actor, resources: required } };
 }

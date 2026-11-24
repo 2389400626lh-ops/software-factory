@@ -1,0 +1,40 @@
+# NEGATIVE CONTROLS: an opt-in overlay on ../docker-compose.yaml. Test runs only.
+#
+#   docker compose -f docker-compose.yaml -f negative-controls/docker-compose.yaml up -d
+#
+# (run.sh does this after the default stack has passed its own tests.)
+# Paths are relative to spikes/gateway, the directory of the first file.
+#
+# It adds a second gateway container whose routes are wrong on purpose, and
+# tells the broker about that container's client identity. Neither exists in
+# the default stack. The identity has its own key and its own run-token
+# audience, so nothing minted for the agent gateway works here.
+name: sf-p0-08
+
+services:
+  broker:
+    environment:
+      NEGATIVE_CONTROL_GATEWAY_JWKS_FILE: /run/sf/gateway-negative-client.jwks.json
+    volumes:
+      # Public key only.
+      - ./.run/keys/gateway-negative-client.jwks.json:/run/sf/gateway-negative-client.jwks.json:ro
+
+  gateway-negative:
+    image: cr.agentgateway.dev/agentgateway:v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b
+    container_name: sf-p0-08-gateway-negative
+    command: ["-f", "/etc/agentgateway/config.yaml"]
+    user: "${SF_UID:-65532}:${SF_GID:-65532}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    env_file: ./.run/keys/gateway-negative.env
+    volumes:
+      - ./negative-controls/gateway-config.yaml:/etc/agentgateway/config.yaml:ro
+      - ./.run/keys/gateway-negative-client.pem:/run/sf/gateway-negative-client.pem:ro
+    depends_on:
+      broker: { condition: service_healthy }
+      upstream-tracker: { condition: service_healthy }
+      upstream-wiki: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:59002:59002"
+    restart: "no"

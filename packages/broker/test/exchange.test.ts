@@ -73,6 +73,7 @@ describe("token exchange: the allowed path", () => {
         audience,
         keys: upstreamKeys(),
         now: world.now(),
+        isActive: world.as.isActive,
       });
 
     expect((await check(forTracker, TRACKER)).ok).toBe(true);
@@ -93,7 +94,11 @@ describe("token exchange: the allowed path", () => {
     const short = await world.startRun({ ttlSeconds: 40 });
     expect((await world.exchange(short.token)).body.expires_in).toBe(40);
 
-    const capped = await createWorld({ accessTokenTtlSeconds: 3600, maxTokenTtlSeconds: 90 });
+    const capped = await createWorld({
+      accessTokenTtlSeconds: 3600,
+      maxAccessTokenTtlSeconds: 3600,
+      maxTokenTtlSeconds: 90,
+    });
     const run = await capped.startRun({ ttlSeconds: 3600 });
     expect((await capped.exchange(run.token)).body.expires_in).toBe(90);
   });
@@ -328,10 +333,19 @@ describe("token exchange: what a run may reach", () => {
   });
 
   it("refuses a scope the run claims but the connection never had", async () => {
-    const run = await world.startRun({
+    const run = await world.mint({
       allowed: { wiki: { resource: WIKI, tools: ["x"], scopes: ["pages:write"] } },
     });
+    // Registered directly: preflight would have refused to start this run.
+    await world.broker.startRun({
+      id: run.claims.run_id,
+      jti: run.claims.jti,
+      exp: run.claims.exp,
+      actor: "bot:acme",
+      resources: [],
+    });
     expect((await world.exchange(run.token, WIKI)).body.error).toBe("invalid_scope");
+    expect(world.as.stats.issued).toEqual([]);
   });
 
   it("holds for any allowed set, target and scope request", async () => {

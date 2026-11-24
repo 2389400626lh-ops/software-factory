@@ -3,6 +3,7 @@
  * upstream servers' own audience checks, the broker's own client checks, and
  * the rule that no credential ever reaches the agent.
  */
+import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import {
   CLIENT_ASSERTION_TYPE,
@@ -17,6 +18,8 @@ import {
   GATEWAY_AUDIENCE,
   GATEWAY_CLIENT_ID,
   HOST,
+  NEGATIVE_GATEWAY_AUDIENCE,
+  NEGATIVE_GATEWAY_CLIENT_ID,
   PORTS,
   RUN_ISSUER,
   TRACKER_RESOURCE,
@@ -33,7 +36,6 @@ import {
   resetUpstreamAudits,
   rpc,
   TOKEN_SHAPED,
-  toolText,
   transcript,
   upstreamAudit,
 } from "./support.ts";
@@ -47,6 +49,7 @@ beforeEach(async () => {
 const ACCESS_TOKEN = "urn:ietf:params:oauth:token-type:access_token";
 
 describe("a token with the wrong audience is rejected upstream", () => {
+  // What a misconfigured gateway does to these checks is in ../negative-controls.
   it("a run token presented straight to an upstream server is refused", async () => {
     const run = await startRun(coordinator, { profile: "repo-admin" });
     const reply = await rpc(`${HOST.tracker}/mcp`, run.token, request("initialize", INITIALIZE));
@@ -60,71 +63,10 @@ describe("a token with the wrong audience is rejected upstream", () => {
     expect((await upstreamAudit("tracker")).methods).toEqual([]);
   });
 
-  it("a gateway that passes the run token through gets it refused upstream", async () => {
-    // Listener 59002 route /passthrough forwards the agent's token as is: the
-    // "token passthrough" the MCP authorization spec forbids.
-    const run = await startRun(coordinator, { profile: "repo-admin" });
-    const url = `${HOST.misconfigured}/passthrough/mcp`;
-    const init = await rpc(url, run.token, request("initialize", INITIALIZE));
-    expect(init.status).not.toBe(200);
-    expect(init.sessionId).toBeUndefined();
-
-    const tracker = await upstreamAudit("tracker");
-    expect(tracker.tokens.length).toBeGreaterThan(0);
-    for (const token of tracker.tokens) {
-      expect(token.accepted).toBe(false);
-      expect(token.aud).toBe(GATEWAY_AUDIENCE);
-    }
-    expect(tracker.methods).toEqual([]);
-    expect(tracker.calls).toEqual([]);
-  });
-
-  it("a gateway that sends one server's token to another gets it refused upstream", async () => {
-    // Listener 59002 route /wrong-audience sends the wiki a token exchanged for the tracker.
-    const run = await startRun(coordinator, { profile: "bugfix-small" });
-    const url = `${HOST.misconfigured}/wrong-audience/mcp`;
-    const init = await rpc(url, run.token, request("initialize", INITIALIZE));
-    expect(init.status).not.toBe(200);
-
-    const wiki = await upstreamAudit("wiki");
-    expect(wiki.tokens.length).toBeGreaterThan(0);
-    for (const token of wiki.tokens) {
-      // A real upstream token, validly signed and unexpired, for the wrong server.
-      expect(token.accepted).toBe(false);
-      expect(token.aud).toBe(TRACKER_RESOURCE);
-      expect(token.reason).toBe("bad aud");
-      expect(token.expiresIn).toBeGreaterThan(0);
-    }
-    expect(wiki.methods).toEqual([]);
-  });
-
   it("an upstream server refuses a request with no token at all", async () => {
     const reply = await rpc(`${HOST.wiki}/mcp`, undefined, request("tools/list"));
     expect(reply.status).toBe(401);
     expect((await upstreamAudit("wiki")).unauthenticated).toBe(1);
-  });
-});
-
-describe("a gateway with no authorization rules (documented failure mode)", () => {
-  it("lists every tool, and the token's scope is then the only thing left", async () => {
-    // agentgateway allows everything when a route has no mcpAuthorization rules.
-    // This test pins that behaviour down, so nobody assumes default-deny.
-    const run = await startRun(coordinator, { profile: "triage-readonly" });
-    const url = `${HOST.misconfigured}/no-rules/mcp`;
-    const session = await openSession(run.token, url);
-    expect(await listTools(run.token, session, url)).toEqual([
-      "tracker_comment_issue",
-      "tracker_delete_repo",
-      "tracker_read_issue",
-    ]);
-    // The broker still only gave this run `issues:read`, so the upstream server
-    // itself refuses the destructive call.
-    const reply = await callTool(run.token, session, "tracker_delete_repo", { repo: "web" }, url);
-    expect(toolText(reply)).toBeUndefined();
-    expect(reply.text).toContain("insufficient_scope");
-    expect((await upstreamAudit("tracker")).calls.map((call) => call.outcome)).toEqual([
-      "insufficient_scope",
-    ]);
   });
 });
 
@@ -239,7 +181,6 @@ describe("no credential reaches the agent", () => {
     await callTool(run.token, session, "tracker_read_issue", { id: "1" });
     await callTool(run.token, session, "wiki_search_pages", { query: "q" });
     await callTool(run.token, session, "tracker_delete_repo", { repo: "web" });
-    await rpc(`${HOST.misconfigured}/passthrough/mcp`, run.token, request("tools/list"));
     await rpc(HOST.gateway, undefined, request("tools/list"));
 
     expect(transcript.length).toBeGreaterThan(8);
@@ -254,18 +195,33 @@ describe("no credential reaches the agent", () => {
   });
 
   it("session ids are opaque", async () => {
-    const run = await startRun(coordinator, { profile: "triage-readonly" });
+    const run = await startRun(coordinator, { profile: "bugfix-small" });
     const session = await openSession(run.token);
     // Without SESSION_KEY agentgateway emits readable base64 JSON naming the targets.
     const decoded = Buffer.from(session, "base64").toString("latin1");
-    expect(decoded.includes("tracker")).toBe(false);
+    for (const readable of ["tracker", "wiki", "mcp", '"t"', run.claims.run_id]) {
+      expect(decoded.includes(readable)).toBe(false);
+    }
     expect(decoded.startsWith("{")).toBe(false);
+    expect(() => JSON.parse(decoded) as unknown).toThrow();
+    // Encrypted with a random nonce: the same run gets a different id each time.
+    expect(await openSession(run.token)).not.toBe(session);
   });
 });
 
-describe("the gateway config matches the spike's constants", () => {
-  it("names the same issuers, audiences, resources and ports", async () => {
-    const yaml = await readFile(new URL("../gateway/config.yaml", import.meta.url), "utf8");
+describe("the default deployment is exactly the agent-facing gateway", () => {
+  /** A config file without its comments, so a commented-out line never counts. */
+  async function source(path: string): Promise<string> {
+    const text = await readFile(new URL(path, import.meta.url), "utf8");
+    return text
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("#"))
+      .join("\n");
+  }
+  const count = (text: string, pattern: RegExp) => text.match(pattern)?.length ?? 0;
+
+  it("names the same issuers, audiences, resources and ports as the spike's constants", async () => {
+    const yaml = await source("../gateway/config.yaml");
     for (const expected of [
       `issuer: ${RUN_ISSUER}`,
       `- ${GATEWAY_AUDIENCE}`,
@@ -278,24 +234,93 @@ describe("the gateway config matches the spike's constants", () => {
       `assertionAudience: ${BROKER_ISSUER}`,
       `clientId: ${GATEWAY_CLIENT_ID}`,
       `port: ${PORTS.gateway}`,
-      `port: ${PORTS.misconfigured}`,
     ]) {
       expect(yaml.includes(expected)).toBe(true);
     }
     expect(UPSTREAM_AS_ISSUER.startsWith("http://upstream-as:")).toBe(true);
+  });
 
-    // The agent-facing listener must carry an allow rule, strict JWT auth, an
-    // uncached exchange and fail-closed fanout. Everything before the
-    // negative-test listener is the real config.
-    const real = yaml.slice(0, yaml.indexOf(`- port: ${PORTS.misconfigured}`));
-    expect(real).toMatch(/mcpAuthorization:\s+rules:\s+(#.*\s+)*- allow: /);
-    expect(real).toContain("mode: strict");
-    expect(real).toContain("failureMode: failClosed");
-    expect(real).not.toContain("passthrough");
-    expect(real).not.toContain("failOpen");
-    expect(real.match(/maxEntries: 0/g)?.length).toBe(2);
-    expect(real.match(/condition: /g)?.length).toBe(2);
-    // The access log must not print query strings (a token could be in one).
-    expect(real).toMatch(/remove:\s+- http\.path\s+add:\s+http\.path: request\.path\b/);
+  it("has one port, one listener and one route, with every control on and nothing else", async () => {
+    // The whole file is checked, not a slice of it: anything added to the
+    // default gateway config has to be accounted for here.
+    const yaml = await source("../gateway/config.yaml");
+
+    // One bind, one listener, one route, two targets.
+    expect(count(yaml, /^\s*- port: /gm)).toBe(1);
+    expect(count(yaml, /^\s*listeners:/gm)).toBe(1);
+    expect(count(yaml, /^\s*protocol: /gm)).toBe(1);
+    expect(count(yaml, /^\s*routes:/gm)).toBe(1);
+    expect(count(yaml, /^\s*matches:/gm)).toBe(1);
+    expect(count(yaml, /^\s*backends:/gm)).toBe(1);
+    expect(yaml.match(/^\s*- name: .*$/gm)?.map((line) => line.trim())).toEqual([
+      "- name: agents",
+      "- name: mcp",
+      "- name: tracker",
+      "- name: wiki",
+    ]);
+    expect(yaml).toContain("exact: /mcp");
+
+    // The route: strict JWT auth for this gateway's audience only, and one allow rule.
+    expect(count(yaml, /jwtAuth:/g)).toBe(1);
+    expect(count(yaml, /mode: strict/g)).toBe(1);
+    expect(count(yaml, /^\s*audiences:\n\s*- .*\n(?!\s*- )/gm)).toBe(1);
+    expect(yaml).toContain("requiredClaims: [exp, nbf, aud, iss, sub]");
+    expect(count(yaml, /mcpAuthorization:/g)).toBe(1);
+    expect(yaml.match(/^\s*- (allow|deny): .*$/gm)?.map((line) => line.trim())).toEqual([
+      '- allow: "mcp.tool.target in jwt.allowed && mcp.tool.name in jwt.allowed[mcp.tool.target].tools"',
+    ]);
+
+    // Every target: its own condition, an uncached exchange at the broker, fail closed.
+    expect(count(yaml, /failureMode: failClosed/g)).toBe(1);
+    expect(count(yaml, /prefixMode: always/g)).toBe(1);
+    expect(count(yaml, /condition: /g)).toBe(2);
+    expect(count(yaml, /backendAuth:/g)).toBe(2);
+    expect(count(yaml, /oauthTokenExchange:/g)).toBe(2);
+    expect(count(yaml, /maxEntries: /g)).toBe(2);
+    expect(count(yaml, /maxEntries: 0\b/g)).toBe(2);
+    expect(count(yaml, /method: privateKeyJwt/g)).toBe(2);
+
+    // Nothing that weakens it, and no YAML aliases that could carry such a thing in.
+    expect(yaml).not.toContain("passthrough");
+    expect(yaml).not.toContain("failOpen");
+    expect(yaml).not.toMatch(/[&*][A-Za-z][\w-]*\s*$/m);
+    expect(yaml).not.toContain(String(PORTS.misconfigured));
+    expect(yaml).not.toContain(NEGATIVE_GATEWAY_CLIENT_ID);
+    expect(yaml).not.toContain(NEGATIVE_GATEWAY_AUDIENCE);
+
+    // The admin and stats listeners are off, and the access log has no query strings.
+    expect(yaml).toContain('adminAddr: "off"');
+    expect(yaml).toContain('statsAddr: "off"');
+    expect(yaml).toMatch(/remove:\s+- http\.path\s+add:\s+http\.path: request\.path\b/);
+  });
+
+  it("starts no negative control, publishes loopback ports only, and keys the gateway's sessions", async () => {
+    const compose = await source("../docker-compose.yaml");
+    expect(compose).not.toContain(String(PORTS.misconfigured));
+    expect(compose).not.toMatch(/negative/i);
+    expect(compose).not.toContain("NEGATIVE_CONTROL_GATEWAY_JWKS_FILE");
+    const published = compose.match(/"[\d.:]*\d+:\d+"/g) ?? [];
+    expect(published.length).toBe(6);
+    for (const port of published) expect(port.startsWith('"127.0.0.1:')).toBe(true);
+    // SESSION_KEY comes from a file generated at runtime; the config is mounted read-only.
+    expect(compose).toContain("env_file: ./.run/keys/gateway.env");
+    expect(compose).toContain("./gateway/config.yaml:/etc/agentgateway/config.yaml:ro");
+    // One gateway image in the default stack.
+    expect(count(compose, /image: cr\.agentgateway\.dev\//g)).toBe(1);
+  });
+
+  it("nothing answers on the negative-control port unless that overlay is on", async () => {
+    const overlay = spawnSync(
+      "docker",
+      ["ps", "-q", "--filter", "name=^sf-p0-08-gateway-negative$"],
+      { encoding: "utf8" },
+    );
+    expect(overlay.status).toBe(0);
+    const reachable = await fetch(`${HOST.misconfigured}/no-rules/mcp`, { method: "POST" }).then(
+      () => true,
+      () => false,
+    );
+    // Open exactly when the opt-in container runs: the default stack never listens here.
+    expect(reachable).toBe(overlay.stdout.trim() !== "");
   });
 });

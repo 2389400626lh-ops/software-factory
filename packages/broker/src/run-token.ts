@@ -225,6 +225,11 @@ function isStringArray(value: unknown, pattern: RegExp): value is string[] {
   );
 }
 
+/** RFC 6749 §3.3: one scope token. */
+export function isScopeToken(value: unknown): value is string {
+  return typeof value === "string" && SCOPE_TOKEN.test(value);
+}
+
 /** RFC 8707 §2: an absolute URI with no fragment. */
 export function isAbsoluteUri(value: unknown): value is string {
   if (typeof value !== "string" || value.includes("#")) return false;

@@ -53,7 +53,8 @@ export interface AuditEvent {
     | "run.start_refused"
     | "run.ended"
     | "admin.denied"
-    | "connection.stored";
+    | "connection.stored"
+    | "connection.removed";
   readonly client_id?: string;
   readonly run_id?: string;
   readonly actor?: string;
@@ -147,13 +148,16 @@ export async function exchangeToken(
     scopes,
   });
   if (!token.ok) {
-    const { code } = token.error;
+    // `detail` is the token source's own wording, never text from the provider.
+    const { code, detail } = token.error;
     const mapped =
       code === "needs_connection" || code === "grant_rejected"
         ? oauthError("invalid_target", `upstream ${code}`)
         : code === "scope_rejected"
           ? oauthError("invalid_scope", `upstream ${code}`)
-          : oauthError("temporarily_unavailable", `upstream ${code}: ${token.error.detail}`);
+          : code === "run_ended"
+            ? oauthError("invalid_grant", "run ended during exchange")
+            : oauthError("temporarily_unavailable", `upstream ${code}: ${detail}`);
     return deny(ctx, mapped, run);
   }
 

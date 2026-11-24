@@ -11,7 +11,8 @@ import { jsonResponse, oauthError, oauthErrorResponse, parseScope, single } from
  * - the `refresh_token` grant with RFC 8707 `resource` binding and scope narrowing
  * - refresh-token rotation with reuse detection (a reused token revokes the grant)
  * - `private_key_jwt` client authentication
- * - RFC 7009 revocation and RFC 7662 introspection
+ * - RFC 7009 revocation, and RFC 7662 introspection for the broker and for
+ *   registered resource servers (each sees only tokens issued for itself)
  * - JWT access tokens (RFC 9068) whose `aud` is the one resource they are for
  *
  * The interactive consent flow (authorization code + PKCE) is replaced by
@@ -42,14 +43,23 @@ export interface SimulatedAuthorizationServerStats {
   maxConcurrentRefreshes: number;
   reuseDetected: number;
   revocations: number;
+  introspections: number;
   /** One entry per access token issued. Never the token itself. */
   readonly issued: { subject: string; resource: string; scope: string; exp: number }[];
+}
+
+/** A resource server allowed to introspect the tokens issued for it, and only those. */
+export interface SimulatedResourceServer extends ClientRecord {
+  /** Its canonical URI: the `aud` of the tokens it may ask about. */
+  readonly resource: string;
 }
 
 export interface SimulatedAuthorizationServerOptions {
   readonly issuer: string;
   /** Confidential clients allowed to use this server (the broker). */
   readonly clients: readonly ClientRecord[];
+  /** Resource servers allowed to call the introspection endpoint. */
+  readonly resourceServers?: readonly SimulatedResourceServer[];
   readonly accessTokenTtlSeconds?: number;
   /** Epoch seconds. Defaults to the wall clock. */
   readonly now?: () => number;
@@ -76,15 +86,22 @@ export async function createSimulatedAuthorizationServer(
   const now = options.now ?? (() => Math.floor(Date.now() / 1000));
   const ttl = options.accessTokenTtlSeconds ?? 120;
   const clients = new Map(options.clients.map((client) => [client.clientId, client]));
+  const resourceServers = new Map(
+    (options.resourceServers ?? []).map((server) => [server.clientId, server]),
+  );
+  for (const id of resourceServers.keys()) {
+    if (clients.has(id)) throw new TypeError(`client id ${id} is registered twice`);
+  }
   const replay = createReplayCache();
   const grantsByToken = new Map<string, GrantState>();
-  /** jti -> exp of live access tokens; revoked ones are removed. */
-  const liveAccessTokens = new Map<string, number>();
+  /** jti -> live access token; revoked ones are removed. */
+  const liveAccessTokens = new Map<string, { exp: number; aud: string }>();
   const stats: SimulatedAuthorizationServerStats = {
     refreshCalls: 0,
     maxConcurrentRefreshes: 0,
     reuseDetected: 0,
     revocations: 0,
+    introspections: 0,
     issued: [],
   };
   let inFlight = 0;
@@ -94,9 +111,12 @@ export async function createSimulatedAuthorizationServer(
     return `${prefix}_${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
   }
 
-  function authenticate(form: URLSearchParams) {
+  function authenticate(
+    form: URLSearchParams,
+    registry: ReadonlyMap<string, ClientRecord> = clients,
+  ) {
     return authenticateClient(form, {
-      clients,
+      clients: registry,
       audiences: [options.issuer, `${options.issuer}/token`],
       replay,
       now: now(),
@@ -157,7 +177,7 @@ export async function createSimulatedAuthorizationServer(
         .setIssuedAt(issuedAt)
         .setExpirationTime(exp)
         .sign(key.privateKey);
-      liveAccessTokens.set(jti, exp);
+      liveAccessTokens.set(jti, { exp, aud: grant.resource });
       stats.issued.push({ subject: grant.subject, resource: grant.resource, scope, exp });
       return jsonResponse(200, {
         access_token: accessToken,
@@ -183,10 +203,14 @@ export async function createSimulatedAuthorizationServer(
     }
   }
 
-  function isActive(accessToken: string): boolean {
+  function liveToken(accessToken: string): { exp: number; aud: string } | undefined {
     const jti = jtiOf(accessToken);
-    const exp = jti === undefined ? undefined : liveAccessTokens.get(jti);
-    return exp !== undefined && exp > now();
+    const live = jti === undefined ? undefined : liveAccessTokens.get(jti);
+    return live !== undefined && live.exp > now() ? live : undefined;
+  }
+
+  function isActive(accessToken: string): boolean {
+    return liveToken(accessToken) !== undefined;
   }
 
   async function revoke(form: URLSearchParams): Promise<Response> {
@@ -205,9 +229,14 @@ export async function createSimulatedAuthorizationServer(
   }
 
   async function introspect(form: URLSearchParams): Promise<Response> {
-    const client = await authenticate(form);
+    const client = await authenticate(form, new Map([...clients, ...resourceServers]));
     if (!client.ok) return oauthErrorResponse(client.error);
-    return jsonResponse(200, { active: isActive(form.get("token") ?? "") });
+    stats.introspections += 1;
+    const live = liveToken(form.get("token") ?? "");
+    // RFC 7662 §4: a resource server learns nothing about tokens meant for others.
+    const asking = resourceServers.get(client.value.clientId);
+    const visible = live !== undefined && (asking === undefined || asking.resource === live.aud);
+    return jsonResponse(200, { active: visible });
   }
 
   function issueGrant(input: SimulatedGrantInput): string {

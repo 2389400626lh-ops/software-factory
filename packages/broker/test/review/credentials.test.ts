@@ -1,10 +1,15 @@
 import { expect, it } from "vitest";
-import { createUpstreamTokenSource, keyResolver, secret } from "../../src/index.ts";
+import {
+  createUpstreamTokenSource,
+  keyResolver,
+  requiredConnections,
+  secret,
+} from "../../src/index.ts";
 import { verifyUpstreamAccessToken } from "../../src/testing/index.ts";
 import { BOT, BROKER_CLIENT, createWorld, TRACKER, UPSTREAM_AS } from "../support.ts";
 
 // REVIEW P0-14b: GW-02
-it.skip("consults current authorization state when validating an active upstream credential", async () => {
+it("consults current authorization state when validating an active upstream credential", async () => {
   const world = await createWorld();
   const run = await world.startRun();
   const issued = await world.exchange(run.token);
@@ -26,7 +31,7 @@ it.skip("consults current authorization state when validating an active upstream
 });
 
 // REVIEW P0-14b: GW-03
-it.skip("accounts for every live issuance across an early refresh and run teardown", async () => {
+it("accounts for every live issuance across an early refresh and run teardown", async () => {
   const world = await createWorld({ accessTokenTtlSeconds: 60 });
   const run = await world.startRun();
   expect((await world.exchange(run.token)).status).toBe(200);
@@ -38,7 +43,7 @@ it.skip("accounts for every live issuance across an early refresh and run teardo
 });
 
 // REVIEW P0-14b: GW-04
-it.skip("finishes outstanding revocations when teardown is retried after recovery", async () => {
+it("finishes outstanding revocations when teardown is retried after recovery", async () => {
   const world = await createWorld();
   const run = await world.startRun();
   expect((await world.exchange(run.token)).status).toBe(200);
@@ -50,7 +55,7 @@ it.skip("finishes outstanding revocations when teardown is retried after recover
 });
 
 // REVIEW P0-14b: GW-05
-it.skip("rejects a token response with a present but incorrectly typed scope", async () => {
+it("rejects a token response with a present but incorrectly typed scope", async () => {
   const world = await createWorld();
   world.setUpstreamTokenResponse({
     scope: [],
@@ -63,7 +68,7 @@ it.skip("rejects a token response with a present but incorrectly typed scope", a
 });
 
 // REVIEW P0-14b: GW-06
-it.skip("keeps provider diagnostic strings out of error details passed to the audit sink", async () => {
+it("keeps provider diagnostic strings out of error details passed to the audit sink", async () => {
   const world = await createWorld();
   const marker = "provider-diagnostic-marker";
   const source = createUpstreamTokenSource({
@@ -89,7 +94,9 @@ it.skip("keeps provider diagnostic strings out of error details passed to the au
 });
 
 // REVIEW P0-14b: GW-07
-it.skip("blocks run start when the stored grant lacks a scope required by the profile", async () => {
+// Adapted for the fix: `run.start` now carries the scopes the profile needs on
+// each resource (the review said this assertion would need the new input).
+it("blocks run start when the stored grant lacks a scope required by the profile", async () => {
   const world = await createWorld({
     connections: [{ subject: BOT, resource: TRACKER, scopes: [] }],
   });
@@ -99,13 +106,13 @@ it.skip("blocks run start when the stored grant lacks a scope required by the pr
     jti: run.claims.jti,
     exp: run.claims.exp,
     actor: BOT,
-    resources: [TRACKER],
+    resources: requiredConnections(run.claims.allowed),
   });
   expect(start.status).toBe("needs_connection");
 });
 
 // REVIEW P0-14b: GW-08
-it.skip("revalidates cached scope after a connection is replaced with a narrower grant", async () => {
+it("revalidates cached scope after a connection is replaced with a narrower grant", async () => {
   const world = await createWorld();
   const run = await world.startRun();
   expect((await world.exchange(run.token)).status).toBe(200);
@@ -124,7 +131,7 @@ it.skip("revalidates cached scope after a connection is replaced with a narrower
 });
 
 // REVIEW P0-14b: GW-09
-it.skip("discards an ended run's queued refresh before spending another provider call", async () => {
+it("discards an ended run's queued refresh before spending another provider call", async () => {
   const world = await createWorld();
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();

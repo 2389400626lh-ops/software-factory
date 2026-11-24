@@ -12,6 +12,7 @@ import {
   type MintRunTokenInput,
   mintRunToken,
   publicJwks,
+  requiredConnections,
   type SigningKey,
   secret,
   signAdminCommand,
@@ -54,7 +55,7 @@ export interface World {
   /** Makes the upstream authorization server unreachable (or reachable again). */
   setUpstreamDown(down: boolean): void;
   /** Replaces the upstream token response, to simulate a misbehaving server. */
-  setUpstreamTokenResponse(body: Record<string, unknown> | undefined): void;
+  setUpstreamTokenResponse(body: Record<string, unknown> | undefined, status?: number): void;
   mint(overrides?: Partial<MintRunTokenInput>): Promise<MintedRunToken>;
   /** Mints a token and registers its run with the broker. */
   startRun(overrides?: Partial<MintRunTokenInput>): Promise<MintedRunToken>;
@@ -77,6 +78,8 @@ export interface WorldOptions {
   readonly accessTokenTtlSeconds?: number;
   readonly refreshDelayMs?: number;
   readonly maxTokenTtlSeconds?: number;
+  /** The longest upstream token lifetime the broker accepts. Defaults to the broker's 300 s. */
+  readonly maxAccessTokenTtlSeconds?: number;
   /** Connections to make up front. Defaults to the bot on both upstream servers. */
   readonly connections?: readonly { subject: string; resource: string; scopes: string[] }[];
 }
@@ -101,6 +104,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
 
   let upstreamDown = false;
   let cannedTokenResponse: Record<string, unknown> | undefined;
+  let cannedTokenStatus = 200;
   const upstreamCalls: string[] = [];
   const upstreamFetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const request =
@@ -112,7 +116,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     if (upstreamDown) throw new TypeError("fetch failed");
     if (cannedTokenResponse !== undefined && request.url === `${UPSTREAM_AS}/token`) {
       return new Response(JSON.stringify(cannedTokenResponse), {
-        status: 200,
+        status: cannedTokenStatus,
         headers: { "content-type": "application/json" },
       });
     }
@@ -138,6 +142,9 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       tokenEndpoint: `${UPSTREAM_AS}/token`,
       revocationEndpoint: `${UPSTREAM_AS}/revoke`,
       clientId: BROKER_CLIENT,
+      ...(options.maxAccessTokenTtlSeconds === undefined
+        ? {}
+        : { maxAccessTokenTtlSeconds: options.maxAccessTokenTtlSeconds }),
     })),
     clientKey: keys.broker,
     vault,
@@ -176,8 +183,9 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     setUpstreamDown(down) {
       upstreamDown = down;
     },
-    setUpstreamTokenResponse(body) {
+    setUpstreamTokenResponse(body, status = 200) {
       cannedTokenResponse = body;
+      cannedTokenStatus = status;
     },
     mint(overrides = {}) {
       runCounter += 1;
@@ -201,7 +209,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
         jti: claims.jti,
         exp: claims.exp,
         actor: claims.act.sub,
-        resources: Object.values(claims.allowed).map((server) => server.resource),
+        resources: requiredConnections(claims.allowed),
       });
       if (result.status !== "registered") {
         throw new Error(`run did not start: ${JSON.stringify(result)}`);

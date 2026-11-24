@@ -15,6 +15,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   GATEWAY_AUDIENCE,
   HOST,
+  NEGATIVE_GATEWAY_AUDIENCE,
   RUN_ISSUER,
   TRACKER_RESOURCE,
   UPSTREAM_TOKEN_TTL_SECONDS,
@@ -23,13 +24,17 @@ import {
 import { endRun, loadCoordinatorKey, mintRun, PROFILES, startRun } from "../src/coordinator.ts";
 import {
   callTool,
+  containerLogs,
+  exchangeAsGateway,
   INITIALIZE,
   listTools,
+  loadGatewayClientKey,
   openSession,
   refused,
   request,
   resetUpstreamAudits,
   rpc,
+  TOKEN_SHAPED,
   tamper,
   toolText,
   upstreamAudit,
@@ -345,11 +350,43 @@ describe("the gateway accepts only a genuine run token meant for it", () => {
     expect((await upstreamAudit("tracker")).tokens).toEqual([]);
   });
 
+  it("a token put in a query string never reaches the gateway's access log", async () => {
+    // By default agentgateway logs the path with its query string. The config
+    // replaces that field; this reads the real log to see that it did.
+    const run = await startRun(coordinator);
+    const marker = `sf-probe-${crypto.randomUUID()}`;
+    const since = new Date(Date.now() - 1000);
+    const reply = await rpc(
+      `${HOST.gateway}?access_token=${run.token}&probe=${marker}`,
+      undefined,
+      request("initialize", INITIALIZE),
+    );
+    expect(reply.status).toBe(401);
+
+    // The request was logged (so the check below is not vacuous)...
+    const logged = (log: string) =>
+      log.split("\n").filter((line) => line.includes("http.status=401") && line.includes("/mcp"));
+    let log = "";
+    for (let attempt = 0; attempt < 40 && logged(log).length === 0; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      log = containerLogs("sf-p0-08-gateway", since);
+    }
+    expect(logged(log).length).toBeGreaterThan(0);
+    expect(log).toContain('http.path="/mcp"');
+    // ...without its query string, the token in it, or anything token-shaped.
+    expect(log.includes(marker)).toBe(false);
+    expect(log.includes("access_token")).toBe(false);
+    expect(log.includes(run.token)).toBe(false);
+    expect(TOKEN_SHAPED.test(log)).toBe(false);
+  });
+
   it("rejects a token with the wrong audience", async () => {
     // Minted by the real coordinator, for someone else.
     for (const audience of [
       TRACKER_RESOURCE,
       "http://other-gateway:59000/mcp",
+      // A token minted for the negative-control gateway is not one for this gateway.
+      NEGATIVE_GATEWAY_AUDIENCE,
       `${GATEWAY_AUDIENCE}/`,
       "http://gateway:59000",
     ]) {
@@ -471,5 +508,37 @@ describe("a run token is only good while its run is alive", () => {
     await expect(
       startRun(coordinator, { runId: run.claims.run_id, profile: "repo-admin" }),
     ).rejects.toThrow(/run_ended/);
+  });
+
+  it("an upstream token that outlives its run is refused by the upstream server itself", async () => {
+    // The one component that ever holds an upstream token is the gateway. Play
+    // a gateway that kept one: exchange with the gateway's own key, hold on to
+    // the result, and present it straight to the upstream server after the run.
+    const gatewayKey = await loadGatewayClientKey();
+    const run = await startRun(coordinator, { profile: "triage-readonly" });
+    const bystander = await startRun(coordinator, { profile: "triage-readonly" });
+    const kept = await exchangeAsGateway(gatewayKey, run.token, TRACKER_RESOURCE);
+    const theirs = await exchangeAsGateway(gatewayKey, bystander.token, TRACKER_RESOURCE);
+    expect(kept.status).toBe(200);
+    expect(theirs.status).toBe(200);
+    const direct = (token: unknown) =>
+      rpc(`${HOST.tracker}/mcp`, String(token), request("initialize", INITIALIZE));
+
+    expect((await direct(kept.body.access_token)).status).toBe(200);
+    const ended = await endRun(coordinator, run.claims.run_id);
+    expect(ended.body).toMatchObject({ status: "ended", revoked: 1, failed: 0, pending: 0 });
+    await resetUpstreamAudits();
+
+    // Validly signed, right audience, about two minutes of lifetime left: refused,
+    // because the upstream server asks the authorization server, not just the JWT.
+    const after = await direct(kept.body.access_token);
+    expect(after.status).toBe(401);
+    const [seen] = (await upstreamAudit("tracker")).tokens;
+    expect(seen).toMatchObject({ accepted: false, reason: "revoked", aud: TRACKER_RESOURCE });
+    expect(seen?.expiresIn).toBeGreaterThan(60);
+    expect((await upstreamAudit("tracker")).methods).toEqual([]);
+    // Another run's token is untouched.
+    expect((await direct(theirs.body.access_token)).status).toBe(200);
+    await endRun(coordinator, bystander.claims.run_id);
   });
 });

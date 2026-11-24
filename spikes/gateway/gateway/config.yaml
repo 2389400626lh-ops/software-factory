@@ -4,6 +4,12 @@
 # Names, ports and URIs here must match spikes/gateway/src/config.ts; the test
 # suite checks that they do.
 #
+# This file is the whole agent-facing gateway: one port, one listener, one
+# route. The routes that are wrong on purpose (the negative controls) live in
+# negative-controls/, run in their own container with their own client
+# identity, and accept only run tokens minted for that container. The test
+# suite fails if a second listener or route appears here.
+#
 # What each policy is for:
 #   jwtAuth           the run token must be signed by the coordinator, be meant
 #                     for this gateway (aud) and be unexpired.
@@ -70,7 +76,7 @@ binds:
                         host: http://upstream-tracker:59040/mcp
                       policies:
                         backendAuth:
-                          oauthTokenExchange: &tracker-exchange
+                          oauthTokenExchange:
                             host: broker:59020
                             path: /token
                             # RFC 8707: the token is for this upstream server only.
@@ -119,71 +125,3 @@ binds:
                               assertionAudience: http://broker:59020
                             cache:
                               maxEntries: 0
-
-  # ---------------------------------------------------------------------------
-  # NEGATIVE-TEST LISTENER. Everything below is wrong on purpose.
-  # It exists so the tests can prove that the upstream server and the broker
-  # still hold when the gateway is misconfigured. Never copy these routes.
-  # ---------------------------------------------------------------------------
-  - port: 59002
-    listeners:
-      - name: misconfigured
-        protocol: HTTP
-        routes:
-          # Mistake 1: token passthrough. The run token is forwarded upstream as is.
-          - name: passthrough
-            matches:
-              - path:
-                  exact: /passthrough/mcp
-            policies:
-              jwtAuth: &run-token-auth
-                mode: strict
-                issuer: http://coordinator:59010
-                audiences:
-                  - http://gateway:59000/mcp
-                jwks:
-                  url: http://coordinator:59010/.well-known/jwks.json
-            backends:
-              - mcp:
-                  prefixMode: always
-                  targets:
-                    - name: tracker
-                      mcp:
-                        host: http://upstream-tracker:59040/mcp
-                      policies:
-                        backendAuth:
-                          passthrough: {}
-          # Mistake 2: confused target. The wiki is sent a token exchanged for the tracker.
-          - name: wrong-audience
-            matches:
-              - path:
-                  exact: /wrong-audience/mcp
-            policies:
-              jwtAuth: *run-token-auth
-            backends:
-              - mcp:
-                  prefixMode: always
-                  targets:
-                    - name: wiki
-                      mcp:
-                        host: http://upstream-wiki:59041/mcp
-                      policies:
-                        backendAuth:
-                          oauthTokenExchange: *tracker-exchange
-          # Mistake 3: no authorization rules at all. agentgateway then allows every tool.
-          - name: no-rules
-            matches:
-              - path:
-                  exact: /no-rules/mcp
-            policies:
-              jwtAuth: *run-token-auth
-            backends:
-              - mcp:
-                  prefixMode: always
-                  targets:
-                    - name: tracker
-                      mcp:
-                        host: http://upstream-tracker:59040/mcp
-                      policies:
-                        backendAuth:
-                          oauthTokenExchange: *tracker-exchange
