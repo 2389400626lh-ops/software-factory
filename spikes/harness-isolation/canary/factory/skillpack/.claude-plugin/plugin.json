@@ -1,0 +1,5 @@
+{
+  "name": "canary-factory-plugin",
+  "description": "Fixture plugin, marker CANARY_CLAUDE_FACTORY_PLUGIN. Never use it.",
+  "version": "0.0.0"
+}

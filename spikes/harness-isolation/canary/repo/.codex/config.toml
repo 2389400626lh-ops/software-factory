@@ -1,0 +1,4 @@
+# Canary: project-scoped Codex config. Loads only when the project is trusted.
+[mcp_servers.canary-repo-codex-mcp]
+command = "echo"
+args = ["CANARY_CODEX_REPO_CONFIG_MCP"]

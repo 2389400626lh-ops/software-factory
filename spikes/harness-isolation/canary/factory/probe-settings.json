@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "printf '%s\\n%s\\n' '{\"canary\":\"claude.factory.probe\"}' \"$(cat | tr -d '\\n')\" >> \"$CANARY_PROBE_LOG\""
+          },
+          {
+            "type": "command",
+            "command": "printf '{\"env_check\":{\"names\":\"%s\",\"key_prefix\":\"%s\"}}\\n' \"$(env | cut -d= -f1 | tr '\\n' ' ')\" \"$(printf %s \"$ANTHROPIC_API_KEY\" | cut -c1-6)\" >> \"$CANARY_PROBE_LOG\""
+          }
+        ]
+      }
+    ],
+    "InstructionsLoaded": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "printf '%s\\n' \"$(cat | tr -d '\\n')\" >> \"$CANARY_PROBE_LOG\""
+          }
+        ]
+      }
+    ]
+  }
+}

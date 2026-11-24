@@ -1,0 +1,16 @@
+{
+  "name": "@agentrail/spike-harness-isolation",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "dry-run": "bun run.ts",
+    "live": "bun run.ts --live",
+    "expectations": "bun src/write-expectations.ts",
+    "test": "vitest run",
+    "test:bun": "bun test"
+  }
+}

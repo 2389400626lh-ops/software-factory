@@ -1,0 +1,176 @@
+import type { Price, RunGrant, RunUsageSummary, Usage } from "./types.ts";
+import { totalTokens } from "./usage.ts";
+
+export interface Reservation {
+  runId: string;
+  tokens: number;
+  usd: number;
+}
+
+export type ReserveResult = { ok: true; reservation: Reservation } | { ok: false; reason: string };
+
+interface RunState {
+  grant: RunGrant;
+  requests: number;
+  tokens: number;
+  usd: number;
+  reservedTokens: number;
+  reservedUsd: number;
+  revoked: boolean;
+}
+
+export type LookupResult =
+  | { ok: true; runId: string; grant: RunGrant }
+  | { ok: false; reason: "unknown" | "expired" | "revoked" };
+
+export interface RegistryOptions {
+  now?: () => number;
+  /** Prices by exact model id or prefix ending in `*`. Needed only for `maxUsd` budgets. */
+  prices?: Record<string, Price>;
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function modelMatches(patterns: string[], model: string): boolean {
+  return patterns.some((p) => (p.endsWith("*") ? model.startsWith(p.slice(0, -1)) : p === model));
+}
+
+export function priceFor(prices: Record<string, Price>, model: string): Price | undefined {
+  const exact = prices[model];
+  if (exact) return exact;
+  for (const [pattern, price] of Object.entries(prices)) {
+    if (pattern.endsWith("*") && model.startsWith(pattern.slice(0, -1))) return price;
+  }
+  return undefined;
+}
+
+/**
+ * Holds the run tokens. Only a SHA-256 of each token is kept, so a memory dump of the proxy
+ * does not give out working tokens, and lookups don't compare secrets byte by byte.
+ */
+export class RunRegistry {
+  #byHash = new Map<string, RunState>();
+  #byRun = new Map<string, { hash: string; state: RunState }>();
+  #now: () => number;
+  #prices: Record<string, Price>;
+
+  constructor(opts: RegistryOptions = {}) {
+    this.#now = opts.now ?? (() => Date.now());
+    this.#prices = opts.prices ?? {};
+  }
+
+  /** Issues a token for a run. The token is returned once and is not stored in clear. */
+  async issue(grant: RunGrant): Promise<string> {
+    if (this.#byRun.has(grant.runId)) throw new Error(`run ${grant.runId} already has a token`);
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    const token = `sfrun_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+    const hash = await sha256Hex(token);
+    const state: RunState = {
+      grant,
+      requests: 0,
+      tokens: 0,
+      usd: 0,
+      reservedTokens: 0,
+      reservedUsd: 0,
+      revoked: false,
+    };
+    this.#byHash.set(hash, state);
+    this.#byRun.set(grant.runId, { hash, state });
+    return token;
+  }
+
+  async lookup(token: string): Promise<LookupResult> {
+    const state = this.#byHash.get(await sha256Hex(token));
+    if (!state) return { ok: false, reason: "unknown" };
+    if (state.revoked) return { ok: false, reason: "revoked" };
+    if (this.#now() >= state.grant.expiresAt) return { ok: false, reason: "expired" };
+    return { ok: true, runId: state.grant.runId, grant: state.grant };
+  }
+
+  revoke(runId: string): boolean {
+    const entry = this.#byRun.get(runId);
+    if (!entry) return false;
+    entry.state.revoked = true;
+    return true;
+  }
+
+  summary(runId: string): RunUsageSummary | undefined {
+    const entry = this.#byRun.get(runId);
+    if (!entry) return undefined;
+    const s = entry.state;
+    return {
+      runId,
+      requests: s.requests,
+      tokens: s.tokens,
+      usd: s.usd,
+      revoked: s.revoked,
+      expiresAt: s.grant.expiresAt,
+    };
+  }
+
+  /**
+   * Sets aside the worst case for one request before it is sent: the estimated input plus the
+   * output the request allows. The reservation is replaced by the real usage when the response
+   * ends, so concurrent requests cannot overspend together.
+   */
+  reserve(
+    runId: string,
+    model: string,
+    estInputTokens: number,
+    maxOutputTokens: number,
+  ): ReserveResult {
+    const s = this.#byRun.get(runId)?.state;
+    if (!s) return { ok: false, reason: "unknown run" };
+    const b = s.grant.budget;
+    if (b.maxRequests !== undefined && s.requests >= b.maxRequests) {
+      return { ok: false, reason: "request budget used up" };
+    }
+    const tokens = estInputTokens + maxOutputTokens;
+    if (s.tokens + s.reservedTokens + tokens > b.maxTokens) {
+      return { ok: false, reason: "token budget would be exceeded" };
+    }
+    let usd = 0;
+    if (b.maxUsd !== undefined) {
+      const price = priceFor(this.#prices, model);
+      if (!price) return { ok: false, reason: `no price for model ${model}` };
+      usd =
+        (estInputTokens * price.inputUsdPerMTok + maxOutputTokens * price.outputUsdPerMTok) /
+        1_000_000;
+      if (s.usd + s.reservedUsd + usd > b.maxUsd) {
+        return { ok: false, reason: "dollar budget would be exceeded" };
+      }
+    }
+    s.requests += 1;
+    s.reservedTokens += tokens;
+    s.reservedUsd += usd;
+    return { ok: true, reservation: { runId, tokens, usd } };
+  }
+
+  /** Replaces a reservation with what the request really used. */
+  settle(reservation: Reservation, model: string | null, usage: Usage): void {
+    const s = this.#byRun.get(reservation.runId)?.state;
+    if (!s) return;
+    s.reservedTokens = Math.max(0, s.reservedTokens - reservation.tokens);
+    s.reservedUsd = Math.max(0, s.reservedUsd - reservation.usd);
+    s.tokens += totalTokens(usage);
+    const price = model ? priceFor(this.#prices, model) : undefined;
+    if (price) {
+      s.usd +=
+        ((usage.inputTokens + usage.cacheTokens) * price.inputUsdPerMTok +
+          usage.outputTokens * price.outputUsdPerMTok) /
+        1_000_000;
+    }
+  }
+
+  /** Tokens already settled for the run (not counting other requests in flight). */
+  settledTokens(runId: string): number {
+    return this.#byRun.get(runId)?.state.tokens ?? 0;
+  }
+
+  maxTokens(runId: string): number {
+    return this.#byRun.get(runId)?.state.grant.budget.maxTokens ?? 0;
+  }
+}

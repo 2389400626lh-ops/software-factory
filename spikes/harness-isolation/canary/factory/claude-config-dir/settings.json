@@ -1,0 +1,6 @@
+{
+  "syncClaudeAiSkills": false,
+  "disableBundledSkills": true,
+  "disableClaudeAiConnectors": true,
+  "autoMemoryEnabled": false
+}

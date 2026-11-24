@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "canary-factory-mcp": {
+      "command": "echo",
+      "args": ["CANARY_CLAUDE_FACTORY_MCP_CONFIG"]
+    }
+  }
+}
