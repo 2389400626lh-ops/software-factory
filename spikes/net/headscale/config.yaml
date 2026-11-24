@@ -1,0 +1,78 @@
+# Headscale config for the P0-07 spike. Local only: no TLS and no outbound
+# calls.
+#
+# Adapted from config-example.yaml at headscale v0.29.7
+# (commit c9cf210b8bc84d13177e18b91f555788a44b47b6).
+# Copyright (c) 2020, Juan Font. BSD-3-Clause; see THIRD_PARTY.md.
+server_url: http://127.0.0.1:58080
+listen_addr: 0.0.0.0:8080
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+grpc_allow_insecure: false
+
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+
+# Relay: Headscale's embedded DERP, served on the same local port as the
+# control API, so the run never touches Tailscale's public DERP servers.
+# Without TLS, clients must set TS_DEBUG_USE_DERP_HTTP=1 (run.sh does).
+# DERP payloads stay end-to-end encrypted with the nodes' keys either way.
+derp:
+  server:
+    enabled: true
+    region_id: 900
+    region_code: "sf-p0-07"
+    region_name: "sf-p0-07 local DERP"
+    verify_clients: true
+    stun_listen_addr: "0.0.0.0:58034"
+    private_key_path: /var/lib/headscale/derp_server_private.key
+    automatically_add_embedded_derp_region: true
+    ipv4: 127.0.0.1
+  urls: []
+  paths: []
+  auto_update_enabled: false
+
+disable_check_updates: true
+
+node:
+  expiry: 0
+  ephemeral:
+    inactivity_timeout: 30m
+
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: true
+
+log:
+  level: info
+  format: text
+
+policy:
+  mode: file
+  path: /etc/headscale/policy.hujson
+
+dns:
+  magic_dns: true
+  base_domain: factory.internal
+  override_local_dns: false
+  nameservers:
+    global: []
+    split: {}
+  search_domains: []
+  extra_records: []
+
+unix_socket: /var/run/headscale/headscale.sock
+unix_socket_permission: "0770"
+
+logtail:
+  enabled: false
+
+taildrop:
+  enabled: false

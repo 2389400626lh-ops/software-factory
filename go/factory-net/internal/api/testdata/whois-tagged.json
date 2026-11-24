@@ -1,0 +1,23 @@
+{
+  "kind": "tagged",
+  "node": {
+    "id": "nWorker2",
+    "name": "worker-2.factory.internal",
+    "hostName": "worker-2",
+    "tailscaleIPs": [
+      "100.64.0.3",
+      "fd7a:115c:a1e0::3"
+    ]
+  },
+  "user": null,
+  "tags": [
+    "tag:worker"
+  ],
+  "capMap": {
+    "agentrail.dev/cap/factory": [
+      {
+        "role": "worker"
+      }
+    ]
+  }
+}

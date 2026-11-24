@@ -13,7 +13,7 @@ An open-source, local-first software factory: agents do work, verification gates
 - TypeScript 7, strict. Code must be **runtime-neutral**: no `Bun.*` APIs and no `node:*` modules Bun lacks (such as `node:sqlite`) outside an adapter file that has a twin for the other runtime.
 - Only erasable TypeScript syntax (`erasableSyntaxOnly`): no `enum`, no `namespace`, no constructor parameter properties. Relative imports carry the `.ts` extension. This keeps the source runnable by Node's type stripping.
 - Workspace packages are named `@agentrail/<name>`, are `private`, and export their `src/index.ts` directly. There is no build step inside the workspace.
-- Go code lives under `go/` (Go 1.24+).
+- Go code lives under `go/`. Each module's `go.mod` sets its Go version (factory-net needs Go 1.27.4 because of tsnet); with Go 1.24+ installed, the toolchain downloads the right version automatically.
 - Tests run twice: under Vitest on Node (`bun run test`) and under Bun's own runner (`bun run test:bun`). Import from `vitest`, and use only what `bun test` also supports: `describe`, `it`, `expect`, `beforeEach`/`afterEach`, `vi.fn`, `vi.spyOn`. No `vi.mock` of modules; inject dependencies instead.
 
 ## Commands

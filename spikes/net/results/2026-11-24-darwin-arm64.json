@@ -1,0 +1,317 @@
+{
+  "main": {
+    "phase": "main",
+    "date": "2026-11-24T12:28:34.156Z",
+    "platform": "darwin/arm64",
+    "versions": {
+      "factoryNet": "spike",
+      "tailscale": "v1.104.7"
+    },
+    "latency": {
+      "alice->worker-1": {
+        "n": 50,
+        "p50Ms": 1.19,
+        "p95Ms": 2.11,
+        "maxMs": 3.34
+      },
+      "worker-2->worker-1": {
+        "n": 50,
+        "p50Ms": 0.87,
+        "p95Ms": 1.28,
+        "maxMs": 1.39
+      }
+    },
+    "paths": {
+      "worker-1": "direct",
+      "worker-2": "direct"
+    },
+    "status": {
+      "worker-1": {
+        "backendState": "Running",
+        "self": {
+          "dnsName": "worker-1.factory.internal",
+          "ips": ["100.64.0.2", "fd7a:115c:a1e0::2"],
+          "tags": ["tag:worker"]
+        },
+        "peers": [
+          {
+            "dnsName": "alice-laptop.factory.internal",
+            "connection": "direct",
+            "tags": [],
+            "user": "alice"
+          },
+          {
+            "dnsName": "worker-2.factory.internal",
+            "connection": "direct",
+            "tags": ["tag:worker"]
+          }
+        ],
+        "certDomains": [],
+        "exposed": [
+          {
+            "port": 80,
+            "target": "http://127.0.0.1:58010",
+            "tls": "none",
+            "url": "http://worker-1.factory.internal"
+          }
+        ]
+      },
+      "alice-laptop": {
+        "backendState": "Running",
+        "self": {
+          "dnsName": "alice-laptop.factory.internal",
+          "ips": ["100.64.0.1", "fd7a:115c:a1e0::1"],
+          "tags": [],
+          "user": "alice"
+        },
+        "peers": [
+          {
+            "dnsName": "worker-1.factory.internal",
+            "connection": "direct",
+            "tags": ["tag:worker"]
+          },
+          {
+            "dnsName": "worker-2.factory.internal",
+            "connection": "direct",
+            "tags": ["tag:worker"]
+          }
+        ],
+        "certDomains": [],
+        "exposed": [
+          {
+            "port": 80,
+            "target": "http://127.0.0.1:58012",
+            "tls": "none",
+            "url": "http://alice-laptop.factory.internal"
+          }
+        ]
+      }
+    },
+    "deniedAfterMs": 5001,
+    "checks": [
+      {
+        "name": "workers are tagged nodes with no user; alice's laptop is a user node",
+        "pass": true,
+        "detail": {
+          "worker-1": {
+            "id": "3",
+            "dnsName": "worker-1.factory.internal",
+            "hostName": "worker-1",
+            "os": "macOS",
+            "tailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"],
+            "tags": ["tag:worker"],
+            "online": true
+          },
+          "worker-2": {
+            "id": "2",
+            "dnsName": "worker-2.factory.internal",
+            "hostName": "worker-2",
+            "os": "macOS",
+            "tailscaleIPs": ["100.64.0.3", "fd7a:115c:a1e0::3"],
+            "tags": ["tag:worker"],
+            "online": true
+          },
+          "alice-laptop": {
+            "id": "1",
+            "dnsName": "alice-laptop.factory.internal",
+            "hostName": "alice-laptop",
+            "os": "macOS",
+            "tailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"],
+            "tags": [],
+            "user": "alice",
+            "online": true
+          }
+        }
+      },
+      {
+        "name": "Headscale issues no tailnet certificates (certDomains empty)",
+        "pass": true,
+        "detail": {
+          "worker-1": [],
+          "worker-2": [],
+          "alice-laptop": []
+        }
+      },
+      {
+        "name": "alice -> worker-1: allowed; WhoIs names alice (user node) with the operator capability",
+        "pass": true,
+        "detail": {
+          "ok": true,
+          "status": 200,
+          "body": {
+            "servedBy": "worker-1",
+            "callerAddr": "100.64.0.1:57088",
+            "caller": {
+              "kind": "user",
+              "node": {
+                "id": "1",
+                "name": "alice-laptop.factory.internal",
+                "hostName": "alice-laptop",
+                "tailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"]
+              },
+              "user": {
+                "id": "2",
+                "loginName": "alice",
+                "displayName": "Alice"
+              },
+              "tags": [],
+              "capMap": {
+                "agentrail.dev/cap/factory": [
+                  {
+                    "role": "operator"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      {
+        "name": "worker-2 -> worker-1: allowed; WhoIs says tagged node, no user, worker capability",
+        "pass": true,
+        "detail": {
+          "ok": true,
+          "status": 200,
+          "body": {
+            "servedBy": "worker-1",
+            "callerAddr": "100.64.0.3:17546",
+            "caller": {
+              "kind": "tagged",
+              "node": {
+                "id": "2",
+                "name": "worker-2.factory.internal",
+                "hostName": "worker-2",
+                "tailscaleIPs": ["100.64.0.3", "fd7a:115c:a1e0::3"]
+              },
+              "user": null,
+              "tags": ["tag:worker"],
+              "capMap": {
+                "agentrail.dev/cap/factory": [
+                  {
+                    "role": "worker"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      {
+        "name": "a spoofed Factory-Net-Remote-Addr header is replaced with the real caller",
+        "pass": true,
+        "detail": {
+          "ok": true,
+          "status": 200,
+          "body": {
+            "servedBy": "worker-1",
+            "callerAddr": "100.64.0.1:57088",
+            "caller": {
+              "kind": "user",
+              "node": {
+                "id": "1",
+                "name": "alice-laptop.factory.internal",
+                "hostName": "alice-laptop",
+                "tailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"]
+              },
+              "user": {
+                "id": "2",
+                "loginName": "alice",
+                "displayName": "Alice"
+              },
+              "tags": [],
+              "capMap": {
+                "agentrail.dev/cap/factory": [
+                  {
+                    "role": "operator"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      {
+        "name": "worker-1 -> alice-laptop: denied by the ACL (factory-net reports dial_failed)",
+        "pass": true,
+        "detail": {
+          "result": {
+            "ok": false,
+            "error": {
+              "code": "dial_failed",
+              "message": "could not reach alice-laptop.factory.internal:80 over the tailnet (refused by policy, offline, or not listening): context deadline exceeded",
+              "status": 502
+            }
+          },
+          "deniedAfterMs": 5001
+        }
+      },
+      {
+        "name": "worker-2 -> alice-laptop: denied by the ACL",
+        "pass": true,
+        "detail": {
+          "ok": false,
+          "error": {
+            "code": "dial_failed",
+            "message": "could not reach alice-laptop.factory.internal:80 over the tailnet (refused by policy, offline, or not listening): context deadline exceeded",
+            "status": 502
+          }
+        }
+      },
+      {
+        "name": "the proxy refuses non-tailnet destinations",
+        "pass": true,
+        "detail": {
+          "ok": false,
+          "error": {
+            "code": "forbidden",
+            "message": "1.1.1.1 is not a tailnet address",
+            "status": 403
+          }
+        }
+      }
+    ],
+    "passed": true
+  },
+  "restart": {
+    "phase": "restart",
+    "date": "2026-11-24T12:28:45.916Z",
+    "platform": "darwin/arm64",
+    "checks": [
+      {
+        "name": "worker-1 rejoins from its state dir after a restart, without an auth key",
+        "pass": true,
+        "detail": {
+          "ok": true,
+          "status": 200,
+          "body": {
+            "servedBy": "worker-1",
+            "callerAddr": "100.64.0.1:31371",
+            "caller": {
+              "kind": "user",
+              "node": {
+                "id": "1",
+                "name": "alice-laptop.factory.internal",
+                "hostName": "alice-laptop",
+                "tailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"]
+              },
+              "user": {
+                "id": "2",
+                "loginName": "alice",
+                "displayName": "Alice"
+              },
+              "tags": [],
+              "capMap": {
+                "agentrail.dev/cap/factory": [
+                  {
+                    "role": "operator"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    ],
+    "passed": true
+  }
+}

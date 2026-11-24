@@ -1,0 +1,12 @@
+{
+  "backendState": "NeedsLogin",
+  "version": "test",
+  "tailscaleVersion": "v1.104.7",
+  "controlURL": "http://127.0.0.1:58080",
+  "peers": [],
+  "certDomains": [],
+  "health": [
+    "not logged in"
+  ],
+  "exposed": []
+}

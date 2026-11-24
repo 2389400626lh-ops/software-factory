@@ -63,6 +63,10 @@
       "name": "@agentrail/model-proxy",
       "version": "0.0.0",
     },
+    "packages/net": {
+      "name": "@agentrail/net",
+      "version": "0.0.0",
+    },
     "packages/runs": {
       "name": "@agentrail/runs",
       "version": "0.0.0",
@@ -121,6 +125,8 @@
     "@agentrail/core": ["@agentrail/core@workspace:packages/core"],
 
     "@agentrail/model-proxy": ["@agentrail/model-proxy@workspace:packages/model-proxy"],
+
+    "@agentrail/net": ["@agentrail/net@workspace:packages/net"],
 
     "@agentrail/runs": ["@agentrail/runs@workspace:packages/runs"],
 

@@ -1,0 +1,55 @@
+{
+  "backendState": "Running",
+  "version": "test",
+  "tailscaleVersion": "v1.104.7",
+  "controlURL": "http://127.0.0.1:58080",
+  "magicDNSSuffix": "factory.internal",
+  "self": {
+    "id": "nSelf",
+    "dnsName": "worker-1.factory.internal",
+    "hostName": "worker-1",
+    "os": "linux",
+    "tailscaleIPs": [
+      "100.64.0.2",
+      "fd7a:115c:a1e0::2"
+    ],
+    "tags": [
+      "tag:worker"
+    ],
+    "online": true
+  },
+  "peers": [
+    {
+      "id": "nAlice",
+      "dnsName": "alice-laptop.factory.internal",
+      "hostName": "alice-laptop",
+      "os": "macOS",
+      "tailscaleIPs": [
+        "100.64.0.1",
+        "fd7a:115c:a1e0::1"
+      ],
+      "tags": [],
+      "user": "alice",
+      "online": true,
+      "connection": "relay"
+    },
+    {
+      "id": "nWorker2",
+      "dnsName": "worker-2.factory.internal",
+      "hostName": "worker-2",
+      "os": "linux",
+      "tailscaleIPs": [
+        "100.64.0.3",
+        "fd7a:115c:a1e0::3"
+      ],
+      "tags": [
+        "tag:worker"
+      ],
+      "online": true,
+      "connection": "direct"
+    }
+  ],
+  "certDomains": [],
+  "health": [],
+  "exposed": []
+}

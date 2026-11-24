@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "not_found",
+    "message": "no tailnet node has address 100.64.0.9:4242"
+  }
+}

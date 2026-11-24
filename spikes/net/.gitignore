@@ -1,0 +1,2 @@
+# run.sh writes latest.json each run; dated copies are committed as evidence.
+results/latest.json
