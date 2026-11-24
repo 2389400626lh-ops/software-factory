@@ -19,7 +19,13 @@
     "test": "vitest run",
     "test:bun": "bun test packages apps",
     "check": "bun run lint && bun run typecheck && bun run ui:check && bun run test && bun run test:bun",
-    "ui:check": "bun apps/web/scripts/affectui-check.ts"
+    "ui:check": "bun apps/web/scripts/affectui-check.ts",
+    "ci": "bun scripts/ci/run-ci.ts",
+    "typecheck:ci": "tsc -p scripts/ci/tsconfig.json",
+    "web:build": "cd apps/web && bunx vite build",
+    "license:check": "bun scripts/ci/license-check.ts",
+    "secrets:scan": "bash scripts/ci/secret-scan.sh",
+    "workflows:lint": "bash scripts/ci/workflows-lint.sh"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.8",

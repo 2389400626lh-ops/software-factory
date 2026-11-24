@@ -1,0 +1,325 @@
+# CI for the software factory. Each job runs one script from scripts/ci/ or one
+# root `bun run` script, so `bun run ci` on a laptop runs the same things.
+# docs/ci.md describes every job and how to add a hook.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Read-only by default. No job here needs to write to the repo or to packages.
+permissions:
+  contents: read
+
+# A new push to the same PR (or to main) cancels the run it supersedes.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Makes the hook scripts fail, not skip, when a required tool or input is missing.
+  CI: "true"
+
+jobs:
+  detect:
+    name: Detect hooks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      store_postgres: ${{ steps.detect.outputs.store_postgres }}
+      factory_binary: ${{ steps.detect.outputs.factory_binary }}
+      factory_net: ${{ steps.detect.outputs.factory_net }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Decide which hooks apply
+        id: detect
+        shell: bash
+        run: bash scripts/ci/detect-hooks.sh >> "$GITHUB_OUTPUT"
+
+  workflows-lint:
+    name: Lint workflows (actionlint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned actionlint
+        shell: bash
+        env:
+          ACTIONLINT_INSTALL_DIR: ${{ runner.temp }}/bin
+        run: |
+          bash scripts/ci/install-actionlint.sh
+          echo "$ACTIONLINT_INSTALL_DIR" >> "$GITHUB_PATH"
+
+      - name: Lint workflows
+        shell: bash
+        run: bash scripts/ci/workflows-lint.sh
+
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # gitleaks scans every commit, so the whole history is needed.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned gitleaks
+        shell: bash
+        env:
+          GITLEAKS_INSTALL_DIR: ${{ runner.temp }}/bin
+        run: |
+          bash scripts/ci/install-gitleaks.sh
+          echo "$GITLEAKS_INSTALL_DIR" >> "$GITHUB_PATH"
+
+      - name: Scan git history
+        shell: bash
+        run: bash scripts/ci/secret-scan.sh
+
+  lint:
+    name: Lint (Biome)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Run Biome
+        shell: bash
+        run: bun run lint
+
+  typecheck:
+    name: Typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Typecheck workspaces and CI scripts
+        shell: bash
+        run: |
+          bun run typecheck
+          bun run typecheck:ci
+
+  ui-check:
+    name: affectUI notice check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      # The affectUI key is never used in CI. The Pro components are committed.
+      - name: Check Pro notices
+        shell: bash
+        run: bun run ui:check
+
+  test-node:
+    name: Tests (Node 24, Vitest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Run Vitest
+        shell: bash
+        run: bun run test
+
+  test-bun:
+    name: Tests (Bun runner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Run bun test
+        shell: bash
+        run: bun run test:bun
+
+  web-build:
+    name: Web app build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Build apps/web
+        shell: bash
+        run: bun run web:build
+
+  license-check:
+    name: Dependency licenses
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Check licenses
+        shell: bash
+        run: bun run license:check
+
+  # Hook: runs once packages/store exists (P0-02).
+  store-postgres:
+    name: Store tests (Postgres)
+    needs: detect
+    if: needs.detect.outputs.store_postgres == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        # Digest-pinned. Bump the tag and digest together.
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: factory
+          # Throwaway password for a service container that is destroyed after the job.
+          POSTGRES_PASSWORD: sf-ci-test-only
+          POSTGRES_DB: factory_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U factory -d factory_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SF_TEST_POSTGRES_URL: postgres://factory:sf-ci-test-only@127.0.0.1:5432/factory_test
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Run store tests against Postgres
+        shell: bash
+        run: bash scripts/ci/store-postgres.sh
+
+  # Hook: runs once packages/cli exists (P0-11).
+  factory-binary:
+    name: Factory binary smoke test
+    needs: detect
+    if: needs.detect.outputs.factory_binary == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Compile and smoke-test factory
+        shell: bash
+        run: bash scripts/ci/factory-binary-smoke.sh
+
+  # Hook: runs once go/factory-net exists (P0-07).
+  factory-net:
+    name: Go tests (factory-net)
+    needs: detect
+    if: needs.detect.outputs.factory_net == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/factory-net/go.mod
+          cache-dependency-path: go/factory-net/go.sum
+
+      - name: Vet, format-check and test
+        shell: bash
+        run: bash scripts/ci/factory-net-test.sh
+
+  # The one job branch protection needs to require. It fails if any job failed or was cancelled.
+  ci-passed:
+    name: CI passed
+    if: always()
+    needs:
+      - detect
+      - workflows-lint
+      - secret-scan
+      - lint
+      - typecheck
+      - ui-check
+      - test-node
+      - test-bun
+      - web-build
+      - license-check
+      - store-postgres
+      - factory-binary
+      - factory-net
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to pass or be skipped
+        shell: bash
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          bad="$(echo "$NEEDS_JSON" | jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key')"
+          if [ -n "$bad" ]; then
+            echo "Jobs that did not pass:" >&2
+            echo "$bad" >&2
+            exit 1
+          fi
+          echo "Every job passed or was skipped by design."
