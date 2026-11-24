@@ -96,6 +96,10 @@
         "@agentrail/gates": "workspace:*",
       },
     },
+    "packages/github-app": {
+      "name": "@agentrail/github-app",
+      "version": "0.0.0",
+    },
     "packages/harness": {
       "name": "@agentrail/harness",
       "version": "0.0.0",
@@ -205,6 +209,8 @@
     "@agentrail/gates": ["@agentrail/gates@workspace:packages/gates"],
 
     "@agentrail/github": ["@agentrail/github@workspace:packages/github"],
+
+    "@agentrail/github-app": ["@agentrail/github-app@workspace:packages/github-app"],
 
     "@agentrail/harness": ["@agentrail/harness@workspace:packages/harness"],
 
