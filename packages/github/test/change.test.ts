@@ -36,8 +36,10 @@ it("maps all pages and hashes exactly the manifest pointer", async () => {
   expect(new TextDecoder().decode((await reader.readFile("head", "new")) ?? undefined)).toBe(
     "after",
   );
-  for (const path of ["old", "bin", "large"])
-    expect(await reader.readFile("head", path)).toBe(null);
+  // Null means "not at this revision"; binary files come back as bytes; oversize files throw.
+  expect(await reader.readFile("head", "old")).toBe(null);
+  expect(Array.from((await reader.readFile("head", "bin")) ?? [])).toEqual([0, 200]);
+  await expect(reader.readFile("head", "large")).rejects.toThrow("larger than");
 });
 it("rejects truncated and over-cap file lists", async () => {
   seed.pr.changedFiles = 3;

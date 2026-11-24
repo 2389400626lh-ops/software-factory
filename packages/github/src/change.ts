@@ -162,31 +162,24 @@ export function createChangeReader(
           parts.map(encodeURIComponent).join("/") +
           "?ref=" +
           change[rev].sha,
-        (value) => {
+        (value): Uint8Array | null | { tooLarge: number } => {
           if (Array.isArray(value)) return null;
           const f = object(value);
-          if (f.type !== "file" || count(f.size) > 1024 * 1024 || f.encoding === "none")
-            return null;
+          if (f.type !== "file") return null;
+          // The contents API inlines files up to 1 MiB. Null would claim the file doesn't exist.
+          if (count(f.size) > 1024 * 1024 || f.encoding === "none")
+            return { tooLarge: count(f.size) };
           if (f.encoding !== "base64") throw Error();
           const bytes = Buffer.from(string(f.content), "base64");
           if (bytes.length !== f.size) throw Error();
-          if (bytes.includes(0)) return null;
-          try {
-            new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-          } catch {
-            return null;
-          }
           return Uint8Array.from(bytes);
         },
         opts,
       );
-      if (
-        !r.ok &&
-        r.error.status !== 404 &&
-        !(r.error.status === 403 && /too large|larger than|exceeds.*size/i.test(r.error.message))
-      )
-        throw Error(r.error.message);
-      const bytes = r.ok ? r.value : null;
+      if (!r.ok && r.error.status !== 404) throw Error(r.error.message);
+      if (r.ok && r.value !== null && !(r.value instanceof Uint8Array))
+        throw Error(`${path} is larger than the 1 MiB the GitHub contents API returns`);
+      const bytes = r.ok && r.value instanceof Uint8Array ? r.value : null;
       cache.set(key, bytes);
       return bytes?.slice() ?? null;
     },

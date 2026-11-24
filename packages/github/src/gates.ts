@@ -28,8 +28,10 @@ function protection(data: unknown): Requirement[] {
 type Observation = { name: string; appId: number | null; state: "green" | "pending" | "red" };
 function checkRun(value: unknown): Observation {
   const c = object(value);
-  const state =
-    c.status === "completed" ? (c.conclusion === "success" ? "green" : "red") : "pending";
+  // Branch protection treats success, neutral and skipped as passing; so do we.
+  const passing =
+    c.conclusion === "success" || c.conclusion === "neutral" || c.conclusion === "skipped";
+  const state = c.status === "completed" ? (passing ? "green" : "red") : "pending";
   return { name: string(c.name), appId: c.app == null ? null : count(object(c.app).id), state };
 }
 async function observations(
@@ -96,7 +98,16 @@ export function githubGateEvaluator(client: GitHubClient, pollMs = 5000): GateEv
           protection,
           { signal },
         );
-        if (!r.ok) return signal.aborted ? expired : { result: "error", summary: r.error.message };
+        if (!r.ok) {
+          if (signal.aborted) return expired;
+          // An unprotected branch is a configuration fact, not a broken gate: fail, don't retry.
+          if (r.error.status === 404)
+            return {
+              result: "fail",
+              summary: `${change.base.ref} has no required status checks; list them in the gate's checks`,
+            };
+          return { result: "error", summary: r.error.message };
+        }
         checks = r.value;
       } else return { result: "error", summary: "Unsupported GitHub gate" };
       if (!checks.length) return { result: "fail", summary: "No required checks configured" };

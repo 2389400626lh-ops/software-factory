@@ -74,6 +74,33 @@ it("uses branch protection, source app, head and the newest status per context",
   expect((await evaluate(required)).result).toBe("fail");
   expect((await evaluate({ ...required, checks: ["absent"] })).result).toBe("fail");
 });
+it("counts neutral and skipped check runs as passing, as branch protection does", async () => {
+  repo.checks = ["success", "neutral", "skipped"].map((conclusion, i) => ({
+    id: 10 + i,
+    name: `job-${conclusion}`,
+    head_sha: head,
+    status: "completed",
+    conclusion,
+    app: { id: 8 },
+  }));
+  const checks = ["job-success", "job-neutral", "job-skipped"];
+  expect((await evaluate({ ...required, checks })).result).toBe("pass");
+  repo.checks.push({
+    id: 20,
+    name: "job-failed",
+    head_sha: head,
+    status: "completed",
+    conclusion: "failure",
+    app: { id: 8 },
+  });
+  expect((await evaluate({ ...required, checks: [...checks, "job-failed"] })).result).toBe("fail");
+});
+it("fails, without an error retry, when the base branch has no required checks", async () => {
+  repo.protection = {};
+  const outcome = await evaluate(required);
+  expect(outcome.result).toBe("fail");
+  expect(outcome.summary).toContain("no required status checks");
+});
 it("waits for pending checks or a late named check and stops at deadline or abort", async () => {
   repo.statuses = [{ sha: head, context: "build", state: "pending" }];
   const running = evaluate({ ...required, checks: ["build"] });
