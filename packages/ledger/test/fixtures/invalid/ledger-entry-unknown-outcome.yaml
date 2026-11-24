@@ -1,0 +1,19 @@
+# INVALID: An outcome the ledger does not define. 'merged' is how it was determined, not what happened to the work.
+id: le_c0p1
+version: 9
+runId: r_c0p1
+workItem: { id: w_c0p1, title: Fix rounding in invoice totals }
+workflow:
+  name: dev.verify-pr
+  version: 3
+  digest: "sha256:00d100d100d100d100d100d100d100d100d100d100d100d100d100d100d100d1"
+taskKind: { value: bugfix, basis: label }
+gates: []
+attempts: { agent: 0, gatePasses: 3, retries: 0 }
+time: { wallClockMs: 3480000 }
+createdAt: "2026-11-20T14:03:00Z"
+updatedAt: "2026-11-20T15:01:00Z"
+source: { kind: bot, login: "copilot-swe-agent[bot]" }
+cost: { usd: 0, byModel: [] }
+outcome: { value: merged, basis: change_merged, edits: 0, decidedBy: human }
+provenance: { kind: coordinator, node: laptop-1 }

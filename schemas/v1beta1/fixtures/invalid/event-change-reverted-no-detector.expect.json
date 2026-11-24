@@ -1,0 +1,9 @@
+{
+  "kind": "Event",
+  "why": "A revert that does not say how it was detected.",
+  "error": {
+    "pointer": "/payload",
+    "keyword": "required",
+    "params": { "missingProperty": "detectedBy" }
+  }
+}

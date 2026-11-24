@@ -1,0 +1,8 @@
+{
+  "kind": "LedgerEntry",
+  "why": "An accepted entry that says how it had been accepted, which only a reverted entry may.",
+  "error": {
+    "pointer": "/outcome",
+    "keyword": "not"
+  }
+}

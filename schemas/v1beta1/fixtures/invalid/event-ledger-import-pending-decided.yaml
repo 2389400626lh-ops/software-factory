@@ -1,0 +1,32 @@
+# INVALID: An imported ledger entry that is pending yet names how its outcome was determined.
+id: coord-a:34
+node: coord-a
+seq: 34
+hlc: "001795510800000:0000:coord-a"
+type: ledger.entry_imported
+typeVersion: 1
+stream: ledger:import
+actor: { kind: user, id: alice }
+occurredAt: "2026-11-24T09:00:00Z"
+payload:
+  file: ledger-11873042.jsonl
+  entry:
+    id: le_doc1
+    version: 6
+    runId: r_doc1
+    workItem: { id: w_doc1, title: Explain ledger import }
+    workflow:
+      name: dev.verify-pr
+      version: 3
+      digest: "sha256:00d100d100d100d100d100d100d100d100d100d100d100d100d100d100d100d1"
+    taskKind: { value: docs, basis: label }
+    source: { kind: human, login: erin }
+    verifyOnly: true
+    outcome: { value: pending, basis: change_merged, edits: 0, decidedBy: none }
+    gates: []
+    attempts: { agent: 0, gatePasses: 1, retries: 0 }
+    cost: { usd: 0, byModel: [] }
+    time: { wallClockMs: 270000 }
+    createdAt: "2026-11-20T15:13:00Z"
+    updatedAt: "2026-11-20T15:17:30Z"
+    provenance: { kind: github_action, node: gha-acme-web, repo: acme/web, workflowRunId: 11873042 }

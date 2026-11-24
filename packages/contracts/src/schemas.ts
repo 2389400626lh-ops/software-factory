@@ -28,6 +28,9 @@ import evidenceCardSchema from "../../../schemas/v1beta1/evidence-card.schema.js
 import factorySchema from "../../../schemas/v1beta1/factory.schema.json" with { type: "json" };
 import gateSchema from "../../../schemas/v1beta1/gate.schema.json" with { type: "json" };
 import inboxItemSchema from "../../../schemas/v1beta1/inbox-item.schema.json" with { type: "json" };
+import ledgerEntrySchema from "../../../schemas/v1beta1/ledger-entry.schema.json" with {
+  type: "json",
+};
 import poolSchema from "../../../schemas/v1beta1/pool.schema.json" with { type: "json" };
 import runSummarySchema from "../../../schemas/v1beta1/run-summary.schema.json" with {
   type: "json",
@@ -50,6 +53,7 @@ import type {
   FactoryEvent,
   Gate,
   InboxItem,
+  LedgerEntry,
   Pool,
   Runner,
   RunSummary,
@@ -103,6 +107,7 @@ export interface SchemaTypes {
   InboxItem: InboxItem;
   RunSummary: RunSummary;
   EvidenceCard: EvidenceCard;
+  LedgerEntry: LedgerEntry;
 }
 
 export type SchemaKind = keyof SchemaTypes;
@@ -151,6 +156,7 @@ const SCHEMAS: readonly SchemaEntry[] = [
   entry("inbox-item", inboxItemSchema, "InboxItem"),
   entry("run-summary", runSummarySchema, "RunSummary"),
   entry("evidence-card", evidenceCardSchema, "EvidenceCard"),
+  entry("ledger-entry", ledgerEntrySchema, "LedgerEntry"),
 ];
 
 const DOCUMENT_KINDS: ReadonlySet<string> = new Set<DocumentKind>([

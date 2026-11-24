@@ -1,0 +1,9 @@
+{
+  "kind": "LedgerEntry",
+  "why": "A change authored by an agent harness that does not name the harness.",
+  "error": {
+    "pointer": "/source",
+    "keyword": "required",
+    "params": { "missingProperty": "harness" }
+  }
+}

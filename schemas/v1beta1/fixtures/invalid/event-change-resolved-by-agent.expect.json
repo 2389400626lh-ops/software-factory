@@ -1,0 +1,8 @@
+{
+  "kind": "Event",
+  "why": "A merge recorded by an agent. Only the forge observer records how a change was resolved.",
+  "error": {
+    "pointer": "/actor/kind",
+    "keyword": "const"
+  }
+}

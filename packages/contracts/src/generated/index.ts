@@ -8,6 +8,7 @@ export type * from "./evidence-card.ts";
 export type * from "./factory.ts";
 export type * from "./gate.ts";
 export type * from "./inbox-item.ts";
+export type * from "./ledger-entry.ts";
 export type * from "./pool.ts";
 export type * from "./run-summary.ts";
 export type * from "./runner.ts";

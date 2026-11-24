@@ -1,0 +1,386 @@
+/**
+ * The ledger reducer: folds catalog events into `LedgerState`. Pure: it never mutates its input
+ * and returns the same object for an event it ignores, which is what packages/core's projection
+ * store expects.
+ */
+
+import type {
+  EventEnvelope,
+  FactoryEvent,
+  LedgerEntry,
+  Principal,
+  StageInstance,
+} from "@agentrail/contracts";
+import { pickEntry } from "./merge.ts";
+import {
+  type GateFacts,
+  type LedgerState,
+  own,
+  type RunFacts,
+  type StageVersions,
+  type WorkItemFacts,
+} from "./state.ts";
+
+/** The final run statuses (common.schema.json RunStatus, "the last seven are final"). */
+export const FINAL_STATUSES: ReadonlySet<string> = new Set([
+  "succeeded",
+  "no_op",
+  "rejected",
+  "failed",
+  "expired",
+  "canceled",
+  "rolled_back",
+]);
+
+/** The event types the ledger reads. Everything else leaves the state untouched. */
+export const LEDGER_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "work_item.created",
+  "work_item.classified",
+  "run.created",
+  "run.status_changed",
+  "stage.started",
+  "stage.completed",
+  "stage.retry_scheduled",
+  "gate.pass_started",
+  "gate.result_recorded",
+  "gate.waived",
+  "gate.inconclusive_resolved",
+  "gate.pass_completed",
+  "approval.requested",
+  "approval.decided",
+  "approval.auto_approved",
+  "approval.satisfied",
+  "approval.carried_over",
+  "approval.expired",
+  "effect.requested",
+  "effect.succeeded",
+  "change.resolved",
+  "change.reverted",
+  "ledger.entry_imported",
+]);
+
+export const appliesToLedger = (event: EventEnvelope): boolean =>
+  LEDGER_EVENT_TYPES.has(event.type) && event.typeVersion === 1;
+
+const epochMs = (time: string): number => {
+  const ms = Date.parse(time);
+  return Number.isFinite(ms) ? ms : 0;
+};
+
+/** One key per stage execution: id, attempt, loop iteration and fanout branch. */
+export const stageKey = (stage: StageInstance): string =>
+  `${stage.id}#${stage.attempt}#${stage.iteration ?? ""}#${stage.branch ?? ""}`;
+
+/** The same stage in the same loop iteration and branch, any attempt. */
+const stageSlot = (stage: StageInstance): string =>
+  `${stage.id}#*#${stage.iteration ?? ""}#${stage.branch ?? ""}`;
+
+const addDistinct = (list: readonly string[], value: string): string[] =>
+  list.includes(value) ? (list as string[]) : [...list, value];
+
+export function reduceLedger(state: LedgerState, envelope: EventEnvelope): LedgerState {
+  if (!appliesToLedger(envelope)) {
+    return state;
+  }
+  const event = envelope as FactoryEvent;
+  const ms = epochMs(event.occurredAt);
+  switch (event.type) {
+    case "work_item.created": {
+      const item = event.payload.workItem;
+      const prev = own(state.workItems, item.id);
+      const next: WorkItemFacts = {
+        title: item.title,
+        labels: [...(item.labels ?? [])],
+        events: (prev?.events ?? 0) + 1,
+        updatedMs: Math.max(prev?.updatedMs ?? 0, ms),
+        requester: item.requester,
+        ...(item.source.externalId === undefined ? {} : { externalId: item.source.externalId }),
+        ...(item.source.url === undefined ? {} : { url: item.source.url }),
+        ...(item.repo === undefined ? {} : { repo: item.repo }),
+        // A later classification wins over the class given at intake.
+        ...(prev?.class !== undefined
+          ? { class: prev.class }
+          : item.class === undefined
+            ? {}
+            : { class: item.class }),
+      };
+      return { ...state, workItems: { ...state.workItems, [item.id]: next } };
+    }
+    case "work_item.classified": {
+      const { workItemId, class: cls } = event.payload;
+      const prev = own(state.workItems, workItemId);
+      const next: WorkItemFacts = {
+        ...(prev ?? { labels: [] }),
+        events: (prev?.events ?? 0) + 1,
+        updatedMs: Math.max(prev?.updatedMs ?? 0, ms),
+        ...(cls === undefined ? {} : { class: cls }),
+      };
+      return { ...state, workItems: { ...state.workItems, [workItemId]: next } };
+    }
+    case "run.created": {
+      const p = event.payload;
+      if (own(state.runs, p.runId)) {
+        return state;
+      }
+      const run: RunFacts = {
+        runId: p.runId,
+        workItemId: p.workItemId,
+        workflow: { name: p.template.name, version: p.template.version, digest: p.template.digest },
+        node: event.node,
+        createdMs: ms,
+        updatedMs: ms,
+        events: 1,
+        stages: {},
+        agentInstances: [],
+        harnesses: [],
+        models: [],
+        retries: 0,
+        gatePasses: 0,
+        costUsd: 0,
+        byModel: {},
+        verifyOnly: false,
+        versions: {},
+        aliases: {},
+        gates: {},
+        approval: { human: false, auto: false, edits: 0 },
+        effectHashes: {},
+      };
+      return { ...state, runs: { ...state.runs, [p.runId]: run } };
+    }
+    case "ledger.entry_imported": {
+      const entry = event.payload.entry;
+      const prev = own(state.imported, entry.id);
+      const next: LedgerEntry = prev ? pickEntry(prev, entry) : entry;
+      return next === prev
+        ? state
+        : { ...state, imported: { ...state.imported, [entry.id]: next } };
+    }
+    default: {
+      const runId = (event.payload as { runId?: unknown }).runId;
+      const prev = typeof runId === "string" ? own(state.runs, runId) : undefined;
+      if (!prev) {
+        // A run whose run.created this log never saw (a partial log): nothing to attach to.
+        return state;
+      }
+      const base: RunFacts = {
+        ...prev,
+        events: prev.events + 1,
+        updatedMs: Math.max(prev.updatedMs, ms),
+      };
+      const next = reduceRun(base, event, ms);
+      return { ...state, runs: { ...state.runs, [prev.runId]: next } };
+    }
+  }
+}
+
+function reduceRun(run: RunFacts, event: FactoryEvent, ms: number): RunFacts {
+  const mark = { ms, eventId: event.id };
+  switch (event.type) {
+    case "run.status_changed": {
+      const { to, reason } = event.payload;
+      if (!FINAL_STATUSES.has(to) || run.final) {
+        return run;
+      }
+      return {
+        ...run,
+        final: { ...mark, status: to, ...(reason === undefined ? {} : { reason }) },
+      };
+    }
+    case "stage.started": {
+      const p = event.payload;
+      if (p.kind !== "agent") {
+        return run;
+      }
+      const info = {
+        ...(p.harness === undefined ? {} : { harness: p.harness }),
+        ...(p.model === undefined ? {} : { model: p.model }),
+      };
+      return {
+        ...run,
+        agentInstances: addDistinct(run.agentInstances, stageKey(p.stage)),
+        harnesses: p.harness === undefined ? run.harnesses : addDistinct(run.harnesses, p.harness),
+        models: p.model === undefined ? run.models : addDistinct(run.models, p.model),
+        stages: { ...run.stages, [stageKey(p.stage)]: info, [stageSlot(p.stage)]: info },
+      };
+    }
+    case "stage.completed": {
+      const { stage, usage } = event.payload;
+      const info = own(run.stages, stageKey(stage)) ?? own(run.stages, stageSlot(stage));
+      const agentInstances = info
+        ? addDistinct(run.agentInstances, stageKey(stage))
+        : run.agentInstances;
+      if (!usage) {
+        return agentInstances === run.agentInstances ? run : { ...run, agentInstances };
+      }
+      const model = info?.model ?? "unknown";
+      const prevModel = own(run.byModel, model) ?? { usd: 0 };
+      return {
+        ...run,
+        agentInstances,
+        costUsd: run.costUsd + usage.costUsd,
+        ...addTokens(run, usage),
+        ...(usage.activeMs === undefined ? {} : { activeMs: (run.activeMs ?? 0) + usage.activeMs }),
+        byModel: {
+          ...run.byModel,
+          [model]: { ...addTokens(prevModel, usage), usd: prevModel.usd + usage.costUsd },
+        },
+      };
+    }
+    case "stage.retry_scheduled":
+      return { ...run, retries: run.retries + 1 };
+    case "gate.pass_started": {
+      const p = event.payload;
+      const prev = own(run.versions, p.stage.id) ?? { hashes: [] };
+      const versions: StageVersions = { ...prev, hashes: addDistinct(prev.hashes, p.artifactHash) };
+      return {
+        ...run,
+        gatePasses: run.gatePasses + 1,
+        verifyOnly: run.verifyOnly || p.trigger === "verify_only",
+        versions: { ...run.versions, [p.stage.id]: versions },
+      };
+    }
+    case "gate.pass_completed": {
+      const p = event.payload;
+      const prev = own(run.versions, p.stage.id) ?? { hashes: [] };
+      const satisfied = p.outcome === "satisfied";
+      const versions: StageVersions = {
+        hashes: addDistinct(prev.hashes, p.artifactHash),
+        ...(prev.passed !== undefined
+          ? { passed: prev.passed }
+          : satisfied
+            ? { passed: p.artifactHash }
+            : {}),
+      };
+      return {
+        ...run,
+        lastPassCompletedMs: Math.max(run.lastPassCompletedMs ?? 0, ms),
+        ...(satisfied && run.firstSatisfiedMs === undefined ? { firstSatisfiedMs: ms } : {}),
+        versions: { ...run.versions, [p.stage.id]: versions },
+      };
+    }
+    case "gate.result_recorded": {
+      const p = event.payload;
+      const prev = own(run.gates, p.gate);
+      const failed = p.result === "fail" || p.result === "error";
+      let fingerprints = prev?.fingerprints ?? [];
+      if (p.fingerprint !== undefined && p.result !== "pass") {
+        const fp = p.fingerprint;
+        fingerprints = fingerprints.some(([name]) => name === fp)
+          ? fingerprints.map(([name, n]): [string, number] => [name, name === fp ? n + 1 : n])
+          : [...fingerprints, [fp, 1]];
+      }
+      let flakyTests = prev?.flakyTests ?? [];
+      if (p.flaky === true) {
+        for (const finding of p.findings ?? []) {
+          if (finding.test !== undefined) {
+            flakyTests = addDistinct(flakyTests, finding.test);
+          }
+        }
+      }
+      const gate: GateFacts = {
+        kind: p.kind,
+        enforcement: p.enforcement,
+        result: p.result,
+        executions: (prev?.executions ?? 0) + 1,
+        failures: (prev?.failures ?? 0) + (failed ? 1 : 0),
+        fingerprints,
+        flaky: (prev?.flaky ?? false) || p.flaky === true,
+        flakyTests,
+      };
+      return { ...run, gates: { ...run.gates, [p.gate]: gate } };
+    }
+    case "gate.waived":
+    case "gate.inconclusive_resolved": {
+      const p = event.payload;
+      const prev = own(run.gates, p.gate);
+      if (!prev) {
+        return run;
+      }
+      const result = event.type === "gate.waived" ? "waived" : event.payload.resolution;
+      return { ...run, gates: { ...run.gates, [p.gate]: { ...prev, result } } };
+    }
+    case "approval.requested":
+      return run.approval.requestedMs === undefined
+        ? { ...run, approval: { ...run.approval, requestedMs: ms } }
+        : run;
+    case "approval.decided": {
+      const { decision } = event.payload;
+      if (decision === "approve") {
+        return { ...run, approval: { ...run.approval, human: true } };
+      }
+      if (decision === "edit") {
+        return {
+          ...run,
+          approval: { ...run.approval, human: true, edits: run.approval.edits + 1 },
+        };
+      }
+      if (decision === "reject") {
+        return {
+          ...run,
+          approval: { ...run.approval, human: true, decidedMs: ms, rejected: mark },
+        };
+      }
+      return run;
+    }
+    case "approval.auto_approved":
+      return { ...run, approval: { ...run.approval, auto: true, decidedMs: ms } };
+    case "approval.satisfied":
+      return { ...run, approval: { ...run.approval, decidedMs: ms } };
+    case "approval.expired":
+      return event.payload.outcome === "rejected"
+        ? { ...run, approval: { ...run.approval, decidedMs: ms, rejected: mark } }
+        : run;
+    case "approval.carried_over": {
+      const { from, to } = event.payload;
+      return from.hash === to.hash
+        ? run
+        : { ...run, aliases: { ...run.aliases, [to.hash]: from.hash } };
+    }
+    case "effect.requested": {
+      const p = event.payload;
+      if (p.kind !== "effector" || p.artifactHash === undefined) {
+        return run;
+      }
+      return { ...run, effectHashes: { ...run.effectHashes, [p.idempotencyKey]: p.artifactHash } };
+    }
+    case "effect.succeeded": {
+      const p = event.payload;
+      if (p.kind !== "effector") {
+        return run;
+      }
+      const hash = own(run.effectHashes, p.idempotencyKey);
+      return { ...run, applied: { ...mark, ...(hash === undefined ? {} : { hash }) } };
+    }
+    case "change.resolved": {
+      // The latest wins: a pull request closed and then reopened and merged ends up merged.
+      const p = event.payload;
+      return {
+        ...run,
+        resolution: {
+          ...mark,
+          kind: p.resolution,
+          ...(p.artifactHash === undefined ? {} : { hash: p.artifactHash }),
+          ...(p.by === undefined ? {} : { by: p.by as Principal }),
+        },
+      };
+    }
+    case "change.reverted":
+      return run.revert ? run : { ...run, revert: mark };
+    default:
+      return run;
+  }
+}
+
+function addTokens(
+  into: { inputTokens?: number; outputTokens?: number },
+  usage: { inputTokens?: number; outputTokens?: number },
+): { inputTokens?: number; outputTokens?: number } {
+  return {
+    ...(into.inputTokens === undefined && usage.inputTokens === undefined
+      ? {}
+      : { inputTokens: (into.inputTokens ?? 0) + (usage.inputTokens ?? 0) }),
+    ...(into.outputTokens === undefined && usage.outputTokens === undefined
+      ? {}
+      : { outputTokens: (into.outputTokens ?? 0) + (usage.outputTokens ?? 0) }),
+  };
+}

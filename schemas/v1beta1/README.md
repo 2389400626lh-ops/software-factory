@@ -27,6 +27,7 @@ The rules for naming, compatibility and deprecation are in
 | `inbox-item.schema.json` | `InboxItem` | Read model: one row of the Inbox |
 | `run-summary.schema.json` | `RunSummary` | Read model: a run header, with its live fanout if it has one |
 | `evidence-card.schema.json` | `EvidenceCard` | Read model: what a person sees before deciding |
+| `ledger-entry.schema.json` | `LedgerEntry` | Record: one finished run or verification in the run ledger (packages/ledger) |
 | `common.schema.json` | — | Definitions the others share |
 
 ## Conventions

@@ -696,6 +696,48 @@
       "then": {
         "$ref": "#/$defs/BlackboardNoteAppendedEvent"
       }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "change.resolved"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ChangeResolvedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "change.reverted"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ChangeRevertedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "ledger.entry_imported"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/LedgerEntryImportedEvent"
+      }
     }
   ],
   "$defs": {
@@ -750,7 +792,10 @@
         "fanout.integrated",
         "loop.iteration_started",
         "loop.completed",
-        "blackboard.note_appended"
+        "blackboard.note_appended",
+        "change.resolved",
+        "change.reverted",
+        "ledger.entry_imported"
       ]
     },
     "TemplatePin": {
@@ -3977,6 +4022,187 @@
         },
         "payload": {
           "$ref": "#/$defs/BlackboardNoteAppendedPayload"
+        }
+      }
+    },
+    "ChangeResolvedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "resolution", "headSha", "observedVia"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "resolution": {
+          "description": "'merged': the change landed on its base branch. 'closed': it was closed without merging.",
+          "type": "string",
+          "enum": ["merged", "closed"]
+        },
+        "headSha": {
+          "description": "The change's head commit when it was merged or closed.",
+          "$ref": "common.schema.json#/$defs/GitSha"
+        },
+        "artifactHash": {
+          "description": "The artifact version of that head, when the observer computed it. A hash no gate pass saw counts as an edit after the passing version.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "mergeSha": {
+          "description": "The merge commit, for 'merged'.",
+          "$ref": "common.schema.json#/$defs/GitSha"
+        },
+        "by": {
+          "description": "Who merged or closed it.",
+          "$ref": "common.schema.json#/$defs/Principal"
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "observedVia": {
+          "description": "How the observer learned of it: a forge webhook, polling, or a GitHub Action triggered by the close.",
+          "type": "string",
+          "enum": ["webhook", "poll", "action"]
+        }
+      }
+    },
+    "ChangeResolvedEvent": {
+      "description": "A change the run produced or verified, such as a pull request, was merged or closed outside the factory's own effectors. The ledger derives verify-only outcomes from it.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "change.resolved"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ChangeResolvedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          }
+        }
+      }
+    },
+    "ChangeRevertedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "detectedBy"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "revertSha": {
+          "description": "The commit that reverted the change.",
+          "$ref": "common.schema.json#/$defs/GitSha"
+        },
+        "by": {
+          "description": "Who reverted it.",
+          "$ref": "common.schema.json#/$defs/Principal"
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "detectedBy": {
+          "description": "'revert_watch': the run's revert-watch timer window found it. 'observer': the forge observer matched a revert commit or PR. 'person': someone marked it.",
+          "type": "string",
+          "enum": ["revert_watch", "observer", "person"]
+        },
+        "reason": {
+          "$ref": "common.schema.json#/$defs/Code"
+        }
+      }
+    },
+    "ChangeRevertedEvent": {
+      "description": "A change the run landed was reverted. The ledger records the outcome as 'reverted' and earned autonomy demotes on it.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "change.reverted"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ChangeRevertedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["system", "user"]
+            }
+          }
+        }
+      }
+    },
+    "LedgerEntryImportedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["entry"],
+      "properties": {
+        "entry": {
+          "$ref": "ledger-entry.schema.json"
+        },
+        "file": {
+          "description": "The name of the JSONL file it came from, such as a GitHub Actions artifact.",
+          "type": "string",
+          "minLength": 1
+        },
+        "fileDigest": {
+          "description": "SHA-256 of that file.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      }
+    },
+    "LedgerEntryImportedEvent": {
+      "description": "A ledger entry produced elsewhere, such as by 'factory gate run' in a GitHub Action, was imported. Importing appends only entries that change the ledger, so the ledger stays rebuildable from the log.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "ledger.entry_imported"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/LedgerEntryImportedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["user", "system"]
+            }
+          }
         }
       }
     }

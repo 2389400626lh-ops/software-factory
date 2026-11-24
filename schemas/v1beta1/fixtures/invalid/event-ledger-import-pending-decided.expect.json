@@ -1,0 +1,8 @@
+{
+  "kind": "Event",
+  "why": "An imported ledger entry that is pending yet names how its outcome was determined.",
+  "error": {
+    "pointer": "/payload/entry/outcome/basis",
+    "keyword": "const"
+  }
+}

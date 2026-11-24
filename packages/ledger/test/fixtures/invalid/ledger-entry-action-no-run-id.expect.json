@@ -1,0 +1,9 @@
+{
+  "kind": "LedgerEntry",
+  "why": "An entry from a GitHub Action that does not say which workflow run produced it.",
+  "error": {
+    "pointer": "/provenance",
+    "keyword": "required",
+    "params": { "missingProperty": "workflowRunId" }
+  }
+}

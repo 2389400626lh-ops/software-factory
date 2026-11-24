@@ -98,6 +98,19 @@
         "fast-check": "^4.3.0",
       },
     },
+    "packages/ledger": {
+      "name": "@agentrail/ledger",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "@agentrail/core": "workspace:*",
+        "@agentrail/store": "workspace:*",
+        "fast-check": "4.11.0",
+        "yaml": "2.9.1",
+      },
+    },
     "packages/model-proxy": {
       "name": "@agentrail/model-proxy",
       "version": "0.0.0",
@@ -184,6 +197,8 @@
     "@agentrail/gates": ["@agentrail/gates@workspace:packages/gates"],
 
     "@agentrail/harness": ["@agentrail/harness@workspace:packages/harness"],
+
+    "@agentrail/ledger": ["@agentrail/ledger@workspace:packages/ledger"],
 
     "@agentrail/model-proxy": ["@agentrail/model-proxy@workspace:packages/model-proxy"],
 
@@ -786,6 +801,8 @@
     "zod-to-json-schema": ["zod-to-json-schema@3.25.2", "", { "peerDependencies": { "zod": "^3.25.28 || ^4" } }, "sha512-O/PgfnpT1xKSDeQYSCfRI5Gy3hPf91mKVDuYLUHZJMiDFptvP41MSnWofm8dnCm0256ZNfZIM7DSzuSMAFnjHA=="],
 
     "@agentrail/contracts/yaml": ["yaml@2.9.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw=="],
+
+    "@agentrail/ledger/yaml": ["yaml@2.9.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw=="],
 
     "@agentrail/spike-runtime/yaml": ["yaml@2.9.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw=="],
 
