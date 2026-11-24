@@ -39,6 +39,7 @@ export function supervised(
   stdin: Uint8Array,
   timeoutMs?: number,
 ): SandboxProcess {
+  const started = Date.now();
   const { child, exited } = launch(invocation);
   if (stdin.length) child.stdin.write(stdin);
   const sent = new Set<SandboxSignal>();
@@ -70,7 +71,10 @@ export function supervised(
     clearTimeout(timer);
     clearTimeout(watchdog);
     if (code === null) return { code: null, reason: "error" };
-    if (code === 252 && timedOut) return { code: null, reason: "timeout" };
+    // 252 is the in-box supervisor's own deadline. Under load the host timer can fire after the
+    // process has already exited, so a deadline that has passed counts even if our timer hasn't.
+    const deadlinePassed = timeoutMs !== undefined && Date.now() - started >= timeoutMs;
+    if (code === 252 && (timedOut || deadlinePassed)) return { code: null, reason: "timeout" };
     if (code === 253 && sent.size) return { code: null, reason: "killed" };
     return { code, reason: "exit" };
   });

@@ -1,7 +1,7 @@
 {
   "runtime": "bun-1.2.15",
   "platform": "darwin-arm64",
-  "date": "2026-11-24T12:36:33.296Z",
+  "date": "2026-11-24T14:12:33.138Z",
   "replays": {
     "total": 20,
     "failures": 0,
@@ -14,7 +14,7 @@
         "status": "completed",
         "error": null,
         "events": 5,
-        "ms": 33,
+        "ms": 24,
         "problems": []
       },
       {
@@ -25,7 +25,7 @@
         "status": "completed",
         "error": null,
         "events": 11,
-        "ms": 24,
+        "ms": 21,
         "problems": []
       },
       {
@@ -36,7 +36,7 @@
         "status": "completed",
         "error": null,
         "events": 10,
-        "ms": 25,
+        "ms": 22,
         "problems": []
       },
       {
@@ -58,7 +58,7 @@
         "status": "completed",
         "error": null,
         "events": 5,
-        "ms": 24,
+        "ms": 22,
         "problems": []
       },
       {
@@ -69,7 +69,7 @@
         "status": "completed",
         "error": null,
         "events": 5,
-        "ms": 24,
+        "ms": 20,
         "problems": []
       },
       {
@@ -91,7 +91,7 @@
         "status": "completed",
         "error": null,
         "events": 4,
-        "ms": 23,
+        "ms": 21,
         "problems": []
       },
       {
@@ -102,7 +102,7 @@
         "status": "failed",
         "error": "rate_limited",
         "events": 15,
-        "ms": 24,
+        "ms": 20,
         "problems": []
       },
       {
@@ -113,7 +113,7 @@
         "status": "failed",
         "error": "no_terminal_event",
         "events": 3,
-        "ms": 25,
+        "ms": 21,
         "problems": []
       },
       {
@@ -124,7 +124,7 @@
         "status": "completed",
         "error": null,
         "events": 20,
-        "ms": 24,
+        "ms": 21,
         "problems": []
       },
       {
@@ -135,7 +135,7 @@
         "status": "failed",
         "error": "max_turns",
         "events": 9,
-        "ms": 24,
+        "ms": 23,
         "problems": []
       },
       {
@@ -146,7 +146,7 @@
         "status": "completed",
         "error": null,
         "events": 8,
-        "ms": 24,
+        "ms": 22,
         "problems": []
       },
       {
@@ -157,7 +157,7 @@
         "status": "completed",
         "error": null,
         "events": 6,
-        "ms": 23,
+        "ms": 24,
         "problems": []
       },
       {
@@ -168,7 +168,7 @@
         "status": "completed",
         "error": null,
         "events": 23,
-        "ms": 22,
+        "ms": 23,
         "problems": []
       },
       {
@@ -179,7 +179,7 @@
         "status": "completed",
         "error": null,
         "events": 5,
-        "ms": 23,
+        "ms": 24,
         "problems": []
       },
       {
@@ -190,7 +190,7 @@
         "status": "completed",
         "error": null,
         "events": 5,
-        "ms": 24,
+        "ms": 23,
         "problems": []
       },
       {
@@ -201,7 +201,7 @@
         "status": "failed",
         "error": "auth_failed",
         "events": 5,
-        "ms": 24,
+        "ms": 23,
         "problems": []
       },
       {
@@ -212,7 +212,7 @@
         "status": "completed",
         "error": null,
         "events": 8,
-        "ms": 23,
+        "ms": 22,
         "problems": []
       },
       {
@@ -223,7 +223,7 @@
         "status": "completed",
         "error": null,
         "events": 9,
-        "ms": 24,
+        "ms": 23,
         "problems": []
       }
     ]
@@ -252,7 +252,7 @@
       "ignoresSignals": true,
       "statuses": "interrupted",
       "n": 5,
-      "p50": 2005,
+      "p50": 2004,
       "p95": 2006,
       "max": 2006
     },
@@ -261,25 +261,25 @@
       "ignoresSignals": true,
       "statuses": "interrupted",
       "n": 5,
-      "p50": 2006,
-      "p95": 2008,
-      "max": 2008
+      "p50": 2003,
+      "p95": 2004,
+      "max": 2004
     }
   ],
   "turnOverheadMs": [
     {
       "harness": "claude-code",
       "n": 20,
-      "p50": 23,
-      "p95": 44,
-      "max": 44
+      "p50": 19,
+      "p95": 36,
+      "max": 36
     },
     {
       "harness": "codex",
       "n": 20,
-      "p50": 23,
-      "p95": 25,
-      "max": 25
+      "p50": 19,
+      "p95": 23,
+      "max": 23
     }
   ]
 }

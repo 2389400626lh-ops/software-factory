@@ -65,10 +65,13 @@ function readHooks(): Record<string, boolean> {
 }
 
 function warnIfWrongNode(): void {
-  const major = Number(process.versions.node.split(".")[0]);
-  if (major !== 24) {
+  // This script runs under Bun, whose process.versions.node is its compatibility level, not the
+  // Node that Vitest will use. Ask the `node` on PATH instead.
+  const result = spawnSync("node", ["--version"], { cwd: ROOT, encoding: "utf8" });
+  const version = result.status === 0 ? result.stdout.trim().replace(/^v/, "") : "not found";
+  if (Number(version.split(".")[0]) !== 24) {
     console.warn(
-      `ci: Node ${process.versions.node} is running, CI uses Node 24. Run \`source ~/.nvm/nvm.sh && nvm use\` first.`,
+      `ci: the node on PATH is ${version}, CI uses Node 24. Run \`source ~/.nvm/nvm.sh && nvm use\` first.`,
     );
   }
 }
