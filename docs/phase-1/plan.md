@@ -1,0 +1,84 @@
+# Phase 1: solo factory, release 0.1
+
+**Status:** Wave 1 running (started 2026-11-24).
+
+The goal, scope and exit criteria are in [architecture-plan §9](../architecture-plan.md#phase-1-solo-factory-release-01-8-weeks). This file is the task board. The lead (Opus 5.5) owns it: writes the shared contracts, briefs every task, reviews and merges each branch through a pull request, and runs the end-to-end checks.
+
+## Kickoff decisions
+
+- **v1beta1 stays unfrozen.** The schema `$id` domain is still the owner's open question. Phase 1 may change v1beta1 schemas; record each change in `schemas/v1beta1/CHANGELOG.md`. No `v1beta1` tag until the owner confirms the domain.
+- **GitHub App setup moves into 1a.** The plan puts the manifest flow in `factory init` (1b), but GitHub only lets an App create check runs, and the evidence card is a check run. So 1a builds the manifest flow as a library (P1-11), and `factory init` reuses it in 1b.
+- **No microVM provider in Phase 1.** The owner decided cloud and microVM adapters come later from contributors. Phase 1 ships Docker and SSH; the adapter kit from P0-17 stays the way in.
+- **Live runs need the owner.** Tasks use fakes and recorded fixtures only (AGENTS.md rule 6). The live checks (ADR-0001 L1–L6, ADR-0002 C1–C4) and the first real PR verification are lead steps that need the owner's go-ahead and credentials.
+- **No desktop app.** The architecture plan has none (it avoids T3's Electron shell, §7.2). The UI is the web app that `factory up` serves on localhost. A desktop shell would be a new decision for the owner.
+
+## Milestones and when you can test
+
+| Checkpoint | What you can test | Still a stub |
+|---|---|---|
+| **Now** | The web prototype on fixture data (`bun run --cwd apps/web dev`): every screen, all fake | Everything behind the screens |
+| **1a, Wave 1 done** | `factory up` starts a local server and serves the web app from it; runs, run detail, gates and live updates come over the real API from a seeded event log | Real PRs; Insights; approvals |
+| **1a done ("Verify")** | Label a PR (from any agent or a person) on a test repo. Gates run in a Docker verifier, the evidence card appears as a GitHub check, and the web app shows the run, its Gates and Timeline tabs, and Insights v0. The same gates run as a GitHub Action (`factory gate run --pr N`) | Inbox decisions, Approvals, Decision, Sandbox and Trace tabs, New work item, Workflows, agent runs |
+| **1b checkpoint ("first loop")** | Label an issue. Claude Code works on it in a Docker sandbox, gates run, you approve in the web app, and the bot opens the PR | Codex, SSH sandboxes, GitHub-review approvals, merge, budgets |
+| **1b done = release 0.1** | The whole `dev.issue-to-pr` workflow, end to end: intake, both harnesses, Docker and SSH, approvals in the web app or through GitHub review, merge through the git proxy, budgets, Insights. The red-team issue fails safely | Phase 2 items (team, Slack, broker in front of MCP) |
+
+## Shared contracts (owned by the lead)
+
+Task agents code against these and don't edit them. Ask in your report if you need a change.
+
+- [`packages/gates/src/contract.ts`](../../packages/gates/src/contract.ts): `Change`, `ChangeReader`, `EvidenceSink`, `VerifierWorkspace`/`VerifierProvider`, `ResolvedGate`, `GateContext`, `GateOutcome`, `GateTier` and `GateEvaluator`. Every gate implementation is a `GateEvaluator`.
+- [`packages/contracts/src/api.ts`](../../packages/contracts/src/api.ts): HTTP API v0 between `factory up` and the web app (routes, response types, Host/Origin rules, SSE resume).
+- [`packages/contracts/src/envelope.ts`](../../packages/contracts/src/envelope.ts) and the v1beta1 schemas, as in Phase 0. Gate results are the existing `gate.*` catalog events; the evidence card is `evidence-card.schema.json`.
+
+## Roster
+
+Models are chosen per task, as in Phase 0. Every task runs in its own worktree, branches from the wave's base commit, and is merged by the lead through a pull request with signed-off commits.
+
+### Wave 0 (lead)
+
+| ID | Task | Deliverable |
+|---|---|---|
+| P1-00 | Board, shared contracts, AGENTS.md for Phase 1 | This file; `packages/gates` skeleton with `contract.ts`; `packages/contracts/src/api.ts` |
+
+### Wave 1: Milestone 1a building blocks (parallel)
+
+| ID | Task | Lane | Model | Deliverable |
+|---|---|---|---|---|
+| P1-01 | Gate engine and static built-ins | `packages/gates` (not `contract.ts`) | Fable 5.2 | `runGatePass`: tier order, parallel tiers, stop at first mandatory failure, enforcement levels, error retry, timeouts, cache, fingerprints, agent feedback, `gate.*` events, evidence-card rows. Built-ins: `protected_paths`, `diff_limits`, `dedupe`, `changed_files_match_intent`, `policy` (CEL) |
+| P1-02 | Verifier sandbox and execution gates | `packages/verifier` | GPT-6.2 Sol | `VerifierProvider` for Docker (and local, marked weaker): clean base and head checkouts fetched outside the box. Evaluators: `command`, `fail_to_pass`, `secret_scan`. JUnit parsing, flaky rerun |
+| P1-03 | GitHub client, check runs and GitHub gates | `packages/github` | GPT-6.2 Astra | REST client (App JWT, installation tokens, pagination, rate limits), PR to `Change`, `ChangeReader`, evidence card as a check run with annotations, `required_checks` and `external_check` evaluators, webhook signatures, an in-process fake GitHub |
+| P1-04 | Run ledger and Insights v0 | `packages/ledger`, `schemas/v1beta1/ledger-entry.schema.json` (+ generated types, the schema registry) | Sonnet 5.5 | Ledger entry schema; projection from catalog events; JSONL export and idempotent import; Insights v0 (acceptance and cost per kind of task, failure fingerprints, flaky tests) |
+| P1-05 | Coordinator HTTP API and `factory up` | `packages/server`, `packages/cli/src/up*.ts` plus the `up` case in the CLI's arg parsing | Opus 5.5 | Hono server implementing API v0 over an injected read-model source; SSE with resume; Host/Origin checks; serves the built web app; `factory up` starts store + server on 127.0.0.1 |
+| P1-06 | Web app over the real API | `apps/web` | Opus 5.5 | HTTP `FactoryClient` over API v0 with SSE reconnect; mapping from contract read models; verify-only run view; approval carry-over aligned with the server rule; fixtures still selectable |
+| P1-07 | Run events onto the named catalog | `packages/runs` | GPT-6.2 Sol | The run machine consumes and produces catalog `FactoryEvent`s; every event it emits validates against `events.schema.json` |
+| P1-08 | LLM judge (advisory) | `packages/judge` | Sonnet 5.5 | `llm_judge` evaluator: rubric, work item + artifact only, a different vendor's model, strict structured output, injection hardening, cost; model client interface with a fake and a model-proxy adapter |
+| P1-09 | CEL `dyn` | `packages/cel`, `go/cel-wasm` | GPT-6.2 Sol | Declarable `dyn` (and lists/maps of it); open schema fields readable in expressions; rebuilt Wasm; conformance rerun |
+| P1-10 | Infra follow-ups | `packages/store`, `.github/workflows`, `scripts/ci`, `docs/ci.md` | Haiku 5.5 | SQLite adapter injected by the entry point (ADR-0007); CI jobs for the Docker/SSH sandbox suite and the gateway stack, inside `CI passed` |
+| P1-11 | GitHub App setup | `packages/github-app` | Sonnet 5.5 | Manifest flow (local callback, state check, code exchange, install link) and a credential store (0600 file backend, redaction); tested against a fake |
+
+### Wave 2: Milestone 1a assembled (after Wave 1 merges)
+
+| ID | Task | Deliverable |
+|---|---|---|
+| P1-12 | `factory gate run --pr N` and the GitHub Action | CLI command; `action.yml`; verify-only matching by label or bot author in `factory.yaml`; ledger records uploaded as workflow artifacts; `factory ledger import` |
+| P1-13 | Verify mode in `factory up` | PR polling (webhook optional), a gate pass per head SHA, check run, events in the store, ledger, live UI; `factory github-app create`; the `rerun_gate` action |
+| P1-14 | Web: Insights v0 and verify runs on real data | Insights from the ledger route (API v0 gains `GET /ledger`); polish against the real server |
+
+### Wave 3: Milestone 1a exit (lead)
+
+- Cross-vendor review: GPT-6.2 Astra reviews the Claude-written tasks; Fable 5.2 reviews the Codex-written ones. The lead fixes or delegates the findings.
+- **1a exit check:** on a test repo, with a GitHub App the owner creates through P1-11's flow, a labeled PR gets a gate pass in Docker, an evidence-card check run, a ledger entry and a live run in the web app; the same PR passes through the GitHub Action. Needs the owner's go-ahead.
+
+### Milestone 1b (planned when 1a lands)
+
+`factory init`; the workflow interpreter running `dev.issue-to-pr` (agent stages through the harness drivers in sandboxes); intake from GitHub label or assignment, the web app's New work item, and cron; approvals in the web app and through GitHub review; effectors (open PR, comment, merge) through the git proxy in `factory-net` with branch-prefix enforcement; `simulate`, `replay`, `plan`, `explain`; resources (git-catalog resolver, tool allowlists, optional ARR bundles); budgets per run and OpenTelemetry spans; the rest of the UI. The live checks run before the first agent stage. The 1b exit adds the red-team issue and two weeks of dogfooding on this repo.
+
+## Rules for Phase 1 tasks
+
+- AGENTS.md applies. In particular: stay in your lane; signed-off commits; no push or merge; no secrets; no live agent or model runs and no calls to api.github.com (use fakes); Docker names `sf-p1-<task>-*`; tests bind `127.0.0.1:0`.
+- Third-party code only from permissive licenses, pinned, recorded in `THIRD_PARTY.md` (describe the row in your report if `THIRD_PARTY.md` is outside your lane).
+- New dependencies: pin exact versions, check the license is on the allow list, run `bun install`, and commit `bun.lock`. The lead regenerates it on merge.
+
+## Integration notes (lead)
+
+Filled in as branches merge.

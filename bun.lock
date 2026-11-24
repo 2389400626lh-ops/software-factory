@@ -1,5 +1,6 @@
 {
   "lockfileVersion": 1,
+  "configVersion": 0,
   "workspaces": {
     "": {
       "name": "software-factory",
@@ -78,6 +79,13 @@
         "@types/pg": "^8.15.5",
         "fast-check": "^4.3.0",
         "pg": "^8.16.3",
+      },
+    },
+    "packages/gates": {
+      "name": "@agentrail/gates",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
       },
     },
     "packages/harness": {
@@ -172,6 +180,8 @@
     "@agentrail/contracts": ["@agentrail/contracts@workspace:packages/contracts"],
 
     "@agentrail/core": ["@agentrail/core@workspace:packages/core"],
+
+    "@agentrail/gates": ["@agentrail/gates@workspace:packages/gates"],
 
     "@agentrail/harness": ["@agentrail/harness@workspace:packages/harness"],
 
