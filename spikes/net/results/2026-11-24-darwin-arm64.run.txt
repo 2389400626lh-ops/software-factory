@@ -1,0 +1,65 @@
+
+==> build factory-net
+factory-net spike (tailscale.com v1.104.7)
+
+==> start Headscale (sf-p0-07-headscale on 127.0.0.1:58080)
+ Network sf-p0-07-net Creating 
+ Volume sf-p0-07-headscale-data Creating 
+ Volume sf-p0-07-headscale-data Created 
+ Network sf-p0-07-net Created 
+ Container sf-p0-07-headscale Creating 
+ Container sf-p0-07-headscale Created 
+ Container sf-p0-07-headscale Starting 
+ Container sf-p0-07-headscale Started 
+ Container sf-p0-07-headscale Waiting 
+ Container sf-p0-07-headscale Healthy 
+headscale version v0.29.7
+
+==> create users and pre-auth keys (keys never printed)
+worker key: tags ["tag:worker"], reusable; alice key: user 2
+
+==> start the TypeScript servers behind each node
+
+==> start three factory-net nodes
+all three Running after 5 s
+
+==> expire the pre-auth keys now that every node has joined
+alice-laptop   100.64.0.1,fd7a:115c:a1e0::1   user=alice tags=-
+worker-2       100.64.0.3,fd7a:115c:a1e0::3   user=tagged-devices tags=tag:worker
+worker-1       100.64.0.2,fd7a:115c:a1e0::2   user=tagged-devices tags=tag:worker
+
+==> check the policy's tests against the live tailnet
+Policy is valid
+
+==> demo
+PASS  workers are tagged nodes with no user; alice's laptop is a user node
+PASS  Headscale issues no tailnet certificates (certDomains empty)
+PASS  alice -> worker-1: allowed; WhoIs names alice (user node) with the operator capability
+PASS  worker-2 -> worker-1: allowed; WhoIs says tagged node, no user, worker capability
+PASS  a spoofed Factory-Net-Remote-Addr header is replaced with the real caller
+PASS  worker-1 -> alice-laptop: denied by the ACL (factory-net reports dial_failed)
+PASS  worker-2 -> alice-laptop: denied by the ACL
+PASS  the proxy refuses non-tailnet destinations
+8/8 checks passed (main)
+
+==> restart worker-1 from its state dir, with no auth key (the key is expired anyway)
+PASS  worker-1 rejoins from its state dir after a restart, without an auth key
+1/1 checks passed (restart)
+
+==> outbound connections held by the factory-net processes
+established TCP:
+   1 127.0.0.1:55119->127.0.0.1:58080
+   1 127.0.0.1:55121->127.0.0.1:58080
+   1 127.0.0.1:55183->127.0.0.1:58080
+   1 127.0.0.1:55184->127.0.0.1:58080
+   1 127.0.0.1:55344->127.0.0.1:58080
+   1 127.0.0.1:55451->127.0.0.1:58080
+   1 127.0.0.1:55454->127.0.0.1:58010
+UDP sockets (WireGuard/magicsock):
+   2 *:58041
+   2 *:58042
+   2 *:58043
+
+==> done: evidence in spikes/net/results/latest.json
+
+==> cleanup

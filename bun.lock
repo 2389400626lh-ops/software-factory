@@ -29,9 +29,15 @@
       "name": "@agentrail/contracts",
       "version": "0.0.0",
     },
+    "packages/net": {
+      "name": "@agentrail/net",
+      "version": "0.0.0",
+    },
   },
   "packages": {
     "@agentrail/contracts": ["@agentrail/contracts@workspace:packages/contracts"],
+
+    "@agentrail/net": ["@agentrail/net@workspace:packages/net"],
 
     "@agentrail/web": ["@agentrail/web@workspace:apps/web"],
 

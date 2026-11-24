@@ -1,0 +1,40 @@
+// Tailnet policy for the P0-07 spike (Headscale v0.29.7).
+//
+// - Workers are tagged nodes (tag:worker). They carry no user identity.
+// - People (any user-owned node) may call workers.
+// - Workers may call each other.
+// - Nothing lets a worker open a connection to a person's machine.
+//
+// Each grant also attaches an app capability, so WhoIs on the worker tells
+// the factory what role the caller has. The capability value is opaque JSON
+// to the control plane.
+{
+  "tagOwners": {
+    "tag:worker": ["factory-admin@"],
+  },
+
+  "grants": [
+    {
+      "src": ["autogroup:member"],
+      "dst": ["tag:worker"],
+      "ip": ["tcp:80", "tcp:443"],
+      "app": {
+        "agentrail.dev/cap/factory": [{ "role": "operator" }],
+      },
+    },
+    {
+      "src": ["tag:worker"],
+      "dst": ["tag:worker"],
+      "ip": ["tcp:80", "tcp:443"],
+      "app": {
+        "agentrail.dev/cap/factory": [{ "role": "worker" }],
+      },
+    },
+  ],
+
+  // Checked by Headscale when it loads the policy.
+  "tests": [
+    { "src": "alice@", "accept": ["tag:worker:80"] },
+    { "src": "tag:worker", "accept": ["tag:worker:80"], "deny": ["alice@:80"] },
+  ],
+}

@@ -1,0 +1,6 @@
+{
+  "port": 80,
+  "target": "http://127.0.0.1:58010",
+  "tls": "none",
+  "url": "http://worker-1.factory.internal"
+}

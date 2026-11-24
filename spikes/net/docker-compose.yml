@@ -1,0 +1,29 @@
+# Headscale for the P0-07 networking spike. Binds 127.0.0.1 only:
+# 58080/tcp (control API and DERP) and 58034/udp (STUN).
+name: sf-p0-07
+services:
+  headscale:
+    # headscale v0.29.7 (2026-10-30), multi-arch index digest
+    image: headscale/headscale:0.29.7@sha256:11f81665e842809db9fe3006a38c56a66e968baa5abd4bac498e86445572b970
+    container_name: sf-p0-07-headscale
+    command: ["serve"]
+    ports:
+      - "127.0.0.1:58080:8080"
+      - "127.0.0.1:58034:58034/udp"
+    volumes:
+      - ./headscale/config.yaml:/etc/headscale/config.yaml:ro
+      - ./headscale/policy.hujson:/etc/headscale/policy.hujson:ro
+      - sf-p0-07-headscale-data:/var/lib/headscale
+    networks:
+      - sf-p0-07-net
+    healthcheck:
+      test: ["CMD", "/ko-app/headscale", "health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+networks:
+  sf-p0-07-net:
+    name: sf-p0-07-net
+volumes:
+  sf-p0-07-headscale-data:
+    name: sf-p0-07-headscale-data

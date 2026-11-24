@@ -1,0 +1,25 @@
+{
+  "kind": "user",
+  "node": {
+    "id": "nAlice",
+    "name": "alice-laptop.factory.internal",
+    "hostName": "alice-laptop",
+    "tailscaleIPs": [
+      "100.64.0.1",
+      "fd7a:115c:a1e0::1"
+    ]
+  },
+  "user": {
+    "id": "2",
+    "loginName": "alice",
+    "displayName": "Alice"
+  },
+  "tags": [],
+  "capMap": {
+    "agentrail.dev/cap/factory": [
+      {
+        "role": "operator"
+      }
+    ]
+  }
+}
