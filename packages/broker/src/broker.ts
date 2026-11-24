@@ -1,5 +1,5 @@
 import type { JSONWebKeySet } from "jose";
-import { type AdminCommand, verifyAdminCommand } from "./admin.ts";
+import { type AdminCommand, type RequiredConnection, verifyAdminCommand } from "./admin.ts";
 import { createReplayCache } from "./client-auth.ts";
 import {
   type AuditEvent,
@@ -13,8 +13,10 @@ import { createRunRegistry, type RunRegistry } from "./runs.ts";
 import type { Secret } from "./secret.ts";
 import {
   createUpstreamTokenSource,
+  type RevocationResult,
   type UpstreamResource,
   type UpstreamTokenSource,
+  type UpstreamTokenSourceOptions,
 } from "./upstream.ts";
 import { createMemoryVault, type GrantKey, type GrantVault } from "./vault.ts";
 
@@ -38,12 +40,29 @@ export interface BrokerConfig {
   /** Cap on the `expires_in` reported to the gateway. Defaults to 300 s. */
   readonly maxTokenTtlSeconds?: number;
   readonly audit?: (event: AuditEvent) => void;
+  /** Timeouts and queue limits for requests to upstream authorization servers. */
+  readonly upstream?: Pick<
+    UpstreamTokenSourceOptions,
+    "requestTimeoutMs" | "maxQueueWaitMs" | "maxQueuedPerConnection" | "maxQueuedPerRun"
+  >;
 }
 
 export interface MissingConnection {
   readonly resource: string;
   readonly subject: string;
-  readonly reason: "unknown_resource" | "needs_connection";
+  /**
+   * `insufficient_scope`: a connection exists, but its grant lacks a scope the
+   * run needs. Reconnecting with that scope fixes it.
+   */
+  readonly reason: "unknown_resource" | "needs_connection" | "insufficient_scope";
+  /** With `insufficient_scope`: the scopes the grant lacks. */
+  readonly missingScopes?: readonly string[];
+}
+
+/** What ending a run did to its upstream tokens. */
+export interface EndRunResult extends RevocationResult {
+  /** False when the run was never registered. It is remembered as ended anyway. */
+  readonly known: boolean;
 }
 
 export type StartRunResult =
@@ -54,12 +73,31 @@ export type StartRunResult =
 export interface Broker {
   /** The HTTP surface, as a fetch-style handler. */
   fetch(request: Request): Promise<Response>;
-  /** Stores the refresh token a connection flow produced. */
-  connect(key: GrantKey, grant: { refreshToken: Secret; scopes: readonly string[] }): Promise<void>;
-  /** Checks that every connection a run needs exists, before the run starts. */
-  preflight(actor: string, resources: readonly string[]): Promise<MissingConnection[]>;
+  /**
+   * Stores the refresh token a connection flow produced, replacing any earlier
+   * grant for the same connection. Active runs are affected at once: tokens
+   * minted from the earlier grant are no longer handed out and are revoked.
+   * This is the only way a grant may be written: the vault must not be
+   * changed behind the broker's back.
+   */
+  connect(
+    key: GrantKey,
+    grant: { refreshToken: Secret; scopes: readonly string[] },
+  ): Promise<RevocationResult>;
+  /** Removes a connection. Takes effect for active runs the same way `connect` does. */
+  disconnect(key: GrantKey): Promise<RevocationResult>;
+  /**
+   * Checks, before a run starts, that every connection it needs exists and was
+   * granted the scopes the run's profile uses.
+   */
+  preflight(actor: string, resources: readonly RequiredConnection[]): Promise<MissingConnection[]>;
   startRun(run: Extract<AdminCommand, { cmd: "run.start" }>["run"]): Promise<StartRunResult>;
-  endRun(runId: string): Promise<{ known: boolean; revoked: number; failed: number }>;
+  /**
+   * Ends a run and revokes its upstream tokens. Idempotent, and worth
+   * repeating while `failed` is above zero: each call retries the revocations
+   * that have not been acknowledged yet.
+   */
+  endRun(runId: string): Promise<EndRunResult>;
   /** The broker's public keys, for upstream authorization servers. */
   jwks(): JSONWebKeySet;
 }
@@ -77,6 +115,7 @@ export function createBroker(config: BrokerConfig): Broker {
     clientKey: config.clientKey,
     fetch: config.fetch ?? fetch,
     now,
+    ...config.upstream,
   });
   const issuer = config.issuer;
   const tokenEndpoint = `${issuer}/token`;
@@ -98,26 +137,53 @@ export function createBroker(config: BrokerConfig): Broker {
 
   const broker: Broker = {
     async connect(key, grant) {
-      await vault.put(key, { refreshToken: grant.refreshToken, scopes: [...grant.scopes] });
+      const retired = await tokens.replaceGrant(key, {
+        refreshToken: grant.refreshToken,
+        scopes: [...grant.scopes],
+      });
       audit({
         at: now(),
         event: "connection.stored",
         actor: key.subject,
         resource: key.resource,
         scopes: grant.scopes,
+        detail: { retired },
       });
+      return retired;
+    },
+
+    async disconnect(key) {
+      const retired = await tokens.replaceGrant(key, undefined);
+      audit({
+        at: now(),
+        event: "connection.removed",
+        actor: key.subject,
+        resource: key.resource,
+        detail: { retired },
+      });
+      return retired;
     },
 
     async preflight(actor, wanted) {
       const missing: MissingConnection[] = [];
-      for (const resource of wanted) {
+      for (const { resource, scopes } of wanted) {
         const upstream = resources.get(resource);
         if (upstream === undefined) {
           missing.push({ resource, subject: actor, reason: "unknown_resource" });
-        } else if (
-          !(await tokens.hasGrant({ issuer: upstream.issuer, subject: actor, resource }))
-        ) {
+          continue;
+        }
+        const granted = await tokens.grantScopes({
+          issuer: upstream.issuer,
+          subject: actor,
+          resource,
+        });
+        if (granted === undefined) {
           missing.push({ resource, subject: actor, reason: "needs_connection" });
+          continue;
+        }
+        const missingScopes = scopes.filter((scope) => !granted.includes(scope));
+        if (missingScopes.length > 0) {
+          missing.push({ resource, subject: actor, reason: "insufficient_scope", missingScopes });
         }
       }
       return missing;
@@ -147,9 +213,9 @@ export function createBroker(config: BrokerConfig): Broker {
     async endRun(runId) {
       // Mark the run dead first, so nothing new is issued while tokens are revoked.
       const known = runs.end(runId);
-      const { revoked, failed } = await tokens.revokeRun(runId);
-      audit({ at: now(), event: "run.ended", run_id: runId, detail: { known, revoked, failed } });
-      return { known, revoked, failed };
+      const result = { known, ...(await tokens.revokeRun(runId)) };
+      audit({ at: now(), event: "run.ended", run_id: runId, detail: result });
+      return result;
     },
 
     jwks() {

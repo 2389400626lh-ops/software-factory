@@ -1,13 +1,20 @@
-export type { AdminCommand, SignAdminCommandInput, VerifyAdminCommandOptions } from "./admin.ts";
+export type {
+  AdminCommand,
+  RequiredConnection,
+  SignAdminCommandInput,
+  VerifyAdminCommandOptions,
+} from "./admin.ts";
 export {
   ADMIN_COMMAND_TYP,
   adminAudience,
+  requiredConnections,
   signAdminCommand,
   verifyAdminCommand,
 } from "./admin.ts";
 export type {
   Broker,
   BrokerConfig,
+  EndRunResult,
   MissingConnection,
   StartRunResult,
 } from "./broker.ts";
@@ -62,6 +69,7 @@ export type { RunRegistration, RunRegistry, RunStatus } from "./runs.ts";
 export { createRunRegistry } from "./runs.ts";
 export { Secret, secret } from "./secret.ts";
 export type {
+  RevocationResult,
   UpstreamError,
   UpstreamErrorCode,
   UpstreamResource,

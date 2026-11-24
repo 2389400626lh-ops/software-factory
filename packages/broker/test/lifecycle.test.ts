@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { createRunRegistry, generateSigningKey } from "../src/index.ts";
+import { createRunRegistry, generateSigningKey, requiredConnections } from "../src/index.ts";
 import {
   BOT,
   command,
@@ -25,7 +25,7 @@ function startCommand(run: Awaited<ReturnType<World["mint"]>>) {
       jti: run.claims.jti,
       exp: run.claims.exp,
       actor: run.claims.act.sub,
-      resources: Object.values(run.claims.allowed).map((server) => server.resource),
+      resources: requiredConnections(run.claims.allowed),
     },
   };
 }
@@ -43,7 +43,13 @@ describe("run lifecycle", () => {
       await command(world, { cmd: "run.end", run: { id: run.claims.run_id } }),
     );
     expect(ended.status).toBe(200);
-    expect(ended.body).toEqual({ status: "ended", known: true, revoked: 1, failed: 0 });
+    expect(ended.body).toEqual({
+      status: "ended",
+      known: true,
+      revoked: 1,
+      failed: 0,
+      pending: 0,
+    });
 
     // The token is still validly signed and unexpired; the run is over, so it is dead.
     expect(run.claims.exp).toBeGreaterThan(world.now());
@@ -72,6 +78,7 @@ describe("run lifecycle", () => {
       known: true,
       revoked: 2,
       failed: 0,
+      pending: 0,
     });
     expect(mine.some((token) => world.as.isActive(token))).toBe(false);
     // Another run's token is untouched: tokens are never shared between runs.
@@ -149,13 +156,42 @@ describe("preflight", () => {
   });
 
   it("reports resources the broker does not know and connections of other subjects", async () => {
-    expect(await world.broker.preflight(BOT, [TRACKER, WIKI])).toEqual([]);
-    expect(await world.broker.preflight("user:dana", [TRACKER])).toEqual([
+    const need = (resource: string, scopes: string[] = []) => ({ resource, scopes });
+    expect(await world.broker.preflight(BOT, [need(TRACKER), need(WIKI)])).toEqual([]);
+    expect(await world.broker.preflight("user:dana", [need(TRACKER)])).toEqual([
       { resource: TRACKER, subject: "user:dana", reason: "needs_connection" },
     ]);
-    expect(await world.broker.preflight(BOT, ["https://elsewhere.test/mcp"])).toEqual([
+    expect(await world.broker.preflight(BOT, [need("https://elsewhere.test/mcp")])).toEqual([
       { resource: "https://elsewhere.test/mcp", subject: BOT, reason: "unknown_resource" },
     ]);
+  });
+
+  it("refuses to start a run whose profile needs a scope the connection was never granted", async () => {
+    // The wiki connection has pages:read only.
+    const run = await world.mint({
+      allowed: {
+        ...READ_ONLY,
+        wiki: { resource: WIKI, tools: ["delete_page"], scopes: ["pages:read", "pages:write"] },
+      },
+    });
+    const result = await world.admin(await command(world, startCommand(run)));
+    expect(result.status).toBe(409);
+    expect(result.body).toEqual({
+      status: "needs_connection",
+      missing: [
+        {
+          resource: WIKI,
+          subject: BOT,
+          reason: "insufficient_scope",
+          missingScopes: ["pages:write"],
+        },
+      ],
+    });
+    expect((await world.exchange(run.token, TRACKER)).status).toBe(400);
+    // The same profile starts once the scope is there.
+    expect(await world.broker.preflight(BOT, [{ resource: WIKI, scopes: ["pages:read"] }])).toEqual(
+      [],
+    );
   });
 
   it("uses only the acting subject's connection, never another subject's", async () => {
@@ -225,9 +261,27 @@ describe("admin commands", () => {
     await expectUnauthorized("not-a-jwt");
     const bad = await command(world, {
       cmd: "run.start",
-      run: { id: "r_x", jti: "j", exp: world.now() + 60, actor: BOT, resources: ["nope"] },
+      run: {
+        id: "r_x",
+        jti: "j",
+        exp: world.now() + 60,
+        actor: BOT,
+        resources: [{ resource: "nope", scopes: [] }],
+      },
     });
     await expectUnauthorized(bad);
+    // The old shape (bare resource URIs, no scopes) and malformed scopes are refused too.
+    for (const resources of [
+      [TRACKER],
+      [{ resource: TRACKER }],
+      [{ resource: TRACKER, scopes: ["a b"] }],
+    ]) {
+      const legacy = await command(world, {
+        cmd: "run.start",
+        run: { id: "r_x", jti: "j", exp: world.now() + 60, actor: BOT, resources },
+      } as unknown as Parameters<typeof command>[1]);
+      await expectUnauthorized(legacy);
+    }
     const noAuth = await world.broker.fetch(
       new Request("https://broker.test/admin/commands", { method: "POST" }),
     );
