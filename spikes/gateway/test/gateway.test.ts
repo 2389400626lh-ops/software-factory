@@ -10,6 +10,7 @@
 import { generateSigningKey, mintRunToken, type SigningKey } from "@agentrail/broker";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { SignJWT } from "jose";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   GATEWAY_AUDIENCE,
@@ -145,6 +146,33 @@ describe("hidden tools are not listed", () => {
     });
     const session = await openSession(run.token);
     expect(await listTools(run.token, session)).toEqual([]);
+  });
+
+  it("a run token with an empty or missing allowed map reaches no server", async () => {
+    const empty = await startRun(coordinator, { allowed: {} });
+    // Signed by the real coordinator key, with the claim the CEL rule reads left out.
+    const { allowed: _dropped, ...withoutAllowed } = empty.claims;
+    const bare = await new SignJWT({ ...withoutAllowed, jti: crypto.randomUUID() })
+      .setProtectedHeader({ alg: "ES256", kid: coordinator.kid, typ: "run+jwt" })
+      .sign(coordinator.privateKey);
+
+    for (const token of [empty.token, bare]) {
+      const init = await rpc(HOST.gateway, token, request("initialize", INITIALIZE));
+      if (init.sessionId !== undefined) {
+        const list = await rpc(HOST.gateway, token, request("tools/list"), {
+          session: init.sessionId,
+        });
+        const tools = list.message?.result?.tools;
+        expect(tools === undefined || (Array.isArray(tools) && tools.length === 0)).toBe(true);
+      }
+      const call = await callTool(token, init.sessionId, "tracker_read_issue", { id: "1" });
+      expect(refused(call)).toBe(true);
+    }
+    for (const server of ["tracker", "wiki"] as const) {
+      const seen = await upstreamAudit(server);
+      expect(seen.tokens).toEqual([]);
+      expect(seen.calls).toEqual([]);
+    }
   });
 
   it("prompts, resources and resource templates are hidden and unreadable", async () => {

@@ -295,5 +295,7 @@ describe("the gateway config matches the spike's constants", () => {
     expect(real).not.toContain("failOpen");
     expect(real.match(/maxEntries: 0/g)?.length).toBe(2);
     expect(real.match(/condition: /g)?.length).toBe(2);
+    // The access log must not print query strings (a token could be in one).
+    expect(real).toMatch(/remove:\s+- http\.path\s+add:\s+http\.path: request\.path\b/);
   });
 });

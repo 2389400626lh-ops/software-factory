@@ -17,6 +17,14 @@
 config:
   adminAddr: "off"
   statsAddr: "off"
+  logging:
+    fields:
+      # The default access log prints the path with its query string. A token
+      # must never be put in a URL, but if one ever is, it must not be logged.
+      remove:
+        - http.path
+      add:
+        http.path: request.path
 
 binds:
   - port: 59000
