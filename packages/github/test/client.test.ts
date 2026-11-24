@@ -59,13 +59,17 @@ describe("REST and authentication", () => {
   });
   it("interrupts rate waits at the overall request timeout", async () => {
     fake = await createFakeGitHub();
-    fake.inject({ path: "/wait", status: 429, headers: { "retry-after": "1" } });
+    // A 30 s Retry-After against a 1 s overall budget: the wait is cut off and never retried.
+    // The budget is generous so a loaded machine still delivers the first request.
+    fake.inject({ path: "/wait", status: 429, headers: { "retry-after": "30" } });
     const client = createGitHubClient({
       ...fake,
-      timeoutMs: 50,
+      timeoutMs: 1000,
       tokenProvider: staticToken("test-token-read"),
     });
+    const started = Date.now();
     expect((await client.request("wait", Boolean)).ok).toBe(false);
+    expect(Date.now() - started).toBeLessThan(10_000);
     expect(fake.requests).toHaveLength(1);
   });
   for (const format of ["pkcs1", "pkcs8"] as const)
