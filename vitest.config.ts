@@ -8,6 +8,8 @@ export default defineConfig({
       "apps/*/test/**/*.test.ts",
       "spikes/*/test/**/*.test.ts",
     ],
+    // Spikes whose tests need their own Docker stack run from their run.sh, not here.
+    exclude: ["**/node_modules/**", "spikes/gateway/**"],
     passWithNoTests: false,
   },
 });

@@ -1,0 +1,17 @@
+{
+  "name": "@agentrail/spike-gateway",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "spike": "./run.sh",
+    "typecheck": "tsc -p tsconfig.json",
+    "test:node": "vitest run --config vitest.config.ts",
+    "test:bun": "bun test ./test"
+  },
+  "dependencies": {
+    "@agentrail/broker": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "jose": "6.2.18"
+  }
+}
