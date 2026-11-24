@@ -1,0 +1,23 @@
+name: sf-p0-02
+services:
+  pg:
+    image: postgres:18-alpine
+    container_name: sf-p0-02-pg
+    environment:
+      POSTGRES_DB: factory_test
+      POSTGRES_PASSWORD: test-token-p0-02
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "factory_test"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+networks:
+  default:
+    name: sf-p0-02-net
+volumes:
+  data:
+    name: sf-p0-02-data
