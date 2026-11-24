@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Lints the GitHub Actions workflows with actionlint (and shellcheck, if installed).
+# Locally, a missing actionlint skips with a hint. In CI (CI=true) it fails.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+
+if ! command -v actionlint > /dev/null 2>&1; then
+  if [ "${CI:-}" = "true" ]; then
+    echo "workflows: actionlint is not on PATH. Run scripts/ci/install-actionlint.sh first." >&2
+    exit 1
+  fi
+  echo "workflows: skipped locally, actionlint is not installed"
+  echo "workflows: install it with scripts/ci/install-actionlint.sh (or brew install actionlint)"
+  exit 0
+fi
+
+actionlint
+echo "workflows: ok"
