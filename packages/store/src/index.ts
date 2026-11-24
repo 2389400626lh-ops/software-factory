@@ -1,0 +1,139 @@
+import type { EventEnvelope } from "@agentrail/contracts";
+import { Kysely, PostgresDialect, SqliteDialect, sql } from "kysely";
+import pg from "pg";
+import { lock, migrate, type Tables } from "./migrate.ts";
+import type { EventStore, StoreTransaction } from "./types.ts";
+
+export type * from "./types.ts";
+
+function envelope(row: { body: string }): EventEnvelope {
+  return JSON.parse(row.body);
+}
+
+function operations(db: Kysely<Tables>): StoreTransaction {
+  return {
+    async get(bucket, key) {
+      const row = await db
+        .selectFrom("sf_state")
+        .select("value")
+        .where("bucket", "=", bucket)
+        .where("key", "=", key)
+        .executeTakeFirst();
+      return row?.value;
+    },
+    async put(bucket, key, value) {
+      await db
+        .insertInto("sf_state")
+        .values({ bucket, key, value })
+        .onConflict((c) => c.columns(["bucket", "key"]).doUpdateSet({ value }))
+        .execute();
+    },
+    async event(id) {
+      const row = await db
+        .selectFrom("sf_event")
+        .select("body")
+        .where("id", "=", id)
+        .executeTakeFirst();
+      return row && envelope(row);
+    },
+    async latest(node) {
+      const row = await db
+        .selectFrom("sf_event")
+        .select("body")
+        .where("node", "=", node)
+        .orderBy("seq", "desc")
+        .limit(1)
+        .executeTakeFirst();
+      return row && envelope(row);
+    },
+    async append(event) {
+      await db
+        .insertInto("sf_event")
+        .values({ node: event.node, seq: event.seq, id: event.id, body: JSON.stringify(event) })
+        .execute();
+    },
+    async history() {
+      return (await db.selectFrom("sf_event").select("body").orderBy("position").execute()).map(
+        envelope,
+      );
+    },
+    async enqueue(row) {
+      await db
+        .insertInto("sf_queue")
+        .values({ ...row, done: 0 })
+        .execute();
+    },
+    async next(kind, through) {
+      return db
+        .selectFrom("sf_queue")
+        .selectAll()
+        .where("kind", "=", kind)
+        .where("done", "=", 0)
+        .where("due", "<=", through)
+        .orderBy("due")
+        .orderBy("key")
+        .limit(1)
+        .executeTakeFirst();
+    },
+    async deferEffect(key, due) {
+      await db
+        .updateTable("sf_queue")
+        .set({ due })
+        .where("kind", "=", "effect")
+        .where("key", "=", key)
+        .execute();
+    },
+    async finish(kind, key) {
+      const row = await db
+        .updateTable("sf_queue")
+        .set({ done: 1 })
+        .where("kind", "=", kind)
+        .where("key", "=", key)
+        .where("done", "=", 0)
+        .executeTakeFirstOrThrow();
+      return row.numUpdatedRows === 1n;
+    },
+  };
+}
+
+async function initialize(db: Kysely<Tables>, postgres: boolean): Promise<EventStore> {
+  try {
+    if (!postgres) {
+      await sql`pragma locking_mode=exclusive`.execute(db);
+      await sql`pragma synchronous=full`.execute(db);
+      // On a migrated file no DDL may run. Acquire the file lock now;
+      // locking_mode=exclusive retains it after COMMIT until close.
+      await sql`begin exclusive`.execute(db);
+      await sql`commit`.execute(db);
+    }
+    await migrate(db, postgres);
+    return {
+      transaction: (work) =>
+        db.transaction().execute(async (tx) => {
+          await lock(tx, postgres);
+          return work(operations(tx));
+        }),
+      close: () => db.destroy(),
+    };
+  } catch (error) {
+    await db.destroy();
+    throw error;
+  }
+}
+
+export async function openSqlite(path: string) {
+  const adapter = process.versions.bun
+    ? await import("./sqlite-bun.ts")
+    : await import("./sqlite-node.ts");
+  return initialize(
+    new Kysely<Tables>({ dialect: new SqliteDialect({ database: adapter.open(path) }) }),
+    false,
+  );
+}
+
+export function openPostgres(config: pg.PoolConfig) {
+  return initialize(
+    new Kysely<Tables>({ dialect: new PostgresDialect({ pool: new pg.Pool(config) }) }),
+    true,
+  );
+}
