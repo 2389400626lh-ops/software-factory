@@ -1,0 +1,141 @@
+# The spike's stack. Start it with ./run.sh, which generates the keys first.
+#
+# Every container is named sf-p0-08-*, every published port is in 59000-59099
+# and bound to 127.0.0.1 only (AGENTS.md, Docker rules).
+name: sf-p0-08
+
+x-bun-service: &bun-service # Bun 1.2.15, pinned by digest. The TypeScript services run from source.
+  image: oven/bun:1.2.15-alpine@sha256:37b37b8cefbf88956d4cbecbc5b3ac4b3f1a9fb051f745c98a4bc6f5f285aacb
+  working_dir: /repo/spikes/gateway
+  user: "${SF_UID:-1000}:${SF_GID:-1000}"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  environment: &bun-env
+    BIND_HOST: 0.0.0.0
+    BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0"
+  restart: "no"
+
+# Each service gets only the code it runs. No service is given the repo, and
+# only the gateway is given a private key file.
+x-code: &code
+  - ../../node_modules:/repo/node_modules:ro
+  - ../../packages/broker:/repo/packages/broker:ro
+  - ./src:/repo/spikes/gateway/src:ro
+  - ./package.json:/repo/spikes/gateway/package.json:ro
+
+services:
+  coordinator:
+    <<: *bun-service
+    container_name: sf-p0-08-coordinator
+    command: ["bun", "src/jwks-server.ts"]
+    environment:
+      <<: *bun-env
+      COORDINATOR_JWKS_FILE: /run/sf/coordinator.jwks.json
+    volumes:
+      - ../../node_modules:/repo/node_modules:ro
+      - ../../packages/broker:/repo/packages/broker:ro
+      - ./src:/repo/spikes/gateway/src:ro
+      - ./package.json:/repo/spikes/gateway/package.json:ro
+      # Public keys only.
+      - ./.run/keys/coordinator.jwks.json:/run/sf/coordinator.jwks.json:ro
+    ports: ["127.0.0.1:59010:59010"]
+    healthcheck: &healthcheck
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:59010/healthz"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  upstream-as:
+    <<: *bun-service
+    container_name: sf-p0-08-upstream-as
+    command: ["bun", "src/upstream-as.ts"]
+    volumes: *code
+    ports: ["127.0.0.1:59030:59030"]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:59030/healthz"]
+
+  broker:
+    <<: *bun-service
+    container_name: sf-p0-08-broker
+    command: ["bun", "src/broker.ts"]
+    environment:
+      <<: *bun-env
+      GATEWAY_CLIENT_JWKS_FILE: /run/sf/gateway-client.jwks.json
+    volumes:
+      - ../../node_modules:/repo/node_modules:ro
+      - ../../packages/broker:/repo/packages/broker:ro
+      - ./src:/repo/spikes/gateway/src:ro
+      - ./package.json:/repo/spikes/gateway/package.json:ro
+      # Public keys only.
+      - ./.run/keys/gateway-client.jwks.json:/run/sf/gateway-client.jwks.json:ro
+    depends_on:
+      coordinator: { condition: service_healthy }
+      upstream-as: { condition: service_healthy }
+    ports: ["127.0.0.1:59020:59020"]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:59020/healthz"]
+
+  upstream-tracker:
+    <<: *bun-service
+    container_name: sf-p0-08-upstream-tracker
+    command: ["bun", "src/upstream-mcp.ts"]
+    environment:
+      <<: *bun-env
+      UPSTREAM_NAME: tracker
+      PORT: "59040"
+      RESOURCE: http://upstream-tracker:59040/mcp
+    volumes: *code
+    depends_on:
+      upstream-as: { condition: service_healthy }
+    ports: ["127.0.0.1:59040:59040"]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:59040/healthz"]
+
+  upstream-wiki:
+    <<: *bun-service
+    container_name: sf-p0-08-upstream-wiki
+    command: ["bun", "src/upstream-mcp.ts"]
+    environment:
+      <<: *bun-env
+      UPSTREAM_NAME: wiki
+      PORT: "59041"
+      RESOURCE: http://upstream-wiki:59041/mcp
+    volumes: *code
+    depends_on:
+      upstream-as: { condition: service_healthy }
+    ports: ["127.0.0.1:59041:59041"]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:59041/healthz"]
+
+  gateway:
+    # agentgateway v1.7.0 (open source, Apache-2.0), pinned by digest.
+    image: cr.agentgateway.dev/agentgateway:v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b
+    container_name: sf-p0-08-gateway
+    command: ["-f", "/etc/agentgateway/config.yaml"]
+    # Runs as the invoking user so it can read the 0600 key file on Linux too.
+    user: "${SF_UID:-65532}:${SF_GID:-65532}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # SESSION_KEY, generated at runtime: encrypts MCP session ids.
+    env_file: ./.run/keys/gateway.env
+    volumes:
+      - ./gateway/config.yaml:/etc/agentgateway/config.yaml:ro
+      # The one private key handed to a container: the gateway's client key.
+      - ./.run/keys/gateway-client.pem:/run/sf/gateway-client.pem:ro
+    depends_on:
+      broker: { condition: service_healthy }
+      upstream-tracker: { condition: service_healthy }
+      upstream-wiki: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:59000:59000"
+      - "127.0.0.1:59002:59002"
+
+networks:
+  default:
+    name: sf-p0-08-net

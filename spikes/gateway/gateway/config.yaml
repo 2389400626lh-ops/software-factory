@@ -1,0 +1,181 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+#
+# agentgateway v1.7.0 (open source) as the MCP gateway for agent runs.
+# Names, ports and URIs here must match spikes/gateway/src/config.ts; the test
+# suite checks that they do.
+#
+# What each policy is for:
+#   jwtAuth           the run token must be signed by the coordinator, be meant
+#                     for this gateway (aud) and be unexpired.
+#   mcpAuthorization  one CEL allow rule decides, per tool, whether the run may
+#                     see it in tools/list and whether it may call it. With an
+#                     allow rule present, anything that does not match is denied:
+#                     other tools, and every prompt and resource.
+#   oauthTokenExchange the run token is never sent upstream. For each upstream
+#                     request the gateway asks our broker (RFC 8693) for a token
+#                     bound to that one upstream server.
+config:
+  adminAddr: "off"
+  statsAddr: "off"
+
+binds:
+  - port: 59000
+    listeners:
+      - name: agents
+        protocol: HTTP
+        routes:
+          - name: mcp
+            matches:
+              - path:
+                  exact: /mcp
+            policies:
+              jwtAuth:
+                mode: strict
+                issuer: http://coordinator:59010
+                audiences:
+                  - http://gateway:59000/mcp
+                jwks:
+                  url: http://coordinator:59010/.well-known/jwks.json
+                jwtValidationOptions:
+                  requiredClaims: [exp, nbf, aud, iss, sub]
+              mcpAuthorization:
+                rules:
+                  # `allowed` maps a target name to the tools the run may use there.
+                  # A target missing from the map, or a missing `allowed` claim, makes
+                  # the expression fail to evaluate, which an allow rule treats as deny.
+                  - allow: "mcp.tool.target in jwt.allowed && mcp.tool.name in jwt.allowed[mcp.tool.target].tools"
+            backends:
+              - mcp:
+                  # Always expose tools as <target>_<tool>, so names are stable whether a
+                  # run sees one server or several.
+                  prefixMode: always
+                  # If one upstream cannot be reached or authorized, fail the request
+                  # rather than quietly serving a partial tool list.
+                  failureMode: failClosed
+                  targets:
+                    - name: tracker
+                      # The run only gets this server at all if its profile names it.
+                      # Without this, initialize would ask the broker for a token the
+                      # run is not allowed, and failClosed would refuse the session.
+                      condition: '"tracker" in jwt.allowed'
+                      mcp:
+                        host: http://upstream-tracker:59040/mcp
+                      policies:
+                        backendAuth:
+                          oauthTokenExchange: &tracker-exchange
+                            host: broker:59020
+                            path: /token
+                            # RFC 8707: the token is for this upstream server only.
+                            resources:
+                              - http://upstream-tracker:59040/mcp
+                            subjectToken:
+                              source:
+                                expression: jwt.rawToken.unredacted()
+                            requestedTokenType: urn:ietf:params:oauth:token-type:access_token
+                            # The gateway proves who it is with a signed assertion. A run
+                            # token alone is not enough to get an upstream token.
+                            clientAuth:
+                              clientId: sf-gateway
+                              method: privateKeyJwt
+                              signingKey:
+                                file: /run/sf/gateway-client.pem
+                              alg: ES256
+                              assertionAudience: http://broker:59020
+                            # No gateway-side cache: every upstream request asks the
+                            # broker, so ending a run takes effect on the next request.
+                            # The broker caches upstream tokens per run itself.
+                            cache:
+                              maxEntries: 0
+                    - name: wiki
+                      condition: '"wiki" in jwt.allowed'
+                      mcp:
+                        host: http://upstream-wiki:59041/mcp
+                      policies:
+                        backendAuth:
+                          # Same as the tracker's, with the wiki as the one resource.
+                          oauthTokenExchange:
+                            host: broker:59020
+                            path: /token
+                            resources:
+                              - http://upstream-wiki:59041/mcp
+                            subjectToken:
+                              source:
+                                expression: jwt.rawToken.unredacted()
+                            requestedTokenType: urn:ietf:params:oauth:token-type:access_token
+                            clientAuth:
+                              clientId: sf-gateway
+                              method: privateKeyJwt
+                              signingKey:
+                                file: /run/sf/gateway-client.pem
+                              alg: ES256
+                              assertionAudience: http://broker:59020
+                            cache:
+                              maxEntries: 0
+
+  # ---------------------------------------------------------------------------
+  # NEGATIVE-TEST LISTENER. Everything below is wrong on purpose.
+  # It exists so the tests can prove that the upstream server and the broker
+  # still hold when the gateway is misconfigured. Never copy these routes.
+  # ---------------------------------------------------------------------------
+  - port: 59002
+    listeners:
+      - name: misconfigured
+        protocol: HTTP
+        routes:
+          # Mistake 1: token passthrough. The run token is forwarded upstream as is.
+          - name: passthrough
+            matches:
+              - path:
+                  exact: /passthrough/mcp
+            policies:
+              jwtAuth: &run-token-auth
+                mode: strict
+                issuer: http://coordinator:59010
+                audiences:
+                  - http://gateway:59000/mcp
+                jwks:
+                  url: http://coordinator:59010/.well-known/jwks.json
+            backends:
+              - mcp:
+                  prefixMode: always
+                  targets:
+                    - name: tracker
+                      mcp:
+                        host: http://upstream-tracker:59040/mcp
+                      policies:
+                        backendAuth:
+                          passthrough: {}
+          # Mistake 2: confused target. The wiki is sent a token exchanged for the tracker.
+          - name: wrong-audience
+            matches:
+              - path:
+                  exact: /wrong-audience/mcp
+            policies:
+              jwtAuth: *run-token-auth
+            backends:
+              - mcp:
+                  prefixMode: always
+                  targets:
+                    - name: wiki
+                      mcp:
+                        host: http://upstream-wiki:59041/mcp
+                      policies:
+                        backendAuth:
+                          oauthTokenExchange: *tracker-exchange
+          # Mistake 3: no authorization rules at all. agentgateway then allows every tool.
+          - name: no-rules
+            matches:
+              - path:
+                  exact: /no-rules/mcp
+            policies:
+              jwtAuth: *run-token-auth
+            backends:
+              - mcp:
+                  prefixMode: always
+                  targets:
+                    - name: tracker
+                      mcp:
+                        host: http://upstream-tracker:59040/mcp
+                      policies:
+                        backendAuth:
+                          oauthTokenExchange: *tracker-exchange
