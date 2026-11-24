@@ -1,0 +1,13 @@
+{
+  "name": "@agentrail/spike-harness-driver",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "spike": "bun run.ts && node run.ts",
+    "live-check": "bun live-check.ts"
+  },
+  "dependencies": {
+    "@agentrail/harness": "workspace:*"
+  }
+}

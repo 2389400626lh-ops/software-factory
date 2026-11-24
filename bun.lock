@@ -36,11 +36,20 @@
         "fast-check": "^4.3.0",
       },
     },
+    "spikes/harness-driver": {
+      "name": "@agentrail/spike-harness-driver",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/harness": "workspace:*",
+      },
+    },
   },
   "packages": {
     "@agentrail/contracts": ["@agentrail/contracts@workspace:packages/contracts"],
 
     "@agentrail/harness": ["@agentrail/harness@workspace:packages/harness"],
+
+    "@agentrail/spike-harness-driver": ["@agentrail/spike-harness-driver@workspace:spikes/harness-driver"],
 
     "@agentrail/web": ["@agentrail/web@workspace:apps/web"],
 

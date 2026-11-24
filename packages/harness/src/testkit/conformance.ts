@@ -20,15 +20,9 @@
  */
 
 import * as vitest from "vitest";
-import type {
-  HarnessDriver,
-  HarnessSession,
-  ResumeBundle,
-  SessionSpec,
-  TurnResult,
-} from "../driver.ts";
+import type { HarnessDriver, HarnessSession, ResumeBundle, SessionSpec } from "../driver.ts";
 import type { HarnessEvent } from "../events.ts";
-import { checkEventInvariants, collect } from "./invariants.ts";
+import { checkEventInvariants, runOneTurn } from "./invariants.ts";
 
 export type ConformanceScenario =
   /** One turn with a final text answer and usage. */
@@ -79,19 +73,6 @@ export interface TestApi {
 }
 
 let expect: typeof vitest.expect = vitest.expect;
-
-export interface TurnTranscript {
-  readonly events: HarnessEvent[];
-  readonly result: TurnResult;
-}
-
-/** Runs one turn to the end and collects its events. */
-export async function runOneTurn(session: HarnessSession, prompt: string): Promise<TurnTranscript> {
-  const run = session.sendTurn({ prompt });
-  if (!run.ok) throw new Error(`sendTurn failed: ${run.error.code}: ${run.error.message}`);
-  const [events, result] = await Promise.all([collect(run.value.events), run.value.result]);
-  return { events, result };
-}
 
 async function startSession(setup: ScenarioSetup): Promise<HarnessSession> {
   const started = await setup.driver.start(setup.spec);

@@ -1,7 +1,7 @@
 /** Shared by the golden test and the script that regenerates the goldens. */
 import { fileURLToPath } from "node:url";
-import type { FixtureScenario, ReplayResult } from "../src/testkit/index.ts";
-import { fixtureLines, replayTurn } from "../src/testkit/index.ts";
+import type { FixtureScenario, ReplayResult } from "../src/testkit/support.ts";
+import { fixtureLines, replayTurn } from "../src/testkit/support.ts";
 
 export function goldenPath(scenario: string, turnIndex: number): string {
   const name = `${scenario.replace("/", ".")}.turn${turnIndex + 1}.events.json`;

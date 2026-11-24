@@ -4,7 +4,7 @@
  * diff by eye. `bun run goldens` from packages/harness.
  */
 import { writeFileSync } from "node:fs";
-import { loadManifest } from "../src/testkit/index.ts";
+import { loadManifest } from "../src/testkit/support.ts";
 import { goldenPath, goldenReplay } from "../test/golden-replay.ts";
 
 let count = 0;

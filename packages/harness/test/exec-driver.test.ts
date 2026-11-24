@@ -269,3 +269,24 @@ describe("exec driver: a sandbox that never reports exit", () => {
     expect(started.value.sessionId).toBe("t1");
   });
 });
+
+describe("exec driver: a sandbox whose spawn never returns", () => {
+  it("interrupt still ends the turn within the bound", async () => {
+    const runner: ProcessRunner = { spawn: () => new Promise(() => {}) };
+    const driver = createExecDriver({
+      protocol: claudeCodeProtocol(),
+      runner,
+      timing: { signalGraceMs: 100 },
+    });
+    const started = await driver.start(spec());
+    if (!started.ok) throw new Error(started.error.message);
+    const run = started.value.sendTurn({ prompt: "x" });
+    if (!run.ok) throw new Error(run.error.message);
+    const t0 = Date.now();
+    await started.value.interrupt();
+    expect(Date.now() - t0).toBeLessThan(1000);
+    const result = await run.value.result;
+    expect(result.status).toBe("interrupted");
+    expect(result.diagnostics.exitSignal).toBe("abandoned");
+  });
+});

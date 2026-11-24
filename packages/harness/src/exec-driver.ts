@@ -42,7 +42,13 @@ import {
   ZERO_USAGE,
 } from "./events.ts";
 import { createLineSplitter } from "./jsonl.ts";
-import type { ProcessExit, ProcessRunner, ProcessSignal, RunningProcess } from "./process.ts";
+import type {
+  ProcessExit,
+  ProcessRunner,
+  ProcessSignal,
+  RunningProcess,
+  SpawnResult,
+} from "./process.ts";
 import type { ExecProtocol } from "./protocols.ts";
 import { createAsyncQueue } from "./queue.ts";
 import { createTurnTracker, type TurnOutcome } from "./turn.ts";
@@ -259,6 +265,8 @@ function createExecSession(
       interrupted = true;
       tracker.markInterrupted();
       if (proc) stop("SIGINT");
+      // A sandbox whose spawn never returns must not hold the interrupt open either.
+      else later(3 * signalGraceMs, () => abandon?.());
     };
 
     const done = (async (): Promise<TurnResult> => {
@@ -268,18 +276,35 @@ function createExecSession(
         prompt: input.prompt,
         ...(sessionId !== undefined ? { resumeSessionId: sessionId } : {}),
       });
-      const spawned = await runner.spawn({
+      const spawning = runner.spawn({
         command,
         args: [...prefixArgs, ...invocation.args],
         cwd: spec.cwd,
         env: { ...spec.env, ...invocation.env, ...options.extraEnv },
         stdin: invocation.stdin,
       });
+      let gaveUp = false;
+      const spawned = await Promise.race([
+        spawning,
+        abandoned.then((): SpawnResult => {
+          gaveUp = true;
+          return { ok: false, error: { message: "the sandbox did not start the process in time" } };
+        }),
+      ]);
+      if (gaveUp) {
+        // If the process starts after all, nobody is reading it: kill it.
+        void spawning.then((late) => {
+          if (late.ok) late.process.kill("SIGKILL");
+        });
+      }
 
       let exit: ProcessExit = { code: null, signal: null };
       let outcome: TurnOutcome;
       if (!spawned.ok) {
-        outcome = { kind: "spawn_failed", message: spawned.error.message };
+        outcome = interrupted
+          ? { kind: "interrupted", exit: { code: null, signal: "abandoned" } }
+          : { kind: "spawn_failed", message: spawned.error.message };
+        if (gaveUp) exit = { code: null, signal: "abandoned" };
       } else {
         proc = spawned.process;
         if (interrupted) stop("SIGINT");

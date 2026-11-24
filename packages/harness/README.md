@@ -1,0 +1,33 @@
+# @agentrail/harness
+
+The harness driver contract (architecture plan §5.4, [ADR-0001](../../docs/decisions/0001-harness-driver.md)). It is how the factory runs Claude Code, Codex and later harnesses inside a sandbox and gets back one normalized event stream.
+
+- **`src/driver.ts`**: `HarnessDriver` and `HarnessSession` (start, send a turn, interrupt, resume, usage and cost, final result), `SessionSpec`, `ResumeBundle`, and the credential guard.
+- **`src/capabilities.ts`**: the capability matrix, adapted from T3 Code's provider capabilities.
+- **`src/events.ts`**: normalized events and their ordering rules.
+- **`src/permission.ts`**: the never-block permission policy.
+- **`src/process.ts`**: the `ProcessRunner` seam a sandbox implements. `src/local-runner.ts` is a reference runner for tests.
+- **`src/turn.ts`**: the turn tracker every exec driver shares. It handles terminal, interrupt, crash, stall, malformed output and policy stops.
+- **`src/mappers/`**: Claude Code `stream-json` and Codex `exec --json` mappers.
+- **`src/protocols.ts`**, **`src/exec-driver.ts`**: the thin exec driver, with the argv and env it builds for each harness.
+
+## Test kit
+
+`@agentrail/harness/testkit` (imports `vitest`):
+- `runHarnessConformance(subject, { describe, it, expect })`: the conformance suite every driver must pass.
+- `fakeExecSubject(harness)`: wires the exec drivers to the fake harness.
+
+`@agentrail/harness/testkit/support` (no test runner):
+- the fixture manifest and loaders
+- `replayTurn`: replay with no process
+- `checkEventInvariants`
+- `runOneTurn`
+- `FAKE_HARNESS_PATH`: the fake agent CLI, run with `process.execPath`. See the header of `src/testkit/fake-harness.ts` for its knobs.
+
+## Fixtures
+
+`fixtures/manifest.json` lists every scenario with its provenance:
+- **recorded**: Claude Code stdout from T3 Code's transcripts at f9b19a7, MIT (`fixtures/claude/LICENSE.t3code`)
+- **from docs**: hand-written from the documented formats
+
+`fixtures/golden/` pins the events each turn maps to. After an intended mapper change, run `bun run goldens` here and review the diff.

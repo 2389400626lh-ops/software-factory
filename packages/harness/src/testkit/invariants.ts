@@ -3,6 +3,7 @@
  * a sentence, so a failing test says what broke rather than "false".
  */
 
+import type { HarnessSession, TurnResult } from "../driver.ts";
 import type { HarnessEvent } from "../events.ts";
 
 export function checkEventInvariants(events: readonly HarnessEvent[]): string[] {
@@ -105,4 +106,17 @@ export async function collect<T>(iterable: AsyncIterable<T>): Promise<T[]> {
   const out: T[] = [];
   for await (const item of iterable) out.push(item);
   return out;
+}
+
+export interface TurnTranscript {
+  readonly events: HarnessEvent[];
+  readonly result: TurnResult;
+}
+
+/** Runs one turn to the end and collects its events. */
+export async function runOneTurn(session: HarnessSession, prompt: string): Promise<TurnTranscript> {
+  const run = session.sendTurn({ prompt });
+  if (!run.ok) throw new Error(`sendTurn failed: ${run.error.code}: ${run.error.message}`);
+  const [events, result] = await Promise.all([collect(run.value.events), run.value.result]);
+  return { events, result };
 }
