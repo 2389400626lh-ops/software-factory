@@ -1,6 +1,8 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { SqliteDatabase } from "kysely";
 
+// The Node 24 driver. An entry point running under Node passes `open` to `openSqlite`
+// (import it from `@agentrail/store/sqlite-node`). Never imported by the store itself.
 export function open(path: string): SqliteDatabase {
   const db = new DatabaseSync(path);
   return {

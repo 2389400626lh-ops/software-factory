@@ -2,6 +2,8 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import type { SqliteDatabase } from "kysely";
 
+// The Bun driver. An entry point running under Bun passes `open` to `openSqlite`
+// (import it from `@agentrail/store/sqlite-bun`). Never imported by the store itself.
 export function open(path: string): SqliteDatabase {
   const db = new Database(path, { create: true, strict: true });
   return {

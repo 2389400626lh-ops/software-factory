@@ -30,6 +30,8 @@ jobs:
       store_postgres: ${{ steps.detect.outputs.store_postgres }}
       factory_binary: ${{ steps.detect.outputs.factory_binary }}
       factory_net: ${{ steps.detect.outputs.factory_net }}
+      sandbox_suite: ${{ steps.detect.outputs.sandbox_suite }}
+      gateway_stack: ${{ steps.detect.outputs.gateway_stack }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -290,6 +292,51 @@ jobs:
         shell: bash
         run: bash scripts/ci/factory-net-test.sh
 
+  # Hook: runs once packages/sandbox/fixtures/check.sh exists (P0-06, P0-17). Needs Docker and
+  # OpenSSH, both on ubuntu-latest. Runs on every pull request and every push to main (docs/ci.md).
+  sandbox-suite:
+    name: Sandbox conformance (Docker and SSH)
+    needs: detect
+    if: needs.detect.outputs.sandbox_suite == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      # Starts an sshd container and runs `bun run check` with the Docker and SSH suites on.
+      - name: Run the Docker and SSH conformance suite
+        shell: bash
+        run: bash scripts/ci/sandbox-suite.sh
+
+  # Hook: runs once spikes/gateway/run.sh exists (P0-08). Needs Docker. Runs on every pull request
+  # and every push to main (docs/ci.md).
+  gateway-stack:
+    name: Gateway stack and mutation check
+    needs: detect
+    if: needs.detect.outputs.gateway_stack == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      # Brings up the Docker stack, runs its tests on Node 24 and Bun, then breaks each control
+      # and expects a test to fail. The stack is torn down on exit.
+      - name: Run the gateway stack with the mutation check
+        shell: bash
+        run: bash scripts/ci/gateway-stack.sh
+
   # Pull requests only: every commit carries a DCO sign-off from its author (CONTRIBUTING.md).
   dco:
     name: DCO sign-off
@@ -329,6 +376,8 @@ jobs:
       - store-postgres
       - factory-binary
       - factory-net
+      - sandbox-suite
+      - gateway-stack
       - dco
     runs-on: ubuntu-latest
     timeout-minutes: 5

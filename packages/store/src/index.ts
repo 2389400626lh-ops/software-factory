@@ -1,5 +1,5 @@
 import type { EventEnvelope } from "@agentrail/contracts";
-import { Kysely, PostgresDialect, SqliteDialect, sql } from "kysely";
+import { Kysely, PostgresDialect, type SqliteDatabase, SqliteDialect, sql } from "kysely";
 import pg from "pg";
 import { lock, migrate, type Tables } from "./migrate.ts";
 import type { EventStore, StoreTransaction } from "./types.ts";
@@ -159,12 +159,17 @@ async function initialize(db: Kysely<Tables>, postgres: boolean): Promise<EventS
   }
 }
 
-export async function openSqlite(path: string) {
-  const adapter = process.versions.bun
-    ? await import("./sqlite-bun.ts")
-    : await import("./sqlite-node.ts");
+/** Opens one SQLite file (or ":memory:") and returns the driver's handle. */
+export type SqliteOpen = (path: string) => SqliteDatabase;
+
+/**
+ * Opens a SQLite store with the driver the entry point picked (ADR-0007): `open` from
+ * `@agentrail/store/sqlite-bun` under Bun, or from `@agentrail/store/sqlite-node` under Node 24.
+ * This package never checks the runtime.
+ */
+export async function openSqlite(open: SqliteOpen, path: string): Promise<EventStore> {
   return initialize(
-    new Kysely<Tables>({ dialect: new SqliteDialect({ database: adapter.open(path) }) }),
+    new Kysely<Tables>({ dialect: new SqliteDialect({ database: open(path) }) }),
     false,
   );
 }

@@ -19,6 +19,8 @@ CI lives in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Every job
 | `store-postgres` | Store tests against a Postgres service container | hook | `scripts/ci/store-postgres.sh` |
 | `factory-binary` | The compiled `factory` binary runs | hook | `scripts/ci/factory-binary-smoke.sh` |
 | `factory-net` | `gofmt`, `go vet` and `go test` for `go/factory-net` | hook | `scripts/ci/factory-net-test.sh` |
+| `sandbox-suite` | Docker and SSH sandbox conformance (P0-06, P0-17), with `bun run check` on | hook | `scripts/ci/sandbox-suite.sh` (wraps `packages/sandbox/fixtures/check.sh`) |
+| `gateway-stack` | The gateway stack (P0-08) on Docker, its tests on Node and Bun, and the mutation check | hook | `scripts/ci/gateway-stack.sh` (wraps `spikes/gateway/run.sh --mutations`) |
 | `dco` | Every commit in a pull request has a DCO sign-off from its author | pull requests | `scripts/ci/dco-check.sh` |
 | `ci-passed` | Fails if any job above failed or was cancelled | always | inline `jq` check |
 
@@ -34,11 +36,25 @@ A hook is a check for code that other tasks are still building. It switches on w
 
 | Hook | Switches on when | Needs | Status |
 | --- | --- | --- | --- |
-| `store_postgres` | `packages/store/package.json` exists (P0-02) | `SF_TEST_POSTGRES_URL`, set by the job's Postgres service | off |
-| `factory_binary` | `packages/cli/package.json` exists (P0-11) | entry at `packages/cli/src/index.ts` (override with `FACTORY_ENTRY`) | off |
-| `factory_net` | `go/factory-net/go.mod` exists (P0-07) | Go from `go/factory-net/go.mod` | off |
+| `store_postgres` | `packages/store/package.json` exists (P0-02) | `SF_TEST_POSTGRES_URL`, set by the job's Postgres service | on |
+| `factory_binary` | `packages/cli/package.json` exists (P0-11) | entry at `packages/cli/src/index.ts` (override with `FACTORY_ENTRY`) | on |
+| `factory_net` | `go/factory-net/go.mod` exists (P0-07) | Go from `go/factory-net/go.mod` | on |
+| `sandbox_suite` | `packages/sandbox/fixtures/check.sh` exists (P0-06, P0-17) | Docker with Compose v2, OpenSSH client (`ssh`, `ssh-keygen`), Node 24 | on |
+| `gateway_stack` | `spikes/gateway/run.sh` exists (P0-08) | Docker with Compose v2, `curl`, Bun, Node 24 | on |
 
-Locally, a hook whose code exists but whose input is missing (no `SF_TEST_POSTGRES_URL`, no `gitleaks`) is skipped with a message. In CI the same gap fails the job, because CI sets `CI=true`.
+Locally, a hook whose code exists but whose input is missing (no `SF_TEST_POSTGRES_URL`, no `gitleaks`, no Docker) is skipped with a message. In CI the same gap fails the job, because CI sets `CI=true`. The Docker hooks check their tools in their own script before they hand over to the suite, because the suite's own script exits 0 when Docker is missing.
+
+### When the Docker suites run
+
+`sandbox-suite` and `gateway-stack` run on **every pull request and every push to `main`**. They have no path filter, for three reasons:
+
+- The sandbox suite runs `bun run check`, which covers the whole repo, so a path list would be almost the whole repo anyway.
+- The gateway stack mounts `packages/broker` into its containers and runs the unit tests of `packages/broker` and `packages/model-proxy`, and both depend on the shared lockfile. A hand-kept list of paths would be a second dependency graph that can go stale. A stale list here would skip a security check without anyone noticing.
+- Each job runs on its own runner in parallel with the rest. They are the slowest jobs in a run (about 2 to 3 minutes each locally, plus image pulls), so they set a PR's wall-clock time, and the cost is their runner minutes.
+
+To narrow this later, add a changed-paths step to `detect` and gate both jobs on it, keeping `push` to `main` unconditional. Skipped jobs count as passed in `CI passed`, so a gate would not break branch protection.
+
+Both suites bind fixed ports and fixed container names on `127.0.0.1`: `57122` (sshd) for the sandbox suite, `59000`–`59041` for the gateway, and containers named `sf-p0-17-*` and `sf-p0-08-*`. Each job runs on its own runner, so there is no clash in CI. `bun run ci` runs them one after the other, and it must: the gateway's mutation check edits broker source while the sandbox suite reads it.
 
 ### Adding a hook
 
@@ -82,6 +98,8 @@ To run one piece:
 | `bash scripts/ci/store-postgres.sh` | Store tests, with `SF_TEST_POSTGRES_URL` set |
 | `bash scripts/ci/factory-binary-smoke.sh` | Compile and smoke-test `factory` |
 | `bash scripts/ci/factory-net-test.sh` | Go checks for `go/factory-net` |
+| `bash scripts/ci/sandbox-suite.sh` | Docker and SSH sandbox conformance (about 100 s; needs Docker running) |
+| `bash scripts/ci/gateway-stack.sh` | Gateway stack and mutation check (about 160 s; needs Docker running) |
 
 ### Tools that aren't in the repo
 
@@ -141,9 +159,17 @@ Verified locally on macOS arm64, Node 24.22.3, Bun 1.2.15:
 - `gitleaks` 8.30.1 scans the full history with no findings.
 - The Postgres service image starts and passes the `pg_isready` health check used in the job.
 
+Phase 1 (P1-10), verified locally on macOS arm64 with Node 24.22.3, Bun 1.4.5, Docker Desktop 29.9.3 and actionlint 1.7.12:
+
+- `bash scripts/ci/sandbox-suite.sh` passes in about 100 s. With the Docker and SSH suites on, Vitest reports 755 passing (698 without them), and the containers and network are removed afterwards.
+- `bash scripts/ci/gateway-stack.sh` passes in about 155 s. The mutation check kills 35 of 35 mutations, and no containers or `.run` directory are left.
+- The store and core tests pass on Node and on Bun, with and without `SF_TEST_POSTGRES_URL`. Postgres (`postgres:17-alpine`, the digest the job uses) gives 44 passing on each runner for `packages/core`, and the store package's migrate test passes on both runners against Postgres.
+- `actionlint` reports no problems in `ci.yml`.
+
 Not verified:
 
 - ~~The workflow has not run on GitHub Actions.~~ It has run on every push to `main` since 2026-11-24, including the Postgres service and the `ci-passed` check.
+- The two new jobs have not run on GitHub Actions. On `ubuntu-latest` they need Compose v2 and `ssh-keygen`, and the gateway runs its read-only containers as the runner's own UID (`id -u`), which has not been checked on a runner. Their timeouts (20 and 25 minutes) are set from local timings, not runner timings. Anonymous Docker Hub pulls on shared runners can be rate-limited, which would fail the job.
 - The Linux install paths of gitleaks and actionlint have only been checked against their published checksums, not run on a Linux machine.
 - The license check has not been run against a package set with a real GPL dependency. Its logic was checked with probes only.
 

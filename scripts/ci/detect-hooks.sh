@@ -16,3 +16,7 @@ echo "store_postgres=$(present packages/store/package.json)"
 echo "factory_binary=$(present packages/cli/package.json)"
 # P0-07: the Go factory-net module.
 echo "factory_net=$(present go/factory-net/go.mod)"
+# P0-06, P0-17: the Docker and SSH sandbox conformance suite.
+echo "sandbox_suite=$(present packages/sandbox/fixtures/check.sh)"
+# P0-08: the gateway stack and its mutation check.
+echo "gateway_stack=$(present spikes/gateway/run.sh)"
