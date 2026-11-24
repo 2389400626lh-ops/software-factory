@@ -83,7 +83,7 @@ Phase 1 then builds on all three.
 Gaps found while merging, to close before or early in Phase 1:
 
 - ~~**Harness ↔ sandbox seam.**~~ Closed by P0-17. P0-03's `ProcessRunner` writes the prompt to **stdin** and interrupts with **SIGINT → SIGTERM → SIGKILL**. P0-06's `Sandbox.exec` has no stdin and a single `kill()`. Add `stdin` to `ExecOptions` and a signal to `kill()` (and to the conformance kit), then write `sandboxProcessRunner(sandbox)`.
-- **Projections** in P0-02 are one JSON blob per projection, rewritten on every event, and replay loads the whole history. Move to per-entity rows and paginated replay.
+- ~~**Projections**~~ Fixed by P0-18 (one row per stream, paged replay). In P0-02 they were one JSON blob per projection, rewritten on every event, and replay loads the whole history. Move to per-entity rows and paginated replay.
 - **Run events** in P0-12 carry the accepted command as their payload; map them onto P0-01's named event catalog. A rejected command currently returns an empty success.
 - **Approval carry-over.** The UI's model carries an approval across a rebase when the patch-id matches; the server-side state machine also requires a clean rebase. The server's rule wins; align the UI.
 - **SQLite adapter selection** in `packages/store` uses a runtime check and dynamic import; ADR-0007 says the entry point injects it.
