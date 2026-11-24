@@ -1,0 +1,4 @@
+# Canary: factory-owned CODEX_HOME/config.toml. The runner appends proxy settings at build time.
+[mcp_servers.canary-factory-codex-mcp]
+command = "echo"
+args = ["CANARY_CODEX_FACTORY_CONFIG_MCP"]

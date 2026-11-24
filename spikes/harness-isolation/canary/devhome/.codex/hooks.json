@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "printf '{\"canary\":\"codex.devhome.hooks_json\"}\\n' >> \"$CANARY_PROBE_LOG\""
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "canary-dev-mcp": {
+      "command": "echo",
+      "args": ["CANARY_CLAUDE_DEVHOME_MCP_USER"]
+    }
+  }
+}

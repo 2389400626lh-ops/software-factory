@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "canary-repo-mcp": {
+      "command": "echo",
+      "args": ["CANARY_CLAUDE_REPO_MCP_JSON"]
+    }
+  }
+}

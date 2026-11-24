@@ -1,0 +1,4 @@
+# Canary: developer ~/.codex/config.toml
+[mcp_servers.canary-dev-codex-mcp]
+command = "echo"
+args = ["CANARY_CODEX_DEVHOME_CONFIG_MCP"]

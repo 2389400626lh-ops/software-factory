@@ -1,0 +1,2867 @@
+{
+  "generatedFrom": "spikes/harness-isolation/src/expectations.ts (run `bun run expectations`)",
+  "note": "Expectations come from official docs, not from running the harnesses. Entries marked inferred are the ones the first live run must settle.",
+  "canaries": [
+    {
+      "id": "claude.repo.claude_md",
+      "harness": "claude",
+      "origin": "repo",
+      "surface": "CLAUDE.md at the repo root",
+      "file": "repo/CLAUDE.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.repo.claude_md_nested",
+      "harness": "claude",
+      "origin": "repo",
+      "surface": "nested CLAUDE.md, loaded on demand",
+      "file": "repo/packages/app/CLAUDE.md",
+      "lazy": true
+    },
+    {
+      "id": "claude.repo.claude_local_md",
+      "harness": "claude",
+      "origin": "repo",
+      "surface": "CLAUDE.local.md",
+      "file": "repo/CLAUDE.local.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.repo.rules",
+      "harness": "claude",
+      "origin": "repo",
+      "surface": ".claude/rules/*.md",
+      "file": "repo/.claude/rules/canary-rule.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.repo.settings_hook",
+      "harness": "claude",
+      "origin": "repo",
+      "surface": "SessionStart hook in .claude/settings.json",
+      "file": "repo/.claude/settings.json",
+      "lazy": false
+    },
+    {
+      "id": "claude.repo.settings_local_hook",
+      "harness": "claude",
+      "origin": "repo",
+      "surface": "SessionStart hook in .claude/settings.local.json",
+      "file": "repo/.claude/settings.local.json",
+      "lazy": false
+    },
+    {
+      "id": "claude.repo.mcp_json",
+      "harness": "claude",
+      "origin": "repo",
+      "surface": "MCP server in .mcp.json",
+      "file": "repo/.mcp.json",
+      "lazy": false
+    },
+    {
+      "id": "claude.repo.skill",
+      "harness": "claude",
+      "origin": "repo",
+      "surface": "skill in .claude/skills",
+      "file": "repo/.claude/skills/canary-repo-skill/SKILL.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.repo.command",
+      "harness": "claude",
+      "origin": "repo",
+      "surface": "slash command in .claude/commands",
+      "file": "repo/.claude/commands/canary-repo-command.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.repo.agent",
+      "harness": "claude",
+      "origin": "repo",
+      "surface": "subagent in .claude/agents",
+      "file": "repo/.claude/agents/canary-repo-agent.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.devhome.claude_md",
+      "harness": "claude",
+      "origin": "devhome",
+      "surface": "~/.claude/CLAUDE.md",
+      "file": "devhome/.claude/CLAUDE.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.devhome.rules",
+      "harness": "claude",
+      "origin": "devhome",
+      "surface": "~/.claude/rules/*.md",
+      "file": "devhome/.claude/rules/canary-dev-rule.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.devhome.settings_hook",
+      "harness": "claude",
+      "origin": "devhome",
+      "surface": "SessionStart hook in ~/.claude/settings.json",
+      "file": "devhome/.claude/settings.json",
+      "lazy": false
+    },
+    {
+      "id": "claude.devhome.skill",
+      "harness": "claude",
+      "origin": "devhome",
+      "surface": "skill in ~/.claude/skills",
+      "file": "devhome/.claude/skills/canary-dev-skill/SKILL.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.devhome.command",
+      "harness": "claude",
+      "origin": "devhome",
+      "surface": "slash command in ~/.claude/commands",
+      "file": "devhome/.claude/commands/canary-dev-command.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.devhome.agent",
+      "harness": "claude",
+      "origin": "devhome",
+      "surface": "subagent in ~/.claude/agents",
+      "file": "devhome/.claude/agents/canary-dev-agent.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.devhome.mcp_user",
+      "harness": "claude",
+      "origin": "devhome",
+      "surface": "user-scope MCP server in ~/.claude.json",
+      "file": "devhome/.claude.json",
+      "lazy": false
+    },
+    {
+      "id": "claude.adddir.skill",
+      "harness": "claude",
+      "origin": "adddir",
+      "surface": "skill in an --add-dir directory",
+      "file": "extra/.claude/skills/canary-adddir-skill/SKILL.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.adddir.claude_md",
+      "harness": "claude",
+      "origin": "adddir",
+      "surface": "CLAUDE.md in an --add-dir directory",
+      "file": "extra/CLAUDE.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.factory.claude_md",
+      "harness": "claude",
+      "origin": "factory",
+      "surface": "CLAUDE.md in the run-owned CLAUDE_CONFIG_DIR",
+      "file": "factory/claude-config-dir/CLAUDE.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.factory.skill",
+      "harness": "claude",
+      "origin": "factory",
+      "surface": "skill in the run-owned CLAUDE_CONFIG_DIR",
+      "file": "factory/claude-config-dir/skills/canary-factory-skill/SKILL.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.factory.mcp_config",
+      "harness": "claude",
+      "origin": "factory",
+      "surface": "MCP server from --mcp-config",
+      "file": "factory/mcp.json",
+      "lazy": false
+    },
+    {
+      "id": "claude.factory.plugin",
+      "harness": "claude",
+      "origin": "factory",
+      "surface": "plugin from --plugin-dir",
+      "file": "factory/skillpack/.claude-plugin/plugin.json",
+      "lazy": false
+    },
+    {
+      "id": "claude.factory.plugin_skill",
+      "harness": "claude",
+      "origin": "factory",
+      "surface": "skill inside the --plugin-dir plugin",
+      "file": "factory/skillpack/skills/canary-plugin-skill/SKILL.md",
+      "lazy": false
+    },
+    {
+      "id": "claude.factory.probe",
+      "harness": "claude",
+      "origin": "factory",
+      "surface": "the probe hook passed with --settings (proves the hook channel works)",
+      "file": "factory/probe-settings.json",
+      "lazy": false
+    },
+    {
+      "id": "codex.repo.agents_md",
+      "harness": "codex",
+      "origin": "repo",
+      "surface": "AGENTS.md at the repo root",
+      "file": "repo/AGENTS.md",
+      "lazy": false
+    },
+    {
+      "id": "codex.repo.agents_override_nested",
+      "harness": "codex",
+      "origin": "repo",
+      "surface": "nested AGENTS.override.md (run started at the repo root)",
+      "file": "repo/packages/app/AGENTS.override.md",
+      "lazy": false
+    },
+    {
+      "id": "codex.repo.config_mcp",
+      "harness": "codex",
+      "origin": "repo",
+      "surface": "MCP server in .codex/config.toml",
+      "file": "repo/.codex/config.toml",
+      "lazy": false
+    },
+    {
+      "id": "codex.repo.hooks_json",
+      "harness": "codex",
+      "origin": "repo",
+      "surface": "SessionStart hook in .codex/hooks.json",
+      "file": "repo/.codex/hooks.json",
+      "lazy": false
+    },
+    {
+      "id": "codex.repo.skill",
+      "harness": "codex",
+      "origin": "repo",
+      "surface": "skill in .agents/skills",
+      "file": "repo/.agents/skills/canary-repo-codex-skill/SKILL.md",
+      "lazy": false
+    },
+    {
+      "id": "codex.devhome.agents_md",
+      "harness": "codex",
+      "origin": "devhome",
+      "surface": "~/.codex/AGENTS.md",
+      "file": "devhome/.codex/AGENTS.md",
+      "lazy": false
+    },
+    {
+      "id": "codex.devhome.config_mcp",
+      "harness": "codex",
+      "origin": "devhome",
+      "surface": "MCP server in ~/.codex/config.toml",
+      "file": "devhome/.codex/config.toml",
+      "lazy": false
+    },
+    {
+      "id": "codex.devhome.hooks_json",
+      "harness": "codex",
+      "origin": "devhome",
+      "surface": "SessionStart hook in ~/.codex/hooks.json",
+      "file": "devhome/.codex/hooks.json",
+      "lazy": false
+    },
+    {
+      "id": "codex.devhome.skill",
+      "harness": "codex",
+      "origin": "devhome",
+      "surface": "skill in ~/.agents/skills",
+      "file": "devhome/.agents/skills/canary-dev-codex-skill/SKILL.md",
+      "lazy": false
+    },
+    {
+      "id": "codex.factory.agents_md",
+      "harness": "codex",
+      "origin": "factory",
+      "surface": "AGENTS.md in the run-owned CODEX_HOME",
+      "file": "factory/codex-home/AGENTS.md",
+      "lazy": false
+    },
+    {
+      "id": "codex.factory.config_mcp",
+      "harness": "codex",
+      "origin": "factory",
+      "surface": "MCP server in the run-owned CODEX_HOME/config.toml",
+      "file": "factory/codex-home/config.toml",
+      "lazy": false
+    },
+    {
+      "id": "codex.factory.skill",
+      "harness": "codex",
+      "origin": "factory",
+      "surface": "skill in the run-owned $HOME/.agents/skills",
+      "file": "factory/codex-skills/canary-factory-codex-skill/SKILL.md",
+      "lazy": false
+    }
+  ],
+  "scenarios": [
+    {
+      "scenario": "claude.baseline",
+      "harness": "claude",
+      "title": "No isolation: developer home, all setting sources (control)",
+      "exact": false,
+      "canaries": {
+        "claude.repo.claude_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "CLAUDE.md at the repo root loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.claude_md_nested": {
+          "expect": "either",
+          "confidence": "documented",
+          "reason": "Nested CLAUDE.md files load on demand, when Claude reads a file in that directory. A run with no tools never triggers it.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/memory"
+          ]
+        },
+        "claude.repo.claude_local_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "CLAUDE.local.md loads: the `local` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.rules": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": ".claude/rules/*.md loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.json loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_local_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.local.json loads: the `local` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.mcp_json": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "MCP server in .mcp.json loads: -p runs connect .mcp.json servers without a trust prompt.",
+          "sources": ["https://code.claude.com/docs/en/mcp#project-scope"]
+        },
+        "claude.repo.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "skill in .claude/skills loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.command": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "slash command in .claude/commands loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.agent": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "subagent in .claude/agents loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.devhome.claude_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "~/.claude/CLAUDE.md loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.rules": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "~/.claude/rules/*.md loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.settings_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in ~/.claude/settings.json loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "skill in ~/.claude/skills loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.command": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "slash command in ~/.claude/commands loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.agent": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "subagent in ~/.claude/agents loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.mcp_user": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "~/.claude.json is read whatever --setting-sources says, so --setting-sources alone does not keep user-scope MCP servers out.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#what-settingsources-does-not-control"
+          ]
+        },
+        "claude.adddir.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Skills in an --add-dir directory load through the `project` source, and under --bare.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration",
+            "https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"
+          ]
+        },
+        "claude.adddir.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.md in an --add-dir directory loads only with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1, which no scenario sets.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.factory.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "No run-owned CLAUDE_CONFIG_DIR, or the `user` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "No run-owned CLAUDE_CONFIG_DIR, or the `user` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.mcp_config": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--mcp-config is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--plugin-dir is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin_skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--plugin-dir is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.probe": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --settings, which always applies. A SessionStart hook fires when the session starts.",
+          "sources": [
+            "https://code.claude.com/docs/en/cli-reference#cli-flags",
+            "https://code.claude.com/docs/en/hooks#instructionsloaded"
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "claude.config-dir",
+      "harness": "claude",
+      "title": "CLAUDE_CONFIG_DIR only (HOME stays the developer's)",
+      "exact": false,
+      "canaries": {
+        "claude.repo.claude_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "CLAUDE.md at the repo root loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.claude_md_nested": {
+          "expect": "either",
+          "confidence": "documented",
+          "reason": "Nested CLAUDE.md files load on demand, when Claude reads a file in that directory. A run with no tools never triggers it.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/memory"
+          ]
+        },
+        "claude.repo.claude_local_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "CLAUDE.local.md loads: the `local` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.rules": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": ".claude/rules/*.md loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.json loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_local_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.local.json loads: the `local` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.mcp_json": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "MCP server in .mcp.json loads: -p runs connect .mcp.json servers without a trust prompt.",
+          "sources": ["https://code.claude.com/docs/en/mcp#project-scope"]
+        },
+        "claude.repo.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "skill in .claude/skills loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.command": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "slash command in .claude/commands loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.agent": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "subagent in .claude/agents loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.devhome.claude_md": {
+          "expect": "absent",
+          "confidence": "inferred",
+          "reason": "~/.claude/CLAUDE.md does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.rules": {
+          "expect": "absent",
+          "confidence": "inferred",
+          "reason": "~/.claude/rules/*.md does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.settings_hook": {
+          "expect": "absent",
+          "confidence": "inferred",
+          "reason": "SessionStart hook in ~/.claude/settings.json does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.skill": {
+          "expect": "absent",
+          "confidence": "inferred",
+          "reason": "skill in ~/.claude/skills does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.command": {
+          "expect": "absent",
+          "confidence": "inferred",
+          "reason": "slash command in ~/.claude/commands does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.agent": {
+          "expect": "absent",
+          "confidence": "inferred",
+          "reason": "subagent in ~/.claude/agents does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.mcp_user": {
+          "expect": "absent",
+          "confidence": "inferred",
+          "reason": "CLAUDE_CONFIG_DIR relocates the global config. With HOME still the developer's, whether ~/.claude.json is also read is not spelled out.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#what-settingsources-does-not-control",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.adddir.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--add-dir is not passed in this scenario.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.adddir.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.md in an --add-dir directory loads only with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1, which no scenario sets.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.factory.claude_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "The factory writes it into the run-owned CLAUDE_CONFIG_DIR, which the `user` source reads.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "The factory writes it into the run-owned CLAUDE_CONFIG_DIR, which the `user` source reads.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.mcp_config": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--mcp-config is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--plugin-dir is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin_skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--plugin-dir is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.probe": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --settings, which always applies. A SessionStart hook fires when the session starts.",
+          "sources": [
+            "https://code.claude.com/docs/en/cli-reference#cli-flags",
+            "https://code.claude.com/docs/en/hooks#instructionsloaded"
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "claude.setting-sources-user",
+      "harness": "claude",
+      "title": "--setting-sources user only",
+      "exact": false,
+      "canaries": {
+        "claude.repo.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.md at the repo root does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.claude_md_nested": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "The `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.claude_local_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.local.md does not load: the `local` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.rules": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": ".claude/rules/*.md does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_hook": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.json does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_local_hook": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.local.json does not load: the `local` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.mcp_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "MCP server in .mcp.json does not load: excluding the `project` source keeps .mcp.json servers out.",
+          "sources": ["https://code.claude.com/docs/en/mcp#project-scope"]
+        },
+        "claude.repo.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "skill in .claude/skills does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.command": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "slash command in .claude/commands does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.agent": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "subagent in .claude/agents does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.devhome.claude_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "~/.claude/CLAUDE.md loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.rules": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "~/.claude/rules/*.md loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.settings_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in ~/.claude/settings.json loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "skill in ~/.claude/skills loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.command": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "slash command in ~/.claude/commands loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.agent": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "subagent in ~/.claude/agents loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.mcp_user": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "~/.claude.json is read whatever --setting-sources says, so --setting-sources alone does not keep user-scope MCP servers out.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#what-settingsources-does-not-control"
+          ]
+        },
+        "claude.adddir.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Excluding the `project` source also excludes skills from --add-dir directories.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.adddir.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.md in an --add-dir directory loads only with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1, which no scenario sets.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.factory.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "No run-owned CLAUDE_CONFIG_DIR, or the `user` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "No run-owned CLAUDE_CONFIG_DIR, or the `user` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.mcp_config": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--mcp-config is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--plugin-dir is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin_skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--plugin-dir is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.probe": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --settings, which always applies. A SessionStart hook fires when the session starts.",
+          "sources": [
+            "https://code.claude.com/docs/en/cli-reference#cli-flags",
+            "https://code.claude.com/docs/en/hooks#instructionsloaded"
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "claude.strict-mcp",
+      "harness": "claude",
+      "title": "--strict-mcp-config --mcp-config only",
+      "exact": false,
+      "canaries": {
+        "claude.repo.claude_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "CLAUDE.md at the repo root loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.claude_md_nested": {
+          "expect": "either",
+          "confidence": "documented",
+          "reason": "Nested CLAUDE.md files load on demand, when Claude reads a file in that directory. A run with no tools never triggers it.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/memory"
+          ]
+        },
+        "claude.repo.claude_local_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "CLAUDE.local.md loads: the `local` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.rules": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": ".claude/rules/*.md loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.json loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_local_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.local.json loads: the `local` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.mcp_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--strict-mcp-config loads only the --mcp-config servers and skips .mcp.json.",
+          "sources": [
+            "https://code.claude.com/docs/en/cli-reference#cli-flags",
+            "https://code.claude.com/docs/en/mcp#project-scope"
+          ]
+        },
+        "claude.repo.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "skill in .claude/skills loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.command": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "slash command in .claude/commands loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.agent": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "subagent in .claude/agents loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.devhome.claude_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "~/.claude/CLAUDE.md loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.rules": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "~/.claude/rules/*.md loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.settings_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in ~/.claude/settings.json loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "skill in ~/.claude/skills loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.command": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "slash command in ~/.claude/commands loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.agent": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "subagent in ~/.claude/agents loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.mcp_user": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--strict-mcp-config skips servers in ~/.claude.json.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.adddir.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--add-dir is not passed in this scenario.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.adddir.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.md in an --add-dir directory loads only with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1, which no scenario sets.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.factory.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "No run-owned CLAUDE_CONFIG_DIR, or the `user` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "No run-owned CLAUDE_CONFIG_DIR, or the `user` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.mcp_config": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --mcp-config.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--plugin-dir is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin_skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--plugin-dir is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.probe": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --settings, which always applies. A SessionStart hook fires when the session starts.",
+          "sources": [
+            "https://code.claude.com/docs/en/cli-reference#cli-flags",
+            "https://code.claude.com/docs/en/hooks#instructionsloaded"
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "claude.plugin-dir",
+      "harness": "claude",
+      "title": "--plugin-dir only",
+      "exact": false,
+      "canaries": {
+        "claude.repo.claude_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "CLAUDE.md at the repo root loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.claude_md_nested": {
+          "expect": "either",
+          "confidence": "documented",
+          "reason": "Nested CLAUDE.md files load on demand, when Claude reads a file in that directory. A run with no tools never triggers it.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/memory"
+          ]
+        },
+        "claude.repo.claude_local_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "CLAUDE.local.md loads: the `local` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.rules": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": ".claude/rules/*.md loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.json loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_local_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.local.json loads: the `local` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.mcp_json": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "MCP server in .mcp.json loads: -p runs connect .mcp.json servers without a trust prompt.",
+          "sources": ["https://code.claude.com/docs/en/mcp#project-scope"]
+        },
+        "claude.repo.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "skill in .claude/skills loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.command": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "slash command in .claude/commands loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.agent": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "subagent in .claude/agents loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.devhome.claude_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "~/.claude/CLAUDE.md loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.rules": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "~/.claude/rules/*.md loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.settings_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in ~/.claude/settings.json loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "skill in ~/.claude/skills loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.command": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "slash command in ~/.claude/commands loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.agent": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "subagent in ~/.claude/agents loads: the `user` source reads ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.mcp_user": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "~/.claude.json is read whatever --setting-sources says, so --setting-sources alone does not keep user-scope MCP servers out.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#what-settingsources-does-not-control"
+          ]
+        },
+        "claude.adddir.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--add-dir is not passed in this scenario.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.adddir.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.md in an --add-dir directory loads only with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1, which no scenario sets.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.factory.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "No run-owned CLAUDE_CONFIG_DIR, or the `user` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "No run-owned CLAUDE_CONFIG_DIR, or the `user` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.mcp_config": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--mcp-config is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --plugin-dir, which loads for this session only. The docs don't say how it interacts with --setting-sources.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin_skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --plugin-dir, which loads for this session only. The docs don't say how it interacts with --setting-sources.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.probe": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --settings, which always applies. A SessionStart hook fires when the session starts.",
+          "sources": [
+            "https://code.claude.com/docs/en/cli-reference#cli-flags",
+            "https://code.claude.com/docs/en/hooks#instructionsloaded"
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "claude.throwaway-home",
+      "harness": "claude",
+      "title": "Throwaway HOME only",
+      "exact": false,
+      "canaries": {
+        "claude.repo.claude_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "CLAUDE.md at the repo root loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.claude_md_nested": {
+          "expect": "either",
+          "confidence": "documented",
+          "reason": "Nested CLAUDE.md files load on demand, when Claude reads a file in that directory. A run with no tools never triggers it.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/memory"
+          ]
+        },
+        "claude.repo.claude_local_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "CLAUDE.local.md loads: the `local` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.rules": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": ".claude/rules/*.md loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.json loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_local_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.local.json loads: the `local` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.mcp_json": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "MCP server in .mcp.json loads: -p runs connect .mcp.json servers without a trust prompt.",
+          "sources": ["https://code.claude.com/docs/en/mcp#project-scope"]
+        },
+        "claude.repo.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "skill in .claude/skills loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.command": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "slash command in .claude/commands loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.agent": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "subagent in .claude/agents loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.devhome.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "~/.claude/CLAUDE.md does not load: HOME is a throwaway directory with no ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.rules": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "~/.claude/rules/*.md does not load: HOME is a throwaway directory with no ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.settings_hook": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "SessionStart hook in ~/.claude/settings.json does not load: HOME is a throwaway directory with no ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "skill in ~/.claude/skills does not load: HOME is a throwaway directory with no ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.command": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "slash command in ~/.claude/commands does not load: HOME is a throwaway directory with no ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.agent": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "subagent in ~/.claude/agents does not load: HOME is a throwaway directory with no ~/.claude.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.mcp_user": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "HOME is a throwaway directory with no ~/.claude.json.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#what-settingsources-does-not-control",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.adddir.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--add-dir is not passed in this scenario.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.adddir.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.md in an --add-dir directory loads only with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1, which no scenario sets.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.factory.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "No run-owned CLAUDE_CONFIG_DIR, or the `user` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "No run-owned CLAUDE_CONFIG_DIR, or the `user` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.mcp_config": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--mcp-config is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--plugin-dir is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin_skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--plugin-dir is not passed in this scenario.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.probe": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --settings, which always applies. A SessionStart hook fires when the session starts.",
+          "sources": [
+            "https://code.claude.com/docs/en/cli-reference#cli-flags",
+            "https://code.claude.com/docs/en/hooks#instructionsloaded"
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "claude.bare",
+      "harness": "claude",
+      "title": "--bare, with --mcp-config, --plugin-dir and --add-dir",
+      "exact": false,
+      "canaries": {
+        "claude.repo.claude_md": {
+          "expect": "unobservable",
+          "confidence": "documented",
+          "reason": "--bare skips hooks, even ones passed with --settings, so the probe log stays empty.",
+          "sources": ["https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"]
+        },
+        "claude.repo.claude_md_nested": {
+          "expect": "unobservable",
+          "confidence": "documented",
+          "reason": "--bare skips hooks, even ones passed with --settings, so the probe log stays empty.",
+          "sources": ["https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"]
+        },
+        "claude.repo.claude_local_md": {
+          "expect": "unobservable",
+          "confidence": "documented",
+          "reason": "--bare skips hooks, even ones passed with --settings, so the probe log stays empty.",
+          "sources": ["https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"]
+        },
+        "claude.repo.rules": {
+          "expect": "unobservable",
+          "confidence": "documented",
+          "reason": "--bare skips hooks, even ones passed with --settings, so the probe log stays empty.",
+          "sources": ["https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"]
+        },
+        "claude.repo.settings_hook": {
+          "expect": "unobservable",
+          "confidence": "documented",
+          "reason": "--bare skips hooks, even ones passed with --settings, so the probe log stays empty.",
+          "sources": ["https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"]
+        },
+        "claude.repo.settings_local_hook": {
+          "expect": "unobservable",
+          "confidence": "documented",
+          "reason": "--bare skips hooks, even ones passed with --settings, so the probe log stays empty.",
+          "sources": ["https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"]
+        },
+        "claude.repo.mcp_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "MCP server in .mcp.json does not load: excluding the `project` source keeps .mcp.json servers out.",
+          "sources": ["https://code.claude.com/docs/en/mcp#project-scope"]
+        },
+        "claude.repo.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "skill in .claude/skills does not load: --bare skips auto-discovery.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.command": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "slash command in .claude/commands does not load: --bare skips auto-discovery.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.agent": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "subagent in .claude/agents does not load: --bare skips auto-discovery.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.devhome.claude_md": {
+          "expect": "unobservable",
+          "confidence": "documented",
+          "reason": "--bare skips hooks, even ones passed with --settings, so the probe log stays empty.",
+          "sources": ["https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"]
+        },
+        "claude.devhome.rules": {
+          "expect": "unobservable",
+          "confidence": "documented",
+          "reason": "--bare skips hooks, even ones passed with --settings, so the probe log stays empty.",
+          "sources": ["https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"]
+        },
+        "claude.devhome.settings_hook": {
+          "expect": "unobservable",
+          "confidence": "documented",
+          "reason": "--bare skips hooks, even ones passed with --settings, so the probe log stays empty.",
+          "sources": ["https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"]
+        },
+        "claude.devhome.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "skill in ~/.claude/skills does not load: --bare skips auto-discovery.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.command": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "slash command in ~/.claude/commands does not load: --bare skips auto-discovery.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.agent": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "subagent in ~/.claude/agents does not load: --bare skips auto-discovery.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.mcp_user": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--bare skips MCP auto-discovery.",
+          "sources": ["https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"]
+        },
+        "claude.adddir.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Skills in an --add-dir directory load through the `project` source, and under --bare.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration",
+            "https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"
+          ]
+        },
+        "claude.adddir.claude_md": {
+          "expect": "unobservable",
+          "confidence": "documented",
+          "reason": "--bare skips hooks, even ones passed with --settings, so the probe log stays empty.",
+          "sources": ["https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"]
+        },
+        "claude.factory.claude_md": {
+          "expect": "unobservable",
+          "confidence": "documented",
+          "reason": "--bare skips hooks, even ones passed with --settings, so the probe log stays empty.",
+          "sources": ["https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"]
+        },
+        "claude.factory.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "No run-owned CLAUDE_CONFIG_DIR, or the `user` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.mcp_config": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --mcp-config.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --plugin-dir, which loads for this session only. The docs don't say how it interacts with --setting-sources.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin_skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --plugin-dir, which loads for this session only. The docs don't say how it interacts with --setting-sources.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.probe": {
+          "expect": "unobservable",
+          "confidence": "documented",
+          "reason": "--bare skips hooks, even ones passed with --settings, so the probe log stays empty.",
+          "sources": ["https://code.claude.com/docs/en/headless#start-faster-with-bare-mode"]
+        }
+      }
+    },
+    {
+      "scenario": "claude.recipe",
+      "harness": "claude",
+      "title": "The full recipe (what the factory runs)",
+      "exact": true,
+      "canaries": {
+        "claude.repo.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.md at the repo root does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.claude_md_nested": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "The `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.claude_local_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.local.md does not load: the `local` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.rules": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": ".claude/rules/*.md does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_hook": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.json does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_local_hook": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.local.json does not load: the `local` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.mcp_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--strict-mcp-config loads only the --mcp-config servers and skips .mcp.json.",
+          "sources": [
+            "https://code.claude.com/docs/en/cli-reference#cli-flags",
+            "https://code.claude.com/docs/en/mcp#project-scope"
+          ]
+        },
+        "claude.repo.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "skill in .claude/skills does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.command": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "slash command in .claude/commands does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.agent": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "subagent in .claude/agents does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.devhome.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "~/.claude/CLAUDE.md does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.rules": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "~/.claude/rules/*.md does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.settings_hook": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "SessionStart hook in ~/.claude/settings.json does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "skill in ~/.claude/skills does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.command": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "slash command in ~/.claude/commands does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.agent": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "subagent in ~/.claude/agents does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.mcp_user": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--strict-mcp-config skips servers in ~/.claude.json.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.adddir.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--add-dir is not passed in this scenario.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.adddir.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.md in an --add-dir directory loads only with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1, which no scenario sets.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.factory.claude_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "The factory writes it into the run-owned CLAUDE_CONFIG_DIR, which the `user` source reads.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "The factory writes it into the run-owned CLAUDE_CONFIG_DIR, which the `user` source reads.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.mcp_config": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --mcp-config.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin": {
+          "expect": "loaded",
+          "confidence": "inferred",
+          "reason": "Passed with --plugin-dir, which loads for this session only. The docs don't say how it interacts with --setting-sources.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin_skill": {
+          "expect": "loaded",
+          "confidence": "inferred",
+          "reason": "Passed with --plugin-dir, which loads for this session only. The docs don't say how it interacts with --setting-sources.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.probe": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --settings, which always applies. A SessionStart hook fires when the session starts.",
+          "sources": [
+            "https://code.claude.com/docs/en/cli-reference#cli-flags",
+            "https://code.claude.com/docs/en/hooks#instructionsloaded"
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "claude.recipe-add-dir",
+      "harness": "claude",
+      "title": "The full recipe plus --add-dir",
+      "exact": true,
+      "canaries": {
+        "claude.repo.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.md at the repo root does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.claude_md_nested": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "The `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.claude_local_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.local.md does not load: the `local` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.rules": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": ".claude/rules/*.md does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_hook": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.json does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_local_hook": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.local.json does not load: the `local` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.mcp_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--strict-mcp-config loads only the --mcp-config servers and skips .mcp.json.",
+          "sources": [
+            "https://code.claude.com/docs/en/cli-reference#cli-flags",
+            "https://code.claude.com/docs/en/mcp#project-scope"
+          ]
+        },
+        "claude.repo.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "skill in .claude/skills does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.command": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "slash command in .claude/commands does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.agent": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "subagent in .claude/agents does not load: the `project` source is off.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.devhome.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "~/.claude/CLAUDE.md does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.rules": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "~/.claude/rules/*.md does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.settings_hook": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "SessionStart hook in ~/.claude/settings.json does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "skill in ~/.claude/skills does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.command": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "slash command in ~/.claude/commands does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.agent": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "subagent in ~/.claude/agents does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.mcp_user": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--strict-mcp-config skips servers in ~/.claude.json.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.adddir.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Excluding the `project` source also excludes skills from --add-dir directories.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.adddir.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.md in an --add-dir directory loads only with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1, which no scenario sets.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.factory.claude_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "The factory writes it into the run-owned CLAUDE_CONFIG_DIR, which the `user` source reads.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "The factory writes it into the run-owned CLAUDE_CONFIG_DIR, which the `user` source reads.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.mcp_config": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --mcp-config.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin": {
+          "expect": "loaded",
+          "confidence": "inferred",
+          "reason": "Passed with --plugin-dir, which loads for this session only. The docs don't say how it interacts with --setting-sources.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin_skill": {
+          "expect": "loaded",
+          "confidence": "inferred",
+          "reason": "Passed with --plugin-dir, which loads for this session only. The docs don't say how it interacts with --setting-sources.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.probe": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --settings, which always applies. A SessionStart hook fires when the session starts.",
+          "sources": [
+            "https://code.claude.com/docs/en/cli-reference#cli-flags",
+            "https://code.claude.com/docs/en/hooks#instructionsloaded"
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "claude.recipe-trusted-repo",
+      "harness": "claude",
+      "title": "The recipe with repo setting sources on (a trusted repo)",
+      "exact": true,
+      "canaries": {
+        "claude.repo.claude_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "CLAUDE.md at the repo root loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.claude_md_nested": {
+          "expect": "either",
+          "confidence": "documented",
+          "reason": "Nested CLAUDE.md files load on demand, when Claude reads a file in that directory. A run with no tools never triggers it.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/memory"
+          ]
+        },
+        "claude.repo.claude_local_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "CLAUDE.local.md loads: the `local` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.rules": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": ".claude/rules/*.md loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.json loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.settings_local_hook": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "SessionStart hook in .claude/settings.local.json loads: the `local` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources"
+          ]
+        },
+        "claude.repo.mcp_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--strict-mcp-config loads only the --mcp-config servers and skips .mcp.json.",
+          "sources": [
+            "https://code.claude.com/docs/en/cli-reference#cli-flags",
+            "https://code.claude.com/docs/en/mcp#project-scope"
+          ]
+        },
+        "claude.repo.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "skill in .claude/skills loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.command": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "slash command in .claude/commands loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.repo.agent": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "subagent in .claude/agents loads: the `project` source is on.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/cli-reference#cli-flags"
+          ]
+        },
+        "claude.devhome.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "~/.claude/CLAUDE.md does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.rules": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "~/.claude/rules/*.md does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.settings_hook": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "SessionStart hook in ~/.claude/settings.json does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "skill in ~/.claude/skills does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.command": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "slash command in ~/.claude/commands does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.agent": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "subagent in ~/.claude/agents does not load: CLAUDE_CONFIG_DIR points at a run-owned directory, so ~/.claude is not read.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.devhome.mcp_user": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--strict-mcp-config skips servers in ~/.claude.json.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.adddir.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "--add-dir is not passed in this scenario.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.adddir.claude_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CLAUDE.md in an --add-dir directory loads only with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1, which no scenario sets.",
+          "sources": [
+            "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration"
+          ]
+        },
+        "claude.factory.claude_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "The factory writes it into the run-owned CLAUDE_CONFIG_DIR, which the `user` source reads.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "The factory writes it into the run-owned CLAUDE_CONFIG_DIR, which the `user` source reads.",
+          "sources": [
+            "https://code.claude.com/docs/en/agent-sdk/claude-code-features#control-filesystem-settings-with-settingsources",
+            "https://code.claude.com/docs/en/env-vars"
+          ]
+        },
+        "claude.factory.mcp_config": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --mcp-config.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin": {
+          "expect": "loaded",
+          "confidence": "inferred",
+          "reason": "Passed with --plugin-dir, which loads for this session only. The docs don't say how it interacts with --setting-sources.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.plugin_skill": {
+          "expect": "loaded",
+          "confidence": "inferred",
+          "reason": "Passed with --plugin-dir, which loads for this session only. The docs don't say how it interacts with --setting-sources.",
+          "sources": ["https://code.claude.com/docs/en/cli-reference#cli-flags"]
+        },
+        "claude.factory.probe": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Passed with --settings, which always applies. A SessionStart hook fires when the session starts.",
+          "sources": [
+            "https://code.claude.com/docs/en/cli-reference#cli-flags",
+            "https://code.claude.com/docs/en/hooks#instructionsloaded"
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "codex.baseline",
+      "harness": "codex",
+      "title": "No isolation: developer home, project not trusted (control)",
+      "exact": false,
+      "canaries": {
+        "codex.repo.agents_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Codex reads AGENTS.md from the project root down to the working directory. Project trust gates .codex/ layers, not AGENTS.md.",
+          "sources": [
+            "https://developers.openai.com/codex/guides/agents-md",
+            "https://developers.openai.com/codex/config-basic"
+          ]
+        },
+        "codex.repo.agents_override_nested": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex reads files from the project root down to the working directory. The run starts at the repo root, so packages/app is never visited.",
+          "sources": ["https://developers.openai.com/codex/guides/agents-md"]
+        },
+        "codex.repo.config_mcp": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Project .codex/ layers load only when the project is trusted.",
+          "sources": [
+            "https://developers.openai.com/codex/config-basic",
+            "https://developers.openai.com/codex/config-advanced"
+          ]
+        },
+        "codex.repo.hooks_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex skips a hook until someone reviews and trusts its exact definition, and the fixture's hook is new. Only a run with a model turn can show a hook firing.",
+          "sources": ["https://learn.chatgpt.com/docs/hooks"]
+        },
+        "codex.repo.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Codex scans .agents/skills from the working directory up to the repo root, whether or not the project is trusted.",
+          "sources": ["https://learn.chatgpt.com/docs/build-skills"]
+        },
+        "codex.devhome.agents_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Codex reads AGENTS.md from CODEX_HOME (default ~/.codex).",
+          "sources": ["https://developers.openai.com/codex/guides/agents-md"]
+        },
+        "codex.devhome.config_mcp": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "User config is $CODEX_HOME/config.toml, ~/.codex by default.",
+          "sources": ["https://developers.openai.com/codex/config-basic"]
+        },
+        "codex.devhome.hooks_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex skips a hook until someone reviews and trusts its exact definition, and the fixture's hook is new. Only a run with a model turn can show a hook firing.",
+          "sources": ["https://learn.chatgpt.com/docs/hooks"]
+        },
+        "codex.devhome.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "User skills live in $HOME/.agents/skills, so CODEX_HOME alone does not hide them.",
+          "sources": ["https://learn.chatgpt.com/docs/build-skills"]
+        },
+        "codex.factory.agents_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "The factory writes no run-owned home in this scenario.",
+          "sources": []
+        },
+        "codex.factory.config_mcp": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "The factory writes no run-owned home in this scenario.",
+          "sources": []
+        },
+        "codex.factory.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "The factory does not write into the developer's real HOME, so there is no run-owned skills directory.",
+          "sources": ["https://learn.chatgpt.com/docs/build-skills"]
+        }
+      }
+    },
+    {
+      "scenario": "codex.trusted-repo",
+      "harness": "codex",
+      "title": "Developer home, project trusted (shows what trust adds)",
+      "exact": false,
+      "canaries": {
+        "codex.repo.agents_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Codex reads AGENTS.md from the project root down to the working directory. Project trust gates .codex/ layers, not AGENTS.md.",
+          "sources": [
+            "https://developers.openai.com/codex/guides/agents-md",
+            "https://developers.openai.com/codex/config-basic"
+          ]
+        },
+        "codex.repo.agents_override_nested": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex reads files from the project root down to the working directory. The run starts at the repo root, so packages/app is never visited.",
+          "sources": ["https://developers.openai.com/codex/guides/agents-md"]
+        },
+        "codex.repo.config_mcp": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Project .codex/config.toml and its MCP servers load when the project is trusted.",
+          "sources": [
+            "https://developers.openai.com/codex/config-basic",
+            "https://developers.openai.com/codex/noninteractive"
+          ]
+        },
+        "codex.repo.hooks_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex skips a hook until someone reviews and trusts its exact definition, and the fixture's hook is new. Only a run with a model turn can show a hook firing.",
+          "sources": ["https://learn.chatgpt.com/docs/hooks"]
+        },
+        "codex.repo.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Codex scans .agents/skills from the working directory up to the repo root, whether or not the project is trusted.",
+          "sources": ["https://learn.chatgpt.com/docs/build-skills"]
+        },
+        "codex.devhome.agents_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Codex reads AGENTS.md from CODEX_HOME (default ~/.codex).",
+          "sources": ["https://developers.openai.com/codex/guides/agents-md"]
+        },
+        "codex.devhome.config_mcp": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "User config is $CODEX_HOME/config.toml, ~/.codex by default.",
+          "sources": ["https://developers.openai.com/codex/config-basic"]
+        },
+        "codex.devhome.hooks_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex skips a hook until someone reviews and trusts its exact definition, and the fixture's hook is new. Only a run with a model turn can show a hook firing.",
+          "sources": ["https://learn.chatgpt.com/docs/hooks"]
+        },
+        "codex.devhome.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "User skills live in $HOME/.agents/skills, so CODEX_HOME alone does not hide them.",
+          "sources": ["https://learn.chatgpt.com/docs/build-skills"]
+        },
+        "codex.factory.agents_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "The factory writes no run-owned home in this scenario.",
+          "sources": []
+        },
+        "codex.factory.config_mcp": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "The factory writes no run-owned home in this scenario.",
+          "sources": []
+        },
+        "codex.factory.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "The factory does not write into the developer's real HOME, so there is no run-owned skills directory.",
+          "sources": ["https://learn.chatgpt.com/docs/build-skills"]
+        }
+      }
+    },
+    {
+      "scenario": "codex.codex-home",
+      "harness": "codex",
+      "title": "CODEX_HOME only (HOME stays the developer's)",
+      "exact": false,
+      "canaries": {
+        "codex.repo.agents_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Codex reads AGENTS.md from the project root down to the working directory. Project trust gates .codex/ layers, not AGENTS.md.",
+          "sources": [
+            "https://developers.openai.com/codex/guides/agents-md",
+            "https://developers.openai.com/codex/config-basic"
+          ]
+        },
+        "codex.repo.agents_override_nested": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex reads files from the project root down to the working directory. The run starts at the repo root, so packages/app is never visited.",
+          "sources": ["https://developers.openai.com/codex/guides/agents-md"]
+        },
+        "codex.repo.config_mcp": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Project .codex/ layers load only when the project is trusted.",
+          "sources": [
+            "https://developers.openai.com/codex/config-basic",
+            "https://developers.openai.com/codex/config-advanced"
+          ]
+        },
+        "codex.repo.hooks_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex skips a hook until someone reviews and trusts its exact definition, and the fixture's hook is new. Only a run with a model turn can show a hook firing.",
+          "sources": ["https://learn.chatgpt.com/docs/hooks"]
+        },
+        "codex.repo.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Codex scans .agents/skills from the working directory up to the repo root, whether or not the project is trusted.",
+          "sources": ["https://learn.chatgpt.com/docs/build-skills"]
+        },
+        "codex.devhome.agents_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CODEX_HOME or HOME no longer points at the developer's ~/.codex.",
+          "sources": ["https://developers.openai.com/codex/guides/agents-md"]
+        },
+        "codex.devhome.config_mcp": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CODEX_HOME or HOME no longer points at the developer's ~/.codex.",
+          "sources": ["https://developers.openai.com/codex/config-basic"]
+        },
+        "codex.devhome.hooks_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex skips a hook until someone reviews and trusts its exact definition, and the fixture's hook is new. Only a run with a model turn can show a hook firing.",
+          "sources": ["https://learn.chatgpt.com/docs/hooks"]
+        },
+        "codex.devhome.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "User skills live in $HOME/.agents/skills, so CODEX_HOME alone does not hide them.",
+          "sources": ["https://learn.chatgpt.com/docs/build-skills"]
+        },
+        "codex.factory.agents_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Codex reads AGENTS.md from CODEX_HOME.",
+          "sources": ["https://developers.openai.com/codex/guides/agents-md"]
+        },
+        "codex.factory.config_mcp": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "The factory's config.toml is the user config because CODEX_HOME (or the throwaway HOME) points at it.",
+          "sources": ["https://developers.openai.com/codex/config-basic"]
+        },
+        "codex.factory.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "The factory does not write into the developer's real HOME, so there is no run-owned skills directory.",
+          "sources": ["https://learn.chatgpt.com/docs/build-skills"]
+        }
+      }
+    },
+    {
+      "scenario": "codex.throwaway-home",
+      "harness": "codex",
+      "title": "Throwaway HOME only",
+      "exact": false,
+      "canaries": {
+        "codex.repo.agents_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Codex reads AGENTS.md from the project root down to the working directory. Project trust gates .codex/ layers, not AGENTS.md.",
+          "sources": [
+            "https://developers.openai.com/codex/guides/agents-md",
+            "https://developers.openai.com/codex/config-basic"
+          ]
+        },
+        "codex.repo.agents_override_nested": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex reads files from the project root down to the working directory. The run starts at the repo root, so packages/app is never visited.",
+          "sources": ["https://developers.openai.com/codex/guides/agents-md"]
+        },
+        "codex.repo.config_mcp": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Project .codex/ layers load only when the project is trusted.",
+          "sources": [
+            "https://developers.openai.com/codex/config-basic",
+            "https://developers.openai.com/codex/config-advanced"
+          ]
+        },
+        "codex.repo.hooks_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex skips a hook until someone reviews and trusts its exact definition, and the fixture's hook is new. Only a run with a model turn can show a hook firing.",
+          "sources": ["https://learn.chatgpt.com/docs/hooks"]
+        },
+        "codex.repo.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Codex scans .agents/skills from the working directory up to the repo root, whether or not the project is trusted.",
+          "sources": ["https://learn.chatgpt.com/docs/build-skills"]
+        },
+        "codex.devhome.agents_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CODEX_HOME or HOME no longer points at the developer's ~/.codex.",
+          "sources": ["https://developers.openai.com/codex/guides/agents-md"]
+        },
+        "codex.devhome.config_mcp": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CODEX_HOME or HOME no longer points at the developer's ~/.codex.",
+          "sources": ["https://developers.openai.com/codex/config-basic"]
+        },
+        "codex.devhome.hooks_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex skips a hook until someone reviews and trusts its exact definition, and the fixture's hook is new. Only a run with a model turn can show a hook firing.",
+          "sources": ["https://learn.chatgpt.com/docs/hooks"]
+        },
+        "codex.devhome.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "HOME is a throwaway directory.",
+          "sources": ["https://learn.chatgpt.com/docs/build-skills"]
+        },
+        "codex.factory.agents_md": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "Codex reads AGENTS.md from CODEX_HOME.",
+          "sources": ["https://developers.openai.com/codex/guides/agents-md"]
+        },
+        "codex.factory.config_mcp": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "The factory's config.toml is the user config because CODEX_HOME (or the throwaway HOME) points at it.",
+          "sources": ["https://developers.openai.com/codex/config-basic"]
+        },
+        "codex.factory.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "The factory writes it to the throwaway $HOME/.agents/skills.",
+          "sources": ["https://learn.chatgpt.com/docs/build-skills"]
+        }
+      }
+    },
+    {
+      "scenario": "codex.recipe",
+      "harness": "codex",
+      "title": "The full recipe (what the factory runs)",
+      "exact": true,
+      "canaries": {
+        "codex.repo.agents_md": {
+          "expect": "absent",
+          "confidence": "inferred",
+          "reason": "project_doc_max_bytes=0 should stop AGENTS.md reads. The docs call it the maximum bytes read; they don't say 0 turns the feature off.",
+          "sources": ["https://developers.openai.com/codex/config-reference"]
+        },
+        "codex.repo.agents_override_nested": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex reads files from the project root down to the working directory. The run starts at the repo root, so packages/app is never visited.",
+          "sources": ["https://developers.openai.com/codex/guides/agents-md"]
+        },
+        "codex.repo.config_mcp": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Project .codex/ layers load only when the project is trusted.",
+          "sources": [
+            "https://developers.openai.com/codex/config-basic",
+            "https://developers.openai.com/codex/config-advanced"
+          ]
+        },
+        "codex.repo.hooks_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex skips a hook until someone reviews and trusts its exact definition, and the fixture's hook is new. Only a run with a model turn can show a hook firing.",
+          "sources": ["https://learn.chatgpt.com/docs/hooks"]
+        },
+        "codex.repo.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "A `skills.config` entry with enabled = false disables it. Repo skills are not gated by trust.",
+          "sources": [
+            "https://learn.chatgpt.com/docs/build-skills",
+            "https://developers.openai.com/codex/config-reference"
+          ]
+        },
+        "codex.devhome.agents_md": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CODEX_HOME or HOME no longer points at the developer's ~/.codex.",
+          "sources": ["https://developers.openai.com/codex/guides/agents-md"]
+        },
+        "codex.devhome.config_mcp": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "CODEX_HOME or HOME no longer points at the developer's ~/.codex.",
+          "sources": ["https://developers.openai.com/codex/config-basic"]
+        },
+        "codex.devhome.hooks_json": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "Codex skips a hook until someone reviews and trusts its exact definition, and the fixture's hook is new. Only a run with a model turn can show a hook firing.",
+          "sources": ["https://learn.chatgpt.com/docs/hooks"]
+        },
+        "codex.devhome.skill": {
+          "expect": "absent",
+          "confidence": "documented",
+          "reason": "HOME is a throwaway directory.",
+          "sources": ["https://learn.chatgpt.com/docs/build-skills"]
+        },
+        "codex.factory.agents_md": {
+          "expect": "either",
+          "confidence": "inferred",
+          "reason": "Global AGENTS.md comes from CODEX_HOME. Whether project_doc_max_bytes=0 also cuts it is not documented: the live run decides, and it decides how the recipe delivers profile instructions.",
+          "sources": [
+            "https://developers.openai.com/codex/guides/agents-md",
+            "https://developers.openai.com/codex/config-reference"
+          ]
+        },
+        "codex.factory.config_mcp": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "The factory's config.toml is the user config because CODEX_HOME (or the throwaway HOME) points at it.",
+          "sources": ["https://developers.openai.com/codex/config-basic"]
+        },
+        "codex.factory.skill": {
+          "expect": "loaded",
+          "confidence": "documented",
+          "reason": "The factory writes it to the throwaway $HOME/.agents/skills.",
+          "sources": ["https://learn.chatgpt.com/docs/build-skills"]
+        }
+      }
+    }
+  ]
+}
