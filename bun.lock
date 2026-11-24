@@ -65,6 +65,10 @@
         "fast-check": "^4.3.0",
       },
     },
+    "packages/sandbox": {
+      "name": "@agentrail/sandbox",
+      "version": "0.0.0",
+    },
     "packages/store": {
       "name": "@agentrail/store",
       "version": "0.0.0",
@@ -102,6 +106,8 @@
     "@agentrail/core": ["@agentrail/core@workspace:packages/core"],
 
     "@agentrail/runs": ["@agentrail/runs@workspace:packages/runs"],
+
+    "@agentrail/sandbox": ["@agentrail/sandbox@workspace:packages/sandbox"],
 
     "@agentrail/spike-runtime": ["@agentrail/spike-runtime@workspace:spikes/runtime"],
 
