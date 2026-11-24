@@ -106,6 +106,19 @@
         "fast-check": "^4.3.0",
       },
     },
+    "packages/judge": {
+      "name": "@agentrail/judge",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/gates": "workspace:*",
+        "ajv": "8.20.0",
+      },
+      "devDependencies": {
+        "@agentrail/model-proxy": "workspace:*",
+        "fast-check": "4.11.0",
+      },
+    },
     "packages/model-proxy": {
       "name": "@agentrail/model-proxy",
       "version": "0.0.0",
@@ -194,6 +207,8 @@
     "@agentrail/github": ["@agentrail/github@workspace:packages/github"],
 
     "@agentrail/harness": ["@agentrail/harness@workspace:packages/harness"],
+
+    "@agentrail/judge": ["@agentrail/judge@workspace:packages/judge"],
 
     "@agentrail/model-proxy": ["@agentrail/model-proxy@workspace:packages/model-proxy"],
 
