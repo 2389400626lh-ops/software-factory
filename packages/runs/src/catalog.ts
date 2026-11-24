@@ -133,7 +133,7 @@ export const eventNames = {
 export type Input = { revision: number; at: number; command: Command };
 export type RunEvent = {
   type: (typeof eventNames)[Command["type"]];
-  typeVersion: 1;
+  typeVersion: 1 | 2;
   payload: Input;
 };
 export type Recorded = RunEvent & { actor: Actor };

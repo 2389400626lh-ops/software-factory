@@ -11,7 +11,7 @@ export interface Tables {
     seq: number;
     body: string;
   };
-  sf_queue: Pending & { done: number };
+  sf_queue: Pending & { done: number; ordinal: number };
 }
 
 // Serialize engine operations across PG connections, including first open.
@@ -30,7 +30,32 @@ export async function migrate(db: Kysely<Tables>, postgres: boolean) {
       .addColumn("version", "integer", (c) => c.primaryKey())
       .execute();
     const version = await tx.selectFrom("sf_version").selectAll().executeTakeFirst();
-    if (version?.version === 1) return;
+    if (version?.version === 2) return;
+    if (version?.version === 1) {
+      await schema
+        .alterTable("sf_queue")
+        .addColumn("ordinal", "bigint", (c) => c.notNull().defaultTo(0))
+        .execute();
+      const cause = postgres
+        ? sql`(sf_queue.body::json ->> 'cause')`
+        : sql`json_extract(sf_queue.body, '$.cause')`;
+      await sql`update sf_queue set ordinal = coalesce((select position from sf_event where id = ${cause}), 0)`.execute(
+        tx,
+      );
+      await schema.dropIndex("sf_due").execute();
+      await schema
+        .createIndex("sf_due")
+        .on("sf_queue")
+        .columns(["kind", "done", "due", "ordinal", "key"])
+        .execute();
+      await schema.createIndex("sf_ordinal").on("sf_queue").column("ordinal").execute();
+      await tx
+        .insertInto("sf_state")
+        .values({ bucket: "clock", key: "legacy-projections", value: "pending" })
+        .execute();
+      await tx.updateTable("sf_version").set({ version: 2 }).execute();
+      return;
+    }
     if (version) throw new Error("Unsupported event store schema version");
     await schema
       .createTable("sf_state")
@@ -53,6 +78,7 @@ export async function migrate(db: Kysely<Tables>, postgres: boolean) {
       .addColumn("kind", "text", (c) => c.notNull())
       .addColumn("key", "text", (c) => c.notNull())
       .addColumn("due", "double precision", (c) => c.notNull())
+      .addColumn("ordinal", "bigint", (c) => c.notNull())
       .addColumn("done", "integer", (c) => c.notNull())
       .addColumn("body", "text", (c) => c.notNull())
       .addPrimaryKeyConstraint("sf_queue_pk", ["kind", "key"])
@@ -60,8 +86,9 @@ export async function migrate(db: Kysely<Tables>, postgres: boolean) {
     await schema
       .createIndex("sf_due")
       .on("sf_queue")
-      .columns(["kind", "done", "due", "key"])
+      .columns(["kind", "done", "due", "ordinal", "key"])
       .execute();
-    await tx.insertInto("sf_version").values({ version: 1 }).execute();
+    await schema.createIndex("sf_ordinal").on("sf_queue").column("ordinal").execute();
+    await tx.insertInto("sf_version").values({ version: 2 }).execute();
   });
 }

@@ -14,7 +14,8 @@ const { engine } = await import(source("core"));
 const { openSqlite } = await import(source("store"));
 const store = await openSqlite(":memory:");
 try {
-  const coordinator = engine(store, "local", runDomain);
+  let now = 0;
+  const coordinator = engine(store, "local", runDomain, () => now);
   const run = driver();
   run.verify();
   run.pass();
@@ -25,11 +26,12 @@ try {
   run.send({ type: "finish_verification", hash: "a" });
   const stream = "run:example";
   for (const { actor, payload: body } of run.log) {
+    now = body.at;
     const receipt = await coordinator.handle({ key: String(body.revision), stream, actor, body });
     assert.equal(receipt.ok, true);
     assert.equal(receipt.ids.length, 1);
   }
-  assert.deepEqual((await coordinator.projections()).runs[stream], run.s);
+  assert.deepEqual((await coordinator.projections(stream)).runs, run.s);
   assert.equal((await coordinator.replay()).matches, true);
   console.log(`SQLite replay matched ${run.log.length} events through ${run.s.status}`);
 } finally {

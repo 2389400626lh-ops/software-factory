@@ -13,7 +13,6 @@ const cancelable = [
   "paused",
   "stalled",
   "blocked",
-  "verifying_live",
 ] as const;
 // Source-specific destinations are shared by command validation and the diagram.
 type Edges = Partial<Record<Node, readonly Status[]>>;
@@ -61,10 +60,12 @@ export const transitions: Record<Command["type"], Edges> = {
   take_over: { blocked: ["running"] },
   cancel: to(cancelable, "canceled"),
   lease_expired: to(["running", "provisioning", "verifying"], "stalled"),
-  timer_fired: to(
-    ["queued", "awaiting_input", "awaiting_approval", "paused", "blocked", "stalled"],
-    "expired",
-  ),
+  timer_fired: {
+    ...to(["queued", "awaiting_approval", "stalled"], "expired"),
+    awaiting_input: ["expired", "rolling_back"],
+    paused: ["expired", "rolling_back"],
+    blocked: ["expired", "rolling_back"],
+  },
   pause: to(["awaiting_approval", "awaiting_input"], "paused"),
   resume: { paused: ["awaiting_input", "awaiting_approval"] },
   ask: { running: ["awaiting_input"] },

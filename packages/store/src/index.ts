@@ -10,6 +10,8 @@ function envelope(row: { body: string }): EventEnvelope {
   return JSON.parse(row.body);
 }
 
+const nextOrdinal = sql<number>`(select coalesce(max(ordinal), 0) + 1 from sf_queue)`;
+
 function operations(db: Kysely<Tables>): StoreTransaction {
   return {
     async get(bucket, key) {
@@ -52,6 +54,29 @@ function operations(db: Kysely<Tables>): StoreTransaction {
         .values({ node: event.node, seq: event.seq, id: event.id, body: JSON.stringify(event) })
         .execute();
     },
+    async historyPage(after, limit) {
+      const rows = await db
+        .selectFrom("sf_event")
+        .select(["position", "body"])
+        .where("position", ">", after)
+        .orderBy("position")
+        .limit(limit)
+        .execute();
+      return rows.map((row) => ({ position: row.position, event: envelope(row) }));
+    },
+    projectionRows: () =>
+      db
+        .selectFrom("sf_state")
+        .select(["key", "value"])
+        .where("bucket", "=", "projection")
+        .execute(),
+    async removeProjection(key) {
+      await db
+        .deleteFrom("sf_state")
+        .where("bucket", "=", "projection")
+        .where("key", "=", key)
+        .execute();
+    },
     async history() {
       return (await db.selectFrom("sf_event").select("body").orderBy("position").execute()).map(
         envelope,
@@ -60,7 +85,11 @@ function operations(db: Kysely<Tables>): StoreTransaction {
     async enqueue(row) {
       await db
         .insertInto("sf_queue")
-        .values({ ...row, done: 0 })
+        .values({
+          ...row,
+          done: 0,
+          ordinal: nextOrdinal,
+        })
         .execute();
     },
     async next(kind, through) {
@@ -70,7 +99,8 @@ function operations(db: Kysely<Tables>): StoreTransaction {
         .where("kind", "=", kind)
         .where("done", "=", 0)
         .where("due", "<=", through)
-        .orderBy("due")
+        .$if(kind === "timer", (query) => query.orderBy("due"))
+        .orderBy("ordinal")
         .orderBy("key")
         .limit(1)
         .executeTakeFirst();
@@ -78,8 +108,16 @@ function operations(db: Kysely<Tables>): StoreTransaction {
     async deferEffect(key, due) {
       await db
         .updateTable("sf_queue")
-        .set({ due })
+        .set({ due, ordinal: nextOrdinal })
         .where("kind", "=", "effect")
+        .where("key", "=", key)
+        .execute();
+    },
+    async failTimer(key) {
+      await db
+        .updateTable("sf_queue")
+        .set({ done: 2 })
+        .where("kind", "=", "timer")
         .where("key", "=", key)
         .execute();
     },

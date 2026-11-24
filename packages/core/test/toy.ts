@@ -2,6 +2,8 @@ import type { Command, Domain } from "../src/index.ts";
 
 type Views = { total: number; trail: string[] };
 export const toy: Domain<number, Views> = {
+  workerCommand: () => true,
+  acceptsPeer: (e) => e.type === "toy.add",
   accepts(e) {
     return (
       e.typeVersion === 1 &&

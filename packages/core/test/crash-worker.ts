@@ -19,7 +19,20 @@ const db =
         connectionString: process.env.SF_TEST_POSTGRES_URL,
         options: `-c search_path=${schema}`,
       });
-const app = engine(db, "test", toy, () => (stop === "recover" ? 1000 : 100));
+const app = engine(
+  {
+    close: () => db.close(),
+    transaction: (work) =>
+      db.transaction(async (tx) => {
+        const result = await work(tx);
+        await checkpoint("before-commit");
+        return result;
+      }),
+  },
+  "test",
+  toy,
+  () => (stop === "recover" ? 1000 : 100),
+);
 try {
   const receipt = await app.handle(command("submit", 1));
   if (!receipt.ok) throw Error(receipt.error);

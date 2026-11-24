@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { diagram } from "../scripts/diagram.ts";
-import { owners, type Recorded, runDomain } from "../src/index.ts";
+import { owners, type Recorded, reduce, runDomain } from "../src/index.ts";
 import { artifact, driver, sys, user } from "./fixture.ts";
 
 it("follows issue intake through spec approval, implementation, review, effect and live CI", () => {
@@ -153,12 +153,13 @@ it("checks the generated diagram and rejects malformed or unrelated envelopes", 
   };
   expect(runDomain.accepts(e)).toBe(true);
   expect(runDomain.accepts({ ...e, payload: {} })).toBe(false);
-  const views = runDomain.projections.runs.reduce({}, e);
-  expect(views[e.stream]).toEqual(d.s);
+  const views = runDomain.projections.runs.reduce(null, e);
+  expect(views).toEqual(d.s);
   expect(
     runDomain.decide(
-      { stream: e.stream, body: { at: 2, revision: 1, command: { type: "start" } }, actor: sys },
+      { stream: e.stream, body: { revision: 1, command: { type: "start" } }, actor: sys },
       { runs: views },
+      2,
     ),
   ).toHaveLength(1);
   expect(runDomain.projections.runs.reduce(views, { ...e, type: "effect.succeeded" })).toBe(views);
@@ -211,4 +212,18 @@ it("guidance and takeover submit new versions to the same required gates", () =>
     expect(d.s.reason).toBe("gate_failed");
     expect(d.s.retries).toBe(0);
   }
+});
+
+it("preserves committed v1 outcomes while enforcing v2 live verification", () => {
+  const d = driver();
+  d.verify();
+  d.pass();
+  d.send({ type: "approve", hash: "a" }, user("bob"));
+  d.effect();
+  d.send({ type: "effect_completed", hash: "a" });
+  const payload = { command: { type: "cancel" } as const, revision: d.s.revision, at: d.s.at + 1 };
+  const event: Recorded = { type: "run.canceled", typeVersion: 1, payload, actor: user("alice") };
+  expect(reduce(d.s, event)?.status).toBe("canceled");
+  expect(reduce(d.s, { ...event, typeVersion: 2 })).toBe(d.s);
+  expect(d.attempt(payload.command, event.actor)).toBe(0);
 });

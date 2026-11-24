@@ -1,18 +1,25 @@
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { Fence, Lease } from "./domain.ts";
 
-async function current(tx: StoreTransaction, stream: string): Promise<Lease | undefined> {
+// The grant interval belongs to this epoch. Retire it durably on observed expiry
+// or if the wall clock moves behind the grant, including a renewal made during a spike.
+async function current(
+  tx: StoreTransaction,
+  stream: string,
+  now: number,
+): Promise<Lease | undefined> {
+  if (!Number.isSafeInteger(now) || now < 0) throw new RangeError("invalid wall clock");
   const raw = await tx.get("lease", stream);
-  return raw === undefined ? undefined : JSON.parse(raw);
-}
-// Once this store observes an expiry, a backward wall-clock step must not
-// revive the lease. Keep this watermark across process restarts.
-async function leaseTime(tx: StoreTransaction, wall: number) {
-  if (!Number.isSafeInteger(wall) || wall < 0) throw new RangeError("invalid wall clock");
-  const previous = Number((await tx.get("clock", "lease-time")) ?? 0);
-  if (wall <= previous) return previous;
-  await tx.put("clock", "lease-time", String(wall));
-  return wall;
+  if (raw === undefined) return;
+  const lease: Lease & { grantedAt?: number } = JSON.parse(raw);
+  if (
+    lease.expires &&
+    (lease.grantedAt === undefined || now < lease.grantedAt || now >= lease.expires)
+  ) {
+    lease.expires = 0;
+    await tx.put("lease", stream, JSON.stringify(lease));
+  }
+  return lease;
 }
 async function generation(tx: StoreTransaction) {
   return Number((await tx.get("clock", "generation")) ?? 1);
@@ -28,8 +35,8 @@ export async function permits(
   fence: Fence | undefined,
   now: number,
 ) {
-  const lease = await current(tx, stream);
-  if (!lease) return !fence;
+  const lease = await current(tx, stream, now);
+  if (!lease) return false;
   return (
     fence !== undefined &&
     fence.stream === stream &&
@@ -37,16 +44,16 @@ export async function permits(
     lease.epoch === fence.epoch &&
     lease.generation === fence.generation &&
     lease.generation === (await generation(tx)) &&
-    lease.expires > (await leaseTime(tx, now))
+    lease.expires > now
   );
 }
 export function leases(store: EventStore, clock: () => number) {
   return {
     claim(stream: string, holder: string, ttl: number) {
       return store.transaction(async (tx) => {
-        const previous = await current(tx, stream);
+        const now = clock();
+        const previous = await current(tx, stream, now);
         const gen = await generation(tx);
-        const now = await leaseTime(tx, clock());
         if (previous && previous.generation === gen && previous.expires > now)
           return { ok: false, error: "busy" } as const;
         const lease: Lease = {
@@ -56,17 +63,17 @@ export function leases(store: EventStore, clock: () => number) {
           generation: gen,
           epoch: deadline(previous?.epoch ?? 0, 1),
         };
-        await tx.put("lease", stream, JSON.stringify(lease));
+        await tx.put("lease", stream, JSON.stringify({ ...lease, grantedAt: now }));
         return { ok: true, lease } as const;
       });
     },
     renew(fence: Fence, ttl: number) {
       return store.transaction(async (tx) => {
-        const now = await leaseTime(tx, clock());
+        const now = clock();
         if (!(await permits(tx, fence.stream, fence, now)))
           return { ok: false, error: "stale-fence" } as const;
         const lease = { ...fence, expires: deadline(now, ttl) };
-        await tx.put("lease", lease.stream, JSON.stringify(lease));
+        await tx.put("lease", lease.stream, JSON.stringify({ ...lease, grantedAt: now }));
         return { ok: true, lease } as const;
       });
     },
