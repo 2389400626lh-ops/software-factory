@@ -5,6 +5,7 @@ import {
   type Config,
   eventNames,
   type Input,
+  inputSchema,
   owners,
   type Reason,
   type Recorded,
@@ -377,6 +378,17 @@ function transition(
   if (who && !Number.isSafeInteger(deadline)) return null;
   return { ...next, at, revision: revision + 1, wait: who ? { owner: who, deadline } : null };
 }
+// Evaluate a current command without choosing a persistence format.
+export function previewTransition(
+  request: Omit<Input, "at">,
+  s: Run | null,
+  actor: Actor,
+  now: number,
+): Run | null {
+  const parsed = inputSchema.safeParse({ ...request, at: now });
+  return parsed.success ? transition(s, parsed.data, actor, 2) : null;
+}
+
 // Invalid or outdated commands emit no facts. Neither entry point reads the clock.
 export function decide(
   request: Omit<Input, "at">,
