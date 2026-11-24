@@ -3,8 +3,8 @@
  * order, on this machine. Every step runs even if an earlier one fails, so you
  * see everything CI would see. The exit code is 1 if any step failed.
  *
- * Hooks (store-postgres, factory-binary, factory-net) run only when their code
- * exists, as decided by scripts/ci/detect-hooks.sh. Each hook script also skips
+ * Hooks (store-postgres, factory-binary, factory-net, sandbox-suite, gateway-stack) run only
+ * when their code exists, as decided by scripts/ci/detect-hooks.sh. Each hook script also skips
  * itself locally when it lacks its tool or input.
  *
  * Node 24 is expected for the Vitest step. A warning prints otherwise.
@@ -44,6 +44,16 @@ const STEPS: Step[] = [
     name: "hook: factory-net",
     argv: ["bash", "scripts/ci/factory-net-test.sh"],
     hook: "factory_net",
+  },
+  {
+    name: "hook: sandbox-suite",
+    argv: ["bash", "scripts/ci/sandbox-suite.sh"],
+    hook: "sandbox_suite",
+  },
+  {
+    name: "hook: gateway-stack",
+    argv: ["bash", "scripts/ci/gateway-stack.sh"],
+    hook: "gateway_stack",
   },
   { name: "web:build", argv: ["bun", "run", "web:build"] },
   { name: "license:check", argv: ["bun", "run", "license:check"] },

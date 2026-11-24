@@ -2,6 +2,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { openPostgres, openSqlite } from "@agentrail/store";
 import { engine } from "../src/index.ts";
+import { sqliteOpen } from "./stores.ts";
 import { command, toy } from "./toy.ts";
 
 const [dir, backend, schema, stop] = process.argv.slice(2);
@@ -14,7 +15,7 @@ async function checkpoint(name: string) {
 }
 const db =
   backend === "sqlite"
-    ? await openSqlite(join(dir, "factory.db"))
+    ? await openSqlite(sqliteOpen, join(dir, "factory.db"))
     : await openPostgres({
         connectionString: process.env.SF_TEST_POSTGRES_URL,
         options: `-c search_path=${schema}`,

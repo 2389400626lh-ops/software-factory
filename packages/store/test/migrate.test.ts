@@ -1,21 +1,18 @@
 import { Kysely, PostgresDialect, SqliteDialect } from "kysely";
 import pg from "pg";
 import { expect, it } from "vitest";
-import { backends, pgUrl, withStores } from "../../core/test/stores.ts";
+import { backends, pgUrl, sqliteOpen, withStores } from "../../core/test/stores.ts";
 import { migrate, type Tables } from "../src/migrate.ts";
 
 for (const backend of backends)
   it(`refuses a future schema version on ${backend}`, async () =>
     withStores(backend, async (_open, schema) => {
-      const sqlite = process.versions.bun
-        ? await import("../src/sqlite-bun.ts")
-        : await import("../src/sqlite-node.ts");
       const dialect =
         backend === "postgres"
           ? new PostgresDialect({
               pool: new pg.Pool({ connectionString: pgUrl, options: `-c search_path=${schema}` }),
             })
-          : new SqliteDialect({ database: sqlite.open(":memory:") });
+          : new SqliteDialect({ database: sqliteOpen(":memory:") });
       const db = new Kysely<Tables>({ dialect });
       try {
         await migrate(db, backend === "postgres");
