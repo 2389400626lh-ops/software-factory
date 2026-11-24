@@ -51,6 +51,7 @@ type entry struct {
 	id      uint32
 	program cel.Program
 	decls   map[string]*declaration
+	expect  string
 }
 
 var programs [programSlots]entry
@@ -89,7 +90,7 @@ func compile(req request) reply {
 	if err != nil {
 		return compilerError(err)
 	}
-	p := &provider{Provider: registry, records: make(map[string]map[string]*declaration)}
+	p := &provider{Provider: registry, records: make(map[string]*declaration)}
 	opts := []cel.EnvOption{
 		cel.CustomTypeProvider(p),
 		cel.ParserExpressionSizeLimit(4096),
@@ -125,7 +126,7 @@ func compile(req request) reply {
 	output := cel.FormatCELType(checked.OutputType())
 	root := tree.Expr()
 	loc := tree.SourceInfo().GetStartLocation(root.ID())
-	if req.Expect != "any" && req.Expect != output {
+	if req.Expect != "any" && req.Expect != output && output != "dyn" {
 		return reply{Errors: []issue{{fmt.Sprintf("expected %s result, got %s", req.Expect, output), loc.Line(), loc.Column()}}}
 	}
 
@@ -156,7 +157,7 @@ func compile(req request) reply {
 	if nextID == 0 {
 		nextID++
 	}
-	programs[nextID%programSlots] = entry{nextID, program, decls}
+	programs[nextID%programSlots] = entry{nextID, program, decls, req.Expect}
 	return reply{Handle: nextID, OutputType: output}
 }
 
@@ -168,7 +169,7 @@ func evaluate(req request) reply {
 	bindings := make(map[string]any, len(req.Bindings))
 	for _, name := range sortedKeys(saved.decls) {
 		if supplied, ok := req.Bindings[name]; ok {
-			val, err := saved.decls[name].bind(supplied, name)
+			val, err := saved.decls[name].bind(supplied, name, 0)
 			if err != nil {
 				return failed("invalid_bindings", err)
 			}
@@ -182,6 +183,9 @@ func evaluate(req request) reply {
 			return failed("cost_limit", err)
 		}
 		return failed("evaluation", err)
+	}
+	if actual := value.Type().TypeName(); saved.expect != "any" && saved.expect != actual {
+		return failed("evaluation", fmt.Errorf("expected %s result, got %s", saved.expect, actual))
 	}
 	budget := maxOutputBytes
 	if !fitsOutput(value, &budget, 0) {

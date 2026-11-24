@@ -1,5 +1,11 @@
 export type CelScalar = "bool" | "string" | "int" | "double";
-export type CelDeclaration = CelScalar | readonly [CelDeclaration] | CelVariables;
+export type CelDeclaration =
+  | CelScalar
+  | "dyn"
+  | readonly [CelDeclaration]
+  | readonly ["map", CelDeclaration]
+  | readonly ["record", CelVariables, CelDeclaration]
+  | CelVariables;
 export interface CelVariables {
   readonly [name: string]: CelDeclaration;
 }
@@ -61,6 +67,7 @@ export const factoryVariables = {
     risk: "string",
     repo: "string",
     labels: ["string"],
+    params: ["map", "dyn"],
   },
   change: { paths: ["string"], lines_changed: "int" },
   risk: { tier: "string" },
