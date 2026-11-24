@@ -1,0 +1,212 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "95b68ca2-f0b8-4902-839b-3586d4ba3f3d",
+    "model": "claude-sonnet-4-6",
+    "cwd": "/tmp/claude-replay-command_output_streaming",
+    "permissionMode": "bypassPermissions",
+    "harnessVersion": "2.1.282",
+    "tools": [],
+    "mcpServers": [],
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011CfefxsSL5BaoUrPAkdYT6#0",
+    "channel": "reasoning",
+    "text": "The user",
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011CfefxsSL5BaoUrPAkdYT6#0",
+    "channel": "reasoning",
+    "text": " wants me to run a specific shell command",
+    "seq": 4,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011CfefxsSL5BaoUrPAkdYT6#0",
+    "channel": "reasoning",
+    "text": " in the foreground and wait for it",
+    "seq": 5,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011CfefxsSL5BaoUrPAkdYT6#0",
+    "channel": "reasoning",
+    "text": " to finish,",
+    "seq": 6,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011CfefxsSL5BaoUrPAkdYT6#0",
+    "channel": "reasoning",
+    "text": " then respond with a",
+    "seq": 7,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011CfefxsSL5BaoUrPAkdYT6#0",
+    "channel": "reasoning",
+    "text": " specific",
+    "seq": 8,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011CfefxsSL5BaoUrPAkdYT6#0",
+    "channel": "reasoning",
+    "text": " message",
+    "seq": 9,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011CfefxsSL5BaoUrPAkdYT6#0",
+    "channel": "reasoning",
+    "text": ".",
+    "seq": 10,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "msg_011CfefxsSL5BaoUrPAkdYT6#0",
+    "channel": "reasoning",
+    "text": "The user wants me to run a specific shell command in the foreground and wait for it to finish, then respond with a specific message.",
+    "seq": 11,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011CfefxsSL5BaoUrPAkdYT6#1",
+    "channel": "text",
+    "text": "Running",
+    "seq": 12,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011CfefxsSL5BaoUrPAkdYT6#1",
+    "channel": "text",
+    "text": " the specified",
+    "seq": 13,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011CfefxsSL5BaoUrPAkdYT6#1",
+    "channel": "text",
+    "text": " command now.",
+    "seq": 14,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "msg_011CfefxsSL5BaoUrPAkdYT6#1",
+    "channel": "text",
+    "text": "Running the specified command now.",
+    "seq": 15,
+    "turn": 1
+  },
+  {
+    "type": "tool.started",
+    "callId": "toolu_01CJnQSvsvh3iZtmvSWQVVvg",
+    "name": "Bash",
+    "kind": "command",
+    "input": {
+      "command": "for i in 1 2 3 4; do printf '\\033[32mstream line %s\\033[0m\\n' $i; sleep 1; done; printf 'progress 50%%\\rprogress 100%%\\n'"
+    },
+    "seq": 16,
+    "turn": 1
+  },
+  {
+    "type": "tool.completed",
+    "callId": "toolu_01CJnQSvsvh3iZtmvSWQVVvg",
+    "name": "Bash",
+    "status": "ok",
+    "output": "\u001b[32mstream line 1\u001b[0m\n\u001b[32mstream line 2\u001b[0m\n\u001b[32mstream line 3\u001b[0m\n\u001b[32mstream line 4\u001b[0m\nprogress 50%\rprogress 100%",
+    "seq": 17,
+    "turn": 1
+  },
+  {
+    "type": "command.executed",
+    "callId": "toolu_01CJnQSvsvh3iZtmvSWQVVvg",
+    "command": "for i in 1 2 3 4; do printf '\\033[32mstream line %s\\033[0m\\n' $i; sleep 1; done; printf 'progress 50%%\\rprogress 100%%\\n'",
+    "exitCode": null,
+    "status": "completed",
+    "seq": 18,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011CfefyTbebJFTYTaoceKGP#0",
+    "channel": "text",
+    "text": "command",
+    "seq": 19,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011CfefyTbebJFTYTaoceKGP#0",
+    "channel": "text",
+    "text": " output fixture complete",
+    "seq": 20,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "msg_011CfefyTbebJFTYTaoceKGP#0",
+    "channel": "text",
+    "text": "command output fixture complete",
+    "seq": 21,
+    "turn": 1
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 269947,
+      "outputTokens": 175,
+      "cacheReadTokens": 256120,
+      "cacheWriteTokens": 13823,
+      "reasoningTokens": 40
+    },
+    "cost": {
+      "usd": 0.16666124999999998,
+      "source": "reported"
+    },
+    "model": "claude-sonnet-4-6",
+    "seq": 22,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "completed",
+    "usage": {
+      "inputTokens": 269947,
+      "outputTokens": 175,
+      "cacheReadTokens": 256120,
+      "cacheWriteTokens": 13823,
+      "reasoningTokens": 40
+    },
+    "cost": {
+      "usd": 0.16666124999999998,
+      "source": "reported"
+    },
+    "result": "command output fixture complete",
+    "sessionId": "95b68ca2-f0b8-4902-839b-3586d4ba3f3d",
+    "seq": 23,
+    "turn": 1
+  }
+]

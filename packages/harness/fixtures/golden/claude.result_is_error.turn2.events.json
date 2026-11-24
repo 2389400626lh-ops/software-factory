@@ -1,0 +1,52 @@
+[
+  {
+    "type": "turn.started",
+    "resumeSessionId": "aa401aa4-e597-4e40-8e40-1e401e401e40",
+    "seq": 1,
+    "turn": 2
+  },
+  {
+    "type": "message.completed",
+    "messageId": "msg_01iserrorfixture1#0",
+    "channel": "text",
+    "text": "claude result is_error fixture recovered",
+    "seq": 2,
+    "turn": 2
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 2,
+      "outputTokens": 2,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.001,
+      "source": "reported"
+    },
+    "model": "claude-sonnet-4-6",
+    "seq": 3,
+    "turn": 2
+  },
+  {
+    "type": "turn.completed",
+    "status": "completed",
+    "usage": {
+      "inputTokens": 2,
+      "outputTokens": 2,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.001,
+      "source": "reported"
+    },
+    "result": "claude result is_error fixture recovered",
+    "sessionId": "aa401aa4-e597-4e40-8e40-1e401e401e40",
+    "seq": 4,
+    "turn": 2
+  }
+]

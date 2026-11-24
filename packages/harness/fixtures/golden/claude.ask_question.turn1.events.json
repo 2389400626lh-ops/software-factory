@@ -1,0 +1,109 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "5f0c2b9e-3d1a-4c8e-9f61-0a7b2c4d6e81",
+    "model": "claude-sonnet-4-6",
+    "cwd": "/workspace/repo",
+    "permissionMode": "dontAsk",
+    "harnessVersion": "2.1.326",
+    "tools": [
+      "Bash",
+      "Edit",
+      "Glob",
+      "Grep",
+      "Read",
+      "TodoWrite",
+      "Write",
+      "mcp__factory__ask",
+      "mcp__factory__submit"
+    ],
+    "mcpServers": [
+      {
+        "name": "factory",
+        "status": "connected"
+      }
+    ],
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "tool.started",
+    "callId": "toolu_01Ask",
+    "name": "mcp__factory__ask",
+    "kind": "question",
+    "input": {
+      "question": "Should the migration target Postgres 16 or 17?"
+    },
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "question.asked",
+    "questionId": "toolu_01Ask",
+    "text": "Should the migration target Postgres 16 or 17?",
+    "seq": 4,
+    "turn": 1
+  },
+  {
+    "type": "tool.completed",
+    "callId": "toolu_01Ask",
+    "name": "mcp__factory__ask",
+    "status": "ok",
+    "output": "Question recorded. End your turn; the answer arrives as the next message.",
+    "seq": 5,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "msg_01AskB#0",
+    "channel": "text",
+    "text": "I've asked which Postgres version to target and will continue once it is answered.",
+    "seq": 6,
+    "turn": 1
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 10606,
+      "outputTokens": 52,
+      "cacheReadTokens": 8800,
+      "cacheWriteTokens": 1800,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.0071,
+      "source": "reported"
+    },
+    "model": "claude-sonnet-4-6",
+    "seq": 7,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "completed",
+    "usage": {
+      "inputTokens": 10606,
+      "outputTokens": 52,
+      "cacheReadTokens": 8800,
+      "cacheWriteTokens": 1800,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.0071,
+      "source": "reported"
+    },
+    "result": "I've asked which Postgres version to target and will continue once it is answered.",
+    "sessionId": "5f0c2b9e-3d1a-4c8e-9f61-0a7b2c4d6e81",
+    "question": {
+      "questionId": "toolu_01Ask",
+      "text": "Should the migration target Postgres 16 or 17?"
+    },
+    "seq": 8,
+    "turn": 1
+  }
+]

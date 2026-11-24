@@ -1,0 +1,64 @@
+[
+  {
+    "type": "turn.started",
+    "resumeSessionId": "01899f29-45f7-43c3-b963-0f9181ed013f",
+    "seq": 1,
+    "turn": 2
+  },
+  {
+    "type": "session.started",
+    "sessionId": "01899f29-45f7-43c3-b963-0f9181ed013f",
+    "model": "claude-sonnet-4-6",
+    "cwd": "/tmp/claude-replay-multi_turn",
+    "permissionMode": "bypassPermissions",
+    "harnessVersion": "2.1.111",
+    "tools": [],
+    "mcpServers": [],
+    "seq": 2,
+    "turn": 2
+  },
+  {
+    "type": "message.completed",
+    "messageId": "msg_01PifXzuLoccLsnMjRC9hXJ8#0",
+    "channel": "text",
+    "text": "second fixture turn complete",
+    "seq": 3,
+    "turn": 2
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 11814,
+      "outputTokens": 7,
+      "cacheReadTokens": 11792,
+      "cacheWriteTokens": 19,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.0154371,
+      "source": "reported"
+    },
+    "model": "claude-sonnet-4-6",
+    "seq": 4,
+    "turn": 2
+  },
+  {
+    "type": "turn.completed",
+    "status": "completed",
+    "usage": {
+      "inputTokens": 11814,
+      "outputTokens": 7,
+      "cacheReadTokens": 11792,
+      "cacheWriteTokens": 19,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.0154371,
+      "source": "reported"
+    },
+    "result": "second fixture turn complete",
+    "sessionId": "01899f29-45f7-43c3-b963-0f9181ed013f",
+    "seq": 5,
+    "turn": 2
+  }
+]

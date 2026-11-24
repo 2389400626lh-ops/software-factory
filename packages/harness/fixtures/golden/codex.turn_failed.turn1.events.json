@@ -1,0 +1,59 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "0199a213-81c0-7800-8aa1-bbab2a035a53",
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "auth_failed",
+      "message": "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header",
+      "fatal": false,
+      "retryable": true
+    },
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "auth_failed",
+      "message": "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header",
+      "fatal": true,
+      "retryable": false
+    },
+    "seq": 4,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "failed",
+    "usage": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": null,
+      "source": "unknown"
+    },
+    "sessionId": "0199a213-81c0-7800-8aa1-bbab2a035a53",
+    "error": {
+      "code": "auth_failed",
+      "message": "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header",
+      "fatal": true,
+      "retryable": false
+    },
+    "seq": 5,
+    "turn": 1
+  }
+]
