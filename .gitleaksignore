@@ -1,0 +1,3 @@
+# gitleaks false positives, by fingerprint. Each needs a reason.
+# Base64 of "not-a-session": a forged session id in a negative test (P0-08).
+292d4a8dcf2243ad555882545c63dd86c5681049:spikes/gateway/test/gateway.test.ts:generic-api-key:206
