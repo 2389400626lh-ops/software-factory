@@ -17,6 +17,8 @@
   "dependencies": {
     "@agentrail/cel": "workspace:*",
     "@agentrail/contracts": "workspace:*",
+    "@agentrail/server": "workspace:*",
+    "@agentrail/store": "workspace:*",
     "yaml": "2.8.1"
   }
 }

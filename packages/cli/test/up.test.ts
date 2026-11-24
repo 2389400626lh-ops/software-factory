@@ -1,0 +1,244 @@
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  API_ROUTES,
+  type FactoryEvent,
+  type InboxResponse,
+  type RunDetailResponse,
+  type RunsResponse,
+} from "@agentrail/contracts";
+import { serveNode } from "@agentrail/server/serve-node";
+import { openSqlite } from "@agentrail/store";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { parseArgs } from "../src/args.ts";
+import { run } from "../src/main.ts";
+import { defaultStateDir, startUp, type UpRuntime } from "../src/up.ts";
+import { DEFAULT_PORT, parseUpArgs } from "../src/up-args.ts";
+
+const bin = join(import.meta.dirname, "..", "src", "bin.ts");
+const OWNER = { kind: "user", id: "tester", displayName: "Tester" } as const;
+
+let dir: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "sf-p1-05-up-"));
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+function runtime(extra: Partial<UpRuntime> = {}): UpRuntime {
+  return {
+    serve: serveNode,
+    openStore: openSqlite,
+    cwd: dir,
+    out: () => {},
+    err: () => {},
+    stop: new Promise(() => {}),
+    owner: OWNER,
+    ...extra,
+  };
+}
+
+/** Reads SSE events from a fetch body until `count` arrive. */
+async function sse(body: ReadableStream<Uint8Array>, count: number, ms = 8000) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const events: FactoryEvent[] = [];
+  let buffer = "";
+  const deadline = Date.now() + ms;
+  while (events.length < count && Date.now() < deadline) {
+    const next = await Promise.race([
+      reader.read(),
+      new Promise<null>((r) => setTimeout(() => r(null), Math.max(1, deadline - Date.now()))),
+    ]);
+    if (!next || next.done) break;
+    buffer += decoder.decode(next.value, { stream: true });
+    for (let end = buffer.indexOf("\n\n"); end !== -1; end = buffer.indexOf("\n\n")) {
+      const data = buffer
+        .slice(0, end)
+        .split("\n")
+        .find((l) => l.startsWith("data: "));
+      buffer = buffer.slice(end + 2);
+      if (data) events.push(JSON.parse(data.slice(6)) as FactoryEvent);
+    }
+  }
+  await reader.cancel();
+  return events;
+}
+
+describe("factory up: arguments", () => {
+  it("parses flags", () => {
+    expect(parseUpArgs([])).toEqual({
+      ok: true,
+      args: { port: DEFAULT_PORT, stateDir: undefined, webDir: undefined, demo: false },
+    });
+    expect(
+      parseUpArgs(["--port", "0", "--demo", "--state-dir=/tmp/x", "--web-dir", "web"]),
+    ).toEqual({ ok: true, args: { port: 0, stateDir: "/tmp/x", webDir: "web", demo: true } });
+    expect(parseUpArgs(["--help"])).toBe("help");
+    for (const bad of [["--port"], ["--port", "70000"], ["--port", "-1"], ["--nope"], ["x"]])
+      expect(parseUpArgs(bad)).toMatchObject({ ok: false });
+  });
+
+  it("is wired into the CLI", () => {
+    expect(parseArgs(["up", "--demo"])).toMatchObject({ command: "up", args: { demo: true } });
+    expect(parseArgs(["up", "--bogus"])).toEqual({
+      command: "error",
+      message: "unknown option: --bogus",
+    });
+    expect(run(["up", "--bogus"], { cwd: dir }).code).toBe(2);
+    expect(run(["--help"], { cwd: dir }).stdout).toContain("factory up [--port <n>]");
+  });
+
+  it("puts the state next to the nearest .factory/", () => {
+    mkdirSync(join(dir, "repo", ".factory", "gates"), { recursive: true });
+    expect(defaultStateDir(join(dir, "repo", ".factory", "gates"))).toBe(
+      join(dir, "repo", ".factory-local"),
+    );
+    expect(defaultStateDir(join(dir, "repo"))).toBe(join(dir, "repo", ".factory-local"));
+  });
+});
+
+describe("factory up: in process", () => {
+  it("creates the store in the state directory, private and git-ignored", async () => {
+    const r = await startUp(
+      { port: 0, stateDir: "state", webDir: undefined, demo: false },
+      runtime(),
+    );
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    try {
+      expect(r.started.storePath).toBe(join(dir, "state", "factory.sqlite"));
+      expect(existsSync(r.started.storePath)).toBe(true);
+      expect(readFileSync(join(dir, "state", ".gitignore"), "utf8")).toContain("*");
+      const runs = (await (
+        await fetch(`${r.started.url}${API_ROUTES.runs}`)
+      ).json()) as RunsResponse;
+      expect(runs).toEqual([]);
+    } finally {
+      await r.started.close();
+    }
+  });
+
+  it("refuses a second instance on the same store, and a port in use", async () => {
+    const args = { port: 0, stateDir: "state", webDir: undefined, demo: false };
+    const first = await startUp(args, runtime());
+    if (!first.ok) throw new Error(first.message);
+    try {
+      const second = await startUp(args, runtime());
+      expect(second).toEqual({
+        ok: false,
+        message: expect.stringMatching(/in use by another process/),
+      });
+      const port = await startUp({ ...args, demo: true, port: first.started.port }, runtime());
+      expect(port).toEqual({ ok: false, message: expect.stringMatching(/already in use.*--port/) });
+    } finally {
+      await first.started.close();
+    }
+  });
+
+  it("--demo serves demo runs from memory and appends the live events", async () => {
+    const r = await startUp(
+      { port: 0, stateDir: undefined, webDir: undefined, demo: true },
+      runtime({ demoLiveMs: 10 }),
+    );
+    if (!r.ok) throw new Error(r.message);
+    try {
+      expect(r.started.storePath).toBe(":memory:");
+      expect(existsSync(join(dir, ".factory-local"))).toBe(false);
+      const runs = (await (
+        await fetch(`${r.started.url}${API_ROUTES.runs}`)
+      ).json()) as RunsResponse;
+      expect(runs).toHaveLength(5);
+      const inbox = (await (
+        await fetch(`${r.started.url}${API_ROUTES.inbox}`)
+      ).json()) as InboxResponse;
+      expect(inbox.every((i) => i.owner.id === "tester" && i.mine)).toBe(true);
+      await r.started.demoDone;
+      const detail = (await (
+        await fetch(`${r.started.url}${API_ROUTES.run.replace(":id", "r_demo925")}`)
+      ).json()) as RunDetailResponse;
+      expect(detail.run.status).toBe("awaiting_approval");
+    } finally {
+      await r.started.close();
+    }
+  });
+
+  it("serves the web app when --web-dir has one, and rejects one without index.html", async () => {
+    writeFileSync(join(dir, "index.html"), "<!doctype html><title>web</title>");
+    const r = await startUp({ port: 0, stateDir: undefined, webDir: ".", demo: true }, runtime());
+    if (!r.ok) throw new Error(r.message);
+    try {
+      const page = await fetch(`${r.started.url}/runs/r_demo913`);
+      expect(await page.text()).toContain("<title>web</title>");
+    } finally {
+      await r.started.close();
+    }
+    mkdirSync(join(dir, "empty"));
+    const bad = await startUp(
+      { port: 0, stateDir: undefined, webDir: "empty", demo: true },
+      runtime(),
+    );
+    expect(bad).toEqual({ ok: false, message: expect.stringMatching(/no index\.html/) });
+  });
+});
+
+describe("factory up --demo, end to end", () => {
+  it("starts on port 0, serves runs and an SSE stream, and stops on SIGTERM", async () => {
+    // The same runtime as the test runner: Node under Vitest, Bun under bun test.
+    const child = spawn(process.execPath, [bin, "up", "--demo", "--port", "0"], {
+      cwd: dir,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => {
+      out += d;
+    });
+    child.stderr.on("data", (d) => {
+      err += d;
+    });
+    const exited = new Promise<number | null>((r) => child.on("exit", (code) => r(code)));
+    try {
+      const deadline = Date.now() + 10_000;
+      while (!/serving (http:\/\/127\.0\.0\.1:\d+)/.test(out) && Date.now() < deadline)
+        await new Promise((r) => setTimeout(r, 50));
+      const url = /serving (http:\/\/127\.0\.0\.1:\d+)/.exec(out)?.[1];
+      expect(url, `stdout: ${out}\nstderr: ${err}`).toBeDefined();
+      expect(out).toContain("in memory");
+
+      const listed = await fetch(`${url}${API_ROUTES.runs}`);
+      const runs = (await listed.json()) as RunsResponse;
+      expect(runs.map((r) => r.id)).toContain("r_demo913");
+      // The newest event id when the list was read: demo:<number of seeded events>.
+      const head = listed.headers.get("x-factory-event-head") ?? "";
+      const seeded = Number(/^demo:(\d+)$/.exec(head)?.[1]);
+      expect(seeded).toBeGreaterThan(50);
+
+      // The stream replays the log in order, then the demo's first live event arrives (~4 s).
+      const res = await fetch(`${url}${API_ROUTES.events}`);
+      expect(res.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
+      const events = await sse(res.body as ReadableStream<Uint8Array>, seeded + 1, 9000);
+      expect(events.slice(0, seeded + 1).map((e) => e.id)).toEqual(
+        Array.from({ length: seeded + 1 }, (_, i) => `demo:${i + 1}`),
+      );
+      expect(events[0]?.type).toBe("work_item.created");
+      expect(events[seeded]).toMatchObject({
+        type: "gate.result_recorded",
+        stream: "run:r_demo925",
+      });
+
+      // Resuming from the head skips everything already seen.
+      const resumed = await fetch(`${url}${API_ROUTES.events}`, {
+        headers: { "last-event-id": head },
+      });
+      const after = await sse(resumed.body as ReadableStream<Uint8Array>, 1, 9000);
+      expect(after[0]?.id).toBe(`demo:${seeded + 1}`);
+    } finally {
+      child.kill("SIGTERM");
+    }
+    expect(await exited).toBe(0);
+    expect(out).toContain("factory up: stopped");
+    expect(existsSync(join(dir, ".factory-local"))).toBe(false);
+  }, 20_000);
+});
