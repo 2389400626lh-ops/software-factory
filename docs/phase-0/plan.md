@@ -13,7 +13,7 @@ Phase 1 then builds on all three.
 
 - **Repository:** `github.com/agentrail-co/software-factory` (private for now, open-sourced later). Task branches stay local until the lead has reviewed and merged them; `main` is pushed after each verified merge. `research_notes/` and `reports/` stay out of git, because history becomes public when the repo does.
 - **Sandboxes:** build the contributor-ready base, not a cloud adapter. P0-06 ships the interface, a conformance test kit adapter authors can run, reference adapters for Docker, SSH and local processes, and an adapter guide. Cloud adapters (E2B, Vercel, Daytona and others) come later, from us or contributors.
-- **No live agent runs in Phase 0.** P0-03 builds the `HarnessDriver` contract against recorded event streams and a fake harness instead of driving real Claude Code or Codex sessions. P0-04 (isolation canaries) moves to the start of Phase 1, where one short live run confirms both. ADR-0001 is therefore provisional.
+- **No live agent runs in Phase 0.** P0-03 builds the `HarnessDriver` contract against recorded event streams and a fake harness instead of driving real Claude Code or Codex sessions. P0-04 builds the isolation matrix, the canary repo and the model-key proxy without running any agent; one short live run at the start of Phase 1 confirms both P0-03 and P0-04. ADR-0001 and ADR-0002 are therefore provisional.
 - **UI gets its own track.** P0-01 adds the read models the UI needs (Inbox item, run summary, evidence card). P0-16 builds a clickable prototype on fixture data, after the schemas land and the direction in [docs/ui/mockups-v0.html](../ui/mockups-v0.html) is agreed.
 - **Design system: [affectUI](https://www.affectui.com/design-system)** (added 2026-11-22; build starts 2026-11-23). It provides tokens (colors, typography, radius, shadows, spacing, motion, iconography, focus, layers) in light and dark as CSS variables, and components installed with the shadcn CLI or copied as single files. It also offers an MCP server and an agent skill for coding agents.
   - **Access token:** read from the `AFFECTUI_TOKEN` environment variable (a local `.env`, which git ignores) or the secure prompt. It never goes into the repo, task briefs, logs or CI config. If CI ever needs it, it becomes a GitHub Actions secret.
@@ -45,6 +45,7 @@ Phase 1 then builds on all three.
 ## How the work is organized
 
 - **Waves.** Wave 0 is the foundation. Wave 1 is ten independent tasks run in parallel. Wave 2 holds three tasks that depend on wave 1. Wave 3 is review, integration and the exit check.
+- **Wave 2 started early (2026-11-24, at the user's request).** P0-11, P0-12 and P0-13 run alongside wave 1. Each builds behind a seam (stub schema validator and CEL checker, a pure state machine, CI for what exists today), reads its dependencies' in-progress worktrees to stay aligned, and switches to the real code once the lead has merged it. P0-14 starts as soon as the code it reviews has merged, since a review needs finished code.
 - **One git worktree and branch per task.** The lead agent reviews each branch, runs its tests and merges it into `main`, then pushes `main`. Task branches are never pushed.
 - **Rules for every agent** live in `AGENTS.md` at the repo root:
   - Work only in the directories your task owns.
@@ -63,7 +64,7 @@ Phase 1 then builds on all three.
 | **P0-01** | Schemas v1beta1 | `schemas/v1beta1/*.schema.json`. Examples (`dev.issue-to-pr`, `sre.investigate`, `perf.optimize`, a profile, a runner) that validate. Invalid fixtures that are rejected. Generated TS types in `packages/contracts`. UI read models: Inbox item, run summary, evidence card. ADR-0009 on versioning | P0-00 | **Claude Fable 5.2**, high | The contract frozen at the end of the phase. Mistakes are expensive and it takes judgment to turn the plan into exact schemas, so it gets the strongest model available |
 | **P0-02** | Core engine | `packages/core` and `packages/store`: the `EventStore` interface; the reducer runner; one transaction for events, projections, outbox and timers; idempotency keys; `node:seq` IDs with a hybrid logical clock; replay. SQLite (Bun and Node) and Postgres via Kysely. Property tests (fast-check) and a test that kills the process mid-effect | P0-00 | **GPT-6.2 Astra**, high | Subtle durable-execution correctness. OpenAI positions Astra as its strongest at implementing *and testing* complex changes. A Claude model reviews it |
 | **P0-03** | Harness driver contract | `packages/harness`: the `HarnessDriver` interface and capability matrix; normalized run events; mappers from Claude Code `stream-json` and Codex `exec --json` recordings; a fake harness CLI that replays recordings (including interrupts, errors and usage); a conformance suite every driver must pass. A paper comparison of Rivet Sandbox Agent vs a thin exec driver. **ADR-0001, provisional** until one live run at the start of Phase 1. No live agent runs | P0-00 | **Claude Opus 5.5**, high | Cross-vendor event models and a contract Phase 1 keeps |
-| ~~P0-04~~ | **Deferred to Phase 1.** Harness isolation spike | `spikes/harness-isolation`: a "canary" repo (`CLAUDE.md`, hooks, `.mcp.json`, skills, `AGENTS.md`). A matrix of which canaries load under `CLAUDE_CONFIG_DIR`, `--setting-sources user`, `--strict-mcp-config` and `--plugin-dir`, and under a throwaway `HOME`/`CODEX_HOME`. Checks on the `system/init` event. Model keys supplied through a base-URL proxy, so the key never enters the box. ADR-0002 | P0-00 | **Claude Sonnet 5.5**, high | A well-defined test matrix. Sonnet is fast and thorough, and a Claude model knows Claude Code's config surface |
+| **P0-04** | Harness isolation, prepared without live runs | `spikes/harness-isolation`: a "canary" repo (`CLAUDE.md`, hooks, `.mcp.json`, skills, `AGENTS.md`). A matrix of which canaries load under `CLAUDE_CONFIG_DIR`, `--setting-sources user`, `--strict-mcp-config` and `--plugin-dir`, and under a throwaway `HOME`/`CODEX_HOME`. Checks on the `system/init` event. Built and dry-run only: the expected matrix comes from the official docs, and a `--live` mode is left for the first Phase 1 run. `packages/model-proxy`: the base-URL proxy that adds model keys outside the box, tested against a fake upstream. ADR-0002, provisional | P0-00 | **Claude Sonnet 5.5**, high | A well-defined test matrix. Sonnet is fast and thorough, and a Claude model knows Claude Code's config surface |
 | **P0-05** | ARR spike | `spikes/arr`: self-host ARR pinned to a commit; publish two profile bundles; render them with `observal agent pull --strict --no-prompt --output json` for Claude Code and Codex. Check lock and digest enforcement. Measure footprint. Test multi-tenancy. Confirm the secret-leak issue. ADR-0003, with a recommendation on hosted ARR | P0-00 | **GPT-6.2 Sol**, high | Operations-heavy integration with a fast-changing project. Sol scores close to Astra at much lower cost, and this task runs long |
 | **P0-06** | Sandbox interface and adapter kit | `packages/sandbox`: the `SandboxProvider` and `Sandbox` interfaces with capability flags. A conformance test kit that adapter authors import and run. Reference adapters: local process, Docker, SSH. An adapter template and an authoring guide for contributors. A rehydrate-through-git test. A paper comparison with ComputeSDK's adapters, including whether a ComputeSDK bridge adapter is worth having. No cloud adapter. ADR-0004 | P0-00 | **GPT-6.2 Sol**, high | Well-scoped by the interface in the plan, but real code Phase 1 keeps, so it needs a strong implementer |
 | **P0-07** | Networking: `factory-net` | `go/factory-net`: a `tsnet` node joining a local Headscale (in Docker) through `ControlURL`. `WhoIs` exposed over a Unix socket for the TS side. Two tagged worker nodes and one user node talking HTTPS over the tailnet. ADR-0005 | P0-00 | **Claude Opus 5.5**, high | Go plus Tailscale internals, with little documentation off the main path |
@@ -84,6 +85,7 @@ flowchart LR
   P00["P0-00 foundation (lead)"] --> P01["P0-01 schemas"]
   P00 --> P02["P0-02 core engine"]
   P00 --> P03["P0-03 harness driver"]
+  P00 --> P04["P0-04 harness isolation (prep)"]
   P00 --> P05["P0-05 ARR"]
   P00 --> P06["P0-06 sandboxes"]
   P00 --> P07["P0-07 factory-net"]
@@ -102,6 +104,7 @@ flowchart LR
   P12 --> P14
   P08 --> P14
   P03 --> P15["P0-15 integrate + exit check (lead)"]
+  P04 --> P15
   P01 --> P16["P0-16 UI prototype"]
   P16 --> P15
   P05 --> P15
@@ -119,12 +122,15 @@ Each task uses its own port range and container prefix, so parallel tasks can't 
 |---|---|---|
 | P0-02 | `sf-p0-02-*` | 55400–55499 (Postgres on 55432) |
 | P0-03 | `sf-p0-03-*` | 55500–55599 |
+| P0-04 | `sf-p0-04-*` | 55600–55699 |
 | P0-05 | `sf-p0-05-*` | 56000–56999 (ARR runs about 10 services) |
 | P0-06 | `sf-p0-06-*` | 57000–57099 (sshd on 57022) |
 | P0-07 | `sf-p0-07-*` | 58000–58099 (Headscale on 58080) |
 | P0-08 | `sf-p0-08-*` | 59000–59099 |
 | P0-09 | `sf-p0-09-*` | 59100–59199 |
-| P0-12 / P0-13 | `sf-p0-1x-*` | 59200–59299 |
+| P0-12 | `sf-p0-12-*` | 59200–59249 |
+| P0-13 | `sf-p0-13-*` | 59250–59299 |
+| P0-16 | `sf-p0-16-*` | 59300–59399 |
 
 ## Review and integration
 
