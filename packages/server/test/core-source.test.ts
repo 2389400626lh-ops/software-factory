@@ -8,6 +8,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type CatalogFact, coreSource, createApp, demoData, memorySource } from "../src/index.ts";
 import { NOW, OWNER, PORT, readFrames } from "./helpers.ts";
 
+// The test picks the SQLite driver for its runtime (ADR-0007); each import is lazy.
+const sqliteOpen = (
+  process.versions.bun
+    ? await import("@agentrail/store/sqlite-bun")
+    : await import("@agentrail/store/sqlite-node")
+).open;
+
 let dir: string;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "sf-p1-05-core-"));
@@ -25,7 +32,7 @@ const strip = (value: unknown) =>
 
 describe("coreSource over a SQLite event log", () => {
   it("appends catalog facts through the engine and projects them like the in-memory source", async () => {
-    const store = await openSqlite(":memory:");
+    const store = await openSqlite(sqliteOpen, ":memory:");
     try {
       const source = await coreSource(store, { owner: OWNER, node: "demo" });
       const { seed } = demo();
@@ -48,7 +55,7 @@ describe("coreSource over a SQLite event log", () => {
   });
 
   it("is idempotent per command key", async () => {
-    const store = await openSqlite(":memory:");
+    const store = await openSqlite(sqliteOpen, ":memory:");
     try {
       const source = await coreSource(store, { owner: OWNER });
       const facts = keyed(demo().seed.slice(0, 10), "k");
@@ -63,7 +70,7 @@ describe("coreSource over a SQLite event log", () => {
   });
 
   it("refuses a fact that is not a valid catalog event", async () => {
-    const store = await openSqlite(":memory:");
+    const store = await openSqlite(sqliteOpen, ":memory:");
     try {
       const source = await coreSource(store, { owner: OWNER });
       const fact = demo().seed[0] as CatalogFact;
@@ -82,14 +89,14 @@ describe("coreSource over a SQLite event log", () => {
     const { seed } = demo();
     let before: unknown;
     {
-      const store = await openSqlite(path);
+      const store = await openSqlite(sqliteOpen, path);
       const source = await coreSource(store, { owner: OWNER });
       await source.append(keyed(seed, "demo"));
       before = await source.getRun("r_demo913");
       await source.close();
       await store.close();
     }
-    const store = await openSqlite(path);
+    const store = await openSqlite(sqliteOpen, path);
     try {
       const source = await coreSource(store, { owner: OWNER });
       expect(await source.getRun("r_demo913")).toEqual(before);
@@ -100,7 +107,7 @@ describe("coreSource over a SQLite event log", () => {
   });
 
   it("picks up events another writer appended to the same store, on sync and on poll", async () => {
-    const store = await openSqlite(":memory:");
+    const store = await openSqlite(sqliteOpen, ":memory:");
     try {
       const source = await coreSource(store, { owner: OWNER, pollMs: 20 });
       const other = engine(
@@ -135,7 +142,7 @@ describe("coreSource over a SQLite event log", () => {
   });
 
   it("streams appends over SSE", async () => {
-    const store = await openSqlite(":memory:");
+    const store = await openSqlite(sqliteOpen, ":memory:");
     try {
       const source = await coreSource(store, { owner: OWNER });
       const { seed, live } = demo();

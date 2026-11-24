@@ -9,8 +9,14 @@ import { checkoutWebDir, up } from "./up.ts";
 const argv = process.argv.slice(2);
 const parsed = parseArgs(argv);
 if (parsed.command === "up") {
-  // The entry point picks the runtime's socket server (ADR-0007). Both modules load on either
-  // runtime; only the chosen one runs.
+  // The entry point picks the runtime's socket server and SQLite driver (ADR-0007). Both socket
+  // modules load on either runtime; only the chosen one runs. The SQLite driver is imported
+  // lazily, because Node has no bun:sqlite and Bun has no node:sqlite.
+  const sqliteDriver = (
+    process.versions.bun
+      ? await import("@agentrail/store/sqlite-bun")
+      : await import("@agentrail/store/sqlite-node")
+  ).open;
   const stop = new Promise<string>((resolve) => {
     const on = (signal: NodeJS.Signals) => {
       process.once(signal, () => {
@@ -24,7 +30,7 @@ if (parsed.command === "up") {
   });
   process.exitCode = await up(parsed.args, {
     serve: process.versions.bun ? serveBun : serveNode,
-    openStore: openSqlite,
+    openStore: (path) => openSqlite(sqliteDriver, path),
     cwd: process.cwd(),
     out: (text) => process.stdout.write(text),
     err: (text) => process.stderr.write(text),

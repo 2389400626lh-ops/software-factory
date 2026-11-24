@@ -7,6 +7,7 @@ import {
   API_PREFIX,
   API_ROUTES,
   type ApiError,
+  EVENT_HEAD_HEADER,
   type EventId,
   type HealthResponse,
   type InboxResponse,
@@ -67,7 +68,8 @@ export const SECURITY_HEADERS: Record<string, string> = {
 };
 
 /** The response header naming the newest event id at the time a read began. */
-export const HEAD_HEADER = "x-factory-event-head";
+/** The snapshot's last event id (api.ts, EVENT_HEAD_HEADER). */
+export const HEAD_HEADER = EVENT_HEAD_HEADER;
 
 const RUN_ID = /^r_[A-Za-z0-9]{1,40}$/;
 const GATE = /^[a-z][a-z0-9_]{0,62}$/;

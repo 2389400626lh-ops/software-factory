@@ -63,6 +63,25 @@ Values containing `{{ ... }}` are templates: their references can only be resolv
 
 Where each reference and CEL field lives is one table apiece: `SITES` in `src/checks/references.ts` and `FIELDS` in `src/checks/cel.ts`.
 
+## `factory up`
+
+Starts the local coordinator: the event store, HTTP API v0 (`packages/contracts/src/api.ts`) and the web app, on `127.0.0.1`.
+
+```sh
+bun run web:build                          # once, so there is a web app to serve
+bun packages/cli/src/bin.ts up             # http://127.0.0.1:7347
+bun packages/cli/src/bin.ts up --demo      # in-memory store with five sample verification runs
+```
+
+| Flag | Default | |
+|---|---|---|
+| `--port <n>` | `7347` | `0` picks a free port. A port in use exits 1 |
+| `--state-dir <dir>` | `.factory-local/` next to the nearest `.factory/` | Created `0700`, with a `.gitignore` of `*`. A second `up` on the same store exits 1 |
+| `--web-dir <dir>` | `apps/web/dist` in this checkout | Without a built web app the API still runs. The compiled binary needs this flag |
+| `--demo` | off | In-memory store, seeded; the last run finishes live |
+
+Details (routes, SSE resume, Host/Origin checks, static serving): [packages/server/README.md](../server/README.md).
+
 ## The two seams
 
 Both are interfaces in [`src/seams.ts`](src/seams.ts), selected in [`src/defaults.ts`](src/defaults.ts).

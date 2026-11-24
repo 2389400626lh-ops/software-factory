@@ -17,6 +17,13 @@ import { run } from "../src/main.ts";
 import { defaultStateDir, startUp, type UpRuntime } from "../src/up.ts";
 import { DEFAULT_PORT, parseUpArgs } from "../src/up-args.ts";
 
+// The test picks the SQLite driver for its runtime (ADR-0007); each import is lazy.
+const sqliteOpen = (
+  process.versions.bun
+    ? await import("@agentrail/store/sqlite-bun")
+    : await import("@agentrail/store/sqlite-node")
+).open;
+
 const bin = join(import.meta.dirname, "..", "src", "bin.ts");
 const OWNER = { kind: "user", id: "tester", displayName: "Tester" } as const;
 
@@ -29,7 +36,7 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }));
 function runtime(extra: Partial<UpRuntime> = {}): UpRuntime {
   return {
     serve: serveNode,
-    openStore: openSqlite,
+    openStore: (path) => openSqlite(sqliteOpen, path),
     cwd: dir,
     out: () => {},
     err: () => {},
