@@ -13,6 +13,7 @@ import {
   type MintedRunToken,
   type MintRunTokenInput,
   mintRunToken,
+  requiredConnections,
   type SigningKey,
   signAdminCommand,
 } from "@agentrail/broker";
@@ -114,7 +115,8 @@ export function registerRun(key: SigningKey, run: MintedRunToken, broker: string
         jti: claims.jti,
         exp: claims.exp,
         actor: claims.act.sub,
-        resources: Object.values(claims.allowed).map((server) => server.resource),
+        // The broker checks these against the stored grants before the run starts.
+        resources: requiredConnections(claims.allowed),
       },
     },
     broker,

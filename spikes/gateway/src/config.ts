@@ -10,7 +10,11 @@
 export const PORTS = {
   /** The agent-facing MCP gateway. */
   gateway: 59000,
-  /** A second gateway listener that is wrong on purpose. Negative tests only. */
+  /**
+   * The negative-control gateway: a separate container that is wrong on
+   * purpose. It is not part of the default stack and nothing may listen here
+   * unless the overlay in negative-controls/ is on.
+   */
   misconfigured: 59002,
   coordinator: 59010,
   broker: 59020,
@@ -29,6 +33,34 @@ export const WIKI_RESOURCE = `http://upstream-wiki:${PORTS.wiki}/mcp`;
 /** The gateway's client id at the broker, and the broker's at the upstream AS. */
 export const GATEWAY_CLIENT_ID = "sf-gateway";
 export const BROKER_CLIENT_ID = "sf-broker";
+
+/**
+ * The negative-control gateway's identity. The broker registers it only when
+ * the overlay hands it this client's public key. Its run-token audience is its
+ * own, so a run token for the agent gateway is useless there and the reverse.
+ */
+export const NEGATIVE_GATEWAY_CLIENT_ID = "sf-gateway-negative";
+export const NEGATIVE_GATEWAY_AUDIENCE = `http://gateway-negative:${PORTS.misconfigured}/mcp`;
+
+/**
+ * The mock MCP servers as OAuth resource servers: each has a client id at the
+ * upstream authorization server so it can introspect (RFC 7662) the tokens it
+ * is shown, and publishes the key it signs those requests with.
+ */
+export const RESOURCE_SERVERS = [
+  {
+    name: "tracker",
+    clientId: "sf-rs-tracker",
+    resource: TRACKER_RESOURCE,
+    jwksUrl: `http://upstream-tracker:${PORTS.tracker}/.well-known/jwks.json`,
+  },
+  {
+    name: "wiki",
+    clientId: "sf-rs-wiki",
+    resource: WIKI_RESOURCE,
+    jwksUrl: `http://upstream-wiki:${PORTS.wiki}/.well-known/jwks.json`,
+  },
+] as const;
 
 export const TEAM = "acme";
 export const BOT = `bot:${TEAM}`;
@@ -68,6 +100,10 @@ export const KEY_FILES = {
   gatewayClientJwks: new URL("keys/gateway-client.jwks.json", RUN_DIR),
   /** Secret: the gateway's session-encryption key, as an env file for compose. */
   gatewayEnv: new URL("keys/gateway.env", RUN_DIR),
+  /** The negative-control gateway's own key, public half and session key. Overlay only. */
+  negativeGatewayClientPem: new URL("keys/gateway-negative-client.pem", RUN_DIR),
+  negativeGatewayClientJwks: new URL("keys/gateway-negative-client.jwks.json", RUN_DIR),
+  negativeGatewayEnv: new URL("keys/gateway-negative.env", RUN_DIR),
 } as const;
 
 export function env(name: string, fallback?: string): string {

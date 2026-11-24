@@ -4,9 +4,14 @@
  * requires of a resource server: it accepts only tokens issued for itself by
  * the authorization server it trusts, and it logs the audience and expiry of
  * every bearer token it is shown, accepted or not.
+ *
+ * A signature and an unexpired `exp` are not enough: on every request it asks
+ * the authorization server whether the token is still live (RFC 7662), with no
+ * cache. That is what makes the broker's revocation at run teardown take
+ * effect here on the next request instead of when the token expires.
  */
-import { keyResolver, serve } from "@agentrail/broker";
-import { verifyUpstreamAccessToken } from "@agentrail/broker/testing";
+import { generateSigningKey, keyResolver, publicJwks, serve } from "@agentrail/broker";
+import { createIntrospectionClient, verifyUpstreamAccessToken } from "@agentrail/broker/testing";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import {
@@ -18,12 +23,24 @@ import {
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { env, log, UPSTREAM_AS_ISSUER } from "./config.ts";
+import { env, log, RESOURCE_SERVERS, UPSTREAM_AS_ISSUER } from "./config.ts";
 
 const name = env("UPSTREAM_NAME");
 const port = Number(env("PORT"));
 const resource = env("RESOURCE");
 const keys = keyResolver({ url: `${UPSTREAM_AS_ISSUER}/.well-known/jwks.json` });
+
+// This server's own identity at the authorization server, for introspection.
+// The key is generated here and never leaves memory; only its public half is served.
+const registration = RESOURCE_SERVERS.find((server) => server.resource === resource);
+if (registration === undefined) throw new Error(`no resource-server registration for ${resource}`);
+const introspectionKey = await generateSigningKey();
+const isActive = createIntrospectionClient({
+  endpoint: `${UPSTREAM_AS_ISSUER}/introspect`,
+  issuer: UPSTREAM_AS_ISSUER,
+  clientId: registration.clientId,
+  key: introspectionKey,
+});
 
 interface ToolSpec {
   readonly description: string;
@@ -187,6 +204,7 @@ async function handleMcp(request: Request): Promise<Response> {
     audience: resource,
     keys,
     now,
+    isActive,
   });
   const seen = verified.ok ? verified.value : verified.error;
   const sighting: TokenSighting = {
@@ -221,6 +239,7 @@ await serve(
     const { pathname } = new URL(request.url);
     if (pathname === "/mcp") return handleMcp(request);
     if (pathname === "/healthz") return Response.json({ status: "ok" });
+    if (pathname === "/.well-known/jwks.json") return Response.json(publicJwks(introspectionKey));
     if (pathname === "/.well-known/oauth-protected-resource") {
       return Response.json({
         resource,

@@ -3,7 +3,17 @@
  * (they hold its signing key and mint run tokens) and the agent (they speak
  * MCP to the gateway with nothing but a run token).
  */
-import { HOST } from "../src/config.ts";
+import { spawnSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import {
+  CLIENT_ASSERTION_TYPE,
+  SIGNING_ALG,
+  type SigningKey,
+  signClientAssertion,
+  TOKEN_EXCHANGE_GRANT,
+} from "@agentrail/broker";
+import { importPKCS8, type JSONWebKeySet } from "jose";
+import { BROKER_ISSUER, GATEWAY_CLIENT_ID, HOST, KEY_FILES } from "../src/config.ts";
 
 export interface RpcReply {
   readonly status: number;
@@ -203,3 +213,63 @@ export function tamper(
 /** Matches anything shaped like a JWT or one of the simulator's refresh tokens. */
 export const TOKEN_SHAPED =
   /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*|sim_rt_[0-9a-f]+/;
+
+/**
+ * The gateway's own client key, read from the file the gateway container is
+ * handed. Holding it makes the test process a stand-in for a compromised
+ * gateway: the one component that ever sees an upstream token.
+ */
+export async function loadGatewayClientKey(
+  files: { pem: URL; jwks: URL } = {
+    pem: KEY_FILES.gatewayClientPem,
+    jwks: KEY_FILES.gatewayClientJwks,
+  },
+): Promise<SigningKey> {
+  const { keys } = JSON.parse(await readFile(files.jwks, "utf8")) as JSONWebKeySet;
+  const publicJwk = keys[0];
+  if (publicJwk?.kid === undefined) throw new Error("gateway client JWKS has no key");
+  const privateKey = await importPKCS8(await readFile(files.pem, "utf8"), SIGNING_ALG);
+  return { kid: publicJwk.kid, alg: SIGNING_ALG, privateKey, publicJwk };
+}
+
+/**
+ * Exchanges a run token at the broker the way the gateway does, and returns
+ * the broker's reply. The reply can hold an upstream token, so it is
+ * deliberately kept out of `transcript`: it is not something an agent is sent.
+ */
+export async function exchangeAsGateway(
+  key: SigningKey,
+  runToken: string,
+  resource: string,
+  clientId: string = GATEWAY_CLIENT_ID,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const response = await fetch(`${HOST.broker}/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: TOKEN_EXCHANGE_GRANT,
+      subject_token: runToken,
+      subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
+      resource,
+      client_id: clientId,
+      client_assertion_type: CLIENT_ASSERTION_TYPE,
+      client_assertion: await signClientAssertion(key, {
+        clientId,
+        audience: BROKER_ISSUER,
+        now: Math.floor(Date.now() / 1000),
+      }),
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+}
+
+/** Everything a container has logged (stdout and stderr) since `since`. */
+export function containerLogs(container: string, since: Date): string {
+  const result = spawnSync("docker", ["logs", "--since", since.toISOString(), container], {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (result.status !== 0) throw new Error(`docker logs ${container} failed`);
+  return `${result.stdout}\n${result.stderr}`;
+}

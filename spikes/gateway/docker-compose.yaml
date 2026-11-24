@@ -1,4 +1,8 @@
-# The spike's stack. Start it with ./run.sh, which generates the keys first.
+# The spike's default stack. Start it with ./run.sh, which generates the keys first.
+#
+# This is everything an agent's traffic can reach. The gateway that is wrong on
+# purpose (the negative controls) is not here: it is an opt-in overlay,
+# negative-controls/docker-compose.yaml, which only the test run adds.
 #
 # Every container is named sf-p0-08-*, every published port is in 59000-59099
 # and bound to 127.0.0.1 only (AGENTS.md, Docker rules).
@@ -134,7 +138,6 @@ services:
       upstream-wiki: { condition: service_healthy }
     ports:
       - "127.0.0.1:59000:59000"
-      - "127.0.0.1:59002:59002"
 
 networks:
   default:

@@ -1,0 +1,106 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+#
+# NEGATIVE CONTROLS. Everything in this file is wrong on purpose.
+#
+# It exists so the tests can prove that the upstream servers and the broker
+# still hold when a gateway is misconfigured. It is not part of the default
+# stack: only negative-controls/docker-compose.yaml starts it, as a separate
+# container (sf-p0-08-gateway-negative) with:
+#
+#   - its own client identity at the broker (sf-gateway-negative), which the
+#     broker knows only when that overlay is on;
+#   - its own run-token audience, so a run token minted for the agent gateway
+#     is refused here, and a token minted for this listener is refused by the
+#     agent gateway.
+#
+# Never copy these routes.
+config:
+  adminAddr: "off"
+  statsAddr: "off"
+  logging:
+    fields:
+      remove:
+        - http.path
+      add:
+        http.path: request.path
+
+binds:
+  - port: 59002
+    listeners:
+      - name: misconfigured
+        protocol: HTTP
+        routes:
+          # Mistake 1: token passthrough. The run token is forwarded upstream as is.
+          - name: passthrough
+            matches:
+              - path:
+                  exact: /passthrough/mcp
+            policies:
+              jwtAuth: &run-token-auth
+                mode: strict
+                issuer: http://coordinator:59010
+                audiences:
+                  - http://gateway-negative:59002/mcp
+                jwks:
+                  url: http://coordinator:59010/.well-known/jwks.json
+            backends:
+              - mcp:
+                  prefixMode: always
+                  targets:
+                    - name: tracker
+                      mcp:
+                        host: http://upstream-tracker:59040/mcp
+                      policies:
+                        backendAuth:
+                          passthrough: {}
+          # Mistake 2: confused target. The wiki is sent a token exchanged for the tracker.
+          - name: wrong-audience
+            matches:
+              - path:
+                  exact: /wrong-audience/mcp
+            policies:
+              jwtAuth: *run-token-auth
+            backends:
+              - mcp:
+                  prefixMode: always
+                  targets:
+                    - name: wiki
+                      mcp:
+                        host: http://upstream-wiki:59041/mcp
+                      policies:
+                        backendAuth:
+                          oauthTokenExchange: &tracker-exchange
+                            host: broker:59020
+                            path: /token
+                            resources:
+                              - http://upstream-tracker:59040/mcp
+                            subjectToken:
+                              source:
+                                expression: jwt.rawToken.unredacted()
+                            requestedTokenType: urn:ietf:params:oauth:token-type:access_token
+                            clientAuth:
+                              clientId: sf-gateway-negative
+                              method: privateKeyJwt
+                              signingKey:
+                                file: /run/sf/gateway-negative-client.pem
+                              alg: ES256
+                              assertionAudience: http://broker:59020
+                            cache:
+                              maxEntries: 0
+          # Mistake 3: no authorization rules at all. agentgateway then allows every tool.
+          - name: no-rules
+            matches:
+              - path:
+                  exact: /no-rules/mcp
+            policies:
+              jwtAuth: *run-token-auth
+            backends:
+              - mcp:
+                  prefixMode: always
+                  targets:
+                    - name: tracker
+                      mcp:
+                        host: http://upstream-tracker:59040/mcp
+                      policies:
+                        backendAuth:
+                          oauthTokenExchange: *tracker-exchange

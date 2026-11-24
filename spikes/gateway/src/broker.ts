@@ -7,6 +7,7 @@ import {
   assertPublicOnly,
   CLIENT_ASSERTION_TYPE,
   createBroker,
+  type GatewayClient,
   generateSigningKey,
   keyResolver,
   secret,
@@ -22,10 +23,13 @@ import {
   GATEWAY_AUDIENCE,
   GATEWAY_CLIENT_ID,
   log,
+  NEGATIVE_GATEWAY_AUDIENCE,
+  NEGATIVE_GATEWAY_CLIENT_ID,
   PORTS,
   RUN_ISSUER,
   TRACKER_RESOURCE,
   UPSTREAM_AS_ISSUER,
+  UPSTREAM_TOKEN_TTL_SECONDS,
   WIKI_RESOURCE,
 } from "./config.ts";
 
@@ -34,6 +38,22 @@ const gatewayJwks = JSON.parse(
   await readFile(env("GATEWAY_CLIENT_JWKS_FILE"), "utf8"),
 ) as JSONWebKeySet;
 assertPublicOnly(gatewayJwks);
+
+// Test runs only: the negative-control overlay hands the broker a second
+// client's public key. Without it (the default stack) that identity does not
+// exist. With it, the client is bound to its own run-token audience.
+const negativeControlFile = process.env.NEGATIVE_CONTROL_GATEWAY_JWKS_FILE;
+const negativeControls: GatewayClient[] = [];
+if (negativeControlFile !== undefined && negativeControlFile !== "") {
+  const jwks = JSON.parse(await readFile(negativeControlFile, "utf8")) as JSONWebKeySet;
+  assertPublicOnly(jwks);
+  negativeControls.push({
+    clientId: NEGATIVE_GATEWAY_CLIENT_ID,
+    keys: keyResolver({ jwks }),
+    runTokenAudience: NEGATIVE_GATEWAY_AUDIENCE,
+  });
+  log("broker", "negative_controls_enabled", { client_id: NEGATIVE_GATEWAY_CLIENT_ID });
+}
 
 // The broker's own key, for private_key_jwt upstream. Generated here, kept in memory.
 const clientKey = await generateSigningKey();
@@ -48,6 +68,7 @@ const broker = createBroker({
       keys: keyResolver({ jwks: gatewayJwks }),
       runTokenAudience: GATEWAY_AUDIENCE,
     },
+    ...negativeControls,
   ],
   resources: [TRACKER_RESOURCE, WIKI_RESOURCE].map((resource) => ({
     resource,
@@ -55,6 +76,8 @@ const broker = createBroker({
     tokenEndpoint: `${UPSTREAM_AS_ISSUER}/token`,
     revocationEndpoint: `${UPSTREAM_AS_ISSUER}/revoke`,
     clientId: BROKER_CLIENT_ID,
+    // The broker refuses any upstream token that lives longer than this.
+    maxAccessTokenTtlSeconds: UPSTREAM_TOKEN_TTL_SECONDS,
   })),
   clientKey,
   // The audit trail goes to stdout. It never carries token material.
