@@ -78,6 +78,17 @@ Phase 1 then builds on all three.
 | **P0-16** | UI prototype | **16a (lead, done):** `apps/web` scaffold (React 19, Vite) and the vendored affectUI items. **16b:** the app shell and routes; Inbox, decision view, run detail and live fanout on fixture data, composed from affectUI components; our semantic states (pass, fail, waiting, blocked, stale) mapped onto affectUI's tokens; light and dark; keyboard triage; component tests. Uses local view-model types until P0-01's generated read-model types land, then switches | P0-01 for the final types. Started 2026-11-24 | **Claude Opus 5.5**, high | Design judgment plus a component base Phase 1 keeps |
 | **P0-15** | Integration and exit check | Merge every branch; fix small review findings; run the end-to-end check; update the architecture plan with the decisions; tag `v1beta1`; write the Phase 0 report | All | **Lead** (Claude Opus 5.5) | Ownership of the whole build stays with one agent |
 
+## Integration notes from review (lead)
+
+Gaps found while merging, to close before or early in Phase 1:
+
+- **Harness ↔ sandbox seam.** P0-03's `ProcessRunner` writes the prompt to **stdin** and interrupts with **SIGINT → SIGTERM → SIGKILL**. P0-06's `Sandbox.exec` has no stdin and a single `kill()`. Add `stdin` to `ExecOptions` and a signal to `kill()` (and to the conformance kit), then write `sandboxProcessRunner(sandbox)`.
+- **Projections** in P0-02 are one JSON blob per projection, rewritten on every event, and replay loads the whole history. Move to per-entity rows and paginated replay.
+- **Run events** in P0-12 carry the accepted command as their payload; map them onto P0-01's named event catalog. A rejected command currently returns an empty success.
+- **Approval carry-over.** The UI's model carries an approval across a rebase when the patch-id matches; the server-side state machine also requires a clean rebase. The server's rule wins; align the UI.
+- **SQLite adapter selection** in `packages/store` uses a runtime check and dynamic import; ADR-0007 says the entry point injects it.
+- **Global gitignores** can silently drop files from agent branches (it happened with the P0-04 canary). Check `git status --ignored` in each worktree before merging.
+
 ## Sequence
 
 ```mermaid

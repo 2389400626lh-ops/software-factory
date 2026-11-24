@@ -1,0 +1,41 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "no_terminal_event",
+      "message": "harness exited cleanly without a terminal event",
+      "fatal": true,
+      "retryable": true
+    },
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "failed",
+    "usage": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": null,
+      "source": "unknown"
+    },
+    "error": {
+      "code": "no_terminal_event",
+      "message": "harness exited cleanly without a terminal event",
+      "fatal": true,
+      "retryable": true
+    },
+    "seq": 3,
+    "turn": 1
+  }
+]

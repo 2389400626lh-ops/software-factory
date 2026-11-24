@@ -4,7 +4,7 @@ One ADR per open technical question. Copy [0000-template.md](0000-template.md).
 
 | ADR  | Question                                                  | Task                | Status |
 | ---- | --------------------------------------------------------- | ------------------- | ------ |
-| 0001 | Harness driver: Rivet Sandbox Agent or a thin exec driver | P0-03               | open   |
+| 0001 | Harness driver: Rivet Sandbox Agent or a thin exec driver | P0-03 | provisional: go with conditions (thin exec driver), pending live checks |
 | 0002 | Harness isolation from the developer's own config | P0-04 | provisional: go with conditions, pending one live run |
 | 0003 | ARR: self-host footprint, locks, multi-tenancy            | P0-05               | open   |
 | 0004 | Sandbox interface and adapter model | P0-06 | accepted: go |

@@ -1,0 +1,126 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "5f0c2b9e-3d1a-4c8e-9f61-0a7b2c4d6e81",
+    "model": "claude-sonnet-4-6",
+    "cwd": "/workspace/repo",
+    "permissionMode": "dontAsk",
+    "harnessVersion": "2.1.326",
+    "tools": [
+      "Bash",
+      "Edit",
+      "Glob",
+      "Grep",
+      "Read",
+      "TodoWrite",
+      "Write",
+      "mcp__factory__ask",
+      "mcp__factory__submit"
+    ],
+    "mcpServers": [
+      {
+        "name": "factory",
+        "status": "connected"
+      }
+    ],
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "tool.started",
+    "callId": "toolu_01Read",
+    "name": "Read",
+    "kind": "file_read",
+    "input": {
+      "file_path": "/workspace/repo/package.json"
+    },
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "tool.completed",
+    "callId": "toolu_01Read",
+    "name": "Read",
+    "status": "ok",
+    "output": "1\t{\n2\t  \"name\": \"repo\"\n3\t}",
+    "seq": 4,
+    "turn": 1
+  },
+  {
+    "type": "tool.started",
+    "callId": "toolu_01Grep",
+    "name": "Grep",
+    "kind": "search",
+    "input": {
+      "pattern": "slugify",
+      "path": "/workspace/repo/src"
+    },
+    "seq": 5,
+    "turn": 1
+  },
+  {
+    "type": "tool.completed",
+    "callId": "toolu_01Grep",
+    "name": "Grep",
+    "status": "cancelled",
+    "seq": 6,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "max_turns",
+      "message": "Reached maximum number of turns (2)",
+      "fatal": true,
+      "retryable": false
+    },
+    "seq": 7,
+    "turn": 1
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 11008,
+      "outputTokens": 50,
+      "cacheReadTokens": 9000,
+      "cacheWriteTokens": 2000,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.0093,
+      "source": "reported"
+    },
+    "model": "claude-sonnet-4-6",
+    "seq": 8,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "failed",
+    "usage": {
+      "inputTokens": 11008,
+      "outputTokens": 50,
+      "cacheReadTokens": 9000,
+      "cacheWriteTokens": 2000,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.0093,
+      "source": "reported"
+    },
+    "sessionId": "5f0c2b9e-3d1a-4c8e-9f61-0a7b2c4d6e81",
+    "error": {
+      "code": "max_turns",
+      "message": "Reached maximum number of turns (2)",
+      "fatal": true,
+      "retryable": false
+    },
+    "seq": 9,
+    "turn": 1
+  }
+]

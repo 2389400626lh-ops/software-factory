@@ -1,0 +1,63 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "77171d01-fb4f-4dff-a961-d9dd334be93d",
+    "model": "claude-sonnet-4-6",
+    "cwd": "/tmp/claude-replay-simple",
+    "permissionMode": "bypassPermissions",
+    "harnessVersion": "2.1.111",
+    "tools": [],
+    "mcpServers": [],
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "msg_01CM449j71BXKjsRZZpW2z64#0",
+    "channel": "text",
+    "text": "fixture simple ok",
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 11796,
+      "outputTokens": 6,
+      "cacheReadTokens": 9455,
+      "cacheWriteTokens": 2338,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.011703,
+      "source": "reported"
+    },
+    "model": "claude-sonnet-4-6",
+    "seq": 4,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "completed",
+    "usage": {
+      "inputTokens": 11796,
+      "outputTokens": 6,
+      "cacheReadTokens": 9455,
+      "cacheWriteTokens": 2338,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.011703,
+      "source": "reported"
+    },
+    "result": "fixture simple ok",
+    "sessionId": "77171d01-fb4f-4dff-a961-d9dd334be93d",
+    "seq": 5,
+    "turn": 1
+  }
+]

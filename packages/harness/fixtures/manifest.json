@@ -1,0 +1,353 @@
+{
+  "$comment": "Every fixture the harness tests replay. provenance is recorded (a real harness produced the lines) or from-docs (hand-written from the documented format). Recorded Claude fixtures are MIT-licensed data from T3 Code; see LICENSE.t3code and THIRD_PARTY.md.",
+  "version": 1,
+  "scenarios": [
+    {
+      "name": "claude/simple",
+      "harness": "claude-code",
+      "provenance": "recorded",
+      "source": "t3code@f9b19a7 apps/server/src/orchestration-v2/testkit/fixtures/simple/claude_transcript.ndjson",
+      "harnessVersion": "2.1.111",
+      "sessionId": "77171d01-fb4f-4dff-a961-d9dd334be93d",
+      "notes": "Inbound frames of a Claude Agent SDK recording, which are Claude Code's stream-json stdout lines, re-serialized one per line. Split per turn at each result frame.",
+      "turns": [
+        {
+          "prompt": "Respond with the following text: fixture simple ok",
+          "stdout": "claude/simple.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "fixture simple ok"
+          }
+        }
+      ]
+    },
+    {
+      "name": "claude/tool_call_read_only",
+      "harness": "claude-code",
+      "provenance": "recorded",
+      "source": "t3code@f9b19a7 apps/server/src/orchestration-v2/testkit/fixtures/tool_call_read_only/claude_transcript.ndjson",
+      "harnessVersion": "2.1.111",
+      "sessionId": "473fb58f-85a3-4f21-b9d3-b1fdf5ef41f9",
+      "notes": "Inbound frames of a Claude Agent SDK recording, which are Claude Code's stream-json stdout lines, re-serialized one per line. Split per turn at each result frame. Two parallel Read calls under permission mode dontAsk.",
+      "turns": [
+        {
+          "prompt": "Read /tmp/claude-replay-tool_call_read_only/package.json and /tmp/claude-replay-tool_call_read_only/tsconfig.json, then answer exactly: read only tool fixture complete",
+          "stdout": "claude/tool_call_read_only.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "read only tool fixture complete"
+          }
+        }
+      ]
+    },
+    {
+      "name": "claude/tool_call_denied_write",
+      "harness": "claude-code",
+      "provenance": "recorded",
+      "source": "t3code@f9b19a7 apps/server/src/orchestration-v2/testkit/fixtures/tool_call_denied_write/claude_transcript.ndjson",
+      "harnessVersion": "2.1.268",
+      "sessionId": "d745e7a5-b8b2-4bc8-aa7e-5072f50380d6",
+      "notes": "Inbound frames of a Claude Agent SDK recording, which are Claude Code's stream-json stdout lines, re-serialized one per line. Split per turn at each result frame. Recorded with permission mode default and a host callback that denied Write; a factory run gets the same stream shape from dontAsk without a callback (to be confirmed live). Has partial-message stream events. One frame dropped: T3's recorder logs the SDK permission callback as a `permission.request` frame, which is not a Claude Code stdout line (the CLI sends a can_use_tool control request instead, and only when a host callback is attached).",
+      "turns": [
+        {
+          "prompt": "Use the Write tool once to create .claude-denied-write.txt containing exactly: approval fixture. If permission is denied, do not retry or use another tool; reply exactly: write permission denied. Do not read any files, use the shell, network, or MCP.",
+          "stdout": "claude/tool_call_denied_write.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "write permission denied"
+          }
+        }
+      ]
+    },
+    {
+      "name": "claude/command_output_streaming",
+      "harness": "claude-code",
+      "provenance": "recorded",
+      "source": "t3code@f9b19a7 apps/server/src/orchestration-v2/testkit/fixtures/command_output_streaming/claude_transcript.ndjson",
+      "harnessVersion": "2.1.282",
+      "sessionId": "95b68ca2-f0b8-4902-839b-3586d4ba3f3d",
+      "notes": "Inbound frames of a Claude Agent SDK recording, which are Claude Code's stream-json stdout lines, re-serialized one per line. Split per turn at each result frame. A Bash call with partial-message stream events (text, thinking and input_json deltas).",
+      "turns": [
+        {
+          "prompt": "Run this exact shell command in the foreground and wait for it to finish: `for i in 1 2 3 4; do printf '\\033[32mstream line %s\\033[0m\\n' $i; sleep 1; done; printf 'progress 50%%\\rprogress 100%%\\n'`. Then respond exactly: command output fixture complete",
+          "stdout": "claude/command_output_streaming.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "command output fixture complete"
+          }
+        }
+      ]
+    },
+    {
+      "name": "claude/multi_turn",
+      "harness": "claude-code",
+      "provenance": "recorded",
+      "source": "t3code@f9b19a7 apps/server/src/orchestration-v2/testkit/fixtures/multi_turn/claude_transcript.ndjson",
+      "harnessVersion": "2.1.111",
+      "sessionId": "01899f29-45f7-43c3-b963-0f9181ed013f",
+      "notes": "Inbound frames of a Claude Agent SDK recording, which are Claude Code's stream-json stdout lines, re-serialized one per line. Split per turn at each result frame. Recorded as one streaming-input session, so turn 2 has no system/init line; a per-turn `claude -p --resume` process would print one (to be confirmed live).",
+      "turns": [
+        {
+          "prompt": "Respond with exactly: first fixture turn complete",
+          "stdout": "claude/multi_turn.turn1.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "first fixture turn complete"
+          }
+        },
+        {
+          "prompt": "Respond with exactly: second fixture turn complete",
+          "stdout": "claude/multi_turn.turn2.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "second fixture turn complete"
+          }
+        }
+      ]
+    },
+    {
+      "name": "claude/result_is_error",
+      "harness": "claude-code",
+      "provenance": "recorded",
+      "source": "t3code@f9b19a7 apps/server/src/orchestration-v2/testkit/fixtures/claude_result_is_error/claude_transcript.ndjson",
+      "harnessVersion": "2.1.183",
+      "sessionId": "aa401aa4-e597-4e40-8e40-1e401e401e40",
+      "notes": "Inbound frames of a Claude Agent SDK recording, which are Claude Code's stream-json stdout lines, re-serialized one per line. Split per turn at each result frame. T3 assembled it by hand from a real thread (generatedBy: manual-replay-from-thread-47763f5e). Turn 1 is a result with subtype success but is_error true and api_error_status 401.",
+      "turns": [
+        {
+          "prompt": "Say hello before the credentials expire.",
+          "stdout": "claude/result_is_error.turn1.jsonl",
+          "expect": {
+            "status": "failed",
+            "error": "auth_failed"
+          }
+        },
+        {
+          "prompt": "Try again now that auth is back.",
+          "stdout": "claude/result_is_error.turn2.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "claude result is_error fixture recovered"
+          }
+        }
+      ]
+    },
+    {
+      "name": "claude/usage_limit",
+      "harness": "claude-code",
+      "provenance": "recorded",
+      "source": "t3code@f9b19a7 apps/server/src/orchestration-v2/testkit/fixtures/usage_limit/claude_transcript.ndjson",
+      "harnessVersion": "2.1.326",
+      "sessionId": "b8eed9d2-ed85-48fb-a4f2-316f6a0b1117",
+      "notes": "Inbound frames of a Claude Agent SDK recording, which are Claude Code's stream-json stdout lines, re-serialized one per line. Split per turn at each result frame. Recorded through a proxy at ANTHROPIC_BASE_URL that answered 429; ten api_retry lines, then an is_error result with terminal_reason api_error.",
+      "turns": [
+        {
+          "prompt": "Respond with the following text: fixture simple ok",
+          "stdout": "claude/usage_limit.jsonl",
+          "expect": {
+            "status": "failed",
+            "error": "rate_limited"
+          }
+        }
+      ]
+    },
+    {
+      "name": "claude/turn_interrupt",
+      "harness": "claude-code",
+      "provenance": "recorded",
+      "source": "t3code@f9b19a7 apps/server/src/orchestration-v2/testkit/fixtures/turn_interrupt/claude_transcript.ndjson",
+      "harnessVersion": "unknown",
+      "sessionId": "2da9a7f1-f9cd-4d45-abd7-25f5370301f3",
+      "notes": "Inbound frames of a Claude Agent SDK recording, which are Claude Code's stream-json stdout lines, re-serialized one per line. Split per turn at each result frame. Only the SessionStart hook lines arrived before T3 interrupted the query. With no terminal record, replayed on its own it ends as no_terminal_event.",
+      "turns": [
+        {
+          "prompt": "Do not answer immediately. First run the local shell command `sleep 30`, then respond with exactly: interrupt fixture should not finish naturally.",
+          "stdout": "claude/turn_interrupt.jsonl",
+          "expect": {
+            "status": "failed",
+            "error": "no_terminal_event"
+          }
+        }
+      ]
+    },
+    {
+      "name": "claude/edit_files",
+      "harness": "claude-code",
+      "provenance": "from-docs",
+      "source": "Hand-written from the Claude Code headless docs and Agent SDK message types (code.claude.com/docs/en/headless, /en/agent-sdk/typescript), with block shapes copied from the recorded fixtures.",
+      "harnessVersion": "2.1.326",
+      "sessionId": "5f0c2b9e-3d1a-4c8e-9f61-0a7b2c4d6e81",
+      "notes": "Partial-message deltas, TodoWrite, Write (create), Edit, and a failing Bash call.",
+      "turns": [
+        {
+          "prompt": "Add a slugify helper in src/slug.ts and export it from src/index.ts, then run the tests.",
+          "stdout": "claude/edit_files.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "Added slugify and exported it; one test still fails (trims dashes)."
+          }
+        }
+      ]
+    },
+    {
+      "name": "claude/max_turns",
+      "harness": "claude-code",
+      "provenance": "from-docs",
+      "source": "Hand-written from the documented result subtype error_max_turns, which carries errors[] instead of result.",
+      "harnessVersion": "2.1.326",
+      "sessionId": "5f0c2b9e-3d1a-4c8e-9f61-0a7b2c4d6e81",
+      "notes": "",
+      "turns": [
+        {
+          "prompt": "Find every use of slugify.",
+          "stdout": "claude/max_turns.jsonl",
+          "expect": {
+            "status": "failed",
+            "error": "max_turns"
+          }
+        }
+      ]
+    },
+    {
+      "name": "claude/ask_question",
+      "harness": "claude-code",
+      "provenance": "from-docs",
+      "source": "Hand-written: the factory ask MCP tool (architecture plan §5.4) as Claude Code would call it.",
+      "harnessVersion": "2.1.326",
+      "sessionId": "5f0c2b9e-3d1a-4c8e-9f61-0a7b2c4d6e81",
+      "notes": "",
+      "turns": [
+        {
+          "prompt": "Write the migration.",
+          "stdout": "claude/ask_question.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "I've asked which Postgres version to target and will continue once it is answered."
+          }
+        }
+      ]
+    },
+    {
+      "name": "codex/simple",
+      "harness": "codex",
+      "provenance": "from-docs",
+      "source": "Hand-written from codex-rs/exec/src/exec_events.rs and the non-interactive docs' JSONL samples.",
+      "harnessVersion": "unknown",
+      "sessionId": "0199a213-81c0-7800-8aa1-bbab2a035a53",
+      "notes": "",
+      "turns": [
+        {
+          "prompt": "Respond with the following text: fixture simple ok",
+          "stdout": "codex/simple.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "fixture simple ok"
+          }
+        }
+      ]
+    },
+    {
+      "name": "codex/tools",
+      "harness": "codex",
+      "provenance": "from-docs",
+      "source": "Hand-written from codex-rs/exec/src/exec_events.rs; item contents modeled on T3 Code's recorded codex app-server items.",
+      "harnessVersion": "unknown",
+      "sessionId": "0199a213-81c0-7800-8aa1-bbab2a035a53",
+      "notes": "reasoning, two command_execution items (one fails), todo_list updates, mcp_tool_call, file_change, web_search.",
+      "turns": [
+        {
+          "prompt": "Add a slugify helper for issue 482 and run the tests.",
+          "stdout": "codex/tools.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "Added slugify and exported it; one test still fails."
+          }
+        }
+      ]
+    },
+    {
+      "name": "codex/multi_turn",
+      "harness": "codex",
+      "provenance": "from-docs",
+      "source": "Hand-written. Assumes `codex exec resume <id>` prints thread.started with the same id (to be confirmed live).",
+      "harnessVersion": "unknown",
+      "sessionId": "0199a213-81c0-7800-8aa1-bbab2a035a53",
+      "notes": "",
+      "turns": [
+        {
+          "prompt": "Respond with exactly: first fixture turn complete",
+          "stdout": "codex/multi_turn.turn1.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "first fixture turn complete"
+          }
+        },
+        {
+          "prompt": "Respond with exactly: second fixture turn complete",
+          "stdout": "codex/multi_turn.turn2.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "second fixture turn complete"
+          }
+        }
+      ]
+    },
+    {
+      "name": "codex/turn_failed",
+      "harness": "codex",
+      "provenance": "from-docs",
+      "source": "Hand-written from the documented error and turn.failed events; the message text is illustrative.",
+      "harnessVersion": "unknown",
+      "sessionId": "0199a213-81c0-7800-8aa1-bbab2a035a53",
+      "notes": "",
+      "turns": [
+        {
+          "prompt": "Respond with the following text: fixture simple ok",
+          "stdout": "codex/turn_failed.jsonl",
+          "expect": {
+            "status": "failed",
+            "error": "auth_failed"
+          }
+        }
+      ]
+    },
+    {
+      "name": "codex/ask_question",
+      "harness": "codex",
+      "provenance": "from-docs",
+      "source": "Hand-written: the factory ask MCP tool as a Codex mcp_tool_call item.",
+      "harnessVersion": "unknown",
+      "sessionId": "0199a213-81c0-7800-8aa1-bbab2a035a53",
+      "notes": "",
+      "turns": [
+        {
+          "prompt": "Write the migration.",
+          "stdout": "codex/ask_question.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "I've asked which Postgres version to target."
+          }
+        }
+      ]
+    },
+    {
+      "name": "codex/declined_command",
+      "harness": "codex",
+      "provenance": "from-docs",
+      "source": "Hand-written from the documented command_execution status declined.",
+      "harnessVersion": "unknown",
+      "sessionId": "0199a213-81c0-7800-8aa1-bbab2a035a53",
+      "notes": "",
+      "turns": [
+        {
+          "prompt": "Fetch https://example.com and summarize it.",
+          "stdout": "codex/declined_command.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "Network access was declined, so I could not fetch the page."
+          }
+        }
+      ]
+    }
+  ]
+}

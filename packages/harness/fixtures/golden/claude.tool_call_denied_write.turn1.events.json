@@ -1,0 +1,116 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "d745e7a5-b8b2-4bc8-aa7e-5072f50380d6",
+    "model": "claude-sonnet-4-6",
+    "cwd": "/tmp/claude-replay-tool_call_denied_write",
+    "permissionMode": "default",
+    "harnessVersion": "2.1.268",
+    "tools": [],
+    "mcpServers": [],
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "tool.started",
+    "callId": "toolu_016StH6rgvnkDxU2MWt46gYE",
+    "name": "Write",
+    "kind": "file_change",
+    "input": {
+      "file_path": "/tmp/claude-replay-tool_call_denied_write/.claude-denied-write.txt",
+      "content": "approval fixture"
+    },
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "tool.completed",
+    "callId": "toolu_016StH6rgvnkDxU2MWt46gYE",
+    "name": "Write",
+    "status": "error",
+    "output": "User declined tool execution.",
+    "seq": 4,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011Cf3qYNcr3jSaN9m685qT7#0",
+    "channel": "text",
+    "text": "write",
+    "seq": 5,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "msg_011Cf3qYNcr3jSaN9m685qT7#0",
+    "channel": "text",
+    "text": " permission denied",
+    "seq": 6,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "msg_011Cf3qYNcr3jSaN9m685qT7#0",
+    "channel": "text",
+    "text": "write permission denied",
+    "seq": 7,
+    "turn": 1
+  },
+  {
+    "type": "permission.requested",
+    "requestId": "toolu_016StH6rgvnkDxU2MWt46gYE",
+    "tool": "Write",
+    "input": {
+      "file_path": "/tmp/claude-replay-tool_call_denied_write/.claude-denied-write.txt",
+      "content": "approval fixture"
+    },
+    "resolution": {
+      "decision": "deny",
+      "decidedBy": "harness",
+      "reason": "denied by the permission mode and allowlist set at spawn"
+    },
+    "seq": 8,
+    "turn": 1
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 43461,
+      "outputTokens": 224,
+      "cacheReadTokens": 35908,
+      "cacheWriteTokens": 7549,
+      "reasoningTokens": 69
+    },
+    "cost": {
+      "usd": 0.060467400000000004,
+      "source": "reported"
+    },
+    "model": "claude-sonnet-4-6",
+    "seq": 9,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "completed",
+    "usage": {
+      "inputTokens": 43461,
+      "outputTokens": 224,
+      "cacheReadTokens": 35908,
+      "cacheWriteTokens": 7549,
+      "reasoningTokens": 69
+    },
+    "cost": {
+      "usd": 0.060467400000000004,
+      "source": "reported"
+    },
+    "result": "write permission denied",
+    "sessionId": "d745e7a5-b8b2-4bc8-aa7e-5072f50380d6",
+    "seq": 10,
+    "turn": 1
+  }
+]

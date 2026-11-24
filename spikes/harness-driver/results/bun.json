@@ -1,0 +1,285 @@
+{
+  "runtime": "bun-1.2.15",
+  "platform": "darwin-arm64",
+  "date": "2026-11-24T12:36:33.296Z",
+  "replays": {
+    "total": 20,
+    "failures": 0,
+    "rows": [
+      {
+        "fixture": "claude/simple",
+        "turn": 1,
+        "provenance": "recorded",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 5,
+        "ms": 33,
+        "problems": []
+      },
+      {
+        "fixture": "claude/tool_call_read_only",
+        "turn": 1,
+        "provenance": "recorded",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 11,
+        "ms": 24,
+        "problems": []
+      },
+      {
+        "fixture": "claude/tool_call_denied_write",
+        "turn": 1,
+        "provenance": "recorded",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 10,
+        "ms": 25,
+        "problems": []
+      },
+      {
+        "fixture": "claude/command_output_streaming",
+        "turn": 1,
+        "provenance": "recorded",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 23,
+        "ms": 24,
+        "problems": []
+      },
+      {
+        "fixture": "claude/multi_turn",
+        "turn": 1,
+        "provenance": "recorded",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 5,
+        "ms": 24,
+        "problems": []
+      },
+      {
+        "fixture": "claude/multi_turn",
+        "turn": 2,
+        "provenance": "recorded",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 5,
+        "ms": 24,
+        "problems": []
+      },
+      {
+        "fixture": "claude/result_is_error",
+        "turn": 1,
+        "provenance": "recorded",
+        "pass": true,
+        "status": "failed",
+        "error": "auth_failed",
+        "events": 5,
+        "ms": 21,
+        "problems": []
+      },
+      {
+        "fixture": "claude/result_is_error",
+        "turn": 2,
+        "provenance": "recorded",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 4,
+        "ms": 23,
+        "problems": []
+      },
+      {
+        "fixture": "claude/usage_limit",
+        "turn": 1,
+        "provenance": "recorded",
+        "pass": true,
+        "status": "failed",
+        "error": "rate_limited",
+        "events": 15,
+        "ms": 24,
+        "problems": []
+      },
+      {
+        "fixture": "claude/turn_interrupt",
+        "turn": 1,
+        "provenance": "recorded",
+        "pass": true,
+        "status": "failed",
+        "error": "no_terminal_event",
+        "events": 3,
+        "ms": 25,
+        "problems": []
+      },
+      {
+        "fixture": "claude/edit_files",
+        "turn": 1,
+        "provenance": "from-docs",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 20,
+        "ms": 24,
+        "problems": []
+      },
+      {
+        "fixture": "claude/max_turns",
+        "turn": 1,
+        "provenance": "from-docs",
+        "pass": true,
+        "status": "failed",
+        "error": "max_turns",
+        "events": 9,
+        "ms": 24,
+        "problems": []
+      },
+      {
+        "fixture": "claude/ask_question",
+        "turn": 1,
+        "provenance": "from-docs",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 8,
+        "ms": 24,
+        "problems": []
+      },
+      {
+        "fixture": "codex/simple",
+        "turn": 1,
+        "provenance": "from-docs",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 6,
+        "ms": 23,
+        "problems": []
+      },
+      {
+        "fixture": "codex/tools",
+        "turn": 1,
+        "provenance": "from-docs",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 23,
+        "ms": 22,
+        "problems": []
+      },
+      {
+        "fixture": "codex/multi_turn",
+        "turn": 1,
+        "provenance": "from-docs",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 5,
+        "ms": 23,
+        "problems": []
+      },
+      {
+        "fixture": "codex/multi_turn",
+        "turn": 2,
+        "provenance": "from-docs",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 5,
+        "ms": 24,
+        "problems": []
+      },
+      {
+        "fixture": "codex/turn_failed",
+        "turn": 1,
+        "provenance": "from-docs",
+        "pass": true,
+        "status": "failed",
+        "error": "auth_failed",
+        "events": 5,
+        "ms": 24,
+        "problems": []
+      },
+      {
+        "fixture": "codex/ask_question",
+        "turn": 1,
+        "provenance": "from-docs",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 8,
+        "ms": 23,
+        "problems": []
+      },
+      {
+        "fixture": "codex/declined_command",
+        "turn": 1,
+        "provenance": "from-docs",
+        "pass": true,
+        "status": "completed",
+        "error": null,
+        "events": 9,
+        "ms": 24,
+        "problems": []
+      }
+    ]
+  },
+  "interruptLatencyMs": [
+    {
+      "harness": "claude-code",
+      "ignoresSignals": false,
+      "statuses": "interrupted",
+      "n": 20,
+      "p50": 2,
+      "p95": 3,
+      "max": 3
+    },
+    {
+      "harness": "codex",
+      "ignoresSignals": false,
+      "statuses": "interrupted",
+      "n": 20,
+      "p50": 2,
+      "p95": 3,
+      "max": 3
+    },
+    {
+      "harness": "claude-code",
+      "ignoresSignals": true,
+      "statuses": "interrupted",
+      "n": 5,
+      "p50": 2005,
+      "p95": 2006,
+      "max": 2006
+    },
+    {
+      "harness": "codex",
+      "ignoresSignals": true,
+      "statuses": "interrupted",
+      "n": 5,
+      "p50": 2006,
+      "p95": 2008,
+      "max": 2008
+    }
+  ],
+  "turnOverheadMs": [
+    {
+      "harness": "claude-code",
+      "n": 20,
+      "p50": 23,
+      "p95": 44,
+      "max": 44
+    },
+    {
+      "harness": "codex",
+      "n": 20,
+      "p50": 23,
+      "p95": 25,
+      "max": 25
+    }
+  ]
+}

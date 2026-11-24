@@ -61,6 +61,13 @@
         "pg": "^8.16.3",
       },
     },
+    "packages/harness": {
+      "name": "@agentrail/harness",
+      "version": "0.0.0",
+      "devDependencies": {
+        "fast-check": "^4.3.0",
+      },
+    },
     "packages/model-proxy": {
       "name": "@agentrail/model-proxy",
       "version": "0.0.0",
@@ -96,6 +103,13 @@
         "@types/pg": "^8.15.5",
       },
     },
+    "spikes/harness-driver": {
+      "name": "@agentrail/spike-harness-driver",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/harness": "workspace:*",
+      },
+    },
     "spikes/harness-isolation": {
       "name": "@agentrail/spike-harness-isolation",
       "version": "0.0.0",
@@ -126,6 +140,8 @@
 
     "@agentrail/core": ["@agentrail/core@workspace:packages/core"],
 
+    "@agentrail/harness": ["@agentrail/harness@workspace:packages/harness"],
+
     "@agentrail/model-proxy": ["@agentrail/model-proxy@workspace:packages/model-proxy"],
 
     "@agentrail/net": ["@agentrail/net@workspace:packages/net"],
@@ -133,6 +149,8 @@
     "@agentrail/runs": ["@agentrail/runs@workspace:packages/runs"],
 
     "@agentrail/sandbox": ["@agentrail/sandbox@workspace:packages/sandbox"],
+
+    "@agentrail/spike-harness-driver": ["@agentrail/spike-harness-driver@workspace:spikes/harness-driver"],
 
     "@agentrail/spike-harness-isolation": ["@agentrail/spike-harness-isolation@workspace:spikes/harness-isolation"],
 

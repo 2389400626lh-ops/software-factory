@@ -1,0 +1,64 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "0199a213-81c0-7800-8aa1-bbab2a035a53",
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "item_0",
+    "channel": "reasoning",
+    "text": "**Answering directly**",
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "item_1",
+    "channel": "text",
+    "text": "fixture simple ok",
+    "seq": 4,
+    "turn": 1
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 11234,
+      "outputTokens": 12,
+      "cacheReadTokens": 9984,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": null,
+      "source": "unknown"
+    },
+    "seq": 5,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "completed",
+    "usage": {
+      "inputTokens": 11234,
+      "outputTokens": 12,
+      "cacheReadTokens": 9984,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": null,
+      "source": "unknown"
+    },
+    "result": "fixture simple ok",
+    "sessionId": "0199a213-81c0-7800-8aa1-bbab2a035a53",
+    "seq": 6,
+    "turn": 1
+  }
+]

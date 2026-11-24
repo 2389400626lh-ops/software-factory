@@ -1,0 +1,127 @@
+/**
+ * The conformance subject for the thin exec driver: each scenario is a
+ * fixture replayed by the fake harness, with knobs, run as a real child
+ * process through a `ProcessRunner`.
+ */
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { PriceTable, SessionSpec } from "../driver.ts";
+import { createExecDriver } from "../exec-driver.ts";
+import { createLocalProcessRunner } from "../local-runner.ts";
+import { DEFAULT_PERMISSION_POLICY } from "../permission.ts";
+import type { ProcessRunner } from "../process.ts";
+import { claudeCodeProtocol, codexProtocol } from "../protocols.ts";
+import type { ConformanceScenario, ConformanceSubject, ScenarioSetup } from "./conformance.ts";
+import { FAKE_HARNESS_PATH, fixtureScenario } from "./fixtures.ts";
+
+/** Made-up prices for a made-up model, so cost estimation has something to work on. */
+export const TEST_PRICE_TABLE: PriceTable = {
+  "gpt-test-model": { inputPerMTok: 1, outputPerMTok: 8, cacheReadPerMTok: 0.1 },
+};
+
+interface ScenarioPlan {
+  readonly fixture: string;
+  readonly knobs?: Readonly<Record<string, string>>;
+  readonly idleTimeoutMs?: number;
+}
+
+const CLAUDE_PLANS: Record<ConformanceScenario, ScenarioPlan> = {
+  simple: { fixture: "claude/simple" },
+  tools: { fixture: "claude/edit_files" },
+  multi_turn: { fixture: "claude/multi_turn" },
+  // Lines 0-1 are SessionStart hook records, line 2 is system/init.
+  hang: { fixture: "claude/simple", knobs: { FAKE_HARNESS_HANG_AFTER: "3" } },
+  hang_ignoring_signals: {
+    fixture: "claude/simple",
+    knobs: { FAKE_HARNESS_HANG_AFTER: "3", FAKE_HARNESS_IGNORE_SIGNALS: "1" },
+  },
+  crash: {
+    fixture: "claude/edit_files",
+    knobs: {
+      FAKE_HARNESS_CRASH_AFTER: "10",
+      FAKE_HARNESS_CRASH_PARTIAL: "1",
+      FAKE_HARNESS_CRASH_CODE: "1",
+    },
+  },
+  malformed: {
+    fixture: "claude/simple",
+    knobs: { FAKE_HARNESS_MALFORMED_AT: "1,3", FAKE_HARNESS_CHUNK_BYTES: "97" },
+  },
+  stall: { fixture: "claude/simple", knobs: { FAKE_HARNESS_HANG_AFTER: "3" }, idleTimeoutMs: 300 },
+  error_result: { fixture: "claude/result_is_error" },
+};
+
+const CODEX_PLANS: Record<ConformanceScenario, ScenarioPlan> = {
+  simple: { fixture: "codex/simple" },
+  tools: { fixture: "codex/tools" },
+  multi_turn: { fixture: "codex/multi_turn" },
+  hang: { fixture: "codex/tools", knobs: { FAKE_HARNESS_HANG_AFTER: "4" } },
+  hang_ignoring_signals: {
+    fixture: "codex/tools",
+    knobs: { FAKE_HARNESS_HANG_AFTER: "4", FAKE_HARNESS_IGNORE_SIGNALS: "1" },
+  },
+  crash: {
+    fixture: "codex/tools",
+    knobs: {
+      FAKE_HARNESS_CRASH_AFTER: "6",
+      FAKE_HARNESS_CRASH_PARTIAL: "1",
+      FAKE_HARNESS_CRASH_CODE: "1",
+    },
+  },
+  malformed: {
+    fixture: "codex/simple",
+    knobs: { FAKE_HARNESS_MALFORMED_AT: "2", FAKE_HARNESS_CHUNK_BYTES: "13" },
+  },
+  stall: { fixture: "codex/simple", knobs: { FAKE_HARNESS_HANG_AFTER: "1" }, idleTimeoutMs: 300 },
+  error_result: { fixture: "codex/turn_failed" },
+};
+
+export interface FakeExecSubjectOptions {
+  readonly runner?: ProcessRunner;
+  /** Gap between escalating signals. Default 300 ms, to keep the suite fast. */
+  readonly signalGraceMs?: number;
+}
+
+export function fakeExecSubject(
+  harness: "claude-code" | "codex",
+  options: FakeExecSubjectOptions = {},
+): ConformanceSubject {
+  const plans = harness === "claude-code" ? CLAUDE_PLANS : CODEX_PLANS;
+  return {
+    name: `${harness}-exec over the fake harness`,
+    bounds: { interruptMs: 5000 },
+    async setup(scenario): Promise<ScenarioSetup> {
+      const plan = plans[scenario];
+      const fixture = fixtureScenario(plan.fixture);
+      const dir = mkdtempSync(join(tmpdir(), "sf-p0-03-"));
+      const driver = createExecDriver({
+        protocol: harness === "claude-code" ? claudeCodeProtocol() : codexProtocol(),
+        runner: options.runner ?? createLocalProcessRunner(),
+        command: { path: process.execPath, prefixArgs: [FAKE_HARNESS_PATH] },
+        extraEnv: { FAKE_HARNESS_SCENARIO: plan.fixture, ...plan.knobs },
+        timing: { signalGraceMs: options.signalGraceMs ?? 300, exitGraceMs: 1000 },
+      });
+      const spec: SessionSpec = {
+        runId: "r_conformance",
+        stageId: "implement",
+        cwd: dir,
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir },
+        model: harness === "claude-code" ? "claude-sonnet-4-6" : "gpt-test-model",
+        modelProxy: { baseUrl: "http://127.0.0.1:55500/model-proxy" },
+        permissions: DEFAULT_PERMISSION_POLICY,
+        isolation: { configDir: join(dir, "config") },
+        priceTable: TEST_PRICE_TABLE,
+        ...(plan.idleTimeoutMs ? { limits: { idleTimeoutMs: plan.idleTimeoutMs } } : {}),
+      };
+      return {
+        driver,
+        spec,
+        prompts: fixture.turns.map((t) => t.prompt),
+        expectedResults: fixture.turns.map((t) => t.expect.result),
+        cleanup: () => rmSync(dir, { recursive: true, force: true }),
+      };
+    },
+  };
+}

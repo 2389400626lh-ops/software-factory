@@ -1,0 +1,119 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "473fb58f-85a3-4f21-b9d3-b1fdf5ef41f9",
+    "model": "claude-sonnet-4-6",
+    "cwd": "/tmp/claude-replay-tool_call_read_only",
+    "permissionMode": "dontAsk",
+    "harnessVersion": "2.1.111",
+    "tools": [],
+    "mcpServers": [],
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "msg_01GA9LpBQUx46bYfJz1Dg3sx#0",
+    "channel": "reasoning",
+    "text": "Let me read both files simultaneously.",
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "msg_01GA9LpBQUx46bYfJz1Dg3sx#1",
+    "channel": "text",
+    "text": "I'll read both files simultaneously!",
+    "seq": 4,
+    "turn": 1
+  },
+  {
+    "type": "tool.started",
+    "callId": "toolu_017Q89TYYCDJPT2uLttrCn3A",
+    "name": "Read",
+    "kind": "file_read",
+    "input": {
+      "file_path": "/tmp/claude-replay-tool_call_read_only/package.json"
+    },
+    "seq": 5,
+    "turn": 1
+  },
+  {
+    "type": "tool.started",
+    "callId": "toolu_01CAafSU7YvuRYWdrFzpGCCW",
+    "name": "Read",
+    "kind": "file_read",
+    "input": {
+      "file_path": "/tmp/claude-replay-tool_call_read_only/tsconfig.json"
+    },
+    "seq": 6,
+    "turn": 1
+  },
+  {
+    "type": "tool.completed",
+    "callId": "toolu_017Q89TYYCDJPT2uLttrCn3A",
+    "name": "Read",
+    "status": "ok",
+    "output": "1\t{\n2\t  \"name\": \"claude-read-only-fixture\",\n3\t  \"private\": true,\n4\t  \"scripts\": {\n5\t    \"typecheck\": \"tsc --noEmit\"\n6\t  }\n7\t}",
+    "seq": 7,
+    "turn": 1
+  },
+  {
+    "type": "tool.completed",
+    "callId": "toolu_01CAafSU7YvuRYWdrFzpGCCW",
+    "name": "Read",
+    "status": "ok",
+    "output": "1\t{\n2\t  \"compilerOptions\": {\n3\t    \"module\": \"ESNext\",\n4\t    \"strict\": true,\n5\t    \"target\": \"ES2022\"\n6\t  }\n7\t}",
+    "seq": 8,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "msg_017vbtgCJT7W7ayU6dpcREpU#0",
+    "channel": "text",
+    "text": "read only tool fixture complete",
+    "seq": 9,
+    "turn": 1
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 6630,
+      "outputTokens": 162,
+      "cacheReadTokens": 6298,
+      "cacheWriteTokens": 328,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.005561399999999999,
+      "source": "reported"
+    },
+    "model": "claude-sonnet-4-6",
+    "seq": 10,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "completed",
+    "usage": {
+      "inputTokens": 6630,
+      "outputTokens": 162,
+      "cacheReadTokens": 6298,
+      "cacheWriteTokens": 328,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.005561399999999999,
+      "source": "reported"
+    },
+    "result": "read only tool fixture complete",
+    "sessionId": "473fb58f-85a3-4f21-b9d3-b1fdf5ef41f9",
+    "seq": 11,
+    "turn": 1
+  }
+]

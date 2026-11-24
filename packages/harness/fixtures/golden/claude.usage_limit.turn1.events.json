@@ -1,0 +1,193 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "b8eed9d2-ed85-48fb-a4f2-316f6a0b1117",
+    "model": "claude-sonnet-4-6",
+    "cwd": "/tmp/claude-replay-usage_limit",
+    "permissionMode": "bypassPermissions",
+    "harnessVersion": "2.1.326",
+    "tools": [],
+    "mcpServers": [],
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "rate_limited",
+      "message": "model API rate_limit (429); harness retry 1 of 10",
+      "fatal": false,
+      "retryable": true,
+      "status": 429
+    },
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "rate_limited",
+      "message": "model API rate_limit (429); harness retry 2 of 10",
+      "fatal": false,
+      "retryable": true,
+      "status": 429
+    },
+    "seq": 4,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "rate_limited",
+      "message": "model API rate_limit (429); harness retry 3 of 10",
+      "fatal": false,
+      "retryable": true,
+      "status": 429
+    },
+    "seq": 5,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "rate_limited",
+      "message": "model API rate_limit (429); harness retry 4 of 10",
+      "fatal": false,
+      "retryable": true,
+      "status": 429
+    },
+    "seq": 6,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "rate_limited",
+      "message": "model API rate_limit (429); harness retry 5 of 10",
+      "fatal": false,
+      "retryable": true,
+      "status": 429
+    },
+    "seq": 7,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "rate_limited",
+      "message": "model API rate_limit (429); harness retry 6 of 10",
+      "fatal": false,
+      "retryable": true,
+      "status": 429
+    },
+    "seq": 8,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "rate_limited",
+      "message": "model API rate_limit (429); harness retry 7 of 10",
+      "fatal": false,
+      "retryable": true,
+      "status": 429
+    },
+    "seq": 9,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "rate_limited",
+      "message": "model API rate_limit (429); harness retry 8 of 10",
+      "fatal": false,
+      "retryable": true,
+      "status": 429
+    },
+    "seq": 10,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "rate_limited",
+      "message": "model API rate_limit (429); harness retry 9 of 10",
+      "fatal": false,
+      "retryable": true,
+      "status": 429
+    },
+    "seq": 11,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "rate_limited",
+      "message": "model API rate_limit (429); harness retry 10 of 10",
+      "fatal": false,
+      "retryable": true,
+      "status": 429
+    },
+    "seq": 12,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "rate_limited",
+      "message": "API Error: Request rejected (429) · All credentials for model claude-sonnet-4-6 are cooling down via provider claude",
+      "fatal": true,
+      "retryable": true,
+      "status": 429
+    },
+    "seq": 13,
+    "turn": 1
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0,
+      "source": "reported"
+    },
+    "model": "claude-sonnet-4-6",
+    "seq": 14,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "failed",
+    "usage": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0,
+      "source": "reported"
+    },
+    "sessionId": "b8eed9d2-ed85-48fb-a4f2-316f6a0b1117",
+    "error": {
+      "code": "rate_limited",
+      "message": "API Error: Request rejected (429) · All credentials for model claude-sonnet-4-6 are cooling down via provider claude",
+      "fatal": true,
+      "retryable": true,
+      "status": 429
+    },
+    "seq": 15,
+    "turn": 1
+  }
+]

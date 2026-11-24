@@ -1,0 +1,108 @@
+/**
+ * Turning a byte stream into JSONL records. Chunk boundaries are arbitrary, so
+ * a line or a UTF-8 character can be split across chunks. A line that is not
+ * a JSON object with a string `type` is reported as malformed, never thrown.
+ */
+
+export type ParsedLine =
+  | { readonly ok: true; readonly value: { readonly type: string } & Record<string, unknown> }
+  | { readonly ok: false; readonly reason: string; readonly preview: string };
+
+/** 16 MiB. Claude Code tool results can be large; anything beyond this is treated as malformed. */
+export const DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024;
+
+export interface LineSplitter {
+  /** Feeds a chunk; returns the complete lines it finished. */
+  push(chunk: Uint8Array): string[];
+  /** Ends the stream; returns the last line if it had no trailing newline. */
+  end(): string[];
+}
+
+export function createLineSplitter(maxLineBytes = DEFAULT_MAX_LINE_BYTES): LineSplitter {
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let overflowing = false;
+
+  const take = (text: string): string[] => {
+    const lines: string[] = [];
+    let start = 0;
+    for (;;) {
+      const nl = text.indexOf("\n", start);
+      if (nl === -1) break;
+      const piece = text.slice(start, nl);
+      start = nl + 1;
+      if (overflowing) {
+        overflowing = false;
+        lines.push(OVERSIZED_LINE);
+        buffer = "";
+        continue;
+      }
+      const line = buffer + piece;
+      lines.push(line.length > maxLineBytes ? OVERSIZED_LINE : stripCr(line));
+      buffer = "";
+    }
+    const rest = text.slice(start);
+    if (!overflowing) {
+      buffer += rest;
+      // Lengths are UTF-16 code units; close enough for a safety limit.
+      if (buffer.length > maxLineBytes) {
+        overflowing = true;
+        buffer = "";
+      }
+    }
+    return lines;
+  };
+
+  return {
+    push(chunk) {
+      return take(decoder.decode(chunk, { stream: true }));
+    },
+    end() {
+      const lines = take(decoder.decode());
+      if (overflowing) {
+        overflowing = false;
+        lines.push(OVERSIZED_LINE);
+      } else if (buffer.length > 0) {
+        lines.push(stripCr(buffer));
+      }
+      buffer = "";
+      return lines;
+    },
+  };
+}
+
+/** Marker for a line dropped because it went over the size limit. Not valid JSON on purpose. */
+export const OVERSIZED_LINE = "\u0000oversized-line";
+
+function stripCr(line: string): string {
+  return line.endsWith("\r") ? line.slice(0, -1) : line;
+}
+
+export function parseJsonLine(line: string): ParsedLine {
+  if (line === OVERSIZED_LINE) {
+    return { ok: false, reason: "line exceeds the size limit", preview: "" };
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(line);
+  } catch {
+    return { ok: false, reason: "not valid JSON", preview: preview(line) };
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return { ok: false, reason: "not a JSON object", preview: preview(line) };
+  }
+  const type = (value as Record<string, unknown>).type;
+  if (typeof type !== "string") {
+    return { ok: false, reason: "no string `type` field", preview: preview(line) };
+  }
+  return { ok: true, value: value as { type: string } & Record<string, unknown> };
+}
+
+/** Lines that carry no record: blank lines are skipped, not reported. */
+export function isBlank(line: string): boolean {
+  return line.trim().length === 0;
+}
+
+function preview(line: string): string {
+  return line.length > 120 ? `${line.slice(0, 120)}…` : line;
+}
