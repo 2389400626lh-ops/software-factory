@@ -1,0 +1,6 @@
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: bad-ref, version: 1 }
+extends: "not valid!"
+spec:
+  stages: []

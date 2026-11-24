@@ -1,0 +1,111 @@
+{
+  "ok": false,
+  "root": ".factory",
+  "files": [
+    ".factory/factory.yaml",
+    ".factory/workflows/a.flow.yaml",
+    ".factory/workflows/b.flow.yaml",
+    ".factory/workflows/bad-ref.yaml",
+    ".factory/workflows/base.yaml",
+    ".factory/workflows/from-pack.yaml",
+    ".factory/workflows/overlay.yaml"
+  ],
+  "problems": [
+    {
+      "severity": "warning",
+      "code": "cel-not-type-checked",
+      "message": "CEL expression \"work.labels.exists(l, l == 'factory')\" not type-checked yet",
+      "file": ".factory/factory.yaml",
+      "line": 6,
+      "column": 15,
+      "pointer": "/spec/intake/0/when"
+    },
+    {
+      "severity": "error",
+      "code": "extends-cycle",
+      "message": "`extends` forms a cycle: a.flow@1 → b.flow@1 → a.flow@1",
+      "file": ".factory/workflows/a.flow.yaml",
+      "line": 4,
+      "column": 10,
+      "pointer": "/extends"
+    },
+    {
+      "severity": "error",
+      "code": "extends-invalid",
+      "message": "`extends` must look like name@version, such as dev.issue-to-pr@7",
+      "file": ".factory/workflows/bad-ref.yaml",
+      "line": 4,
+      "column": 10,
+      "pointer": "/extends"
+    },
+    {
+      "severity": "warning",
+      "code": "extends-unresolved",
+      "message": "base template some.pack.template@4 isn't in .factory/workflows. Pack templates aren't available offline yet, so references that could come from it aren't checked",
+      "file": ".factory/workflows/from-pack.yaml",
+      "line": 4,
+      "column": 10,
+      "pointer": "/extends"
+    },
+    {
+      "severity": "error",
+      "code": "overlay-incomplete",
+      "message": "gate \"visual\" is new in this overlay, so it needs a `kind`",
+      "file": ".factory/workflows/overlay.yaml",
+      "line": 7,
+      "column": 5,
+      "pointer": "/spec/gates/visual"
+    },
+    {
+      "severity": "error",
+      "code": "overlay-add-duplicate",
+      "message": "can't add \"tests\" to stage \"implement\" `gates`: it is already there",
+      "file": ".factory/workflows/overlay.yaml",
+      "line": 9,
+      "column": 39,
+      "pointer": "/spec/stages/0/gates/add/0"
+    },
+    {
+      "severity": "error",
+      "code": "overlay-remove-missing",
+      "message": "can't remove \"lint\" from stage \"implement\" `gates`: the base doesn't have it",
+      "file": ".factory/workflows/overlay.yaml",
+      "line": 9,
+      "column": 64,
+      "pointer": "/spec/stages/0/gates/remove/0"
+    },
+    {
+      "severity": "error",
+      "code": "overlay-incomplete",
+      "message": "stage \"extra\" is new in this overlay, so it needs a `kind`",
+      "file": ".factory/workflows/overlay.yaml",
+      "line": 10,
+      "column": 7,
+      "pointer": "/spec/stages/1"
+    },
+    {
+      "severity": "error",
+      "code": "unknown-gate",
+      "message": "unknown gate \"missing\": not defined in this workflow's `gates` or in .factory/gates/",
+      "file": ".factory/workflows/overlay.yaml",
+      "line": 11,
+      "column": 40,
+      "pointer": "/spec/stages/2/gates/0"
+    }
+  ],
+  "summary": {
+    "errors": 7,
+    "warnings": 2,
+    "files": 7
+  },
+  "seams": {
+    "schemas": {
+      "name": "stub",
+      "stub": true
+    },
+    "cel": {
+      "name": "stub",
+      "stub": true
+    }
+  }
+}

@@ -1,0 +1,3 @@
+apiVersion: factory/v1beta1
+kind: Gate
+spec: { kind: command, run: "true" }

@@ -1,0 +1,4 @@
+apiVersion: factory/v1beta1
+kind: Factory
+metadata: { name: demo }
+spec: {}

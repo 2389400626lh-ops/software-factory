@@ -1,0 +1,149 @@
+{
+  "ok": false,
+  "root": ".factory",
+  "files": [
+    ".factory/factory.yaml",
+    ".factory/gates/dup-a.yaml",
+    ".factory/gates/dup-b.yaml",
+    ".factory/gates/no-kind.yaml",
+    ".factory/gates/no-metadata.yaml",
+    ".factory/gates/wrong-dir.yaml",
+    ".factory/gates/wrong-version.yaml",
+    ".factory/profiles/unknown-kind.yaml",
+    ".factory/workflows/bad-stages.yaml",
+    ".factory/workflows/list-doc.yaml"
+  ],
+  "problems": [
+    {
+      "severity": "warning",
+      "code": "name-filename-mismatch",
+      "message": "metadata.name \"same\" doesn't match the file name \"dup-a\"",
+      "file": ".factory/gates/dup-a.yaml",
+      "line": 3,
+      "column": 19,
+      "pointer": "/metadata/name"
+    },
+    {
+      "severity": "error",
+      "code": "duplicate-name",
+      "message": "Gate \"same\" is already defined in .factory/gates/dup-a.yaml",
+      "file": ".factory/gates/dup-b.yaml",
+      "line": 3,
+      "column": 19,
+      "pointer": "/metadata/name"
+    },
+    {
+      "severity": "warning",
+      "code": "name-filename-mismatch",
+      "message": "metadata.name \"same\" doesn't match the file name \"dup-b\"",
+      "file": ".factory/gates/dup-b.yaml",
+      "line": 3,
+      "column": 19,
+      "pointer": "/metadata/name"
+    },
+    {
+      "severity": "error",
+      "code": "schema",
+      "message": "missing required property \"kind\" (expected Gate)",
+      "file": ".factory/gates/no-kind.yaml",
+      "line": 1,
+      "column": 1,
+      "pointer": ""
+    },
+    {
+      "severity": "error",
+      "code": "schema",
+      "message": "missing required property \"metadata\"",
+      "file": ".factory/gates/no-metadata.yaml",
+      "line": 1,
+      "column": 1,
+      "pointer": ""
+    },
+    {
+      "severity": "error",
+      "code": "kind-mismatch",
+      "message": "kind Runner doesn't belong here; files in this location must be kind Gate",
+      "file": ".factory/gates/wrong-dir.yaml",
+      "line": 2,
+      "column": 7,
+      "pointer": "/kind"
+    },
+    {
+      "severity": "error",
+      "code": "schema",
+      "message": "must be \"factory/v1beta1\"",
+      "file": ".factory/gates/wrong-version.yaml",
+      "line": 1,
+      "column": 13,
+      "pointer": "/apiVersion"
+    },
+    {
+      "severity": "warning",
+      "code": "unrecognized-file",
+      "message": "YAML file is not in a directory `factory validate` reads (workflows, gates, approvals, profiles, runners), so it was skipped",
+      "file": ".factory/notes/ignored.yaml",
+      "line": null,
+      "column": null
+    },
+    {
+      "severity": "error",
+      "code": "unknown-kind",
+      "message": "unknown kind \"Profile\"; expected one of: Factory, WorkflowTemplate, Gate, ApprovalPolicy, TaskProfile, Runner",
+      "file": ".factory/profiles/unknown-kind.yaml",
+      "line": 2,
+      "column": 7,
+      "pointer": "/kind"
+    },
+    {
+      "severity": "error",
+      "code": "schema",
+      "message": "must be one of: agent, gate, approval, effect, verify_live, spawn, wait, fanout, loop",
+      "file": ".factory/workflows/bad-stages.yaml",
+      "line": 6,
+      "column": 24,
+      "pointer": "/spec/stages/0/kind"
+    },
+    {
+      "severity": "error",
+      "code": "schema",
+      "message": "\"id\" must be a non-empty string",
+      "file": ".factory/workflows/bad-stages.yaml",
+      "line": 7,
+      "column": 7,
+      "pointer": "/spec/stages/1"
+    },
+    {
+      "severity": "error",
+      "code": "schema",
+      "message": "must be a mapping",
+      "file": ".factory/workflows/bad-stages.yaml",
+      "line": 8,
+      "column": 7,
+      "pointer": "/spec/stages/2"
+    },
+    {
+      "severity": "error",
+      "code": "schema",
+      "message": "the document must be a mapping",
+      "file": ".factory/workflows/list-doc.yaml",
+      "line": 1,
+      "column": 1,
+      "pointer": ""
+    }
+  ],
+  "summary": {
+    "errors": 10,
+    "warnings": 3,
+    "files": 10
+  },
+  "seams": {
+    "schemas": {
+      "name": "stub",
+      "stub": true
+    },
+    "cel": {
+      "name": "stub",
+      "stub": true
+    }
+  }
+}

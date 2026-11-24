@@ -1,0 +1,4 @@
+apiVersion: factory/v1beta1
+kind: Runner
+metadata: { name: wrong-dir }
+spec: {}

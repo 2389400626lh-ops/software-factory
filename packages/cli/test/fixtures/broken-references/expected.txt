@@ -1,0 +1,13 @@
+.factory/factory.yaml:7:15  warning  CEL expression "work.labels.exists(l, l == 'factory')" not type-checked yet  [cel-not-type-checked]
+.factory/gates/protected_paths.yaml:6:15  warning  CEL expression "change.paths.all(p, !p.startsWith('.factory/'))" not type-checked yet  [cel-not-type-checked]
+.factory/workflows/dev.issue-to-pr.yaml:5:23  error  unknown runner "nonexistent-runner": no file in .factory/runners/ has that metadata.name  [unknown-runner]
+.factory/workflows/dev.issue-to-pr.yaml:9:43  error  unknown task profile "no-such-profile": no file in .factory/profiles/ has that metadata.name  [unknown-profile]
+.factory/workflows/dev.issue-to-pr.yaml:12:21  error  unknown gate "no_such_gate": not defined in this workflow's `gates` or in .factory/gates/  [unknown-gate]
+.factory/workflows/dev.issue-to-pr.yaml:13:36  error  unknown stage "implementt": no stage in this workflow has that id  [unknown-stage]
+.factory/workflows/dev.issue-to-pr.yaml:14:13  error  stage id "implement" is used more than once (first at spec.stages[1])  [duplicate-stage-id]
+.factory/workflows/dev.issue-to-pr.yaml:15:45  error  unknown approval policy "three": not defined in this workflow's `approvals` or in .factory/approvals/  [unknown-approval]
+.factory/workflows/dev.issue-to-pr.yaml:17:43  error  rubric file rubrics/missing.md not found under .factory/  [missing-rubric]
+.factory/workflows/dev.issue-to-pr.yaml:19:69  warning  "patch" isn't declared under `spec.artifacts`  [unknown-artifact]
+
+factory validate: failed. 7 errors, 3 warnings in 7 files.
+note: schema validation is a minimal structural check; CEL expressions are not type-checked yet.

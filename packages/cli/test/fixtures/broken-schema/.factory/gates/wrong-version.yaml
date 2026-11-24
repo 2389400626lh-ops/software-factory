@@ -1,0 +1,4 @@
+apiVersion: factory/v2
+kind: Gate
+metadata: { name: wrong-version }
+spec: { kind: command, run: "true" }

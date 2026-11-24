@@ -1,0 +1,7 @@
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: lint }
+spec:
+  kind: command
+  run: bun run lint
+  enforcement: soft_mandatory

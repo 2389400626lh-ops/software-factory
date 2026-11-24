@@ -1,0 +1,19 @@
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: dev.issue-to-pr, version: 1 }
+spec:
+  defaults: { runner: nonexistent-runner }
+  artifacts:
+    change: { type: git/pull_request }
+  stages:
+    - { id: triage, kind: agent, profile: no-such-profile }
+    - id: implement
+      kind: agent
+      gates: [lint, no_such_gate]
+      on_gate_fail: { feedback_to: implementt }
+    - { id: implement, kind: agent }
+    - { id: review, kind: approval, policy: three }
+  gates:
+    ai_review: { kind: llm_judge, rubric: rubrics/missing.md, enforcement: advisory }
+  approvals:
+    one: { approvers: { resolver: codeowners }, count: 1, binds_to: patch }

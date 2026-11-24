@@ -1,0 +1,30 @@
+{
+  "ok": false,
+  "root": "no-factory-dir",
+  "files": [],
+  "problems": [
+    {
+      "severity": "error",
+      "code": "no-factory-dir",
+      "message": "no .factory directory found in no-factory-dir",
+      "file": "no-factory-dir",
+      "line": null,
+      "column": null
+    }
+  ],
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "files": 0
+  },
+  "seams": {
+    "schemas": {
+      "name": "stub",
+      "stub": true
+    },
+    "cel": {
+      "name": "stub",
+      "stub": true
+    }
+  }
+}

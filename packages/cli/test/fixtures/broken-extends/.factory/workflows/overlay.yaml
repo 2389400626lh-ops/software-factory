@@ -1,0 +1,11 @@
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: overlay, version: 1 }
+extends: base@2
+spec:
+  gates:
+    visual: { name: chromatic }
+  stages:
+    - { id: implement, gates: { add: [tests, visual], remove: [lint] } }
+    - { id: extra }
+    - { id: more, kind: agent, gates: [missing] }

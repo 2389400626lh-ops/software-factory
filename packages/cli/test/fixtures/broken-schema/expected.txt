@@ -1,0 +1,16 @@
+.factory/gates/dup-a.yaml:3:19  warning  metadata.name "same" doesn't match the file name "dup-a"  [name-filename-mismatch]
+.factory/gates/dup-b.yaml:3:19  error  Gate "same" is already defined in .factory/gates/dup-a.yaml  [duplicate-name]
+.factory/gates/dup-b.yaml:3:19  warning  metadata.name "same" doesn't match the file name "dup-b"  [name-filename-mismatch]
+.factory/gates/no-kind.yaml:1:1  error  missing required property "kind" (expected Gate)  [schema]
+.factory/gates/no-metadata.yaml:1:1  error  missing required property "metadata"  [schema]
+.factory/gates/wrong-dir.yaml:2:7  error  kind Runner doesn't belong here; files in this location must be kind Gate  [kind-mismatch]
+.factory/gates/wrong-version.yaml:1:13  error  must be "factory/v1beta1"  [schema]
+.factory/notes/ignored.yaml  warning  YAML file is not in a directory `factory validate` reads (workflows, gates, approvals, profiles, runners), so it was skipped  [unrecognized-file]
+.factory/profiles/unknown-kind.yaml:2:7  error  unknown kind "Profile"; expected one of: Factory, WorkflowTemplate, Gate, ApprovalPolicy, TaskProfile, Runner  [unknown-kind]
+.factory/workflows/bad-stages.yaml:6:24  error  must be one of: agent, gate, approval, effect, verify_live, spawn, wait, fanout, loop  [schema]
+.factory/workflows/bad-stages.yaml:7:7  error  "id" must be a non-empty string  [schema]
+.factory/workflows/bad-stages.yaml:8:7  error  must be a mapping  [schema]
+.factory/workflows/list-doc.yaml:1:1  error  the document must be a mapping  [schema]
+
+factory validate: failed. 10 errors, 3 warnings in 10 files.
+note: schema validation is a minimal structural check; CEL expressions are not type-checked yet.
