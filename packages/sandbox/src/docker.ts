@@ -4,7 +4,10 @@ import { capture } from "./transport.ts";
 
 export const dockerCapabilities = Object.freeze({ ...noCapabilities, egressControl: true });
 
-export function createDockerProvider(options: { image: string }): SandboxProvider {
+export function createDockerProvider(options: {
+  image: string;
+  containerNamePrefix?: string;
+}): SandboxProvider {
   const docker = (args: readonly string[]) => ({ command: "docker", args });
 
   return referenceProvider({
@@ -20,7 +23,7 @@ export function createDockerProvider(options: { image: string }): SandboxProvide
       const image = spec.image ?? options.image;
       if (!image || image.startsWith("-"))
         throw new SandboxError("invalid", "Invalid image reference");
-      const name = `sf-p0-06-${id}`;
+      const name = `${options.containerNamePrefix ?? "sf-p0-06"}-${id}`;
       const root = `/tmp/${name}`;
       const args = ["run", "--detach", "--init", "--name", name, "--entrypoint", "sleep"];
       if (spec.network?.mode === "deny-all") args.push("--network", "none");

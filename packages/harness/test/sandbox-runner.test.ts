@@ -1,0 +1,37 @@
+import { createLocalProvider } from "@agentrail/sandbox/local";
+import { expect, it } from "vitest";
+import { sandboxProcessRunner } from "../src/sandbox-runner.ts";
+
+it("uses sandbox-relative cwd, closed stdin and the complete spawn environment", async () => {
+  const sandbox = await createLocalProvider().create({
+    ttlMs: 10_000,
+    env: { BOX_ONLY: "from provisioning" },
+  });
+  try {
+    await sandbox.files.write("work dir/marker", Buffer.from("workspace\n"));
+    const spawned = await sandboxProcessRunner(sandbox).spawn({
+      command: "python3",
+      args: [
+        "-c",
+        "import os, sys; print(os.getenv('BOX_ONLY'), os.getenv('HOME'), os.getenv('PROBE')); print(open('marker').read() + sys.stdin.read())",
+      ],
+      cwd: "work dir",
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", PROBE: "from spawn" },
+      stdin: "prompt ☃",
+    });
+    if (!spawned.ok) throw new Error(spawned.error.message);
+    const { stdout, stderr, exit } = spawned.process;
+    async function read(stream: AsyncIterable<Uint8Array>) {
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of stream) chunks.push(chunk);
+      return Buffer.concat(chunks).toString("utf8");
+    }
+    expect(await Promise.all([read(stdout), read(stderr), exit])).toEqual([
+      "None None from spawn\nworkspace\nprompt ☃\n",
+      "",
+      { code: 0, signal: null },
+    ]);
+  } finally {
+    await sandbox.destroy();
+  }
+});

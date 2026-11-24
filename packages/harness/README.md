@@ -6,7 +6,7 @@ The harness driver contract (architecture plan §5.4, [ADR-0001](../../docs/deci
 - **`src/capabilities.ts`**: the capability matrix, adapted from T3 Code's provider capabilities.
 - **`src/events.ts`**: normalized events and their ordering rules.
 - **`src/permission.ts`**: the never-block permission policy.
-- **`src/process.ts`**: the `ProcessRunner` seam a sandbox implements. `src/local-runner.ts` is a reference runner for tests.
+- **`src/process.ts`** defines `ProcessRunner`. Pass `sandboxProcessRunner(sandbox)` as the exec driver's runner to execute in an allocated sandbox. Give the driver a workspace-relative cwd and the complete child environment. `src/local-runner.ts` provides a direct subprocess runner for tests.
 - **`src/turn.ts`**: the turn tracker every exec driver shares. It handles terminal, interrupt, crash, stall, malformed output and policy stops.
 - **`src/mappers/`**: Claude Code `stream-json` and Codex `exec --json` mappers.
 - **`src/protocols.ts`**, **`src/exec-driver.ts`**: the thin exec driver, with the argv and env it builds for each harness.

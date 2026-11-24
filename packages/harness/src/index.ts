@@ -69,6 +69,7 @@ export {
   claudeCodeProtocol,
   codexProtocol,
 } from "./protocols.ts";
+export { sandboxProcessRunner } from "./sandbox-runner.ts";
 export type {
   LineOutcome,
   MappedRecord,

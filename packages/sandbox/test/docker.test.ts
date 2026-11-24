@@ -12,7 +12,8 @@ async function drain(stream: AsyncIterable<Uint8Array>) {
 sandboxConformance(
   { describe, it },
   "Docker",
-  () => createDockerProvider({ image: "sf-p0-06-reference:local" }),
+  () =>
+    createDockerProvider({ image: "sf-p0-17-reference:local", containerNamePrefix: "sf-p0-17" }),
   {
     ...(process.env.SANDBOX_REFERENCE_TESTS === "1" ? {} : { skip: "run fixtures/check.sh" }),
     capabilities: dockerCapabilities,
@@ -29,7 +30,7 @@ import errno, socket
 with socket.socket() as client:
     client.settimeout(2)
     try:
-        client.connect(("192.0.2.1", 57023))
+        client.connect(("192.0.2.1", 57123))
     except OSError as error:
         assert error.errno == errno.ENETUNREACH
     else:

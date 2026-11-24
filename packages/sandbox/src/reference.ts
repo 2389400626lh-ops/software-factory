@@ -99,17 +99,21 @@ function manage(ref: SandboxRef, spec: SandboxSpec, backend: Backend, remove: ()
     }
     if (options.timeoutMs !== undefined) duration(options.timeoutMs, "timeoutMs");
     validateEnv(options.env ?? {});
+    const stdin = options.stdin === undefined ? Buffer.alloc(0) : Buffer.from(options.stdin);
+    const replaceEnv = options.envMode === "replace";
     const invocation = backend.invoke([
       "python3",
       "-c",
       supervisor,
       backend.root,
       workspacePath(options.cwd ?? "."),
-      JSON.stringify({ ...spec.env, ...options.env }),
+      JSON.stringify(replaceEnv ? (options.env ?? {}) : { ...spec.env, ...options.env }),
+      replaceEnv ? "replace" : "merge",
       options.timeoutMs === undefined ? "" : String(options.timeoutMs / 1000),
+      String(stdin.length),
       ...argv,
     ]);
-    const process = supervised(invocation, options.timeoutMs);
+    const process = supervised(invocation, stdin, options.timeoutMs);
     live.add(process);
     void process.exit.then(() => live.delete(process));
     return process;
@@ -131,7 +135,7 @@ function manage(ref: SandboxRef, spec: SandboxSpec, backend: Backend, remove: ()
   async function stop() {
     if (destroyed || ref.state === "stopped") return;
     stopping ??= (async () => {
-      const results = await Promise.allSettled(Array.from(live, (proc) => proc.kill()));
+      const results = await Promise.allSettled(Array.from(live, (proc) => proc.kill("SIGKILL")));
       if (backend.stop) {
         await backend.stop();
       } else if (results.some((result) => result.status === "rejected")) {

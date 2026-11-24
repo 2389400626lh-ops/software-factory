@@ -1,7 +1,12 @@
 import { spawn } from "node:child_process";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { type ProcessExit, SandboxError, type SandboxProcess } from "./index.ts";
+import {
+  type ProcessExit,
+  SandboxError,
+  type SandboxProcess,
+  type SandboxSignal,
+} from "./index.ts";
 
 export type Invocation = {
   command: string;
@@ -26,38 +31,47 @@ function launch({ command, args, env = hostEnv }: Invocation) {
   return { child, exited };
 }
 
-export function supervised(invocation: Invocation, timeoutMs?: number): SandboxProcess {
+// After the input frame, transport stdin carries signal requests until exit.
+const signalByte = { SIGINT: "I", SIGTERM: "T", SIGKILL: "K" } as const;
+
+export function supervised(
+  invocation: Invocation,
+  stdin: Uint8Array,
+  timeoutMs?: number,
+): SandboxProcess {
   const { child, exited } = launch(invocation);
-  let requested: "timeout" | "killed" | undefined;
+  if (stdin.length) child.stdin.write(stdin);
+  const sent = new Set<SandboxSignal>();
+  let timedOut = false;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
   let finished = false;
 
-  function cancel(reason: "timeout" | "killed") {
-    if (finished || requested) return;
-    requested = reason;
-    // Discard buffered output only when the caller has no active reader.
-    // This keeps cancellation live if a pipe has filled before kill().
+  function send(byte: string, force: boolean) {
+    // Keep cancellation live if a caller never started reading a full pipe.
     if (child.stdout.readableFlowing === null) child.stdout.resume();
     if (child.stderr.readableFlowing === null) child.stderr.resume();
-    child.stdin.end();
-    // If transport cannot deliver EOF, bound the local wait. The remote
-    // supervisor also watches for session disconnect and enforces the deadline.
-    watchdog = setTimeout(() => child.kill("SIGKILL"), 5_000);
-    watchdog.unref();
+    child.stdin.write(byte);
+    if (force && watchdog === undefined) {
+      watchdog = setTimeout(() => child.kill("SIGKILL"), 5_000);
+      watchdog.unref();
+    }
   }
   const timer =
-    timeoutMs === undefined ? undefined : setTimeout(() => cancel("timeout"), timeoutMs);
+    timeoutMs === undefined
+      ? undefined
+      : setTimeout(() => {
+          if (finished) return;
+          timedOut = true;
+          send("X", true);
+        }, timeoutMs);
   timer?.unref();
   const exit = exited.then((code): ProcessExit => {
     finished = true;
     clearTimeout(timer);
     clearTimeout(watchdog);
     if (code === null) return { code: null, reason: "error" };
-    if (code === 253 && requested) return { code: null, reason: requested };
-    // 252 is the supervisor's own deadline. It takes precedence over transport latency.
-    if (code === 252 && timeoutMs !== undefined && requested === "timeout") {
-      return { code: null, reason: "timeout" };
-    }
+    if (code === 252 && timedOut) return { code: null, reason: "timeout" };
+    if (code === 253 && sent.size) return { code: null, reason: "killed" };
     return { code, reason: "exit" };
   });
 
@@ -65,8 +79,11 @@ export function supervised(invocation: Invocation, timeoutMs?: number): SandboxP
     stdout: child.stdout,
     stderr: child.stderr,
     exit,
-    async kill() {
-      cancel("killed");
+    async kill(signal = "SIGTERM") {
+      if (!finished && !sent.has(signal)) {
+        sent.add(signal);
+        send(signalByte[signal], signal === "SIGKILL");
+      }
       if ((await exit).reason === "error") {
         throw new SandboxError("unavailable", "Could not confirm sandbox command termination");
       }

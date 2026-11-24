@@ -3,10 +3,7 @@
  * process with a given argv, env and cwd, read its output as it streams, learn
  * how it exited, and signal it.
  *
- * P0-06 (`packages/sandbox`) builds the `Sandbox` interface in parallel. A
- * sandbox satisfies this seam with a thin wrapper around its own exec call, so
- * this package never depends on `packages/sandbox` and the two can be joined
- * after merge without changing either contract.
+ * `sandboxProcessRunner` forwards these operations to an allocated Sandbox.
  */
 
 export type ProcessSignal = "SIGINT" | "SIGTERM" | "SIGKILL";
@@ -15,7 +12,7 @@ export interface SpawnSpec {
   /** Executable path or name, resolved inside the sandbox. */
   readonly command: string;
   readonly args: readonly string[];
-  /** Working directory inside the sandbox. */
+  /** Working directory inside the sandbox. Workspace-relative for sandboxProcessRunner. */
   readonly cwd: string;
   /**
    * The complete environment of the child. Nothing is inherited from the
@@ -30,7 +27,7 @@ export interface SpawnSpec {
 export interface ProcessExit {
   /** Exit code, or null when the process ended by signal. */
   readonly code: number | null;
-  /** Signal name (`SIGTERM`, …) when the process ended by signal. */
+  /** Signal name (`SIGTERM`, …) if reported by the runner. */
   readonly signal: string | null;
 }
 
