@@ -1,6 +1,6 @@
 # Phase 0 build plan: contracts, core skeleton and spikes
 
-**Status:** in progress · **Date:** 2026-11-22 · **Owner:** the lead agent (Claude Opus 5.5), reviewing and integrating all work
+**Status:** complete, pending the v1beta1 freeze (see the [Phase 0 report](report.md)) · **Date:** 2026-11-22, closed 2026-11-24 · **Owner:** the lead agent (Claude Opus 5.5), reviewing and integrating all work
 
 Phase 0 comes from [architecture-plan.md §9](../architecture-plan.md#phase-0-contracts-and-spikes-23-weeks). It produces three things:
 - **the contracts** everything else builds on

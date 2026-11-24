@@ -1,6 +1,16 @@
 # Software factory: architecture and build plan
 
-**Status:** proposal for review · **Date:** 2026-11-21
+**Status:** proposal for review · **Date:** 2026-11-21 · **Revision 3:** 2026-11-24, after Phase 0
+
+**Revision 3** records what Phase 0 decided and corrected. The decisions live in [`docs/decisions/`](decisions/) and the summary in the [Phase 0 report](phase-0/report.md). Where an older sketch below disagrees, these win:
+
+- **Harness (§5.4):** a thin exec driver for Claude Code and Codex in Phase 1 (ADR-0001); Rivet deferred. Isolation takes a run-owned config dir, strict MCP config and a throwaway `HOME` together, because no single flag isolates Claude Code (ADR-0002). Both are provisional until the Phase 1 live checks.
+- **Credentials (§5.6):** the broker is ours; agentgateway's token service is enterprise-only (ADR-0006). Revocation is immediate where an upstream validates tokens online, otherwise bounded by a capped token lifetime. `run.start` carries the required scopes per upstream. Model output with no usage report is charged at the reserved worst case.
+- **Resources (§5.7):** the git catalog is the default backend; self-hosted ARR is optional (ADR-0003).
+- **Networking (§5.9):** plain HTTP inside the tailnet, since WireGuard already encrypts and authenticates; Headscale needs tags from the pre-auth key and at least one relay (ADR-0005).
+- **Stack (§5.11):** see the updated Runtime and Policy rows.
+- **CEL is strict, so the YAML sketches follow it:** no mixing of int and double (`1.0 + params.min_effect`, `/ 2.0`); `loop` is a reserved word, so a loop stage is read by its stage id (`search.best`); strings compare alphabetically, so name the levels (`confidence in ['medium', 'high']`). Artifacts that expressions read declare a `schema`, and the work item's risk field is `work.riskTier`.
+
 
 **Revision 2** adds:
 
@@ -1254,12 +1264,12 @@ triage ✓ ─ plan (skipped: low) ─ implement ✓ (2 attempts) ─ verify ✓
 | Layer | Choice |
 |---|---|
 | Language | TypeScript for the coordinator, worker, CLI, UI and SDK. One small Go binary, `factory-net`, for everything on the network path: the `tsnet` sidecar, the egress proxy and the git proxy. The egress proxy can build on Stripe's [smokescreen](https://github.com/stripe/smokescreen), an egress proxy written in Go. We write no Rust ourselves; it arrives only in components we adopt (agentgateway, and Rivet's in-box agent if it wins the spike). If we have to write our own in-box driver, it is Go as well. Effect is confined to the vendored T3 packages. |
-| Runtime | Bun runs the TypeScript and compiles it into a single-file binary for macOS, Linux and Windows. Claude Code ships the same way ([Bun](https://bun.sh/blog/bun-joins-anthropic)). Code stays runtime-neutral (Hono for HTTP, an adapter for SQLite), and CI also runs on Node LTS, so we keep a way out. |
+| Runtime | Bun runs the TypeScript and compiles it into a single-file binary for macOS, Linux and Windows. Claude Code ships the same way ([Bun](https://bun.sh/blog/bun-joins-anthropic)). Code stays runtime-neutral (Hono for HTTP, an adapter for SQLite), and CI also runs on Node LTS, so we keep a way out. **Phase 0 (ADR-0007):** release builds need Bun ≥ 1.4.5; Node 24 is the fallback; tests run under Vitest on Node and under `bun test`; TypeScript 7 with erasable syntax only. |
 | Contracts | JSON Schema is the source of truth for config, events and the worker protocol. TypeScript types are generated from it, plus Go types for `factory-net`. A worker in another language could therefore be written later without changing the coordinator. |
 | Storage | SQLite locally (`bun:sqlite`, or `node:sqlite` on Node) and Postgres hosted, through a query builder that supports both dialects (e.g. Kysely). CI runs the full suite on both. PGlite is worth evaluating if dialect drift bites. |
 | UI | React and Vite, adapting T3 Code's components (§7.2). Design system: [affectUI](https://www.affectui.com/design-system), with tokens as CSS variables in light and dark and components installed through the shadcn CLI. Pro components stay out of the public tree unless their license allows redistribution |
 | Blobs | Local filesystem or S3-compatible storage (S3, R2, MinIO), with an option to use the customer's own bucket |
-| Policy | CEL, embedded. CEL's reference implementation is in Go, so we pick a TypeScript implementation that passes the official conformance suite in CI ([@bufbuild/cel](https://github.com/bufbuild/cel-es) is a candidate), with cel-go compiled to Wasm as the fallback. Rego through `conftest` |
+| Policy | CEL, embedded. **Phase 0 (ADR-0008): cel-go compiled to Wasm** behind a typed TS wrapper. It passed 96.6% of the official conformance cases and is the only option with real static type checking; the best TypeScript library passed 66.9% and has no checker. `factory validate` builds each expression's environment from the schemas. Rego through `conftest` |
 | MCP | Official MCP SDK auth providers; agentgateway; our broker |
 | Identity | Hosted: OIDC/SAML through an SSO vendor. Peers: tailnet `WhoIs` plus factory device keys. Solo: local owner |
 | Observability | OpenTelemetry spans per run, stage and tool call (GenAI conventions). Optional export to Langfuse |
