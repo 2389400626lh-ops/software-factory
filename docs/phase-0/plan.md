@@ -82,7 +82,7 @@ Phase 1 then builds on all three.
 
 Gaps found while merging, to close before or early in Phase 1:
 
-- **Harness ↔ sandbox seam.** P0-03's `ProcessRunner` writes the prompt to **stdin** and interrupts with **SIGINT → SIGTERM → SIGKILL**. P0-06's `Sandbox.exec` has no stdin and a single `kill()`. Add `stdin` to `ExecOptions` and a signal to `kill()` (and to the conformance kit), then write `sandboxProcessRunner(sandbox)`.
+- ~~**Harness ↔ sandbox seam.**~~ Closed by P0-17. P0-03's `ProcessRunner` writes the prompt to **stdin** and interrupts with **SIGINT → SIGTERM → SIGKILL**. P0-06's `Sandbox.exec` has no stdin and a single `kill()`. Add `stdin` to `ExecOptions` and a signal to `kill()` (and to the conformance kit), then write `sandboxProcessRunner(sandbox)`.
 - **Projections** in P0-02 are one JSON blob per projection, rewritten on every event, and replay loads the whole history. Move to per-entity rows and paginated replay.
 - **Run events** in P0-12 carry the accepted command as their payload; map them onto P0-01's named event catalog. A rejected command currently returns an empty success.
 - **Approval carry-over.** The UI's model carries an approval across a rebase when the patch-id matches; the server-side state machine also requires a clean rebase. The server's rule wins; align the UI.
@@ -142,6 +142,7 @@ Each task uses its own port range and container prefix, so parallel tasks can't 
 | P0-12 | `sf-p0-12-*` | 59200–59249 |
 | P0-13 | `sf-p0-13-*` | 59250–59299 |
 | P0-16 | `sf-p0-16-*` | 59300–59399 |
+| P0-17 | `sf-p0-17-*` | 57100–57199 (sshd on 57122) |
 
 ## Review and integration
 

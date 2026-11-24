@@ -74,6 +74,9 @@
     "packages/harness": {
       "name": "@agentrail/harness",
       "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/sandbox": "workspace:*",
+      },
       "devDependencies": {
         "fast-check": "^4.3.0",
       },
