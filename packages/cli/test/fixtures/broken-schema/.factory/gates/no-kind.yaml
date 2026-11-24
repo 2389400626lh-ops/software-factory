@@ -1,0 +1,3 @@
+apiVersion: factory/v1beta1
+metadata: { name: no-kind }
+spec: {}

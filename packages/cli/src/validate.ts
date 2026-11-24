@@ -1,0 +1,111 @@
+import { checkCel } from "./checks/cel.ts";
+import { resolveExtends } from "./checks/extends.ts";
+import { checkNames } from "./checks/names.ts";
+import { checkReferences } from "./checks/references.ts";
+import { checkSchema } from "./checks/schema.ts";
+import { checkStageIds } from "./checks/stages.ts";
+import { finalizeProblems, type Problem } from "./problems.ts";
+import { Reporter } from "./report.ts";
+import type { Seams } from "./seams.ts";
+import { isRec } from "./util.ts";
+import { type DocEntry, FACTORY_FILE, findFactoryDir, loadWorkspace } from "./workspace.ts";
+
+export interface ValidationReport {
+  ok: boolean;
+  /** The `.factory` directory that was checked, or the path given when none was found. */
+  root: string;
+  files: string[];
+  problems: Problem[];
+  summary: { errors: number; warnings: number; files: number };
+  seams: { schemas: { name: string; stub: boolean }; cel: { name: string; stub: boolean } };
+}
+
+export interface ValidateOptions {
+  /** The directory argument as given, or undefined to search upward from `cwd`. */
+  dir: string | undefined;
+  cwd: string;
+  seams: Seams;
+}
+
+function describeSeams(seams: Seams): ValidationReport["seams"] {
+  return {
+    schemas: { name: seams.schemas.name, stub: seams.schemas.stub },
+    cel: { name: seams.cel.name, stub: seams.cel.stub },
+  };
+}
+
+export function validateFactory(options: ValidateOptions): ValidationReport {
+  const { seams } = options;
+  const found = findFactoryDir(options.dir, options.cwd);
+  if (!found.ok) {
+    const problem: Problem = {
+      severity: "error",
+      code: "no-factory-dir",
+      message: found.error,
+      file: options.dir ?? ".",
+      line: null,
+      column: null,
+    };
+    return {
+      ok: false,
+      root: options.dir ?? ".",
+      files: [],
+      problems: [problem],
+      summary: { errors: 1, warnings: 0, files: 0 },
+      seams: describeSeams(seams),
+    };
+  }
+
+  const ws = loadWorkspace(found.root);
+  const problems: Problem[] = [...ws.problems];
+  const reporters = new Map<DocEntry, Reporter>();
+  for (const e of ws.entries) reporters.set(e, new Reporter(problems));
+
+  if (!ws.entries.some((e) => e.dirKind === "Factory")) {
+    problems.push({
+      severity: "error",
+      code: "missing-factory-yaml",
+      message: `${ws.rootDisplay}/${FACTORY_FILE} not found`,
+      file: `${ws.rootDisplay}/${FACTORY_FILE}`,
+      line: null,
+      column: null,
+    });
+  }
+
+  // 1. Each file against its schema.
+  const kinds = new Map<DocEntry, ReturnType<typeof checkSchema>>();
+  for (const e of ws.entries) {
+    kinds.set(e, checkSchema(e, seams.schemas, reporters.get(e) as Reporter));
+  }
+
+  // Only well-formed documents go on to the semantic checks.
+  const usable = (e: DocEntry) => kinds.get(e) !== undefined && isRec(e.data);
+  const usableEntries = new Set(ws.entries.filter(usable));
+  const scoped: typeof ws = { ...ws, entries: ws.entries.filter((e) => usableEntries.has(e)) };
+
+  // 2. Names, `extends:` chains and overlays.
+  checkNames(scoped, reporters);
+  const effective = resolveExtends(scoped, reporters);
+
+  // 3. Per-document checks.
+  for (const e of scoped.entries) {
+    const kind = kinds.get(e);
+    if (kind === undefined) continue;
+    const r = reporters.get(e) as Reporter;
+    if (kind === "WorkflowTemplate") checkStageIds(e, r);
+    checkReferences(scoped, e, kind, effective.get(e), r);
+    checkCel(e, kind, seams.cel, r);
+  }
+
+  const final = finalizeProblems(problems);
+  const errors = final.filter((p) => p.severity === "error").length;
+  const warnings = final.length - errors;
+  return {
+    ok: errors === 0,
+    root: ws.rootDisplay,
+    files: ws.entries.map((e) => e.file).sort(),
+    problems: final,
+    summary: { errors, warnings, files: ws.entries.length },
+    seams: describeSeams(seams),
+  };
+}

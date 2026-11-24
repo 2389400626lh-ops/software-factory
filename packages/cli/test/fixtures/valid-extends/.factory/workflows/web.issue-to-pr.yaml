@@ -1,0 +1,13 @@
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: web.issue-to-pr, version: 3 }
+extends: dev.issue-to-pr@7
+spec:
+  gates:
+    tests: { run: "pnpm test --run" }
+    visual: { kind: external_check, name: chromatic, enforcement: soft_mandatory }
+  stages:
+    - { id: implement, gates: { add: [visual], remove: [ai_review] } }
+    - { id: smoke, kind: gate, gates: [visual] }
+  approvals:
+    one: { timeout: { expire_after: 3d } }

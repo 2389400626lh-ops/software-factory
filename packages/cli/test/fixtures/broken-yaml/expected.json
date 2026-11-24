@@ -1,0 +1,59 @@
+{
+  "ok": false,
+  "root": ".factory",
+  "files": [
+    ".factory/factory.yaml",
+    ".factory/gates/dup-key.yaml",
+    ".factory/gates/multi.yaml",
+    ".factory/gates/tab.yaml"
+  ],
+  "problems": [
+    {
+      "severity": "error",
+      "code": "yaml-syntax",
+      "message": "Flow sequence in block collection must be sufficiently indented and end with a ]",
+      "file": ".factory/factory.yaml",
+      "line": 6,
+      "column": 1
+    },
+    {
+      "severity": "error",
+      "code": "duplicate-key",
+      "message": "Map keys must be unique",
+      "file": ".factory/gates/dup-key.yaml",
+      "line": 7,
+      "column": 3
+    },
+    {
+      "severity": "error",
+      "code": "yaml-syntax",
+      "message": "a file must hold exactly one YAML document (remove the `---` separator)",
+      "file": ".factory/gates/multi.yaml",
+      "line": 5,
+      "column": 1
+    },
+    {
+      "severity": "error",
+      "code": "yaml-syntax",
+      "message": "Tabs are not allowed as indentation",
+      "file": ".factory/gates/tab.yaml",
+      "line": 4,
+      "column": 1
+    }
+  ],
+  "summary": {
+    "errors": 4,
+    "warnings": 0,
+    "files": 4
+  },
+  "seams": {
+    "schemas": {
+      "name": "stub",
+      "stub": true
+    },
+    "cel": {
+      "name": "stub",
+      "stub": true
+    }
+  }
+}

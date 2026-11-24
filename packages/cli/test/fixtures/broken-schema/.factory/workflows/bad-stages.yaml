@@ -1,0 +1,8 @@
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: bad-stages, version: 1 }
+spec:
+  stages:
+    - { id: one, kind: teleport }
+    - { kind: agent }
+    - just-a-string

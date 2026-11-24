@@ -1,0 +1,7 @@
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: dup-key }
+spec:
+  kind: command
+  run: "true"
+  run: "false"

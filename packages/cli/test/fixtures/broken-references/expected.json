@@ -1,0 +1,120 @@
+{
+  "ok": false,
+  "root": ".factory",
+  "files": [
+    ".factory/factory.yaml",
+    ".factory/gates/lint.yaml",
+    ".factory/gates/protected_paths.yaml",
+    ".factory/profiles/bugfix-small.yaml",
+    ".factory/profiles/triage.yaml",
+    ".factory/runners/default.yaml",
+    ".factory/workflows/dev.issue-to-pr.yaml"
+  ],
+  "problems": [
+    {
+      "severity": "warning",
+      "code": "cel-not-type-checked",
+      "message": "CEL expression \"work.labels.exists(l, l == 'factory')\" not type-checked yet",
+      "file": ".factory/factory.yaml",
+      "line": 7,
+      "column": 15,
+      "pointer": "/spec/intake/0/when"
+    },
+    {
+      "severity": "warning",
+      "code": "cel-not-type-checked",
+      "message": "CEL expression \"change.paths.all(p, !p.startsWith('.factory/'))\" not type-checked yet",
+      "file": ".factory/gates/protected_paths.yaml",
+      "line": 6,
+      "column": 15,
+      "pointer": "/spec/expression"
+    },
+    {
+      "severity": "error",
+      "code": "unknown-runner",
+      "message": "unknown runner \"nonexistent-runner\": no file in .factory/runners/ has that metadata.name",
+      "file": ".factory/workflows/dev.issue-to-pr.yaml",
+      "line": 5,
+      "column": 23,
+      "pointer": "/spec/defaults/runner"
+    },
+    {
+      "severity": "error",
+      "code": "unknown-profile",
+      "message": "unknown task profile \"no-such-profile\": no file in .factory/profiles/ has that metadata.name",
+      "file": ".factory/workflows/dev.issue-to-pr.yaml",
+      "line": 9,
+      "column": 43,
+      "pointer": "/spec/stages/0/profile"
+    },
+    {
+      "severity": "error",
+      "code": "unknown-gate",
+      "message": "unknown gate \"no_such_gate\": not defined in this workflow's `gates` or in .factory/gates/",
+      "file": ".factory/workflows/dev.issue-to-pr.yaml",
+      "line": 12,
+      "column": 21,
+      "pointer": "/spec/stages/1/gates/1"
+    },
+    {
+      "severity": "error",
+      "code": "unknown-stage",
+      "message": "unknown stage \"implementt\": no stage in this workflow has that id",
+      "file": ".factory/workflows/dev.issue-to-pr.yaml",
+      "line": 13,
+      "column": 36,
+      "pointer": "/spec/stages/1/on_gate_fail/feedback_to"
+    },
+    {
+      "severity": "error",
+      "code": "duplicate-stage-id",
+      "message": "stage id \"implement\" is used more than once (first at spec.stages[1])",
+      "file": ".factory/workflows/dev.issue-to-pr.yaml",
+      "line": 14,
+      "column": 13,
+      "pointer": "/spec/stages/2/id"
+    },
+    {
+      "severity": "error",
+      "code": "unknown-approval",
+      "message": "unknown approval policy \"three\": not defined in this workflow's `approvals` or in .factory/approvals/",
+      "file": ".factory/workflows/dev.issue-to-pr.yaml",
+      "line": 15,
+      "column": 45,
+      "pointer": "/spec/stages/3/policy"
+    },
+    {
+      "severity": "error",
+      "code": "missing-rubric",
+      "message": "rubric file rubrics/missing.md not found under .factory/",
+      "file": ".factory/workflows/dev.issue-to-pr.yaml",
+      "line": 17,
+      "column": 43,
+      "pointer": "/spec/gates/ai_review/rubric"
+    },
+    {
+      "severity": "warning",
+      "code": "unknown-artifact",
+      "message": "\"patch\" isn't declared under `spec.artifacts`",
+      "file": ".factory/workflows/dev.issue-to-pr.yaml",
+      "line": 19,
+      "column": 69,
+      "pointer": "/spec/approvals/one/binds_to"
+    }
+  ],
+  "summary": {
+    "errors": 7,
+    "warnings": 3,
+    "files": 7
+  },
+  "seams": {
+    "schemas": {
+      "name": "stub",
+      "stub": true
+    },
+    "cel": {
+      "name": "stub",
+      "stub": true
+    }
+  }
+}

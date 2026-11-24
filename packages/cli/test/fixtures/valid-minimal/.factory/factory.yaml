@@ -1,0 +1,10 @@
+apiVersion: factory/v1beta1
+kind: Factory
+metadata: { name: demo }
+spec:
+  intake:
+    - {
+        when: "work.labels.exists(l, l == 'factory')",
+        workflow: dev.issue-to-pr,
+        profile: bugfix-small,
+      }

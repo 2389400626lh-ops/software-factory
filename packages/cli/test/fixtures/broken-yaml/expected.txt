@@ -1,0 +1,7 @@
+.factory/factory.yaml:6:1  error  Flow sequence in block collection must be sufficiently indented and end with a ]  [yaml-syntax]
+.factory/gates/dup-key.yaml:7:3  error  Map keys must be unique  [duplicate-key]
+.factory/gates/multi.yaml:5:1  error  a file must hold exactly one YAML document (remove the `---` separator)  [yaml-syntax]
+.factory/gates/tab.yaml:4:1  error  Tabs are not allowed as indentation  [yaml-syntax]
+
+factory validate: failed. 4 errors, 0 warnings in 4 files.
+note: schema validation is a minimal structural check; CEL expressions are not type-checked yet.

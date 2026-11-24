@@ -1,0 +1,8 @@
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: base, version: 2 }
+spec:
+  gates:
+    tests: { kind: command, run: "true", enforcement: hard_mandatory }
+  stages:
+    - { id: implement, kind: agent, gates: [tests] }

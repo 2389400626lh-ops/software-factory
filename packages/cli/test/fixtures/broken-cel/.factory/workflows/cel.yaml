@@ -1,0 +1,12 @@
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: cel, version: 1 }
+spec:
+  risk:
+    classify:
+      - { when: "", tier: high }
+      - { when: true, tier: medium }
+      - { when: "change.lines_changed > 400", tier: low }
+  stages:
+    - { id: a, kind: agent, when: "   " }
+    - { id: b, kind: agent, profile: "{{ }}" }

@@ -1,0 +1,6 @@
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: multi }
+spec: { kind: command, run: "true" }
+---
+kind: Gate

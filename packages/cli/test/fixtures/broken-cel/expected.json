@@ -1,0 +1,70 @@
+{
+  "ok": false,
+  "root": ".factory",
+  "files": [
+    ".factory/factory.yaml",
+    ".factory/workflows/cel.yaml"
+  ],
+  "problems": [
+    {
+      "severity": "error",
+      "code": "cel-error",
+      "message": "CEL expression \"\": expression must be a non-empty string",
+      "file": ".factory/workflows/cel.yaml",
+      "line": 7,
+      "column": 17,
+      "pointer": "/spec/risk/classify/0/when"
+    },
+    {
+      "severity": "error",
+      "code": "cel-error",
+      "message": "this must be a CEL expression written as a string",
+      "file": ".factory/workflows/cel.yaml",
+      "line": 8,
+      "column": 17,
+      "pointer": "/spec/risk/classify/1/when"
+    },
+    {
+      "severity": "warning",
+      "code": "cel-not-type-checked",
+      "message": "CEL expression \"change.lines_changed > 400\" not type-checked yet",
+      "file": ".factory/workflows/cel.yaml",
+      "line": 9,
+      "column": 17,
+      "pointer": "/spec/risk/classify/2/when"
+    },
+    {
+      "severity": "error",
+      "code": "cel-error",
+      "message": "CEL expression \"   \": expression must be a non-empty string",
+      "file": ".factory/workflows/cel.yaml",
+      "line": 11,
+      "column": 35,
+      "pointer": "/spec/stages/0/when"
+    },
+    {
+      "severity": "error",
+      "code": "cel-error",
+      "message": "template expression \"\": expression must be a non-empty string",
+      "file": ".factory/workflows/cel.yaml",
+      "line": 12,
+      "column": 38,
+      "pointer": "/spec/stages/1/profile"
+    }
+  ],
+  "summary": {
+    "errors": 4,
+    "warnings": 1,
+    "files": 2
+  },
+  "seams": {
+    "schemas": {
+      "name": "stub",
+      "stub": true
+    },
+    "cel": {
+      "name": "stub",
+      "stub": true
+    }
+  }
+}
