@@ -17,3 +17,6 @@ reports/
 # The harness-isolation canary plants Claude Code config on purpose; many developers
 # ignore these files globally, so re-include them here.
 !spikes/harness-isolation/canary/**/.claude/settings.local.json
+
+# Phase 0 exit-check logs (bun run phase0:e2e)
+.phase0-e2e/

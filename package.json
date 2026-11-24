@@ -25,7 +25,8 @@
     "web:build": "cd apps/web && bunx vite build",
     "license:check": "bun scripts/ci/license-check.ts",
     "secrets:scan": "bash scripts/ci/secret-scan.sh",
-    "workflows:lint": "bash scripts/ci/workflows-lint.sh"
+    "workflows:lint": "bash scripts/ci/workflows-lint.sh",
+    "phase0:e2e": "bun scripts/phase0-e2e.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.8",
