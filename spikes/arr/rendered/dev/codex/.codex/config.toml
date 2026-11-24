@@ -1,0 +1,4 @@
+[mcp_servers.dev-gateway]
+type = "streamable-http"
+url = "https://gateway.example.invalid/mcp"
+env.OBSERVAL_AGENT_ID = "20d462ab-98a4-4f3f-b75c-3809cdb8742a"

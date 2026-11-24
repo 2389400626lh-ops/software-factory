@@ -1,0 +1,99 @@
+$ spikes/arr/run.sh <output>
+Docker Compose version v5.7.1
+ARR release v1.17.1 at d13691cead1bc6e0ca12e95161ce7f4bdcdaea34
+SHA-256 verified observal-server-v1.17.1.tar.gz e8628c1c4ca00177100f5bf8be4b515c4dc1f6ee53dabfcd107ceeb7522416d6
+SHA-256 verified observal-macos-arm64 c479e66a006df18e8731f3c8b475da59dd5c208dc140e6eba3a5112a2391f750
+$ docker compose pull
+$ docker compose up -d --pull never --wait --wait-timeout 120
+{"status": "ok", "postgres": "ok", "initialized": true, "clickhouse": "ok", "redis": "ok"}
+Stack ready in 16s (images already local, fresh volumes)
+$ docker compose config --images | sort -u | xargs docker image inspect
+clickhouse/clickhouse-server@sha256:2c870d77ea76e955fb1c8dad536ad40a1236b6093db0c4966e22d21d4428982b linux/arm64 864667610 bytes
+ghcr.io/agenticresourceregistry/observal-api@sha256:feddb15b7c8c52b157e5aa72e708395045fa4f3af774ae352e8f608661de2253 linux/arm64 1011494417 bytes
+ghcr.io/agenticresourceregistry/observal-web@sha256:ee0de5fc0ea8689f4a5a22e3ac6381041da9aa3c47dabdede2f347772220998a linux/arm64 68545529 bytes
+nginx@sha256:b50897d5c7b1aa08067c3d90c5e8b3e47ec4e3c91c91446f67820228f7b41e34 linux/arm64 68491256 bytes
+postgres@sha256:eece53c7c4410fb9c6556a19b8e0f2d61708a5893e2aa0a1e3c716661374ab18 linux/arm64 500483636 bytes
+redis@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483 linux/arm64 128218425 bytes
+observal 1.17.1
+$ docker stats --no-stream (Docker CLI memory, idle before fixtures)
+sf-p0-05-api 372.4MiB / 512MiB
+sf-p0-05-worker 262.6MiB / 512MiB
+sf-p0-05-lb 6.379MiB / 64MiB
+sf-p0-05-web 6.051MiB / 256MiB
+sf-p0-05-db 43.75MiB / 512MiB
+sf-p0-05-redis 11.64MiB / 256MiB
+sf-p0-05-clickhouse 602.1MiB / 2GiB
+POST /auth/token (super@demo.example) -> HTTP 200, expires_in=3600s
+PUT /admin/settings/discovery.delegation_enabled -> false
+PUT /admin/settings/usage_ping.enabled -> false
+POST /auth/token (reviewer@demo.example) -> HTTP 200, expires_in=3600s
+POST /auth/token (dev@example.invalid) -> HTTP 200, expires_in=3600s
+POST /auth/token (sre@example.invalid) -> HTTP 200, expires_in=3600s
+GET /auth/whoami with opaque fixture token -> HTTP 401
+POST /skills/submit -> HTTP 200 (spike-dev/dev-checklist@1.0.0)
+POST /reviews/1/submissions -> 201; POST /reviews/1/publish -> published
+POST /mcps/submit -> HTTP 200 (spike-dev/dev-gateway@1.0.0)
+POST /reviews/2/submissions -> 201; POST /reviews/2/publish -> published
+POST /prompts/submit -> HTTP 200 (spike-dev/dev-report@1.0.0)
+POST /reviews/3/submissions -> 201; POST /reviews/3/publish -> published
+POST /agents -> HTTP 200 (spike-dev/dev@1.0.0)
+POST /reviews/4/submissions -> 201; POST /reviews/4/publish -> published
+POST /skills/submit -> HTTP 200 (spike-sre/sre-checklist@1.0.0)
+POST /reviews/5/submissions -> 201; POST /reviews/5/publish -> published
+POST /mcps/submit -> HTTP 200 (spike-sre/sre-gateway@1.0.0)
+POST /reviews/6/submissions -> 201; POST /reviews/6/publish -> published
+POST /prompts/submit -> HTTP 200 (spike-sre/sre-report@1.0.0)
+POST /reviews/7/submissions -> 201; POST /reviews/7/publish -> published
+POST /agents -> HTTP 200 (spike-sre/sre@1.0.0)
+POST /reviews/8/submissions -> 201; POST /reviews/8/publish -> published
+spike-dev/dev: owner detail=200 lock=200; sre list excludes profile, detail=404 lock=404 install=404
+$ observal agent pull spike-dev/dev --harness claude-code --scope project --dir <output>/rendered/dev/claude-code --strict --no-prompt --output json --version 1.0.0
+{"agent": {"id": "20d462ab-98a4-4f3f-b75c-3809cdb8742a", "latest_version": "1.0.0", "local_name": "dev", "qualified_name": "spike-dev/dev", "resolved_from": "requested", "version": "1.0.0"}, "exit": 0, "lock_digest": "sha256:7520bbd37efbb99955a453b96f7729078234845ca8f49abf7e6d429348dc978e"}
+$ observal agent pull spike-dev/dev --harness codex --scope project --dir <output>/rendered/dev/codex --strict --no-prompt --output json --version 1.0.0
+{"agent": {"id": "20d462ab-98a4-4f3f-b75c-3809cdb8742a", "latest_version": "1.0.0", "local_name": "dev", "qualified_name": "spike-dev/dev", "resolved_from": "requested", "version": "1.0.0"}, "exit": 0, "lock_digest": "sha256:7520bbd37efbb99955a453b96f7729078234845ca8f49abf7e6d429348dc978e"}
+spike-sre/sre: owner detail=200 lock=200; dev list excludes profile, detail=404 lock=404 install=404
+$ observal agent pull spike-sre/sre --harness claude-code --scope project --dir <output>/rendered/sre/claude-code --strict --no-prompt --output json --version 1.0.0
+{"agent": {"id": "643f9afc-e084-41f8-b9fe-675ee7ba835b", "latest_version": "1.0.0", "local_name": "sre", "qualified_name": "spike-sre/sre", "resolved_from": "requested", "version": "1.0.0"}, "exit": 0, "lock_digest": "sha256:6ad83c48de6de29fd619a79f6b31939fb660f51c03103b65829d04c414531fcb"}
+$ observal agent pull spike-sre/sre --harness codex --scope project --dir <output>/rendered/sre/codex --strict --no-prompt --output json --version 1.0.0
+{"agent": {"id": "643f9afc-e084-41f8-b9fe-675ee7ba835b", "latest_version": "1.0.0", "local_name": "sre", "qualified_name": "spike-sre/sre", "resolved_from": "requested", "version": "1.0.0"}, "exit": 0, "lock_digest": "sha256:6ad83c48de6de29fd619a79f6b31939fb660f51c03103b65829d04c414531fcb"}
+Four strict pulls matched the server lock and component digests and rendered the pinned prompt and skill.
+$ observal agent pull spike-dev/dev --harness codex --scope project --dir <scratch>/tmpk2vm2r2o --strict --no-prompt --output json --version 1.0.0 --header X-Spike-Setting=test-token-header-fixture
+{"agent": {"id": "20d462ab-98a4-4f3f-b75c-3809cdb8742a", "latest_version": "1.0.0", "local_name": "dev", "qualified_name": "spike-dev/dev", "resolved_from": "requested", "version": "1.0.0"}, "exit": 0, "lock_digest": "sha256:7520bbd37efbb99955a453b96f7729078234845ca8f49abf7e6d429348dc978e"}
+Synthetic header override reached the rendered Codex config verbatim and was absent from JSON output.
+POST /agents/20d462ab-98a4-4f3f-b75c-3809cdb8742a/versions -> HTTP 200 (1.1.0)
+POST /reviews/9/submissions -> 201; POST /reviews/9/publish -> published
+$ observal agent pull spike-dev/dev --harness codex --scope project --dir <scratch>/locked --strict --no-prompt --output json
+{"agent": {"id": "20d462ab-98a4-4f3f-b75c-3809cdb8742a", "latest_version": "1.1.0", "local_name": "dev", "qualified_name": "spike-dev/dev", "resolved_from": "project-lock", "version": "1.0.0"}, "exit": 0, "lock_digest": "sha256:7520bbd37efbb99955a453b96f7729078234845ca8f49abf7e6d429348dc978e"}
+$ observal agent pull spike-dev/dev --harness codex --scope project --dir <scratch>/latest --strict --no-prompt --output json
+{"agent": {"id": "20d462ab-98a4-4f3f-b75c-3809cdb8742a", "latest_version": "1.1.0", "local_name": "dev", "qualified_name": "spike-dev/dev", "resolved_from": "latest", "version": "1.1.0"}, "exit": 0, "lock_digest": "sha256:c5e97862748c0317de5c8ca6380ab6dd92f91fa83bc5c395d532df69106a7818"}
+$ observal agent pull spike-dev/dev --harness codex --scope project --dir <scratch>/bad-lock --strict --no-prompt --output json
+exit=6 {"category": "conflict", "exit_code": 6, "message": "Agent spike-dev/dev 1.0.0 no longer matches the lock digest recorded in observal.lock.", "operation": "Pull agent", "remediation": "Ask the agent author or a reviewer to investigate before installing.", "resource": "<scratch>/bad-lock/observal.lock"}
+Altered local lock digest -> exit 6; staged files unchanged
+POST /agents/{dev-id}/install (4 clients, 8s, strict, codex, pinned 1.0.0)
+$ docker stats --no-stream (Docker CLI memory, concurrent renders)
+sf-p0-05-api 391.4MiB / 512MiB
+sf-p0-05-worker 263.9MiB / 512MiB
+sf-p0-05-lb 7.645MiB / 64MiB
+sf-p0-05-web 6.051MiB / 256MiB
+sf-p0-05-db 93.17MiB / 512MiB
+sf-p0-05-redis 12.07MiB / 256MiB
+sf-p0-05-clickhouse 736.4MiB / 2GiB
+590 successful strict renders
+POST /skills/72de7181-469f-4a1f-8a3e-b237ba5c20ff/versions -> HTTP 200 (1.1.0)
+POST /reviews/10/submissions -> 201; POST /reviews/10/publish -> published
+$ observal agent pull spike-dev/dev --harness codex --scope project --dir <scratch>/after-skill-release --strict --no-prompt --output json --version 1.0.0
+exit=6 {"category": "conflict", "exit_code": 6, "message": "Server component pin disagrees with the install lock.", "operation": "Pull agent", "remediation": "Update the server before installing this agent.", "resource": "component installation"}
+After skill 1.1.0 approval, the v1.17.1 CLI refused the still-pinned dev Agent 1.0.0 (exit 6).
+$ docker compose exec -T observal-db psql ... (append a marker to the pinned sre prompt)
+$ observal agent pull spike-sre/sre --harness codex --scope project --dir <scratch>/tamper --strict --no-prompt --output json --version 1.0.0
+exit=6 {"category": "conflict", "exit_code": 6, "http_status": 409, "message": "Strict install refused: prompt 'sre-report' 1.0.0 changed after it was locked. Install without strict mode to accept these with warnings, or ask the agent author to release a new version.", "operation": "Pull agent", "remediation": "Refresh the resource state and retry the operation.", "request_id": "c82150ce-baa5-457e-814c-0f5a0b4edfb2", "resource": "agent installation"}
+Stored prompt bytes changed -> exit 6; staging directory empty
+$ docker compose stop observal-clickhouse
+GET /health -> {"clickhouse": "unreachable", "initialized": true, "postgres": "ok", "redis": "ok", "status": "degraded"}
+$ observal agent pull spike-sre/sre --harness codex --scope project --dir <scratch>/no-ch --strict --no-prompt --output json --version 1.0.0
+{"agent": {"id": "643f9afc-e084-41f8-b9fe-675ee7ba835b", "latest_version": "1.0.0", "local_name": "sre", "qualified_name": "spike-sre/sre", "resolved_from": "requested", "version": "1.0.0"}, "exit": 0, "lock_digest": "sha256:6ad83c48de6de29fd619a79f6b31939fb660f51c03103b65829d04c414531fcb"}
+$ docker compose down --volumes
+$ docker compose up -d --pull never --wait observal-db observal-redis
+$ docker compose run --rm --no-deps --name sf-p0-05-no-ch-init observal-init
+Fresh initialization without ClickHouse -> exit 1 at ClickHouse migrations
+Compose teardown removed project containers, network and volumes. Images retained.

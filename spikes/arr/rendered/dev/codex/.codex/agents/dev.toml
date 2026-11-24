@@ -1,0 +1,3 @@
+name = "dev"
+description = "Review a proposed code change."
+developer_instructions = "Review a proposed code change. Record evidence in the task report.\n\n## MCP Servers\n\n- **dev-gateway**\n\n## Skills\n\n- **dev-checklist**\n\n## Prompts\n\n### dev-report\n\nList the behavior change and the tests that cover it.\n"

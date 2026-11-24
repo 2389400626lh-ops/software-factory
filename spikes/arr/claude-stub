@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Record only the local MCP commands expected for the synthetic profiles."""
+import json
+import os
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.1.286 (Claude Code stub)")
+    sys.exit(0)
+
+if len(args) not in (5, 8):
+    sys.exit("Unexpected Claude stub arguments")
+name = args[-2] if args[1] == "add" else args[-1]
+if name not in {"dev-gateway", "sre-gateway"} or args not in (
+    ["mcp", "remove", "--scope", "local", name],
+    ["mcp", "add", "--transport", "http", "--scope", "local", name, "https://gateway.example.invalid/mcp"],
+):
+    sys.exit("Unexpected Claude stub command")
+
+with (Path(os.environ["HOME"]) / "claude-mcp.jsonl").open("a") as log:
+    log.write(json.dumps(args) + "\n")

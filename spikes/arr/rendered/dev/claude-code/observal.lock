@@ -1,0 +1,30 @@
+{
+  "lock_version": 1,
+  "agents": {
+    "spike-dev/dev": {
+      "id": "20d462ab-98a4-4f3f-b75c-3809cdb8742a",
+      "version": "1.0.0",
+      "lock_digest": "sha256:7520bbd37efbb99955a453b96f7729078234845ca8f49abf7e6d429348dc978e",
+      "components": [
+        {
+          "type": "mcp",
+          "qualified_name": "spike-dev/dev-gateway",
+          "version": "1.0.0",
+          "digest": "sha256:3fb9e9024411a6a292b49ddabd532d38cad3ee728d17d47c4e231cfcc6a63725"
+        },
+        {
+          "type": "prompt",
+          "qualified_name": "spike-dev/dev-report",
+          "version": "1.0.0",
+          "digest": "sha256:3089af175647b91a6d6d1c5c026edbee5ce647119c83681d8af86750c28a458b"
+        },
+        {
+          "type": "skill",
+          "qualified_name": "spike-dev/dev-checklist",
+          "version": "1.0.0",
+          "digest": "sha256:f643445af3b05e5a7eee39a25fbeb144e00895b144e911ccf4fbabee2e19c319"
+        }
+      ]
+    }
+  }
+}
