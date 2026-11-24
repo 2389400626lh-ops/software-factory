@@ -6,7 +6,7 @@ One ADR per open technical question. Copy [0000-template.md](0000-template.md).
 | ---- | --------------------------------------------------------- | ------------------- | ------ |
 | 0001 | Harness driver: Rivet Sandbox Agent or a thin exec driver | P0-03 | provisional: go with conditions (thin exec driver), pending live checks |
 | 0002 | Harness isolation from the developer's own config | P0-04 | provisional: go with conditions, pending one live run |
-| 0003 | ARR: self-host footprint, locks, multi-tenancy            | P0-05               | open   |
+| 0003 | ARR: self-host footprint, locks, multi-tenancy | P0-05 | proposed: optional backend go with conditions; default/hosted no-go |
 | 0004 | Sandbox interface and adapter model | P0-06 | accepted: go |
 | 0005 | Networking: `factory-net` with `tsnet` and Headscale | P0-07 | proposed: go with conditions |
 | 0006 | MCP gateway and credential broker | P0-08 | proposed: go with conditions |
