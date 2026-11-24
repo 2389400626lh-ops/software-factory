@@ -1,0 +1,13 @@
+{
+  "name": "@agentrail/sandbox",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./testkit": "./src/testkit.ts",
+    "./local": "./src/local.ts",
+    "./docker": "./src/docker.ts",
+    "./ssh": "./src/ssh.ts"
+  },
+  "version": "0.0.0"
+}

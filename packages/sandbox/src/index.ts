@@ -1,0 +1,134 @@
+export type Labels = Readonly<Record<string, string>>;
+
+export type SandboxCapabilities = Readonly<{
+  pauseResume: boolean;
+  fork: boolean;
+  snapshots: boolean;
+  exposedPorts: boolean;
+  egressControl: boolean;
+  secretInjection: boolean;
+  gpu: boolean;
+  persistentVolumes: boolean;
+  warmPool: boolean;
+  costReport: boolean;
+}>;
+
+export type Capability = keyof SandboxCapabilities;
+
+export const noCapabilities: SandboxCapabilities = Object.freeze({
+  pauseResume: false,
+  fork: false,
+  snapshots: false,
+  exposedPorts: false,
+  egressControl: false,
+  secretInjection: false,
+  gpu: false,
+  persistentVolumes: false,
+  warmPool: false,
+  costReport: false,
+});
+
+export type EgressPolicy =
+  | { mode: "allow-all" | "deny-all" }
+  | { mode: "allowlist"; allow: readonly string[] };
+
+export type SnapshotRef = { id: string };
+
+export type SandboxSpec = {
+  /** Resolved by the worker from devcontainer.json and its runner overlay. */
+  image?: string;
+  devcontainer?: string;
+  snapshot?: SnapshotRef;
+  resources?: {
+    cpus?: number;
+    memoryMiB?: number;
+    diskGiB?: number;
+    gpu?: { type: string; count: number };
+  };
+  volumes?: readonly { id: string; mountPath: string }[];
+  /** Outside-the-box credential bindings, supplied by reference. */
+  secretBindings?: readonly { name: string; host: string }[];
+  /** Non-secret environment only. */
+  env?: Readonly<Record<string, string>>;
+  labels?: Labels;
+  /** Time remaining after create returns. Expiration destroys the sandbox. */
+  ttlMs: number;
+  network?: EgressPolicy;
+  ports?: readonly number[];
+};
+
+export type ExecOptions = {
+  /** Directory relative to the workspace root. Defaults to ".". */
+  cwd?: string;
+  /** Overrides the non-secret environment set at creation. */
+  env?: Readonly<Record<string, string>>;
+  timeoutMs?: number;
+};
+
+export type ProcessExit =
+  | { reason: "exit"; code: number }
+  | { reason: "killed" | "timeout" | "error"; code: null };
+
+export type SandboxProcess = {
+  /** Drain both streams concurrently. Chunks are arbitrary byte boundaries. */
+  stdout: AsyncIterable<Uint8Array>;
+  stderr: AsyncIterable<Uint8Array>;
+  /** Settles when the command exits, independently of fully consuming its output. */
+  exit: Promise<ProcessExit>;
+  /** Idempotent. Terminates the command in the sandbox and waits for termination. */
+  kill(): Promise<void>;
+};
+
+export type SandboxFiles = {
+  /** Paths are relative to the workspace root. */
+  read(path: string): Promise<Uint8Array>;
+  /** Creates parent directories as needed and replaces the file. */
+  write(path: string, data: Uint8Array): Promise<void>;
+  /** Direct child names in lexical order. */
+  list(path?: string): Promise<string[]>;
+  /** Extracts a tar stream into a directory, rejecting entries that escape it. */
+  putTar(path: string, chunks: AsyncIterable<Uint8Array>): Promise<void>;
+  /** Streams a tar whose entries are relative to the specified directory. */
+  getTar(path: string): AsyncIterable<Uint8Array>;
+};
+
+export type SandboxRef = {
+  id: string;
+  labels: Labels;
+  state: "running" | "stopped";
+  isolation: "direct" | "container" | "vm-per-run" | "microvm";
+};
+
+export type UsageReport = { wallTimeMs: number; costUsd?: number };
+
+export interface Sandbox {
+  readonly id: string;
+  exec(argv: readonly string[], options?: ExecOptions): Promise<SandboxProcess>;
+  readonly files: SandboxFiles;
+  /** Returns an access URL for a port requested at create time. */
+  expose(port: number): Promise<URL>;
+  stop(): Promise<void>;
+  // biome-ignore lint/suspicious/noConfusingVoidType: adapters may implement Promise<void>.
+  destroy(): Promise<UsageReport | void>;
+  pause?(): Promise<void>;
+  resume?(): Promise<void>;
+  fork?(count: number): Promise<Sandbox[]>;
+  snapshot?(): Promise<SnapshotRef>;
+}
+
+export interface SandboxProvider {
+  readonly id: string;
+  capabilities(): SandboxCapabilities;
+  create(spec: SandboxSpec): Promise<Sandbox>;
+  list(labels?: Labels): Promise<SandboxRef[]>;
+}
+
+export class SandboxError extends Error {
+  readonly code: "invalid" | "unsupported" | "unavailable" | "closed";
+
+  constructor(code: SandboxError["code"], message: string) {
+    super(message);
+    this.name = "SandboxError";
+    this.code = code;
+  }
+}

@@ -1,0 +1,25 @@
+name: sf-p0-06-fixture
+services:
+  sshd:
+    container_name: sf-p0-06-sshd
+    image: sf-p0-06-reference:local
+    build: .
+    user: root
+    init: true
+    ports:
+      - "127.0.0.1:57022:22"
+    volumes:
+      - type: bind
+        source: ${SANDBOX_SSH_PUBLIC_KEY:?Run fixtures/check.sh to generate a fixture key}
+        target: /etc/ssh/fixture_authorized_keys
+        read_only: true
+    command:
+      - sh
+      - -ec
+      - |
+        ssh-keygen -q -t ed25519 -N "" -f /etc/ssh/ssh_host_ed25519_key
+        exec /usr/sbin/sshd -D -e \
+          -h /etc/ssh/ssh_host_ed25519_key \
+          -o AuthorizedKeysFile=/etc/ssh/fixture_authorized_keys \
+          -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
+          -o PermitRootLogin=no -o DisableForwarding=yes -o AllowUsers=sandbox

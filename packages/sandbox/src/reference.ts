@@ -1,0 +1,230 @@
+import { randomUUID } from "node:crypto";
+import { posix } from "node:path";
+import {
+  type ExecOptions,
+  type Labels,
+  type Sandbox,
+  type SandboxCapabilities,
+  SandboxError,
+  type SandboxProcess,
+  type SandboxProvider,
+  type SandboxRef,
+  type SandboxSpec,
+} from "./index.ts";
+import { capture, exchange, type Invocation, supervised, type Transport } from "./transport.ts";
+import { fileTool, supervisor } from "./workspace-tools.ts";
+
+type Backend = {
+  root: string;
+  invoke: Transport;
+  stop?(): Promise<void>;
+  destroy(): Promise<void>;
+};
+
+type ReferenceOptions = {
+  id: string;
+  isolation: SandboxRef["isolation"];
+  capabilities: SandboxCapabilities;
+  provision(id: string, spec: SandboxSpec): Promise<Backend>;
+};
+
+export function unsupported(setting: string): never {
+  throw new SandboxError("unsupported", `Sandbox provider does not support ${setting}`);
+}
+
+export function positiveNumber(value: number, label: string, integer = true): void {
+  if (!Number.isFinite(value) || value <= 0 || (integer && !Number.isSafeInteger(value))) {
+    throw new SandboxError("invalid", `${label} must be positive`);
+  }
+}
+
+function duration(value: number, label: string) {
+  positiveNumber(value, label);
+  if (value > 2_147_483_647) throw new SandboxError("invalid", `${label} exceeds timer range`);
+}
+
+export function workspacePath(path: string): string {
+  if (!path || path.includes("\0") || path.startsWith("/") || path.split("/").includes("..")) {
+    throw new SandboxError("invalid", "Expected a workspace-relative path");
+  }
+  return posix.normalize(path);
+}
+
+function validateEnv(env: Readonly<Record<string, string>>) {
+  for (const [key, value] of Object.entries(env)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || value.includes("\0")) {
+      throw new SandboxError("invalid", "Invalid sandbox environment entry");
+    }
+  }
+}
+
+function validate(spec: SandboxSpec, caps: SandboxCapabilities) {
+  duration(spec.ttlMs, "ttlMs");
+  validateEnv(spec.env ?? {});
+  if (spec.snapshot && !caps.snapshots) unsupported("snapshots");
+  if (spec.ports?.length && !caps.exposedPorts) unsupported("exposed ports");
+  if (spec.resources?.gpu && !caps.gpu) unsupported("GPU");
+  if (spec.volumes?.length && !caps.persistentVolumes) unsupported("persistent volumes");
+  if (spec.secretBindings?.length && !caps.secretInjection) unsupported("secret injection");
+  if (spec.network && spec.network.mode !== "allow-all" && !caps.egressControl) {
+    unsupported("egress control");
+  }
+}
+
+export function rejectHostResources(spec: SandboxSpec) {
+  if (spec.image !== undefined || spec.devcontainer !== undefined) unsupported("custom images");
+  if (Object.keys(spec.resources ?? {}).length) unsupported("resource limits");
+}
+
+async function* bytes(data: Uint8Array): AsyncGenerator<Uint8Array> {
+  yield data;
+}
+
+function manage(ref: SandboxRef, spec: SandboxSpec, backend: Backend, remove: () => void): Sandbox {
+  const live = new Set<SandboxProcess>();
+  let stopping: Promise<void> | undefined;
+  let destroying: Promise<void> | undefined;
+  let destroyed = false;
+
+  function assertRunning() {
+    if (stopping || destroying || ref.state !== "running") {
+      throw new SandboxError("closed", "Sandbox has stopped");
+    }
+  }
+
+  async function exec(argv: readonly string[], options: ExecOptions = {}): Promise<SandboxProcess> {
+    assertRunning();
+    if (!argv[0] || argv.some((arg) => arg.includes("\0"))) {
+      throw new SandboxError("invalid", "Expected a non-empty argv without NUL bytes");
+    }
+    if (options.timeoutMs !== undefined) duration(options.timeoutMs, "timeoutMs");
+    validateEnv(options.env ?? {});
+    const invocation = backend.invoke([
+      "python3",
+      "-c",
+      supervisor,
+      backend.root,
+      workspacePath(options.cwd ?? "."),
+      JSON.stringify({ ...spec.env, ...options.env }),
+      options.timeoutMs === undefined ? "" : String(options.timeoutMs / 1000),
+      ...argv,
+    ]);
+    const process = supervised(invocation, options.timeoutMs);
+    live.add(process);
+    void process.exit.then(() => live.delete(process));
+    return process;
+  }
+
+  function fileInvocation(op: string, path: string, ...args: string[]): Invocation {
+    assertRunning();
+    return backend.invoke([
+      "python3",
+      "-c",
+      fileTool,
+      backend.root,
+      op,
+      workspacePath(path),
+      ...args,
+    ]);
+  }
+
+  async function stop() {
+    if (destroyed || ref.state === "stopped") return;
+    stopping ??= (async () => {
+      const results = await Promise.allSettled(Array.from(live, (proc) => proc.kill()));
+      if (backend.stop) {
+        await backend.stop();
+      } else if (results.some((result) => result.status === "rejected")) {
+        throw new SandboxError("unavailable", "Could not stop all sandbox commands");
+      }
+      ref.state = "stopped";
+    })().finally(() => {
+      stopping = undefined;
+    });
+    await stopping;
+  }
+
+  const ttl = setTimeout(() => {
+    // Keep the handle listed on failure so the worker can retry cleanup.
+    void destroy().catch(() => {});
+  }, spec.ttlMs);
+  ttl.unref();
+
+  async function destroy() {
+    if (destroyed) return;
+    destroying ??= (async () => {
+      const [stopped] = await Promise.allSettled([stop()]);
+      await backend.destroy();
+      clearTimeout(ttl);
+      destroyed = true;
+      ref.state = "stopped";
+      remove();
+      if (stopped.status === "rejected" && !backend.stop) throw stopped.reason;
+    })().finally(() => {
+      destroying = undefined;
+    });
+    await destroying;
+  }
+
+  return {
+    id: ref.id,
+    exec,
+    async expose() {
+      assertRunning();
+      return unsupported("exposed ports");
+    },
+    files: {
+      async read(path) {
+        return capture(fileInvocation("read", path));
+      },
+      async write(path, data) {
+        await capture(fileInvocation("write", path, String(data.length)), bytes(data));
+      },
+      async list(path = ".") {
+        const result = await capture(fileInvocation("list", path));
+        const names = JSON.parse(result.toString()) as string[];
+        return names.sort();
+      },
+      async putTar(path, chunks) {
+        await capture(fileInvocation("put-tar", path), chunks);
+      },
+      async *getTar(path) {
+        yield* exchange(fileInvocation("get-tar", path));
+      },
+    },
+    stop,
+    destroy,
+  };
+}
+
+export function referenceProvider(options: ReferenceOptions): SandboxProvider {
+  const boxes = new Map<string, SandboxRef>();
+  return {
+    id: options.id,
+    capabilities: () => options.capabilities,
+    async create(spec) {
+      spec = structuredClone(spec);
+      validate(spec, options.capabilities);
+      const id = randomUUID();
+      const ref: SandboxRef = {
+        id,
+        isolation: options.isolation,
+        labels: spec.labels ?? {},
+        state: "running",
+      };
+      const backend = await options.provision(id, spec);
+      const sandbox = manage(ref, spec, backend, () => boxes.delete(id));
+      boxes.set(id, ref);
+      return sandbox;
+    },
+    async list(labels: Labels = {}) {
+      return Array.from(boxes.values())
+        .filter((ref) =>
+          Object.entries(labels).every(
+            ([key, value]) => Object.hasOwn(ref.labels, key) && ref.labels[key] === value,
+          ),
+        )
+        .map((ref) => structuredClone(ref));
+    },
+  };
+}

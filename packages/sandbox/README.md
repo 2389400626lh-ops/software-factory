@@ -1,0 +1,52 @@
+# Sandbox adapter kit
+
+`@agentrail/sandbox` is the worker's interface for provisioning a workspace, streaming commands, moving files, and releasing the workspace. Install it as a workspace dependency. The TypeScript entry points run on Bun and Node 24.
+
+| Import | Purpose |
+| --- | --- |
+| `@agentrail/sandbox` | Provider, sandbox, process, and capability types |
+| `@agentrail/sandbox/testkit` | Shared conformance suite |
+| `@agentrail/sandbox/local` | Host subprocesses in a temporary directory, with **no isolation**. Trusted local development only |
+| `@agentrail/sandbox/docker` | A disposable container per sandbox. CPU and memory limits and deny-all networking are available |
+| `@agentrail/sandbox/ssh` | Workspaces on a pre-provisioned OpenSSH host with strict host-key checking. Use a dedicated trusted host or account. An SSH directory provides no per-run isolation |
+
+## Contract
+
+- The worker pulls leases and resolves `devcontainer.json` and the runner overlay before provisioning. Pass the resolved image, resource settings, non-secret environment, labels, TTL, and network requirements to `create`. The worker owns image builds, runner setup and verification commands. The provider owns allocation and cleanup. Reject unsupported settings so the worker can choose a compatible provider.
+- Pass executable and arguments separately. `cwd` and file paths are relative to the workspace. An exec's non-secret environment overrides the creation environment. Start consuming both byte streams concurrently. Chunk boundaries carry no meaning. Await `exit` and both drains to capture all output. A timeout or `kill()` must terminate the command at the execution site. Callers that leave streams unconsumed during cancellation can lose their buffered output.
+- File writes create parent directories. Listings contain immediate child names in lexical order. Stream tar contents relative to the requested directory and reject archive entries that escape the destination. Complete transfers before stopping the workspace.
+- `list` matches all supplied label pairs. `stop` ends execution and keeps the handle listed. `destroy` frees the allocation and is safe to repeat, including concurrently. TTL bounds workspace lifetime from creation. Prefer provider-enforced expiry on hosted plans so cleanup also works when a worker is lost.
+- Advertise features supported by the configured provider, such as snapshot, pause/resume, exposed ports, GPU, and persistent volumes. Document the supported egress modes. The Docker reference supports `allow-all` (Docker's default network) and `deny-all` (`--network none`). It rejects domain and CIDR allowlists. Advertise `secretInjection` only for credentials injected outside the workload at the egress boundary.
+- Before a human wait, publish the Git commit and save the harness session bundle. Destroy the sandbox. A later stage clones the recorded base SHA and applies the artifact commit. The conformance suite proves this by exporting independent Git bundles and comparing the reconstructed Git tree hash. Production workers will transfer commits through the Git proxy.
+
+## Run the reference suites
+
+The local adapter requires a POSIX host with `sh`, Python 3.12+ and Git. The Docker adapter needs a Docker CLI and daemon. Its image must have `sleep`, `mkdir`, Python 3.12+ and a writable `/tmp`. The SSH adapter needs a local OpenSSH client, a remote POSIX shell and Python 3.12+, a private identity file and a trusted known-hosts file. Conformance images also need Git and standard POSIX utilities such as `head` that can read byte counts.
+
+```sh
+source ~/.nvm/nvm.sh && nvm use
+bun install
+bun run check
+packages/sandbox/fixtures/check.sh
+```
+
+`bun run check` runs the local suite and reports the Docker and SSH suites as skipped. The fixture script builds the reference image, starts `sshd` at `127.0.0.1:57022`, and reruns the full check with all three suites enabled. It generates a temporary Ed25519 identity, mounts its public key, pins the generated server host key, and tears down Compose on exit. The private key stays in a temporary directory until cleanup.
+
+The reference providers use a process-local registry for listings and TTL. After a worker crash, reconcile its allocations before reusing the host. Use Docker for work that needs a container boundary. The local and SSH references are for trusted workloads.
+
+## Add a cloud adapter
+
+1. Copy [`adapters/_template/index.ts`](adapters/_template/index.ts) and implement `SandboxProvider` against the provider's SDK or API. Your worker obtains credentials through its environment or secret store and passes them to the provider factory. Keep credentials out of `SandboxSpec.env`, command arguments, container files, and logs.
+2. Normalize command streaming and cancellation, binary file transfers, and lifecycle. Use native APIs where they preserve the contract. If you use a shell transport, quote every argv element and avoid a PTY so stderr stays separate. When setup fails after allocation, release the instance before returning the failure. Map SDK errors to sanitized messages. Use `SandboxError` for invalid specs, unsupported operations, unavailable backends, and closed workspaces.
+3. Copy [`adapters/_template/conformance.ts`](adapters/_template/conformance.ts) to `packages/sandbox/test/<provider>.test.ts` and update its import. Pass the test file's `describe` and `it` from Vitest, a provider factory, and any test boot spec. Passing the registration functions from each file lets Bun register each suite under the correct test file. The kit checks advertised flags and explicitly skips unsupported capabilities. Supply a `capabilityChecks` entry with `verify(sandbox, provider)` and any required `spec` overrides for each enabled flag. Increase `caseTimeoutMs` if provisioning needs more time.
+4. Load provider credentials into your shell environment from a secret store, then opt in to the live suite. The example uses `EXAMPLE_SANDBOX_API_KEY` and fails on a missing key when explicitly enabled.
+
+```sh
+source ~/.nvm/nvm.sh && nvm use
+EXAMPLE_SANDBOX_TESTS=1 bun run test packages/sandbox/test/example.test.ts
+EXAMPLE_SANDBOX_TESTS=1 bun test packages/sandbox/test/example.test.ts
+```
+
+## CI for provider adapters
+
+Run the reference script on a Docker-capable runner with no provider credentials. Public and fork PRs run offline reference and fake-client checks. Run live suites only from trusted, reviewed revisions in a protected CI environment, with a dedicated provider test account, scoped short-lived credentials where available, quotas, and server-side TTL. Inject the credential into the test step's environment, disable shell tracing and SDK debug/request logging, and keep raw provider events and process artifacts out of uploaded logs. A live lane that is enabled must fail on a missing credential. Tear down test allocations in the suite and use provider-side expiry to cover job cancellation. See [ADR-0004](../../docs/decisions/0004-sandboxes.md) for the Phase 0 decision and ComputeSDK comparison.
