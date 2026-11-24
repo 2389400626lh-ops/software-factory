@@ -1,0 +1,2 @@
+["mcp", "remove", "--scope", "local", "sre-gateway"]
+["mcp", "add", "--transport", "http", "--scope", "local", "sre-gateway", "https://gateway.example.invalid/mcp"]

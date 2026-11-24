@@ -1,0 +1,30 @@
+{
+  "lock_version": 1,
+  "agents": {
+    "spike-sre/sre": {
+      "id": "643f9afc-e084-41f8-b9fe-675ee7ba835b",
+      "version": "1.0.0",
+      "lock_digest": "sha256:6ad83c48de6de29fd619a79f6b31939fb660f51c03103b65829d04c414531fcb",
+      "components": [
+        {
+          "type": "mcp",
+          "qualified_name": "spike-sre/sre-gateway",
+          "version": "1.0.0",
+          "digest": "sha256:1acdc7212cdd9cbdc73abfb3725abbbc3efe0b9e1d8e04b6d53c2cb020f1c79f"
+        },
+        {
+          "type": "prompt",
+          "qualified_name": "spike-sre/sre-report",
+          "version": "1.0.0",
+          "digest": "sha256:0fc698e65c3b7d4e2f7f4dd75c37b0a160f19d852ad81e6c47de25517d4a6600"
+        },
+        {
+          "type": "skill",
+          "qualified_name": "spike-sre/sre-checklist",
+          "version": "1.0.0",
+          "digest": "sha256:707de601eb0a8283c756f78592e35c52c7dff0d07fd37f02477dd941d238c5c5"
+        }
+      ]
+    }
+  }
+}

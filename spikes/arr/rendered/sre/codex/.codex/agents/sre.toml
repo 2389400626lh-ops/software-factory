@@ -1,0 +1,3 @@
+name = "sre"
+description = "Triage a synthetic service incident."
+developer_instructions = "Triage a synthetic service incident. Record evidence in the task report.\n\n## MCP Servers\n\n- **sre-gateway**\n\n## Skills\n\n- **sre-checklist**\n\n## Prompts\n\n### sre-report\n\nSummarize the symptoms, affected services, and next diagnostic step.\n"

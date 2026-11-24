@@ -1,0 +1,50 @@
+services:
+  observal-init:
+    container_name: sf-p0-05-init
+    image: ghcr.io/agenticresourceregistry/observal-api@sha256:feddb15b7c8c52b157e5aa72e708395045fa4f3af774ae352e8f608661de2253
+  observal-api:
+    container_name: sf-p0-05-api
+    image: ghcr.io/agenticresourceregistry/observal-api@sha256:feddb15b7c8c52b157e5aa72e708395045fa4f3af774ae352e8f608661de2253
+  observal-db:
+    container_name: sf-p0-05-db
+    image: postgres@sha256:eece53c7c4410fb9c6556a19b8e0f2d61708a5893e2aa0a1e3c716661374ab18
+    ports: !reset []
+  observal-clickhouse:
+    container_name: sf-p0-05-clickhouse
+    image: clickhouse/clickhouse-server@sha256:2c870d77ea76e955fb1c8dad536ad40a1236b6093db0c4966e22d21d4428982b
+    ports: !reset []
+    environment:
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: test-token-clickhouse
+    # The ClickHouse image writes its fixture user to users.d at boot.
+    volumes: !override
+      - chdata:/var/lib/clickhouse
+      - ./clickhouse/config.d:/etc/clickhouse-server/config.d:ro
+      - ./clickhouse/users.d/memory.xml:/etc/clickhouse-server/users.d/memory.xml:ro
+  observal-redis:
+    container_name: sf-p0-05-redis
+    image: redis@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+    ports: !reset []
+  observal-worker:
+    container_name: sf-p0-05-worker
+    image: ghcr.io/agenticresourceregistry/observal-api@sha256:feddb15b7c8c52b157e5aa72e708395045fa4f3af774ae352e8f608661de2253
+  observal-web:
+    container_name: sf-p0-05-web
+    image: ghcr.io/agenticresourceregistry/observal-web@sha256:ee0de5fc0ea8689f4a5a22e3ac6381041da9aa3c47dabdede2f347772220998a
+    ports: !override ["127.0.0.1:56300:3000"]
+  observal-lb:
+    container_name: sf-p0-05-lb
+    image: nginx@sha256:b50897d5c7b1aa08067c3d90c5e8b3e47ec4e3c91c91446f67820228f7b41e34
+    ports: !override ["127.0.0.1:56800:80"]
+networks:
+  observal-net:
+    name: sf-p0-05-net
+volumes:
+  pgdata:
+    name: sf-p0-05-pgdata
+  chdata:
+    name: sf-p0-05-chdata
+  redisdata:
+    name: sf-p0-05-redisdata
+  apidata:
+    name: sf-p0-05-apidata
