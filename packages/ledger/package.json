@@ -1,0 +1,17 @@
+{
+  "name": "@agentrail/ledger",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@agentrail/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "@agentrail/core": "workspace:*",
+    "@agentrail/store": "workspace:*",
+    "fast-check": "4.11.0",
+    "yaml": "2.9.1"
+  }
+}

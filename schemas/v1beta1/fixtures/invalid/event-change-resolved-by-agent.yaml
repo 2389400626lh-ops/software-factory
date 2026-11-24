@@ -1,0 +1,15 @@
+# INVALID: A merge recorded by an agent. Only the forge observer records how a change was resolved.
+id: coord-a:32
+node: coord-a
+seq: 32
+hlc: "001795455600000:0000:coord-a"
+type: change.resolved
+typeVersion: 1
+stream: run:r_77aa
+actor: { kind: agent, runId: r_77aa, harness: claude-code }
+occurredAt: "2026-11-23T17:40:00Z"
+payload:
+  runId: r_77aa
+  resolution: merged
+  headSha: "77aa77aa77aa77aa77aa77aa77aa77aa77aa77aa"
+  observedVia: webhook

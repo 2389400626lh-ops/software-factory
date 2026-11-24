@@ -2,6 +2,24 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (P1-04)
+
+- **Added `ledger-entry.schema.json`** (`LedgerEntry`, a new `validate` kind): one finished run or
+  verification in the run ledger, the record `factory gate run` exports as JSONL and a laptop
+  imports. Additive.
+- **Added three event types to the catalog** (`events.schema.json`), each `typeVersion: 1`.
+  Additive:
+  - `change.resolved`: a change (a pull request) was merged or closed outside the factory's own
+    effectors. Verify-only runs have no effector, so without it the ledger could not tell a merged
+    PR from a closed one, or see pushes after the passing pass that the merged head carries.
+  - `change.reverted`: a landed change was reverted. The catalog had a `revert_watch` timer but no
+    event for what it finds; the ledger's `reverted` outcome and earned-autonomy demotion need one.
+  - `ledger.entry_imported`: an entry produced elsewhere (a GitHub Action) was imported. Imports go
+    through the log, so the ledger stays a projection that `factory replay` can rebuild.
+- **Fixtures** `event-change-resolved-by-agent`, `event-change-reverted-no-detector` and
+  `event-ledger-import-pending-decided`. LedgerEntry fixtures sit in
+  `packages/ledger/test/fixtures/invalid/` until `factory validate` knows the kind.
+
 ## Unreleased (P0-19)
 
 - **Added `ArtifactDecl.schema`** (optional) and the `ArtifactSchema` definition in

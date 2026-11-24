@@ -756,3 +756,127 @@ correlationId: delivery-7f31
 payload:
   hash: sha256:0a11000000000000000000000000000000000000000000000000000000000000
   reason: retention
+---
+# The forge observer saw the integrated fanout's PR merged outside the factory's own effectors.
+id: coord-a:32
+node: coord-a
+seq: 32
+hlc: 001795455600000:0000:coord-a
+type: change.resolved
+typeVersion: 1
+stream: run:r_77aa
+actor:
+  kind: system
+  component: github_observer
+occurredAt: "2026-11-23T17:40:00.000Z"
+correlationId: delivery-9a02
+payload:
+  runId: r_77aa
+  resolution: merged
+  headSha: "77aa77aa77aa77aa77aa77aa77aa77aa77aa77aa"
+  artifactHash: sha256:77aa000000000000000000000000000000000000000000000000000000000000
+  mergeSha: "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+  by:
+    kind: user
+    id: alice
+    displayName: Alice Chen
+  url: https://github.com/acme/web/pull/921
+  observedVia: webhook
+---
+# The run's revert-watch window found a revert of that merge.
+id: coord-a:33
+node: coord-a
+seq: 33
+hlc: 001795508100000:0000:coord-a
+type: change.reverted
+typeVersion: 1
+stream: run:r_77aa
+actor:
+  kind: system
+  component: revert_watch
+occurredAt: "2026-11-24T08:15:00.000Z"
+causationId: coord-a:32
+payload:
+  runId: r_77aa
+  revertSha: "0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad"
+  by:
+    kind: user
+    id: bob
+  url: https://github.com/acme/web/pull/930
+  detectedBy: revert_watch
+  reason: error_rate_regressed
+---
+# A ledger entry exported by 'factory gate run' in a GitHub Action, imported on a laptop.
+id: coord-a:34
+node: coord-a
+seq: 34
+hlc: 001795510800000:0000:coord-a
+type: ledger.entry_imported
+typeVersion: 1
+stream: ledger:import
+actor:
+  kind: user
+  id: alice
+occurredAt: "2026-11-24T09:00:00.000Z"
+payload:
+  entry:
+    attempts:
+      agent: 0
+      gatePasses: 1
+      retries: 0
+    cost:
+      byModel: []
+      usd: 0
+    createdAt: "2026-11-20T15:04:00.000Z"
+    finishedAt: "2026-11-20T15:10:00.000Z"
+    gates:
+      - enforcement: hard_mandatory
+        executions: 1
+        failures: 0
+        fingerprints: []
+        flaky: false
+        gate: tests
+        kind: command
+        result: pass
+    id: le_ren1
+    outcome:
+      basis: change_merged
+      decidedBy: none
+      determinedAt: "2026-11-20T15:10:00.000Z"
+      edits: 0
+      eventId: gha-acme-web:21
+      value: accepted_untouched
+    provenance:
+      kind: github_action
+      node: gha-acme-web
+      repo: acme/web
+      url: https://github.com/acme/web/actions/runs/11873042
+      workflowRunAttempt: 1
+      workflowRunId: 11873042
+    runId: r_ren1
+    source:
+      kind: bot
+      login: renovate[bot]
+    taskKind:
+      basis: label
+      value: deps
+    time:
+      approvalLatencyMs: 90000
+      wallClockMs: 360000
+    updatedAt: "2026-11-20T15:10:00.000Z"
+    verifyOnly: true
+    version: 6
+    workItem:
+      externalId: "#913"
+      id: w_ren1
+      labels:
+        - dependencies
+      repo: acme/web
+      title: Work for r_ren1
+      url: https://github.com/acme/web/pull/913
+    workflow:
+      digest: sha256:00d100d100d100d100d100d100d100d100d100d100d100d100d100d100d100d1
+      name: dev.verify-pr
+      version: 3
+  file: ledger-11873042.jsonl
+  fileDigest: sha256:4c3d000000000000000000000000000000000000000000000000000000000000

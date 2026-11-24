@@ -1,0 +1,13 @@
+# INVALID: A revert that does not say how it was detected.
+id: coord-a:33
+node: coord-a
+seq: 33
+hlc: "001795498500000:0000:coord-a"
+type: change.reverted
+typeVersion: 1
+stream: run:r_77aa
+actor: { kind: system, component: github_observer }
+occurredAt: "2026-11-24T08:15:00Z"
+payload:
+  runId: r_77aa
+  revertSha: "0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad"

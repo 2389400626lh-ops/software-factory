@@ -1,0 +1,8 @@
+{
+  "kind": "LedgerEntry",
+  "why": "A negative cost, as a refund would make it. Costs only add up.",
+  "error": {
+    "pointer": "/cost/usd",
+    "keyword": "minimum"
+  }
+}

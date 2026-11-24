@@ -1,0 +1,298 @@
+/**
+ * Derives ledger entries from the projection state. The outcome rules are in the README
+ * ("How outcomes are derived"); `outcomeOf` is their single implementation.
+ */
+
+import type {
+  ChangeSource,
+  LedgerEntry,
+  LedgerGate,
+  LedgerOutcome,
+  LedgerProvenance,
+} from "@agentrail/contracts";
+import { type Classifier, classifyTask } from "./classify.ts";
+import { mergeEntries } from "./merge.ts";
+import { type LedgerState, type Marker, own, type RunFacts, type WorkItemFacts } from "./state.ts";
+
+export type LedgerOptions = {
+  /** How to classify the kind of task. Defaults to `classifyTask`. */
+  readonly classify?: Classifier;
+  /**
+   * Where these entries come from. Defaults to `{ kind: "coordinator" }`. A `factory gate run`
+   * inside GitHub Actions passes `kind: "github_action"` with the repo and workflow run id. The
+   * node is always the node that recorded the run.
+   */
+  readonly provenance?: Omit<LedgerProvenance, "node">;
+};
+
+const iso = (ms: number): string => new Date(ms).toISOString();
+/** Micro-dollar precision, so float noise from summing never reaches a file. */
+const usd = (value: number): number => Math.round(value * 1e6) / 1e6;
+
+/** The entry id for a run: 'le_' plus the run id without 'r_'. */
+export const entryIdFor = (runId: string): string => `le_${runId.replace(/^r_/, "")}`;
+
+/** True once a run has something to record: a final status, a resolution, or a finished verification. */
+export function isFinished(run: RunFacts): boolean {
+  return (
+    run.final !== undefined ||
+    run.resolution !== undefined ||
+    run.revert !== undefined ||
+    (run.verifyOnly && run.lastPassCompletedMs !== undefined)
+  );
+}
+
+/** Every entry the state yields, local runs merged with imported entries, sorted by id. */
+export function entriesOf(state: LedgerState, options: LedgerOptions = {}): LedgerEntry[] {
+  const local: LedgerEntry[] = [];
+  for (const run of Object.values(state.runs)) {
+    if (isFinished(run)) {
+      local.push(entryFor(run, own(state.workItems, run.workItemId), options));
+    }
+  }
+  return mergeEntries(Object.values(state.imported), local);
+}
+
+/** Artifact hashes resolved through clean-rebase aliases. */
+function canonicalHash(run: RunFacts, hash: string): string {
+  let current = hash;
+  const seen = new Set<string>();
+  for (let next = own(run.aliases, current); next !== undefined; next = own(run.aliases, current)) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    current = next;
+  }
+  return current;
+}
+
+/**
+ * Edits after the first satisfied version: per stage, distinct artifact versions seen after it
+ * (rebases that carried approval over are the same version); a merged or applied hash no pass saw;
+ * and approvers' 'edit' decisions.
+ */
+export function editsOf(run: RunFacts): number {
+  let edits = run.approval.edits;
+  const known = new Set<string>();
+  let anyPassed = false;
+  let lastSeen: string | undefined;
+  for (const versions of Object.values(run.versions)) {
+    const hashes = versions.hashes.map((h) => canonicalHash(run, h));
+    lastSeen = hashes[hashes.length - 1] ?? lastSeen;
+    if (versions.passed === undefined) {
+      continue;
+    }
+    anyPassed = true;
+    const passed = canonicalHash(run, versions.passed);
+    known.add(passed);
+    const after = new Set(hashes.slice(hashes.indexOf(passed) + 1).filter((h) => h !== passed));
+    for (const h of after) known.add(h);
+    edits += after.size;
+  }
+  const finalHash = run.resolution?.kind === "merged" ? run.resolution.hash : run.applied?.hash;
+  if (finalHash !== undefined) {
+    const final = canonicalHash(run, finalHash);
+    if (anyPassed ? !known.has(final) : lastSeen !== undefined && final !== lastSeen) {
+      edits += 1;
+    }
+  }
+  return edits;
+}
+
+function decidedBy(run: RunFacts): LedgerOutcome["decidedBy"] {
+  if (run.approval.auto) return "auto";
+  if (run.approval.human) return "human";
+  if (run.resolution) {
+    // A forge merge or close with no author recorded was almost always a person's.
+    const kind = run.resolution.by?.kind;
+    return kind === undefined || kind === "user" || kind === "team" ? "human" : "none";
+  }
+  return "none";
+}
+
+/** The outcome rules, in priority order. */
+export function outcomeOf(run: RunFacts): LedgerOutcome {
+  const edits = editsOf(run);
+  const common = { edits, decidedBy: decidedBy(run) };
+  const acceptedAs = edits === 0 ? "accepted_untouched" : "accepted_after_edits";
+  const at = (marker: Marker) => ({
+    eventId: marker.eventId,
+    determinedAt: iso(marker.ms),
+  });
+  const wasAccepted =
+    run.resolution?.kind === "merged" ||
+    run.applied !== undefined ||
+    run.final?.status === "succeeded" ||
+    run.final?.status === "rolled_back";
+
+  if (run.revert) {
+    return {
+      value: "reverted",
+      basis: "change_reverted",
+      ...at(run.revert),
+      ...(wasAccepted ? { acceptedAs } : {}),
+      ...common,
+    } as LedgerOutcome;
+  }
+  if (run.resolution) {
+    return run.resolution.kind === "merged"
+      ? { value: acceptedAs, basis: "change_merged", ...at(run.resolution), ...common }
+      : {
+          value: "rejected",
+          basis: "change_closed",
+          ...at(run.resolution),
+          reason: "change_closed",
+          ...common,
+        };
+  }
+  const final = run.final;
+  if (!final) {
+    return { value: "pending", basis: "none", ...common };
+  }
+  switch (final.status) {
+    case "succeeded":
+      if (run.applied) {
+        return { value: acceptedAs, basis: "effect_applied", ...at(run.applied), ...common };
+      }
+      return {
+        value: acceptedAs,
+        basis: run.approval.human || run.approval.auto ? "approval" : "run_status",
+        ...at(final),
+        reason: final.reason ?? final.status,
+        ...common,
+      };
+    case "rolled_back":
+      return {
+        value: "reverted",
+        basis: "run_status",
+        ...at(final),
+        reason: final.reason ?? final.status,
+        acceptedAs,
+        ...common,
+      };
+    case "rejected":
+      return run.approval.rejected
+        ? {
+            value: "rejected",
+            basis: "approval",
+            ...at(run.approval.rejected),
+            reason: "approval_rejected",
+            ...common,
+          }
+        : {
+            value: "rejected",
+            basis: "run_status",
+            ...at(final),
+            reason: final.reason ?? final.status,
+            ...common,
+          };
+    default:
+      // failed, expired, canceled, no_op: the run ended without a decision on its result.
+      return {
+        value: "abandoned",
+        basis: "run_status",
+        ...at(final),
+        reason: final.status,
+        ...common,
+      };
+  }
+}
+
+function sourceOf(run: RunFacts, workItem: WorkItemFacts | undefined): ChangeSource {
+  const harness = run.harnesses[0];
+  if (harness !== undefined) {
+    return { kind: "harness", harness, models: [...run.models].sort() };
+  }
+  const requester = workItem?.requester;
+  if (run.verifyOnly && requester) {
+    if (requester.kind === "bot") return { kind: "bot", login: requester.id };
+    if (requester.kind === "user") return { kind: "human", login: requester.id };
+  }
+  return { kind: "unknown" };
+}
+
+function gatesOf(run: RunFacts): LedgerGate[] {
+  return Object.entries(run.gates)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([gate, facts]) => ({
+      gate,
+      kind: facts.kind as LedgerGate["kind"],
+      enforcement: facts.enforcement as LedgerGate["enforcement"],
+      result: facts.result as LedgerGate["result"],
+      executions: facts.executions,
+      failures: facts.failures,
+      fingerprints: facts.fingerprints
+        .map(([fingerprint, count]) => ({ fingerprint, count }))
+        .sort((a, b) =>
+          a.fingerprint < b.fingerprint ? -1 : a.fingerprint > b.fingerprint ? 1 : 0,
+        ),
+      flaky: facts.flaky,
+      ...(facts.flakyTests.length > 0 ? { flakyTests: [...facts.flakyTests].sort() } : {}),
+    }));
+}
+
+export function entryFor(
+  run: RunFacts,
+  workItem: WorkItemFacts | undefined,
+  options: LedgerOptions = {},
+): LedgerEntry {
+  const classify = options.classify ?? classifyTask;
+  const outcome = outcomeOf(run);
+  const updatedMs = Math.max(run.updatedMs, workItem?.updatedMs ?? 0);
+  const finishedMs =
+    outcome.determinedAt !== undefined ? Date.parse(outcome.determinedAt) : run.lastPassCompletedMs;
+  const decidedMs = run.approval.decidedMs;
+  const approvalLatencyMs =
+    run.approval.requestedMs !== undefined && decidedMs !== undefined
+      ? decidedMs - run.approval.requestedMs
+      : run.verifyOnly && run.firstSatisfiedMs !== undefined && run.resolution
+        ? run.resolution.ms - run.firstSatisfiedMs
+        : undefined;
+  const byModel = Object.entries(run.byModel)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([model, cost]) => ({ model, ...cost, usd: usd(cost.usd) }));
+
+  return {
+    id: entryIdFor(run.runId),
+    version: run.events + (workItem?.events ?? 0),
+    runId: run.runId,
+    workItem: {
+      id: run.workItemId,
+      ...(workItem?.title === undefined ? {} : { title: workItem.title }),
+      ...(workItem?.externalId === undefined ? {} : { externalId: workItem.externalId }),
+      ...(workItem?.url === undefined ? {} : { url: workItem.url }),
+      ...(workItem?.repo === undefined ? {} : { repo: workItem.repo }),
+      ...(workItem && workItem.labels.length > 0 ? { labels: [...workItem.labels] } : {}),
+    },
+    workflow: { ...run.workflow },
+    taskKind: classify({
+      ...(workItem?.class === undefined ? {} : { class: workItem.class }),
+      labels: workItem?.labels ?? [],
+    }),
+    source: sourceOf(run, workItem),
+    ...(run.verifyOnly ? { verifyOnly: true } : {}),
+    outcome,
+    gates: gatesOf(run),
+    attempts: {
+      agent: run.agentInstances.length,
+      gatePasses: run.gatePasses,
+      retries: run.retries,
+    },
+    cost: {
+      usd: usd(run.costUsd),
+      ...(run.inputTokens === undefined ? {} : { inputTokens: run.inputTokens }),
+      ...(run.outputTokens === undefined ? {} : { outputTokens: run.outputTokens }),
+      byModel,
+    },
+    time: {
+      ...(run.activeMs === undefined ? {} : { agentActiveMs: run.activeMs }),
+      wallClockMs: Math.max(0, (finishedMs ?? updatedMs) - run.createdMs),
+      ...(approvalLatencyMs === undefined
+        ? {}
+        : { approvalLatencyMs: Math.max(0, approvalLatencyMs) }),
+    },
+    createdAt: iso(run.createdMs),
+    ...(finishedMs === undefined ? {} : { finishedAt: iso(finishedMs) }),
+    updatedAt: iso(updatedMs),
+    provenance: { kind: "coordinator", ...options.provenance, node: run.node } as LedgerProvenance,
+  };
+}

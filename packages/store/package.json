@@ -4,7 +4,11 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "exports": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./sqlite-bun": "./src/sqlite-bun.ts",
+    "./sqlite-node": "./src/sqlite-node.ts"
+  },
   "dependencies": {
     "@agentrail/contracts": "workspace:*",
     "kysely": "~0.28.8",

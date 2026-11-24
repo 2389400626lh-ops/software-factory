@@ -49,6 +49,7 @@ const RUNTIME = [
   "inbox-item",
   "run-summary",
   "evidence-card",
+  "ledger-entry",
 ];
 
 describe("schema files", () => {
@@ -87,7 +88,7 @@ describe("schema files", () => {
 
   it("compile under Ajv strict mode for every kind", () => {
     const kinds = schemas.flatMap((entry) => (entry.kind ? [entry.kind] : []));
-    expect(kinds).toHaveLength(15);
+    expect(kinds).toHaveLength(16);
     for (const kind of kinds) {
       expect(schemaIdFor(kind)).toContain(SCHEMA_BASE_URL);
       expect(validate(kind, null).ok).toBe(false);
