@@ -3,5 +3,5 @@ kind: Gate
 metadata: { name: protected_paths }
 spec:
   kind: policy
-  expression: "change.paths.all(p, !p.startsWith('.factory/'))"
+  pass_when: "change.paths.all(p, !p.startsWith('.factory/'))"
   enforcement: hard_mandatory

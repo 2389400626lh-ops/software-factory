@@ -1,0 +1,8 @@
+# A shared gate sees the params of the workflows that use it.
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: coverage }
+spec:
+  kind: policy
+  pass_when: "change.files_changed < 50 && params.min_coverage <= 0.9"
+  enforcement: advisory

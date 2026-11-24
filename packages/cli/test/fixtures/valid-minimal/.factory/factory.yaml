@@ -3,8 +3,12 @@ kind: Factory
 metadata: { name: demo }
 spec:
   intake:
-    - {
-        when: "work.labels.exists(l, l == 'factory')",
-        workflow: dev.issue-to-pr,
-        profile: bugfix-small,
-      }
+    sources:
+      - type: github.issue_labeled
+        when: "work.labels.exists(l, l == 'factory')"
+        workflow: dev.issue-to-pr
+  pools:
+    laptop: { providers: [{ type: docker, isolation: container }] }
+  routing:
+    - { default: laptop }
+  defaults: { runner: default }

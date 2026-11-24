@@ -1,15 +1,30 @@
 import { readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import asset from "#cel-wasm";
-import { type CelEnvironment, type CelVariables, factoryVariables } from "./env.ts";
+import { type CelEnvironment, type CelScalar, type CelVariables, factoryVariables } from "./env.ts";
 import { type CelValue, decodeValue } from "./value.ts";
 import { openReactor } from "./wasm.ts";
 
 export {
+  type CelShape,
+  type Declared,
+  fromJsonSchema,
+  fromValue,
+  intersect,
+  type JsonSchemaNode,
+  type SchemaDocument,
+  toDeclaration,
+  toVariables,
+  unify,
+} from "./declare.ts";
+export {
+  builtinVariables,
   type CelDeclaration,
   type CelEnvironment,
+  type CelScalar,
   type CelVariables,
   factoryVariables,
+  gateResultVariables,
 } from "./env.ts";
 export type { CelValue } from "./value.ts";
 
@@ -150,7 +165,8 @@ type CelSite = "risk-classify" | "stage-when" | "condition" | "template";
 type CheckRequest = {
   expression: string;
   site: CelSite;
-  expect: "bool" | "any";
+  expect: CelScalar | "any";
+  /** The exact declarations in scope. Without them, a fixed table per site is used. */
   variables?: CelVariables;
 };
 

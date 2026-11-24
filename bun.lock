@@ -49,6 +49,7 @@
       },
       "dependencies": {
         "@agentrail/cel": "workspace:*",
+        "@agentrail/contracts": "workspace:*",
         "yaml": "2.8.1",
       },
     },

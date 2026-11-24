@@ -1,0 +1,5 @@
+apiVersion: factory/v1beta1
+kind: Runner
+metadata: { name: gpu }
+spec:
+  verify_commands: { test: pytest }

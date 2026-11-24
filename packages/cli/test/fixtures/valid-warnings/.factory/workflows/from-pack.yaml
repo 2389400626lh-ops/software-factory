@@ -1,0 +1,8 @@
+# Extends a pack template that isn't installed here: a warning, not an error.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: from-pack, version: 1 }
+extends: some.pack.template@4
+spec:
+  stages:
+    - { id: implement, gates: { add: [lint] } }

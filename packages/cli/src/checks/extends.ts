@@ -1,4 +1,4 @@
-import type { Reporter } from "../report.ts";
+import { Reporter } from "../report.ts";
 import { isRec, type Rec, str } from "../util.ts";
 import { type DocEntry, entriesOf, type Workspace } from "../workspace.ts";
 
@@ -6,6 +6,8 @@ import { type DocEntry, entriesOf, type Workspace } from "../workspace.ts";
 export interface Effective {
   /** The merged `spec`. When `complete` is false it is only what this file itself declares. */
   spec: Rec;
+  /** The same, merged from each file's typed data (integers as `bigint`), for CEL types. */
+  typed: Rec;
   /** False when a base template could not be found (or the chain loops), so names may be missing. */
   complete: boolean;
 }
@@ -51,12 +53,13 @@ export function resolveExtends(
     const r = reporters.get(entry) as Reporter;
     const data = entry.data as Rec;
     const ownSpec = isRec(data.spec) ? data.spec : {};
+    const ownTyped = isRec(entry.typed) && isRec(entry.typed.spec) ? entry.typed.spec : {};
     const ext = data.extends;
-    let result: Effective = { spec: ownSpec, complete: true };
+    let result: Effective = { spec: ownSpec, typed: ownTyped, complete: true };
 
     if (ext !== undefined) {
       stack.push(entry);
-      result = { spec: ownSpec, complete: false };
+      result = { spec: ownSpec, typed: ownTyped, complete: false };
       const text = str(ext);
       const ref = text === undefined ? undefined : parseExtends(text);
       if (text === undefined || ref === undefined) {
@@ -72,7 +75,9 @@ export function resolveExtends(
           r.warn(
             entry,
             "extends-unresolved",
-            `base template ${text} isn't in .factory/workflows. Pack templates aren't available offline yet, so references that could come from it aren't checked`,
+            ws.single
+              ? `base template ${text} isn't available when one file is checked on its own, so references that could come from it aren't checked`
+              : `base template ${text} isn't in .factory/workflows. Pack templates aren't available offline yet, so references that could come from it aren't checked`,
             ["extends"],
           );
         } else if (stack.includes(base)) {
@@ -85,7 +90,13 @@ export function resolveExtends(
         } else {
           const baseEff = compute(base);
           if (baseEff.complete) {
-            result = { spec: applyOverlay(baseEff.spec, ownSpec, entry, r), complete: true };
+            // The typed merge repeats the real one; its problems are already reported.
+            const quiet = new Reporter([]);
+            result = {
+              spec: applyOverlay(baseEff.spec, ownSpec, entry, r),
+              typed: applyOverlay(baseEff.typed, ownTyped, entry, quiet),
+              complete: true,
+            };
           }
         }
       }

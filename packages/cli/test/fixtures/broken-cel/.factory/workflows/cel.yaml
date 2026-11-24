@@ -2,11 +2,21 @@ apiVersion: factory/v1beta1
 kind: WorkflowTemplate
 metadata: { name: cel, version: 1 }
 spec:
+  artifacts:
+    notes: { type: doc/notes }
+    report: { type: doc/report, schema: { type: object, properties: { score: { type: number } } } }
   risk:
     classify:
       - { when: "", tier: high }
       - { when: true, tier: medium }
       - { when: "change.lines_changed > 400", tier: low }
+    default: low
   stages:
-    - { id: a, kind: agent, when: "   " }
-    - { id: b, kind: agent, profile: "{{ }}" }
+    - { id: a, kind: agent, when: "   ", outputs: [notes] }
+    - { id: b, kind: agent, profile: "{{ }}", outputs: [report] }
+    # Not a bool. A template that names a profile must be a string.
+    - { id: c, kind: agent, when: "risk.tier", profile: "{{ report.score }}", outputs: [notes] }
+    # An artifact with no schema; an int added to a double; a field the work item doesn't have.
+    - { id: d, kind: agent, when: "notes.size > 1", outputs: [notes] }
+    - { id: e, kind: agent, when: "report.score + 1 > 2.0", outputs: [notes] }
+    - { id: f, kind: agent, when: "work.nope == 'x'", outputs: [notes] }

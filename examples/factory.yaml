@@ -51,7 +51,7 @@ spec:
 
   # First match wins. Exactly one entry is the default.
   routing:
-    - { when: "work.risk == 'low'", pool: cloud }
+    - { when: "work.riskTier == 'low'", pool: cloud }
     - { when: "work.repo == 'acme/secret-sauce'", pool: office-mac-mini }
     - { default: laptop }
 

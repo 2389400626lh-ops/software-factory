@@ -1,9 +1,14 @@
 /**
- * Builds the binary, then runs it on fixtures and compares the output to the golden files.
+ * Builds the binary, then runs it:
+ * - on the golden fixtures, comparing the output to the golden files;
+ * - on examples/, which must validate with no problems at all;
+ * - on every invalid fixture in schemas/v1beta1/fixtures/invalid, which must be rejected with
+ *   the keyword and position its `.expect.json` names (exit criterion 3, end-to-end step 4).
  * Run with `bun run smoke` from packages/cli. Exits non-zero on any mismatch.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { argsFor, INVALID_DIR, listInvalidFixtures, verify } from "../test/invalid-fixtures.ts";
 
 const root = join(import.meta.dirname, "..");
 const exe = join(root, "dist", process.platform === "win32" ? "factory.exe" : "factory");
@@ -31,6 +36,7 @@ for (const [fixture, code] of [
   ["valid-extends", 0],
   ["broken-references", 1],
   ["broken-yaml", 1],
+  ["broken-cel-scopes", 1],
 ] as const) {
   const json = runBinary(["validate", fixture, "--json"], fixtures);
   expect(
@@ -47,6 +53,38 @@ for (const [fixture, code] of [
     `exit ${human.code}\n${human.out}${human.err}`,
   );
 }
+
+// Every example validates, with no errors and no warnings.
+const examples = join(root, "..", "..", "examples");
+const ex = runBinary(["validate", examples, "--json"], examples);
+let exProblems: unknown[] = ["unparsed"];
+try {
+  exProblems = (JSON.parse(ex.out) as { problems: unknown[] }).problems;
+} catch {}
+expect(
+  "examples: exit 0, no problems",
+  ex.code === 0 && exProblems.length === 0,
+  `exit ${ex.code}\n${ex.out}${ex.err}`,
+);
+
+// Every invalid fixture is rejected with the expected keyword at the expected position.
+const invalid = listInvalidFixtures();
+let rejected = 0;
+for (const f of invalid) {
+  const human = runBinary(argsFor(f, false), INVALID_DIR);
+  const json = runBinary(argsFor(f, true), INVALID_DIR);
+  const failures = verify(
+    f,
+    { code: human.code, stdout: human.out },
+    { code: json.code, stdout: json.out },
+  );
+  if (failures.length === 0) rejected++;
+  else expect(`invalid fixture ${f.name}`, false, failures.join("\n"));
+}
+expect(
+  `invalid fixtures: ${rejected} of ${invalid.length} rejected as expected`,
+  invalid.length >= 59 && rejected === invalid.length,
+);
 
 // With no argument it finds .factory above the current directory.
 const nested = runBinary(["validate"], join(fixtures, "valid-minimal", ".factory", "gates"));

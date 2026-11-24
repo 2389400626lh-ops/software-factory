@@ -14,7 +14,8 @@ type Target =
   | "stage"
   | "artifact"
   | "workflow"
-  | "rubric";
+  | "rubric"
+  | "pool";
 
 interface Site {
   kind: Kind;
@@ -53,11 +54,27 @@ const SITES: Site[] = [
   },
   { kind: "WorkflowTemplate", pattern: p("spec.gates.*.rubric"), target: "rubric" },
   { kind: "Gate", pattern: p("spec.rubric"), target: "rubric" },
-  { kind: "TaskProfile", pattern: p("spec.runner"), target: "runner" },
+  { kind: "Runner", pattern: p("spec.pool"), target: "pool" },
+  { kind: "Factory", pattern: p("spec.routing.*.pool"), target: "pool" },
+  { kind: "Factory", pattern: p("spec.routing.*.default"), target: "pool" },
   { kind: "Factory", pattern: p("**.workflow"), target: "workflow" },
   { kind: "Factory", pattern: p("**.profile"), target: "profile" },
   { kind: "Factory", pattern: p("**.runner"), target: "runner" },
 ];
+
+/** True when the value at `path` names another object (a gate, a profile, a runner and so on). */
+export function isReferenceSite(kind: Kind, path: ReadonlyArray<string | number>): boolean {
+  return SITES.some((site) => site.kind === kind && matchPath(site.pattern, path));
+}
+
+/** Targets that live in other files. A single file given on its own can't resolve them. */
+const CROSS_FILE: ReadonlySet<Target> = new Set([
+  "profile",
+  "runner",
+  "workflow",
+  "rubric",
+  "pool",
+]);
 
 export function checkReferences(
   ws: Workspace,
@@ -71,6 +88,12 @@ export function checkReferences(
   names.set("profile", repoNames("TaskProfile"));
   names.set("runner", repoNames("Runner"));
   names.set("workflow", repoNames("WorkflowTemplate"));
+  const factory = entriesOf(ws, "Factory")[0]?.data;
+  const inlinePools =
+    isRec(factory) && isRec(factory.spec) && isRec(factory.spec.pools)
+      ? Object.keys(factory.spec.pools)
+      : [];
+  names.set("pool", new Set([...repoNames("Pool"), ...inlinePools]));
   // Names that can come from a base template are only known when the whole chain resolved.
   const known = effective?.complete ?? true;
   if (kind === "WorkflowTemplate") {
@@ -95,6 +118,7 @@ export function checkReferences(
       if (site.kind !== kind || !matchPath(site.pattern, path)) continue;
       if (hasTemplate(value)) return;
       if (!known && needsBase.includes(site.target)) return;
+      if (ws.single && CROSS_FILE.has(site.target)) return;
       const severity = site.severity ?? "error";
       if (site.target === "rubric") {
         if (!existsSync(join(ws.root, value))) {
@@ -140,6 +164,8 @@ function unknownMessage(target: Target, value: string): string {
       return `unknown task profile ${q}: no file in .factory/profiles/ has that metadata.name`;
     case "runner":
       return `unknown runner ${q}: no file in .factory/runners/ has that metadata.name`;
+    case "pool":
+      return `unknown pool ${q}: not in factory.yaml's \`pools\` or in .factory/pools/`;
     case "stage":
       return `unknown stage ${q}: no stage in this workflow has that id`;
     case "artifact":

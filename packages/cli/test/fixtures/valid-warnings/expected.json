@@ -1,0 +1,49 @@
+{
+  "ok": true,
+  "root": ".factory",
+  "files": [
+    ".factory/factory.yaml",
+    ".factory/gates/lint-check.yaml",
+    ".factory/gates/protected_paths.yaml",
+    ".factory/profiles/bugfix-small.yaml",
+    ".factory/profiles/triage.yaml",
+    ".factory/runners/default.yaml",
+    ".factory/workflows/dev.issue-to-pr.yaml",
+    ".factory/workflows/from-pack.yaml"
+  ],
+  "problems": [
+    {
+      "severity": "warning",
+      "code": "name-filename-mismatch",
+      "message": "metadata.name \"lint\" doesn't match the file name \"lint-check\"",
+      "file": ".factory/gates/lint-check.yaml",
+      "line": 3,
+      "column": 19,
+      "pointer": "/metadata/name"
+    },
+    {
+      "severity": "warning",
+      "code": "extends-unresolved",
+      "message": "base template some.pack.template@4 isn't in .factory/workflows. Pack templates aren't available offline yet, so references that could come from it aren't checked",
+      "file": ".factory/workflows/from-pack.yaml",
+      "line": 5,
+      "column": 10,
+      "pointer": "/extends"
+    }
+  ],
+  "summary": {
+    "errors": 0,
+    "warnings": 2,
+    "files": 8
+  },
+  "seams": {
+    "schemas": {
+      "name": "contracts v1beta1",
+      "stub": false
+    },
+    "cel": {
+      "name": "cel-go Wasm",
+      "stub": false
+    }
+  }
+}

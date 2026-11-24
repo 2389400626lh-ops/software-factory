@@ -11,6 +11,8 @@ factory validate            # nearest .factory/ at or above the current director
 factory validate path/to/project   # a project directory (uses its .factory/)
 factory validate path/to/.factory  # or the .factory directory itself
 factory validate --json     # machine-readable report
+factory validate file.yaml  # one file on its own, kind from its `kind:` field
+factory validate event.yaml --kind Event   # a runtime record, which has no `kind:`
 ```
 
 Exit code: `0` when there are no errors (**warnings never fail the run**), `1` when there are errors, `2` when the command line is wrong.
@@ -21,24 +23,41 @@ Human output, one line per problem, sorted by file then position:
 .factory/workflows/dev.issue-to-pr.yaml:12:21  error  unknown gate "no_such_gate": not defined in this workflow's `gates` or in .factory/gates/  [unknown-gate]
 ```
 
-`--json` prints `{ ok, root, files, problems[], summary, seams }`. Each problem has `severity`, `code` (stable, kebab-case), `message`, `file`, `line`, `column` (1-based, `null` for whole-file problems) and `pointer` (JSON pointer). `seams` says whether each checker is a stub, so a tool can tell that a pass is weak.
+`--json` prints `{ ok, root, files, problems[], summary, seams }`. Each problem has `severity`, `code` (stable, kebab-case), `message`, `file`, `line`, `column` (1-based, `null` for whole-file problems) and `pointer` (JSON pointer). A `schema` problem also has `keyword` (the JSON Schema keyword that failed, such as `enum`) and `params` (its details, such as `{ missingProperty: "policy" }`); the human output shows the keyword as `[schema:enum]`. An unknown property's `pointer`, line and column are those of the property's key. `seams` says whether each checker is a stub, so a tool can tell that a pass is weak.
+
+Schema messages say what was expected: the allowed values and the value given, the missing or unknown property (with a "did you mean" for a near miss), the expected and actual type, and what a pattern means when the schema describes it:
+
+```
+workflows/x.yaml:9:30  error  must be one of "agent", "gate", …, "loop", not "agnet"  [schema:enum]
+workflows/x.yaml:9:56  error  unknown property "output"; did you mean "outputs"?  [schema:unevaluatedProperties]
+workflows/x.yaml:9:13  error  "open-pr" doesn't match "^[a-z][a-z0-9_]{0,62}$" (A snake_case identifier that is also a valid CEL identifier)  [schema:pattern]
+```
 
 ### What it checks
 
-| Check                                                                                                                                                                                | Codes                                                                                                                                                        |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| YAML syntax, duplicate keys, one document per file                                                                                                                                   | `yaml-syntax`, `duplicate-key`                                                                                                                               |
-| Each file against its schema (via the seam)                                                                                                                                          | `schema`, `unknown-kind`, `kind-mismatch`                                                                                                                    |
-| `metadata.name` unique per kind (workflows: name@version); name matches file name (warning)                                                                                          | `duplicate-name`, `name-filename-mismatch`                                                                                                                   |
-| Stage ids unique within a workflow                                                                                                                                                   | `duplicate-stage-id`                                                                                                                                         |
-| `extends:` resolves to a template in `.factory/workflows`, with no cycle                                                                                                             | `extends-invalid`, `extends-cycle`, `extends-unresolved` (warning)                                                                                           |
-| Overlays apply cleanly: new gates and stages carry a `kind`; `{ add, remove }` list edits only remove what exists and add what doesn't                                               | `overlay-incomplete`, `overlay-remove-missing`, `overlay-add-duplicate`                                                                                      |
-| References resolve: stage → gate / approval policy / profile / runner / `feedback_to` stage, task profile → runner, gate → rubric file, `factory.yaml` → workflow / profile / runner | `unknown-gate`, `unknown-approval`, `unknown-profile`, `unknown-runner`, `unknown-stage`, `unknown-workflow`, `missing-rubric`, `unknown-artifact` (warning) |
-| Every CEL expression, through the seam                                                                                                                                               | `cel-error`, `cel-not-type-checked` (warning)                                                                                                                |
-| YAML in a directory the validator doesn't read                                                                                                                                       | `unrecognized-file` (warning)                                                                                                                                |
-| No `.factory/`, no `factory.yaml`                                                                                                                                                    | `no-factory-dir`, `missing-factory-yaml`                                                                                                                     |
+| Check                                                                                                                                                                                    | Codes                                                                                                                                                                        |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| YAML syntax, duplicate keys, one document per file                                                                                                                                       | `yaml-syntax`, `duplicate-key`                                                                                                                                               |
+| Each file against its schema (via the seam)                                                                                                                                              | `schema`, `unknown-kind`, `kind-mismatch`                                                                                                                                    |
+| `metadata.name` unique per kind (workflows: name@version); the file name is exactly `metadata.name` (warning)                                                                            | `duplicate-name`, `name-filename-mismatch`                                                                                                                                   |
+| Stage ids unique within a workflow                                                                                                                                                       | `duplicate-stage-id`                                                                                                                                                         |
+| `extends:` resolves to a template in `.factory/workflows`, with no cycle                                                                                                                 | `extends-invalid`, `extends-cycle`, `extends-unresolved` (warning)                                                                                                           |
+| Overlays apply cleanly: new gates and stages carry a `kind`; `{ add, remove }` list edits only remove what exists and add what doesn't                                                   | `overlay-incomplete`, `overlay-remove-missing`, `overlay-add-duplicate`                                                                                                      |
+| References resolve: stage → gate / approval policy / profile / runner / `feedback_to` stage, gate → rubric file, runner and routing → pool, `factory.yaml` → workflow / profile / runner | `unknown-gate`, `unknown-approval`, `unknown-profile`, `unknown-runner`, `unknown-stage`, `unknown-workflow`, `unknown-pool`, `missing-rubric`, `unknown-artifact` (warning) |
+| Every CEL expression, type-checked against the variables in scope where it sits (see "CEL scopes")                                                                                       | `cel-error`, `cel-not-type-checked` (warning, stub only)                                                                                                                     |
+| YAML in a directory the validator doesn't read                                                                                                                                           | `unrecognized-file` (warning)                                                                                                                                                |
+| No `.factory/`, no `factory.yaml`                                                                                                                                                        | `no-factory-dir`, `missing-factory-yaml`                                                                                                                                     |
 
-Files are read from `factory.yaml` and `workflows/`, `gates/`, `approvals/`, `profiles/` and `runners/` (any depth). Gates and approval policies can also be defined inline in a workflow's `spec.gates` and `spec.approvals`, as in the plan's §3.2 sketch. References resolve against the workflow's effective (merged) definition plus the standalone files.
+Files are read from `factory.yaml` and `workflows/`, `gates/`, `approvals/`, `profiles/`, `runners/` and `pools/` (any depth). Gates and approval policies can also be defined inline in a workflow's `spec.gates` and `spec.approvals`, as in the plan's §3.2 sketch. References resolve against the workflow's effective (merged) definition plus the standalone files.
+
+Two more layouts are read, because `examples/` uses them:
+
+- **A nested `.factory/`** (such as `examples/overlay/.factory/`) is a repo overlay on the templates around it. Its files are read as if they sat at the top, so its `extends:` resolves against the enclosing `workflows/`.
+- **Runtime records**, which a repo never holds: `events/` (`Event`), `work-items/` (`WorkItem`), `manifests/` (`ArtifactManifest`) and `read-models/inbox-items.yaml`, `run-summaries.yaml`, `evidence-card.yaml`. They have no `kind:`, so the location picks the schema, and a file may hold several documents separated by `---`. They get schema checks only.
+
+**One file** (`factory validate file.yaml`) gets the schema, stage-id, overlay and CEL checks. Names that live in other files (profiles, runners, pools, workflows, rubrics, a base template) can't be resolved, so those checks are skipped, as is the file-name check. Runtime records need `--kind`.
+
+**Naming convention.** A file's name is exactly its `metadata.name`: `gates/protected_paths.yaml` holds `protected_paths`. Gate and approval names are CEL identifiers (`^[a-z][a-z0-9_]*$`), so their files use underscores; workflows, profiles and runners use hyphens and dots, and so do their files.
 
 Values containing `{{ ... }}` are templates: their references can only be resolved at run time, so they are skipped, but the expression inside is type-checked.
 
@@ -46,7 +65,7 @@ Where each reference and CEL field lives is one table apiece: `SITES` in `src/ch
 
 ## The two seams
 
-Both are interfaces in [`src/seams.ts`](src/seams.ts), with stubs in `src/stubs/`, selected in [`src/defaults.ts`](src/defaults.ts).
+Both are interfaces in [`src/seams.ts`](src/seams.ts), selected in [`src/defaults.ts`](src/defaults.ts).
 
 ```ts
 interface SchemaValidator {
@@ -58,84 +77,66 @@ interface SchemaIssue {
   path: string /* JSON pointer */;
   message: string;
   at?: "key" | "value";
+  keyword?: string;
+  params?: Record<string, unknown>;
 }
 
 interface CelChecker {
   name: string;
   stub: boolean;
-  check(req: { expression: string; site: CelSite; expect: "bool" | "any" }): CelCheckResult;
+  check(req: {
+    expression: string;
+    site: CelSite;
+    expect: "bool" | "string" | "any";
+    variables?: CelVariables; // the declarations in scope, built by checks/cel-scope.ts
+  }): CelCheckResult;
 }
 type CelCheckResult =
   | { ok: true; typeChecked: boolean; type?: string }
   | { ok: false; message: string; offset?: number };
 ```
 
-`CelSite` is `risk-classify | stage-when | condition | template`. It tells the checker which variables (`work`, `change`, `risk`, `run`) are in scope.
+`defaultSeams()` returns the real implementations:
 
-Stubs:
+- **`src/real/schema-validator.ts`**: `validate(kind, doc)` from `@agentrail/contracts` (P0-01's v1beta1 schemas, ADR-0009), with Ajv's messages rewritten from each error's `params`. Errors that only restate another one are dropped: a property name's `pattern` (the `propertyNames` error says it), the per-item errors inside `contains`, and a `oneOf` of required-key branches that "matched" a value of the wrong type.
+- **`src/real/cel-checker.ts`**: `checkExpression` from `@agentrail/cel` (P0-10's cel-go Wasm build, ADR-0008), given the exact variables in scope.
 
-- **Schema stub**: the document is a mapping with `apiVersion: factory/v1beta1`, a `metadata.name`, a `spec`; for workflows, `spec.stages` is a list of mappings with a string `id` and a known stage `kind`. Nothing else.
-- **CEL stub**: the expression is a non-empty string. It returns `typeChecked: false`, which the CLI reports as the warning `not type-checked yet`.
+The stubs in `src/stubs/` stay for tests (`test/seams.test.ts`). Whenever a stub is in use, the human output ends with a note saying so.
 
-Whenever a stub is in use, the human output ends with a note saying so.
+## CEL scopes
 
-### Switching to the real implementations
+The checker sees exactly the variables an expression can read where it sits. `src/checks/cel-scope.ts` builds them from the document and what it references; `@agentrail/cel` maps schemas and values to CEL types (see its README, "Where declarations come from").
 
-Everything below happens in `src/defaults.ts` (plus two small adapter files); no check code changes.
+| Where                                       | In scope                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Every workflow site                         | `work` (from the WorkItem schema), `change`, `risk`, `run`, `params` (from the workflow's `params` defaults)                                                                                                                                                                                                     |
+| `risk.classify[].when`                      | `work`, `change`, `params` and every declared artifact (classification is redone as artifacts arrive)                                                                                                                                                                                                            |
+| A stage's `when` and templates              | the artifacts written by stages before it, in list order; `runner` (the stage's runner, else the workflow's, else factory.yaml's `defaults.runner`); each enclosing loop by its id                                                                                                                               |
+| A `loop` stage's `until`                    | as above, plus the body's outputs and the loop itself by its id (`search.generation`). `loop` is a reserved word in CEL                                                                                                                                                                                          |
+| A `wait` stage's `event.when`               | as a stage, plus `event`                                                                                                                                                                                                                                                                                         |
+| A gate's `pass_when` and `run`              | the artifacts written before (and by) every stage that uses the gate, the params of every workflow that uses it, and the fields every one of those stages' runners has. `pass_when` also sees the gate kind's result: `ci95` for `builtin.bench_compare`, `verdict`, `confidence` and `findings` for `llm_judge` |
+| An approval policy                          | the artifacts it `binds_to`; `approver` in `approvers.policy`                                                                                                                                                                                                                                                    |
+| Intake `when` and `dedupe_key`              | `event` and `work`                                                                                                                                                                                                                                                                                               |
+| `factory.yaml` routing, a profile's `match` | `work`                                                                                                                                                                                                                                                                                                           |
 
-**P0-01 (schemas), `@agentrail/contracts`**
+An artifact is readable only if its declaration has a `schema` (a closed subset of JSON Schema, `ArtifactSchema` in `workflow-template.schema.json`). When an expression fails because of scope, the error says why:
 
-1. Add `"@agentrail/contracts": "workspace:*"` to this package's `dependencies`.
-2. Add `src/adapters/schemas.ts` that wraps `validate(kind, doc)`. P0-01's return shape wasn't written when this was built, so this assumes Ajv-style errors:
-
-   ```ts
-   import { validate } from "@agentrail/contracts";
-   export const contractsSchemaValidator: SchemaValidator = {
-     name: "contracts v1beta1", stub: false,
-     validate: (kind, doc) =>
-       validate(kind, doc).errors?.map((e) => ({
-         path: e.instancePath,            // for additionalProperties, append the property name and set at: "key"
-         message: e.message ?? "invalid",
-       })) ?? [],
-   };
-   ```
-3. In `defaults.ts`, return `contractsSchemaValidator` instead of `stubSchemaValidator`.
-4. Check the kind names. The CLI uses `Factory`, `WorkflowTemplate`, `Gate`, `ApprovalPolicy`, `TaskProfile`, `Runner` (the `Kind` union in `src/seams.ts`). If P0-01 names them differently, change that union and the `DIR_KINDS` map in `src/workspace.ts`.
-5. Delete `src/stubs/schema-validator.ts` once nothing imports it, and regenerate the goldens (below).
-
-**P0-10 (CEL), `@agentrail/cel`**
-
-1. Add `"@agentrail/cel": "workspace:*"` to `dependencies`.
-2. Add `src/adapters/cel.ts` that maps `site` to a typed environment and calls `compile(expr, env)`:
-
-   ```ts
-   import { compile } from "@agentrail/cel";
-   export const typedCelChecker: CelChecker = {
-     name: "cel (typed)", stub: false,
-     check: ({ expression, site, expect }) => {
-       const r = compile(expression, envFor(site));   // envFor: work/change always; risk, run per site
-       if (!r.ok) return { ok: false, message: r.error.message, offset: r.error.offset };
-       if (expect === "bool" && r.type !== "bool") return { ok: false, message: `must evaluate to bool, not ${r.type}` };
-       return { ok: true, typeChecked: true, type: r.type };
-     },
-   };
-   ```
-3. In `defaults.ts`, return it instead of `stubCelChecker`.
-4. The compiled checker must be synchronous (the seam is). If `compile` turns out to be async (a Wasm backend may be), make `CelChecker.check` return a promise and `await` it in `src/checks/cel.ts`; that is the only caller.
-
-**Then:** regenerate and read the goldens, and add P0-01's examples and invalid fixtures as new directories under `test/fixtures/`:
-
-```sh
-UPDATE_GOLDEN=1 bun run test     # rewrites expected.txt / expected.json in every fixture
-git diff packages/cli/test       # read it: stub warnings disappear, real schema messages appear
+```
+… CEL expression "review.approved": undeclared reference to 'review' (at character 0). Note: artifact "review" isn't written by a stage that runs before this expression  [cel-error]
+… template expression "runner.verify_commands.build": undefined field 'build' (at character 22). Note: runner.verify_commands.build isn't defined by every runner this runs on (default, gpu)  [cel-error]
 ```
 
-`test/seams.test.ts` already proves the swap works with fake implementations; leave it.
+A whole-value template in a reference (`profile: "{{ triage.profile }}"`) must yield a `string`. Other templates may yield anything.
+
+Which fields hold CEL is the `FIELDS` table in `src/checks/cel.ts`. `test/cel-fields.test.ts` fails if the schemas mark a property as CEL that the table doesn't cover, or the other way round.
 
 ## Tests
 
-- `test/golden.test.ts`: every directory in `test/fixtures/` is a project. `expected.txt` and `expected.json` beside its `.factory/` are the exact output. Fixtures listed in the `clean` set at the top of the file must exit 0; every other must exit 1.
-- `test/seams.test.ts`: swapping the seams, JSON-pointer-to-line mapping, exit codes, upward search of `.factory`.
+- `test/golden.test.ts`: every directory in `test/fixtures/` is a project. `expected.txt` and `expected.json` beside its `.factory/` are the exact output. Fixtures listed in the `clean` set at the top of the file must exit 0; every other must exit 1. `broken-cel-scopes` covers the CEL scope rules. Regenerate with `UPDATE_GOLDEN=1 bun run test`, then read the diff.
+- `test/examples.test.ts`: `factory validate examples` exits 0 with no problems, using the real checkers.
+- `test/invalid-fixtures.test.ts`: every fixture in `schemas/v1beta1/fixtures/invalid` is rejected, and the output has its `.expect.json` keyword at the position of its pointer (`file:line:col`, worked out independently from the YAML). The logic is in `test/invalid-fixtures.ts`, shared with the smoke script.
+- `test/seams.test.ts`: swapping the seams, the stubs, single-file mode, JSON-pointer-to-line mapping, exit codes, upward search of `.factory`.
+- `test/schema-messages.test.ts`, `test/cel-fields.test.ts`: message rewriting, and the CEL field table against the schemas.
 - Both run under Vitest (Node 24) and `bun test`, via the root `bun run check`.
 
 Fixtures are excluded from Biome by `packages/cli/biome.json`, since some are broken YAML on purpose.
@@ -145,10 +146,10 @@ Fixtures are excluded from Biome by `packages/cli/biome.json`, since some are br
 ```sh
 cd packages/cli
 bun run build    # dist/factory: one executable for this platform (dist/ is git-ignored)
-bun run smoke    # builds it, runs it on fixtures, compares with the golden files
+bun run smoke    # builds it and runs it: golden fixtures, examples/, every invalid fixture
 ```
 
-`smoke` is a script, not a test, so `bun run check` stays fast. Wire `bun run --cwd packages/cli smoke` into CI (P0-13).
+`smoke` checks that the compiled binary validates every example and rejects every invalid fixture with the expected keyword and position: exit criterion 3 and end-to-end check step 4. It is a script, not a test, so `bun run check` stays fast. `bun run ci` runs it as the factory-binary hook.
 
 On macOS the build script signs the binary again with an ad-hoc signature (`codesign --sign -`). Bun's own linker signature gets the binary killed on exec (exit 137) on the macOS build this was developed on. Cross-compiling for other platforms is P0-09's question.
 
@@ -156,16 +157,13 @@ On macOS the build script signs the binary again with an ad-hoc signature (`code
 
 Decided here to keep going; please confirm or correct.
 
-1. **`factory.yaml` has `kind: Factory`.** The plan doesn't say. The stub requires `apiVersion` and `kind` on every file, `metadata` only when present on `Factory`, and `spec` on everything except `Factory`. Follow P0-01.
-2. **Approval policies in `.factory/approvals/*.yaml`.** The plan's §3.1 layout has no such directory (its approvals are inline under `spec.approvals`), but the P0-11 brief lists approval policies as files. Both are supported.
-3. **Overlays and the schema.** A template with `extends:` is a partial document (new gates need a `kind`, but an overridden gate may carry only `run`). The CLI validates each file against the schema as written, so P0-01's `WorkflowTemplate` schema must accept a partial `spec` when `extends` is present (or offer an overlay kind). Otherwise the CLI would have to validate the merged document and map errors back to source lines.
-4. **Pack templates are invisible offline.** `extends: dev.issue-to-pr@7` resolves only against `.factory/workflows/`. Packs are pinned in `factory.lock` and installed elsewhere. An unresolved base is a warning (`extends-unresolved`), and for that workflow the references that could come from the base (gates, approvals, stages, artifacts) are not checked. Profile and runner references still are.
-5. **`extends: name` with no version** picks the highest local version.
-6. **Overlay edits.** An overlay stage with the same `id` as a base stage patches it (maps merge, scalars and plain lists replace). `{ add: [...], remove: [...] }` edits a list (the plan shows `gates: { add: [visual] }`). A stage with a new `id` is appended. There is no syntax to delete a whole stage or gate; the plan doesn't define one.
-7. **Team-policy floors (§3.3, "validate rejects a repo config that loosens a floor")** are not checked. Floors live on the coordinator, which `validate` doesn't talk to. They need a floor file as input; Phase 2.
-8. **CEL fields and sites.** Which fields hold CEL isn't fixed until P0-01. For now: `when` anywhere, a policy gate's `expression`, and every `{{ ... }}`. The `site` passed to the checker is a guess at the scopes: `risk.classify[].when` sees `work` and `change`; stage `when` also sees `risk` and `run`.
-9. **Reference sites in `factory.yaml`.** Any `workflow`, `profile` or `runner` key (at any depth) is treated as a reference. That is a guess; narrow it when P0-01 defines intake and routing.
-10. **`spec.approvals.*.binds_to` → `spec.artifacts`** is a warning, because the plan's own sketch uses outputs (`spec`, `triage`) that its `artifacts` block doesn't declare.
-11. **Positions inside templates and CEL.** Problems point at the start of the YAML value, not at the character inside the expression. A CEL offset is quoted in the message.
-12. **Not read yet:** `factory.lock`, `policy/protected-paths.txt` and rubric contents. Only the rubric's existence is checked.
-13. **Dependency:** `yaml` 2.8.1 (ISC, by Eemeli Aro) for parsing with source positions. It is installed from npm, not copied, so `THIRD_PARTY.md` has no entry. `bun.lock` needs regenerating (see the report).
+1. **Approval policies in `.factory/approvals/*.yaml`.** The plan's §3.1 layout has no such directory (its approvals are inline under `spec.approvals`), but P0-01's schemas and examples have both. Both are supported.
+2. **Pack templates are invisible offline.** `extends: dev.issue-to-pr@7` resolves only against `.factory/workflows/` (and, for a nested overlay `.factory/`, the one around it). Packs are pinned in `factory.lock` and installed elsewhere. An unresolved base is a warning (`extends-unresolved`), and for that workflow the references that could come from the base (gates, approvals, stages, artifacts) are not checked. Profile and runner references still are.
+3. **Overlay edits.** An overlay stage with the same `id` as a base stage patches it (maps merge, scalars and plain lists replace). `{ add: [...], remove: [...] }` edits a list. A stage with a new `id` is appended. There is no syntax to delete a whole stage or gate.
+4. **Team-policy floors (§3.3, "validate rejects a repo config that loosens a floor")** are not checked. Floors live on the coordinator, which `validate` doesn't talk to. They need a floor file as input; Phase 2.
+5. **CEL scopes are this package's reading of the plan** (table above). In particular: risk rules see every declared artifact; a shared gate or approval policy sees only what every workflow and stage that uses it provides; `run`, `change`, `event` and `approver` are hand-declared in `@agentrail/cel`'s `builtinVariables`, since no schema describes them; the gate result shapes (`gateResultVariables`) cover `builtin.bench_compare` and `llm_judge` only.
+6. **`dyn` isn't in the CEL engine yet.** Where a schema leaves a type open, the field is left out and an expression that reads it fails with a note saying why. See `@agentrail/cel`'s README.
+7. **`spec.approvals.*.binds_to` → `spec.artifacts`** is a warning, because the plan's own sketch binds to outputs its `artifacts` block doesn't declare.
+8. **Positions inside templates and CEL.** Problems point at the start of the YAML value, not at the character inside the expression. A CEL offset is quoted in the message.
+9. **Not read yet:** `factory.lock`, `policy/protected-paths.txt` and rubric contents. Only the rubric's existence is checked.
+10. **Dependency:** `yaml` 2.8.1 (ISC, by Eemeli Aro) for parsing with source positions, from npm, so `THIRD_PARTY.md` has no entry.

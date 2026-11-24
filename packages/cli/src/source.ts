@@ -1,11 +1,13 @@
 import {
   type Document,
+  isAlias,
   isMap,
   isNode,
   isPair,
   isScalar,
   isSeq,
   LineCounter,
+  parseAllDocuments,
   parseDocument,
 } from "yaml";
 
@@ -37,12 +39,31 @@ export function parseSource(
   const lineCounter = new LineCounter();
   const doc = parseDocument(text, { lineCounter, prettyErrors: false, keepSourceTokens: false });
   const src: SourceFile = { file, text, doc, lineCounter };
+  return { src, problems: documentProblems(src) };
+}
+
+/** A file of runtime records may hold several YAML documents, separated by `---`. */
+export function parseSources(
+  file: string,
+  text: string,
+): { srcs: SourceFile[]; problems: ParseProblem[] } {
+  const lineCounter = new LineCounter();
+  const parsed = parseAllDocuments(text, { lineCounter, prettyErrors: false });
+  // An empty stream (no documents at all) comes back as a non-array.
+  const docs: Document.Parsed[] = Array.isArray(parsed) ? parsed : [];
+  const srcs = docs.map((doc) => ({ file, text, doc, lineCounter }));
+  return { srcs, problems: srcs.flatMap(documentProblems) };
+}
+
+function toPos(lineCounter: LineCounter, offset: number | undefined): Position {
+  if (offset === undefined) return { line: 1, column: 1 };
+  const p = lineCounter.linePos(offset);
+  return { line: p.line, column: p.col };
+}
+
+function documentProblems(src: SourceFile): ParseProblem[] {
+  const { doc, lineCounter } = src;
   const problems: ParseProblem[] = [];
-  const toPos = (offset: number | undefined): Position => {
-    if (offset === undefined) return { line: 1, column: 1 };
-    const p = lineCounter.linePos(offset);
-    return { line: p.line, column: p.col };
-  };
   for (const e of doc.errors) {
     problems.push({
       severity: "error",
@@ -51,7 +72,7 @@ export function parseSource(
         e.code === "MULTIPLE_DOCS"
           ? "a file must hold exactly one YAML document (remove the `---` separator)"
           : firstLine(e.message),
-      pos: toPos(e.pos[0]),
+      pos: toPos(lineCounter, e.pos[0]),
     });
   }
   for (const w of doc.warnings) {
@@ -59,10 +80,41 @@ export function parseSource(
       severity: "warning",
       code: "yaml-warning",
       message: firstLine(w.message),
-      pos: toPos(w.pos[0]),
+      pos: toPos(lineCounter, w.pos[0]),
     });
   }
-  return { src, problems };
+  return problems;
+}
+
+/**
+ * The document as plain data, with integers written as integers (`5`) turned into `bigint` and
+ * decimals (`5.0`, `0.03`, `1e3`) left as `number`. CEL types `int` and `double` apart, so this is
+ * what the CEL scope reads for params and runner config.
+ */
+export function typedData(src: SourceFile): unknown {
+  const go = (node: unknown, depth: number): unknown => {
+    if (depth > 64) return undefined;
+    if (isAlias(node)) return go(node.resolve(src.doc), depth + 1);
+    if (isMap(node)) {
+      const out: Record<string, unknown> = {};
+      for (const pair of node.items) {
+        const key = isScalar(pair.key) ? String(pair.key.value) : String(pair.key);
+        out[key] = go(pair.value, depth + 1);
+      }
+      return out;
+    }
+    if (isSeq(node)) return node.items.map((n) => go(n, depth + 1));
+    if (isScalar(node)) {
+      const v = node.value;
+      if (typeof v === "number" && Number.isSafeInteger(v)) {
+        const written = typeof node.source === "string" ? node.source : String(v);
+        return /[.eE]|inf|nan/i.test(written) ? v : BigInt(v);
+      }
+      return v;
+    }
+    return undefined;
+  };
+  return go(src.doc.contents, 0);
 }
 
 function firstLine(s: string): string {

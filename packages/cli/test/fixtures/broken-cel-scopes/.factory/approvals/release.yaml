@@ -1,0 +1,11 @@
+# A shared approval policy reads the artifacts it binds to, and nothing else.
+apiVersion: factory/v1beta1
+kind: ApprovalPolicy
+metadata: { name: release }
+spec:
+  quorum:
+    - { name: owners, approvers: { resolver: codeowners }, count: 1, when: "build.passed" }
+    - name: release
+      approvers: { policy: "'release' in approver.teams && review.approved" }
+      count: 1
+  binds_to: build

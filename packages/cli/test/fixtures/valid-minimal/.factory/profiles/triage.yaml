@@ -2,5 +2,4 @@ apiVersion: factory/v1beta1
 kind: TaskProfile
 metadata: { name: triage }
 spec:
-  runner: default
-  tools: { allow: [read] }
+  context: { budget_tokens: 4000 }

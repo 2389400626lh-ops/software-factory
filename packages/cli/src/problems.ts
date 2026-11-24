@@ -12,6 +12,10 @@ export interface Problem {
   column: number | null;
   /** JSON pointer into the document, when there is one. */
   pointer?: string;
+  /** For `schema` problems: the JSON Schema keyword that failed, such as `enum`. */
+  keyword?: string;
+  /** For `schema` problems: the keyword's details, such as `{ missingProperty: "policy" }`. */
+  params?: Readonly<Record<string, unknown>>;
 }
 
 export function compareProblems(a: Problem, b: Problem): number {

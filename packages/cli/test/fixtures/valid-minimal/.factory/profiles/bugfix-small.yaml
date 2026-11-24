@@ -2,4 +2,5 @@ apiVersion: factory/v1beta1
 kind: TaskProfile
 metadata: { name: bugfix-small }
 spec:
-  runner: default
+  match: "work.class in ['bugfix', 'docs']"
+  context: { budget_tokens: 8000 }

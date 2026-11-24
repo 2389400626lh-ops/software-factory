@@ -3,3 +3,4 @@ kind: Runner
 metadata: { name: default }
 spec:
   resources: { cpu: 4, memory_gb: 8 }
+  pool: gpu

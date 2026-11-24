@@ -1,0 +1,5 @@
+apiVersion: factory/v1beta1
+kind: Runner
+metadata: { name: default }
+spec:
+  verify_commands: { test: bun test, build: bun run build }

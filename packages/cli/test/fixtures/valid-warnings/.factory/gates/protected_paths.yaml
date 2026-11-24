@@ -1,0 +1,7 @@
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: protected_paths }
+spec:
+  kind: policy
+  pass_when: "change.paths.all(p, !p.startsWith('.factory/'))"
+  enforcement: hard_mandatory

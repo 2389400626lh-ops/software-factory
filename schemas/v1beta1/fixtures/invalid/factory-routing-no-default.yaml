@@ -6,4 +6,4 @@ spec:
   pools:
     cloud: { providers: [{ type: e2b, isolation: microvm }] }
   routing:
-    - { when: "work.risk == 'low'", pool: cloud }
+    - { when: "work.riskTier == 'low'", pool: cloud }

@@ -1,9 +1,8 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { Problem } from "./problems.ts";
-import type { Kind } from "./seams.ts";
-import { KINDS } from "./seams.ts";
-import { locate, parseSource, type SourceFile } from "./source.ts";
+import { isRecordKind, KINDS, type Kind, type RecordKind } from "./seams.ts";
+import { locate, parseSource, parseSources, type SourceFile, typedData } from "./source.ts";
 import { isRec, type Rec, str } from "./util.ts";
 
 /** One loaded YAML file. */
@@ -18,6 +17,10 @@ export interface DocEntry {
   kind: Kind | undefined;
   /** The parsed document. Only meaningful when it is a mapping. */
   data: unknown;
+  /** The same document with integer literals as `bigint` (see `typedData`). */
+  typed: unknown;
+  /** Which document in the file this is (files of runtime records can hold several). */
+  index: number;
   /** `metadata.name`, when present. */
   name: string | undefined;
   /** True when the YAML parsed without errors. */
@@ -33,6 +36,11 @@ export interface Workspace {
   /** Everything that isn't a YAML document we load, for example `rubrics/code.md`. */
   otherFiles: Set<string>;
   problems: Problem[];
+  /**
+   * True when one file was given rather than a `.factory` directory. Only what the file itself
+   * defines can be resolved, so checks against other files are skipped.
+   */
+  single: boolean;
 }
 
 const DIR_KINDS: Record<string, Kind> = {
@@ -41,7 +49,42 @@ const DIR_KINDS: Record<string, Kind> = {
   approvals: "ApprovalPolicy",
   profiles: "TaskProfile",
   runners: "Runner",
+  pools: "Pool",
 };
+
+/**
+ * Directories of runtime records. A repo never has them; example and fixture sets do. Their
+ * documents have no `kind`, so the directory (or, under `read-models/`, the file name) gives it.
+ */
+const RECORD_DIRS: Record<string, RecordKind> = {
+  events: "Event",
+  "work-items": "WorkItem",
+  manifests: "ArtifactManifest",
+};
+const READ_MODELS: Record<string, RecordKind> = {
+  "inbox-items": "InboxItem",
+  "run-summaries": "RunSummary",
+  "evidence-card": "EvidenceCard",
+  "evidence-cards": "EvidenceCard",
+};
+
+/**
+ * The kind a file's location implies. A `.factory/` nested inside the one being checked is a
+ * repo overlay on the templates around it (examples/overlay/.factory): its files are read as if
+ * they sat at the top, so `extends:` resolves against the enclosing workflows.
+ */
+function kindForPath(rel: string): Kind | undefined {
+  const parts = rel.split("/");
+  const inner = parts.slice(parts.lastIndexOf(".factory") + 1);
+  if (inner.length === 1 && inner[0] === FACTORY_FILE) return "Factory";
+  const first = inner[0] as string;
+  if (inner.length > 1 && DIR_KINDS[first]) return DIR_KINDS[first];
+  if (inner.length > 1 && RECORD_DIRS[first]) return RECORD_DIRS[first];
+  if (inner.length === 2 && first === "read-models") {
+    return READ_MODELS[(inner[1] as string).replace(/\.ya?ml$/i, "")];
+  }
+  return undefined;
+}
 
 export const FACTORY_FILE = "factory.yaml";
 
@@ -103,9 +146,7 @@ export function loadWorkspace(root: string): Workspace {
       otherFiles.add(rel);
       continue;
     }
-    const first = rel.split("/")[0] as string;
-    const isFactoryFile = rel === FACTORY_FILE;
-    const dirKind: Kind | undefined = isFactoryFile ? "Factory" : DIR_KINDS[first];
+    const dirKind = kindForPath(rel);
     if (dirKind === undefined) {
       problems.push({
         severity: "warning",
@@ -117,22 +158,65 @@ export function loadWorkspace(root: string): Workspace {
       });
       continue;
     }
-    const text = readFileSync(abs, "utf8");
-    const { src, problems: parseProblems } = parseSource(display, text);
-    for (const p of parseProblems) {
-      problems.push({
-        severity: p.severity,
-        code: p.code,
-        message: p.message,
-        file: display,
-        line: p.pos.line,
-        column: p.pos.column,
-      });
-    }
+    loadFile(abs, display, dirKind, entries, problems);
+  }
+  return { root, rootDisplay, entries, otherFiles, problems, single: false };
+}
+
+/**
+ * One file on its own, such as an invalid fixture. Its kind is `kind` when given, else the
+ * document's `kind:` field. `display` is how the file is named in the output.
+ */
+export function loadSingleFile(abs: string, display: string, kind: Kind | undefined): Workspace {
+  const entries: DocEntry[] = [];
+  const problems: Problem[] = [];
+  let dirKind = kind;
+  if (dirKind === undefined) {
+    const { src } = parseSource(display, readFileSync(abs, "utf8"));
+    const data = src.doc.errors.length === 0 ? src.doc.toJS() : undefined;
+    dirKind = KINDS.find((k) => isRec(data) && k === data.kind);
+  }
+  loadFile(abs, display, dirKind, entries, problems);
+  return {
+    root: dirname(abs),
+    rootDisplay: dirname(display),
+    entries,
+    otherFiles: new Set(),
+    problems,
+    single: true,
+  };
+}
+
+function loadFile(
+  abs: string,
+  display: string,
+  dirKind: Kind | undefined,
+  entries: DocEntry[],
+  problems: Problem[],
+): void {
+  const text = readFileSync(abs, "utf8");
+  const multi = isRecordKind(dirKind);
+  const parsedFile = multi
+    ? parseSources(display, text)
+    : (() => {
+        const one = parseSource(display, text);
+        return { srcs: [one.src], problems: one.problems };
+      })();
+  for (const p of parsedFile.problems) {
+    problems.push({
+      severity: p.severity,
+      code: p.code,
+      message: p.message,
+      file: display,
+      line: p.pos.line,
+      column: p.pos.column,
+    });
+  }
+  parsedFile.srcs.forEach((src, index) => {
     const parsed = src.doc.errors.length === 0;
     const data = parsed ? src.doc.toJS() : undefined;
     const declared = isRec(data) ? str(data.kind) : undefined;
-    const kind = KINDS.find((k) => k === declared);
+    const kind = multi ? dirKind : KINDS.find((k) => k === declared);
     const meta = isRec(data) && isRec(data.metadata) ? data.metadata : undefined;
     entries.push({
       file: display,
@@ -141,11 +225,12 @@ export function loadWorkspace(root: string): Workspace {
       dirKind,
       kind,
       data,
+      typed: parsed ? typedData(src) : undefined,
+      index,
       name: meta ? str(meta.name) : undefined,
       parsed,
     });
-  }
-  return { root, rootDisplay, entries, otherFiles, problems };
+  });
 }
 
 /** Entries of one kind, by the directory they live in. */

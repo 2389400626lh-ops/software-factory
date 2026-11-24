@@ -1,11 +1,11 @@
 import { celGoChecker } from "./real/cel-checker.ts";
+import { contractsSchemaValidator } from "./real/schema-validator.ts";
 import type { Seams } from "./seams.ts";
-import { stubSchemaValidator } from "./stubs/schema-validator.ts";
 
 /**
- * The one place the real implementations get wired in. See README, "Switching to the real
- * implementations".
+ * The real implementations: P0-01's v1beta1 schemas and P0-10's cel-go checker. The stubs in
+ * `src/stubs/` are kept only for tests.
  */
 export function defaultSeams(): Seams {
-  return { schemas: stubSchemaValidator, cel: celGoChecker };
+  return { schemas: contractsSchemaValidator, cel: celGoChecker };
 }

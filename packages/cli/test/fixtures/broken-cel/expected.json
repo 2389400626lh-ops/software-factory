@@ -11,25 +11,51 @@
       "code": "cel-error",
       "message": "CEL expression \"\": expression must be a non-empty string (at character 0)",
       "file": ".factory/workflows/cel.yaml",
-      "line": 7,
+      "line": 10,
       "column": 17,
       "pointer": "/spec/risk/classify/0/when"
+    },
+    {
+      "severity": "error",
+      "code": "schema",
+      "message": "must not be empty",
+      "file": ".factory/workflows/cel.yaml",
+      "line": 10,
+      "column": 17,
+      "pointer": "/spec/risk/classify/0/when",
+      "keyword": "minLength",
+      "params": {
+        "limit": 1
+      }
     },
     {
       "severity": "error",
       "code": "cel-error",
       "message": "this must be a CEL expression written as a string",
       "file": ".factory/workflows/cel.yaml",
-      "line": 8,
+      "line": 11,
       "column": 17,
       "pointer": "/spec/risk/classify/1/when"
+    },
+    {
+      "severity": "error",
+      "code": "schema",
+      "message": "must be a string, not a boolean",
+      "file": ".factory/workflows/cel.yaml",
+      "line": 11,
+      "column": 17,
+      "pointer": "/spec/risk/classify/1/when",
+      "keyword": "type",
+      "params": {
+        "type": "string"
+      }
     },
     {
       "severity": "error",
       "code": "cel-error",
       "message": "CEL expression \"   \": expression must be a non-empty string (at character 0)",
       "file": ".factory/workflows/cel.yaml",
-      "line": 11,
+      "line": 15,
       "column": 35,
       "pointer": "/spec/stages/0/when"
     },
@@ -38,20 +64,65 @@
       "code": "cel-error",
       "message": "template expression \"\": expression must be a non-empty string (at character 0)",
       "file": ".factory/workflows/cel.yaml",
-      "line": 12,
+      "line": 16,
       "column": 38,
       "pointer": "/spec/stages/1/profile"
+    },
+    {
+      "severity": "error",
+      "code": "cel-error",
+      "message": "CEL expression \"risk.tier\": expected bool result, got string (at character 4)",
+      "file": ".factory/workflows/cel.yaml",
+      "line": 18,
+      "column": 35,
+      "pointer": "/spec/stages/2/when"
+    },
+    {
+      "severity": "error",
+      "code": "cel-error",
+      "message": "template expression \"report.score\": expected string result, got double (at character 6)",
+      "file": ".factory/workflows/cel.yaml",
+      "line": 18,
+      "column": 57,
+      "pointer": "/spec/stages/2/profile"
+    },
+    {
+      "severity": "error",
+      "code": "cel-error",
+      "message": "CEL expression \"notes.size > 1\": undeclared reference to 'notes' (at character 0). Note: artifact \"notes\" declares no `schema`, so CEL can't read its fields; add spec.artifacts.notes.schema",
+      "file": ".factory/workflows/cel.yaml",
+      "line": 20,
+      "column": 35,
+      "pointer": "/spec/stages/3/when"
+    },
+    {
+      "severity": "error",
+      "code": "cel-error",
+      "message": "CEL expression \"report.score + 1 > 2.0\": found no matching overload for '_+_' applied to '(double, int)' (at character 13)",
+      "file": ".factory/workflows/cel.yaml",
+      "line": 21,
+      "column": 35,
+      "pointer": "/spec/stages/4/when"
+    },
+    {
+      "severity": "error",
+      "code": "cel-error",
+      "message": "CEL expression \"work.nope == 'x'\": undefined field 'nope' (at character 4)",
+      "file": ".factory/workflows/cel.yaml",
+      "line": 22,
+      "column": 35,
+      "pointer": "/spec/stages/5/when"
     }
   ],
   "summary": {
-    "errors": 4,
+    "errors": 11,
     "warnings": 0,
     "files": 2
   },
   "seams": {
     "schemas": {
-      "name": "stub",
-      "stub": true
+      "name": "contracts v1beta1",
+      "stub": false
     },
     "cel": {
       "name": "cel-go Wasm",

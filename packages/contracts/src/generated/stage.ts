@@ -182,7 +182,10 @@ export type FanoutStage = StageCommon & {
  */
 export type LoopStage = StageCommon & {
   kind: "loop";
-  /** Checked after each iteration. The 'loop' variable gives the iteration count and progress. */
+  /**
+   * Checked after each iteration. The loop's own id gives its iteration count and progress, as in
+   * 'search.generation' ('loop' is a reserved word in CEL).
+   */
   until: Cel;
   body: Stage[];
   max_iterations?: number;
