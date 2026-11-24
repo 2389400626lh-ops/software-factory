@@ -1,0 +1,444 @@
+import { createReadStream } from "node:fs";
+import { posix } from "node:path";
+import type { Runner } from "@agentrail/contracts";
+import type {
+  EvidenceLink,
+  EvidenceSink,
+  ExecResult,
+  GateContext,
+  GateOutcome,
+  VerifierProvider,
+  VerifierWorkspace,
+} from "@agentrail/gates";
+import type { Sandbox, SandboxProvider, SandboxSpec } from "@agentrail/sandbox";
+import { createDockerProvider } from "@agentrail/sandbox/docker";
+import { createLocalProvider } from "@agentrail/sandbox/local";
+import { type GitAuth, type Revision, stageCheckouts, VerifierError } from "./checkout.ts";
+import { scannerBinary } from "./gitleaks.ts";
+
+export const DEFAULT_VERIFIER_IMAGE =
+  "python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50";
+
+export type VerifierOptions = {
+  evidence: EvidenceSink;
+  /** Local is direct execution for trusted repos. It has no network or filesystem isolation. */
+  isolation?: "docker" | "local";
+  resolveRunner?: (name?: string) => Runner["spec"] | Promise<Runner["spec"]>;
+  gitAuth?: GitAuth;
+  /** Optional adapter, e.g. a Docker-compatible adapter that enforces runner allowlists. */
+  sandboxProvider?: SandboxProvider;
+  outputLimitBytes?: number;
+  /** Optional host file containing an executable that matches a pinned checksum. Required for local scanning. */
+  gitleaksPath?: string;
+};
+
+/** Additional file operations used by the built-in gates and their in-process fakes. */
+export interface ExecutionWorkspace extends VerifierWorkspace {
+  readonly verifyCommands?: Record<string, string>;
+  writeFile?(rev: Revision, path: string, data: Uint8Array): Promise<void>;
+  installScanner?(): Promise<void>;
+  reset?(rev: Revision): Promise<void>;
+}
+
+type Allocation = {
+  box: Promise<Sandbox>;
+  ready: Promise<Sandbox>;
+  release?: Promise<void>;
+};
+
+type ScopeOptions = {
+  runner?: string;
+  signal: AbortSignal;
+  evidence: EvidenceSink;
+  links?: EvidenceLink[];
+  scanOnly?: boolean;
+  timeoutMs?: number;
+};
+const scopes = new WeakMap<
+  VerifierWorkspace,
+  (options: ScopeOptions) => Promise<ExecutionWorkspace>
+>();
+
+export function relativePath(path: string): string {
+  if (
+    !path ||
+    path.startsWith("/") ||
+    path.includes("\0") ||
+    path.split("/").some((part) => part === ".." || part.toLowerCase() === ".git")
+  ) {
+    throw new VerifierError("Expected a safe path relative to the checkout");
+  }
+  return posix.normalize(path);
+}
+
+async function collect(stream: AsyncIterable<Uint8Array>) {
+  const buffers: Uint8Array[] = [];
+  for await (const chunk of stream) buffers.push(chunk);
+  return Buffer.concat(buffers);
+}
+
+function clipped(bytes: Uint8Array, limit: number) {
+  return new TextDecoder().decode(bytes.subarray(0, limit), { stream: bytes.length > limit });
+}
+
+async function run(
+  box: Sandbox,
+  cwd: string,
+  command: Parameters<VerifierWorkspace["exec"]>[1],
+  signal: AbortSignal,
+  limit: number,
+  evidence: EvidenceSink,
+  label: string,
+  links?: EvidenceLink[],
+): Promise<ExecResult> {
+  signal.throwIfAborted();
+  const started = performance.now();
+  const { argv, ...options } = command;
+  const process = await box.exec(argv, { ...options, cwd });
+  let killing: Promise<void> | undefined;
+  const cancel = () => {
+    killing = process.kill("SIGKILL").catch(() => {});
+  };
+  try {
+    // Attach both readers before a pending cancellation can drain their pipes.
+    const stdout = collect(process.stdout);
+    const stderr = collect(process.stderr);
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) cancel();
+    const [exit, out, err] = await Promise.all([process.exit, stdout, stderr]);
+    const durationMs = Math.round(performance.now() - started);
+    const stored = await Promise.all([
+      evidence.put({
+        kind: "log",
+        label: `${label} stdout`,
+        mediaType: "text/plain",
+        content: out,
+      }),
+      evidence.put({
+        kind: "log",
+        label: `${label} stderr`,
+        mediaType: "text/plain",
+        content: err,
+      }),
+    ]);
+    links?.push(...stored);
+    return {
+      ...exit,
+      reason: exit.reason === "killed" ? "signal" : exit.reason,
+      stdout: clipped(out, limit),
+      stderr: clipped(err, limit),
+      durationMs,
+    };
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    await killing;
+  }
+}
+
+function sandboxSpec(runner: Runner["spec"], local: boolean): SandboxSpec {
+  if (runner.isolation && !runner.isolation.includes(local ? "direct" : "container")) {
+    throw new VerifierError("The runner does not permit this verifier isolation tier");
+  }
+  const { devcontainer, image } = runner.environment ?? {};
+  if (devcontainer && !image)
+    throw new VerifierError("Resolve the runner devcontainer to an image first");
+  const ttl = runner.lifetime?.ttl ?? "1h";
+  const units: Record<string, number> = {
+    s: 1000,
+    m: 60_000,
+    h: 3_600_000,
+    d: 86_400_000,
+    w: 604_800_000,
+  };
+  const ttlMs = Number(ttl.slice(0, -1)) * (units[ttl.slice(-1)] ?? 0);
+  const allowed = runner.egress?.allow ?? [];
+  const resources = runner.resources;
+  return {
+    ttlMs,
+    ...(!local || image ? { image: image ?? DEFAULT_VERIFIER_IMAGE } : {}),
+    ...(!local || allowed.length
+      ? {
+          network: allowed.length ? { mode: "allowlist", allow: allowed } : { mode: "deny-all" },
+        }
+      : {}),
+    ...(resources
+      ? {
+          resources: {
+            cpus: resources.cpu,
+            memoryMiB: Math.ceil(resources.memory_gb * 1024),
+            ...(resources.disk_gb !== undefined ? { diskGiB: resources.disk_gb } : {}),
+            ...(resources.gpu !== undefined
+              ? { gpu: { type: "runner", count: resources.gpu } }
+              : {}),
+          },
+        }
+      : {}),
+    labels: { workload: "verifier" },
+  };
+}
+
+export function createVerifierProvider(options: VerifierOptions): VerifierProvider {
+  const kind = options.isolation ?? "docker";
+  const provider =
+    options.sandboxProvider ??
+    (kind === "local"
+      ? createLocalProvider()
+      : createDockerProvider({
+          image: DEFAULT_VERIFIER_IMAGE,
+          containerNamePrefix: "sf-p1-02-verifier",
+        }));
+  const limit = options.outputLimitBytes ?? 64 * 1024;
+  if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid verifier output limit");
+
+  return async (change, pass) => {
+    const staged = await stageCheckouts(change, pass.signal, options.gitAuth);
+    const boxes = new Set<Allocation>();
+    const lifecycle = new AbortController();
+    let disposal: Promise<void> | undefined;
+
+    async function scope(config: ScopeOptions): Promise<ExecutionWorkspace> {
+      const signal = AbortSignal.any([pass.signal, config.signal, lifecycle.signal]);
+      signal.throwIfAborted();
+      const name = config.runner ?? pass.runner;
+      if (name && !options.resolveRunner)
+        throw new VerifierError("The named verifier runner is unresolved");
+      const runner = (await options.resolveRunner?.(name)) ?? {};
+      if (
+        runner.egress?.allow.length &&
+        (!options.sandboxProvider || !provider.capabilities().egressControl)
+      ) {
+        throw new VerifierError("This sandbox provider cannot enforce the runner egress allowlist");
+      }
+      const spec = sandboxSpec(runner, kind === "local");
+      const revisions = new Map<Revision, Allocation>();
+      let closed = false;
+
+      async function prepare(box: Sandbox, rev: Revision): Promise<Sandbox> {
+        signal.throwIfAborted();
+        if (!config.scanOnly) {
+          await box.files.putTar("checkout", createReadStream(staged.archive(rev), { signal }));
+          for (const setup of runner.setup ?? []) {
+            const result = await run(
+              box,
+              "checkout",
+              {
+                argv: ["/bin/sh", "-c", setup],
+                ...(config.timeoutMs === undefined ? {} : { timeoutMs: config.timeoutMs }),
+              },
+              signal,
+              limit,
+              config.evidence,
+              `${rev} setup`,
+              config.links,
+            );
+            if (result.reason === "timeout")
+              throw new DOMException("Runner setup timed out", "TimeoutError");
+            if (result.reason !== "exit" || result.code !== 0)
+              throw new VerifierError(`${rev} runner setup failed`);
+          }
+        } else {
+          // Create a neutral checkout path for scanner input and tooling.
+          await box.files.write("checkout/control/empty", new Uint8Array());
+        }
+        signal.throwIfAborted();
+        return box;
+      }
+
+      function forRev(rev: Revision) {
+        if (lifecycle.signal.aborted || closed)
+          throw new VerifierError("Verifier workspace has been disposed");
+        signal.throwIfAborted();
+        const existing = revisions.get(rev);
+        if (existing) return existing.ready;
+        const box = provider.create(spec);
+        const pending = { box, ready: box.then((sandbox) => prepare(sandbox, rev)) };
+        revisions.set(rev, pending);
+        boxes.add(pending);
+        return pending.ready;
+      }
+
+      return {
+        verifyCommands: runner.verify_commands ?? {},
+        async exec(rev, command, commandSignal) {
+          const cwd = posix.join("checkout", relativePath(command.cwd ?? "."));
+          const combined = commandSignal ? AbortSignal.any([signal, commandSignal]) : signal;
+          combined.throwIfAborted();
+          return run(
+            await forRev(rev),
+            cwd,
+            command,
+            combined,
+            limit,
+            config.evidence,
+            rev,
+            config.links,
+          );
+        },
+        async readFile(rev, path) {
+          const target = posix.join("checkout", relativePath(path));
+          const box = await forRev(rev);
+          return box.files.read(target).catch(() => null);
+        },
+        async writeFile(rev, path, data) {
+          const target = posix.join("checkout", relativePath(path));
+          const box = await forRev(rev);
+          await box.files.write(target, data);
+        },
+        async installScanner() {
+          if (!config.scanOnly)
+            throw new VerifierError("Scanner tooling requires a dedicated workspace");
+          const binary = await scannerBinary(kind, signal, options.gitleaksPath);
+          const box = await forRev("head");
+          await box.files.write("checkout/control/gitleaks", binary);
+        },
+        async reset(rev) {
+          const pending = revisions.get(rev);
+          if (!pending) return;
+          await release(pending);
+          revisions.delete(rev);
+        },
+        async dispose() {
+          closed = true;
+          await Promise.all([...revisions.values()].map(release));
+        },
+      };
+    }
+
+    function release(pending: Allocation) {
+      if (!boxes.has(pending)) return Promise.resolve();
+      pending.release ??= (async () => {
+        await pending.ready.catch(() => {});
+        const box = await pending.box.catch(() => undefined);
+        await box?.destroy();
+        boxes.delete(pending);
+      })().finally(() => {
+        delete pending.release;
+      });
+      return pending.release;
+    }
+
+    let direct: Promise<ExecutionWorkspace> | undefined;
+    function directScope() {
+      direct ??= scope({ signal: pass.signal, evidence: options.evidence });
+      return direct;
+    }
+    const workspace: VerifierWorkspace = {
+      async exec(rev, command, signal) {
+        return (await directScope()).exec(rev, command, signal);
+      },
+      async readFile(rev, path) {
+        return (await directScope()).readFile(rev, path);
+      },
+      async dispose() {
+        lifecycle.abort();
+        disposal ??= (async () => {
+          const results = await Promise.allSettled([...boxes].map(release));
+          await staged.dispose();
+          if (results.some((result) => result.status === "rejected")) {
+            throw new VerifierError("Could not dispose every verifier sandbox");
+          }
+        })().finally(() => {
+          disposal = undefined;
+        });
+        await disposal;
+      },
+    };
+    scopes.set(workspace, scope);
+    return workspace;
+  };
+}
+
+export async function inExecution(
+  ctx: GateContext,
+  evaluate: (
+    workspace: ExecutionWorkspace,
+    signal: AbortSignal,
+    evidence: EvidenceLink[],
+  ) => Promise<GateOutcome>,
+): Promise<GateOutcome> {
+  if (!ctx.workspace)
+    return { result: "error", summary: "Execution gate needs a verifier workspace" };
+  const evidence: EvidenceLink[] = [];
+  const deadline = AbortSignal.timeout(ctx.gate.timeoutMs);
+  const signal = AbortSignal.any([deadline, ctx.signal]);
+  const factory = scopes.get(ctx.workspace);
+  let workspace: ExecutionWorkspace | undefined;
+  let outcome: GateOutcome | undefined;
+  try {
+    workspace = factory
+      ? await factory({
+          ...(ctx.gate.spec.runner ? { runner: ctx.gate.spec.runner } : {}),
+          signal,
+          evidence: ctx.evidence,
+          links: evidence,
+          timeoutMs: ctx.gate.timeoutMs,
+          scanOnly: ctx.gate.spec.kind === "builtin.secret_scan",
+        })
+      : withEvidence(ctx.workspace, ctx.evidence, evidence);
+    outcome = await evaluate(workspace, signal, evidence);
+    signal.throwIfAborted();
+  } catch (error) {
+    const timedOut =
+      signal.reason?.name === "TimeoutError" ||
+      (error instanceof Error && error.name === "TimeoutError");
+    outcome = timedOut
+      ? {
+          result: "fail",
+          summary: "Verification timed out",
+          ...(outcome?.reproduce ? { reproduce: outcome.reproduce } : {}),
+        }
+      : {
+          result: "error",
+          summary: signal.aborted
+            ? "Verification was cancelled"
+            : error instanceof VerifierError
+              ? error.message
+              : "Verifier operation failed",
+        };
+  }
+  if (factory && workspace) {
+    try {
+      await workspace.dispose();
+    } catch {
+      outcome = { result: "error", summary: "Could not dispose the verifier sandbox" };
+    }
+  }
+  return { ...outcome, ...(evidence.length ? { evidence } : {}) };
+}
+
+function withEvidence(
+  workspace: ExecutionWorkspace,
+  sink: EvidenceSink,
+  links: EvidenceLink[],
+): ExecutionWorkspace {
+  return {
+    ...(workspace.verifyCommands ? { verifyCommands: workspace.verifyCommands } : {}),
+    ...(workspace.writeFile ? { writeFile: workspace.writeFile.bind(workspace) } : {}),
+    ...(workspace.installScanner
+      ? { installScanner: workspace.installScanner.bind(workspace) }
+      : {}),
+    ...(workspace.reset ? { reset: workspace.reset.bind(workspace) } : {}),
+    readFile: workspace.readFile.bind(workspace),
+    dispose: workspace.dispose.bind(workspace),
+    async exec(rev, command, signal) {
+      const result = await workspace.exec(rev, command, signal);
+      links.push(
+        ...(await Promise.all([
+          sink.put({
+            kind: "log",
+            label: `${rev} stdout`,
+            mediaType: "text/plain",
+            content: result.stdout,
+          }),
+          sink.put({
+            kind: "log",
+            label: `${rev} stderr`,
+            mediaType: "text/plain",
+            content: result.stderr,
+          }),
+        ])),
+      );
+      return result;
+    },
+  };
+}
