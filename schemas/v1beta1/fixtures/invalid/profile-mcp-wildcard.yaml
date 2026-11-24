@@ -1,0 +1,8 @@
+# INVALID: A tool allowlist of '*'. Tools are listed one by one.
+apiVersion: factory/v1beta1
+kind: TaskProfile
+metadata: { name: bugfix-small }
+spec:
+  mcp:
+    - { server: github, tools: ["*"] }
+  context: { budget_tokens: 12000 }

@@ -1,0 +1,11 @@
+{
+  "kind": "Event",
+  "why": "An effector's effect that names no approval and no artifact hash.",
+  "error": {
+    "pointer": "/payload",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "approvalId"
+    }
+  }
+}

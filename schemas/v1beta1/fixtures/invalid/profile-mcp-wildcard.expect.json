@@ -1,0 +1,8 @@
+{
+  "kind": "TaskProfile",
+  "why": "A tool allowlist of '*'. Tools are listed one by one.",
+  "error": {
+    "pointer": "/spec/mcp/0/tools/0",
+    "keyword": "pattern"
+  }
+}

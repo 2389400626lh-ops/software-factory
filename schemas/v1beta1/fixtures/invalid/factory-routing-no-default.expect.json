@@ -1,0 +1,8 @@
+{
+  "kind": "Factory",
+  "why": "Routing with no default pool. A run that matches no rule would wait with no owner.",
+  "error": {
+    "pointer": "/spec/routing",
+    "keyword": "contains"
+  }
+}

@@ -1,0 +1,10 @@
+# INVALID: A git artifact with no commit. Its bytes live in git, so the manifest must point there.
+hash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000"
+name: change
+type: git/pull_request
+schemaVersion: 1
+producedBy: { runId: r_8f2c, stage: { id: implement, attempt: 2 } }
+derivedFrom: []
+sizeBytes: 0
+sensitivity: normal
+createdAt: "2026-11-23T09:20:00Z"

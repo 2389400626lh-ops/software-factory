@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "A stage id with a dash. CEL expressions refer to stage ids, so they must be identifiers.",
+  "error": {
+    "pointer": "/spec/stages/0/id",
+    "keyword": "pattern"
+  }
+}

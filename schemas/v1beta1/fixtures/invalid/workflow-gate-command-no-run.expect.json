@@ -1,0 +1,11 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "A command gate using 'cmd' instead of 'run'.",
+  "error": {
+    "pointer": "/spec/gates/tests",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "run"
+    }
+  }
+}

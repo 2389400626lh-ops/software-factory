@@ -1,0 +1,9 @@
+apiVersion: factory/v1beta1
+kind: TaskProfile
+metadata:
+  {
+    name: perf-optimize,
+    description: "One optimization candidate. Cannot touch the harness or the oracle.",
+  }
+spec:
+  context: { budget_tokens: 8000, include: [conventions] }

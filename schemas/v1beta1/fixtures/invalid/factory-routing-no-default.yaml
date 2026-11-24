@@ -1,0 +1,9 @@
+# INVALID: Routing with no default pool. A run that matches no rule would wait with no owner.
+apiVersion: factory/v1beta1
+kind: Factory
+metadata: { name: acme-web }
+spec:
+  pools:
+    cloud: { providers: [{ type: e2b, isolation: microvm }] }
+  routing:
+    - { when: "work.risk == 'low'", pool: cloud }

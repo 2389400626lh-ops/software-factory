@@ -1,0 +1,11 @@
+{
+  "kind": "Factory",
+  "why": "A routing rule with a condition and no pool.",
+  "error": {
+    "pointer": "/spec/routing/0",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "pool"
+    }
+  }
+}

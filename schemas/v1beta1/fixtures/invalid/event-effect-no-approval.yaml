@@ -1,0 +1,16 @@
+# INVALID: An effector's effect that names no approval and no artifact hash.
+id: coord-a:7
+node: coord-a
+seq: 7
+hlc: "001795424405000:0000:coord-a"
+type: effect.requested
+typeVersion: 1
+stream: run:r_8f2c
+actor: { kind: system, component: interpreter }
+occurredAt: "2026-11-23T09:00:05Z"
+payload:
+  runId: r_8f2c
+  stage: { id: merge, attempt: 1 }
+  idempotencyKey: r_8f2c:merge:1:github.merge_pull_request
+  effect: github.merge_pull_request
+  kind: effector

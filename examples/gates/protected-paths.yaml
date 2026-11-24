@@ -1,0 +1,8 @@
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: protected_paths }
+spec:
+  kind: builtin.protected_paths
+  paths: [".factory/**", ".github/workflows/**"]
+  paths_file: policy/protected-paths.txt
+  enforcement: hard_mandatory

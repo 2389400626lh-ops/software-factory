@@ -1,0 +1,72 @@
+# Plan, check with policies, approve, then apply (architecture plan §4).
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: devops.plan-apply, domain: devops, version: 3 }
+spec:
+  defaults: { permissions: read_only, limits: { max_cost_usd: 10, max_minutes: 30 } }
+
+  artifacts:
+    plan: { type: iac/plan }
+
+  risk:
+    classify:
+      - { when: "plan.resources_deleted > 0 || plan.touches_iam", tier: high }
+    default: medium
+
+  stages:
+    - id: plan
+      kind: agent
+      profile: iac
+      runner: infra-tools
+      outputs: [plan]
+      gates: [opa, checkov, infracost_budget]
+    - id: review
+      kind: approval
+      policy: "{{ risk.tier == 'high' ? 'two_person_plus_security' : 'one' }}"
+    # Hold an approved change until the change window opens. Every wait has a maximum age.
+    - id: window
+      kind: wait
+      until: "run.in_change_window || work.labels.exists(l, l == 'emergency')"
+      timeout: 3d
+      on_timeout: expire
+    # Apply credentials are released only after approval, and only to the effector.
+    - id: apply
+      kind: effect
+      effector: terraform.apply
+      preconditions: [base_unchanged_since_plan]
+
+  gates:
+    # Rego runs as a command gate, through conftest.
+    opa:
+      kind: command
+      run: "conftest test {{ plan.json_path }} --policy policy/opa"
+      enforcement: hard_mandatory
+    checkov:
+      kind: command
+      run: "checkov --file {{ plan.json_path }} --quiet"
+      enforcement: soft_mandatory
+    infracost_budget: { kind: external_check, name: infracost, timeout: 10m, enforcement: advisory }
+    base_unchanged_since_plan:
+      kind: builtin.base_unchanged
+      description: The base branch has not moved since the plan was made.
+      enforcement: hard_mandatory
+
+  approvals:
+    one:
+      approvers: { resolver: team, with: { team: platform } }
+      count: 1
+      binds_to: plan
+      timeout: { remind_every: 4h, escalate_after: 24h, expire_after: 3d }
+    two_person_plus_security:
+      quorum:
+        - name: platform
+          approvers: { resolver: team, with: { team: platform } }
+          count: 2
+        - name: security
+          approvers: { static: ["team:security"] }
+          count: 1
+          when: "plan.touches_iam"
+      binds_to: plan
+      channels: [web]
+      require: { view_artifact: true, reason: true }
+      timeout: { remind_every: 4h, escalate_after: 24h, expire_after: 3d, on_expire: reject }

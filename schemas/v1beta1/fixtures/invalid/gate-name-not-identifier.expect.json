@@ -1,0 +1,8 @@
+{
+  "kind": "Gate",
+  "why": "A reusable gate named with a dash. Stages and CEL refer to gates by identifier.",
+  "error": {
+    "pointer": "/metadata/name",
+    "keyword": "pattern"
+  }
+}

@@ -1,0 +1,1292 @@
+# One dev.issue-to-pr run from intake to merge, as the coordinator's event log records it.
+# Each YAML document is one event: the envelope plus that event type's payload.
+# The run fails its tests once, is fixed on the second attempt, is approved against exact
+# artifact hashes, and only the effector moves it to 'applying'.
+id: coord-a:1
+node: coord-a
+seq: 1
+hlc: 001795424405000:0000:coord-a
+type: intake.event_received
+typeVersion: 1
+stream: work_item:w_482
+actor:
+  kind: system
+  component: intake
+occurredAt: "2026-11-23T09:00:05.000Z"
+correlationId: delivery-7f31
+payload:
+  deliveryId: delivery-7f31
+  sourceType: github.issue_labeled
+  sourceId: issue_labeled
+  externalId: "#482"
+  outcome: matched
+  reason: label_matched
+  workflow: dev.issue-to-pr
+  workItemId: w_482
+---
+id: coord-a:2
+node: coord-a
+seq: 2
+hlc: 001795424410000:0000:coord-a
+type: work_item.created
+typeVersion: 1
+stream: work_item:w_482
+actor:
+  kind: system
+  component: intake
+occurredAt: "2026-11-23T09:00:10.000Z"
+causationId: coord-a:1
+correlationId: delivery-7f31
+payload:
+  workItem:
+    id: w_482
+    title: Fix null check in invoice export
+    source:
+      type: github.issue_labeled
+      externalId: "#482"
+      url: https://github.com/acme/web/issues/482
+    requester:
+      kind: user
+      id: bob
+      displayName: Bob Ortiz
+    domain: software
+    repo: acme/web
+    labels:
+      - factory
+      - bug
+    createdAt: "2026-11-23T09:00:05.000Z"
+---
+id: coord-a:3
+node: coord-a
+seq: 3
+hlc: 001795424415000:0000:coord-a
+type: run.created
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T09:00:15.000Z"
+causationId: coord-a:2
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  workItemId: w_482
+  template:
+    name: dev.issue-to-pr
+    version: 7
+    digest: sha256:7e7e000000000000000000000000000000000000000000000000000000000000
+  configDigest: sha256:cf91000000000000000000000000000000000000000000000000000000000000
+  initiator:
+    kind: bot
+    id: acme-factory-bot
+---
+id: coord-a:4
+node: coord-a
+seq: 4
+hlc: 001795424420000:0000:coord-a
+type: lease.granted
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: lease-manager
+occurredAt: "2026-11-23T09:00:20.000Z"
+causationId: coord-a:3
+correlationId: delivery-7f31
+payload:
+  leaseId: l_01
+  runId: r_8f2c
+  stage:
+    id: triage
+    attempt: 1
+  worker: laptop-b
+  pool: cloud
+  epoch: 3
+  expiresAt: "2026-11-23T09:02:20.000Z"
+  heartbeatSeconds: 60
+---
+id: coord-a:5
+node: coord-a
+seq: 5
+hlc: 001795424420000:0000:coord-a
+type: timer.set
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: lease-manager
+occurredAt: "2026-11-23T09:00:20.000Z"
+causationId: coord-a:4
+correlationId: delivery-7f31
+payload:
+  timerId: t_01
+  purpose: lease_expiry
+  fireAt: "2026-11-23T09:02:20.000Z"
+  runId: r_8f2c
+  leaseId: l_01
+---
+id: coord-a:6
+node: coord-a
+seq: 6
+hlc: 001795424420000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T09:00:20.000Z"
+causationId: coord-a:5
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  from: queued
+  to: provisioning
+  stage:
+    id: triage
+    attempt: 1
+---
+id: coord-a:7
+node: coord-a
+seq: 7
+hlc: 001795424440000:0000:coord-a
+type: stage.started
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: worker
+occurredAt: "2026-11-23T09:00:40.000Z"
+causationId: coord-a:6
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: triage
+    attempt: 1
+  kind: agent
+  profile: triage
+  initialContextTokens: 3100
+  harness: claude-code
+  model: anthropic/claude-haiku-5-5
+  pool: cloud
+  runner: default
+  isolation: microvm
+  leaseId: l_01
+---
+id: coord-a:8
+node: coord-a
+seq: 8
+hlc: 001795424440000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T09:00:40.000Z"
+causationId: coord-a:7
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  from: provisioning
+  to: running
+  stage:
+    id: triage
+    attempt: 1
+---
+id: coord-a:9
+node: coord-a
+seq: 9
+hlc: 001795424480000:0000:coord-a
+type: stage.submitted
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: agent
+  runId: r_8f2c
+  harness: claude-code
+occurredAt: "2026-11-23T09:01:20.000Z"
+causationId: coord-a:8
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: triage
+    attempt: 1
+  artifacts:
+    - name: triage
+      hash: sha256:7a11000000000000000000000000000000000000000000000000000000000000
+---
+id: coord-a:10
+node: coord-a
+seq: 10
+hlc: 001795424481000:0000:coord-a
+type: work_item.classified
+typeVersion: 1
+stream: work_item:w_482
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T09:01:21.000Z"
+causationId: coord-a:9
+correlationId: delivery-7f31
+payload:
+  workItemId: w_482
+  class: bugfix
+  riskTier: low
+---
+id: coord-a:11
+node: coord-a
+seq: 11
+hlc: 001795424482000:0000:coord-a
+type: stage.completed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: worker
+occurredAt: "2026-11-23T09:01:22.000Z"
+causationId: coord-a:10
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: triage
+    attempt: 1
+  outcome: succeeded
+  usage:
+    costUsd: 0.04
+    inputTokens: 5200
+    outputTokens: 410
+    activeMs: 38000
+---
+id: coord-a:12
+node: coord-a
+seq: 12
+hlc: 001795424482000:0000:coord-a
+type: stage.skipped
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T09:01:22.000Z"
+causationId: coord-a:11
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: plan
+    attempt: 1
+  reason: when_false
+---
+id: coord-a:13
+node: coord-a
+seq: 13
+hlc: 001795424483000:0000:coord-a
+type: lease.renewed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: lease-manager
+occurredAt: "2026-11-23T09:01:23.000Z"
+causationId: coord-a:12
+correlationId: delivery-7f31
+payload:
+  leaseId: l_01
+  runId: r_8f2c
+  epoch: 3
+  expiresAt: "2026-11-23T09:04:20.000Z"
+---
+id: coord-a:14
+node: coord-a
+seq: 14
+hlc: 001795424493000:0000:coord-a
+type: stage.started
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: worker
+occurredAt: "2026-11-23T09:01:33.000Z"
+causationId: coord-a:13
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: implement
+    attempt: 1
+  kind: agent
+  profile: bugfix-small
+  bundleDigest: sha256:5f2b000000000000000000000000000000000000000000000000000000000000
+  initialContextTokens: 11200
+  harness: claude-code
+  model: anthropic/claude-opus-5-5
+  pool: cloud
+  runner: default
+  isolation: microvm
+  leaseId: l_01
+---
+id: coord-a:15
+node: coord-a
+seq: 15
+hlc: 001795424913000:0000:coord-a
+type: stage.submitted
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: agent
+  runId: r_8f2c
+  harness: claude-code
+occurredAt: "2026-11-23T09:08:33.000Z"
+causationId: coord-a:14
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: implement
+    attempt: 1
+  artifacts:
+    - name: change
+      hash: sha256:c1a0000000000000000000000000000000000000000000000000000000000000
+---
+id: coord-a:16
+node: coord-a
+seq: 16
+hlc: 001795424914000:0000:coord-a
+type: artifact.recorded
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: artifacts
+occurredAt: "2026-11-23T09:08:34.000Z"
+causationId: coord-a:15
+correlationId: delivery-7f31
+payload:
+  manifest:
+    hash: sha256:c1a0000000000000000000000000000000000000000000000000000000000000
+    name: change
+    type: git/pull_request
+    schemaVersion: 1
+    producedBy:
+      runId: r_8f2c
+      stage:
+        id: implement
+        attempt: 1
+    derivedFrom: []
+    sizeBytes: 0
+    sensitivity: normal
+    createdAt: "2026-11-23T09:20:00.000Z"
+    git:
+      repo: acme/web
+      commit: "4b1d9aa000000000000000000000000000000000"
+      branch: factory/r_8f2c/main
+      baseRef: main
+      baseCommit: "91b0c2f000000000000000000000000000000000"
+      patchId: "5d5d000000000000000000000000000000000000"
+      pullRequest:
+        number: 913
+        url: https://github.com/acme/web/pull/913
+---
+id: coord-a:17
+node: coord-a
+seq: 17
+hlc: 001795424915000:0000:coord-a
+type: gate.pass_started
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: verifier
+occurredAt: "2026-11-23T09:08:35.000Z"
+causationId: coord-a:16
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: implement
+    attempt: 1
+  passId: gp_1
+  trigger: submit
+  artifactHash: sha256:c1a0000000000000000000000000000000000000000000000000000000000000
+  baseSha: "91b0c2f000000000000000000000000000000000"
+  gates:
+    - required_checks
+    - tests
+    - fail_to_pass
+    - protected_paths
+    - diff_limits
+    - secret_scan
+    - ai_review
+---
+id: coord-a:18
+node: coord-a
+seq: 18
+hlc: 001795424915000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T09:08:35.000Z"
+causationId: coord-a:17
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  from: running
+  to: verifying
+  stage:
+    id: implement
+    attempt: 1
+---
+id: coord-a:19
+node: coord-a
+seq: 19
+hlc: 001795425010000:0000:coord-a
+type: gate.result_recorded
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: verifier
+occurredAt: "2026-11-23T09:10:10.000Z"
+causationId: coord-a:18
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: implement
+    attempt: 1
+  passId: gp_1
+  gate: tests
+  kind: command
+  enforcement: hard_mandatory
+  result: fail
+  artifactHash: sha256:c1a0000000000000000000000000000000000000000000000000000000000000
+  baseSha: "91b0c2f000000000000000000000000000000000"
+  definitionDigest: sha256:d500000000000000000000000000000000000000000000000000000000000000
+  cached: false
+  evidence:
+    - hash: sha256:109a000000000000000000000000000000000000000000000000000000000000
+      kind: junit
+      label: JUnit report
+    - hash: sha256:109b000000000000000000000000000000000000000000000000000000000000
+      kind: log
+      label: pnpm test
+  durationMs: 94000
+  summary: 410 passed · 2 failed
+  fingerprint: tests:export.test.ts:handles_null_customer
+  findings:
+    - severity: high
+      message: expected '' but received undefined
+      path: billing/export.test.ts
+      line: 88
+      test: export_handles_null_customer
+---
+id: coord-a:20
+node: coord-a
+seq: 20
+hlc: 001795425010000:0000:coord-a
+type: gate.pass_completed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: verifier
+occurredAt: "2026-11-23T09:10:10.000Z"
+causationId: coord-a:19
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: implement
+    attempt: 1
+  passId: gp_1
+  artifactHash: sha256:c1a0000000000000000000000000000000000000000000000000000000000000
+  outcome: failed
+  stoppedAt: tests
+---
+id: coord-a:21
+node: coord-a
+seq: 21
+hlc: 001795425010000:0000:coord-a
+type: stage.retry_scheduled
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T09:10:10.000Z"
+causationId: coord-a:20
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: implement
+    attempt: 2
+  cause: gate_failed
+  gate: tests
+  fingerprint: tests:export.test.ts:handles_null_customer
+  feedback: sha256:fb01000000000000000000000000000000000000000000000000000000000000
+  retriesUsed: 1
+  retriesMax: 2
+---
+id: coord-a:22
+node: coord-a
+seq: 22
+hlc: 001795425010000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T09:10:10.000Z"
+causationId: coord-a:21
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  from: verifying
+  to: running
+  reason: gate_failed
+  stage:
+    id: implement
+    attempt: 2
+---
+id: coord-a:23
+node: coord-a
+seq: 23
+hlc: 001795425310000:0000:coord-a
+type: stage.submitted
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: agent
+  runId: r_8f2c
+  harness: claude-code
+occurredAt: "2026-11-23T09:15:10.000Z"
+causationId: coord-a:22
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: implement
+    attempt: 2
+  artifacts:
+    - name: change
+      hash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+---
+id: coord-a:24
+node: coord-a
+seq: 24
+hlc: 001795425311000:0000:coord-a
+type: artifact.recorded
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: artifacts
+occurredAt: "2026-11-23T09:15:11.000Z"
+causationId: coord-a:23
+correlationId: delivery-7f31
+payload:
+  manifest:
+    hash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+    name: change
+    type: git/pull_request
+    schemaVersion: 1
+    producedBy:
+      runId: r_8f2c
+      stage:
+        id: implement
+        attempt: 2
+    derivedFrom: []
+    sizeBytes: 0
+    sensitivity: normal
+    createdAt: "2026-11-23T09:20:00.000Z"
+    supersedes: sha256:c1a0000000000000000000000000000000000000000000000000000000000000
+    git:
+      repo: acme/web
+      commit: "7c2e1d4000000000000000000000000000000000"
+      branch: factory/r_8f2c/main
+      baseRef: main
+      baseCommit: "91b0c2f000000000000000000000000000000000"
+      patchId: "5d5d000000000000000000000000000000000000"
+      pullRequest:
+        number: 913
+        url: https://github.com/acme/web/pull/913
+---
+id: coord-a:25
+node: coord-a
+seq: 25
+hlc: 001795425312000:0000:coord-a
+type: gate.pass_started
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: verifier
+occurredAt: "2026-11-23T09:15:12.000Z"
+causationId: coord-a:24
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: implement
+    attempt: 2
+  passId: gp_2
+  trigger: new_artifact_version
+  artifactHash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+  baseSha: "91b0c2f000000000000000000000000000000000"
+  gates:
+    - required_checks
+    - tests
+    - fail_to_pass
+    - protected_paths
+    - diff_limits
+    - secret_scan
+    - ai_review
+---
+id: coord-a:26
+node: coord-a
+seq: 26
+hlc: 001795425312000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T09:15:12.000Z"
+causationId: coord-a:25
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  from: running
+  to: verifying
+  stage:
+    id: implement
+    attempt: 2
+---
+id: coord-a:27
+node: coord-a
+seq: 27
+hlc: 001795425314000:0000:coord-a
+type: gate.result_recorded
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: verifier
+occurredAt: "2026-11-23T09:15:14.000Z"
+causationId: coord-a:26
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: implement
+    attempt: 2
+  passId: gp_2
+  gate: diff_limits
+  kind: builtin.diff_limits
+  enforcement: hard_mandatory
+  result: pass
+  artifactHash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+  baseSha: "91b0c2f000000000000000000000000000000000"
+  definitionDigest: sha256:d110000000000000000000000000000000000000000000000000000000000000
+  cached: false
+  evidence: []
+  durationMs: 40
+  summary: +38 −6 in 2 files
+  metrics:
+    files: 2
+    lines: 44
+---
+id: coord-a:28
+node: coord-a
+seq: 28
+hlc: 001795425406000:0000:coord-a
+type: gate.result_recorded
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: verifier
+occurredAt: "2026-11-23T09:16:46.000Z"
+causationId: coord-a:27
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: implement
+    attempt: 2
+  passId: gp_2
+  gate: tests
+  kind: command
+  enforcement: hard_mandatory
+  result: pass
+  artifactHash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+  baseSha: "91b0c2f000000000000000000000000000000000"
+  definitionDigest: sha256:d500000000000000000000000000000000000000000000000000000000000000
+  cached: false
+  evidence:
+    - hash: sha256:209a000000000000000000000000000000000000000000000000000000000000
+      kind: junit
+      label: JUnit report
+  durationMs: 91000
+  summary: 412 passed · 0 flaky
+---
+id: coord-a:29
+node: coord-a
+seq: 29
+hlc: 001795425436000:0000:coord-a
+type: gate.result_recorded
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: verifier
+occurredAt: "2026-11-23T09:17:16.000Z"
+causationId: coord-a:28
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: implement
+    attempt: 2
+  passId: gp_2
+  gate: fail_to_pass
+  kind: builtin.fail_to_pass
+  enforcement: soft_mandatory
+  result: pass
+  artifactHash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+  baseSha: "91b0c2f000000000000000000000000000000000"
+  definitionDigest: sha256:d120000000000000000000000000000000000000000000000000000000000000
+  cached: false
+  evidence:
+    - hash: sha256:209c000000000000000000000000000000000000000000000000000000000000
+      kind: log
+  durationMs: 30000
+  summary: export_handles_null_customer fails on base, passes on head
+---
+id: coord-a:30
+node: coord-a
+seq: 30
+hlc: 001795425457000:0000:coord-a
+type: gate.result_recorded
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: verifier
+occurredAt: "2026-11-23T09:17:37.000Z"
+causationId: coord-a:29
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: implement
+    attempt: 2
+  passId: gp_2
+  gate: ai_review
+  kind: llm_judge
+  enforcement: advisory
+  result: fail
+  artifactHash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+  baseSha: "91b0c2f000000000000000000000000000000000"
+  definitionDigest: sha256:d900000000000000000000000000000000000000000000000000000000000000
+  cached: false
+  evidence:
+    - hash: sha256:209d000000000000000000000000000000000000000000000000000000000000
+      kind: findings
+  durationMs: 21000
+  summary: 1 finding
+  findings:
+    - severity: low
+      message: Log when customer is null
+      path: billing/export.ts
+      line: 41
+  judge:
+    model: openai/gpt-6.2-sol
+    confidence: 0.74
+---
+id: coord-a:31
+node: coord-a
+seq: 31
+hlc: 001795425457000:0000:coord-a
+type: gate.pass_completed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: verifier
+occurredAt: "2026-11-23T09:17:37.000Z"
+causationId: coord-a:30
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: implement
+    attempt: 2
+  passId: gp_2
+  artifactHash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+  outcome: satisfied
+---
+id: coord-a:32
+node: coord-a
+seq: 32
+hlc: 001795425457000:0000:coord-a
+type: artifact.recorded
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: artifacts
+occurredAt: "2026-11-23T09:17:37.000Z"
+causationId: coord-a:31
+correlationId: delivery-7f31
+payload:
+  manifest:
+    hash: sha256:e7d2000000000000000000000000000000000000000000000000000000000000
+    name: evidence
+    type: evidence/bundle
+    schemaVersion: 1
+    producedBy:
+      runId: r_8f2c
+      stage:
+        id: implement
+        attempt: 2
+    derivedFrom:
+      - sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+    sizeBytes: 48211
+    sensitivity: normal
+    createdAt: "2026-11-23T09:20:00.000Z"
+    mediaType: application/json
+---
+id: coord-a:33
+node: coord-a
+seq: 33
+hlc: 001795425457000:0000:coord-a
+type: stage.completed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: worker
+occurredAt: "2026-11-23T09:17:37.000Z"
+causationId: coord-a:32
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: implement
+    attempt: 2
+  outcome: succeeded
+  usage:
+    costUsd: 2.06
+    inputTokens: 412000
+    outputTokens: 9800
+    activeMs: 802000
+---
+id: coord-a:34
+node: coord-a
+seq: 34
+hlc: 001795425457000:0000:coord-a
+type: run.risk_classified
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T09:17:37.000Z"
+causationId: coord-a:33
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  tier: low
+  rule: default
+---
+id: coord-a:35
+node: coord-a
+seq: 35
+hlc: 001795425458000:0000:coord-a
+type: lease.released
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: lease-manager
+occurredAt: "2026-11-23T09:17:38.000Z"
+causationId: coord-a:34
+correlationId: delivery-7f31
+payload:
+  leaseId: l_01
+  runId: r_8f2c
+  epoch: 3
+  reason: waiting
+---
+id: coord-a:36
+node: coord-a
+seq: 36
+hlc: 001795425458000:0000:coord-a
+type: timer.canceled
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: lease-manager
+occurredAt: "2026-11-23T09:17:38.000Z"
+causationId: coord-a:35
+correlationId: delivery-7f31
+payload:
+  timerId: t_01
+  reason: lease_released
+---
+id: coord-a:37
+node: coord-a
+seq: 37
+hlc: 001795425458000:0000:coord-a
+type: approval.requested
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T09:17:38.000Z"
+causationId: coord-a:36
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: review
+    attempt: 1
+  approvalId: ap_01
+  policy: one
+  bindsTo:
+    - name: change
+      hash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+    - name: evidence
+      hash: sha256:e7d2000000000000000000000000000000000000000000000000000000000000
+  quorum:
+    - group: default
+      required: 1
+      eligible:
+        - kind: user
+          id: alice
+          displayName: Alice Chen
+  excluded:
+    - kind: user
+      id: bob
+      displayName: Bob Ortiz
+  expiresAt: "2026-11-30T09:20:00.000Z"
+  autonomyMode: shadow
+  wouldAutoApprove: false
+---
+id: coord-a:38
+node: coord-a
+seq: 38
+hlc: 001795425458000:0000:coord-a
+type: timer.set
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T09:17:38.000Z"
+causationId: coord-a:37
+correlationId: delivery-7f31
+payload:
+  timerId: t_02
+  purpose: approval_reminder
+  fireAt: "2026-11-23T17:20:00.000Z"
+  runId: r_8f2c
+  approvalId: ap_01
+---
+id: coord-a:39
+node: coord-a
+seq: 39
+hlc: 001795425458000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T09:17:38.000Z"
+causationId: coord-a:38
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  from: verifying
+  to: awaiting_approval
+  reason: approval_required
+  detail: Needs 1 approval from CODEOWNERS of /billing.
+  stage:
+    id: review
+    attempt: 1
+  waiting:
+    owner:
+      kind: user
+      id: alice
+      displayName: Alice Chen
+    deadline: "2026-11-30T09:20:00.000Z"
+---
+id: coord-a:40
+node: coord-a
+seq: 40
+hlc: 001795435358000:0000:coord-a
+type: approval.decided
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: user
+  id: alice
+occurredAt: "2026-11-23T12:02:38.000Z"
+causationId: coord-a:39
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  approvalId: ap_01
+  decision: approve
+  bindsTo:
+    - name: change
+      hash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+    - name: evidence
+      hash: sha256:e7d2000000000000000000000000000000000000000000000000000000000000
+  group: default
+  channel: web
+---
+id: coord-a:41
+node: coord-a
+seq: 41
+hlc: 001795435358000:0000:coord-a
+type: approval.satisfied
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T12:02:38.000Z"
+causationId: coord-a:40
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  approvalId: ap_01
+  bindsTo:
+    - name: change
+      hash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+    - name: evidence
+      hash: sha256:e7d2000000000000000000000000000000000000000000000000000000000000
+---
+id: coord-a:42
+node: coord-a
+seq: 42
+hlc: 001795435358000:0000:coord-a
+type: timer.canceled
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T12:02:38.000Z"
+causationId: coord-a:41
+correlationId: delivery-7f31
+payload:
+  timerId: t_02
+  reason: approval_satisfied
+---
+id: coord-a:43
+node: coord-a
+seq: 43
+hlc: 001795435358000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T12:02:38.000Z"
+causationId: coord-a:42
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  from: awaiting_approval
+  to: approved
+  reason: human_approved
+  stage:
+    id: review
+    attempt: 1
+---
+id: coord-a:44
+node: coord-a
+seq: 44
+hlc: 001795435358000:0000:coord-a
+type: effect.requested
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T12:02:38.000Z"
+causationId: coord-a:43
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  stage:
+    id: merge
+    attempt: 1
+  idempotencyKey: r_8f2c:merge:1:github.merge_pull_request
+  effect: github.merge_pull_request
+  kind: effector
+  approvalId: ap_01
+  artifactHash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+---
+id: coord-a:45
+node: coord-a
+seq: 45
+hlc: 001795435360000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: effector
+  name: github.merge_pull_request
+  approvalId: ap_01
+occurredAt: "2026-11-23T12:02:40.000Z"
+causationId: coord-a:44
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  from: approved
+  to: applying
+  stage:
+    id: merge
+    attempt: 1
+---
+id: coord-a:46
+node: coord-a
+seq: 46
+hlc: 001795435360000:0000:coord-a
+type: effect.started
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: effector
+  name: github.merge_pull_request
+  approvalId: ap_01
+occurredAt: "2026-11-23T12:02:40.000Z"
+causationId: coord-a:45
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  idempotencyKey: r_8f2c:merge:1:github.merge_pull_request
+  effect: github.merge_pull_request
+  kind: effector
+---
+id: coord-a:47
+node: coord-a
+seq: 47
+hlc: 001795435366000:0000:coord-a
+type: effect.succeeded
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: effector
+  name: github.merge_pull_request
+  approvalId: ap_01
+occurredAt: "2026-11-23T12:02:46.000Z"
+causationId: coord-a:46
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  idempotencyKey: r_8f2c:merge:1:github.merge_pull_request
+  effect: github.merge_pull_request
+  kind: effector
+  result:
+    merged: true
+    mergeCommit: "d00dfeed00000000000000000000000000000000"
+  externalUrl: https://github.com/acme/web/pull/913
+---
+id: coord-a:48
+node: coord-a
+seq: 48
+hlc: 001795435366000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T12:02:46.000Z"
+causationId: coord-a:47
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  from: applying
+  to: verifying_live
+  stage:
+    id: live
+    attempt: 1
+---
+id: coord-a:49
+node: coord-a
+seq: 49
+hlc: 001795435366000:0000:coord-a
+type: timer.set
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T12:02:46.000Z"
+causationId: coord-a:48
+correlationId: delivery-7f31
+payload:
+  timerId: t_03
+  purpose: verify_live_window
+  fireAt: "2026-11-23T13:10:00.000Z"
+  runId: r_8f2c
+  stage:
+    id: live
+    attempt: 1
+---
+id: coord-a:50
+node: coord-a
+seq: 50
+hlc: 001795438966000:0000:coord-a
+type: timer.fired
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: timers
+occurredAt: "2026-11-23T13:02:46.000Z"
+causationId: coord-a:49
+correlationId: delivery-7f31
+payload:
+  timerId: t_03
+  purpose: verify_live_window
+---
+id: coord-a:51
+node: coord-a
+seq: 51
+hlc: 001795438967000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_8f2c
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T13:02:47.000Z"
+causationId: coord-a:50
+correlationId: delivery-7f31
+payload:
+  runId: r_8f2c
+  from: verifying_live
+  to: succeeded
+  reason: live_checks_passed

@@ -1,0 +1,14 @@
+# INVALID: A transition out of a final status.
+id: coord-a:7
+node: coord-a
+seq: 7
+hlc: "001795424405000:0000:coord-a"
+type: run.status_changed
+typeVersion: 1
+stream: run:r_8f2c
+actor: { kind: system, component: interpreter }
+occurredAt: "2026-11-23T09:00:05Z"
+payload:
+  runId: r_8f2c
+  from: succeeded
+  to: running

@@ -1,0 +1,8 @@
+# INVALID: An overlay entry with 'kind' replaces or adds a whole gate, so it must be complete.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: web.issue-to-pr, version: 3 }
+extends: dev.issue-to-pr@7
+spec:
+  gates:
+    visual: { kind: external_check, enforcement: soft_mandatory }

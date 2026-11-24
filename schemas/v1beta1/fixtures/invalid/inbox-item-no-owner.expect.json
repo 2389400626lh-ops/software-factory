@@ -1,0 +1,11 @@
+{
+  "kind": "InboxItem",
+  "why": "An Inbox item with no owner. Every waiting item says whose move it is.",
+  "error": {
+    "pointer": "",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "owner"
+    }
+  }
+}

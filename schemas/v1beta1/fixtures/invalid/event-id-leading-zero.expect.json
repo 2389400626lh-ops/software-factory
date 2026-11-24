@@ -1,0 +1,8 @@
+{
+  "kind": "Event",
+  "why": "An event id whose sequence number has a leading zero.",
+  "error": {
+    "pointer": "/id",
+    "keyword": "pattern"
+  }
+}

@@ -1,0 +1,79 @@
+# The self-improvement loop (architecture plan §5.12). Its proposals go through gates and
+# approval like any other work. It never edits the factory directly and is never auto-approved.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: meta.improve, domain: meta, version: 1 }
+spec:
+  intake:
+    sources:
+      - { type: schedule.cron, filter: { cron: "0 6 * * 1" } }
+      - { type: ledger.threshold_tripped, filter: { same_fingerprint: 5, within: 7d } }
+  defaults: { permissions: read_only, limits: { max_cost_usd: 40, max_hours: 3 } }
+
+  artifacts:
+    findings: { type: meta/findings }
+    proposal: { type: git/pull_request }
+    eval_report: { type: meta/eval_report }
+
+  stages:
+    # 1. Mine: deterministic, no LLM. No findings ends the run as no_op.
+    - { id: mine, kind: gate, gates: [mine_ledger], outputs: [findings], on_fail: no_op }
+    # 2. Propose: one small change, with its evidence and the metric it should move.
+    - id: propose
+      kind: agent
+      profile: meta-propose
+      inputs: [findings]
+      outputs: [proposal]
+      gates: [protected_paths, one_small_change, no_loosening]
+    # 3. Evaluate: candidate config against current config on held-out ledger cases.
+    - id: evaluate
+      kind: gate
+      input: proposal
+      gates: [replay_eval]
+      outputs: [eval_report]
+      on_fail: no_op
+    # 4. Approve: always a person, the CODEOWNERS of .factory/.
+    - { id: approve, kind: approval, policy: factory_owners }
+    # 5. Apply: new runs pick up the new config version.
+    - { id: apply, kind: effect, effector: github.merge_pull_request }
+    # 6. Watch: compare the next runs with the period before. Worse opens a revert PR.
+    - { id: watch, kind: verify_live, gates: [next_runs_not_worse], window: 2w, on_fail: rollback }
+
+  gates:
+    mine_ledger:
+      kind: builtin.ledger_mine
+      enforcement: hard_mandatory
+      with: { queries: .factory/mining/, min_occurrences: 5, window: 7d }
+    # The loop does not grade its own homework.
+    protected_paths:
+      kind: builtin.protected_paths
+      paths: [".factory/mining/**", ".factory/evals/**"]
+      enforcement: hard_mandatory
+    one_small_change:
+      { kind: builtin.diff_limits, max_files: 2, max_lines: 60, enforcement: hard_mandatory }
+    # Rejects lower enforcement, fewer approvers, wider egress or tools, and higher budgets.
+    no_loosening:
+      kind: builtin.no_loosening
+      enforcement: hard_mandatory
+    replay_eval:
+      kind: builtin.replay_eval
+      enforcement: hard_mandatory
+      timeout: 2h
+      with:
+        cases: holdout
+        metrics: [acceptance, revert_rate, review_minutes, cost]
+        pass_when: "target.improvement > noise && regressions.size() == 0"
+    next_runs_not_worse:
+      kind: builtin.ledger_compare
+      enforcement: hard_mandatory
+      with: { next_runs: 30, metrics: [acceptance, revert_rate, review_minutes, cost] }
+
+  approvals:
+    factory_owners:
+      approvers: { resolver: codeowners, with: { path: .factory/ } }
+      count: 1
+      exclude: [requester, run_initiator, agent, last_pusher]
+      binds_to: [proposal, eval_report]
+      channels: [web]
+      require: { view_artifact: true }
+      timeout: { remind_every: 2d, expire_after: 2w, on_expire: reject }

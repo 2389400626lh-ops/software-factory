@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "'extends' without a version. An overlay pins the template it starts from.",
+  "error": {
+    "pointer": "/extends",
+    "keyword": "pattern"
+  }
+}

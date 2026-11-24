@@ -1,0 +1,15 @@
+# INVALID: A decision with no artifact hashes. An approval is tied to the exact artifact the person saw.
+id: coord-a:7
+node: coord-a
+seq: 7
+hlc: "001795424405000:0000:coord-a"
+type: approval.decided
+typeVersion: 1
+stream: run:r_8f2c
+actor: { kind: user, id: alice }
+occurredAt: "2026-11-23T09:00:05Z"
+payload:
+  runId: r_8f2c
+  approvalId: ap_01
+  decision: approve
+  channel: web

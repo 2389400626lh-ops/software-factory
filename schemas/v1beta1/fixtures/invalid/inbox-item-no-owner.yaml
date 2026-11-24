@@ -1,0 +1,13 @@
+# INVALID: An Inbox item with no owner. Every waiting item says whose move it is.
+id: inbox_r_486c_blocked
+kind: blocked
+title: "#486 Upgrade pg driver"
+run: { id: r_486c, status: blocked, reason: no_capacity }
+workItem: { id: w_486, title: Upgrade pg driver }
+workflow: { name: dev.issue-to-pr, version: 7 }
+mine: false
+why: pool=cloud is full (4/4).
+since: "2026-11-23T13:50:00Z"
+stages: []
+actions: []
+blocked: { reason: no_capacity, pool: cloud }

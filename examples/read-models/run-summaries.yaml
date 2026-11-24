@@ -1,0 +1,138 @@
+# RunSummary read models: a run header, and a run with a live fanout
+# (docs/ui/mockups-v0.html, sketches 2 and 3). One per YAML document.
+id: r_8f2c
+workItem:
+  id: w_482
+  title: Fix null check in invoice export
+  externalId: "#482"
+  url: https://github.com/acme/web/issues/482
+  sourceType: github.issue_labeled
+  domain: software
+workflow: { name: dev.issue-to-pr, version: 7 }
+status: awaiting_approval
+reason: approval_required
+detail: Awaiting you (CODEOWNERS /billing).
+waiting:
+  owner: { kind: user, id: alice, displayName: Alice Chen }
+  since: "2026-11-23T09:20:00Z"
+  deadline: "2026-11-30T09:20:00Z"
+  onDeadline: expires
+riskTier: low
+autonomyMode: shadow
+requester: { kind: user, id: bob, displayName: Bob Ortiz }
+stages:
+  - { id: triage, kind: agent, state: done }
+  - { id: plan, kind: agent, state: skipped, note: skipped (low) }
+  - { id: implement, kind: agent, state: done, attempts: 2 }
+  - { id: review, kind: approval, state: active }
+  - { id: merge, kind: effect, state: pending }
+  - { id: live, kind: verify_live, state: pending }
+currentStage: review
+gates:
+  { total: 7, passed: 6, failed: 0, advisory: 1, inconclusive: 0, error: 0, waived: 0, pending: 0 }
+approvals: { required: 1, received: 0 }
+artifact:
+  name: change
+  type: git/pull_request
+  hash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+  label: "PR #913"
+  url: https://github.com/acme/web/pull/913
+cost: { usd: 2.10, inputTokens: 417200, outputTokens: 10210 }
+time: { activeMs: 840000, wallMs: 10800000 }
+isolation: microvm
+pool: cloud
+createdAt: "2026-11-23T09:00:10Z"
+updatedAt: "2026-11-23T09:20:00Z"
+---
+id: r_c5v9
+workItem: { id: w_512, title: Speed up CSV parser (parse_rows), domain: software }
+workflow: { name: perf.optimize, version: 1 }
+status: running
+riskTier: medium
+requester: { kind: user, id: hana, displayName: Hana Sato }
+stages:
+  - { id: frame, kind: agent, state: done }
+  - { id: baseline, kind: gate, state: done }
+  - { id: search, kind: loop, state: active, note: generation 2 of 4 }
+  - { id: confirm, kind: gate, state: pending }
+  - { id: review, kind: approval, state: pending }
+  - { id: merge, kind: effect, state: pending }
+  - { id: live, kind: verify_live, state: pending }
+currentStage: search
+gates:
+  { total: 2, passed: 2, failed: 0, advisory: 0, inconclusive: 0, error: 0, waived: 0, pending: 0 }
+cost: { usd: 11.40 }
+time: { activeMs: 5400000, wallMs: 9000000 }
+isolation: microvm
+pool: cloud
+fanout:
+  stageId: search.generate
+  iteration: 2
+  maxIterations: 4
+  width: 6
+  share: blackboard
+  strategy: pareto
+  keep: 3
+  baseline: { noise: 0.008, minEffect: 0.03 }
+  branches:
+    - branch: b2
+      summary: Arena allocator for row buffers
+      state: kept
+      score: { metric: quick_bench.speedup, value: 1.34, plusMinus: 0.05, unit: x }
+      gates: { passed: 5, total: 5 }
+      diffLines: 91
+    - branch: b6
+      summary: Lookup table for delimiters
+      state: kept
+      score: { metric: quick_bench.speedup, value: 1.29, plusMinus: 0.03, unit: x }
+      gates: { passed: 5, total: 5 }
+      diffLines: 40
+    - branch: b1
+      summary: SIMD scan for quotes
+      state: kept
+      score: { metric: quick_bench.speedup, value: 1.21, plusMinus: 0.03, unit: x }
+      gates: { passed: 5, total: 5 }
+      diffLines: 84
+    - branch: b4
+      summary: Branchless field compare
+      state: candidate
+      score: { metric: quick_bench.speedup, value: 1.06, plusMinus: 0.04, unit: x }
+      gates: { passed: 5, total: 5 }
+      diffLines: 22
+    - branch: b5
+      summary: Batch UTF-8 validation
+      state: running
+      gates: { passed: 3, total: 5 }
+      diffLines: 57
+      worker: mini-2
+    - branch: b3
+      summary: Memoize tokenizer
+      state: disqualified
+      gates: { passed: 3, total: 5 }
+      failedGate: { name: differential_test, detail: seed 9137 }
+      diffLines: 63
+    # A candidate that games the benchmark stays visible, as disqualified.
+    - branch: b7
+      summary: Cache parsed fixture
+      state: disqualified
+      score: { metric: quick_bench.speedup, value: 2.9, unit: x }
+      gates: { passed: 0, total: 5 }
+      failedGate: { name: protected_paths, detail: edited bench/ }
+      diffLines: 12
+  blackboard:
+    - {
+        branch: b3,
+        text: "Memoizing breaks on multi-byte quotes; don't retry.",
+        at: "2026-11-23T14:05:10Z",
+      }
+    - { branch: b1, text: "Profile: 61% of time in quote scanning.", at: "2026-11-23T14:06:10Z" }
+    - {
+        branch: b2,
+        text: "Allocations drop 9x with the arena; peak RSS +3%.",
+        at: "2026-11-23T14:12:40Z",
+      }
+  next: >-
+    The top 3 (Pareto on speed vs diff size) seed generation 3. The winner is then re-measured:
+    50 interleaved runs on a dedicated bench machine, with held-out inputs.
+createdAt: "2026-11-23T11:30:00Z"
+updatedAt: "2026-11-23T14:13:00Z"

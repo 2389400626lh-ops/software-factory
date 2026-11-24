@@ -1,0 +1,11 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "'append' instead of 'add' in a list overlay.",
+  "error": {
+    "pointer": "/spec/stages/0/gates",
+    "keyword": "additionalProperties",
+    "params": {
+      "additionalProperty": "append"
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "Approvers given as a bare list of names instead of { static: [...] } or a resolver.",
+  "error": {
+    "pointer": "/spec/approvals/one/approvers",
+    "keyword": "type"
+  }
+}

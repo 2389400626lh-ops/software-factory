@@ -1,0 +1,11 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "An approval stage that names no approval policy.",
+  "error": {
+    "pointer": "/spec/stages/1",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "policy"
+    }
+  }
+}

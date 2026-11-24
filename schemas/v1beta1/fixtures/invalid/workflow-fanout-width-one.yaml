@@ -1,0 +1,19 @@
+# INVALID: A fanout of one branch.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: demo.flow, version: 1 }
+spec:
+  artifacts:
+    change: { type: git/pull_request }
+  stages:
+    - id: attempts
+      kind: fanout
+      width: 1
+      stage: { kind: agent, outputs: [change] }
+      select: { strategy: best_by, by: tests.duration }
+    - { id: review, kind: approval, policy: one }
+    - { id: merge, kind: effect, effector: github.merge_pull_request }
+  gates:
+    tests: { kind: command, run: "make test", enforcement: hard_mandatory }
+  approvals:
+    one: { approvers: { resolver: codeowners }, binds_to: change }

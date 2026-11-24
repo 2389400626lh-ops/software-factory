@@ -1,0 +1,15 @@
+# INVALID: An exclusion that does not exist ('author'). The agent is 'agent'; the person is 'requester'.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: demo.flow, version: 1 }
+spec:
+  artifacts:
+    change: { type: git/pull_request }
+  stages:
+    - { id: implement, kind: agent, outputs: [change], gates: [tests] }
+    - { id: review, kind: approval, policy: one }
+    - { id: merge, kind: effect, effector: github.merge_pull_request }
+  gates:
+    tests: { kind: command, run: "make test", enforcement: hard_mandatory }
+  approvals:
+    one: { approvers: { resolver: codeowners }, exclude: [author], binds_to: change }

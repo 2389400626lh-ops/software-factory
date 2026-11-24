@@ -1,0 +1,13 @@
+# INVALID: An event id whose sequence number has a leading zero.
+id: coord-a:07
+node: coord-a
+seq: 7
+hlc: "001795424405000:0000:coord-a"
+type: timer.fired
+typeVersion: 1
+stream: run:r_8f2c
+actor: { kind: system, component: interpreter }
+occurredAt: "2026-11-23T09:00:05Z"
+payload:
+  timerId: t_01
+  purpose: lease_expiry

@@ -1,0 +1,11 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "'output' instead of 'outputs' on an agent stage. Unknown fields are rejected, not ignored.",
+  "error": {
+    "pointer": "/spec/stages/0",
+    "keyword": "unevaluatedProperties",
+    "params": {
+      "unevaluatedProperty": "output"
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "kind": "TaskProfile",
+  "why": "A profile with no context budget.",
+  "error": {
+    "pointer": "/spec",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "context"
+    }
+  }
+}

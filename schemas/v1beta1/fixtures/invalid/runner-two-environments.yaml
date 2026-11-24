@@ -1,0 +1,6 @@
+# INVALID: Both a devcontainer and an image. A runner has one environment.
+apiVersion: factory/v1beta1
+kind: Runner
+metadata: { name: default }
+spec:
+  environment: { devcontainer: .devcontainer/devcontainer.json, image: "node:24" }

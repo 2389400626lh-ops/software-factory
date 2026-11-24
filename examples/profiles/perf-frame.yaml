@@ -1,0 +1,11 @@
+apiVersion: factory/v1beta1
+kind: TaskProfile
+metadata:
+  {
+    name: perf-frame,
+    description: "Writes the benchmark harness, the oracle and the held-out inputs.",
+  }
+spec:
+  mcp:
+    - { server: github, tools: [get_issue, get_file_contents] }
+  context: { budget_tokens: 12000, include: [decisions, conventions] }

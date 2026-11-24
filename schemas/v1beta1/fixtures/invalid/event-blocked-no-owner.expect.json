@@ -1,0 +1,11 @@
+{
+  "kind": "Event",
+  "why": "A blocked run with no owner and deadline.",
+  "error": {
+    "pointer": "/payload",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "waiting"
+    }
+  }
+}

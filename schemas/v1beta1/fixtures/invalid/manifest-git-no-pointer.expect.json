@@ -1,0 +1,11 @@
+{
+  "kind": "ArtifactManifest",
+  "why": "A git artifact with no commit. Its bytes live in git, so the manifest must point there.",
+  "error": {
+    "pointer": "",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "git"
+    }
+  }
+}

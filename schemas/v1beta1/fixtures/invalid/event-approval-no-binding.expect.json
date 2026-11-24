@@ -1,0 +1,11 @@
+{
+  "kind": "Event",
+  "why": "A decision with no artifact hashes. An approval is tied to the exact artifact the person saw.",
+  "error": {
+    "pointer": "/payload",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "bindsTo"
+    }
+  }
+}

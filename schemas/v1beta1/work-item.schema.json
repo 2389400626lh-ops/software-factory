@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/factory/v1beta1/work-item.schema.json",
+  "title": "WorkItem",
+  "description": "A unit of requested work: a ticket, an alert, a schedule or a request.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "title", "source", "requester", "domain", "createdAt"],
+  "properties": {
+    "id": {
+      "$ref": "common.schema.json#/$defs/WorkItemId"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "body": {
+      "type": "string"
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "description": "The intake source type, such as 'github.issue_labeled'.",
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "externalId": {
+          "description": "The source's own id, such as '#482'.",
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
+    "requester": {
+      "$ref": "common.schema.json#/$defs/Principal"
+    },
+    "domain": {
+      "description": "A label such as 'software' or 'sre'. The engine never branches on it.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,62}$"
+    },
+    "class": {
+      "description": "The kind of task, set by triage: 'bugfix', 'docs', 'deps' and so on.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,62}$"
+    },
+    "riskTier": {
+      "$ref": "common.schema.json#/$defs/RiskTier"
+    },
+    "repo": {
+      "description": "'<owner>/<name>'.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "labels": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "dedupeKey": {
+      "type": "string",
+      "minLength": 1
+    },
+    "parent": {
+      "description": "Set when a spawn stage created this work item.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workItemId", "runId"],
+      "properties": {
+        "workItemId": {
+          "$ref": "common.schema.json#/$defs/WorkItemId"
+        },
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        }
+      }
+    },
+    "params": {
+      "description": "Run parameters given at intake.",
+      "type": "object"
+    },
+    "createdAt": {
+      "$ref": "common.schema.json#/$defs/Timestamp"
+    }
+  }
+}

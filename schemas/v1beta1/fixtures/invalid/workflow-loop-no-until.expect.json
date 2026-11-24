@@ -1,0 +1,11 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "A loop with no stop condition.",
+  "error": {
+    "pointer": "/spec/stages/0",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "until"
+    }
+  }
+}

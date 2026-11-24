@@ -1,0 +1,50 @@
+# Splitting one feature across agents (architecture plan §5.8): each partition gets its own
+# sandbox, branch and path reservation. `integrate` merges the branches with git, and the
+# gates run again on the merged result.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: dev.split-feature, domain: software, version: 1 }
+spec:
+  defaults:
+    permissions: read_only
+    limits: { max_cost_usd: 40, max_minutes: 120, max_gate_retries: 2 }
+
+  artifacts:
+    spec: { type: doc/spec }
+    change: { type: git/pull_request }
+
+  stages:
+    - { id: plan, kind: agent, profile: triage, outputs: [spec], approval: spec_review }
+    - id: build
+      kind: fanout
+      stage:
+        kind: agent
+        profile: bugfix-small
+        permissions: workspace_write
+        inputs: [spec]
+        outputs: [change]
+      partitions:
+        - {
+            id: backend,
+            paths: ["api/**", "db/**"],
+            task: "The API and schema changes in the spec.",
+          }
+        - { id: frontend, paths: ["web/**"], task: "The UI changes in the spec." }
+      gates: [tests]
+      integrate: { gates: [tests, secret_scan], on_conflict: block }
+    - { id: review, kind: approval, policy: one }
+    - { id: merge, kind: effect, effector: github.merge_pull_request }
+
+  gates:
+    tests: { kind: command, run: "{{ runner.verify_commands.test }}", enforcement: hard_mandatory }
+
+  approvals:
+    spec_review:
+      approvers: { resolver: requester }
+      exclude: [agent]
+      binds_to: spec
+    one:
+      approvers: { resolver: codeowners }
+      count: 1
+      binds_to: change
+      timeout: { remind_every: 8h, escalate_after: 48h, expire_after: 7d }

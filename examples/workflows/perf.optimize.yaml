@@ -1,0 +1,121 @@
+# Algorithm optimization as a search around a locked yardstick (architecture plan §4.1).
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: perf.optimize, domain: software, version: 1 }
+spec:
+  # Declared parameters with their defaults. A run may override only these.
+  params:
+    target: { benchmark: "bench/test_solve.py::large", metric: wall_time, direction: minimize }
+    guards: [{ metric: peak_rss, max_regression: 0.10 }, { suite: "bench/", max_regression: 0.02 }]
+    min_effect: 0.03 # at least 3% faster, at the lower 95% bound
+  defaults: { limits: { max_cost_usd: 200, max_hours: 8 } }
+
+  artifacts:
+    bench_spec: { type: bench/spec }
+    baseline: { type: bench/result }
+    candidate: { type: git/pull_request }
+
+  stages:
+    # A person approves the yardstick before any search starts.
+    - id: frame
+      kind: agent
+      profile: perf-frame
+      permissions: workspace_write
+      outputs: [bench_spec]
+      gates: [harness_runs, oracle_complete]
+      approval: yardstick
+    - { id: baseline, kind: gate, runner: bench, gates: [aa_noise], outputs: [baseline] }
+    - id: search
+      kind: loop
+      until: "loop.generations_without_gain >= 2 || loop.generation >= 6"
+      max_iterations: 6
+      body:
+        - id: generate
+          kind: fanout
+          width: 6
+          share: blackboard
+          stage:
+            kind: agent
+            profile: perf-optimize
+            permissions: workspace_write
+            inputs: [bench_spec, baseline]
+            outputs: [candidate]
+          gates: [protected_paths, diff_limits, build, differential_test, quick_bench]
+          select:
+            strategy: pareto
+            objectives: ["quick_bench.speedup", "-diff.lines"]
+            keep: 3
+    # Fresh measurements on held-out inputs. Selection numbers are never reused.
+    - id: confirm
+      kind: gate
+      runner: bench
+      input: search.best
+      gates: [differential_test_holdout, bench_compare, guard_metrics]
+      on_fail: no_op
+    - { id: review, kind: approval, policy: one }
+    - { id: merge, kind: effect, effector: github.merge_pull_request }
+    - { id: live, kind: verify_live, gates: [prod_latency, continuous_bench], window: 7d }
+
+  gates:
+    harness_runs:
+      { kind: command, run: "pytest bench/ --benchmark-disable -q", enforcement: hard_mandatory }
+    oracle_complete:
+      kind: builtin.oracle_complete
+      enforcement: hard_mandatory
+      with: { corpus: tests/oracle/, min_cases: 200 }
+    protected_paths:
+      kind: builtin.protected_paths
+      paths: ["bench/**", "tests/oracle/**"]
+      enforcement: hard_mandatory
+    diff_limits: { kind: builtin.diff_limits, max_lines: 300, enforcement: hard_mandatory }
+    build: { kind: command, run: "{{ runner.verify_commands.build }}", enforcement: hard_mandatory }
+    differential_test:
+      kind: builtin.differential_test
+      enforcement: hard_mandatory
+      with: { against: baseline, fuzz_seed: fresh }
+    differential_test_holdout:
+      kind: builtin.differential_test
+      enforcement: hard_mandatory
+      with: { against: baseline, inputs: holdout }
+    aa_noise:
+      kind: builtin.bench_compare
+      compare: baseline_vs_baseline
+      pass_when: "ci95.half_width < params.min_effect / 2"
+      enforcement: hard_mandatory
+    quick_bench:
+      { kind: builtin.bench_compare, reps: 10, order: interleaved, enforcement: advisory }
+    bench_compare:
+      kind: builtin.bench_compare
+      reps: 50
+      order: random_interleaved
+      inputs: holdout
+      fresh_measurements: true
+      pass_when: "ci95.lower >= 1 + params.min_effect"
+      enforcement: hard_mandatory
+    guard_metrics:
+      kind: builtin.guard_metrics
+      enforcement: hard_mandatory
+      with: { guards: params.guards }
+    prod_latency:
+      {
+        kind: external_check,
+        name: datadog/pricing-solve-p95,
+        timeout: 7d,
+        enforcement: hard_mandatory,
+      }
+    continuous_bench: { kind: external_check, name: codspeed, timeout: 1h, enforcement: advisory }
+
+  approvals:
+    yardstick:
+      approvers: { resolver: codeowners }
+      count: 1
+      exclude: [agent]
+      binds_to: bench_spec
+      require: { view_artifact: true }
+      timeout: { remind_every: 8h, expire_after: 7d }
+    one:
+      approvers: { resolver: codeowners }
+      count: 1
+      exclude: [requester, agent, last_pusher]
+      binds_to: candidate
+      timeout: { remind_every: 8h, escalate_after: 48h, expire_after: 7d }

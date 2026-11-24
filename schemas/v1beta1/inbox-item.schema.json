@@ -1,0 +1,558 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/factory/v1beta1/inbox-item.schema.json",
+  "title": "InboxItem",
+  "description": "Read model: one row of the Inbox ('Needs you'). It carries enough to decide a low-risk item without opening it. 'kind' selects the remaining fields.",
+  "type": "object",
+  "required": ["kind"],
+  "properties": {
+    "kind": {
+      "$ref": "#/$defs/InboxItemKind"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "approval"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/ApprovalInboxItem"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "stale_approval"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/StaleApprovalInboxItem"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "question"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/QuestionInboxItem"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "override_request"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/OverrideRequestInboxItem"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "inconclusive"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/InconclusiveInboxItem"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "blocked"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/BlockedInboxItem"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "returned"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/ReturnedInboxItem"
+      }
+    }
+  ],
+  "$defs": {
+    "InboxItemKind": {
+      "description": "The Inbox section the item belongs to.",
+      "type": "string",
+      "enum": [
+        "approval",
+        "stale_approval",
+        "question",
+        "override_request",
+        "inconclusive",
+        "blocked",
+        "returned"
+      ]
+    },
+    "InboxAction": {
+      "description": "A button on the row. The server re-checks identity and policy when it is used.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "enum": [
+            "approve",
+            "request_changes",
+            "reject",
+            "open",
+            "view_diff",
+            "review_interdiff",
+            "answer",
+            "guide",
+            "take_over",
+            "waive",
+            "resolve",
+            "connect",
+            "reroute",
+            "retry",
+            "cancel"
+          ]
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "primary": {
+          "type": "boolean"
+        },
+        "shortcut": {
+          "description": "A single key for keyboard triage.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1
+        },
+        "disabledReason": {
+          "description": "Present when the viewer cannot take the action, and says why.",
+          "type": "string",
+          "minLength": 1
+        },
+        "href": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "InboxItemBase": {
+      "description": "Fields every Inbox item has.",
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "title",
+        "run",
+        "workItem",
+        "workflow",
+        "owner",
+        "mine",
+        "why",
+        "since",
+        "stages",
+        "actions"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "kind": {
+          "$ref": "#/$defs/InboxItemKind"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "run": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "status"],
+          "properties": {
+            "id": {
+              "$ref": "common.schema.json#/$defs/RunId"
+            },
+            "status": {
+              "$ref": "common.schema.json#/$defs/RunStatus"
+            },
+            "reason": {
+              "$ref": "common.schema.json#/$defs/Code"
+            }
+          }
+        },
+        "workItem": {
+          "$ref": "run-summary.schema.json#/$defs/WorkItemLink"
+        },
+        "workflow": {
+          "$ref": "run-summary.schema.json#/$defs/WorkflowLink"
+        },
+        "riskTier": {
+          "$ref": "common.schema.json#/$defs/RiskTier"
+        },
+        "owner": {
+          "description": "Whose move it is. Every waiting item has one.",
+          "$ref": "common.schema.json#/$defs/Principal"
+        },
+        "mine": {
+          "description": "True when the viewer is the owner or an eligible approver.",
+          "type": "boolean"
+        },
+        "why": {
+          "description": "Why it needs someone, in plain language.",
+          "type": "string",
+          "minLength": 1
+        },
+        "since": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "deadline": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["at", "action"],
+          "properties": {
+            "at": {
+              "$ref": "common.schema.json#/$defs/Timestamp"
+            },
+            "action": {
+              "type": "string",
+              "enum": ["reminds", "escalates", "expires"]
+            }
+          }
+        },
+        "stages": {
+          "type": "array",
+          "items": {
+            "$ref": "run-summary.schema.json#/$defs/StageRailItem"
+          }
+        },
+        "gates": {
+          "$ref": "run-summary.schema.json#/$defs/GateSummary"
+        },
+        "cost": {
+          "$ref": "run-summary.schema.json#/$defs/Cost"
+        },
+        "time": {
+          "$ref": "run-summary.schema.json#/$defs/TimeSpent"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/InboxAction"
+          }
+        }
+      }
+    },
+    "ApprovalAsk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approvalId", "policy", "approving", "quorum", "friction"],
+      "properties": {
+        "approvalId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "policy": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "approving": {
+          "description": "The exact artifacts under decision.",
+          "type": "array",
+          "items": {
+            "$ref": "run-summary.schema.json#/$defs/BoundArtifact"
+          },
+          "minItems": 1
+        },
+        "quorum": {
+          "$ref": "run-summary.schema.json#/$defs/QuorumProgress"
+        },
+        "viewerApproved": {
+          "type": "boolean"
+        },
+        "friction": {
+          "description": "What the viewer must do before approving, which grows with the risk tier.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["viewArtifact", "reason", "channels"],
+          "properties": {
+            "viewArtifact": {
+              "type": "boolean"
+            },
+            "reason": {
+              "type": "boolean"
+            },
+            "channels": {
+              "type": "array",
+              "items": {
+                "$ref": "approval-policy.schema.json#/$defs/ApprovalChannel"
+              },
+              "minItems": 1
+            }
+          }
+        },
+        "autonomyMode": {
+          "$ref": "common.schema.json#/$defs/AutonomyMode"
+        }
+      }
+    },
+    "StaleApproval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approvalId", "cause", "previousHash", "currentHash"],
+      "properties": {
+        "approvalId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "cause": {
+          "type": "string",
+          "enum": ["new_artifact_version", "base_changed"]
+        },
+        "previousHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "currentHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "interdiff": {
+          "$ref": "run-summary.schema.json#/$defs/DiffStat"
+        }
+      }
+    },
+    "Question": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["questionId", "text", "askedAt"],
+      "properties": {
+        "questionId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 2
+        },
+        "askedAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        }
+      }
+    },
+    "GateAsk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "enforcement", "result", "summary", "artifactHash"],
+      "properties": {
+        "name": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "enforcement": {
+          "$ref": "gate.schema.json#/$defs/Enforcement"
+        },
+        "result": {
+          "$ref": "gate.schema.json#/$defs/GateResult"
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      }
+    },
+    "Returned": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approvalId", "requestedAt", "currentHash"],
+      "properties": {
+        "approvalId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "requestedAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "currentHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "interdiff": {
+          "$ref": "run-summary.schema.json#/$defs/DiffStat"
+        }
+      }
+    },
+    "ApprovalInboxItem": {
+      "description": "An approval is waiting, and the viewer may be able to give it.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/InboxItemBase"
+        }
+      ],
+      "required": ["approval"],
+      "properties": {
+        "kind": {
+          "const": "approval"
+        },
+        "approval": {
+          "$ref": "#/$defs/ApprovalAsk"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "StaleApprovalInboxItem": {
+      "description": "The artifact changed after the viewer approved it, so their approval no longer counts.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/InboxItemBase"
+        }
+      ],
+      "required": ["stale"],
+      "properties": {
+        "kind": {
+          "const": "stale_approval"
+        },
+        "stale": {
+          "$ref": "#/$defs/StaleApproval"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "QuestionInboxItem": {
+      "description": "The agent asked a question and the run is waiting for the answer.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/InboxItemBase"
+        }
+      ],
+      "required": ["question"],
+      "properties": {
+        "kind": {
+          "const": "question"
+        },
+        "question": {
+          "$ref": "#/$defs/Question"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "OverrideRequestInboxItem": {
+      "description": "A soft_mandatory gate failed and can be waived with a written reason.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/InboxItemBase"
+        }
+      ],
+      "required": ["gate"],
+      "properties": {
+        "kind": {
+          "const": "override_request"
+        },
+        "gate": {
+          "$ref": "#/$defs/GateAsk"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "InconclusiveInboxItem": {
+      "description": "A gate could not decide, so a person must.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/InboxItemBase"
+        }
+      ],
+      "required": ["gate"],
+      "properties": {
+        "kind": {
+          "const": "inconclusive"
+        },
+        "gate": {
+          "$ref": "#/$defs/GateAsk"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "BlockedInboxItem": {
+      "description": "The run is blocked. 'blocked.reason' says on what, and 'owner' says whose move it is.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/InboxItemBase"
+        }
+      ],
+      "required": ["blocked"],
+      "properties": {
+        "kind": {
+          "const": "blocked"
+        },
+        "blocked": {
+          "$ref": "run-summary.schema.json#/$defs/BlockedInfo"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "ReturnedInboxItem": {
+      "description": "The viewer asked for changes and a new version is ready.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/InboxItemBase"
+        }
+      ],
+      "required": ["returned"],
+      "properties": {
+        "kind": {
+          "const": "returned"
+        },
+        "returned": {
+          "$ref": "#/$defs/Returned"
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}

@@ -1,0 +1,14 @@
+# A repo's overlay on a pack template (architecture plan §3.3). Gates and approvals merge by
+# name and stages by id. List fields take `add` and `remove`.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: web.issue-to-pr, version: 3 }
+extends: dev.issue-to-pr@7
+spec:
+  gates:
+    tests: { run: "pnpm test --run" } # override one field
+    visual: { kind: external_check, name: chromatic, enforcement: soft_mandatory } # add a gate
+  stages:
+    - { id: implement, gates: { add: [visual] } }
+  approvals:
+    one: { timeout: { expire_after: 3d } }

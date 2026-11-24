@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "An enforcement level that does not exist ('mandatory').",
+  "error": {
+    "pointer": "/spec/gates/tests/enforcement",
+    "keyword": "enum"
+  }
+}

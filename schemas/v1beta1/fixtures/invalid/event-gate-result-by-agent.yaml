@@ -1,0 +1,22 @@
+# INVALID: A gate result written by an agent. The verification service records results.
+id: coord-a:7
+node: coord-a
+seq: 7
+hlc: "001795424405000:0000:coord-a"
+type: gate.result_recorded
+typeVersion: 1
+stream: run:r_8f2c
+actor: { kind: agent, runId: r_8f2c, harness: claude-code }
+occurredAt: "2026-11-23T09:00:05Z"
+payload:
+  runId: r_8f2c
+  stage: { id: implement, attempt: 1 }
+  passId: gp_1
+  gate: tests
+  kind: command
+  enforcement: hard_mandatory
+  result: pass
+  artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000"
+  definitionDigest: "sha256:d500000000000000000000000000000000000000000000000000000000000000"
+  cached: false
+  evidence: []

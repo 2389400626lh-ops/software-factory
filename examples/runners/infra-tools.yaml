@@ -1,0 +1,14 @@
+apiVersion: factory/v1beta1
+kind: Runner
+metadata:
+  name: infra-tools
+  description: Terraform, conftest and checkov. Plans only; apply belongs to the effector.
+spec:
+  environment:
+    {
+      image: "ghcr.io/acme/infra-tools@sha256:9a8b7c6d5e4f30211203f4e5d6c7b8a99887766554433221100ffeeddccbbaa99",
+    }
+  resources: { cpu: 2, memory_gb: 4 }
+  isolation: [microvm, container]
+  egress: { allow: [registry.terraform.io, releases.hashicorp.com] }
+  lifetime: { ttl: 30m }

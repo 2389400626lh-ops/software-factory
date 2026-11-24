@@ -1,0 +1,71 @@
+# factory.yaml: intake, pools, routing, defaults and budgets for one repository.
+# This directory is laid out like a repo's `.factory/` directory (architecture plan §3.1).
+apiVersion: factory/v1beta1
+kind: Factory
+metadata:
+  name: acme-web
+  description: The factory for acme/web.
+spec:
+  packs:
+    - { name: dev, version: "1.3" }
+    - { name: perf, version: "0.4" }
+    - { name: sre, version: "0.2" }
+    - { name: devops, version: "0.2" }
+
+  intake:
+    # Who may start a run. Every inbound event is recorded with why it matched or didn't.
+    admission:
+      requester_roles: [write, maintain, admin]
+      ignore_bots: true
+      on_rejected: notify_requester
+    sources:
+      - id: issue_labeled
+        type: github.issue_labeled
+        filter: { label: factory }
+        workflow: dev.issue-to-pr
+      - id: issue_assigned
+        type: github.issue_assigned
+        filter: { assignee: acme-factory-bot }
+        workflow: dev.issue-to-pr
+      - id: perf_target
+        type: github.issue_labeled
+        filter: { label: perf }
+        workflow: perf.optimize
+      - id: infra_request
+        type: github.issue_labeled
+        filter: { label: infra }
+        workflow: devops.plan-apply
+
+  pools:
+    laptop:
+      providers: [{ type: docker, isolation: container }]
+      max_concurrent_runs: 2
+    cloud:
+      providers: [{ type: e2b, isolation: microvm }]
+      max_concurrent_runs: 4
+    office-mac-mini:
+      description: Dedicated benchmark machine. One measurement at a time.
+      providers: [{ type: ssh, isolation: vm, config: { host: mini-2.tailnet.example } }]
+      worker_tags: [bench]
+      max_concurrent_runs: 1
+
+  # First match wins. Exactly one entry is the default.
+  routing:
+    - { when: "work.risk == 'low'", pool: cloud }
+    - { when: "work.repo == 'acme/secret-sauce'", pool: office-mac-mini }
+    - { default: laptop }
+
+  defaults:
+    runner: default
+    permissions: read_only
+    harness: claude-code
+    limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }
+
+  budgets:
+    daily: { max_cost_usd: 150 }
+    monthly: { max_cost_usd: 2000 }
+    max_concurrent_runs: 6
+
+  retention:
+    "transcript/*": 90d
+    evidence/bundle: forever

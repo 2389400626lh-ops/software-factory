@@ -1,0 +1,83 @@
+# The default workflow (architecture plan §3.2): issue → triage → plan → implement →
+# verify gates → review → merge → live check.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: dev.issue-to-pr, domain: software, version: 7 }
+spec:
+  defaults:
+    permissions: read_only
+    limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }
+
+  artifacts:
+    triage: { type: dev/triage }
+    spec: { type: doc/spec }
+    change: { type: git/pull_request }
+    evidence: { type: evidence/bundle }
+
+  risk:
+    classify:
+      - when: "change.paths.exists(p, p.startsWith('infra/') || p.startsWith('billing/'))"
+        tier: high
+      - { when: "change.lines_changed > 400", tier: medium }
+    default: low
+
+  stages:
+    - { id: triage, kind: agent, profile: triage, outputs: [triage] }
+    - { id: plan, kind: agent, when: "risk.tier != 'low'", outputs: [spec], approval: spec_review }
+    - id: implement
+      kind: agent
+      profile: "{{ triage.profile }}"
+      permissions: workspace_write
+      outputs: [change, evidence]
+      gates:
+        - required_checks
+        - tests
+        - fail_to_pass
+        - protected_paths
+        - diff_limits
+        - secret_scan
+        - ai_review
+      on_gate_fail: { feedback_to: implement }
+    - { id: review, kind: approval, policy: "{{ risk.tier == 'high' ? 'two' : 'one' }}" }
+    - { id: merge, kind: effect, effector: github.merge_pull_request }
+    - { id: live, kind: verify_live, gates: [post_merge_ci], window: 1h }
+
+  # protected_paths and secret_scan are reusable gates in ../gates/.
+  gates:
+    required_checks: { kind: builtin.required_checks, enforcement: hard_mandatory }
+    tests: { kind: command, run: "{{ runner.verify_commands.test }}", enforcement: hard_mandatory }
+    fail_to_pass: { kind: builtin.fail_to_pass, enforcement: soft_mandatory }
+    diff_limits:
+      { kind: builtin.diff_limits, max_files: 20, max_lines: 600, enforcement: hard_mandatory }
+    ai_review:
+      { kind: llm_judge, rubric: rubrics/code.md, model: "openai/*", enforcement: advisory }
+    post_merge_ci:
+      { kind: external_check, name: ci/main, timeout: 30m, enforcement: hard_mandatory }
+
+  approvals:
+    spec_review:
+      approvers: { resolver: requester }
+      count: 1
+      exclude: [agent]
+      binds_to: spec
+      decisions: [approve, request_changes, edit, reject]
+      timeout: { remind_every: 8h, expire_after: 7d }
+    one:
+      approvers: { resolver: codeowners }
+      count: 1
+      exclude: [requester, agent, last_pusher]
+      binds_to: [change, evidence]
+      timeout: { remind_every: 8h, escalate_after: 48h, expire_after: 7d }
+    two:
+      approvers: { resolver: codeowners }
+      count: 2
+      exclude: [requester, agent, last_pusher]
+      binds_to: [change, evidence]
+      channels: [web]
+      require: { view_artifact: true, reason: true }
+
+  autonomy:
+    scope: { tiers: [low], classes: [docs, deps, ci, test] }
+    mode: approve # approve → shadow → auto
+    promote_when: { min_runs: 30, human_agreement: ">=0.95", reverts_14d: 0 }
+    demote_on: [revert, incident]

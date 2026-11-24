@@ -1,0 +1,17 @@
+# Picks the resources for small software fixes (architecture plan §5.7).
+apiVersion: factory/v1beta1
+kind: TaskProfile
+metadata: { name: bugfix-small }
+spec:
+  match: "work.domain == 'software' && work.class in ['bugfix', 'test', 'deps', 'ci', 'docs']"
+  resources:
+    # A pinned bundle. The run fails closed if the registry's lock does not match.
+    arr:
+      agent: acme/web-bugfix
+      version: 1.4.2
+      digest: "sha256:5f2b8c1d9e3a4f60718293a4b5c6d7e8f90112233445566778899aabbccddeef"
+    extra_skills: { search: true, namespaces: [acme, vetted], max: 3 } # text skills only
+  mcp:
+    - { server: github, tools: [get_issue, get_file_contents, list_pull_requests] }
+    - { server: sentry, tools: [get_issue_details] }
+  context: { budget_tokens: 12000, include: [decisions, conventions, related_runs] }

@@ -1,0 +1,8 @@
+{
+  "kind": "Event",
+  "why": "A run moved to 'applying' by the coordinator. Only an effector makes that transition.",
+  "error": {
+    "pointer": "/actor/kind",
+    "keyword": "const"
+  }
+}

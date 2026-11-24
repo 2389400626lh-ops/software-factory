@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "A gate kind that does not exist ('script').",
+  "error": {
+    "pointer": "/spec/gates/tests/kind",
+    "keyword": "pattern"
+  }
+}

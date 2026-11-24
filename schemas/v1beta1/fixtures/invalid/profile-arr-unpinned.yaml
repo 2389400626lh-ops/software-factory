@@ -1,0 +1,8 @@
+# INVALID: A resource bundle with no digest. Bundles are pinned, and a mismatch fails closed.
+apiVersion: factory/v1beta1
+kind: TaskProfile
+metadata: { name: bugfix-small }
+spec:
+  resources:
+    arr: { agent: acme/web-bugfix, version: 1.4.2 }
+  context: { budget_tokens: 12000 }

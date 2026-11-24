@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "An apiVersion that does not exist.",
+  "error": {
+    "pointer": "/apiVersion",
+    "keyword": "const"
+  }
+}
