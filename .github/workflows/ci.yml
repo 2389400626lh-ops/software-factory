@@ -290,6 +290,27 @@ jobs:
         shell: bash
         run: bash scripts/ci/factory-net-test.sh
 
+  # Pull requests only: every commit carries a DCO sign-off from its author (CONTRIBUTING.md).
+  dco:
+    name: DCO sign-off
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The check walks every commit between the PR's base and head.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check sign-offs
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/ci/dco-check.sh "$BASE_SHA" "$HEAD_SHA"
+
   # The one job branch protection needs to require. It fails if any job failed or was cancelled.
   ci-passed:
     name: CI passed
@@ -308,6 +329,7 @@ jobs:
       - store-postgres
       - factory-binary
       - factory-net
+      - dco
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

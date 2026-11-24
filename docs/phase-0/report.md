@@ -144,8 +144,11 @@ Takeaways: cross-vendor review paid for itself (28 real findings, 6 of them high
 
 ## Needs you
 
-1. **The schema `$id` domain.** The schemas use `https://schemas.agentrail.dev/factory/v1beta1/`. Confirm the domain, or name another, so v1beta1 can be frozen and tagged.
-2. **Bun upgrade** on this machine from 1.2.15 to 1.4.5 (fixes the macOS signing bug; changes Bun for every project here).
-3. **Branch protection** requiring "CI passed" on `main`.
-4. **MPL-2.0** for `lightningcss` (pulled in by Vite, used unmodified): acceptable for the public release?
-5. **License and contributor terms** before the repo goes public.
+1. **The schema `$id` domain.** The schemas use `https://schemas.agentrail.dev/factory/v1beta1/`. Confirm the domain, or name another, so v1beta1 can be frozen and tagged. *Open: the owner is deciding.*
+
+Settled on 2026-11-24:
+
+2. ~~Bun upgrade.~~ This machine, `packageManager`, `engines.bun` and CI are on Bun 1.4.5.
+3. ~~Branch protection.~~ `main` requires the `CI passed` check from GitHub Actions. Admins can still push directly in an emergency.
+4. ~~MPL-2.0 for `lightningcss`.~~ Accepted.
+5. ~~License and contributor terms.~~ Apache License 2.0 ([LICENSE](../../LICENSE), [NOTICE](../../NOTICE)), with DCO sign-offs checked on every pull request ([CONTRIBUTING.md](../../CONTRIBUTING.md)). The affectUI Pro files keep affectUI's license, and NOTICE says so.

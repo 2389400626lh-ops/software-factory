@@ -48,7 +48,7 @@ const INCOMPATIBLE =
  */
 const EXCEPTIONS: Record<string, { license: string; reason: string }> = {};
 
-/** Packages in this workspace have no license of their own. The repo's own license is decided later. */
+/** Packages in this workspace are ours: Apache-2.0, the repo's license (LICENSE). */
 const OWN_SCOPES = ["@agentrail/"];
 
 type Finding = { pkg: string; license: string; verdict: "incompatible" | "review" | "unknown" };

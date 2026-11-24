@@ -2,6 +2,7 @@
   "name": "@agentrail/model-proxy",
   "version": "0.0.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"

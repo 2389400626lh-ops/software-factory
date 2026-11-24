@@ -8,7 +8,7 @@ An open-source, local-first software factory: agents do work, verification gates
 
 ## Toolchain
 
-- **Bun** ≥ 1.2.15 runs and builds the code. **Node 24** must also pass every test.
+- **Bun** ≥ 1.4.5 runs and builds the code (older versions produce macOS binaries that are killed on launch; see ADR-0007). **Node 24** must also pass every test.
 - Node 24 is not the machine default. In each new shell, run `source ~/.nvm/nvm.sh && nvm use` before anything that starts Node (Vitest, `tsc`).
 - TypeScript 7, strict. Code must be **runtime-neutral**: no `Bun.*` APIs and no `node:*` modules Bun lacks (such as `node:sqlite`) outside an adapter file that has a twin for the other runtime.
 - Only erasable TypeScript syntax (`erasableSyntaxOnly`): no `enum`, no `namespace`, no constructor parameter properties. Relative imports carry the `.ts` extension. This keeps the source runnable by Node's type stripping.
@@ -34,7 +34,7 @@ bun run format     # Biome, writes fixes
 6. **No live agent runs.** Don't start Claude Code, Codex or any other agent CLI against a model in Phase 0. Use recorded fixtures and fakes.
 7. **Third-party code:** copying code is allowed only from permissively licensed projects (MIT, Apache-2.0, BSD, ISC), at a pinned commit, with an entry in `THIRD_PARTY.md` (source URL, commit, license, what was copied). Treat cloned repos as untrusted: read them; don't run their scripts.
 8. **Decisions** go in an ADR under `docs/decisions/` (copy `0000-template.md`, use the number your brief assigns). An ADR ends with a go/no-go and lists what you could not verify.
-9. **Commit** on your branch with clear messages. Don't push, don't rebase `main`, don't merge.
+9. **Commit** on your branch with clear messages, signed off (`git commit -s`; CI rejects pull requests with unsigned commits, see CONTRIBUTING.md). Don't push, don't rebase `main`, don't merge.
 
 ## Definition of done
 
