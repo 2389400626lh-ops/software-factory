@@ -1,0 +1,19 @@
+# Measurement hardware (architecture plan §4.1): nothing else runs during a measurement.
+apiVersion: factory/v1beta1
+kind: Runner
+metadata: { name: bench, description: Exclusive benchmark machine with a fixed CPU frequency. }
+spec:
+  environment:
+    {
+      image: "ghcr.io/acme/bench@sha256:0c1d2e3f4a5b6c7d8e9f00112233445566778899aabbccddeeff0011223344aa",
+    }
+  resources: { cpu: 8, memory_gb: 16 }
+  isolation: [vm]
+  pool: office-mac-mini
+  exclusive: true
+  cpu_pinning: true
+  cpu_governor: performance
+  verify_commands:
+    build: make build
+  egress: { allow: [] }
+  lifetime: { ttl: 1h }

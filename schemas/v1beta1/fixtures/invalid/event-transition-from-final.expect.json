@@ -1,0 +1,8 @@
+{
+  "kind": "Event",
+  "why": "A transition out of a final status.",
+  "error": {
+    "pointer": "/payload/from",
+    "keyword": "enum"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "A wall-clock limit given in both minutes and hours.",
+  "error": {
+    "pointer": "/spec/defaults/limits",
+    "keyword": "not"
+  }
+}

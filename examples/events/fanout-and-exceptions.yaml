@@ -1,0 +1,758 @@
+# The less common events: a perf.optimize fanout with selection, and the exception paths
+# (questions, blocks, waivers, stale and carried-over approvals, lease loss, failed effects).
+# The events are illustrative samples, not one consistent run.
+id: coord-a:1
+node: coord-a
+seq: 1
+hlc: 001795442405000:0000:coord-a
+type: loop.iteration_started
+typeVersion: 1
+stream: run:r_c5v9
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T14:00:05.000Z"
+correlationId: delivery-7f31
+payload:
+  runId: r_c5v9
+  stage:
+    id: search
+    attempt: 1
+  iteration: 2
+---
+id: coord-a:2
+node: coord-a
+seq: 2
+hlc: 001795442410000:0000:coord-a
+type: fanout.started
+typeVersion: 1
+stream: run:r_c5v9
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T14:00:10.000Z"
+causationId: coord-a:1
+correlationId: delivery-7f31
+payload:
+  runId: r_c5v9
+  stage:
+    id: search.generate
+    attempt: 1
+    iteration: 2
+  share: blackboard
+  branches:
+    - branch: b1
+      gitBranch: factory/r_c5v9/b1
+      parents:
+        - name: candidate
+          hash: sha256:9a01000000000000000000000000000000000000000000000000000000000000
+    - branch: b2
+      gitBranch: factory/r_c5v9/b2
+      parents:
+        - name: candidate
+          hash: sha256:9a01000000000000000000000000000000000000000000000000000000000000
+    - branch: b3
+      gitBranch: factory/r_c5v9/b3
+      parents:
+        - name: candidate
+          hash: sha256:9a01000000000000000000000000000000000000000000000000000000000000
+---
+id: coord-a:3
+node: coord-a
+seq: 3
+hlc: 001795442710000:0000:coord-a
+type: blackboard.note_appended
+typeVersion: 1
+stream: run:r_c5v9
+actor:
+  kind: agent
+  runId: r_c5v9
+  harness: claude-code
+occurredAt: "2026-11-23T14:05:10.000Z"
+causationId: coord-a:2
+correlationId: delivery-7f31
+payload:
+  runId: r_c5v9
+  stage:
+    id: search.generate
+    attempt: 1
+    iteration: 2
+    branch: b3
+  noteId: n_01
+  branch: b3
+  text: Memoizing breaks on multi-byte quotes; don't retry.
+  digest: sha256:bb01000000000000000000000000000000000000000000000000000000000000
+---
+id: coord-a:4
+node: coord-a
+seq: 4
+hlc: 001795442770000:0000:coord-a
+type: blackboard.note_appended
+typeVersion: 1
+stream: run:r_c5v9
+actor:
+  kind: agent
+  runId: r_c5v9
+  harness: claude-code
+occurredAt: "2026-11-23T14:06:10.000Z"
+causationId: coord-a:3
+correlationId: delivery-7f31
+payload:
+  runId: r_c5v9
+  stage:
+    id: search.generate
+    attempt: 1
+    iteration: 2
+    branch: b1
+  noteId: n_02
+  branch: b1
+  text: "Profile: 61% of time in quote scanning."
+  previousDigest: sha256:bb01000000000000000000000000000000000000000000000000000000000000
+  digest: sha256:bb02000000000000000000000000000000000000000000000000000000000000
+---
+id: coord-a:5
+node: coord-a
+seq: 5
+hlc: 001795443370000:0000:coord-a
+type: fanout.branch_completed
+typeVersion: 1
+stream: run:r_c5v9
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T14:16:10.000Z"
+causationId: coord-a:4
+correlationId: delivery-7f31
+payload:
+  runId: r_c5v9
+  stage:
+    id: search.generate
+    attempt: 1
+    iteration: 2
+    branch: b2
+  branch: b2
+  outcome: candidate
+  artifactHash: sha256:ca20000000000000000000000000000000000000000000000000000000000000
+  summary: Arena allocator for row buffers
+  metrics:
+    quick_bench.speedup: 1.34
+    diff.lines: 91
+---
+id: coord-a:6
+node: coord-a
+seq: 6
+hlc: 001795443400000:0000:coord-a
+type: fanout.branch_completed
+typeVersion: 1
+stream: run:r_c5v9
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T14:16:40.000Z"
+causationId: coord-a:5
+correlationId: delivery-7f31
+payload:
+  runId: r_c5v9
+  stage:
+    id: search.generate
+    attempt: 1
+    iteration: 2
+    branch: b1
+  branch: b1
+  outcome: candidate
+  artifactHash: sha256:ca10000000000000000000000000000000000000000000000000000000000000
+  summary: SIMD scan for quotes
+  metrics:
+    quick_bench.speedup: 1.21
+    diff.lines: 84
+---
+id: coord-a:7
+node: coord-a
+seq: 7
+hlc: 001795443430000:0000:coord-a
+type: fanout.branch_completed
+typeVersion: 1
+stream: run:r_c5v9
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T14:17:10.000Z"
+causationId: coord-a:6
+correlationId: delivery-7f31
+payload:
+  runId: r_c5v9
+  stage:
+    id: search.generate
+    attempt: 1
+    iteration: 2
+    branch: b3
+  branch: b3
+  outcome: disqualified
+  summary: Memoize tokenizer
+  disqualifiedBy: differential_test
+---
+id: coord-a:8
+node: coord-a
+seq: 8
+hlc: 001795443435000:0000:coord-a
+type: fanout.selected
+typeVersion: 1
+stream: run:r_c5v9
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T14:17:15.000Z"
+causationId: coord-a:7
+correlationId: delivery-7f31
+payload:
+  runId: r_c5v9
+  stage:
+    id: search.generate
+    attempt: 1
+    iteration: 2
+  strategy: pareto
+  objectives:
+    - quick_bench.speedup
+    - -diff.lines
+  kept:
+    - branch: b2
+      artifactHash: sha256:ca20000000000000000000000000000000000000000000000000000000000000
+      metrics:
+        quick_bench.speedup: 1.34
+    - branch: b1
+      artifactHash: sha256:ca10000000000000000000000000000000000000000000000000000000000000
+      metrics:
+        quick_bench.speedup: 1.21
+  dropped:
+    - branch: b3
+      reason: disqualified
+---
+id: coord-a:9
+node: coord-a
+seq: 9
+hlc: 001795447435000:0000:coord-a
+type: loop.completed
+typeVersion: 1
+stream: run:r_c5v9
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T15:23:55.000Z"
+causationId: coord-a:8
+correlationId: delivery-7f31
+payload:
+  runId: r_c5v9
+  stage:
+    id: search
+    attempt: 1
+  iterations: 4
+  stoppedBy: until
+  best:
+    name: candidate
+    hash: sha256:ca20000000000000000000000000000000000000000000000000000000000000
+---
+id: coord-a:10
+node: coord-a
+seq: 10
+hlc: 001795447440000:0000:coord-a
+type: fanout.integrated
+typeVersion: 1
+stream: run:r_77aa
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T15:24:00.000Z"
+causationId: coord-a:9
+correlationId: delivery-7f31
+payload:
+  runId: r_77aa
+  stage:
+    id: build_feature
+    attempt: 1
+  outcome: conflict
+  branches:
+    - b1
+    - b2
+  conflictPaths:
+    - api/schema.ts
+---
+id: coord-a:11
+node: coord-a
+seq: 11
+hlc: 001795447445000:0000:coord-a
+type: run.input_requested
+typeVersion: 1
+stream: run:r_41de
+actor:
+  kind: agent
+  runId: r_41de
+  harness: claude-code
+occurredAt: "2026-11-23T15:24:05.000Z"
+causationId: coord-a:10
+correlationId: delivery-7f31
+payload:
+  runId: r_41de
+  stage:
+    id: triage
+    attempt: 1
+  questionId: q_01
+  question: Should exports include archived invoices?
+  options:
+    - Yes
+    - No
+---
+id: coord-a:12
+node: coord-a
+seq: 12
+hlc: 001795447450000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_41de
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T15:24:10.000Z"
+causationId: coord-a:11
+correlationId: delivery-7f31
+payload:
+  runId: r_41de
+  from: running
+  to: awaiting_input
+  reason: question
+  detail: The agent asked the requester a question.
+  stage:
+    id: triage
+    attempt: 1
+  waiting:
+    owner:
+      kind: user
+      id: dana
+      displayName: Dana Okafor
+    deadline: "2026-11-25T14:00:00.000Z"
+---
+id: coord-a:13
+node: coord-a
+seq: 13
+hlc: 001795454650000:0000:coord-a
+type: run.input_received
+typeVersion: 1
+stream: run:r_41de
+actor:
+  kind: user
+  id: dana
+occurredAt: "2026-11-23T17:24:10.000Z"
+causationId: coord-a:12
+correlationId: delivery-7f31
+payload:
+  runId: r_41de
+  questionId: q_01
+  answer: No. Archived invoices stay out of exports.
+---
+id: coord-a:14
+node: coord-a
+seq: 14
+hlc: 001795454655000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_477b
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T17:24:15.000Z"
+causationId: coord-a:13
+correlationId: delivery-7f31
+payload:
+  runId: r_477b
+  from: verifying
+  to: blocked
+  reason: gate_failed
+  detail: "fail_to_pass: the new test already passes on base. 2 of 2 retries used."
+  stage:
+    id: implement
+    attempt: 3
+  waiting:
+    owner:
+      kind: user
+      id: erin
+      displayName: Erin Park
+    deadline: "2026-11-30T14:00:00.000Z"
+  blocked:
+    gate: fail_to_pass
+    retriesUsed: 2
+---
+id: coord-a:15
+node: coord-a
+seq: 15
+hlc: 001795455255000:0000:coord-a
+type: gate.waived
+typeVersion: 1
+stream: run:r_477b
+actor:
+  kind: user
+  id: frank
+occurredAt: "2026-11-23T17:34:15.000Z"
+causationId: coord-a:14
+correlationId: delivery-7f31
+payload:
+  runId: r_477b
+  stage:
+    id: implement
+    attempt: 3
+  gate: fail_to_pass
+  artifactHash: sha256:4770000000000000000000000000000000000000000000000000000000000000
+  enforcement: soft_mandatory
+  previousResult: fail
+  reason: "Refactor only: no behavior change, so no new failing test is expected."
+---
+id: coord-a:16
+node: coord-a
+seq: 16
+hlc: 001795455260000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_5e01
+actor:
+  kind: system
+  component: preflight
+occurredAt: "2026-11-23T17:34:20.000Z"
+causationId: coord-a:15
+correlationId: delivery-7f31
+payload:
+  runId: r_5e01
+  from: queued
+  to: blocked
+  reason: needs_connection
+  detail: Sentry isn't connected for this team.
+  waiting:
+    owner:
+      kind: team
+      id: sre
+    deadline: "2026-11-24T14:00:00.000Z"
+  blocked:
+    connection: sentry
+---
+id: coord-a:17
+node: coord-a
+seq: 17
+hlc: 001795455265000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_486c
+actor:
+  kind: system
+  component: lease-manager
+occurredAt: "2026-11-23T17:34:25.000Z"
+causationId: coord-a:16
+correlationId: delivery-7f31
+payload:
+  runId: r_486c
+  from: queued
+  to: blocked
+  reason: no_capacity
+  detail: pool=cloud is full (4/4).
+  waiting:
+    owner:
+      kind: team
+      id: platform
+    deadline: "2026-11-23T16:00:00.000Z"
+  blocked:
+    pool: cloud
+---
+id: coord-a:18
+node: coord-a
+seq: 18
+hlc: 001795455270000:0000:coord-a
+type: gate.inconclusive_resolved
+typeVersion: 1
+stream: run:r_5e01
+actor:
+  kind: user
+  id: gus
+occurredAt: "2026-11-23T17:34:30.000Z"
+causationId: coord-a:17
+correlationId: delivery-7f31
+payload:
+  runId: r_5e01
+  stage:
+    id: investigate
+    attempt: 1
+  gate: citations_resolve
+  artifactHash: sha256:5e0a000000000000000000000000000000000000000000000000000000000000
+  resolution: pass
+  reason: The uncited claim is a restatement of the alert text.
+---
+id: coord-a:19
+node: coord-a
+seq: 19
+hlc: 001795455275000:0000:coord-a
+type: approval.invalidated
+typeVersion: 1
+stream: run:r_471a
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T17:34:35.000Z"
+causationId: coord-a:18
+correlationId: delivery-7f31
+payload:
+  runId: r_471a
+  approvalId: ap_07
+  cause: new_artifact_version
+  stale:
+    name: change
+    hash: sha256:4710000000000000000000000000000000000000000000000000000000000000
+  currentHash: sha256:4711000000000000000000000000000000000000000000000000000000000000
+---
+id: coord-a:20
+node: coord-a
+seq: 20
+hlc: 001795455280000:0000:coord-a
+type: approval.carried_over
+typeVersion: 1
+stream: run:r_3b90
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T17:34:40.000Z"
+causationId: coord-a:19
+correlationId: delivery-7f31
+payload:
+  runId: r_3b90
+  approvalId: ap_09
+  from:
+    name: change
+    hash: sha256:3b90000000000000000000000000000000000000000000000000000000000000
+  to:
+    name: change
+    hash: sha256:3b91000000000000000000000000000000000000000000000000000000000000
+  patchId: "ab12000000000000000000000000000000000000"
+---
+id: coord-a:21
+node: coord-a
+seq: 21
+hlc: 001795455285000:0000:coord-a
+type: approval.reminder_sent
+typeVersion: 1
+stream: run:r_3b90
+actor:
+  kind: system
+  component: timers
+occurredAt: "2026-11-23T17:34:45.000Z"
+causationId: coord-a:20
+correlationId: delivery-7f31
+payload:
+  runId: r_3b90
+  approvalId: ap_09
+  to:
+    - kind: user
+      id: alice
+      displayName: Alice Chen
+---
+id: coord-a:22
+node: coord-a
+seq: 22
+hlc: 001795455290000:0000:coord-a
+type: approval.escalated
+typeVersion: 1
+stream: run:r_3b90
+actor:
+  kind: system
+  component: timers
+occurredAt: "2026-11-23T17:34:50.000Z"
+causationId: coord-a:21
+correlationId: delivery-7f31
+payload:
+  runId: r_3b90
+  approvalId: ap_09
+  to:
+    - kind: team
+      id: eng-leads
+---
+id: coord-a:23
+node: coord-a
+seq: 23
+hlc: 001795455295000:0000:coord-a
+type: approval.expired
+typeVersion: 1
+stream: run:r_3b90
+actor:
+  kind: system
+  component: timers
+occurredAt: "2026-11-23T17:34:55.000Z"
+causationId: coord-a:22
+correlationId: delivery-7f31
+payload:
+  runId: r_3b90
+  approvalId: ap_09
+  outcome: expired
+---
+id: coord-a:24
+node: coord-a
+seq: 24
+hlc: 001795455300000:0000:coord-a
+type: approval.auto_approved
+typeVersion: 1
+stream: run:r_d0c5
+actor:
+  kind: system
+  component: autonomy
+occurredAt: "2026-11-23T17:35:00.000Z"
+causationId: coord-a:23
+correlationId: delivery-7f31
+payload:
+  runId: r_d0c5
+  stage:
+    id: review
+    attempt: 1
+  approvalId: ap_11
+  policy: one
+  bindsTo:
+    - name: change
+      hash: sha256:d0c5000000000000000000000000000000000000000000000000000000000000
+  sampledForAudit: true
+---
+id: coord-a:25
+node: coord-a
+seq: 25
+hlc: 001795455305000:0000:coord-a
+type: lease.expired
+typeVersion: 1
+stream: run:r_486c
+actor:
+  kind: system
+  component: lease-manager
+occurredAt: "2026-11-23T17:35:05.000Z"
+causationId: coord-a:24
+correlationId: delivery-7f31
+payload:
+  leaseId: l_20
+  runId: r_486c
+  epoch: 3
+  lastHeartbeatAt: "2026-11-23T13:58:00.000Z"
+---
+id: coord-a:26
+node: coord-a
+seq: 26
+hlc: 001795455310000:0000:coord-a
+type: run.status_changed
+typeVersion: 1
+stream: run:r_486c
+actor:
+  kind: system
+  component: lease-manager
+occurredAt: "2026-11-23T17:35:10.000Z"
+causationId: coord-a:25
+correlationId: delivery-7f31
+payload:
+  runId: r_486c
+  from: running
+  to: stalled
+  reason: heartbeat_lost
+  detail: No heartbeat from laptop-b for 3 minutes.
+  waiting:
+    owner:
+      kind: team
+      id: platform
+    deadline: "2026-11-23T15:00:00.000Z"
+---
+id: coord-a:27
+node: coord-a
+seq: 27
+hlc: 001795455315000:0000:coord-a
+type: lease.conflict_detected
+typeVersion: 1
+stream: run:r_486c
+actor:
+  kind: system
+  component: lease-manager
+occurredAt: "2026-11-23T17:35:15.000Z"
+causationId: coord-a:26
+correlationId: delivery-7f31
+payload:
+  runId: r_486c
+  stage:
+    id: implement
+    attempt: 1
+  leaseIds:
+    - l_20
+    - l_21
+---
+id: coord-a:28
+node: coord-a
+seq: 28
+hlc: 001795455320000:0000:coord-a
+type: coordinator.epoch_bumped
+typeVersion: 1
+stream: coordinator:team
+actor:
+  kind: user
+  id: alice
+occurredAt: "2026-11-23T17:35:20.000Z"
+causationId: coord-a:27
+correlationId: ops
+payload:
+  epoch: 4
+  previousEpoch: 3
+  coordinator: mini-1
+---
+id: coord-a:29
+node: coord-a
+seq: 29
+hlc: 001795455325000:0000:coord-a
+type: effect.requested
+typeVersion: 1
+stream: run:r_3b90
+actor:
+  kind: system
+  component: interpreter
+occurredAt: "2026-11-23T17:35:25.000Z"
+causationId: coord-a:28
+correlationId: delivery-7f31
+payload:
+  runId: r_3b90
+  stage:
+    id: implement
+    attempt: 1
+  idempotencyKey: r_3b90:implement:1:sandbox.provision
+  effect: sandbox.provision
+  kind: outbox
+---
+id: coord-a:30
+node: coord-a
+seq: 30
+hlc: 001795455330000:0000:coord-a
+type: effect.failed
+typeVersion: 1
+stream: run:r_3b90
+actor:
+  kind: system
+  component: outbox
+occurredAt: "2026-11-23T17:35:30.000Z"
+causationId: coord-a:29
+correlationId: delivery-7f31
+payload:
+  runId: r_3b90
+  idempotencyKey: r_3b90:implement:1:sandbox.provision
+  effect: sandbox.provision
+  kind: outbox
+  error:
+    code: provider_unavailable
+    message: The sandbox provider returned 503.
+  retryable: true
+---
+id: coord-a:31
+node: coord-a
+seq: 31
+hlc: 001795455335000:0000:coord-a
+type: artifact.tombstoned
+typeVersion: 1
+stream: run:r_0a11
+actor:
+  kind: system
+  component: retention
+occurredAt: "2026-11-23T17:35:35.000Z"
+causationId: coord-a:30
+correlationId: delivery-7f31
+payload:
+  hash: sha256:0a11000000000000000000000000000000000000000000000000000000000000
+  reason: retention

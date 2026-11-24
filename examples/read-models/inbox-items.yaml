@@ -1,0 +1,293 @@
+# InboxItem read models: the rows of the Inbox in docs/ui/mockups-v0.html, one per YAML document.
+# Every row has an owner, a plain-language reason and the actions the viewer can take.
+id: inbox_r_8f2c_ap_01
+kind: approval
+title: "#482 Fix null check in invoice export"
+run: { id: r_8f2c, status: awaiting_approval, reason: approval_required }
+workItem:
+  id: w_482
+  title: Fix null check in invoice export
+  externalId: "#482"
+  url: https://github.com/acme/web/issues/482
+  sourceType: github.issue_labeled
+  domain: software
+workflow: { name: dev.issue-to-pr, version: 7 }
+riskTier: low
+owner: { kind: user, id: alice, displayName: Alice Chen }
+assignees:
+  - { kind: user, id: alice, displayName: Alice Chen }
+  - { kind: user, id: carol, displayName: Carol Diaz }
+mine: true
+why: Needs 1 approval from CODEOWNERS of /billing.
+since: "2026-11-23T09:20:00Z"
+deadline: { at: "2026-11-30T09:20:00Z", action: expires }
+stages:
+  - { id: triage, kind: agent, state: done }
+  - { id: plan, kind: agent, state: skipped, note: skipped (low) }
+  - { id: implement, kind: agent, state: done, attempts: 2 }
+  - { id: review, kind: approval, state: waiting }
+  - { id: merge, kind: effect, state: pending }
+  - { id: live, kind: verify_live, state: pending }
+gates:
+  { total: 7, passed: 6, failed: 0, advisory: 1, inconclusive: 0, error: 0, waived: 0, pending: 0 }
+cost: { usd: 2.10 }
+time: { activeMs: 840000, wallMs: 10800000 }
+actions:
+  - { id: approve, label: Approve, primary: true, shortcut: A }
+  - { id: open, label: Open, shortcut: O }
+approval:
+  approvalId: ap_01
+  policy: one
+  approving:
+    - name: change
+      type: git/pull_request
+      hash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+      label: "PR #913"
+      url: https://github.com/acme/web/pull/913
+      git:
+        repo: acme/web
+        commit: "7c2e1d4000000000000000000000000000000000"
+        baseRef: main
+        baseCommit: "91b0c2f000000000000000000000000000000000"
+        pullRequest: { number: 913, url: https://github.com/acme/web/pull/913 }
+    - name: evidence
+      type: evidence/bundle
+      hash: sha256:e7d2000000000000000000000000000000000000000000000000000000000000
+  quorum: { required: 1, received: 0 }
+  viewerApproved: false
+  friction: { viewArtifact: false, reason: false, channels: [web, github_review, slack] }
+  ladder:
+    remindAt: "2026-11-23T17:20:00Z"
+    escalateAt: "2026-11-25T09:20:00Z"
+    expireAt: "2026-11-30T09:20:00Z"
+  autonomyMode: shadow
+---
+id: inbox_r_b2d1_ap_04
+kind: approval
+title: Bump RDS instance class (orders-db)
+run: { id: r_b2d1, status: awaiting_approval, reason: approval_required }
+workItem: { id: w_490, title: Bump RDS instance class (orders-db), domain: devops }
+workflow: { name: devops.plan-apply, version: 3 }
+riskTier: high
+owner: { kind: team, id: platform, displayName: Platform }
+mine: true
+why: Needs 2 of platform. You and 1 more.
+since: "2026-11-23T11:00:00Z"
+deadline: { at: "2026-11-24T11:00:00Z", action: escalates }
+stages:
+  - { id: plan, kind: agent, state: done }
+  - { id: review, kind: approval, state: waiting }
+  - { id: apply, kind: effect, state: pending }
+gates:
+  { total: 6, passed: 5, failed: 0, advisory: 1, inconclusive: 0, error: 0, waived: 0, pending: 0 }
+cost: { usd: 0.85 }
+time: { activeMs: 360000, wallMs: 4200000 }
+actions:
+  - { id: open, label: Open, primary: true, shortcut: O }
+  - id: approve
+    label: Approve
+    disabledReason: High risk. Open the plan and give a reason on the web form.
+approval:
+  approvalId: ap_04
+  policy: two_person_plus_security
+  approving:
+    - name: plan
+      type: iac/plan
+      hash: sha256:b2d1000000000000000000000000000000000000000000000000000000000000
+      label: Terraform plan · 1 to change
+  quorum:
+    required: 2
+    received: 0
+    groups:
+      - { group: platform, label: Platform, required: 2, received: 0 }
+  viewerApproved: false
+  friction: { viewArtifact: true, reason: true, channels: [web] }
+---
+id: inbox_r_471a_ap_07
+kind: stale_approval
+title: "#471 Retry webhook delivery with backoff"
+run: { id: r_471a, status: awaiting_approval, reason: approval_invalidated }
+workItem: { id: w_471, title: Retry webhook delivery with backoff, externalId: "#471" }
+workflow: { name: dev.issue-to-pr, version: 7 }
+riskTier: low
+owner: { kind: user, id: alice, displayName: Alice Chen }
+mine: true
+why: "Your approval went stale: the change was rebased with new code."
+since: "2026-11-23T12:30:00Z"
+stages:
+  - { id: triage, kind: agent, state: done }
+  - { id: implement, kind: agent, state: done }
+  - { id: review, kind: approval, state: waiting }
+  - { id: merge, kind: effect, state: pending }
+actions:
+  - { id: review_interdiff, label: Review interdiff, primary: true }
+stale:
+  approvalId: ap_07
+  cause: new_artifact_version
+  previousHash: sha256:4710000000000000000000000000000000000000000000000000000000000000
+  currentHash: sha256:4711000000000000000000000000000000000000000000000000000000000000
+  interdiff: { files: 1, added: 4, removed: 1 }
+---
+id: inbox_r_41de_q_01
+kind: question
+title: Should exports include archived invoices?
+run: { id: r_41de, status: awaiting_input, reason: question }
+workItem: { id: w_455, title: Invoice export for finance, domain: pm }
+workflow: { name: pm.spec, version: 2 }
+owner: { kind: user, id: dana, displayName: Dana Okafor }
+mine: false
+why: The agent asked a question and the run is waiting.
+since: "2026-11-23T12:00:00Z"
+deadline: { at: "2026-11-25T12:00:00Z", action: expires }
+stages:
+  - { id: draft, kind: agent, state: running }
+  - { id: review, kind: approval, state: pending }
+actions:
+  - { id: answer, label: Answer, primary: true }
+question:
+  questionId: q_01
+  text: Should exports include archived invoices?
+  options: ["Yes", "No"]
+  askedAt: "2026-11-23T12:00:00Z"
+  stageId: draft
+---
+id: inbox_r_477b_blocked
+kind: blocked
+title: "#477 Paginate audit log"
+run: { id: r_477b, status: blocked, reason: gate_failed }
+workItem: { id: w_477, title: Paginate audit log, externalId: "#477" }
+workflow: { name: dev.issue-to-pr, version: 7 }
+riskTier: low
+owner: { kind: user, id: erin, displayName: Erin Park }
+mine: false
+why: "fail_to_pass: the new test already passes on base. 2 of 2 retries used."
+since: "2026-11-23T10:40:00Z"
+deadline: { at: "2026-11-30T10:40:00Z", action: expires }
+stages:
+  - { id: triage, kind: agent, state: done }
+  - { id: implement, kind: agent, state: failed, attempts: 3 }
+  - { id: review, kind: approval, state: pending }
+gates:
+  { total: 7, passed: 2, failed: 1, advisory: 0, inconclusive: 0, error: 0, waived: 0, pending: 4 }
+cost: { usd: 6.40 }
+time: { activeMs: 2400000, wallMs: 5400000 }
+actions:
+  - { id: guide, label: Guide }
+  - { id: take_over, label: Take over }
+  - { id: waive, label: Waive, disabledReason: Only someone other than the requester can waive. }
+blocked: { reason: gate_failed, gate: fail_to_pass, retries: { used: 2, max: 2 } }
+---
+id: inbox_r_5e01_blocked
+kind: blocked
+title: sre.investigate · checkout latency p99
+run: { id: r_5e01, status: blocked, reason: needs_connection }
+workItem:
+  { id: w_501, title: checkout latency p99, sourceType: pagerduty.incident_triggered, domain: sre }
+workflow: { name: sre.investigate, version: 2 }
+owner: { kind: team, id: sre, displayName: SRE }
+mine: false
+why: Sentry isn't connected for this team.
+since: "2026-11-23T13:55:00Z"
+deadline: { at: "2026-11-24T13:55:00Z", action: escalates }
+stages:
+  - { id: investigate, kind: agent, state: pending }
+actions:
+  - { id: connect, label: Connect, primary: true, href: /connections/sentry }
+blocked: { reason: needs_connection, connection: sentry }
+---
+id: inbox_r_486c_blocked
+kind: blocked
+title: "#486 Upgrade pg driver"
+run: { id: r_486c, status: blocked, reason: no_capacity }
+workItem: { id: w_486, title: Upgrade pg driver, externalId: "#486" }
+workflow: { name: dev.issue-to-pr, version: 7 }
+riskTier: low
+owner: { kind: team, id: platform, displayName: Platform }
+mine: false
+why: pool=cloud is full (4/4). Next slot in about 9 minutes.
+since: "2026-11-23T13:50:00Z"
+deadline: { at: "2026-11-23T15:50:00Z", action: escalates }
+stages:
+  - { id: triage, kind: agent, state: pending }
+actions:
+  - { id: reroute, label: Re-route }
+blocked: { reason: no_capacity, pool: cloud }
+---
+id: inbox_r_3c77_override
+kind: override_request
+title: "#468 Extract date helpers"
+run: { id: r_3c77, status: blocked, reason: gate_failed }
+workItem: { id: w_468, title: Extract date helpers, externalId: "#468" }
+workflow: { name: dev.issue-to-pr, version: 7 }
+riskTier: low
+owner: { kind: user, id: frank, displayName: Frank Li }
+mine: false
+why: fail_to_pass failed on a refactor. It is soft_mandatory, so it can be waived with a reason.
+since: "2026-11-23T09:10:00Z"
+stages:
+  - { id: implement, kind: agent, state: failed, attempts: 3 }
+actions:
+  - { id: waive, label: Waive with reason, primary: true }
+  - { id: reject, label: Reject }
+gate:
+  name: fail_to_pass
+  enforcement: soft_mandatory
+  result: fail
+  summary: No new test fails on base.
+  artifactHash: sha256:3c77000000000000000000000000000000000000000000000000000000000000
+---
+id: inbox_r_5e01_inconclusive
+kind: inconclusive
+title: sre.investigate · checkout latency p99
+run: { id: r_5e01, status: awaiting_approval, reason: inconclusive }
+workItem:
+  { id: w_501, title: checkout latency p99, sourceType: pagerduty.incident_triggered, domain: sre }
+workflow: { name: sre.investigate, version: 2 }
+owner: { kind: user, id: gus, displayName: Gus Meyer }
+mine: false
+why: citations_resolve could not decide whether one claim is backed by a recorded query.
+since: "2026-11-23T14:20:00Z"
+deadline: { at: "2026-11-23T14:30:00Z", action: escalates }
+stages:
+  - { id: investigate, kind: agent, state: running }
+  - { id: propose, kind: agent, state: pending }
+actions:
+  - { id: resolve, label: Decide, primary: true }
+  - { id: open, label: Open, shortcut: O }
+gate:
+  name: citations_resolve
+  enforcement: hard_mandatory
+  result: inconclusive
+  summary: 11 of 12 claims cite a recorded query. 1 could not be matched.
+  artifactHash: sha256:5e0a000000000000000000000000000000000000000000000000000000000000
+---
+id: inbox_r_3b90_returned
+kind: returned
+title: "#463 Add CSV export to the audit page"
+run: { id: r_3b90, status: awaiting_approval, reason: approval_required }
+workItem: { id: w_463, title: Add CSV export to the audit page, externalId: "#463" }
+workflow: { name: dev.issue-to-pr, version: 7 }
+riskTier: medium
+owner: { kind: user, id: alice, displayName: Alice Chen }
+mine: true
+why: You asked for changes. A new version is ready.
+since: "2026-11-23T13:05:00Z"
+deadline: { at: "2026-11-30T13:05:00Z", action: expires }
+stages:
+  - { id: triage, kind: agent, state: done }
+  - { id: plan, kind: agent, state: done }
+  - { id: implement, kind: agent, state: done, attempts: 2 }
+  - { id: review, kind: approval, state: waiting }
+  - { id: merge, kind: effect, state: pending }
+gates:
+  { total: 7, passed: 7, failed: 0, advisory: 0, inconclusive: 0, error: 0, waived: 0, pending: 0 }
+cost: { usd: 4.75 }
+time: { activeMs: 1500000, wallMs: 18000000 }
+actions:
+  - { id: review_interdiff, label: Review interdiff, primary: true }
+  - { id: approve, label: Approve, shortcut: A, disabledReason: Medium risk. Open the diff first. }
+returned:
+  approvalId: ap_09
+  requestedAt: "2026-11-23T10:15:00Z"
+  currentHash: sha256:3b91000000000000000000000000000000000000000000000000000000000000
+  interdiff: { files: 2, added: 19, removed: 4 }

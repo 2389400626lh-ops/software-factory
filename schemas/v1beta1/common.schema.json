@@ -1,0 +1,434 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/factory/v1beta1/common.schema.json",
+  "title": "Common",
+  "description": "Definitions shared by the factory/v1beta1 schemas. Config documents (YAML under .factory/) use snake_case keys. Runtime records (events, manifests, read models) use camelCase, following the event envelope. Enum values are snake_case everywhere.",
+  "$defs": {
+    "ApiVersion": {
+      "description": "The API group and version every config document declares.",
+      "const": "factory/v1beta1"
+    },
+    "Name": {
+      "description": "A resource name: lowercase letters, digits, '.', '-' and '_', starting and ending with a letter or digit. Used for workflows, profiles, runners and pools.",
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+    },
+    "Identifier": {
+      "description": "A snake_case identifier that is also a valid CEL identifier. Used for stage ids, gate names, approval policy names and artifact names, because CEL expressions refer to them.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,62}$"
+    },
+    "DottedName": {
+      "description": "A dotted, pack-qualified name such as 'github.merge_pull_request' or 'pagerduty.incident_triggered'.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+$"
+    },
+    "Cel": {
+      "description": "A CEL expression. The schema only marks it; packages/cel type-checks it.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "format": "cel"
+    },
+    "Template": {
+      "description": "A string that may contain '{{ <CEL> }}' interpolations. Text outside the braces is literal.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 8192,
+      "format": "cel-template"
+    },
+    "Duration": {
+      "description": "A positive whole number and one unit: s, m, h, d or w. For example '10m', '8h', '7d'.",
+      "type": "string",
+      "pattern": "^[1-9][0-9]*(?:s|m|h|d|w)$"
+    },
+    "Sha256": {
+      "description": "A SHA-256 content hash.",
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "GitSha": {
+      "description": "A full git commit id (SHA-1 or SHA-256).",
+      "type": "string",
+      "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+    },
+    "ArtifactType": {
+      "description": "An artifact type contributed by a domain pack, as '<pack>/<type>'. For example 'git/pull_request' or 'evidence/bundle'.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*/[a-z][a-z0-9_]*$"
+    },
+    "RiskTier": {
+      "type": "string",
+      "enum": ["low", "medium", "high"]
+    },
+    "Permissions": {
+      "description": "What an agent stage may do inside its sandbox. 'read_only' may read and propose. 'workspace_write' may also change files and push to the run's own branch through the git proxy. Neither gives the agent write credentials.",
+      "type": "string",
+      "enum": ["read_only", "workspace_write"]
+    },
+    "IsolationTier": {
+      "description": "How a sandbox is isolated. 'direct' means no isolation and is only for trusted solo runs.",
+      "type": "string",
+      "enum": ["microvm", "container", "vm", "direct"]
+    },
+    "ModelSelector": {
+      "description": "A model as '<vendor>/<model>'. The model part may contain '*' to match any model, as in 'openai/*'.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]*/[A-Za-z0-9*][A-Za-z0-9.*:_-]*$"
+    },
+    "Harness": {
+      "description": "An agent harness, such as 'claude-code' or 'codex'.",
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+    },
+    "Limits": {
+      "description": "Budgets for one run. Give the wall-clock limit as max_minutes or max_hours, not both.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_cost_usd": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_minutes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_hours": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_gate_retries": {
+          "description": "How many times a gate failure is fed back to the agent before the run blocks as gate_failed.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10
+        }
+      },
+      "not": {
+        "required": ["max_minutes", "max_hours"]
+      }
+    },
+    "Defaults": {
+      "description": "Values a stage inherits when it does not set its own.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "permissions": {
+          "$ref": "#/$defs/Permissions"
+        },
+        "limits": {
+          "$ref": "#/$defs/Limits"
+        },
+        "runner": {
+          "$ref": "#/$defs/RunnerRef"
+        },
+        "harness": {
+          "$ref": "#/$defs/Harness"
+        },
+        "model": {
+          "$ref": "#/$defs/ModelSelector"
+        }
+      }
+    },
+    "Labels": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z0-9](?:[a-z0-9._/-]{0,61}[a-z0-9])?$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 256
+      }
+    },
+    "Metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/Name"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "labels": {
+          "$ref": "#/$defs/Labels"
+        }
+      }
+    },
+    "IdentifierMetadata": {
+      "description": "Metadata for kinds that stages refer to by identifier (Gate, ApprovalPolicy).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "labels": {
+          "$ref": "#/$defs/Labels"
+        }
+      }
+    },
+    "Admission": {
+      "description": "Who may start a run. This is separate from who may approve its result.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requester_roles": {
+          "description": "Repository roles the requester must hold. Any one is enough.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["read", "triage", "write", "maintain", "admin"]
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "ignore_bots": {
+          "type": "boolean"
+        },
+        "dedupe_key": {
+          "$ref": "#/$defs/Template"
+        },
+        "on_rejected": {
+          "description": "What happens to an inbound event that is not admitted. It is recorded either way.",
+          "type": "string",
+          "enum": ["notify_requester", "record_only"]
+        }
+      }
+    },
+    "IntakeSourceFields": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "type": {
+          "$ref": "#/$defs/DottedName"
+        },
+        "filter": {
+          "description": "Source-specific match fields, such as a label or a team.",
+          "type": "object"
+        },
+        "when": {
+          "$ref": "#/$defs/Cel"
+        },
+        "admission": {
+          "$ref": "#/$defs/Admission"
+        }
+      }
+    },
+    "IntakeSource": {
+      "description": "One kind of inbound event that can create a work item.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/IntakeSourceFields"
+        }
+      ],
+      "required": ["type"],
+      "properties": {},
+      "unevaluatedProperties": false
+    },
+    "StageRef": {
+      "description": "The id of a stage in the same workflow.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,62}$",
+      "x-ref": "stage"
+    },
+    "GateRef": {
+      "description": "The name of a gate: in the workflow's spec.gates, in .factory/gates/, or in a pack.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,62}$",
+      "x-ref": "gate"
+    },
+    "ApprovalRef": {
+      "description": "The name of an approval policy, or a '{{ <CEL> }}' template that evaluates to one.",
+      "type": "string",
+      "pattern": "^(?:[a-z][a-z0-9_]{0,62}|\\{\\{.+\\}\\})$",
+      "format": "cel-template",
+      "x-ref": "approval"
+    },
+    "ArtifactRef": {
+      "description": "The name of an artifact declared in the workflow's spec.artifacts.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,62}$",
+      "x-ref": "artifact"
+    },
+    "OutputRef": {
+      "description": "An artifact name, or '<stage>.<output>' for one stage's output, such as 'search.best'.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)?$",
+      "x-ref": "output"
+    },
+    "ProfileRef": {
+      "description": "The name of a TaskProfile, or a '{{ <CEL> }}' template that evaluates to one.",
+      "type": "string",
+      "pattern": "^(?:[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?|\\{\\{.+\\}\\})$",
+      "format": "cel-template",
+      "x-ref": "profile"
+    },
+    "RunnerRef": {
+      "description": "The name of a Runner.",
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+      "x-ref": "runner"
+    },
+    "PoolRef": {
+      "description": "The name of a pool.",
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+      "x-ref": "pool"
+    },
+    "WorkflowRef": {
+      "description": "A workflow template by name, optionally pinned as '<name>@<version>'.",
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?(?:@[1-9][0-9]*)?$",
+      "x-ref": "workflow"
+    },
+    "PinnedWorkflowRef": {
+      "description": "A workflow template pinned to a version: '<name>@<version>'.",
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?@[1-9][0-9]*$",
+      "x-ref": "workflow"
+    },
+    "EffectorRef": {
+      "description": "An effector contributed by a pack, such as 'github.merge_pull_request'.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+$",
+      "x-ref": "effector"
+    },
+    "PrincipalRef": {
+      "description": "A person or group, as '<kind>:<id>'. For example 'user:alice' or 'team:platform'.",
+      "type": "string",
+      "pattern": "^(?:user|team|group|role):[A-Za-z0-9][A-Za-z0-9_.@/-]*$"
+    },
+    "Glob": {
+      "description": "A path glob, relative to the repository root.",
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^/\\s][^\\s]*$"
+    },
+    "ListPatch": {
+      "description": "Changes a list inherited through 'extends': 'remove' takes entries out, then 'add' appends entries that are not already present.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "add": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "remove": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        }
+      },
+      "minProperties": 1
+    },
+    "RunId": {
+      "type": "string",
+      "pattern": "^r_[A-Za-z0-9]{1,40}$"
+    },
+    "WorkItemId": {
+      "type": "string",
+      "pattern": "^w_[A-Za-z0-9]{1,40}$"
+    },
+    "Id": {
+      "description": "An opaque id minted by the coordinator.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+    },
+    "Code": {
+      "description": "A machine-readable reason code.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,62}$"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 date and time.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "Principal": {
+      "description": "Someone or something that owns, requests or decides.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["user", "team", "bot", "system"]
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "RunStatus": {
+      "description": "The run state machine of architecture-plan §2.4. The last seven are final.",
+      "type": "string",
+      "enum": [
+        "queued",
+        "provisioning",
+        "running",
+        "verifying",
+        "awaiting_approval",
+        "approved",
+        "applying",
+        "verifying_live",
+        "awaiting_input",
+        "paused",
+        "stalled",
+        "blocked",
+        "rolling_back",
+        "succeeded",
+        "no_op",
+        "rejected",
+        "failed",
+        "expired",
+        "canceled",
+        "rolled_back"
+      ]
+    },
+    "BlockedReason": {
+      "description": "Why a run is blocked. Each reason has an owner shown in the Inbox.",
+      "type": "string",
+      "enum": [
+        "gate_failed",
+        "gate_error",
+        "needs_connection",
+        "budget_exceeded",
+        "no_capacity",
+        "waiting_on_dependency",
+        "policy_denied",
+        "conflict"
+      ]
+    },
+    "AutonomyMode": {
+      "description": "'approve': a person approves. 'shadow': a person approves and the system records what auto would have done. 'auto': auto-approved, with sampled audits.",
+      "type": "string",
+      "enum": ["approve", "shadow", "auto"]
+    }
+  }
+}

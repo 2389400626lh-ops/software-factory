@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "An exclusion that does not exist ('author'). The agent is 'agent'; the person is 'requester'.",
+  "error": {
+    "pointer": "/spec/approvals/one/exclude/0",
+    "keyword": "enum"
+  }
+}

@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/factory/v1beta1/artifact-manifest.schema.json",
+  "title": "ArtifactManifest",
+  "description": "The record of one immutable artifact. The bytes live in the blob store under 'hash'; a git/* artifact points at a commit instead. A change makes a new artifact with a new hash.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "hash",
+    "name",
+    "type",
+    "schemaVersion",
+    "producedBy",
+    "derivedFrom",
+    "sizeBytes",
+    "sensitivity",
+    "createdAt"
+  ],
+  "properties": {
+    "hash": {
+      "description": "SHA-256 of the content. For a git/* artifact, of the canonical JSON of its 'git' block. Approvals and gate results bind to this.",
+      "$ref": "common.schema.json#/$defs/Sha256"
+    },
+    "name": {
+      "description": "The artifact's name in the workflow, such as 'change'.",
+      "$ref": "common.schema.json#/$defs/Identifier"
+    },
+    "type": {
+      "$ref": "common.schema.json#/$defs/ArtifactType"
+    },
+    "schemaVersion": {
+      "description": "Version of the artifact type's own schema.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "producedBy": {
+      "description": "The run, stage and attempt that produced it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "#/$defs/StageInstance"
+        }
+      }
+    },
+    "derivedFrom": {
+      "description": "Hashes of the artifacts this one was derived from.",
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/Sha256"
+      },
+      "uniqueItems": true
+    },
+    "supersedes": {
+      "description": "The previous version of the same named artifact in this run.",
+      "$ref": "common.schema.json#/$defs/Sha256"
+    },
+    "sizeBytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "sensitivity": {
+      "type": "string",
+      "enum": ["normal", "restricted"]
+    },
+    "mediaType": {
+      "type": "string",
+      "minLength": 1
+    },
+    "git": {
+      "$ref": "#/$defs/GitPointer"
+    },
+    "createdAt": {
+      "$ref": "common.schema.json#/$defs/Timestamp"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "pattern": "^git/"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "required": ["git"]
+      },
+      "else": {
+        "properties": {
+          "git": false
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "StageInstance": {
+      "description": "One execution of a stage: which stage, which attempt, and where it sits in a loop or fanout.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "attempt"],
+      "properties": {
+        "id": {
+          "description": "The stage id. Stages nested in a loop or fanout use a dotted path, such as 'search.generate'.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)*$"
+        },
+        "attempt": {
+          "description": "Starts at 1 and increases with each retry.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "iteration": {
+          "description": "The enclosing loop's iteration, starting at 1.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "branch": {
+          "description": "The fanout branch, 'b<n>'. Its git branch is 'factory/<run>/b<n>'.",
+          "type": "string",
+          "pattern": "^b[1-9][0-9]*$"
+        }
+      }
+    },
+    "GitPointer": {
+      "description": "Where a git/* artifact's bytes live.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "commit"],
+      "properties": {
+        "repo": {
+          "description": "'<owner>/<name>'.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+        },
+        "commit": {
+          "$ref": "common.schema.json#/$defs/GitSha"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1
+        },
+        "baseRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "baseCommit": {
+          "$ref": "common.schema.json#/$defs/GitSha"
+        },
+        "patchId": {
+          "description": "'git patch-id' of the change. An approval carries over a clean rebase when this is unchanged.",
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        },
+        "pullRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["number"],
+          "properties": {
+            "number": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "url": {
+              "type": "string",
+              "format": "uri"
+            }
+          }
+        }
+      }
+    }
+  }
+}

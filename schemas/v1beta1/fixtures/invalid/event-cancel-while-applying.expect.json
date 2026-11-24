@@ -1,0 +1,8 @@
+{
+  "kind": "Event",
+  "why": "A run canceled while applying. An effect in progress cannot be canceled.",
+  "error": {
+    "pointer": "/payload/to",
+    "keyword": "not"
+  }
+}

@@ -1,0 +1,8 @@
+# INVALID: 'extends' without a version. An overlay pins the template it starts from.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: web.issue-to-pr, version: 3 }
+extends: dev.issue-to-pr
+spec:
+  gates:
+    tests: { run: "pnpm test --run" }

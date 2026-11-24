@@ -1,0 +1,11 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "A workflow with no version. Runs pin the version they started with.",
+  "error": {
+    "pointer": "/metadata",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "version"
+    }
+  }
+}

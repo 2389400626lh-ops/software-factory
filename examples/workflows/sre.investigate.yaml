@@ -1,0 +1,51 @@
+# Read-only until a person approves an action (architecture plan §4).
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: sre.investigate, domain: sre, version: 2 }
+spec:
+  intake:
+    sources: [{ type: pagerduty.incident_triggered }, { type: sentry.issue_alert }]
+  defaults: { permissions: read_only, limits: { max_minutes: 20 } }
+
+  artifacts:
+    hypotheses: { type: sre/hypothesis_set, sensitivity: restricted }
+    mitigation_plan: { type: sre/mitigation_plan, sensitivity: restricted }
+
+  stages:
+    - id: investigate
+      kind: agent
+      profile: sre-readonly
+      outputs: [hypotheses]
+      gates: [citations_resolve]
+    - id: propose
+      kind: agent
+      profile: sre-readonly
+      inputs: [hypotheses]
+      outputs: [mitigation_plan]
+      when: "hypotheses.top.confidence >= 'medium'"
+      gates: [dry_run]
+    # oncall_fast is a reusable policy in ../approvals/: on-call resolver, escalates after 10m.
+    - { id: approve, kind: approval, policy: oncall_fast }
+    # Credentials are minted only now, for the effector.
+    - { id: act, kind: effect, effector: runbook.exec }
+    - { id: confirm, kind: verify_live, gates: [slo_recovered], window: 30m }
+    - id: fix
+      kind: spawn
+      template: dev.issue-to-pr
+      inputs: [hypotheses]
+      when: "mitigation_plan.needs_code_fix"
+
+  gates:
+    # Pack-contributed gate kinds take their parameters under `with`.
+    citations_resolve:
+      kind: builtin.citations_resolve
+      description: Every claim cites a recorded query or log call.
+      enforcement: hard_mandatory
+    dry_run:
+      kind: builtin.runbook_dry_run
+      enforcement: hard_mandatory
+      timeout: 5m
+    slo_recovered:
+      kind: builtin.slo_recovered
+      enforcement: hard_mandatory
+      with: { slo: checkout-latency-p99, for: 10m }

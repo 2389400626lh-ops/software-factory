@@ -1,0 +1,11 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "A wait on a condition with no maximum age. Nothing waits without a deadline.",
+  "error": {
+    "pointer": "/spec/stages/1",
+    "keyword": "dependentRequired",
+    "params": {
+      "missingProperty": "timeout"
+    }
+  }
+}

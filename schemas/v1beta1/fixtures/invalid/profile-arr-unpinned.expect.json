@@ -1,0 +1,11 @@
+{
+  "kind": "TaskProfile",
+  "why": "A resource bundle with no digest. Bundles are pinned, and a mismatch fails closed.",
+  "error": {
+    "pointer": "/spec/resources/arr",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "digest"
+    }
+  }
+}

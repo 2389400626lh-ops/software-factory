@@ -1,0 +1,7 @@
+# One glob per line. The protected_paths gate fails any change that touches these.
+auth/**
+billing/**
+migrations/**
+infra/**
+.github/workflows/**
+.factory/**

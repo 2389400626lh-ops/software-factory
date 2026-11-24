@@ -1,0 +1,8 @@
+{
+  "kind": "Event",
+  "why": "An event type outside the catalog.",
+  "error": {
+    "pointer": "/type",
+    "keyword": "enum"
+  }
+}

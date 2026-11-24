@@ -1,0 +1,11 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "An effect stage given a shell command. Effects go through a named effector, which holds the credentials.",
+  "error": {
+    "pointer": "/spec/stages/2",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "effector"
+    }
+  }
+}

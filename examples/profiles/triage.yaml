@@ -1,0 +1,7 @@
+apiVersion: factory/v1beta1
+kind: TaskProfile
+metadata: { name: triage, description: "Cheap, read-only classification of a new work item." }
+spec:
+  mcp:
+    - { server: github, tools: [get_issue, search_issues, list_pull_requests] }
+  context: { budget_tokens: 4000, include: [related_runs] }

@@ -1,0 +1,126 @@
+# EvidenceCard read model: the decision view of docs/ui/mockups-v0.html, sketch 2.
+# It names the exact hashes under decision, puts verified gate evidence first, and keeps
+# the agent's own claims apart, marked unverified.
+runId: r_8f2c
+workItem:
+  id: w_482
+  title: Fix null check in invoice export
+  externalId: "#482"
+  url: https://github.com/acme/web/issues/482
+workflow: { name: dev.issue-to-pr, version: 7 }
+riskTier: low
+approving:
+  - name: change
+    type: git/pull_request
+    hash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+    version: 2
+    label: "PR #913"
+    url: https://github.com/acme/web/pull/913
+    git:
+      repo: acme/web
+      commit: "7c2e1d4000000000000000000000000000000000"
+      baseRef: main
+      baseCommit: "91b0c2f000000000000000000000000000000000"
+      pullRequest: { number: 913, url: https://github.com/acme/web/pull/913 }
+  - name: evidence
+    type: evidence/bundle
+    hash: sha256:e7d2000000000000000000000000000000000000000000000000000000000000
+evidenceHash: sha256:e7d2000000000000000000000000000000000000000000000000000000000000
+verifiedAt: "2026-11-23T09:19:40Z"
+verifier: { isolation: microvm, pool: cloud }
+gates:
+  - {
+      name: required_checks,
+      kind: builtin.required_checks,
+      enforcement: hard_mandatory,
+      state: done,
+      result: pass,
+      artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000",
+      summary: CI 3/3 green on 7c2e1d4,
+    }
+  - name: tests
+    kind: command
+    enforcement: hard_mandatory
+    state: done
+    result: pass
+    artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000"
+    summary: 412 passed · 0 flaky
+    reproduce: pnpm test --run
+    durationMs: 91000
+    evidence:
+      - {
+          hash: sha256:209a000000000000000000000000000000000000000000000000000000000000,
+          kind: junit,
+          label: JUnit report,
+        }
+  - name: fail_to_pass
+    kind: builtin.fail_to_pass
+    enforcement: soft_mandatory
+    state: done
+    result: pass
+    artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000"
+    summary: export_handles_null_customer fails on base, passes on head
+  - {
+      name: diff_limits,
+      kind: builtin.diff_limits,
+      enforcement: hard_mandatory,
+      state: done,
+      result: pass,
+      artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000",
+      summary: +38 −6 in 2 files,
+      metrics: { files: 2, lines: 44 },
+    }
+  - {
+      name: protected_paths,
+      kind: builtin.protected_paths,
+      enforcement: hard_mandatory,
+      state: done,
+      result: pass,
+      artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000",
+      summary: No protected files touched,
+    }
+  - {
+      name: secret_scan,
+      kind: builtin.secret_scan,
+      enforcement: hard_mandatory,
+      state: done,
+      result: pass,
+      artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000",
+      summary: Clean,
+    }
+  - name: ai_review
+    kind: llm_judge
+    enforcement: advisory
+    state: done
+    result: fail
+    artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000"
+    summary: 1 finding
+    judge: { model: openai/gpt-6.2-sol, confidence: 0.74 }
+    findings:
+      - { severity: low, message: Log when customer is null, path: billing/export.ts, line: 41 }
+gateSummary:
+  { total: 7, passed: 6, failed: 0, advisory: 1, inconclusive: 0, error: 0, waived: 0, pending: 0 }
+claims:
+  - text: "Root cause: customer is null for deleted accounts; export assumed it was always set."
+    verified: false
+files:
+  - { path: billing/export.ts, added: 31, removed: 6, status: modified }
+  - { path: billing/export.test.ts, added: 7, removed: 0, status: modified }
+diffStat: { files: 2, added: 38, removed: 6 }
+history:
+  - {
+      attempt: 1,
+      outcome: gate_failed,
+      summary: Failed tests (2 failures).,
+      failedGates: [tests],
+      feedbackSent: true,
+    }
+  - { attempt: 2, outcome: passed, summary: Passed all mandatory gates. }
+approvals: []
+quorum: { required: 1, received: 0 }
+transcript:
+  hash: sha256:7a5c000000000000000000000000000000000000000000000000000000000000
+  kind: transcript
+  label: Agent transcript
+cost: { usd: 2.10, inputTokens: 417200, outputTokens: 10210 }
+time: { activeMs: 840000, wallMs: 10800000 }

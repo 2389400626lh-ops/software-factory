@@ -1,0 +1,8 @@
+{
+  "kind": "Event",
+  "why": "A decision written by an agent. Only a user can decide.",
+  "error": {
+    "pointer": "/actor/kind",
+    "keyword": "const"
+  }
+}

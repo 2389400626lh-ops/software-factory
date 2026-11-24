@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "An autonomy mode that does not exist ('full').",
+  "error": {
+    "pointer": "/spec/autonomy/mode",
+    "keyword": "enum"
+  }
+}

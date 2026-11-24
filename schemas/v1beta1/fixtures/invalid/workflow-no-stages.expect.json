@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "A workflow with an empty stage list.",
+  "error": {
+    "pointer": "/spec/stages",
+    "keyword": "minItems"
+  }
+}

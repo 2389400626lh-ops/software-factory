@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "A timeout written as '30 minutes' instead of '30m'.",
+  "error": {
+    "pointer": "/spec/gates/tests/timeout",
+    "keyword": "pattern"
+  }
+}

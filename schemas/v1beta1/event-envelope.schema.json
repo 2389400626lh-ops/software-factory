@@ -1,0 +1,213 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/factory/v1beta1/event-envelope.schema.json",
+  "title": "EventEnvelope",
+  "description": "The envelope of every event in the log. It mirrors packages/contracts/src/envelope.ts field for field.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "node",
+    "seq",
+    "hlc",
+    "type",
+    "typeVersion",
+    "stream",
+    "actor",
+    "occurredAt",
+    "payload"
+  ],
+  "properties": {
+    "id": {
+      "$ref": "#/$defs/EventId"
+    },
+    "node": {
+      "$ref": "#/$defs/NodeId"
+    },
+    "seq": {
+      "description": "The node's own counter, starting at 1 with no gaps.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "hlc": {
+      "description": "Hybrid logical clock. Plain string comparison gives causal order across nodes.",
+      "type": "string",
+      "minLength": 1
+    },
+    "type": {
+      "description": "Dotted event type from the event catalog, such as 'run.created'.",
+      "type": "string",
+      "minLength": 1
+    },
+    "typeVersion": {
+      "description": "Version of this event type's payload schema.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "stream": {
+      "description": "The aggregate the event belongs to, such as 'run:r_8f2c' or 'work_item:w_12'.",
+      "type": "string",
+      "minLength": 1
+    },
+    "actor": {
+      "$ref": "#/$defs/Actor"
+    },
+    "occurredAt": {
+      "description": "Wall-clock time at the writer. Informational; ordering uses 'hlc'.",
+      "$ref": "common.schema.json#/$defs/Timestamp"
+    },
+    "causationId": {
+      "description": "The event that directly caused this one.",
+      "$ref": "#/$defs/EventId"
+    },
+    "correlationId": {
+      "description": "Groups every event that stems from one external trigger.",
+      "type": "string",
+      "minLength": 1
+    },
+    "payload": {
+      "description": "Defined per event type by the event catalog."
+    }
+  },
+  "$defs": {
+    "NodeId": {
+      "description": "The node (a laptop, a peer or the hosted coordinator) that appended the event.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+    },
+    "EventId": {
+      "description": "'<node>:<seq>'. Ingesting the same id twice is a no-op.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}:[1-9][0-9]{0,15}$",
+      "x-ts-type": "`${string}:${number}`"
+    },
+    "UserActor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": {
+          "const": "user"
+        },
+        "id": {
+          "type": "string"
+        }
+      }
+    },
+    "AgentActor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "runId", "harness"],
+      "properties": {
+        "kind": {
+          "const": "agent"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "harness": {
+          "type": "string"
+        }
+      }
+    },
+    "SystemActor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "component"],
+      "properties": {
+        "kind": {
+          "const": "system"
+        },
+        "component": {
+          "type": "string"
+        }
+      }
+    },
+    "EffectorActor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "name", "approvalId"],
+      "properties": {
+        "kind": {
+          "const": "effector"
+        },
+        "name": {
+          "type": "string"
+        },
+        "approvalId": {
+          "type": "string"
+        }
+      }
+    },
+    "Actor": {
+      "description": "Who caused an event. Agents act under a run; effectors act under an approval.",
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["user", "agent", "system", "effector"]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "user"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/UserActor"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "agent"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/AgentActor"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "system"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/SystemActor"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "effector"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/EffectorActor"
+          }
+        }
+      ]
+    }
+  }
+}

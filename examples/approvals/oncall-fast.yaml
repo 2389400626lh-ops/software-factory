@@ -1,0 +1,16 @@
+# A reusable approval policy: whoever is on call, with a fast escalation.
+apiVersion: factory/v1beta1
+kind: ApprovalPolicy
+metadata: { name: oncall_fast }
+spec:
+  approvers: { resolver: oncall, with: { schedule: checkout-primary }, fallback: "team:sre" }
+  count: 1
+  exclude: [agent]
+  binds_to: mitigation_plan
+  channels: [web, slack, mobile_push]
+  timeout:
+    remind_every: 5m
+    escalate_after: 10m
+    escalate_to: { resolver: oncall, with: { schedule: checkout-secondary } }
+    expire_after: 1h
+    on_expire: expire

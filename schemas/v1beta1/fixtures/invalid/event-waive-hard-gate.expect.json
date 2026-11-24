@@ -1,0 +1,8 @@
+{
+  "kind": "Event",
+  "why": "A waiver of a hard_mandatory gate. Only soft_mandatory gates can be waived.",
+  "error": {
+    "pointer": "/payload/enforcement",
+    "keyword": "const"
+  }
+}

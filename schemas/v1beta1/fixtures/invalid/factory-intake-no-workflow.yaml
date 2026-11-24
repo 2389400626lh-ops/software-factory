@@ -1,0 +1,12 @@
+# INVALID: An intake source that names no workflow to handle it.
+apiVersion: factory/v1beta1
+kind: Factory
+metadata: { name: acme-web }
+spec:
+  intake:
+    sources:
+      - { type: github.issue_labeled, filter: { label: factory } }
+  pools:
+    laptop: { providers: [{ type: docker, isolation: container }] }
+  routing:
+    - { default: laptop }

@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "A gate defined inline in a stage. Stages list gate names; definitions live in spec.gates.",
+  "error": {
+    "pointer": "/spec/stages/0/gates/0",
+    "keyword": "type"
+  }
+}

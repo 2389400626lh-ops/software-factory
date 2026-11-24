@@ -1,0 +1,11 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "An agent stage that submits nothing. Every stage hands off through artifacts.",
+  "error": {
+    "pointer": "/spec/stages/0",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "outputs"
+    }
+  }
+}

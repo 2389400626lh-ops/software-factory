@@ -1,0 +1,422 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/factory/v1beta1/evidence-card.schema.json",
+  "title": "EvidenceCard",
+  "description": "Read model: what a person sees before deciding. It names the exact artifact hashes under decision, puts the gates' verified evidence first, and keeps the agent's own claims apart, marked unverified.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "runId",
+    "workItem",
+    "workflow",
+    "approving",
+    "evidenceHash",
+    "gates",
+    "gateSummary",
+    "claims",
+    "cost",
+    "time"
+  ],
+  "properties": {
+    "runId": {
+      "$ref": "common.schema.json#/$defs/RunId"
+    },
+    "workItem": {
+      "$ref": "run-summary.schema.json#/$defs/WorkItemLink"
+    },
+    "workflow": {
+      "$ref": "run-summary.schema.json#/$defs/WorkflowLink"
+    },
+    "riskTier": {
+      "$ref": "common.schema.json#/$defs/RiskTier"
+    },
+    "approving": {
+      "description": "The exact artifacts under decision. If any hash changes, earlier approvals go stale.",
+      "type": "array",
+      "items": {
+        "$ref": "run-summary.schema.json#/$defs/BoundArtifact"
+      },
+      "minItems": 1
+    },
+    "evidenceHash": {
+      "description": "The content-addressed evidence bundle this card was rendered from.",
+      "$ref": "common.schema.json#/$defs/Sha256"
+    },
+    "verifiedAt": {
+      "$ref": "common.schema.json#/$defs/Timestamp"
+    },
+    "verifier": {
+      "description": "Where the gates ran. Never the agent's own sandbox.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["isolation"],
+      "properties": {
+        "isolation": {
+          "$ref": "common.schema.json#/$defs/IsolationTier"
+        },
+        "pool": {
+          "$ref": "common.schema.json#/$defs/Name"
+        }
+      }
+    },
+    "gates": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/GateRow"
+      }
+    },
+    "gateSummary": {
+      "$ref": "run-summary.schema.json#/$defs/GateSummary"
+    },
+    "claims": {
+      "description": "What the agent says about its work. Not verified by any gate.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/AgentClaim"
+      }
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/FileChange"
+      }
+    },
+    "diffStat": {
+      "$ref": "run-summary.schema.json#/$defs/DiffStat"
+    },
+    "history": {
+      "description": "Earlier attempts, oldest first.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/AttemptSummary"
+      }
+    },
+    "approvals": {
+      "description": "Decisions so far. A stale one was made on an earlier hash and no longer counts.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ApprovalRecord"
+      }
+    },
+    "quorum": {
+      "$ref": "run-summary.schema.json#/$defs/QuorumProgress"
+    },
+    "attachments": {
+      "description": "Other evidence rendered by the domain pack: flame graphs, screenshots, plans.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/EvidenceLink"
+      }
+    },
+    "transcript": {
+      "$ref": "#/$defs/EvidenceLink"
+    },
+    "cost": {
+      "$ref": "run-summary.schema.json#/$defs/Cost"
+    },
+    "time": {
+      "$ref": "run-summary.schema.json#/$defs/TimeSpent"
+    }
+  },
+  "$defs": {
+    "EvidenceLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hash", "kind"],
+      "properties": {
+        "hash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "log",
+            "junit",
+            "screenshot",
+            "findings",
+            "check_run",
+            "metrics",
+            "transcript",
+            "report",
+            "other"
+          ]
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mediaType": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
+    "GateFinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["severity", "message"],
+      "properties": {
+        "severity": {
+          "type": "string",
+          "enum": ["info", "low", "medium", "high"]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "test": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "GateRow": {
+      "description": "One gate's latest result for the artifact under decision.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "enforcement", "state", "artifactHash"],
+      "properties": {
+        "name": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "kind": {
+          "$ref": "gate.schema.json#/$defs/GateKind"
+        },
+        "enforcement": {
+          "$ref": "gate.schema.json#/$defs/Enforcement"
+        },
+        "state": {
+          "type": "string",
+          "enum": ["pending", "running", "done"]
+        },
+        "result": {
+          "description": "Present once the gate is done.",
+          "$ref": "gate.schema.json#/$defs/GateResult"
+        },
+        "artifactHash": {
+          "description": "The artifact version the result is for. A result for an older hash does not count.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "summary": {
+          "description": "One line, such as '412 passed'.",
+          "type": "string",
+          "minLength": 1
+        },
+        "detail": {
+          "description": "Longer evidence: a log excerpt or the failing test names.",
+          "type": "string",
+          "minLength": 1
+        },
+        "reproduce": {
+          "description": "The command that reproduces the result.",
+          "type": "string",
+          "minLength": 1
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cached": {
+          "type": "boolean"
+        },
+        "flaky": {
+          "type": "boolean"
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GateFinding"
+          }
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EvidenceLink"
+          }
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "judge": {
+          "description": "For llm_judge gates: the model that judged, from a different vendor than the author's.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["model"],
+          "properties": {
+            "model": {
+              "type": "string",
+              "minLength": 1
+            },
+            "confidence": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        "waiver": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["by", "reason", "at"],
+          "properties": {
+            "by": {
+              "$ref": "common.schema.json#/$defs/Principal"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            },
+            "at": {
+              "$ref": "common.schema.json#/$defs/Timestamp"
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "state": {
+                "const": "done"
+              }
+            },
+            "required": ["state"]
+          },
+          "then": {
+            "required": ["result"]
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "result": {
+                "const": "waived"
+              }
+            },
+            "required": ["result"]
+          },
+          "then": {
+            "required": ["waiver"]
+          }
+        }
+      ]
+    },
+    "AgentClaim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text", "verified"],
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "verified": {
+          "const": false
+        }
+      }
+    },
+    "FileChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "added", "removed"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "added": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "removed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "type": "string",
+          "enum": ["added", "modified", "deleted", "renamed"]
+        },
+        "protected": {
+          "description": "The file is on a protected path.",
+          "type": "boolean"
+        }
+      }
+    },
+    "AttemptSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attempt", "outcome", "summary"],
+      "properties": {
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["passed", "gate_failed", "changes_requested", "error", "running", "canceled"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "failedGates": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Identifier"
+          }
+        },
+        "feedbackSent": {
+          "description": "A structured failure report went back to the agent.",
+          "type": "boolean"
+        }
+      }
+    },
+    "ApprovalRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["by", "decision", "at", "hash", "stale"],
+      "properties": {
+        "by": {
+          "$ref": "common.schema.json#/$defs/Principal"
+        },
+        "decision": {
+          "$ref": "approval-policy.schema.json#/$defs/Decision"
+        },
+        "at": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "hash": {
+          "description": "The artifact hash the decision was made on.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "stale": {
+          "type": "boolean"
+        },
+        "channel": {
+          "$ref": "approval-policy.schema.json#/$defs/ApprovalChannel"
+        },
+        "comment": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,7 @@
+# INVALID: A reusable gate named with a dash. Stages and CEL refer to gates by identifier.
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: secret-scan }
+spec:
+  kind: builtin.secret_scan
+  enforcement: hard_mandatory

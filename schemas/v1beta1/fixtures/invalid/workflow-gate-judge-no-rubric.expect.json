@@ -1,0 +1,11 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "An LLM judge with no rubric file.",
+  "error": {
+    "pointer": "/spec/gates/tests",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "rubric"
+    }
+  }
+}

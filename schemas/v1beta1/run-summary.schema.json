@@ -1,0 +1,727 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/factory/v1beta1/run-summary.schema.json",
+  "title": "RunSummary",
+  "description": "Read model: one run as the Runs board, the run header and the live fanout view show it. A projection of the event log; it can always be rebuilt.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "workItem",
+    "workflow",
+    "status",
+    "stages",
+    "gates",
+    "cost",
+    "time",
+    "createdAt",
+    "updatedAt"
+  ],
+  "properties": {
+    "id": {
+      "$ref": "common.schema.json#/$defs/RunId"
+    },
+    "workItem": {
+      "$ref": "#/$defs/WorkItemLink"
+    },
+    "workflow": {
+      "$ref": "#/$defs/WorkflowLink"
+    },
+    "status": {
+      "$ref": "common.schema.json#/$defs/RunStatus"
+    },
+    "reason": {
+      "description": "Machine-readable reason for the status.",
+      "$ref": "common.schema.json#/$defs/Code"
+    },
+    "detail": {
+      "description": "The reason in one plain-language sentence.",
+      "type": "string",
+      "minLength": 1
+    },
+    "waiting": {
+      "description": "Present in every waiting status: who it waits on, and until when.",
+      "$ref": "#/$defs/WaitingOn"
+    },
+    "blocked": {
+      "$ref": "#/$defs/BlockedInfo"
+    },
+    "riskTier": {
+      "$ref": "common.schema.json#/$defs/RiskTier"
+    },
+    "autonomyMode": {
+      "$ref": "common.schema.json#/$defs/AutonomyMode"
+    },
+    "requester": {
+      "$ref": "common.schema.json#/$defs/Principal"
+    },
+    "initiator": {
+      "description": "Who or what started the run. Excluded from approving by default.",
+      "$ref": "common.schema.json#/$defs/Principal"
+    },
+    "lastPusher": {
+      "description": "Who last pushed to the run's branch. Excluded from approving by default.",
+      "$ref": "common.schema.json#/$defs/Principal"
+    },
+    "stages": {
+      "description": "The stage rail, in workflow order.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/StageRailItem"
+      }
+    },
+    "currentStage": {
+      "type": "string",
+      "minLength": 1
+    },
+    "gates": {
+      "$ref": "#/$defs/GateSummary"
+    },
+    "approvals": {
+      "$ref": "#/$defs/QuorumProgress"
+    },
+    "artifact": {
+      "description": "The run's main artifact, such as its pull request.",
+      "$ref": "#/$defs/BoundArtifact"
+    },
+    "cost": {
+      "$ref": "#/$defs/Cost"
+    },
+    "time": {
+      "$ref": "#/$defs/TimeSpent"
+    },
+    "isolation": {
+      "$ref": "common.schema.json#/$defs/IsolationTier"
+    },
+    "pool": {
+      "$ref": "common.schema.json#/$defs/Name"
+    },
+    "parentRunId": {
+      "$ref": "common.schema.json#/$defs/RunId"
+    },
+    "retryOf": {
+      "$ref": "common.schema.json#/$defs/RunId"
+    },
+    "childRunIds": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/RunId"
+      }
+    },
+    "fanout": {
+      "$ref": "#/$defs/FanoutView"
+    },
+    "createdAt": {
+      "$ref": "common.schema.json#/$defs/Timestamp"
+    },
+    "updatedAt": {
+      "$ref": "common.schema.json#/$defs/Timestamp"
+    },
+    "completedAt": {
+      "$ref": "common.schema.json#/$defs/Timestamp"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "enum": ["awaiting_input", "awaiting_approval", "paused", "stalled", "blocked"]
+          }
+        },
+        "required": ["status"]
+      },
+      "then": {
+        "required": ["reason", "detail", "waiting"]
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "const": "blocked"
+          }
+        },
+        "required": ["status"]
+      },
+      "then": {
+        "required": ["blocked"]
+      }
+    }
+  ],
+  "$defs": {
+    "WorkItemLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title"],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/WorkItemId"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "externalId": {
+          "description": "The source's own id, such as '#482'.",
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "sourceType": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "WorkflowLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "WaitingOn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owner", "since", "deadline"],
+      "properties": {
+        "owner": {
+          "$ref": "common.schema.json#/$defs/Principal"
+        },
+        "since": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "deadline": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "onDeadline": {
+          "description": "What happens at the deadline.",
+          "type": "string",
+          "enum": ["reminds", "escalates", "expires"]
+        }
+      }
+    },
+    "BlockedInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": {
+        "reason": {
+          "$ref": "common.schema.json#/$defs/BlockedReason"
+        },
+        "gate": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "retries": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["used", "max"],
+          "properties": {
+            "used": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "connection": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "pool": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "dependsOn": {
+          "$ref": "common.schema.json#/$defs/WorkItemId"
+        },
+        "conflictsWith": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        }
+      }
+    },
+    "StageRailItem": {
+      "description": "One dot on the stage rail.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "state"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "$ref": "stage.schema.json#/$defs/StageKind"
+        },
+        "state": {
+          "description": "'running' means work is in progress. 'waiting' means the stage waits on a person.",
+          "type": "string",
+          "enum": ["done", "running", "waiting", "pending", "skipped", "failed"]
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "note": {
+          "description": "Shown beside the stage, such as 'skipped (low)'.",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "GateSummary": {
+      "description": "Counts of the latest gate results for the current artifact. 'advisory' counts advisory gates that did not pass; they stop auto-approval but do not block.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total",
+        "passed",
+        "failed",
+        "advisory",
+        "inconclusive",
+        "error",
+        "waived",
+        "pending"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "advisory": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inconclusive": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "error": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "waived": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "QuorumGroupProgress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["group", "required", "received"],
+      "properties": {
+        "group": {
+          "type": "string",
+          "minLength": 1
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "required": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "received": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "QuorumProgress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["required", "received"],
+      "properties": {
+        "required": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "received": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuorumGroupProgress"
+          }
+        },
+        "eligible": {
+          "description": "Who may still approve, after separation of duties.",
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Principal"
+          }
+        }
+      }
+    },
+    "GitRefs": {
+      "description": "The git coordinates of a code artifact, for display beside its hash.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit"],
+      "properties": {
+        "repo": {
+          "type": "string",
+          "minLength": 1
+        },
+        "commit": {
+          "$ref": "common.schema.json#/$defs/GitSha"
+        },
+        "baseRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "baseCommit": {
+          "$ref": "common.schema.json#/$defs/GitSha"
+        },
+        "patchId": {
+          "description": "'git patch-id' of the change. Unchanged by a clean rebase.",
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        },
+        "pullRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["number"],
+          "properties": {
+            "number": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "url": {
+              "type": "string",
+              "format": "uri"
+            }
+          }
+        }
+      }
+    },
+    "BoundArtifact": {
+      "description": "An artifact pinned to the hash a decision applies to.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type", "hash"],
+      "properties": {
+        "name": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "type": {
+          "$ref": "common.schema.json#/$defs/ArtifactType"
+        },
+        "hash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "version": {
+          "description": "Counts this run's versions of the artifact, from 1.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "label": {
+          "description": "A short display label, such as 'PR #913'.",
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "git": {
+          "$ref": "#/$defs/GitRefs"
+        }
+      }
+    },
+    "DiffStat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["files", "added", "removed"],
+      "properties": {
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "added": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "removed": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "Cost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["usd"],
+      "properties": {
+        "usd": {
+          "type": "number",
+          "minimum": 0
+        },
+        "inputTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "TimeSpent": {
+      "description": "Active time excludes waits on people; wall time includes them.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["activeMs", "wallMs"],
+      "properties": {
+        "activeMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wallMs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "Score": {
+      "description": "A measured value with its uncertainty, such as a 1.34x speedup, plus or minus 0.05.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["metric", "value"],
+      "properties": {
+        "metric": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "type": "number"
+        },
+        "plusMinus": {
+          "type": "number",
+          "minimum": 0
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "FanoutBranchRow": {
+      "description": "One branch of a live fanout. A disqualified branch stays visible with the gate that disqualified it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["branch", "state", "gates"],
+      "properties": {
+        "branch": {
+          "type": "string",
+          "pattern": "^b[1-9][0-9]*$"
+        },
+        "iteration": {
+          "description": "The loop iteration the branch belongs to.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "summary": {
+          "description": "What the branch is trying, in one line.",
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "running",
+            "candidate",
+            "kept",
+            "dropped",
+            "disqualified",
+            "failed",
+            "canceled"
+          ]
+        },
+        "score": {
+          "$ref": "#/$defs/Score"
+        },
+        "gates": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["passed", "total"],
+          "properties": {
+            "passed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "total": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "failedGate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name"],
+          "properties": {
+            "name": {
+              "$ref": "common.schema.json#/$defs/Identifier"
+            },
+            "detail": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "diffLines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "worker": {
+          "description": "Where it is running, while it runs.",
+          "type": "string",
+          "minLength": 1
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "cost": {
+          "$ref": "#/$defs/Cost"
+        },
+        "startedAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "endedAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        }
+      }
+    },
+    "BlackboardNote": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "branch", "text", "at"],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "branch": {
+          "type": "string",
+          "pattern": "^b[1-9][0-9]*$"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        }
+      }
+    },
+    "FanoutView": {
+      "description": "The live state of the run's current fanout.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stageId", "width", "share", "branches", "blackboard"],
+      "properties": {
+        "stageId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "iteration": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxIterations": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "share": {
+          "type": "string",
+          "enum": ["none", "blackboard"]
+        },
+        "strategy": {
+          "type": "string",
+          "enum": ["best_by", "pareto", "judge", "human"]
+        },
+        "keep": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "baseline": {
+          "description": "Context for the scores, such as the A/A noise.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "noise": {
+              "type": "number",
+              "minimum": 0
+            },
+            "minEffect": {
+              "type": "number"
+            }
+          }
+        },
+        "guards": {
+          "description": "The guard metrics in force, one plain-language line each.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "branches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FanoutBranchRow"
+          }
+        },
+        "blackboard": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BlackboardNote"
+          }
+        },
+        "next": {
+          "description": "What happens after this fanout, in plain language.",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

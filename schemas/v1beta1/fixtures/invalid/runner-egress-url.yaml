@@ -1,0 +1,7 @@
+# INVALID: An egress entry written as a URL. Entries are host names, with an optional '*.' and port.
+apiVersion: factory/v1beta1
+kind: Runner
+metadata: { name: default }
+spec:
+  egress:
+    allow: ["https://registry.npmjs.org/"]

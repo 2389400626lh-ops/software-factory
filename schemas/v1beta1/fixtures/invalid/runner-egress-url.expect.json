@@ -1,0 +1,8 @@
+{
+  "kind": "Runner",
+  "why": "An egress entry written as a URL. Entries are host names, with an optional '*.' and port.",
+  "error": {
+    "pointer": "/spec/egress/allow/0",
+    "keyword": "pattern"
+  }
+}

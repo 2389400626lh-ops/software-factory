@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "A misspelled stage kind ('agnet').",
+  "error": {
+    "pointer": "/spec/stages/0/kind",
+    "keyword": "enum"
+  }
+}

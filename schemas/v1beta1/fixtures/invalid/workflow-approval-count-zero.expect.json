@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "An approval that needs zero approvers.",
+  "error": {
+    "pointer": "/spec/approvals/one/count",
+    "keyword": "minimum"
+  }
+}

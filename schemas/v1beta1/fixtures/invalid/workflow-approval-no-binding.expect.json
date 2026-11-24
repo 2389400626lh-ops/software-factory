@@ -1,0 +1,11 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "An approval policy not tied to an artifact. Approvals bind to an artifact hash.",
+  "error": {
+    "pointer": "/spec/approvals/one",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "binds_to"
+    }
+  }
+}

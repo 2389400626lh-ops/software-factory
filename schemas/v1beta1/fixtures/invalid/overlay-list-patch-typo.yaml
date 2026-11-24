@@ -1,0 +1,8 @@
+# INVALID: 'append' instead of 'add' in a list overlay.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: web.issue-to-pr, version: 3 }
+extends: dev.issue-to-pr@7
+spec:
+  stages:
+    - { id: implement, gates: { append: [visual] } }

@@ -1,0 +1,3984 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/factory/v1beta1/events.schema.json",
+  "title": "FactoryEvent",
+  "description": "The event catalog. 'type' selects one event schema; each is the envelope with a typed payload. Event types and payload fields are only ever added within v1beta1; a breaking payload change raises that type's typeVersion.",
+  "type": "object",
+  "required": ["type"],
+  "properties": {
+    "type": {
+      "$ref": "#/$defs/EventType"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "intake.event_received"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/IntakeEventReceivedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "work_item.created"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/WorkItemCreatedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "work_item.classified"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/WorkItemClassifiedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "run.created"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/RunCreatedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "run.status_changed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/RunStatusChangedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "run.risk_classified"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/RunRiskClassifiedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "run.input_requested"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/RunInputRequestedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "run.input_received"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/RunInputReceivedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "stage.started"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/StageStartedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "stage.skipped"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/StageSkippedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "stage.submitted"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/StageSubmittedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "stage.completed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/StageCompletedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "stage.retry_scheduled"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/StageRetryScheduledEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "gate.pass_started"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/GatePassStartedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "gate.result_recorded"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/GateResultRecordedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "gate.waived"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/GateWaivedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "gate.inconclusive_resolved"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/GateInconclusiveResolvedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "gate.pass_completed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/GatePassCompletedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "approval.requested"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ApprovalRequestedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "approval.decided"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ApprovalDecidedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "approval.auto_approved"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ApprovalAutoApprovedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "approval.satisfied"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ApprovalSatisfiedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "approval.invalidated"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ApprovalInvalidatedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "approval.carried_over"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ApprovalCarriedOverEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "approval.reminder_sent"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ApprovalReminderSentEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "approval.escalated"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ApprovalEscalatedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "approval.expired"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ApprovalExpiredEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "artifact.recorded"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ArtifactRecordedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "artifact.tombstoned"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ArtifactTombstonedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "effect.requested"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/EffectRequestedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "effect.started"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/EffectStartedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "effect.succeeded"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/EffectSucceededEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "effect.failed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/EffectFailedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "lease.granted"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/LeaseGrantedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "lease.renewed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/LeaseRenewedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "lease.released"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/LeaseReleasedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "lease.expired"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/LeaseExpiredEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "lease.conflict_detected"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/LeaseConflictDetectedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "coordinator.epoch_bumped"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/CoordinatorEpochBumpedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "timer.set"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/TimerSetEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "timer.fired"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/TimerFiredEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "timer.canceled"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/TimerCanceledEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "fanout.started"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/FanoutStartedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "fanout.branch_completed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/FanoutBranchCompletedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "fanout.selected"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/FanoutSelectedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "fanout.integrated"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/FanoutIntegratedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "loop.iteration_started"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/LoopIterationStartedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "loop.completed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/LoopCompletedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "blackboard.note_appended"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/BlackboardNoteAppendedEvent"
+      }
+    }
+  ],
+  "$defs": {
+    "EventType": {
+      "type": "string",
+      "enum": [
+        "intake.event_received",
+        "work_item.created",
+        "work_item.classified",
+        "run.created",
+        "run.status_changed",
+        "run.risk_classified",
+        "run.input_requested",
+        "run.input_received",
+        "stage.started",
+        "stage.skipped",
+        "stage.submitted",
+        "stage.completed",
+        "stage.retry_scheduled",
+        "gate.pass_started",
+        "gate.result_recorded",
+        "gate.waived",
+        "gate.inconclusive_resolved",
+        "gate.pass_completed",
+        "approval.requested",
+        "approval.decided",
+        "approval.auto_approved",
+        "approval.satisfied",
+        "approval.invalidated",
+        "approval.carried_over",
+        "approval.reminder_sent",
+        "approval.escalated",
+        "approval.expired",
+        "artifact.recorded",
+        "artifact.tombstoned",
+        "effect.requested",
+        "effect.started",
+        "effect.succeeded",
+        "effect.failed",
+        "lease.granted",
+        "lease.renewed",
+        "lease.released",
+        "lease.expired",
+        "lease.conflict_detected",
+        "coordinator.epoch_bumped",
+        "timer.set",
+        "timer.fired",
+        "timer.canceled",
+        "fanout.started",
+        "fanout.branch_completed",
+        "fanout.selected",
+        "fanout.integrated",
+        "loop.iteration_started",
+        "loop.completed",
+        "blackboard.note_appended"
+      ]
+    },
+    "TemplatePin": {
+      "description": "The exact template a run executes: its name, version and the digest of its effective, merged definition.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "digest"],
+      "properties": {
+        "name": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "digest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      }
+    },
+    "Binding": {
+      "description": "An artifact by name, pinned to one hash.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "hash"],
+      "properties": {
+        "name": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "hash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      }
+    },
+    "Bindings": {
+      "description": "The exact artifact hashes an approval is tied to.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Binding"
+      },
+      "minItems": 1
+    },
+    "Waiting": {
+      "description": "Who a waiting run is waiting on, and until when.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owner", "deadline"],
+      "properties": {
+        "owner": {
+          "$ref": "common.schema.json#/$defs/Principal"
+        },
+        "deadline": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        }
+      }
+    },
+    "BlockedDetail": {
+      "description": "What a blocked run is blocked on.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "gate": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "retriesUsed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "connection": {
+          "description": "The MCP server whose grant is missing.",
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "pool": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "dependsOn": {
+          "$ref": "common.schema.json#/$defs/WorkItemId"
+        },
+        "conflictsWith": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        }
+      }
+    },
+    "EvidenceRef": {
+      "description": "A piece of evidence in the blob store, by hash.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hash", "kind"],
+      "properties": {
+        "hash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "log",
+            "junit",
+            "screenshot",
+            "findings",
+            "check_run",
+            "metrics",
+            "transcript",
+            "report",
+            "other"
+          ]
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mediaType": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "Finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["severity", "message"],
+      "properties": {
+        "severity": {
+          "type": "string",
+          "enum": ["info", "low", "medium", "high"]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "test": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "Usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["costUsd"],
+      "properties": {
+        "costUsd": {
+          "type": "number",
+          "minimum": 0
+        },
+        "inputTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "activeMs": {
+          "description": "Time spent working, excluding waits on people.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "ErrorInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "$ref": "common.schema.json#/$defs/Code"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "IdempotencyKey": {
+      "description": "'<run>:<stage>:<attempt>:<effect>'. An effect with the same key is never carried out twice. For a stage inside a loop or fanout, the stage part also carries the iteration and branch.",
+      "type": "string",
+      "pattern": "^r_[A-Za-z0-9]{1,40}:[^:\\s]+:[1-9][0-9]*:[^:\\s]+$"
+    },
+    "EffectKind": {
+      "description": "'effector' applies an approved artifact with credentials. 'outbox' is the coordinator's own side effect, such as provisioning a sandbox or posting a comment.",
+      "type": "string",
+      "enum": ["effector", "outbox"]
+    },
+    "Epoch": {
+      "description": "The coordinator epoch. It increases each time a coordinator is promoted.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "Branch": {
+      "description": "A fanout branch, 'b<n>'.",
+      "type": "string",
+      "pattern": "^b[1-9][0-9]*$"
+    },
+    "TimerPurpose": {
+      "type": "string",
+      "enum": [
+        "approval_reminder",
+        "approval_escalation",
+        "approval_expiry",
+        "input_expiry",
+        "lease_expiry",
+        "budget_wall_clock",
+        "gate_timeout",
+        "verify_live_window",
+        "revert_watch",
+        "wait"
+      ]
+    },
+    "IntakeEventReceivedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["deliveryId", "sourceType", "outcome", "reason"],
+      "properties": {
+        "deliveryId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "sourceType": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "sourceId": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "externalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["matched", "ignored", "rejected", "duplicate"]
+        },
+        "reason": {
+          "description": "Why it did or did not match, such as 'label_missing' or 'requester_not_admitted'.",
+          "$ref": "common.schema.json#/$defs/Code"
+        },
+        "workflow": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "workItemId": {
+          "$ref": "common.schema.json#/$defs/WorkItemId"
+        },
+        "payloadHash": {
+          "description": "The raw inbound payload, in the blob store.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "const": "matched"
+              }
+            },
+            "required": ["outcome"]
+          },
+          "then": {
+            "required": ["workflow", "workItemId"]
+          }
+        }
+      ]
+    },
+    "IntakeEventReceivedEvent": {
+      "description": "Every inbound event, with whether it matched and why. Nothing is dropped silently.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "intake.event_received"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/IntakeEventReceivedPayload"
+        }
+      }
+    },
+    "WorkItemCreatedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workItem"],
+      "properties": {
+        "workItem": {
+          "$ref": "work-item.schema.json"
+        }
+      }
+    },
+    "WorkItemCreatedEvent": {
+      "description": "A work item was admitted.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "work_item.created"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/WorkItemCreatedPayload"
+        }
+      }
+    },
+    "WorkItemClassifiedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workItemId"],
+      "properties": {
+        "workItemId": {
+          "$ref": "common.schema.json#/$defs/WorkItemId"
+        },
+        "class": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,62}$"
+        },
+        "riskTier": {
+          "$ref": "common.schema.json#/$defs/RiskTier"
+        },
+        "duplicateOf": {
+          "$ref": "common.schema.json#/$defs/WorkItemId"
+        }
+      },
+      "minProperties": 2
+    },
+    "WorkItemClassifiedEvent": {
+      "description": "Triage set the work item's class or risk tier, or found it to be a duplicate.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "work_item.classified"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/WorkItemClassifiedPayload"
+        }
+      }
+    },
+    "RunCreatedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "workItemId", "template", "configDigest", "initiator"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "workItemId": {
+          "$ref": "common.schema.json#/$defs/WorkItemId"
+        },
+        "template": {
+          "$ref": "#/$defs/TemplatePin"
+        },
+        "configDigest": {
+          "description": "Digest of the effective config (all layers merged) the run started with.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "params": {
+          "type": "object"
+        },
+        "initiator": {
+          "description": "Who or what started the run.",
+          "$ref": "common.schema.json#/$defs/Principal"
+        },
+        "parentRunId": {
+          "description": "The run whose spawn stage created this one.",
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "retryOf": {
+          "description": "The earlier run this one retries.",
+          "$ref": "common.schema.json#/$defs/RunId"
+        }
+      }
+    },
+    "RunCreatedEvent": {
+      "description": "A run started for a work item. Its status is 'queued'. The template and config are pinned here and never change for this run.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "run.created"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/RunCreatedPayload"
+        }
+      }
+    },
+    "RunStatusChangedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "from", "to"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "from": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "provisioning",
+            "running",
+            "verifying",
+            "awaiting_approval",
+            "approved",
+            "applying",
+            "verifying_live",
+            "awaiting_input",
+            "paused",
+            "stalled",
+            "blocked",
+            "rolling_back"
+          ]
+        },
+        "to": {
+          "$ref": "common.schema.json#/$defs/RunStatus"
+        },
+        "reason": {
+          "description": "Machine-readable. For 'blocked', one of the blocked reasons.",
+          "$ref": "common.schema.json#/$defs/Code"
+        },
+        "detail": {
+          "description": "One plain-language sentence for people.",
+          "type": "string",
+          "minLength": 1
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "waiting": {
+          "$ref": "#/$defs/Waiting"
+        },
+        "blocked": {
+          "$ref": "#/$defs/BlockedDetail"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "to": {
+                "enum": ["awaiting_input", "awaiting_approval", "paused", "stalled", "blocked"]
+              }
+            },
+            "required": ["to"]
+          },
+          "then": {
+            "required": ["reason", "waiting"]
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "to": {
+                "const": "blocked"
+              }
+            },
+            "required": ["to"]
+          },
+          "then": {
+            "required": ["blocked"],
+            "properties": {
+              "reason": {
+                "$ref": "common.schema.json#/$defs/BlockedReason"
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "type": "object",
+                  "properties": {
+                    "reason": {
+                      "enum": ["gate_failed", "gate_error"]
+                    }
+                  },
+                  "required": ["reason"]
+                },
+                "then": {
+                  "properties": {
+                    "blocked": {
+                      "type": "object",
+                      "required": ["gate"]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "type": "object",
+                  "properties": {
+                    "reason": {
+                      "const": "needs_connection"
+                    }
+                  },
+                  "required": ["reason"]
+                },
+                "then": {
+                  "properties": {
+                    "blocked": {
+                      "type": "object",
+                      "required": ["connection"]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "type": "object",
+                  "properties": {
+                    "reason": {
+                      "const": "no_capacity"
+                    }
+                  },
+                  "required": ["reason"]
+                },
+                "then": {
+                  "properties": {
+                    "blocked": {
+                      "type": "object",
+                      "required": ["pool"]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "type": "object",
+                  "properties": {
+                    "reason": {
+                      "const": "waiting_on_dependency"
+                    }
+                  },
+                  "required": ["reason"]
+                },
+                "then": {
+                  "properties": {
+                    "blocked": {
+                      "type": "object",
+                      "required": ["dependsOn"]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "type": "object",
+                  "properties": {
+                    "reason": {
+                      "const": "conflict"
+                    }
+                  },
+                  "required": ["reason"]
+                },
+                "then": {
+                  "properties": {
+                    "blocked": {
+                      "type": "object",
+                      "required": ["conflictsWith"]
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "to": {
+                "const": "applying"
+              }
+            },
+            "required": ["to"]
+          },
+          "then": {
+            "properties": {
+              "from": {
+                "const": "approved"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "from": {
+                "const": "applying"
+              }
+            },
+            "required": ["from"]
+          },
+          "then": {
+            "properties": {
+              "to": {
+                "not": {
+                  "const": "canceled"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RunStatusChangedEvent": {
+      "description": "The run moved to another status. The coordinator derives this from other events; an agent never writes it. Every waiting status names an owner and a deadline.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "to": {
+                    "const": "applying"
+                  }
+                },
+                "required": ["to"]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "actor": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                  "kind": {
+                    "const": "effector"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "run.status_changed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/RunStatusChangedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["system", "user", "effector"]
+            }
+          }
+        }
+      }
+    },
+    "RunRiskClassifiedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "tier", "rule"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "tier": {
+          "$ref": "common.schema.json#/$defs/RiskTier"
+        },
+        "previousTier": {
+          "$ref": "common.schema.json#/$defs/RiskTier"
+        },
+        "rule": {
+          "description": "Index of the rule in risk.classify that set the tier, or 'default'.",
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "const": "default"
+            }
+          ]
+        }
+      }
+    },
+    "RunRiskClassifiedEvent": {
+      "description": "The run's risk tier was computed from the workflow's risk rules.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "run.risk_classified"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/RunRiskClassifiedPayload"
+        }
+      }
+    },
+    "RunInputRequestedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "questionId", "question"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "questionId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 2
+        }
+      }
+    },
+    "RunInputRequestedEvent": {
+      "description": "The agent asked a question through the factory MCP 'ask' tool.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "run.input_requested"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/RunInputRequestedPayload"
+        }
+      }
+    },
+    "RunInputReceivedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "questionId", "answer"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "questionId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "answer": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "RunInputReceivedEvent": {
+      "description": "A person answered the agent's question.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "run.input_received"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/RunInputReceivedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        }
+      }
+    },
+    "StageStartedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "kind"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "kind": {
+          "$ref": "stage.schema.json#/$defs/StageKind"
+        },
+        "profile": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "bundleDigest": {
+          "description": "Digest of the resource bundle rendered for this attempt.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "initialContextTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "harness": {
+          "$ref": "common.schema.json#/$defs/Harness"
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pool": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "runner": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "isolation": {
+          "$ref": "common.schema.json#/$defs/IsolationTier"
+        },
+        "leaseId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        }
+      }
+    },
+    "StageStartedEvent": {
+      "description": "A stage attempt began.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "stage.started"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/StageStartedPayload"
+        }
+      }
+    },
+    "StageSkippedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "reason"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "reason": {
+          "$ref": "common.schema.json#/$defs/Code"
+        }
+      }
+    },
+    "StageSkippedEvent": {
+      "description": "A stage did not run, usually because its 'when' was false.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "stage.skipped"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/StageSkippedPayload"
+        }
+      }
+    },
+    "StageSubmittedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "artifacts"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Binding"
+          },
+          "minItems": 1
+        }
+      }
+    },
+    "StageSubmittedEvent": {
+      "description": "A stage submitted its artifacts. This triggers the stage's gates.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "stage.submitted"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/StageSubmittedPayload"
+        }
+      }
+    },
+    "StageCompletedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "outcome"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["succeeded", "failed", "canceled"]
+        },
+        "usage": {
+          "$ref": "#/$defs/Usage"
+        },
+        "error": {
+          "$ref": "#/$defs/ErrorInfo"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "const": "failed"
+              }
+            },
+            "required": ["outcome"]
+          },
+          "then": {
+            "required": ["error"]
+          }
+        }
+      ]
+    },
+    "StageCompletedEvent": {
+      "description": "A stage attempt ended.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "stage.completed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/StageCompletedPayload"
+        }
+      }
+    },
+    "StageRetryScheduledPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "cause", "retriesUsed", "retriesMax"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "description": "The new attempt.",
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "cause": {
+          "type": "string",
+          "enum": ["gate_failed", "changes_requested", "guidance", "error"]
+        },
+        "gate": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "fingerprint": {
+          "description": "Identifies the failure. The same fingerprint twice in a row stops the run early.",
+          "type": "string",
+          "minLength": 1
+        },
+        "feedback": {
+          "description": "The structured failure report handed to the agent.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "retriesUsed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retriesMax": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "StageRetryScheduledEvent": {
+      "description": "A stage will run again as a new attempt, with feedback.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "stage.retry_scheduled"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/StageRetryScheduledPayload"
+        }
+      }
+    },
+    "GatePassStartedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "passId", "trigger", "artifactHash", "gates"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "passId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "trigger": {
+          "type": "string",
+          "enum": [
+            "submit",
+            "new_artifact_version",
+            "pre_effect",
+            "post_effect",
+            "verify_only",
+            "schedule"
+          ]
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "baseSha": {
+          "$ref": "common.schema.json#/$defs/GitSha"
+        },
+        "gates": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Identifier"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        }
+      }
+    },
+    "GatePassStartedEvent": {
+      "description": "One pass of gates over one artifact version began.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "gate.pass_started"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/GatePassStartedPayload"
+        }
+      }
+    },
+    "GateResultRecordedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId",
+        "stage",
+        "passId",
+        "gate",
+        "kind",
+        "enforcement",
+        "result",
+        "artifactHash",
+        "definitionDigest",
+        "cached",
+        "evidence"
+      ],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "passId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "gate": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "kind": {
+          "$ref": "gate.schema.json#/$defs/GateKind"
+        },
+        "enforcement": {
+          "$ref": "gate.schema.json#/$defs/Enforcement"
+        },
+        "result": {
+          "description": "'waived' is recorded by gate.waived, not here.",
+          "type": "string",
+          "enum": ["pass", "fail", "inconclusive", "error"]
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "baseSha": {
+          "$ref": "common.schema.json#/$defs/GitSha"
+        },
+        "definitionDigest": {
+          "description": "Digest of the gate definition. With artifactHash and baseSha it is the cache key.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "cached": {
+          "description": "True when the result was reused from an earlier identical pass.",
+          "type": "boolean"
+        },
+        "execution": {
+          "description": "1 for the first execution, 2 for the single retry after an 'error'.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "summary": {
+          "description": "One line for the evidence card, such as '412 passed'.",
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EvidenceRef"
+          }
+        },
+        "metrics": {
+          "description": "Numbers the gate measured, such as 'speedup'. Selection and pass_when read them.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_.]*$"
+          },
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Finding"
+          }
+        },
+        "fingerprint": {
+          "type": "string",
+          "minLength": 1
+        },
+        "flaky": {
+          "description": "A test failed and then passed on an automatic rerun.",
+          "type": "boolean"
+        },
+        "judge": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["model"],
+          "properties": {
+            "model": {
+              "type": "string",
+              "minLength": 1
+            },
+            "confidence": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        }
+      }
+    },
+    "GateResultRecordedEvent": {
+      "description": "A gate's result for one artifact hash, with references to its evidence. Written by the verification service, never by an agent.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "gate.result_recorded"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/GateResultRecordedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          }
+        }
+      }
+    },
+    "GateWaivedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId",
+        "stage",
+        "gate",
+        "artifactHash",
+        "enforcement",
+        "previousResult",
+        "reason"
+      ],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "gate": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "enforcement": {
+          "const": "soft_mandatory"
+        },
+        "previousResult": {
+          "type": "string",
+          "enum": ["fail", "error", "inconclusive"]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 10
+        }
+      }
+    },
+    "GateWaivedEvent": {
+      "description": "A person overrode a failed soft_mandatory gate, with a written reason. Hard gates cannot be waived.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "gate.waived"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/GateWaivedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        }
+      }
+    },
+    "GateInconclusiveResolvedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "gate", "artifactHash", "resolution", "reason"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "gate": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "resolution": {
+          "type": "string",
+          "enum": ["pass", "fail"]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "GateInconclusiveResolvedEvent": {
+      "description": "A person decided an inconclusive gate result. The answer feeds judge calibration.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "gate.inconclusive_resolved"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/GateInconclusiveResolvedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        }
+      }
+    },
+    "GatePassCompletedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "passId", "artifactHash", "outcome"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "passId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["satisfied", "failed", "error", "inconclusive"]
+        },
+        "stoppedAt": {
+          "description": "The first mandatory gate that did not pass.",
+          "$ref": "common.schema.json#/$defs/Identifier"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "enum": ["failed", "error", "inconclusive"]
+              }
+            },
+            "required": ["outcome"]
+          },
+          "then": {
+            "required": ["stoppedAt"]
+          }
+        }
+      ]
+    },
+    "GatePassCompletedEvent": {
+      "description": "A pass of gates ended. 'satisfied' means every mandatory gate passed or was waived.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "gate.pass_completed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/GatePassCompletedPayload"
+        }
+      }
+    },
+    "ApprovalRequestedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "approvalId", "policy", "bindsTo", "quorum"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "approvalId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "policy": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "bindsTo": {
+          "$ref": "#/$defs/Bindings"
+        },
+        "quorum": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["group", "required"],
+            "properties": {
+              "group": {
+                "$ref": "common.schema.json#/$defs/Identifier"
+              },
+              "required": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "eligible": {
+                "type": "array",
+                "items": {
+                  "$ref": "common.schema.json#/$defs/Principal"
+                }
+              }
+            }
+          },
+          "minItems": 1
+        },
+        "excluded": {
+          "description": "People excluded for separation of duties.",
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Principal"
+          }
+        },
+        "expiresAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "autonomyMode": {
+          "$ref": "common.schema.json#/$defs/AutonomyMode"
+        },
+        "wouldAutoApprove": {
+          "description": "In shadow mode: what auto mode would have done.",
+          "type": "boolean"
+        }
+      }
+    },
+    "ApprovalRequestedEvent": {
+      "description": "A decision is needed on exact artifact hashes.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "approval.requested"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ApprovalRequestedPayload"
+        }
+      }
+    },
+    "ApprovalDecidedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "approvalId", "decision", "bindsTo", "channel"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "approvalId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "decision": {
+          "$ref": "approval-policy.schema.json#/$defs/Decision"
+        },
+        "bindsTo": {
+          "$ref": "#/$defs/Bindings"
+        },
+        "group": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "channel": {
+          "$ref": "approval-policy.schema.json#/$defs/ApprovalChannel"
+        },
+        "comment": {
+          "type": "string",
+          "minLength": 1
+        },
+        "editedArtifact": {
+          "description": "For 'edit': the version the approver produced.",
+          "$ref": "#/$defs/Binding"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "decision": {
+                "enum": ["request_changes", "reject"]
+              }
+            },
+            "required": ["decision"]
+          },
+          "then": {
+            "required": ["comment"]
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "decision": {
+                "const": "edit"
+              }
+            },
+            "required": ["decision"]
+          },
+          "then": {
+            "required": ["editedArtifact"]
+          }
+        }
+      ]
+    },
+    "ApprovalDecidedEvent": {
+      "description": "One person's decision, tied to the artifact hashes they saw. Only a user can write it.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "approval.decided"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ApprovalDecidedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        }
+      }
+    },
+    "ApprovalAutoApprovedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "approvalId", "policy", "bindsTo", "sampledForAudit"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "approvalId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "policy": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "bindsTo": {
+          "$ref": "#/$defs/Bindings"
+        },
+        "sampledForAudit": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ApprovalAutoApprovedEvent": {
+      "description": "The autonomy policy approved without a person. Sampled for audit.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor"],
+      "properties": {
+        "type": {
+          "const": "approval.auto_approved"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ApprovalAutoApprovedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          }
+        }
+      }
+    },
+    "ApprovalSatisfiedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "approvalId", "bindsTo"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "approvalId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "bindsTo": {
+          "$ref": "#/$defs/Bindings"
+        }
+      }
+    },
+    "ApprovalSatisfiedEvent": {
+      "description": "The approval policy is met for these artifact hashes.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "approval.satisfied"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ApprovalSatisfiedPayload"
+        }
+      }
+    },
+    "ApprovalInvalidatedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "approvalId", "cause", "stale", "currentHash"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "approvalId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "cause": {
+          "type": "string",
+          "enum": ["new_artifact_version", "base_changed"]
+        },
+        "stale": {
+          "description": "The binding the decisions were made on.",
+          "$ref": "#/$defs/Binding"
+        },
+        "currentHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      }
+    },
+    "ApprovalInvalidatedEvent": {
+      "description": "Earlier decisions stopped counting because a bound artifact changed.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "approval.invalidated"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ApprovalInvalidatedPayload"
+        }
+      }
+    },
+    "ApprovalCarriedOverPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "approvalId", "from", "to", "patchId"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "approvalId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "from": {
+          "$ref": "#/$defs/Binding"
+        },
+        "to": {
+          "$ref": "#/$defs/Binding"
+        },
+        "patchId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        }
+      }
+    },
+    "ApprovalCarriedOverEvent": {
+      "description": "A clean rebase left the change's git patch-id unchanged, so the decisions carry over to the new hash. The gates still re-run.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "approval.carried_over"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ApprovalCarriedOverPayload"
+        }
+      }
+    },
+    "ApprovalReminderSentPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "approvalId", "to"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "approvalId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "to": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Principal"
+          },
+          "minItems": 1
+        }
+      }
+    },
+    "ApprovalReminderSentEvent": {
+      "description": "The timeout ladder reminded the approvers.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "approval.reminder_sent"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ApprovalReminderSentPayload"
+        }
+      }
+    },
+    "ApprovalEscalatedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "approvalId", "to"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "approvalId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "to": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Principal"
+          },
+          "minItems": 1
+        }
+      }
+    },
+    "ApprovalEscalatedEvent": {
+      "description": "The timeout ladder escalated the approval.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "approval.escalated"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ApprovalEscalatedPayload"
+        }
+      }
+    },
+    "ApprovalExpiredPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "approvalId", "outcome"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "approvalId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["expired", "rejected"]
+        }
+      }
+    },
+    "ApprovalExpiredEvent": {
+      "description": "The approval ran out of time, with the outcome the policy declares.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "approval.expired"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ApprovalExpiredPayload"
+        }
+      }
+    },
+    "ArtifactRecordedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manifest"],
+      "properties": {
+        "manifest": {
+          "$ref": "artifact-manifest.schema.json"
+        }
+      }
+    },
+    "ArtifactRecordedEvent": {
+      "description": "An artifact's manifest. The bytes are in the blob store or in git.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "artifact.recorded"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ArtifactRecordedPayload"
+        }
+      }
+    },
+    "ArtifactTombstonedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hash", "reason"],
+      "properties": {
+        "hash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "reason": {
+          "type": "string",
+          "enum": ["retention", "manual", "secret_detected"]
+        }
+      }
+    },
+    "ArtifactTombstonedEvent": {
+      "description": "An artifact's bytes were deleted. The manifest stays, so history remains consistent.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "artifact.tombstoned"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ArtifactTombstonedPayload"
+        }
+      }
+    },
+    "EffectRequestedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "idempotencyKey", "effect", "kind"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "effect": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "kind": {
+          "$ref": "#/$defs/EffectKind"
+        },
+        "approvalId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "params": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "effector"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": ["approvalId", "artifactHash"]
+          }
+        }
+      ]
+    },
+    "EffectRequestedEvent": {
+      "description": "A side effect was put in the outbox. An effector's effect names the approval and the exact artifact it applies.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "effect.requested"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/EffectRequestedPayload"
+        }
+      }
+    },
+    "EffectStartedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "idempotencyKey", "effect", "kind"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "effect": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "kind": {
+          "$ref": "#/$defs/EffectKind"
+        }
+      }
+    },
+    "EffectStartedEvent": {
+      "description": "An outbox worker began the effect.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "effect.started"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/EffectStartedPayload"
+        }
+      },
+      "if": {
+        "type": "object",
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "effector"
+              }
+            },
+            "required": ["kind"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "actor": {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+              "kind": {
+                "const": "effector"
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "actor": {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+              "kind": {
+                "const": "system"
+              }
+            }
+          }
+        }
+      }
+    },
+    "EffectSucceededPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "idempotencyKey", "effect", "kind"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "effect": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "kind": {
+          "$ref": "#/$defs/EffectKind"
+        },
+        "result": {
+          "type": "object"
+        },
+        "externalUrl": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
+    "EffectSucceededEvent": {
+      "description": "The effect was applied.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "effect.succeeded"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/EffectSucceededPayload"
+        }
+      },
+      "if": {
+        "type": "object",
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "effector"
+              }
+            },
+            "required": ["kind"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "actor": {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+              "kind": {
+                "const": "effector"
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "actor": {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+              "kind": {
+                "const": "system"
+              }
+            }
+          }
+        }
+      }
+    },
+    "EffectFailedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "idempotencyKey", "effect", "kind", "error", "retryable"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "effect": {
+          "$ref": "common.schema.json#/$defs/DottedName"
+        },
+        "kind": {
+          "$ref": "#/$defs/EffectKind"
+        },
+        "error": {
+          "$ref": "#/$defs/ErrorInfo"
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      }
+    },
+    "EffectFailedEvent": {
+      "description": "The effect was not applied.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "effect.failed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/EffectFailedPayload"
+        }
+      },
+      "if": {
+        "type": "object",
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "effector"
+              }
+            },
+            "required": ["kind"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "actor": {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+              "kind": {
+                "const": "effector"
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "actor": {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+              "kind": {
+                "const": "system"
+              }
+            }
+          }
+        }
+      }
+    },
+    "LeaseGrantedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "leaseId",
+        "runId",
+        "stage",
+        "worker",
+        "pool",
+        "epoch",
+        "expiresAt",
+        "heartbeatSeconds"
+      ],
+      "properties": {
+        "leaseId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "worker": {
+          "$ref": "event-envelope.schema.json#/$defs/NodeId"
+        },
+        "pool": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "epoch": {
+          "$ref": "#/$defs/Epoch"
+        },
+        "expiresAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "heartbeatSeconds": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "LeaseGrantedEvent": {
+      "description": "A worker holds the lease for a stage attempt, under the coordinator's current epoch.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "lease.granted"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/LeaseGrantedPayload"
+        }
+      }
+    },
+    "LeaseRenewedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["leaseId", "runId", "epoch", "expiresAt"],
+      "properties": {
+        "leaseId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "epoch": {
+          "$ref": "#/$defs/Epoch"
+        },
+        "expiresAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        }
+      }
+    },
+    "LeaseRenewedEvent": {
+      "description": "A heartbeat extended the lease.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "lease.renewed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/LeaseRenewedPayload"
+        }
+      }
+    },
+    "LeaseReleasedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["leaseId", "runId", "epoch", "reason"],
+      "properties": {
+        "leaseId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "epoch": {
+          "$ref": "#/$defs/Epoch"
+        },
+        "reason": {
+          "type": "string",
+          "enum": ["completed", "waiting", "canceled", "handed_over"]
+        }
+      }
+    },
+    "LeaseReleasedEvent": {
+      "description": "The worker gave the lease back.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "lease.released"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/LeaseReleasedPayload"
+        }
+      }
+    },
+    "LeaseExpiredPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["leaseId", "runId", "epoch"],
+      "properties": {
+        "leaseId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "epoch": {
+          "$ref": "#/$defs/Epoch"
+        },
+        "lastHeartbeatAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        }
+      }
+    },
+    "LeaseExpiredEvent": {
+      "description": "The lease ran out without a heartbeat.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "lease.expired"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/LeaseExpiredPayload"
+        }
+      }
+    },
+    "LeaseConflictDetectedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "leaseIds"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "leaseIds": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Id"
+          },
+          "uniqueItems": true,
+          "minItems": 2
+        }
+      }
+    },
+    "LeaseConflictDetectedEvent": {
+      "description": "A lease expired and the work ran twice. Both results are kept and shown.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "lease.conflict_detected"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/LeaseConflictDetectedPayload"
+        }
+      }
+    },
+    "CoordinatorEpochBumpedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["epoch", "previousEpoch", "coordinator"],
+      "properties": {
+        "epoch": {
+          "$ref": "#/$defs/Epoch"
+        },
+        "previousEpoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "coordinator": {
+          "$ref": "event-envelope.schema.json#/$defs/NodeId"
+        }
+      }
+    },
+    "CoordinatorEpochBumpedEvent": {
+      "description": "A new coordinator took over. Workers reject commands from an older epoch.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "coordinator.epoch_bumped"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/CoordinatorEpochBumpedPayload"
+        }
+      }
+    },
+    "TimerSetPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["timerId", "purpose", "fireAt"],
+      "properties": {
+        "timerId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "purpose": {
+          "$ref": "#/$defs/TimerPurpose"
+        },
+        "fireAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "approvalId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "leaseId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        }
+      }
+    },
+    "TimerSetEvent": {
+      "description": "A timer was scheduled in the same transaction as the event that needed it.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "timer.set"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/TimerSetPayload"
+        }
+      }
+    },
+    "TimerFiredPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["timerId", "purpose"],
+      "properties": {
+        "timerId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "purpose": {
+          "$ref": "#/$defs/TimerPurpose"
+        }
+      }
+    },
+    "TimerFiredEvent": {
+      "description": "A timer came due.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "timer.fired"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/TimerFiredPayload"
+        }
+      }
+    },
+    "TimerCanceledPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["timerId"],
+      "properties": {
+        "timerId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "reason": {
+          "$ref": "common.schema.json#/$defs/Code"
+        }
+      }
+    },
+    "TimerCanceledEvent": {
+      "description": "A timer was no longer needed.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "timer.canceled"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/TimerCanceledPayload"
+        }
+      }
+    },
+    "FanoutStartedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "share", "branches"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "share": {
+          "type": "string",
+          "enum": ["none", "blackboard"]
+        },
+        "branches": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["branch", "gitBranch"],
+            "properties": {
+              "branch": {
+                "$ref": "#/$defs/Branch"
+              },
+              "gitBranch": {
+                "type": "string",
+                "minLength": 1
+              },
+              "partition": {
+                "$ref": "common.schema.json#/$defs/Identifier"
+              },
+              "parents": {
+                "description": "The kept branches of the previous iteration this one starts from.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Binding"
+                }
+              }
+            }
+          },
+          "minItems": 2
+        }
+      }
+    },
+    "FanoutStartedEvent": {
+      "description": "A fanout created its branches, each with its own sandbox and git branch.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "fanout.started"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/FanoutStartedPayload"
+        }
+      }
+    },
+    "FanoutBranchCompletedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "branch", "outcome"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "branch": {
+          "$ref": "#/$defs/Branch"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["candidate", "disqualified", "failed", "canceled"]
+        },
+        "artifactHash": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "summary": {
+          "description": "What the branch tried, in one line.",
+          "type": "string",
+          "minLength": 1
+        },
+        "disqualifiedBy": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "metrics": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_.]*$"
+          },
+          "additionalProperties": {
+            "type": "number"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "const": "candidate"
+              }
+            },
+            "required": ["outcome"]
+          },
+          "then": {
+            "required": ["artifactHash"]
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "const": "disqualified"
+              }
+            },
+            "required": ["outcome"]
+          },
+          "then": {
+            "required": ["disqualifiedBy"]
+          }
+        }
+      ]
+    },
+    "FanoutBranchCompletedEvent": {
+      "description": "One branch finished. A branch that fails a mandatory gate is disqualified, and recorded as such.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "fanout.branch_completed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/FanoutBranchCompletedPayload"
+        }
+      }
+    },
+    "FanoutSelectedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "strategy", "kept", "dropped"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "strategy": {
+          "type": "string",
+          "enum": ["best_by", "pareto", "judge", "human"]
+        },
+        "objectives": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        },
+        "kept": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["branch", "artifactHash"],
+            "properties": {
+              "branch": {
+                "$ref": "#/$defs/Branch"
+              },
+              "artifactHash": {
+                "$ref": "common.schema.json#/$defs/Sha256"
+              },
+              "metrics": {
+                "type": "object",
+                "propertyNames": {
+                  "pattern": "^[a-z][a-z0-9_.]*$"
+                },
+                "additionalProperties": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "minItems": 1
+        },
+        "dropped": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["branch", "reason"],
+            "properties": {
+              "branch": {
+                "$ref": "#/$defs/Branch"
+              },
+              "reason": {
+                "type": "string",
+                "enum": ["not_selected", "dominated", "disqualified", "failed", "canceled"]
+              }
+            }
+          }
+        }
+      }
+    },
+    "FanoutSelectedEvent": {
+      "description": "The selection policy chose which branches to keep.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "fanout.selected"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/FanoutSelectedPayload"
+        }
+      }
+    },
+    "FanoutIntegratedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "outcome", "branches"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["merged", "conflict"]
+        },
+        "artifactHash": {
+          "description": "The merged result. Its gates run again.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "branches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Branch"
+          },
+          "minItems": 2
+        },
+        "conflictPaths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "const": "merged"
+              }
+            },
+            "required": ["outcome"]
+          },
+          "then": {
+            "required": ["artifactHash"]
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "const": "conflict"
+              }
+            },
+            "required": ["outcome"]
+          },
+          "then": {
+            "required": ["conflictPaths"]
+          }
+        }
+      ]
+    },
+    "FanoutIntegratedEvent": {
+      "description": "The partitions' branches were merged with git, or the merge hit conflicts.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "fanout.integrated"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/FanoutIntegratedPayload"
+        }
+      }
+    },
+    "LoopIterationStartedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "iteration"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "iteration": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "LoopIterationStartedEvent": {
+      "description": "A loop began an iteration.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "loop.iteration_started"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/LoopIterationStartedPayload"
+        }
+      }
+    },
+    "LoopCompletedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "iterations", "stoppedBy"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "iterations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stoppedBy": {
+          "type": "string",
+          "enum": ["until", "max_iterations", "budget", "canceled"]
+        },
+        "best": {
+          "description": "The best result across iterations, if any.",
+          "$ref": "#/$defs/Binding"
+        }
+      }
+    },
+    "LoopCompletedEvent": {
+      "description": "A loop stopped.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "loop.completed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/LoopCompletedPayload"
+        }
+      }
+    },
+    "BlackboardNoteAppendedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "stage", "noteId", "branch", "text", "digest"],
+      "properties": {
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "stage": {
+          "$ref": "artifact-manifest.schema.json#/$defs/StageInstance"
+        },
+        "noteId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "branch": {
+          "$ref": "#/$defs/Branch"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "previousDigest": {
+          "description": "The blackboard revision the writer read. A mismatch rejects the write.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "digest": {
+          "description": "The blackboard revision after this note.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      }
+    },
+    "BlackboardNoteAppendedEvent": {
+      "description": "A fanout branch added a run-scoped note its siblings can read.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload"],
+      "properties": {
+        "type": {
+          "const": "blackboard.note_appended"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/BlackboardNoteAppendedPayload"
+        }
+      }
+    }
+  }
+}

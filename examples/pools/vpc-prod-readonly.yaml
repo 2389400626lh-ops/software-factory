@@ -1,0 +1,10 @@
+# A pool defined on its own, outside factory.yaml: workers inside the production VPC.
+apiVersion: factory/v1beta1
+kind: Pool
+metadata: { name: vpc-prod-readonly }
+spec:
+  description: Workers in the production VPC, with read-only access to telemetry.
+  providers:
+    - { type: docker, isolation: container }
+  worker_tags: [vpc-prod, readonly]
+  max_concurrent_runs: 3

@@ -1,0 +1,21 @@
+# A sandbox profile: environment, resources, setup, egress and lifetime.
+apiVersion: factory/v1beta1
+kind: Runner
+metadata: { name: default }
+spec:
+  environment: { devcontainer: .devcontainer/devcontainer.json }
+  resources: { cpu: 4, memory_gb: 8, disk_gb: 20 }
+  isolation: [microvm, container]
+  setup:
+    - pnpm install --frozen-lockfile
+  verify_commands:
+    build: pnpm build
+    test: pnpm test --run
+    lint: pnpm lint
+  # Egress is denied by default. Only these hosts are reachable.
+  egress:
+    allow: [registry.npmjs.org, "*.githubusercontent.com", "github.com:443"]
+  # The egress proxy attaches the secret outside the sandbox. No value is written here.
+  secrets:
+    - { name: NPM_TOKEN, ref: "keychain://factory/npm-read", hosts: [registry.npmjs.org] }
+  lifetime: { ttl: 2h, idle_timeout: 15m }

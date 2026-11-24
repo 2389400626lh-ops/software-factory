@@ -1,0 +1,8 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "An approval that approves itself when it times out. A timeout never approves.",
+  "error": {
+    "pointer": "/spec/approvals/one/timeout/on_expire",
+    "keyword": "enum"
+  }
+}

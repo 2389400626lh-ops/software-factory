@@ -1,0 +1,11 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "An overlay entry with 'kind' replaces or adds a whole gate, so it must be complete.",
+  "error": {
+    "pointer": "/spec/gates/visual",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "name"
+    }
+  }
+}

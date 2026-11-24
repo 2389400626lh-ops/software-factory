@@ -1,0 +1,11 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "A misspelled parameter on a built-in gate ('max_line').",
+  "error": {
+    "pointer": "/spec/gates/tests",
+    "keyword": "unevaluatedProperties",
+    "params": {
+      "unevaluatedProperty": "max_line"
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "kind": "WorkflowTemplate",
+  "why": "A gate with no enforcement level. There is no default: say whether it blocks.",
+  "error": {
+    "pointer": "/spec/gates/tests",
+    "keyword": "required",
+    "params": {
+      "missingProperty": "enforcement"
+    }
+  }
+}

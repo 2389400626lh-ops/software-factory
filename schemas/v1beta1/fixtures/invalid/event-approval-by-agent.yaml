@@ -1,0 +1,22 @@
+# INVALID: A decision written by an agent. Only a user can decide.
+id: coord-a:7
+node: coord-a
+seq: 7
+hlc: "001795424405000:0000:coord-a"
+type: approval.decided
+typeVersion: 1
+stream: run:r_8f2c
+actor: { kind: agent, runId: r_8f2c, harness: claude-code }
+occurredAt: "2026-11-23T09:00:05Z"
+payload:
+  runId: r_8f2c
+  approvalId: ap_01
+  decision: approve
+  channel: web
+  bindsTo:
+    [
+      {
+        name: change,
+        hash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000",
+      },
+    ]

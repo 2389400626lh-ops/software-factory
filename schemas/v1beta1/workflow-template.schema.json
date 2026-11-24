@@ -1,0 +1,400 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/factory/v1beta1/workflow-template.schema.json",
+  "title": "WorkflowTemplate",
+  "description": "A versioned, declarative stage graph for one kind of work item. A document with 'extends' is an overlay on another template; one without is a complete definition.",
+  "type": "object",
+  "if": {
+    "type": "object",
+    "required": ["extends"]
+  },
+  "then": {
+    "$ref": "#/$defs/WorkflowOverlay"
+  },
+  "else": {
+    "$ref": "#/$defs/WorkflowDefinition"
+  },
+  "$defs": {
+    "WorkflowMetadata": {
+      "description": "A workflow's name and version. Together they identify one immutable definition.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "version": {
+          "description": "Increases with every change. A run is pinned to the version it started with.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "domain": {
+          "description": "A label for people and dashboards. The engine never branches on it.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,62}$"
+        },
+        "owner": {
+          "$ref": "common.schema.json#/$defs/PrincipalRef"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "labels": {
+          "$ref": "common.schema.json#/$defs/Labels"
+        }
+      }
+    },
+    "WorkflowDefinition": {
+      "description": "A complete workflow template.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["apiVersion", "kind", "metadata", "spec"],
+      "properties": {
+        "apiVersion": {
+          "$ref": "common.schema.json#/$defs/ApiVersion"
+        },
+        "kind": {
+          "const": "WorkflowTemplate"
+        },
+        "metadata": {
+          "$ref": "#/$defs/WorkflowMetadata"
+        },
+        "spec": {
+          "$ref": "#/$defs/WorkflowSpec"
+        }
+      }
+    },
+    "WorkflowOverlay": {
+      "description": "A workflow template that starts from another one and overrides parts of it. Maps (gates, approvals, artifacts) merge by key and stages merge by id. The merged result must be a valid WorkflowDefinition.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["apiVersion", "kind", "metadata", "extends", "spec"],
+      "properties": {
+        "apiVersion": {
+          "$ref": "common.schema.json#/$defs/ApiVersion"
+        },
+        "kind": {
+          "const": "WorkflowTemplate"
+        },
+        "metadata": {
+          "$ref": "#/$defs/WorkflowMetadata"
+        },
+        "extends": {
+          "description": "The template to start from, pinned as '<name>@<version>'.",
+          "$ref": "common.schema.json#/$defs/PinnedWorkflowRef"
+        },
+        "spec": {
+          "$ref": "#/$defs/WorkflowOverlaySpec"
+        }
+      }
+    },
+    "WorkflowIntake": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sources"],
+      "properties": {
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/IntakeSource"
+          },
+          "minItems": 1
+        },
+        "admission": {
+          "$ref": "common.schema.json#/$defs/Admission"
+        }
+      }
+    },
+    "Params": {
+      "description": "The parameters this workflow declares, with their defaults. A run may override only these keys, with values of the same JSON type. CEL reads them as 'params.<name>'.",
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{0,62}$"
+      }
+    },
+    "ArtifactDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "$ref": "common.schema.json#/$defs/ArtifactType"
+        },
+        "sensitivity": {
+          "description": "'restricted' artifacts are visible only to roles the project names and never enter another project's context.",
+          "type": "string",
+          "enum": ["normal", "restricted"]
+        }
+      }
+    },
+    "RiskRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["when", "tier"],
+      "properties": {
+        "when": {
+          "$ref": "common.schema.json#/$defs/Cel"
+        },
+        "tier": {
+          "$ref": "common.schema.json#/$defs/RiskTier"
+        }
+      }
+    },
+    "Risk": {
+      "description": "Deterministic risk classification. Every rule is evaluated and the highest matching tier wins.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["default"],
+      "properties": {
+        "classify": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RiskRule"
+          },
+          "minItems": 1
+        },
+        "default": {
+          "$ref": "common.schema.json#/$defs/RiskTier"
+        }
+      }
+    },
+    "AutonomyFields": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scope": {
+          "description": "The work that may be auto-approved.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tiers"],
+          "properties": {
+            "tiers": {
+              "type": "array",
+              "items": {
+                "$ref": "common.schema.json#/$defs/RiskTier"
+              },
+              "uniqueItems": true,
+              "minItems": 1
+            },
+            "classes": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true,
+              "minItems": 1
+            }
+          }
+        },
+        "mode": {
+          "$ref": "common.schema.json#/$defs/AutonomyMode"
+        },
+        "promote_when": {
+          "description": "The track record, from the ledger, that earns the next mode.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["min_runs"],
+          "properties": {
+            "min_runs": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "human_agreement": {
+              "description": "A comparison against the share of runs where people agreed, such as '>=0.95'.",
+              "type": "string",
+              "pattern": "^(?:>=|>)\\s?(?:0(?:\\.[0-9]+)?|1(?:\\.0+)?)$"
+            },
+            "reverts_14d": {
+              "description": "The most reverts allowed within 14 days of merging.",
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "demote_on": {
+          "description": "Events that drop the mode back to 'approve' automatically.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["revert", "incident"]
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "audit_sample": {
+          "description": "The share of auto-approved runs sent to a review queue.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "Autonomy": {
+      "description": "Earned autonomy for this template: which work may skip human approval, and what track record earns or loses that.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/AutonomyFields"
+        }
+      ],
+      "required": ["scope", "mode"]
+    },
+    "WorkflowSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stages"],
+      "properties": {
+        "intake": {
+          "$ref": "#/$defs/WorkflowIntake"
+        },
+        "params": {
+          "$ref": "#/$defs/Params"
+        },
+        "defaults": {
+          "$ref": "common.schema.json#/$defs/Defaults"
+        },
+        "artifacts": {
+          "description": "The artifacts stages hand to each other, by name.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,62}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/ArtifactDecl"
+          }
+        },
+        "risk": {
+          "$ref": "#/$defs/Risk"
+        },
+        "stages": {
+          "description": "Run in list order. A stage's 'when' can skip it.",
+          "type": "array",
+          "items": {
+            "$ref": "stage.schema.json"
+          },
+          "minItems": 1
+        },
+        "gates": {
+          "description": "Gate definitions local to this workflow, by name.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,62}$"
+          },
+          "additionalProperties": {
+            "$ref": "gate.schema.json#/$defs/GateSpec"
+          }
+        },
+        "approvals": {
+          "description": "Approval policies local to this workflow, by name.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,62}$"
+          },
+          "additionalProperties": {
+            "$ref": "approval-policy.schema.json#/$defs/ApprovalPolicySpec"
+          }
+        },
+        "autonomy": {
+          "$ref": "#/$defs/Autonomy"
+        }
+      }
+    },
+    "GateOverlayEntry": {
+      "description": "With 'kind' it adds a gate or replaces the inherited one. Without 'kind' it patches the inherited gate.",
+      "type": "object",
+      "if": {
+        "type": "object",
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "gate.schema.json#/$defs/GateSpec"
+      },
+      "else": {
+        "$ref": "gate.schema.json#/$defs/GatePatch"
+      }
+    },
+    "WorkflowOverlaySpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "intake": {
+          "$ref": "#/$defs/WorkflowIntake"
+        },
+        "params": {
+          "$ref": "#/$defs/Params"
+        },
+        "defaults": {
+          "$ref": "common.schema.json#/$defs/Defaults"
+        },
+        "artifacts": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,62}$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "$ref": "common.schema.json#/$defs/ArtifactType"
+              },
+              "sensitivity": {
+                "type": "string",
+                "enum": ["normal", "restricted"]
+              }
+            },
+            "minProperties": 1
+          }
+        },
+        "risk": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "classify": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RiskRule"
+              },
+              "minItems": 1
+            },
+            "default": {
+              "$ref": "common.schema.json#/$defs/RiskTier"
+            }
+          },
+          "minProperties": 1
+        },
+        "stages": {
+          "type": "array",
+          "items": {
+            "$ref": "stage.schema.json#/$defs/StageOverlayEntry"
+          },
+          "minItems": 1
+        },
+        "gates": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,62}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/GateOverlayEntry"
+          }
+        },
+        "approvals": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,62}$"
+          },
+          "additionalProperties": {
+            "$ref": "approval-policy.schema.json#/$defs/ApprovalPolicyPatch"
+          }
+        },
+        "autonomy": {
+          "$ref": "#/$defs/AutonomyFields"
+        }
+      }
+    }
+  }
+}

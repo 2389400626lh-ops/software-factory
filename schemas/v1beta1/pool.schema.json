@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/factory/v1beta1/pool.schema.json",
+  "title": "Pool",
+  "description": "A group of workers and sandbox providers that runs are routed to.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": {
+      "$ref": "common.schema.json#/$defs/ApiVersion"
+    },
+    "kind": {
+      "const": "Pool"
+    },
+    "metadata": {
+      "$ref": "common.schema.json#/$defs/Metadata"
+    },
+    "spec": {
+      "$ref": "#/$defs/PoolSpec"
+    }
+  },
+  "$defs": {
+    "Provider": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "isolation"],
+      "properties": {
+        "type": {
+          "description": "A sandbox adapter, such as 'docker', 'ssh', 'local' or a cloud provider.",
+          "type": "string",
+          "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+        },
+        "isolation": {
+          "$ref": "common.schema.json#/$defs/IsolationTier"
+        },
+        "config": {
+          "description": "Adapter settings. Never credentials; those stay with the worker.",
+          "type": "object"
+        }
+      }
+    },
+    "PoolSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["providers"],
+      "properties": {
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "providers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Provider"
+          },
+          "minItems": 1
+        },
+        "worker_tags": {
+          "description": "Only workers carrying all of these tags serve the pool.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "max_concurrent_runs": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

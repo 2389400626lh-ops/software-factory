@@ -1,0 +1,8 @@
+{
+  "kind": "Runner",
+  "why": "Both a devcontainer and an image. A runner has one environment.",
+  "error": {
+    "pointer": "/spec/environment",
+    "keyword": "oneOf"
+  }
+}
