@@ -4,12 +4,14 @@
  */
 import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
+import { Badge } from "@/components/ui/badge";
 import { IconButton } from "@/components/ui/icon-button";
 import { Kbd } from "@/components/ui/kbd";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Toaster } from "@/components/ui/toaster";
 import { Tooltip } from "@/components/ui/tooltip";
-import { useFactory, useInbox, useMe, usePeople, useRuns } from "@/data/react";
+import type { Capabilities, ConnectionState } from "@/data/client";
+import { useConnection, useFactory, useInbox, useMe, usePeople, useRuns } from "@/data/react";
 import type { Scope } from "@/model/inbox";
 import { filterScope } from "@/model/inbox";
 import { isFinal } from "@/model/states";
@@ -27,23 +29,59 @@ export type NavPath =
   | "/runners"
   | "/connections";
 
-const NAV: {
+type NavItem = {
   to: NavPath;
   label: string;
   count?: "inbox" | "runs" | "review";
   section?: "settings";
-}[] = [
+  /** Shown only when the client has this; API v0 has neither */
+  needs?: "catalog" | "ledger";
+};
+
+const NAV: NavItem[] = [
   { to: "/", label: "Needs you", count: "inbox" },
   { to: "/runs", label: "Runs", count: "runs" },
-  { to: "/work-items", label: "Work items" },
-  { to: "/workflows", label: "Workflows" },
-  { to: "/review", label: "Review queue", count: "review" },
-  { to: "/insights", label: "Insights" },
-  { to: "/runners", label: "Runners", section: "settings" },
-  { to: "/connections", label: "Connections", section: "settings" },
+  { to: "/work-items", label: "Work items", needs: "catalog" },
+  { to: "/workflows", label: "Workflows", needs: "catalog" },
+  { to: "/review", label: "Review queue", count: "review", needs: "catalog" },
+  { to: "/insights", label: "Insights", needs: "ledger" },
+  { to: "/runners", label: "Runners", section: "settings", needs: "catalog" },
+  { to: "/connections", label: "Connections", section: "settings", needs: "catalog" },
 ];
 
-export const NAV_ITEMS = NAV;
+/** The nav entries this client can serve. */
+export const navItems = (caps: Capabilities): NavItem[] =>
+  NAV.filter((n) => n.needs === undefined || caps[n.needs]);
+
+const CONNECTION_LABEL: Record<ConnectionState, string> = {
+  live: "live",
+  connecting: "connecting…",
+  reconnecting: "reconnecting…",
+  offline: "offline, retrying",
+};
+
+/** Where the data comes from: a "demo data" badge on fixtures, the server and stream state otherwise. */
+function DataSourceBadge() {
+  const { client, demoReason, serverVersion } = useFactory();
+  const connection = useConnection();
+  if (client.source === "fixtures")
+    return (
+      <Tooltip content={demoReason ? `Demo data: ${demoReason}` : "Demo data"} side="right">
+        <Badge tone="warning" className="sf-nav__env" tabIndex={0} data-source="fixtures">
+          demo data
+        </Badge>
+      </Tooltip>
+    );
+  const s = connection === "live" ? "pass" : connection === "offline" ? "fail" : "running";
+  return (
+    <span className="sf-nav__env sf-muted" data-source="api">
+      local{serverVersion ? ` · v${serverVersion}` : ""} ·{" "}
+      <span className="sf-s" data-s={s}>
+        {CONNECTION_LABEL[connection]}
+      </span>
+    </span>
+  );
+}
 
 const Sun = () => (
   <svg
@@ -80,6 +118,8 @@ export function Shell() {
   const { theme, toggleTheme, scope, setScope } = usePrefs();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const me = useMe();
+  const { client } = useFactory();
+  const nav = navItems(client.capabilities);
   const inbox = useInbox();
   const runs = useRuns();
   const path = useRouterState({ select: (s) => s.location.pathname });
@@ -119,13 +159,13 @@ export function Shell() {
             ◆
           </span>
           acme
-          <span className="sf-muted sf-nav__env">fixtures</span>
+          <DataSourceBadge />
         </div>
         <ul>
-          {NAV.map((n, i) => (
+          {nav.map((n, i) => (
             <li
               key={n.to}
-              className={n.section && NAV[i - 1]?.section !== n.section ? "sf-nav__sep" : undefined}
+              className={n.section && nav[i - 1]?.section !== n.section ? "sf-nav__sep" : undefined}
             >
               <Link
                 to={n.to}

@@ -1,6 +1,7 @@
 /**
  * Artifact, rendered by type (thin in the prototype): a code diff with a DiffTimeline, an IaC plan,
- * an SRE hypothesis board with citation chips, a perf yardstick, or a spec question.
+ * an SRE hypothesis board with citation chips, a perf yardstick, or a spec question. A pull request
+ * shows its coordinates, diff stat and files (API v0 carries no diff bodies).
  * Opening this tab counts as opening the diff of this exact version.
  */
 import { useEffect } from "react";
@@ -8,6 +9,7 @@ import { DiffView, Hash, Section } from "@/components/bits";
 import { Badge } from "@/components/ui/badge";
 import { DiffTimeline } from "@/components/ui/diff-timeline";
 import { useFactory } from "@/data/react";
+import { plural } from "@/lib/format";
 import type { RunDetail } from "@/model/types";
 
 export function ArtifactTab({ run }: { run: RunDetail }) {
@@ -25,6 +27,8 @@ export function ArtifactTab({ run }: { run: RunDetail }) {
           <Hash value={run.artifact.hash} />
         </p>
       )}
+
+      {run.artifact?.type === "git/pull_request" && <PullRequest run={run} />}
 
       {run.plan && (
         <Section title="Plan · terraform">
@@ -112,7 +116,7 @@ export function ArtifactTab({ run }: { run: RunDetail }) {
         </Section>
       )}
 
-      {run.files.length > 0 && run.artifact?.type === "git/pull_request" && (
+      {run.files.length > 0 && run.artifact?.type === "git/pull_request" && !run.verifyOnly && (
         <DiffTimeline
           agent={{ id: run.id, name: "implement" }}
           context={run.artifact.pr ? `PR #${run.artifact.pr.number}` : undefined}
@@ -125,19 +129,119 @@ export function ArtifactTab({ run }: { run: RunDetail }) {
         />
       )}
 
-      {run.files.map((f) =>
-        f.diff ? (
-          <DiffView key={f.path} path={f.path} diff={f.diff} />
-        ) : (
-          <p key={f.path} className="sf-muted">
-            <code>{f.path}</code> +{f.added} −{f.removed} (no excerpt in the fixtures)
-          </p>
-        ),
-      )}
+      {run.files
+        .filter((f) => f.diff)
+        .map((f) => (
+          <DiffView key={f.path} path={f.path} diff={f.diff ?? ""} />
+        ))}
 
       {!run.artifact && !run.plan && !run.hypotheses && !run.question && (
         <p className="sf-muted">No artifact yet.</p>
       )}
     </div>
+  );
+}
+
+/** A pull request: where it lives, what it changes, and every file with its line counts. */
+function PullRequest({ run }: { run: RunDetail }) {
+  const a = run.artifact;
+  if (!a) return null;
+  const stat =
+    run.diffStat ??
+    (run.files.length > 0
+      ? {
+          files: run.files.length,
+          added: run.files.reduce((n, f) => n + f.added, 0),
+          removed: run.files.reduce((n, f) => n + f.removed, 0),
+        }
+      : undefined);
+  const title = a.pr ? `Pull request #${a.pr.number}` : (a.label ?? "Pull request");
+  return (
+    <Section
+      title={title}
+      aside={
+        a.pr?.url || a.url ? (
+          <a href={a.pr?.url ?? a.url} target="_blank" rel="noreferrer">
+            Open on GitHub
+          </a>
+        ) : undefined
+      }
+    >
+      <dl className="sf-kv sf-kv--wide">
+        {a.repo && (
+          <>
+            <dt>Repository</dt>
+            <dd>
+              <code>{a.repo}</code>
+            </dd>
+          </>
+        )}
+        {a.pr && (
+          <>
+            <dt>Head</dt>
+            <dd>
+              <Hash value={a.pr.headSha} label={a.pr.headSha.slice(0, 7)} />
+            </dd>
+          </>
+        )}
+        {a.base && (
+          <>
+            <dt>Base</dt>
+            <dd>
+              <code>{a.base.ref}</code> @ <Hash value={a.base.sha} label={a.base.sha.slice(0, 7)} />
+            </dd>
+          </>
+        )}
+        {stat && (
+          <>
+            <dt>Diff stat</dt>
+            <dd className="sf-mono" data-diffstat>
+              {plural(stat.files, "file")} ·{" "}
+              <span className="sf-s" data-s="pass">
+                +{stat.added}
+              </span>{" "}
+              <span className="sf-s" data-s="fail">
+                −{stat.removed}
+              </span>
+            </dd>
+          </>
+        )}
+      </dl>
+      {run.files.length > 0 && (
+        <table className="sf-table sf-pr-files">
+          <thead>
+            <tr>
+              <th scope="col">File</th>
+              <th scope="col">Change</th>
+              <th scope="col">Lines</th>
+            </tr>
+          </thead>
+          <tbody>
+            {run.files.map((f) => (
+              <tr key={f.path}>
+                <td>
+                  <code>{f.path}</code>
+                  {f.protected && (
+                    <>
+                      {" "}
+                      <Badge tone="danger">protected</Badge>
+                    </>
+                  )}
+                </td>
+                <td>{f.status ?? (f.diff ? "modified" : "changed")}</td>
+                <td className="sf-mono">
+                  +{f.added} −{f.removed}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {run.files.length > 0 && run.files.every((f) => !f.diff) && (
+        <p className="sf-muted">
+          Line-by-line diffs open on GitHub; API v0 carries file stats, not diff bodies.
+        </p>
+      )}
+    </Section>
   );
 }

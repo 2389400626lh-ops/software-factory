@@ -1,10 +1,12 @@
 /**
  * Run detail (docs/architecture-plan.md §5.10 item 4): a header with the stage rail, then tabs.
  * Decision, Gates, Timeline and Trace are complete; Artifact, Approvals and Sandbox are thinner.
- * perf.optimize runs get a Fanout tab with the live search.
+ * perf.optimize runs get a Fanout tab with the live search. Verify-only runs (a PR checked by the
+ * gates, no agent, no approval) open on Gates, and the tabs that don't apply say so.
  */
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { RiskBadge, RunStateBadge, StageRail } from "@/components/bits";
+import { Badge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -33,11 +35,34 @@ export const RUN_TABS = [
 ] as const;
 export type RunTab = (typeof RUN_TABS)[number];
 
+/** Verify-only runs: what applies first, then the tabs that don't apply. */
+const VERIFY_ONLY_TABS: readonly RunTab[] = [
+  "gates",
+  "artifact",
+  "timeline",
+  "decision",
+  "approvals",
+  "sandbox",
+  "trace",
+];
+
+/** Tabs that have nothing to show on a verify-only run, and why. */
+export const NOT_FOR_VERIFY_ONLY: Partial<Record<RunTab, string>> = {
+  decision:
+    "Nobody approves a verify-only run here: the factory only checks the pull request, and its evidence card goes to the PR as a check run. Whoever merges the PR decides, on GitHub.",
+  approvals:
+    "A verify-only run has no approval stage, so there is no quorum, policy or audit trail of decisions.",
+  sandbox:
+    "No agent works on a verify-only run, so no sandbox is leased. The gates run in a separate verifier sandbox, listed on the Gates tab.",
+  trace:
+    "There are no agent steps to trace: no tokens and no model cost. Gate durations are on the Gates tab.",
+};
+
 export function RunDetailScreen() {
   const { runId } = useParams({ from: "/runs/$runId" });
   const search = useSearch({ from: "/runs/$runId" });
   const navigate = useNavigate();
-  const { data: run, loading } = useRun(runId);
+  const { data: run, loading, error } = useRun(runId);
   const people = usePeople();
   const me = useMe();
 
@@ -49,19 +74,35 @@ export function RunDetailScreen() {
       </div>
     );
   }
+  if (!run && error) {
+    return (
+      <div className="sf-page">
+        <EmptyState
+          title="Couldn't load this run"
+          text={error}
+          action={<Link to="/runs">All runs</Link>}
+        />
+      </div>
+    );
+  }
   if (!run) {
     return (
       <div className="sf-page">
         <EmptyState
           title="No such run"
-          text={`There is no run ${runId} in the fixtures.`}
+          text={`There is no run ${runId}.`}
           action={<Link to="/runs">All runs</Link>}
         />
       </div>
     );
   }
 
-  const defaultTab: RunTab = run.fanout && run.state === "running" ? "fanout" : "decision";
+  const verifyOnly = run.verifyOnly === true;
+  const defaultTab: RunTab = verifyOnly
+    ? "gates"
+    : run.fanout && run.state === "running"
+      ? "fanout"
+      : "decision";
   const tab = search.tab && (search.tab !== "fanout" || run.fanout) ? search.tab : defaultTab;
   const setTab = (t: RunTab) =>
     navigate({ to: "/runs/$runId", params: { runId }, search: { tab: t }, replace: true });
@@ -76,7 +117,8 @@ export function RunDetailScreen() {
       ? `awaiting ${run.policy.eligible.includes(me.id) && run.requesterId !== me.id ? "you" : "approvers"} (${run.policy.groupLabel})`
       : null;
 
-  const options = RUN_TABS.filter((t) => t !== "fanout" || run.fanout).map((t) => ({
+  const tabs = verifyOnly ? VERIFY_ONLY_TABS : RUN_TABS.filter((t) => t !== "fanout" || run.fanout);
+  const options = tabs.map((t) => ({
     value: t,
     controls: `tab-${t}`,
     label:
@@ -106,13 +148,22 @@ export function RunDetailScreen() {
             </code>
           )}
           {waitingOn && <span>{waitingOn}</span>}
-          <span>autonomy: {run.autonomy}</span>
+          {verifyOnly ? (
+            <Badge tone="info" data-verify-only>
+              verify-only
+            </Badge>
+          ) : (
+            <span>autonomy: {run.autonomy}</span>
+          )}
           <span className="sf-mono">
-            {money(run.costUsd)} · {minutes(run.agentMinutes)} agent / {minutes(run.wallMinutes)}{" "}
-            wall
+            {verifyOnly
+              ? `${money(run.costUsd)} · ${minutes(run.wallMinutes)} wall`
+              : `${money(run.costUsd)} · ${minutes(run.agentMinutes)} agent / ${minutes(run.wallMinutes)} wall`}
           </span>
           <span className="sf-muted">
-            requested by {people.get(run.requesterId)?.name ?? run.requesterId} · {run.workItem.ref}
+            {verifyOnly
+              ? `${run.artifact?.label ?? run.workItem.ref}${run.artifact?.repo ? ` · ${run.artifact.repo}` : ""}`
+              : `requested by ${people.get(run.requesterId)?.name ?? run.requesterId} · ${run.workItem.ref}`}
           </span>
         </div>
         <StageRail stages={run.stages} labeled />
@@ -134,6 +185,16 @@ export function RunDetailScreen() {
 }
 
 function TabBody({ tab, run, onTab }: { tab: RunTab; run: RunDetail; onTab: (t: RunTab) => void }) {
+  const notApplicable = run.verifyOnly ? NOT_FOR_VERIFY_ONLY[tab] : undefined;
+  if (notApplicable)
+    return (
+      <EmptyState
+        title={`${tab.charAt(0).toUpperCase()}${tab.slice(1)} doesn't apply to verify-only runs`}
+        text={notApplicable}
+        icon={null}
+        data-not-applicable={tab}
+      />
+    );
   switch (tab) {
     case "decision":
       return <DecisionTab run={run} onTab={onTab} />;

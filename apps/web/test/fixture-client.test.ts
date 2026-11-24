@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { FULL_CAPABILITIES } from "../src/data/client.ts";
 import { createFixtureClient } from "../src/data/fixture-client.ts";
+import { VERIFY_RUN_ID } from "../src/data/fixtures.ts";
+import { bindingOf } from "../src/model/approval.ts";
 import { manualScheduler, NOW } from "./helpers.ts";
 
 const setup = () => {
@@ -118,6 +121,65 @@ describe("fixture client", () => {
     const stale = inbox.find((i) => i.id === "stale:r_8f2c");
     expect(stale?.assigneeIds).toEqual(["u_avery"]);
     expect(stale?.interdiff?.fromHash).toBe(run?.artifact?.hash);
+  });
+
+  it("a clean rebase with the same patch-id carries the approval over; gates still re-run", async () => {
+    const { client, scheduler } = setup();
+    const run = await client.getRun("r_8f2c");
+    const hash = run?.artifact?.hash ?? "";
+    await client.decide({ runId: "r_8f2c", decision: "approve", artifactHash: hash });
+    client.simulateRebase("r_8f2c", true);
+    const rebased = await client.getRun("r_8f2c");
+    expect(rebased?.artifact?.hash).not.toBe(hash);
+    expect(rebased?.artifact?.patchId).toBe(run?.artifact?.patchId);
+    expect(rebased?.artifact?.carriedFrom).toEqual([hash]);
+    const mine = rebased?.approvals.find((a) => a.approverId === "u_avery");
+    expect(mine && rebased?.artifact && bindingOf(mine, rebased.artifact)).toBe("carried_over");
+    expect(
+      rebased?.evidence.filter(
+        (e) => e.artifactHash === rebased.artifact?.hash && e.result === "pending",
+      ).length,
+    ).toBeGreaterThan(0);
+    scheduler.advance(10_000);
+    expect((await client.listInbox()).some((i) => i.id === "stale:r_8f2c")).toBe(false);
+  });
+
+  it("a rebase that needed conflict resolution strikes the approval out, same patch-id or not", async () => {
+    const { client, scheduler } = setup();
+    const run = await client.getRun("r_8f2c");
+    const hash = run?.artifact?.hash ?? "";
+    await client.decide({ runId: "r_8f2c", decision: "approve", artifactHash: hash });
+    client.simulateRebase("r_8f2c", false);
+    const rebased = await client.getRun("r_8f2c");
+    expect(rebased?.artifact?.patchId).toBe(run?.artifact?.patchId);
+    expect(rebased?.artifact?.carriedFrom).toBeUndefined();
+    scheduler.advance(10_000);
+    expect((await client.listInbox()).find((i) => i.id === "stale:r_8f2c")?.assigneeIds).toEqual([
+      "u_avery",
+    ]);
+  });
+
+  it("serves a verify-only run: gates with flaky and cached flags, no agent, no approval", async () => {
+    const { client } = setup();
+    const summary = (await client.listRuns()).find((r) => r.id === VERIFY_RUN_ID);
+    expect(summary?.verifyOnly).toBe(true);
+    expect(summary?.stages.map((s) => s.kind)).toEqual(["gate"]);
+    const run = await client.getRun(VERIFY_RUN_ID);
+    expect(run?.policy).toBeUndefined();
+    expect(run?.sandbox).toBeUndefined();
+    expect(run?.trace).toBeUndefined();
+    expect(run?.evidence.some((e) => e.flaky)).toBe(true);
+    expect(run?.evidence.some((e) => e.cached)).toBe(true);
+    expect(run?.evidence.some((e) => e.reproduce)).toBe(true);
+    expect(run?.diffStat).toEqual({ files: 3, added: 111, removed: 20 });
+    expect((await client.listInbox()).some((i) => i.runId === VERIFY_RUN_ID)).toBe(false);
+  });
+
+  it("can do everything, and says its data is demo data", () => {
+    const { client } = setup();
+    expect(client.source).toBe("fixtures");
+    expect(client.capabilities).toBe(FULL_CAPABILITIES);
+    expect(client.connection()).toBe("live");
   });
 
   it("guards bulk approve the same way as the UI", async () => {

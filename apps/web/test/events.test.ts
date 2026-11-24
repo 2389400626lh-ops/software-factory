@@ -128,7 +128,7 @@ describe("run event reducer", () => {
 describe("gate summary and semantic states", () => {
   it("counts advisory findings apart from failures", () => {
     const evidence = gatesFor(HASH).map((e) =>
-      e.gate === "ai_review" ? { ...e, findings: ["x"] } : e,
+      e.gate === "ai_review" ? { ...e, findings: [{ severity: "low" as const, message: "x" }] } : e,
     );
     expect(summarizeGates(evidence, HASH)).toEqual({
       passed: 3,

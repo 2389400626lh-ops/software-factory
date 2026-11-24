@@ -7,8 +7,15 @@ import { checkApproval, frictionFor } from "../model/approval.ts";
 import { checkBulkApprove } from "../model/bulk.ts";
 import { applyRunEvent, type ReduceContext, type RunEvent } from "../model/events.ts";
 import { deriveInbox } from "../model/inbox.ts";
-import type { EvidenceCard, Principal, RunDetail, RunSummary } from "../model/types.ts";
-import type { DecideInput, FactoryClient, Result, RunAction, Unsubscribe } from "./client.ts";
+import type { GateEvidence, Principal, RunDetail, RunSummary } from "../model/types.ts";
+import {
+  type DecideInput,
+  type FactoryClient,
+  FULL_CAPABILITIES,
+  type Result,
+  type RunAction,
+  type Unsubscribe,
+} from "./client.ts";
 import { type FixtureOptions, generateFixtures } from "./fixtures.ts";
 import { createRng } from "./rng.ts";
 
@@ -35,6 +42,11 @@ export type FixtureControls = {
   startLive(): () => void;
   /** The agent pushes a new version of the artifact: approvals on the old hash go stale */
   simulateNewVersion(runId: string): void;
+  /**
+   * main moved and the change is rebased onto it, keeping its patch-id. Clean: approvals carry
+   * over and the gates re-run. Not clean (conflicts resolved): approvals are struck out.
+   */
+  simulateRebase(runId: string, clean: boolean): void;
   /** Fixture time: the moment the fixtures were generated for */
   fixtureNow(): number;
 };
@@ -70,6 +82,7 @@ const SUMMARY_KEYS = [
   "parentRunId",
   "artifactHash",
   "eligibleApproverIds",
+  "verifyOnly",
 ] as const satisfies readonly (keyof RunSummary)[];
 
 export function toSummary(run: RunDetail): RunSummary {
@@ -121,12 +134,13 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     );
     pending.forEach((e, i) => {
       scheduler.after(startDelay + i * 450, () => {
-        const card: EvidenceCard = {
+        const card: GateEvidence = {
           ...e,
           result: "pass",
           summary: e.gate === "ai_review" ? "advisory · no findings" : "passed on the new version",
         };
         if (e.gate === "ai_review") card.findings = [];
+        delete card.cached;
         emit({ type: "gate.result", runId, at: at(), card });
       });
     });
@@ -187,7 +201,6 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
         approverId: user.id,
         decision: input.decision,
         artifactHash: input.artifactHash,
-        ...(run.artifact?.patchId ? { patchId: run.artifact.patchId } : {}),
         at: at(),
         channel,
         ...(input.reason ? { reason: input.reason } : {}),
@@ -227,6 +240,39 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
         files: 1,
         why: "the agent pushed a follow-up commit",
         diff: `--- ${run.files[0]?.path ?? "file"} (approved)\n+++ ${run.files[0]?.path ?? "file"} (now)\n@@ -1,2 +1,4 @@\n-  return value;\n+  // follow-up from review\n+  if (value === undefined) return fallback;\n+  return value;`,
+      },
+    });
+    passGates(runId, 900);
+  }
+
+  function simulateRebase(runId: string, clean: boolean) {
+    const run = runs.get(runId);
+    if (!run?.artifact) return;
+    const prev = run.artifact;
+    const hash = `sha256:${rng.hex(64)}`;
+    const headSha = rng.hex(40);
+    emit({
+      type: "artifact.version_created",
+      runId,
+      at: at(),
+      by: "a_factory",
+      artifact: {
+        ...prev,
+        hash,
+        version: prev.version + 1,
+        rebase: { fromHash: prev.hash, clean },
+        ...(prev.pr ? { pr: { ...prev.pr, headSha } } : {}),
+        ...(prev.base ? { base: { ref: prev.base.ref, sha: rng.hex(40) } } : {}),
+      },
+      interdiff: {
+        fromHash: prev.hash,
+        toHash: hash,
+        added: 0,
+        removed: 0,
+        files: 0,
+        why: clean
+          ? "rebased onto main; it applied cleanly and the patch-id is unchanged"
+          : "rebased onto main; it hit conflicts the agent resolved, so the approval doesn't carry over",
       },
     });
     passGates(runId, 900);
@@ -386,6 +432,10 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
   }
 
   const client: FixtureClient = {
+    source: "fixtures",
+    capabilities: FULL_CAPABILITIES,
+    connection: () => "live",
+    subscribeConnection: () => () => {},
     me,
     listPeople: () => wait(clone(fixtures.people)),
     listInbox: () => wait(clone(deriveInbox([...runs.values()], people))),
@@ -457,6 +507,7 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     },
     startLive,
     simulateNewVersion,
+    simulateRebase,
     fixtureNow: () => fixtures.now,
   };
   return client;

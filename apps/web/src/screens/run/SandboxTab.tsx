@@ -8,6 +8,7 @@ import type { RunDetail } from "@/model/types";
 
 export function SandboxTab({ run }: { run: RunDetail }) {
   const { client } = useFactory();
+  const can = client.capabilities.actions;
   const sb = run.sandbox;
   if (!sb) return <p className="sf-muted">No sandbox has been leased for this run.</p>;
   const act = async (kind: "take_over" | "resume") => {
@@ -38,11 +39,15 @@ export function SandboxTab({ run }: { run: RunDetail }) {
         <Button
           variant="secondary"
           onClick={() => act("take_over")}
-          disabled={run.state === "applying" || run.state === "paused"}
+          disabled={!can.has("take_over") || run.state === "applying" || run.state === "paused"}
         >
           Take control
         </Button>
-        <Button variant="ghost" onClick={() => act("resume")} disabled={run.state !== "paused"}>
+        <Button
+          variant="ghost"
+          onClick={() => act("resume")}
+          disabled={!can.has("resume") || run.state !== "paused"}
+        >
           Release
         </Button>
       </div>

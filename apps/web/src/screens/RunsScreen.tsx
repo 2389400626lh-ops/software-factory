@@ -5,12 +5,15 @@
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { GateSummary, RiskBadge, RunStateBadge, StageRail } from "@/components/bits";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { type DataColumn, type DataRow, DataTable, type TagTone } from "@/components/ui/data-table";
+import { EmptyState } from "@/components/ui/empty-state";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/components/ui/toaster";
+import { NOT_AVAILABLE } from "@/data/client";
 import { useFactory, useMe, useNow, useRuns } from "@/data/react";
 import { minutes, money, plural, relative } from "@/lib/format";
 import { checkBulkApprove } from "@/model/bulk";
@@ -70,7 +73,9 @@ export function RunsScreen() {
           ]}
         />
       </header>
-      {runs.loading ? (
+      {runs.error && !runs.data ? (
+        <EmptyState title="Couldn't load the runs" text={runs.error} />
+      ) : runs.loading ? (
         <Skeleton height={300} />
       ) : view === "board" ? (
         <Board runs={list} now={now} />
@@ -112,6 +117,7 @@ function Board({ runs, now }: { runs: RunSummary[]; now: number }) {
                       <div className="sf-board__meta">
                         <RunStateBadge state={r.state} />
                         <RiskBadge risk={r.risk} />
+                        {r.verifyOnly && <Badge tone="info">verify-only</Badge>}
                         {r.blocked && (
                           <code className="sf-s" data-s="blocked">
                             {r.blocked.reason}
@@ -158,7 +164,7 @@ function Table({ runs, now }: { runs: RunSummary[]; now: number }) {
     title: r.title,
     template: `${r.template.name} v${r.template.version}`,
     state: RUN_STATE_LABEL[r.state],
-    risk: r.risk,
+    risk: r.risk ?? (r.verifyOnly ? "verify-only" : "—"),
     gates: r.gates.total
       ? `${r.gates.passed}/${r.gates.total}${r.gates.advisoryFindings ? " !" : ""}`
       : "—",
@@ -166,7 +172,12 @@ function Table({ runs, now }: { runs: RunSummary[]; now: number }) {
     agent: minutes(r.agentMinutes),
     updated: relative(r.updatedAt, now),
   }));
-  const tagTones: Record<string, TagTone> = { low: "gray", medium: "amber", high: "pink" };
+  const tagTones: Record<string, TagTone> = {
+    low: "gray",
+    medium: "amber",
+    high: "pink",
+    "verify-only": "blue",
+  };
   for (const r of runs) tagTones[RUN_STATE_LABEL[r.state]] = STATE_TAG[semanticOfRun(r.state)];
 
   // DataTable keeps its own copy of the rows: remount it when what a row says changes
@@ -177,7 +188,10 @@ function Table({ runs, now }: { runs: RunSummary[]; now: number }) {
   useEffect(() => setSelected([]), [version]);
 
   const chosen = runs.filter((r) => selected.includes(r.id));
-  const bulk = checkBulkApprove(chosen, me);
+  const caps = client.capabilities;
+  const bulk = caps.bulkApprove
+    ? checkBulkApprove(chosen, me)
+    : { ok: false as const, reasons: [NOT_AVAILABLE], rowProblems: {} };
 
   const approveAll = async () => {
     const r = await client.bulkApprove(
@@ -211,31 +225,39 @@ function Table({ runs, now }: { runs: RunSummary[]; now: number }) {
             Open
           </Button>
         )}
-        <Button size="sm" variant="primary" disabled={!bulk.ok} onClick={approveAll}>
-          Approve {selected.length || ""}
-        </Button>
-        <Button
-          size="sm"
-          variant="secondary"
-          disabled={selected.length === 0}
-          onClick={() => each("retry")}
-        >
-          Retry
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={selected.length === 0}
-          onClick={() => each("cancel")}
-        >
-          Cancel
-        </Button>
+        {caps.bulkApprove && (
+          <Button size="sm" variant="primary" disabled={!bulk.ok} onClick={approveAll}>
+            Approve {selected.length || ""}
+          </Button>
+        )}
+        {caps.actions.has("retry") && (
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={selected.length === 0}
+            onClick={() => each("retry")}
+          >
+            Retry
+          </Button>
+        )}
+        {caps.actions.has("cancel") && (
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={selected.length === 0}
+            onClick={() => each("cancel")}
+          >
+            Cancel
+          </Button>
+        )}
         <span className="sf-muted sf-bulkbar__why">
-          {selected.length === 0
-            ? "Bulk approve: one template, low risk, every gate passing"
-            : bulk.ok
-              ? "Bulk approve allowed"
-              : bulk.reasons.join(" · ")}
+          {!caps.bulkApprove
+            ? "Bulk approve, retry and cancel arrive with API v1"
+            : selected.length === 0
+              ? "Bulk approve: one template, low risk, every gate passing"
+              : bulk.ok
+                ? "Bulk approve allowed"
+                : bulk.reasons.join(" · ")}
         </span>
       </section>
       <DataTable

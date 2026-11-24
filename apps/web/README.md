@@ -1,25 +1,43 @@
-# apps/web: UI prototype (P0-16b)
+# apps/web: the factory UI
 
-A clickable prototype of the factory UI on fixture data, composed from the vendored
+The web app `factory up` serves on localhost, composed from the vendored
 [affectUI](https://www.affectui.com) items in `src/components/ui/`. It follows
 [docs/ui/mockups-v0.html](../../docs/ui/mockups-v0.html) and §5.10 of the
-[architecture plan](../../docs/architecture-plan.md). Nothing here talks to a server: a seeded fixture
-client stands in for the coordinator behind the `FactoryClient` interface, which Phase 1 implements
-over HTTP and server-sent events.
+[architecture plan](../../docs/architecture-plan.md). Screens talk to one interface, `FactoryClient`
+(`src/data/client.ts`), with two implementations:
+
+- **HTTP API v0** (`src/data/http-client.ts`, P1-06): runs, run detail, the Inbox's gate asks, the
+  two SSE streams and the `rerun_gate` action, as `packages/contracts/src/api.ts` defines them.
+- **Demo fixtures** (`src/data/fixture-client.ts`, P0-16b): a seeded in-memory factory with a live
+  script, for every screen including the ones API v0 doesn't serve yet.
 
 ## Run it
 
 ```sh
 bun install                      # at the repo root
 source ~/.nvm/nvm.sh && nvm use  # Vite 8 needs Node ≥ 20.19; the repo pins Node 24
-cd apps/web
-bunx vite --port 59300           # http://127.0.0.1:59300
-bunx vite build                  # production build into dist/
+bun run --cwd apps/web dev       # http://127.0.0.1:5173
+bun run web:build                # production build into apps/web/dist/
 ```
 
-Tests for the model and the fixture client live in `test/` and run under both runners from the
-repo root: `bun run test` (Vitest on Node) and `bun run test:bun`. `bun run check` runs lint,
-typecheck, the affectUI license check and both test runs.
+Which data the app shows:
+
+| How it's opened | Data |
+|---|---|
+| Served by `factory up` | Same-origin API v0 |
+| `bun run --cwd apps/web dev` with `factory up` running | API v0 through the dev proxy: `/api` goes to `127.0.0.1:$FACTORY_PORT` (default 7400; or set `FACTORY_API` to an origin). The proxy rewrites Host, and Origin only for requests from the dev page itself, so the server's DNS-rebinding and CSRF checks still hold |
+| Nothing answers `/api/v0/health` within 1.5 s | Demo fixtures, with a **demo data** badge in the nav (hover it for the reason) |
+| `?data=fixtures` in the URL | Demo fixtures, always |
+
+Over the API, the nav shows `local · v<version> · live` (or `reconnecting…`, `offline, retrying`).
+Controls API v0 can't carry out (approve, request changes, reject, bulk approve, retry, cancel,
+waive, answer, guide, take over, pause) are disabled with "Not available yet", and the screens with
+no read model yet (Work items, Workflows, Review queue, Insights, Runners, Connections) are hidden
+from the nav and say so if opened by URL. `client.capabilities` is the switch.
+
+Tests live in `test/` and run under both runners from the repo root: `bun run test` (Vitest on
+Node) and `bun run test:bun`. `bun run check` runs lint, typecheck, the affectUI license check and
+both test runs.
 
 ### Things to try
 
@@ -37,6 +55,13 @@ typecheck, the affectUI license check and both test runs.
 - **Live fanout**: `Speed up CSV parser` opens on its Fanout tab; candidate b5 finishes, a blackboard
   note arrives and the cost ticks.
 - **Theme**: the sun/moon button in the top bar, or ⌘K → "Toggle light / dark".
+- **Verify-only run**: `PR #934 Evict LRU entries by byte size` (`/runs/r_v913`) opens on Gates:
+  the evidence card, then each gate with findings, flaky and cached flags, reproduce commands and
+  evidence links. Artifact shows the PR and its diff stat; Decision, Approvals, Sandbox and Trace
+  say why they don't apply. Screenshots: `docs/ui/screens/verify-only-*.png`.
+- **Rebases and approvals** (§5.5): approve `#482`, then ⌘K → "Simulate: #482 rebased onto main,
+  applied cleanly" (the approval carries over; gates re-run) or "… with conflicts" (struck out,
+  even though the patch-id is the same).
 
 ## Screen map
 
@@ -68,22 +93,26 @@ live in the URL.
 ```
 src/
   model/        pure, tested logic; no React, no DOM
-    types.ts      view-model types (see "Assumed read-model fields")
-    approval.ts   binding to artifact hash, separation of duties, risk-tier friction, quorum
+    types.ts      view-model types; the contract's own types where they mean the same thing
+    approval.ts   binding to artifact hash, clean-rebase carry-over, separation of duties, friction, quorum
     bulk.ts       guarded bulk approve
-    inbox.ts      Inbox derivation from runs, Team/Mine, sections, J/K/A/O/X triage helpers
+    inbox.ts      Inbox derivation from runs (fixtures), Team/Mine, sections, J/K/A/O/X triage helpers
     events.ts     RunEvent union and the reducer that folds events into a RunDetail
     states.ts     run/gate/stage states → semantic states; blocked reasons with owner and action
     insights.ts   cost per accepted outcome, autonomy %, latency percentiles, acceptance
   data/
-    client.ts       the FactoryClient interface (the seam)
-    fixtures.ts     seeded generator: named scenarios + seeded filler runs + an 8-week ledger
+    client.ts        the FactoryClient interface (the seam), capabilities, data source, connection state
+    http-client.ts   FactoryClient over HTTP API v0; connectHttpClient() asks /health and /me first
+    sse.ts           SSE with backoff, Last-Event-ID resume and per-node de-duplication
+    contract-map.ts  contract read models (RunSummary, EvidenceCard, InboxItem, FactoryEvent) → view types
+    select.ts        which client: ?data=fixtures, API v0, or fixtures as a fallback
+    fixtures.ts      seeded generator: named scenarios + seeded filler runs + an 8-week ledger
     fixture-client.ts  in-memory client; re-checks every decision with model/; plays a live script
-    react.tsx       provider and hooks (load a snapshot, reload on events)
+    react.tsx        provider and hooks (load a snapshot, reload on events, coalesced)
   styles/tokens.css  semantic states → affectUI colors, light and dark
   theme/            badge tones per state, theme and scope preferences
   components/bits.tsx  small pieces of ours (badges, stage rail, gate row, hash, diff view)
-  screens/, shell/  the screens above
+  screens/, shell/  the screens above; screens/Gated.tsx says "not available yet"
   components/ui/    vendored affectUI items: never edited here
 ```
 
@@ -113,47 +142,57 @@ localStorage when available. Focus rings are visible on everything we draw; affe
 their own. Our own motion (the pulse, row transitions) stops under `prefers-reduced-motion`; affectUI
 items handle it themselves.
 
-## Assumed read-model fields
+## Over API v0: types and mapping
 
-P0-01 is defining the read models in parallel. These local types are named after them; switch to the
-generated types from `packages/contracts` when they land. Fields the prototype relies on:
+`src/data/contract-map.ts` maps the API v0 responses onto the view types; `test/contract-map.test.ts`
+checks it against the v1beta1 examples in `examples/` and a verify-only run written in the same
+shapes (each document validated against its schema first).
 
-**InboxItem** (`model/types.ts`, derived by `deriveInbox()`): `id` (`section:runId`), `section`
-(`approvals | stale | questions | blocked`), `runId`, `title`, `template {name, version}`, `risk`,
-`state`, `stages[]`, `gates {passed, total, advisoryFindings, failing}`, `costUsd`, `agentMinutes`,
-`assigneeIds[]` (who must act; drives Mine), `artifactHash` (what A approves), `quorum {have, need,
-group}`, `escalateAt`, `expireAt`, `blocked {reason, ownerId, detail}`, `question {text, askedAt,
-askedBy}`, `interdiff {fromHash, toHash, added, removed, files, why, diff}`, `since`.
+**Switched to the generated types** (Phase 0 follow-up): `RiskTier`, `RunState` (= `RunStatus`),
+`BlockedReason`, `StageKind`, `StageSummary` (= `StageRailItem`), `GateKind` (now
+`builtin.<name>` instead of `builtin`), `Enforcement`, `GateResult` (plus the UI's live `pending`
+and `running`), `GateFinding` (findings are structured now, not strings), `EvidenceLink`,
+`FileChange` (plus an optional `diff` excerpt), `DiffStat`, `AutonomyMode`.
 
-Assumption worth checking: the prototype derives the Inbox from runs on the client. A server read
-model should produce the same rows, including one row per (run, section), so a person whose approval
-went stale sees "Changed since you approved" while the other approvers still see a normal approval.
+**UI types kept, and why**
 
-**RunSummary**: `id`, `template`, `domain`, `title`, `workItem {id, source, ref}`, `state` (all §2.4
-states), `blocked`, `risk`, `requesterId`, `startedById`, `lastPusherId`, `stages[] {id, kind, state,
-note?, attempts?}`, `gates` (counts for the current artifact version only), `costUsd`,
-`agentMinutes`, `wallMinutes`, `startedAt`, `updatedAt`, `autonomy (approve | shadow | auto)`,
-`parentRunId`, `artifactHash`, `eligibleApproverIds` (needed for bulk approve from a list without
-loading each run).
+| UI type | Contract type | Why it stays |
+|---|---|---|
+| `RunSummary` / `RunDetail` | `RunSummary`, `RunDetailResponse` | Screens key on person ids (separation of duties compares ids), epoch ms (countdowns, sorting), flat gate counts (`failing` = failed + error) and one run object that carries what the decision view needs. The detail adds view-only parts no read model has yet: trace, sandbox, plan, hypotheses, interdiff |
+| `GateEvidence` (was `EvidenceCard`) | `GateRow` inside `EvidenceCard` | The contract's EvidenceCard is the whole card; the UI's was one gate row. Renamed to say so. It flattens `state`+`result` into one `result`, keeps rows of every artifact version in one list (older ones are shown as not counting), and a waiver names an id |
+| `ArtifactRef` | `BoundArtifact` + `GitRefs` | Flattens the git block (`pr.headSha`, `base`) and adds `rebase` and `carriedFrom`, which approval binding needs |
+| `ApprovalRecord` | `ApprovalRecord` | Needs an id, an approver id and the UI's three decisions and four channels; the contract's `stale` flag becomes `carriedFrom` on the artifact |
+| `ApprovalPolicy` | `QuorumProgress` (partly) | API v0 has no policy read model; the eligible list and quorum come from `QuorumProgress` |
+| `InboxItem` | `InboxItem` | One flat row type with a `section`; the contract's seven kinds map onto six sections (`returned` joins Approvals) |
+| `Principal` | `Principal` | Needs a name and a handle; `kind` is only "user" or "agent" (bots and the system map to agent, so they can never approve) |
+| `TimelineEntry` | `FactoryEvent` | One sentence per event (`narrate()`, exhaustive over the catalog) |
+| `FanoutState`, `Candidate` | `FanoutView`, `FanoutBranchRow` | The Fanout tab and affectUI's ParallelAttempts read these; mapped, not yet used over v0 |
+| `RunEvent` | `FactoryEvent` | The reducer and subscribers take UI events; status changes and gate results keep their meaning, everything else arrives as a timeline line (subscribers refetch anyway) |
 
-**EvidenceCard**: `gate`, `kind` (§2.2 kinds), `enforcement`, `result` (§2.2 results plus `pending`
-and `running`), `summary`, `detail`, `findings[]`, `artifactHash` (results for older hashes are kept
-but don't count), `durationMs`, `flaky`, `waiver {by, reason}`.
-
-**RunDetail** (no P0-01 equivalent named yet) adds: `artifact {type, hash, patchId, pr {number,
-headSha}, base {ref, sha}, version}`, `evidence[]`, `claims[]`, `files[]`, `attempts[]`,
-`approvals[] {approverId, decision, artifactHash, patchId, at, reason, channel}`, `policy {groupLabel,
-eligible[], required, exclude[], remindAt, escalateAt, expireAt}`, `timeline[]`, `trace` (span tree),
-`fanout` (perf.optimize candidates and blackboard), `question`, `interdiff`, and type-specific
-`plan`, `hypotheses`, `sandbox`.
-
-**RunEvent** (`model/events.ts`) is the UI-side event union the SSE stream would carry:
-`run.state_changed`, `artifact.version_created`, `gate.result`, `approval.recorded`,
-`question.answered`, `fanout.candidate_updated`, `blackboard.noted`, `cost.updated`,
-`artifact.viewed`, `timeline.appended`. These are UI read-side events, not the P0-01 event catalog;
-map them when the catalog lands.
+**Mismatches found** (listed in the P1-06 report too): decisions `edit` and `respond` have no UI
+equivalent (mapped to request changes); channel `teams` maps to slack and `github_review` to
+github; attempt outcomes `changes_requested` and `error` were added to the UI's union; FileChange
+carries no diff body, so the Artifact tab shows file stats and links to the PR; `riskTier` is
+optional, so the UI's `risk` is optional too and an unclassified run gets high-risk friction;
+there is no approval-policy read model (no group label, exclusions or ladder over v0); a run's
+rebase cleanliness is only visible through `approval.carried_over` events and `stale` flags.
 
 ## Decisions taken here
+
+- **SSE resume** (P1-06): while the browser's EventSource retries by itself it sends
+  `Last-Event-ID` (the contract's way). When it gives up (readyState CLOSED), a new EventSource
+  can't set that header, so the client reconnects with exponential backoff (0.5 s to 30 s, ±20%
+  jitter) and puts the last id in the URL as `?lastEventId=`. Events are de-duplicated by each
+  node's sequence number, so a server that replays from the start still delivers nothing twice.
+  After any reconnect, subscribers refetch their snapshot in case events were missed.
+- **Approval carry-over** (P1-06, Phase 0 follow-up): an approval carries over only when the new
+  version is a rebase of the approved one that applied cleanly **and** kept the patch-id, as the
+  server's run machine checks (`packages/runs`, the `rebase` action). A matching patch-id alone no
+  longer carries it. Over the API the server's `approval.carried_over` events and `stale` flags
+  decide; the UI doesn't re-derive them.
+- **No JSON Schema validation in the browser**: Ajv and the schemas would add hundreds of kB to
+  the bundle. The client checks response shapes at the edge; the tests validate every fixture
+  payload against the schemas.
 
 - **Diff view**: a plain unified-diff view of our own plus affectUI's DiffTimeline, rather than
   porting T3 Code's diff panel (Tailwind + Base UI). Enough for the prototype; revisit in Phase 1 for
@@ -176,8 +215,8 @@ map them when the catalog lands.
 
 ## Open questions
 
-1. Should the Inbox read model be computed on the server (one row per person and section) or on the
-   client from run summaries? The prototype does the latter; the former scales to large teams.
+1. ~~Should the Inbox read model be computed on the server?~~ Over API v0 it is (`GET inbox`); the
+   fixtures still derive it from runs.
 2. Does opening the Artifact tab count as "opened the diff" for medium risk, or must every changed
    file be scrolled through? The prototype counts opening the tab or the diff dialog.
 3. Who may approve a run its requester started on someone else's behalf (`requester` vs

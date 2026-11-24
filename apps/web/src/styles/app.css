@@ -1035,3 +1035,35 @@ h3 {
     grid-column: 2;
   }
 }
+
+/* ---- P1-06: evidence card, verify-only runs, data source */
+.sf-gates__intro {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sf-gates .sf-kv {
+  grid-template-columns: 112px minmax(0, 1fr);
+}
+.sf-gates .sf-findings li::before {
+  content: none;
+}
+.sf-reproduce {
+  display: grid;
+  gap: 4px;
+}
+.sf-evidence-links {
+  list-style: none;
+  padding-left: 0;
+}
+.sf-nav__env[data-source="api"] {
+  white-space: nowrap;
+}
+.sf-kv--wide {
+  grid-template-columns: 96px minmax(0, 1fr);
+}
+.sf-gates__grid {
+  align-items: start;
+}

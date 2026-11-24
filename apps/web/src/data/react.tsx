@@ -1,6 +1,7 @@
 /**
  * React bindings for the FactoryClient: a provider and hooks that load a snapshot and reload it
- * when an event arrives (the same "event, then refetch" shape Phase 1 uses with SSE).
+ * when an event arrives ("event, then refetch", over SSE or the fixtures' timer). Reloads are
+ * coalesced: a burst of events while a load is in flight causes one more load, not one per event.
  */
 import {
   createContext,
@@ -16,15 +17,31 @@ import {
 import type { RunEvent } from "@/model/events";
 import type { LedgerOutcome } from "@/model/insights";
 import type { InboxItem, Principal, RunDetail, RunSummary } from "@/model/types";
-import type { FactoryClient, Unsubscribe } from "./client.ts";
+import type { ConnectionState, FactoryClient, Unsubscribe } from "./client.ts";
 import type { FixtureControls } from "./fixture-client.ts";
 
-type Ctx = { client: FactoryClient; controls?: FixtureControls };
+type Ctx = {
+  client: FactoryClient;
+  controls?: FixtureControls;
+  /** Set when the app fell back to demo data: why */
+  demoReason?: string;
+  /** The server's version, over the API */
+  serverVersion?: string;
+};
 
 const ClientContext = createContext<Ctx | null>(null);
 
-export function FactoryProvider({ client, controls, children }: Ctx & { children: ReactNode }) {
-  const value = useMemo(() => ({ client, controls }), [client, controls]);
+export function FactoryProvider({
+  client,
+  controls,
+  demoReason,
+  serverVersion,
+  children,
+}: Ctx & { children: ReactNode }) {
+  const value = useMemo(
+    () => ({ client, controls, demoReason, serverVersion }),
+    [client, controls, demoReason, serverVersion],
+  );
   return <ClientContext.Provider value={value}>{children}</ClientContext.Provider>;
 }
 
@@ -44,7 +61,14 @@ export function useMe(): Principal {
   return useSyncExternalStore(subscribe, client.me, client.me);
 }
 
-type Live<T> = { data: T | undefined; loading: boolean; reload: () => void; syncedAt: number };
+type Live<T> = {
+  data: T | undefined;
+  loading: boolean;
+  /** The last load failed; data, if any, is from an earlier load */
+  error: string | undefined;
+  reload: () => void;
+  syncedAt: number;
+};
 
 function useLive<T>(
   load: () => Promise<T>,
@@ -52,30 +76,67 @@ function useLive<T>(
   key: string,
 ): Live<T> {
   const [data, setData] = useState<T | undefined>(undefined);
+  const [error, setError] = useState<string | undefined>(undefined);
   const [syncedAt, setSyncedAt] = useState(0);
   const loadRef = useRef(load);
   loadRef.current = load;
   const me = useMe();
+  // One load at a time; events during a load ask for exactly one more
+  const flight = useRef({ running: false, again: false, generation: 0 });
   const reload = useCallback(() => {
-    let alive = true;
-    loadRef.current().then((v) => {
-      if (alive) {
-        setData(v);
-        setSyncedAt(Date.now());
+    const f = flight.current;
+    if (f.running) {
+      f.again = true;
+      return;
+    }
+    f.running = true;
+    const generation = f.generation;
+    const done = () => {
+      if (generation !== f.generation) return;
+      f.running = false;
+      if (f.again) {
+        f.again = false;
+        reload();
       }
-    });
-    return () => {
-      alive = false;
     };
+    loadRef.current().then(
+      (v) => {
+        if (generation === f.generation) {
+          setData(v);
+          setError(undefined);
+          setSyncedAt(Date.now());
+        }
+        done();
+      },
+      (e: unknown) => {
+        if (generation === f.generation) setError(e instanceof Error ? e.message : String(e));
+        done();
+      },
+    );
   }, []);
   // Reload when the key or the acting person changes
   // biome-ignore lint/correctness/useExhaustiveDependencies: key and me.id are the reload triggers
   useEffect(() => {
+    const f = flight.current;
+    f.generation++;
+    f.running = false;
+    f.again = false;
     setData(undefined);
-    return reload();
+    setError(undefined);
+    reload();
+    return () => {
+      f.generation++;
+    };
   }, [key, me.id, reload]);
   useEffect(() => subscribe(() => reload()), [subscribe, reload]);
-  return { data, loading: data === undefined, reload, syncedAt };
+  return { data, loading: data === undefined && error === undefined, error, reload, syncedAt };
+}
+
+/** The live stream's health: "live", "connecting", "reconnecting" or "offline". */
+export function useConnection(): ConnectionState {
+  const { client } = useFactory();
+  const subscribe = useCallback((cb: () => void) => client.subscribeConnection(cb), [client]);
+  return useSyncExternalStore(subscribe, client.connection, client.connection);
 }
 
 export function useInbox(): Live<InboxItem[]> {
