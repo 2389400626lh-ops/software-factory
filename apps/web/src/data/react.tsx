@@ -1,0 +1,135 @@
+/**
+ * React bindings for the FactoryClient: a provider and hooks that load a snapshot and reload it
+ * when an event arrives (the same "event, then refetch" shape Phase 1 uses with SSE).
+ */
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import type { RunEvent } from "@/model/events";
+import type { LedgerOutcome } from "@/model/insights";
+import type { InboxItem, Principal, RunDetail, RunSummary } from "@/model/types";
+import type { FactoryClient, Unsubscribe } from "./client.ts";
+import type { FixtureControls } from "./fixture-client.ts";
+
+type Ctx = { client: FactoryClient; controls?: FixtureControls };
+
+const ClientContext = createContext<Ctx | null>(null);
+
+export function FactoryProvider({ client, controls, children }: Ctx & { children: ReactNode }) {
+  const value = useMemo(() => ({ client, controls }), [client, controls]);
+  return <ClientContext.Provider value={value}>{children}</ClientContext.Provider>;
+}
+
+export function useFactory(): Ctx {
+  const ctx = useContext(ClientContext);
+  if (!ctx) throw new Error("useFactory outside FactoryProvider");
+  return ctx;
+}
+
+/** The signed-in person; changes when the fixture "act as" switch is used. */
+export function useMe(): Principal {
+  const { client, controls } = useFactory();
+  const subscribe = useCallback(
+    (cb: () => void) => controls?.subscribeSession(cb) ?? (() => {}),
+    [controls],
+  );
+  return useSyncExternalStore(subscribe, client.me, client.me);
+}
+
+type Live<T> = { data: T | undefined; loading: boolean; reload: () => void; syncedAt: number };
+
+function useLive<T>(
+  load: () => Promise<T>,
+  subscribe: (cb: (e: RunEvent) => void) => Unsubscribe,
+  key: string,
+): Live<T> {
+  const [data, setData] = useState<T | undefined>(undefined);
+  const [syncedAt, setSyncedAt] = useState(0);
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const me = useMe();
+  const reload = useCallback(() => {
+    let alive = true;
+    loadRef.current().then((v) => {
+      if (alive) {
+        setData(v);
+        setSyncedAt(Date.now());
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+  // Reload when the key or the acting person changes
+  // biome-ignore lint/correctness/useExhaustiveDependencies: key and me.id are the reload triggers
+  useEffect(() => {
+    setData(undefined);
+    return reload();
+  }, [key, me.id, reload]);
+  useEffect(() => subscribe(() => reload()), [subscribe, reload]);
+  return { data, loading: data === undefined, reload, syncedAt };
+}
+
+export function useInbox(): Live<InboxItem[]> {
+  const { client } = useFactory();
+  const sub = useCallback((cb: (e: RunEvent) => void) => client.subscribe(cb), [client]);
+  return useLive(() => client.listInbox(), sub, "inbox");
+}
+
+export function useRuns(): Live<RunSummary[]> {
+  const { client } = useFactory();
+  const sub = useCallback((cb: (e: RunEvent) => void) => client.subscribe(cb), [client]);
+  return useLive(() => client.listRuns(), sub, "runs");
+}
+
+export function useRun(id: string): Live<RunDetail | null> {
+  const { client } = useFactory();
+  const sub = useCallback((cb: (e: RunEvent) => void) => client.subscribeRun(id, cb), [client, id]);
+  return useLive(() => client.getRun(id), sub, `run:${id}`);
+}
+
+export function useDiffViewed(id: string): Live<string[]> {
+  const { client } = useFactory();
+  const sub = useCallback((cb: (e: RunEvent) => void) => client.subscribeRun(id, cb), [client, id]);
+  return useLive(() => client.diffViewed(id), sub, `viewed:${id}`);
+}
+
+export function useLedger(): Live<LedgerOutcome[]> {
+  const { client } = useFactory();
+  const sub = useCallback(() => () => {}, []);
+  return useLive(() => client.listLedger(), sub, "ledger");
+}
+
+/** People by id, loaded once. */
+export function usePeople(): Map<string, Principal> {
+  const { client } = useFactory();
+  const [people, setPeople] = useState<Map<string, Principal>>(new Map());
+  useEffect(() => {
+    let alive = true;
+    client.listPeople().then((list) => {
+      if (alive) setPeople(new Map(list.map((p) => [p.id, p])));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [client]);
+  return people;
+}
+
+/** A clock that ticks every `ms`, for "synced 2s ago" and countdowns. */
+export function useNow(ms = 1000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), ms);
+    return () => clearInterval(t);
+  }, [ms]);
+  return now;
+}

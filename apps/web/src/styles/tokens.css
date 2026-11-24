@@ -1,0 +1,135 @@
+/*
+ * Design tokens for the factory UI: the one place our semantic states get their colors.
+ *
+ * Every value points at an affectUI token (--aui-*) and falls back to the value affectUI's own
+ * components use when the token isn't set, so the app and the vendored components agree in both
+ * themes, and an affectUI theme override recolors both at once.
+ *
+ *   state     affectUI color   badge tone   used for
+ *   pass      success          success      gate passed, run succeeded
+ *   fail      danger           danger       mandatory gate failed, run failed or rejected
+ *   waiting   warning          warning      a person is needed: approval, question, advisory finding
+ *   blocked   danger (soft)    danger       run blocked; dashed edge tells it apart from fail
+ *   stale     purple           purple       an approval no longer matches the artifact
+ *   running   info             info         queued, running, verifying, applying
+ *   neutral   neutral          neutral      skipped, canceled, no-op
+ *
+ * Dark mode follows data-theme="dark" on <html>, the same switch the affectUI components read.
+ */
+
+:root {
+  color-scheme: light;
+
+  --sf-font: var(
+    --aui-font,
+    "Inter",
+    "InterVariable",
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    sans-serif
+  );
+  --sf-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+
+  --sf-surface: var(--aui-surface, #ffffff);
+  --sf-tray: var(--aui-subtle, #f5f5f5);
+  --sf-sunken: #fafafa;
+  --sf-ink: var(--aui-ink, #171717);
+  --sf-muted: var(--aui-muted, #6b6b6b);
+  --sf-border: var(--aui-border, #ececec);
+  --sf-border-strong: var(--aui-border-strong, #d4d4d8);
+  --sf-accent: var(--aui-blue, #0190fe);
+  --sf-focus: var(--aui-focus, rgba(0, 96, 226, 0.7));
+  --sf-radius: var(--aui-radius, 10px);
+  --sf-radius-sm: var(--aui-radius-sm, 7px);
+  --sf-radius-lg: var(--aui-radius-lg, 16px);
+  --sf-shadow: 0 0 0 1px var(--sf-border), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --sf-ease: var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1));
+
+  --sf-pass-fg: var(--aui-success, #1e8a4f);
+  --sf-pass-bg: var(--aui-success-soft, #e6f6ed);
+  --sf-fail-fg: var(--aui-danger, #c4320a);
+  --sf-fail-bg: var(--aui-danger-soft, #fdecea);
+  --sf-waiting-fg: var(--aui-warning, #b25e00);
+  --sf-waiting-bg: var(--aui-warning-soft, #fff1e0);
+  --sf-blocked-fg: var(--aui-danger, #c4320a);
+  --sf-blocked-bg: var(--aui-danger-soft, #fdecea);
+  --sf-stale-fg: #8a35d6;
+  --sf-stale-bg: #f4ebfd;
+  --sf-running-fg: var(--aui-info, #2456d6);
+  --sf-running-bg: var(--aui-info-soft, #eaf1ff);
+  --sf-neutral-fg: #616161;
+  --sf-neutral-bg: var(--aui-subtle, #f0f0f0);
+
+  --sf-diff-add-bg: #e6f6ed;
+  --sf-diff-del-bg: #fdecea;
+  --sf-selected-bg: color-mix(in srgb, var(--sf-accent) 8%, transparent);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --sf-surface: var(--aui-surface, #19191b);
+  --sf-tray: var(--aui-subtle, #111113);
+  --sf-sunken: #141416;
+  --sf-ink: var(--aui-ink, #ededed);
+  --sf-muted: var(--aui-muted, #a1a1a6);
+  --sf-border: var(--aui-border, #2a2a2e);
+  --sf-border-strong: var(--aui-border-strong, #3a3a40);
+  --sf-accent: var(--aui-blue, #4fb0fe);
+  --sf-focus: var(--aui-focus, rgba(77, 141, 255, 0.8));
+  --sf-shadow: 0 0 0 1px var(--sf-border), 0 1px 2px rgba(0, 0, 0, 0.3);
+
+  --sf-pass-fg: var(--aui-success, #5fc88a);
+  --sf-pass-bg: var(--aui-success-soft, #123020);
+  --sf-fail-fg: var(--aui-danger, #ff8a7a);
+  --sf-fail-bg: var(--aui-danger-soft, #3b1c14);
+  --sf-waiting-fg: var(--aui-warning, #ffb35c);
+  --sf-waiting-bg: var(--aui-warning-soft, #3a2610);
+  --sf-blocked-fg: var(--aui-danger, #ff8a7a);
+  --sf-blocked-bg: var(--aui-danger-soft, #3b1c14);
+  --sf-stale-fg: #c9a2f5;
+  --sf-stale-bg: #2a1c3d;
+  --sf-running-fg: var(--aui-info, #8ab4ff);
+  --sf-running-bg: var(--aui-info-soft, #16243f);
+  --sf-neutral-fg: #a1a1a6;
+  --sf-neutral-bg: var(--aui-subtle, #26262a);
+
+  --sf-diff-add-bg: #123020;
+  --sf-diff-del-bg: #3b1c14;
+}
+
+/* Text and dot colors for a semantic state: class="sf-s" data-s="pass" */
+.sf-s[data-s="pass"] {
+  --s-fg: var(--sf-pass-fg);
+  --s-bg: var(--sf-pass-bg);
+}
+.sf-s[data-s="fail"] {
+  --s-fg: var(--sf-fail-fg);
+  --s-bg: var(--sf-fail-bg);
+}
+.sf-s[data-s="waiting"] {
+  --s-fg: var(--sf-waiting-fg);
+  --s-bg: var(--sf-waiting-bg);
+}
+.sf-s[data-s="blocked"] {
+  --s-fg: var(--sf-blocked-fg);
+  --s-bg: var(--sf-blocked-bg);
+}
+.sf-s[data-s="stale"] {
+  --s-fg: var(--sf-stale-fg);
+  --s-bg: var(--sf-stale-bg);
+}
+.sf-s[data-s="running"] {
+  --s-fg: var(--sf-running-fg);
+  --s-bg: var(--sf-running-bg);
+}
+.sf-s[data-s="neutral"] {
+  --s-fg: var(--sf-neutral-fg);
+  --s-bg: var(--sf-neutral-bg);
+}
+.sf-s {
+  color: var(--s-fg);
+}
