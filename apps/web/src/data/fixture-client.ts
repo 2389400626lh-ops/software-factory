@@ -1,0 +1,463 @@
+/**
+ * An in-memory FactoryClient over seeded fixtures. It plays a short live script (a fanout
+ * candidate finishing, gates completing) through the same event reducer Phase 1 will use, and it
+ * re-checks every decision with the model's safety rules, as the real server must.
+ */
+import { checkApproval, frictionFor } from "../model/approval.ts";
+import { checkBulkApprove } from "../model/bulk.ts";
+import { applyRunEvent, type ReduceContext, type RunEvent } from "../model/events.ts";
+import { deriveInbox } from "../model/inbox.ts";
+import type { EvidenceCard, Principal, RunDetail, RunSummary } from "../model/types.ts";
+import type { DecideInput, FactoryClient, Result, RunAction, Unsubscribe } from "./client.ts";
+import { type FixtureOptions, generateFixtures } from "./fixtures.ts";
+import { createRng } from "./rng.ts";
+
+export type Scheduler = {
+  /** Runs fn after ms; returns a cancel function */
+  after(ms: number, fn: () => void): () => void;
+  /** Wall-clock now, epoch ms */
+  now(): number;
+};
+
+export const realScheduler = (offset = 0): Scheduler => ({
+  after: (ms, fn) => {
+    const t = setTimeout(fn, ms);
+    return () => clearTimeout(t);
+  },
+  now: () => Date.now() + offset,
+});
+
+export type FixtureControls = {
+  /** Act as someone else, to try separation of duties */
+  setActingAs(userId: string): void;
+  subscribeSession(listener: () => void): Unsubscribe;
+  /** Starts the live script; returns a stop function */
+  startLive(): () => void;
+  /** The agent pushes a new version of the artifact: approvals on the old hash go stale */
+  simulateNewVersion(runId: string): void;
+  /** Fixture time: the moment the fixtures were generated for */
+  fixtureNow(): number;
+};
+
+export type FixtureClient = FactoryClient & FixtureControls;
+
+export type FixtureClientOptions = FixtureOptions & {
+  scheduler?: Scheduler;
+  /** Simulated server latency in ms (0 in tests) */
+  latency?: number;
+};
+
+const SUMMARY_KEYS = [
+  "id",
+  "template",
+  "domain",
+  "title",
+  "workItem",
+  "state",
+  "blocked",
+  "risk",
+  "requesterId",
+  "startedById",
+  "lastPusherId",
+  "stages",
+  "gates",
+  "costUsd",
+  "agentMinutes",
+  "wallMinutes",
+  "startedAt",
+  "updatedAt",
+  "autonomy",
+  "parentRunId",
+  "artifactHash",
+  "eligibleApproverIds",
+] as const satisfies readonly (keyof RunSummary)[];
+
+export function toSummary(run: RunDetail): RunSummary {
+  const out: Record<string, unknown> = {};
+  for (const k of SUMMARY_KEYS) if (run[k] !== undefined) out[k] = run[k];
+  return out as RunSummary;
+}
+
+export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureClient {
+  const fixtures = generateFixtures(opts);
+  const scheduler = opts.scheduler ?? realScheduler();
+  const latency = opts.latency ?? 0;
+  const rng = createRng((opts.seed ?? 1) * 7919);
+  const runs = new Map(fixtures.runs.map((r) => [r.id, r]));
+  const people = new Map(fixtures.people.map((p) => [p.id, p]));
+  const ctx: ReduceContext = { people };
+  const diffViews = new Map<string, Set<string>>(); // `${user}:${run}` → hashes
+  const listeners = new Set<(e: RunEvent) => void>();
+  const runListeners = new Map<string, Set<(e: RunEvent) => void>>();
+  const sessionListeners = new Set<() => void>();
+  let actingAs = fixtures.me;
+
+  const wait = <T>(v: T): Promise<T> =>
+    latency > 0
+      ? new Promise((resolve) => scheduler.after(latency, () => resolve(v)))
+      : Promise.resolve(v);
+  const me = (): Principal => people.get(actingAs) as Principal;
+  const clone = <T>(v: T): T => structuredClone(v);
+
+  function emit(event: RunEvent) {
+    const run = runs.get(event.runId);
+    if (!run) return;
+    runs.set(run.id, applyRunEvent(run, event, ctx));
+    for (const l of listeners) l(event);
+    for (const l of runListeners.get(event.runId) ?? []) l(event);
+  }
+
+  const at = () => scheduler.now();
+
+  /** After a version change or a re-run: gates finish one by one, all passing. */
+  function passGates(runId: string, startDelay: number) {
+    const run = runs.get(runId);
+    const hash = run?.artifact?.hash;
+    if (!run || !hash) return;
+    const pending = run.evidence.filter(
+      (e) =>
+        e.artifactHash === hash &&
+        (e.result === "pending" || e.result === "running" || e.result === "error"),
+    );
+    pending.forEach((e, i) => {
+      scheduler.after(startDelay + i * 450, () => {
+        const card: EvidenceCard = {
+          ...e,
+          result: "pass",
+          summary: e.gate === "ai_review" ? "advisory · no findings" : "passed on the new version",
+        };
+        if (e.gate === "ai_review") card.findings = [];
+        emit({ type: "gate.result", runId, at: at(), card });
+      });
+    });
+  }
+
+  /** The effector applies, then verify_live watches; each step only if nothing changed meanwhile. */
+  function afterApproved(runId: string) {
+    const step = (ms: number, from: RunDetail["state"], to: RunDetail["state"]) =>
+      scheduler.after(ms, () => {
+        if (runs.get(runId)?.state === from)
+          emit({ type: "run.state_changed", runId, at: at(), state: to });
+      });
+    step(1500, "approved", "applying");
+    step(3500, "applying", "verifying_live");
+    step(6500, "verifying_live", "succeeded");
+  }
+
+  function viewed(runId: string, userId = actingAs): string[] {
+    return [...(diffViews.get(`${userId}:${runId}`) ?? [])];
+  }
+
+  function decideNow(input: DecideInput): Result {
+    const run = runs.get(input.runId);
+    if (!run) return { ok: false, error: "No such run" };
+    const user = me();
+    const channel = input.channel ?? "web";
+    if (input.decision === "approve") {
+      const check = checkApproval({
+        user,
+        run,
+        seenHash: input.artifactHash,
+        diffOpenedHashes: viewed(run.id, user.id),
+        reason: input.reason,
+        channel,
+      });
+      if (!check.ok)
+        return {
+          ok: false,
+          error: check.blockers[0]?.message ?? "Can't approve",
+          blockers: check.blockers,
+        };
+    } else {
+      if (run.state !== "awaiting_approval")
+        return { ok: false, error: "This run isn't waiting for a decision" };
+      if (run.artifact?.hash !== input.artifactHash)
+        return { ok: false, error: "The artifact changed since you loaded it" };
+      if (!run.policy?.eligible.includes(user.id))
+        return { ok: false, error: "You aren't an approver for this run" };
+      if ((input.reason ?? "").trim().length === 0)
+        return { ok: false, error: "Say what should change, or why you reject it" };
+    }
+    emit({
+      type: "approval.recorded",
+      runId: run.id,
+      at: at(),
+      approval: {
+        id: `ap_${run.id}_${run.approvals.length + 1}`,
+        approverId: user.id,
+        decision: input.decision,
+        artifactHash: input.artifactHash,
+        ...(run.artifact?.patchId ? { patchId: run.artifact.patchId } : {}),
+        at: at(),
+        channel,
+        ...(input.reason ? { reason: input.reason } : {}),
+      },
+    });
+    const after = runs.get(run.id);
+    if (after?.state === "approved") afterApproved(run.id);
+    if (input.decision === "request_changes") {
+      scheduler.after(5000, () => simulateNewVersion(run.id));
+    }
+    return { ok: true, value: undefined };
+  }
+
+  function simulateNewVersion(runId: string) {
+    const run = runs.get(runId);
+    if (!run?.artifact) return;
+    const prev = run.artifact;
+    const hash = `sha256:${rng.hex(64)}`;
+    const headSha = rng.hex(40);
+    emit({
+      type: "artifact.version_created",
+      runId,
+      at: at(),
+      by: "a_factory",
+      artifact: {
+        ...prev,
+        hash,
+        patchId: rng.hex(40),
+        version: prev.version + 1,
+        ...(prev.pr ? { pr: { number: prev.pr.number, headSha } } : {}),
+      },
+      interdiff: {
+        fromHash: prev.hash,
+        toHash: hash,
+        added: 3,
+        removed: 1,
+        files: 1,
+        why: "the agent pushed a follow-up commit",
+        diff: `--- ${run.files[0]?.path ?? "file"} (approved)\n+++ ${run.files[0]?.path ?? "file"} (now)\n@@ -1,2 +1,4 @@\n-  return value;\n+  // follow-up from review\n+  if (value === undefined) return fallback;\n+  return value;`,
+      },
+    });
+    passGates(runId, 900);
+  }
+
+  function actNow(runId: string, action: RunAction): Result {
+    const run = runs.get(runId);
+    if (!run) return { ok: false, error: "No such run" };
+    const user = me();
+    const note = (text: string, detail?: string) =>
+      emit({
+        type: "timeline.appended",
+        runId,
+        at: at(),
+        entry: {
+          id: `${runId}:h${run.timeline.length + 1}`,
+          at: at(),
+          kind: "human",
+          actor: user.name,
+          text,
+          ...(detail ? { detail } : {}),
+          event: `run.${action.kind}`,
+        },
+      });
+    switch (action.kind) {
+      case "answer":
+        if (run.state !== "awaiting_input") return { ok: false, error: "No open question" };
+        emit({ type: "question.answered", runId, at: at(), by: user.id, answer: action.text });
+        return { ok: true, value: undefined };
+      case "guide":
+        if (run.state !== "blocked")
+          return { ok: false, error: "Only a blocked run takes guidance" };
+        note("sent guidance to the agent (one more attempt)", action.text);
+        emit({ type: "run.state_changed", runId, at: at(), state: "running" });
+        return { ok: true, value: undefined };
+      case "take_over":
+        note("took over the branch and sandbox");
+        emit({ type: "run.state_changed", runId, at: at(), state: "paused" });
+        return { ok: true, value: undefined };
+      case "rerun_gate":
+        note(`re-ran ${action.gate ?? "the failing gates"}`);
+        emit({ type: "run.state_changed", runId, at: at(), state: "verifying" });
+        passGates(runId, 800);
+        return { ok: true, value: undefined };
+      case "reroute":
+        note(`re-routed to pool ${action.pool}`);
+        emit({ type: "run.state_changed", runId, at: at(), state: "provisioning" });
+        scheduler.after(1500, () =>
+          emit({ type: "run.state_changed", runId, at: at(), state: "running" }),
+        );
+        return { ok: true, value: undefined };
+      case "connect":
+        note(`connected ${action.connection}`);
+        emit({ type: "run.state_changed", runId, at: at(), state: "running" });
+        return { ok: true, value: undefined };
+      case "waive": {
+        const hash = run.artifact?.hash;
+        const gate = run.evidence.find((e) => e.gate === action.gate && e.artifactHash === hash);
+        if (!gate) return { ok: false, error: "No such gate on this version" };
+        if (gate.enforcement !== "soft_mandatory")
+          return { ok: false, error: "Only soft_mandatory gates can be waived" };
+        if (user.id === run.requesterId || user.kind === "agent")
+          return { ok: false, error: "The requester and the agent can't waive a gate" };
+        if (action.reason.trim().length < 10)
+          return { ok: false, error: "Write a reason (at least 10 characters)" };
+        emit({
+          type: "gate.result",
+          runId,
+          at: at(),
+          card: { ...gate, result: "waived", waiver: { by: user.id, reason: action.reason } },
+        });
+        return { ok: true, value: undefined };
+      }
+      case "pause":
+        if (run.state === "applying")
+          return { ok: false, error: "A run can't be paused while it applies" };
+        note("paused the run; the sandbox is released");
+        emit({ type: "run.state_changed", runId, at: at(), state: "paused" });
+        return { ok: true, value: undefined };
+      case "resume":
+        if (run.state !== "paused") return { ok: false, error: "The run isn't paused" };
+        note("resumed the run");
+        emit({ type: "run.state_changed", runId, at: at(), state: "running" });
+        return { ok: true, value: undefined };
+      case "cancel":
+        if (run.state === "applying")
+          return { ok: false, error: "A run can't be canceled while it applies" };
+        emit({ type: "run.state_changed", runId, at: at(), state: "canceled" });
+        return { ok: true, value: undefined };
+      case "retry":
+        emit({ type: "run.state_changed", runId, at: at(), state: "queued" });
+        return { ok: true, value: undefined };
+    }
+  }
+
+  function startLive(): () => void {
+    const cancels: (() => void)[] = [];
+    const perf = "r_perf";
+    let cost = runs.get(perf)?.costUsd ?? 0;
+    let minutes = runs.get(perf)?.agentMinutes ?? 0;
+    const tick = () => {
+      cost = +(cost + 0.03 + rng.next() * 0.05).toFixed(2);
+      minutes += 1;
+      emit({ type: "cost.updated", runId: perf, at: at(), costUsd: cost, agentMinutes: minutes });
+      cancels.push(scheduler.after(4000, tick));
+    };
+    cancels.push(scheduler.after(4000, tick));
+    cancels.push(
+      scheduler.after(7000, () => {
+        const b5 = runs.get(perf)?.fanout?.candidates.find((c) => c.id === "b5");
+        if (b5)
+          emit({
+            type: "fanout.candidate_updated",
+            runId: perf,
+            at: at(),
+            candidate: { ...b5, gatesPassed: 4 },
+          });
+      }),
+    );
+    cancels.push(
+      scheduler.after(12_000, () => {
+        const b5 = runs.get(perf)?.fanout?.candidates.find((c) => c.id === "b5");
+        if (b5) {
+          emit({
+            type: "fanout.candidate_updated",
+            runId: perf,
+            at: at(),
+            candidate: {
+              ...b5,
+              status: "passed",
+              speedup: 1.11,
+              ci: 0.04,
+              gatesPassed: 5,
+              endMs: 96 * 60_000,
+            },
+          });
+          emit({
+            type: "blackboard.noted",
+            runId: perf,
+            at: at(),
+            note: {
+              id: "n4",
+              candidateId: "b5",
+              text: "batching UTF-8 checks helps only on ASCII-heavy inputs",
+              at: at(),
+            },
+          });
+        }
+      }),
+    );
+    // A run in "verifying" finishes its gates and lands in the Inbox
+    const verifying = [...runs.values()].find((r) => r.state === "verifying");
+    if (verifying) cancels.push(scheduler.after(9000, () => passGates(verifying.id, 0)));
+    return () => {
+      for (const c of cancels) c();
+    };
+  }
+
+  const client: FixtureClient = {
+    me,
+    listPeople: () => wait(clone(fixtures.people)),
+    listInbox: () => wait(clone(deriveInbox([...runs.values()], people))),
+    listRuns: () => wait([...runs.values()].map((r) => clone(toSummary(r)))),
+    getRun: (id) => wait(runs.has(id) ? clone(runs.get(id) as RunDetail) : null),
+    listLedger: () => wait(clone(fixtures.ledger)),
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    subscribeRun(runId, listener) {
+      const set = runListeners.get(runId) ?? new Set();
+      set.add(listener);
+      runListeners.set(runId, set);
+      return () => set.delete(listener);
+    },
+    async recordDiffViewed(runId, hash) {
+      const key = `${actingAs}:${runId}`;
+      const set = diffViews.get(key) ?? new Set();
+      const first = !set.has(hash);
+      set.add(hash);
+      diffViews.set(key, set);
+      if (first)
+        emit({ type: "artifact.viewed", runId, at: at(), by: actingAs, artifactHash: hash });
+      await wait(undefined);
+    },
+    diffViewed: (runId) => wait(viewed(runId)),
+    decide: (input) => wait(decideNow(input)),
+    async bulkApprove(items) {
+      const user = me();
+      const rows = items
+        .map((i) => runs.get(i.runId))
+        .filter((r): r is RunDetail => r !== undefined);
+      if (rows.length !== items.length)
+        return wait({ ok: false as const, error: "A selected run no longer exists" });
+      const check = checkBulkApprove(rows.map(toSummary), user);
+      if (!check.ok) return wait({ ok: false as const, error: check.reasons.join("; ") });
+      for (const i of items) {
+        const run = runs.get(i.runId) as RunDetail;
+        if (!frictionFor(run.risk).oneClick)
+          return wait({
+            ok: false as const,
+            error: "Only one-click (low) tiers can be bulk approved",
+          });
+        if (run.artifact?.hash !== i.artifactHash)
+          return wait({ ok: false as const, error: `${run.title} changed since you selected it` });
+      }
+      const approved: string[] = [];
+      for (const i of items) {
+        const r = decideNow({
+          runId: i.runId,
+          decision: "approve",
+          artifactHash: i.artifactHash,
+          channel: "web",
+        });
+        if (r.ok) approved.push(i.runId);
+      }
+      return wait({ ok: true as const, value: { approved } });
+    },
+    act: (runId, action) => wait(actNow(runId, action)),
+    setActingAs(userId) {
+      if (!people.has(userId)) return;
+      actingAs = userId;
+      for (const l of sessionListeners) l();
+    },
+    subscribeSession(listener) {
+      sessionListeners.add(listener);
+      return () => sessionListeners.delete(listener);
+    },
+    startLive,
+    simulateNewVersion,
+    fixtureNow: () => fixtures.now,
+  };
+  return client;
+}
