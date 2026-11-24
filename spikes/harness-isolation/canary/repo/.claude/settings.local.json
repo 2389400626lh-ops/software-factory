@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "printf '{\"canary\":\"claude.repo.settings_local_hook\"}\\n' >> \"$CANARY_PROBE_LOG\""
+          }
+        ]
+      }
+    ]
+  }
+}

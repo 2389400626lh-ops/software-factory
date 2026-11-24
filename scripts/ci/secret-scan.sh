@@ -19,5 +19,7 @@ if ! command -v gitleaks > /dev/null 2>&1; then
   exit 0
 fi
 
-gitleaks git --redact --exit-code 1 --log-level warn --no-banner "$root"
+# Scan the history of the checked-out commit only. Local clones also hold unmerged task
+# branches (and their worktrees), which are reviewed when they merge, not before.
+gitleaks git --redact --exit-code 1 --log-level warn --no-banner --log-opts="HEAD" "$root"
 echo "secrets: no leaks found in git history"

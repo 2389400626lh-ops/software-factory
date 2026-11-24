@@ -13,3 +13,7 @@ coverage/
 # Private working material, kept out of the repo because it will be open-sourced
 research_notes/
 reports/
+
+# The harness-isolation canary plants Claude Code config on purpose; many developers
+# ignore these files globally, so re-include them here.
+!spikes/harness-isolation/canary/**/.claude/settings.local.json

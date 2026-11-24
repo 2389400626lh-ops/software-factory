@@ -27,7 +27,7 @@ function toRequest(req: IncomingMessage, origin: string): Request {
   const ac = new AbortController();
   abortOnClientDrop(req, ac);
   init.signal = ac.signal;
-  return new Request(new URL(req.url ?? "/", origin), init);
+  return new Request(new URL(req.url ?? "/", origin).href, init);
 }
 
 function abortOnClientDrop(req: IncomingMessage, ac: AbortController): void {
