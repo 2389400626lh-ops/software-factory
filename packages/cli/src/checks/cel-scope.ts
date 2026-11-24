@@ -445,13 +445,7 @@ export function scopeAt(
       // TaskProfile `match`, and templates anywhere else: the work item only.
       built = { shapes: { work: work() }, hints: new Map() };
   }
-  const { variables, open } = toVariables(built.shapes);
-  for (const p of open) {
-    const field = p.replace(/\[\]$/, "").split(".").pop() ?? p;
-    built.hints.set(
-      field,
-      `${p} has an open type in its schema, and the CEL engine has no \`dyn\` yet, so it can't be read`,
-    );
-  }
+  // Open schema fields are declared `dyn` (P1-09): readable, and type-checked at evaluation time.
+  const { variables } = toVariables(built.shapes);
   return { variables, hints: built.hints };
 }

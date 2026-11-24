@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { assertPublicOnly, exportPrivateJwk, secret } from "../src/index.ts";
-import { BOT, createWorld, payloadOf, READ_ONLY, TRACKER, UPSTREAM_AS, WIKI } from "./support.ts";
+import {
+  BOT,
+  createWorld,
+  holdFirstRefresh,
+  payloadOf,
+  READ_ONLY,
+  TRACKER,
+  UPSTREAM_AS,
+  WIKI,
+} from "./support.ts";
 
 const TRACKER_GRANT = { issuer: UPSTREAM_AS, subject: BOT, resource: TRACKER };
 
@@ -152,11 +161,13 @@ describe("upstream failures fail closed", () => {
   });
 
   it("does not hand out a token when the run ends while the refresh is in flight", async () => {
-    const world = await createWorld({ refreshDelayMs: 30 });
+    const hold = holdFirstRefresh();
+    const world = await createWorld({ refreshGate: hold.gate });
     const run = await world.startRun();
     const pending = world.exchange(run.token);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await hold.entered;
     await world.broker.endRun(run.claims.run_id);
+    hold.release();
     const result = await pending;
     expect(result.status).toBe(400);
     expect(result.body.access_token).toBeUndefined();
