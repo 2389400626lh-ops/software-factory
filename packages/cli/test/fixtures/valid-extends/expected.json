@@ -19,8 +19,8 @@
   },
   "seams": {
     "schemas": {
-      "name": "stub",
-      "stub": true
+      "name": "contracts v1beta1",
+      "stub": false
     },
     "cel": {
       "name": "cel-go Wasm",

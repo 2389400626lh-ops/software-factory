@@ -5,8 +5,16 @@ metadata: { name: devops.plan-apply, domain: devops, version: 3 }
 spec:
   defaults: { permissions: read_only, limits: { max_cost_usd: 10, max_minutes: 30 } }
 
+  # Expressions below read the plan's fields, so the artifact declares them.
   artifacts:
-    plan: { type: iac/plan }
+    plan:
+      type: iac/plan
+      schema:
+        type: object
+        properties:
+          resources_deleted: { type: integer }
+          touches_iam: { type: boolean }
+          json_path: { type: string, description: "The plan as JSON, for policy tools." }
 
   risk:
     classify:

@@ -1,8 +1,12 @@
+import { isRecordKind, KINDS, type Kind, RECORD_KINDS } from "./seams.ts";
+
 export type Parsed =
-  | { command: "validate"; dir: string | undefined; json: boolean }
+  | { command: "validate"; dir: string | undefined; json: boolean; kind: Kind | undefined }
   | { command: "help" }
   | { command: "version" }
   | { command: "error"; message: string };
+
+const ALL_KINDS: readonly string[] = [...KINDS, ...RECORD_KINDS];
 
 export function parseArgs(argv: readonly string[]): Parsed {
   const args = [...argv];
@@ -18,27 +22,42 @@ export function parseArgs(argv: readonly string[]): Parsed {
   }
   let json = false;
   let dir: string | undefined;
-  for (const a of args) {
+  let kind: Kind | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i] as string;
     if (a === "--json") json = true;
     else if (a === "-h" || a === "--help") return { command: "help" };
-    else if (a.startsWith("-")) return { command: "error", message: `unknown option: ${a}` };
+    else if (a === "--kind" || a.startsWith("--kind=")) {
+      const value = a === "--kind" ? args[++i] : a.slice("--kind=".length);
+      if (value === undefined || !ALL_KINDS.includes(value)) {
+        return {
+          command: "error",
+          message: `--kind needs one of: ${ALL_KINDS.join(", ")}`,
+        };
+      }
+      kind = (KINDS.find((k) => k === value) ?? (isRecordKind(value) ? value : undefined)) as Kind;
+    } else if (a.startsWith("-")) return { command: "error", message: `unknown option: ${a}` };
     else if (dir !== undefined) return { command: "error", message: `unexpected argument: ${a}` };
     else dir = a;
   }
-  return { command: "validate", dir, json };
+  return { command: "validate", dir, json, kind };
 }
 
 export const USAGE = `factory: the software factory CLI
 
 Usage:
   factory validate [dir] [--json]
+  factory validate <file.yaml> [--kind <Kind>] [--json]
 
 validate  Check .factory/ offline: schemas, references, extends chains and CEL expressions.
           dir is a project directory or a .factory directory; without it, the nearest
           .factory at or above the current directory is used.
+          Given one YAML file, check just that file. Its kind comes from --kind or its
+          \`kind:\` field; runtime records (Event, InboxItem, ...) have none, so they need --kind.
 
 Options:
   --json         Print the report as JSON.
+  --kind <Kind>  The schema for a single file: ${ALL_KINDS.join(", ")}.
   -h, --help     Show this help.
   -v, --version  Show the version.
 

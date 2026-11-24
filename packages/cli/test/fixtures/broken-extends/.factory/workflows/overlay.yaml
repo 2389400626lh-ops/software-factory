@@ -7,5 +7,5 @@ spec:
     visual: { name: chromatic }
   stages:
     - { id: implement, gates: { add: [tests, visual], remove: [lint] } }
-    - { id: extra }
-    - { id: more, kind: agent, gates: [missing] }
+    - { id: extra, when: "risk.tier == 'high'" }
+    - { id: more, kind: agent, outputs: [change], gates: [missing] }

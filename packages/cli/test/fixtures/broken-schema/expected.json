@@ -8,7 +8,7 @@
     ".factory/gates/no-kind.yaml",
     ".factory/gates/no-metadata.yaml",
     ".factory/gates/wrong-dir.yaml",
-    ".factory/gates/wrong-version.yaml",
+    ".factory/gates/wrong_version.yaml",
     ".factory/profiles/unknown-kind.yaml",
     ".factory/workflows/bad-stages.yaml",
     ".factory/workflows/list-doc.yaml"
@@ -57,7 +57,11 @@
       "file": ".factory/gates/no-metadata.yaml",
       "line": 1,
       "column": 1,
-      "pointer": ""
+      "pointer": "",
+      "keyword": "required",
+      "params": {
+        "missingProperty": "metadata"
+      }
     },
     {
       "severity": "error",
@@ -71,16 +75,20 @@
     {
       "severity": "error",
       "code": "schema",
-      "message": "must be \"factory/v1beta1\"",
-      "file": ".factory/gates/wrong-version.yaml",
+      "message": "must be \"factory/v1beta1\", not \"factory/v2\"",
+      "file": ".factory/gates/wrong_version.yaml",
       "line": 1,
       "column": 13,
-      "pointer": "/apiVersion"
+      "pointer": "/apiVersion",
+      "keyword": "const",
+      "params": {
+        "allowedValue": "factory/v1beta1"
+      }
     },
     {
       "severity": "warning",
       "code": "unrecognized-file",
-      "message": "YAML file is not in a directory `factory validate` reads (workflows, gates, approvals, profiles, runners), so it was skipped",
+      "message": "YAML file is not in a directory `factory validate` reads (workflows, gates, approvals, profiles, runners, pools), so it was skipped",
       "file": ".factory/notes/ignored.yaml",
       "line": null,
       "column": null
@@ -88,7 +96,7 @@
     {
       "severity": "error",
       "code": "unknown-kind",
-      "message": "unknown kind \"Profile\"; expected one of: Factory, WorkflowTemplate, Gate, ApprovalPolicy, TaskProfile, Runner",
+      "message": "unknown kind \"Profile\"; expected one of: Factory, WorkflowTemplate, Gate, ApprovalPolicy, TaskProfile, Runner, Pool",
       "file": ".factory/profiles/unknown-kind.yaml",
       "line": 2,
       "column": 7,
@@ -97,29 +105,51 @@
     {
       "severity": "error",
       "code": "schema",
-      "message": "must be one of: agent, gate, approval, effect, verify_live, spawn, wait, fanout, loop",
+      "message": "must be one of \"agent\", \"gate\", \"approval\", \"effect\", \"verify_live\", \"spawn\", \"wait\", \"fanout\", \"loop\", not \"teleport\"",
       "file": ".factory/workflows/bad-stages.yaml",
       "line": 6,
       "column": 24,
-      "pointer": "/spec/stages/0/kind"
+      "pointer": "/spec/stages/0/kind",
+      "keyword": "enum",
+      "params": {
+        "allowedValues": [
+          "agent",
+          "gate",
+          "approval",
+          "effect",
+          "verify_live",
+          "spawn",
+          "wait",
+          "fanout",
+          "loop"
+        ]
+      }
     },
     {
       "severity": "error",
       "code": "schema",
-      "message": "\"id\" must be a non-empty string",
+      "message": "missing required property \"id\"",
       "file": ".factory/workflows/bad-stages.yaml",
       "line": 7,
       "column": 7,
-      "pointer": "/spec/stages/1"
+      "pointer": "/spec/stages/1",
+      "keyword": "required",
+      "params": {
+        "missingProperty": "id"
+      }
     },
     {
       "severity": "error",
       "code": "schema",
-      "message": "must be a mapping",
+      "message": "must be a mapping, not a string",
       "file": ".factory/workflows/bad-stages.yaml",
       "line": 8,
       "column": 7,
-      "pointer": "/spec/stages/2"
+      "pointer": "/spec/stages/2",
+      "keyword": "type",
+      "params": {
+        "type": "object"
+      }
     },
     {
       "severity": "error",
@@ -138,8 +168,8 @@
   },
   "seams": {
     "schemas": {
-      "name": "stub",
-      "stub": true
+      "name": "contracts v1beta1",
+      "stub": false
     },
     "cel": {
       "name": "cel-go Wasm",

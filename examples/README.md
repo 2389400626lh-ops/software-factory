@@ -32,8 +32,12 @@ so the file's location says which schema applies:
 | `read-models/run-summaries.yaml` | `run-summary.schema.json` | A run header, and a run with a live fanout |
 | `read-models/evidence-card.yaml` | `evidence-card.schema.json` | The decision view |
 
-The CEL expressions and `{{ }}` templates here are only marked by the schemas, not checked.
-They use the names the architecture plan uses: `work`, `change`, `risk`, `run`, `params`,
-`loop`, `runner`, and artifact names such as `triage` and `plan`.
+`factory validate examples` checks all of it: every file against its schema, the references,
+the overlay against `workflows/dev.issue-to-pr.yaml`, and every CEL expression and `{{ }}`
+template, type-checked against the variables in scope where it sits (packages/cli's README,
+"CEL scopes"). It exits 0 with no warnings. The expressions use the names the architecture plan
+uses: `work`, `change`, `risk`, `run`, `params`, `runner`, a loop's id (`search`), and artifact
+names such as `triage` and `plan`. An artifact that an expression reads declares a `schema`.
+A file's name is its `metadata.name` (`gates/protected_paths.yaml`).
 
 Every hash, digest and commit id in these files is made up.

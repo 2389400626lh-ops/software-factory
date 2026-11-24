@@ -9,7 +9,9 @@ spec:
     limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }
 
   artifacts:
-    triage: { type: dev/triage }
+    # implement picks its profile from the triage result: "{{ triage.profile }}".
+    triage:
+      { type: dev/triage, schema: { type: object, properties: { profile: { type: string } } } }
     spec: { type: doc/spec }
     change: { type: git/pull_request }
     evidence: { type: evidence/bundle }

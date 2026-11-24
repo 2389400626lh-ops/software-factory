@@ -1,0 +1,40 @@
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: scopes, version: 1 }
+spec:
+  # 3 is an int; 0.8 and 1.0 are doubles.
+  params: { retries: 3, min_coverage: 0.8, threshold: 1.0 }
+  artifacts:
+    build:
+      type: ci/build
+      schema: { type: object, properties: { passed: { type: boolean }, seconds: { type: number } } }
+    review: { type: doc/review, schema: { type: object, properties: { approved: { type: boolean } } } }
+  stages:
+    # Error: `review` is written by a later stage.
+    - { id: early, kind: agent, when: "review.approved", outputs: [build], gates: [compile, coverage] }
+    # A loop's progress is read through its id.
+    - id: tune
+      kind: loop
+      until: "tune.generation >= params.retries || build.seconds < params.threshold"
+      body:
+        - id: step
+          kind: agent
+          runner: gpu
+          when: "tune.iteration < 3"
+          outputs: [review]
+          gates: [compile]
+    - { id: speed, kind: gate, gates: [bench, judge_quality] }
+    - { id: ship, kind: approval, policy: release }
+  gates:
+    # Error: `compile` runs on default and on gpu, and gpu has no build command.
+    compile: { kind: command, run: "{{ runner.verify_commands.build }}", enforcement: hard_mandatory }
+    # Error: params.retries is an int, so `+ 0.05` doesn't type-check.
+    bench:
+      kind: builtin.bench_compare
+      pass_when: "ci95.lower >= params.retries + 0.05"
+      enforcement: advisory
+    judge_quality:
+      kind: llm_judge
+      rubric: rubrics/code.md
+      pass_when: "verdict == 'pass' && findings.size() < params.retries"
+      enforcement: advisory

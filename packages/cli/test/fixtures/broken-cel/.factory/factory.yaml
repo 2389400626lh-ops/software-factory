@@ -1,4 +1,8 @@
 apiVersion: factory/v1beta1
 kind: Factory
 metadata: { name: demo }
-spec: {}
+spec:
+  pools:
+    laptop: { providers: [{ type: docker, isolation: container }] }
+  routing:
+    - { default: laptop }

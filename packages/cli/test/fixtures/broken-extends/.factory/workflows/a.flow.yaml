@@ -4,4 +4,4 @@ metadata: { name: a.flow, version: 1 }
 extends: b.flow@1
 spec:
   stages:
-    - { id: a, kind: agent }
+    - { id: a, kind: agent, outputs: [change] }

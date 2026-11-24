@@ -26,7 +26,7 @@ function check(file: string, actual: string) {
 }
 
 // Fixtures that must exit 0 (warnings allowed). Every other fixture must exit 1.
-const clean = new Set(["valid-minimal", "valid-extends"]);
+const clean = new Set(["valid-minimal", "valid-extends", "valid-warnings"]);
 
 describe("factory validate golden output", () => {
   for (const name of cases) {

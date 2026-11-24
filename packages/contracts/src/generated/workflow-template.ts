@@ -76,6 +76,26 @@ export type ArtifactDecl = {
    * project's context.
    */
   sensitivity?: "normal" | "restricted";
+  /**
+   * The artifact's structured fields, as CEL expressions read them (for example
+   * 'plan.touches_iam'). Required for an artifact that any expression reads: factory validate
+   * types those expressions from it.
+   */
+  schema?: ArtifactSchema;
+};
+
+/**
+ * The subset of JSON Schema that describes an artifact's fields: 'type', 'properties', 'items',
+ * 'enum', 'required' and 'description'. Every object is closed: CEL can read only the properties
+ * named here.
+ */
+export type ArtifactSchema = {
+  type: "object" | "array" | "string" | "integer" | "number" | "boolean";
+  description?: string;
+  properties?: { [key: string]: ArtifactSchema };
+  items?: ArtifactSchema;
+  enum?: Array<string | number | boolean>;
+  required?: string[];
 };
 
 export type RiskRule = {

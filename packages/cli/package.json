@@ -14,7 +14,8 @@
     "smoke": "bun run scripts/smoke.ts"
   },
   "dependencies": {
-    "yaml": "2.8.1",
-    "@agentrail/cel": "workspace:*"
+    "@agentrail/cel": "workspace:*",
+    "@agentrail/contracts": "workspace:*",
+    "yaml": "2.8.1"
   }
 }

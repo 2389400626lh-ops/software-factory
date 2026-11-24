@@ -3,7 +3,14 @@ import type { Kind } from "../seams.ts";
 import { isRec } from "../util.ts";
 import { type DocEntry, entriesOf, type Workspace } from "../workspace.ts";
 
-const NAMED: Kind[] = ["WorkflowTemplate", "Gate", "ApprovalPolicy", "TaskProfile", "Runner"];
+const NAMED: Kind[] = [
+  "WorkflowTemplate",
+  "Gate",
+  "ApprovalPolicy",
+  "TaskProfile",
+  "Runner",
+  "Pool",
+];
 
 export function templateKey(entry: DocEntry): string | undefined {
   if (entry.name === undefined) return undefined;
@@ -31,8 +38,9 @@ export function checkNames(ws: Workspace, reporters: Map<DocEntry, Reporter>) {
       } else {
         seen.set(key, e);
       }
+      // Convention: the file name is exactly metadata.name (gates/protected_paths.yaml).
       const stem = e.file.replace(/^.*\//, "").replace(/\.ya?ml$/i, "");
-      if (stem !== e.name) {
+      if (!ws.single && stem !== e.name) {
         r.warn(
           e,
           "name-filename-mismatch",

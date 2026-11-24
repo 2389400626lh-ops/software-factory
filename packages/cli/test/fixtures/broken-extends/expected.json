@@ -30,6 +30,19 @@
       "pointer": "/extends"
     },
     {
+      "severity": "error",
+      "code": "schema",
+      "message": "\"not valid!\" doesn't match \"^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?@[1-9][0-9]*$\" (A workflow template pinned to a version: '<name>@<version>')",
+      "file": ".factory/workflows/bad-ref.yaml",
+      "line": 4,
+      "column": 10,
+      "pointer": "/extends",
+      "keyword": "pattern",
+      "params": {
+        "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?@[1-9][0-9]*$"
+      }
+    },
+    {
       "severity": "warning",
       "code": "extends-unresolved",
       "message": "base template some.pack.template@4 isn't in .factory/workflows. Pack templates aren't available offline yet, so references that could come from it aren't checked",
@@ -80,19 +93,19 @@
       "message": "unknown gate \"missing\": not defined in this workflow's `gates` or in .factory/gates/",
       "file": ".factory/workflows/overlay.yaml",
       "line": 11,
-      "column": 40,
+      "column": 59,
       "pointer": "/spec/stages/2/gates/0"
     }
   ],
   "summary": {
-    "errors": 7,
+    "errors": 8,
     "warnings": 1,
     "files": 7
   },
   "seams": {
     "schemas": {
-      "name": "stub",
-      "stub": true
+      "name": "contracts v1beta1",
+      "stub": false
     },
     "cel": {
       "name": "cel-go Wasm",

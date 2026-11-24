@@ -1,11 +1,11 @@
 .factory/workflows/a.flow.yaml:4:10  error  `extends` forms a cycle: a.flow@1 → b.flow@1 → a.flow@1  [extends-cycle]
 .factory/workflows/bad-ref.yaml:4:10  error  `extends` must look like name@version, such as dev.issue-to-pr@7  [extends-invalid]
+.factory/workflows/bad-ref.yaml:4:10  error  "not valid!" doesn't match "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?@[1-9][0-9]*$" (A workflow template pinned to a version: '<name>@<version>')  [schema:pattern]
 .factory/workflows/from-pack.yaml:4:10  warning  base template some.pack.template@4 isn't in .factory/workflows. Pack templates aren't available offline yet, so references that could come from it aren't checked  [extends-unresolved]
 .factory/workflows/overlay.yaml:7:5  error  gate "visual" is new in this overlay, so it needs a `kind`  [overlay-incomplete]
 .factory/workflows/overlay.yaml:9:39  error  can't add "tests" to stage "implement" `gates`: it is already there  [overlay-add-duplicate]
 .factory/workflows/overlay.yaml:9:64  error  can't remove "lint" from stage "implement" `gates`: the base doesn't have it  [overlay-remove-missing]
 .factory/workflows/overlay.yaml:10:7  error  stage "extra" is new in this overlay, so it needs a `kind`  [overlay-incomplete]
-.factory/workflows/overlay.yaml:11:40  error  unknown gate "missing": not defined in this workflow's `gates` or in .factory/gates/  [unknown-gate]
+.factory/workflows/overlay.yaml:11:59  error  unknown gate "missing": not defined in this workflow's `gates` or in .factory/gates/  [unknown-gate]
 
-factory validate: failed. 7 errors, 1 warning in 7 files.
-note: schema validation is a minimal structural check.
+factory validate: failed. 8 errors, 1 warning in 7 files.

@@ -13,7 +13,8 @@ function plural(n: number, word: string): string {
 export function formatHuman(report: ValidationReport): string {
   const lines: string[] = [];
   for (const p of report.problems) {
-    lines.push(`${location(p)}  ${p.severity}  ${p.message}  [${p.code}]`);
+    const code = p.keyword === undefined ? p.code : `${p.code}:${p.keyword}`;
+    lines.push(`${location(p)}  ${p.severity}  ${p.message}  [${code}]`);
   }
   if (report.problems.length > 0) lines.push("");
   const { errors, warnings, files } = report.summary;

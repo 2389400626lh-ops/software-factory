@@ -3,4 +3,5 @@ kind: WorkflowTemplate
 metadata: { name: bad-ref, version: 1 }
 extends: "not valid!"
 spec:
-  stages: []
+  stages:
+    - { id: implement, gates: { add: [tests] } }

@@ -126,6 +126,54 @@
           "description": "'restricted' artifacts are visible only to roles the project names and never enter another project's context.",
           "type": "string",
           "enum": ["normal", "restricted"]
+        },
+        "schema": {
+          "description": "The artifact's structured fields, as CEL expressions read them (for example 'plan.touches_iam'). Required for an artifact that any expression reads: factory validate types those expressions from it.",
+          "$ref": "#/$defs/ArtifactSchema"
+        }
+      }
+    },
+    "ArtifactSchema": {
+      "description": "The subset of JSON Schema that describes an artifact's fields: 'type', 'properties', 'items', 'enum', 'required' and 'description'. Every object is closed: CEL can read only the properties named here.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["object", "array", "string", "integer", "number", "boolean"]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "properties": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,62}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/ArtifactSchema"
+          }
+        },
+        "items": {
+          "$ref": "#/$defs/ArtifactSchema"
+        },
+        "enum": {
+          "type": "array",
+          "items": {
+            "oneOf": [{ "type": "string" }, { "type": "number" }, { "type": "boolean" }]
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "required": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,62}$"
+          },
+          "uniqueItems": true
         }
       }
     },

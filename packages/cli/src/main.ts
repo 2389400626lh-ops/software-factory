@@ -30,6 +30,7 @@ export function run(argv: readonly string[], io: Io): Outcome {
     case "validate": {
       const report = validateFactory({
         dir: parsed.dir,
+        kind: parsed.kind,
         cwd: io.cwd,
         seams: io.seams ?? defaultSeams(),
       });

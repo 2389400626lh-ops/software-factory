@@ -1,2 +1,1 @@
 factory validate: ok. 0 errors, 0 warnings in 7 files.
-note: schema validation is a minimal structural check.

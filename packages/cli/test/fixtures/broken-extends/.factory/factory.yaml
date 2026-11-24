@@ -3,4 +3,8 @@ kind: Factory
 metadata: { name: demo }
 spec:
   intake:
-    - { when: "work.labels.exists(l, l == 'factory')", workflow: a.flow }
+    sources: [{ type: github.issue_labeled, workflow: a.flow }]
+  pools:
+    laptop: { providers: [{ type: docker, isolation: container }] }
+  routing:
+    - { default: laptop }

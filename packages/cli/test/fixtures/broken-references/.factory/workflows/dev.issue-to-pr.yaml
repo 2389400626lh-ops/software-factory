@@ -6,12 +6,13 @@ spec:
   artifacts:
     change: { type: git/pull_request }
   stages:
-    - { id: triage, kind: agent, profile: no-such-profile }
+    - { id: triage, kind: agent, profile: no-such-profile, outputs: [change] }
     - id: implement
       kind: agent
+      outputs: [change]
       gates: [lint, no_such_gate]
       on_gate_fail: { feedback_to: implementt }
-    - { id: implement, kind: agent }
+    - { id: implement, kind: agent, outputs: [change] }
     - { id: review, kind: approval, policy: three }
   gates:
     ai_review: { kind: llm_judge, rubric: rubrics/missing.md, enforcement: advisory }

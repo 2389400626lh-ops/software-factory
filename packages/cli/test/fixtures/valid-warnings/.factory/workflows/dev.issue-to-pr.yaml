@@ -1,0 +1,34 @@
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: dev.issue-to-pr, domain: software, version: 7 }
+spec:
+  defaults:
+    permissions: read_only
+    runner: default
+  artifacts:
+    triage: { type: dev/triage, schema: { type: object, properties: { profile: { type: string } } } }
+    spec: { type: doc/spec }
+    change: { type: git/pull_request }
+    evidence: { type: evidence/bundle }
+  risk:
+    classify:
+      - { when: "change.lines_changed > 400", tier: medium }
+    default: low
+  stages:
+    - { id: triage, kind: agent, profile: triage, outputs: [triage] }
+    - { id: plan, kind: agent, when: "risk.tier != 'low'", outputs: [spec], approval: spec_review }
+    - id: implement
+      kind: agent
+      profile: "{{ triage.profile }}"
+      outputs: [change, evidence]
+      gates: [tests, lint, protected_paths, ai_review]
+      on_gate_fail: { feedback_to: implement }
+    - { id: review, kind: approval, policy: "{{ risk.tier == 'high' ? 'two' : 'one' }}" }
+    - { id: merge, kind: effect, effector: github.merge_pull_request }
+  gates:
+    tests: { kind: command, run: "{{ runner.verify_commands.test }}", enforcement: hard_mandatory }
+    ai_review: { kind: llm_judge, rubric: rubrics/code.md, enforcement: advisory }
+  approvals:
+    spec_review: { approvers: { resolver: codeowners }, count: 1, binds_to: spec }
+    one: { approvers: { resolver: codeowners }, count: 1, binds_to: change }
+    two: { approvers: { resolver: codeowners }, count: 2, binds_to: change }

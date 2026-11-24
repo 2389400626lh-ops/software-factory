@@ -1,3 +1,5 @@
+import { existsSync, statSync } from "node:fs";
+import { relative, resolve, sep } from "node:path";
 import { checkCel } from "./checks/cel.ts";
 import { resolveExtends } from "./checks/extends.ts";
 import { checkNames } from "./checks/names.ts";
@@ -6,9 +8,16 @@ import { checkSchema } from "./checks/schema.ts";
 import { checkStageIds } from "./checks/stages.ts";
 import { finalizeProblems, type Problem } from "./problems.ts";
 import { Reporter } from "./report.ts";
-import type { Seams } from "./seams.ts";
+import type { Kind, Seams } from "./seams.ts";
 import { isRec } from "./util.ts";
-import { type DocEntry, FACTORY_FILE, findFactoryDir, loadWorkspace } from "./workspace.ts";
+import {
+  type DocEntry,
+  FACTORY_FILE,
+  findFactoryDir,
+  loadSingleFile,
+  loadWorkspace,
+  type Workspace,
+} from "./workspace.ts";
 
 export interface ValidationReport {
   ok: boolean;
@@ -21,8 +30,10 @@ export interface ValidationReport {
 }
 
 export interface ValidateOptions {
-  /** The directory argument as given, or undefined to search upward from `cwd`. */
+  /** The path argument as given (a directory or one file), or undefined to search upward. */
   dir: string | undefined;
+  /** For a single file: the schema to check it against. */
+  kind?: Kind | undefined;
   cwd: string;
   seams: Seams;
 }
@@ -34,8 +45,17 @@ function describeSeams(seams: Seams): ValidationReport["seams"] {
   };
 }
 
+function isFile(path: string): boolean {
+  return existsSync(path) && statSync(path).isFile();
+}
+
 export function validateFactory(options: ValidateOptions): ValidationReport {
   const { seams } = options;
+  if (options.dir !== undefined && isFile(resolve(options.cwd, options.dir))) {
+    const abs = resolve(options.cwd, options.dir);
+    const display = relative(options.cwd, abs).split(sep).join("/") || options.dir;
+    return check(loadSingleFile(abs, display, options.kind), seams);
+  }
   const found = findFactoryDir(options.dir, options.cwd);
   if (!found.ok) {
     const problem: Problem = {
@@ -56,12 +76,15 @@ export function validateFactory(options: ValidateOptions): ValidationReport {
     };
   }
 
-  const ws = loadWorkspace(found.root);
+  return check(loadWorkspace(found.root), seams);
+}
+
+function check(ws: Workspace, seams: Seams): ValidationReport {
   const problems: Problem[] = [...ws.problems];
   const reporters = new Map<DocEntry, Reporter>();
   for (const e of ws.entries) reporters.set(e, new Reporter(problems));
 
-  if (!ws.entries.some((e) => e.dirKind === "Factory")) {
+  if (!ws.single && !ws.entries.some((e) => e.dirKind === "Factory")) {
     problems.push({
       severity: "error",
       code: "missing-factory-yaml",
@@ -88,13 +111,14 @@ export function validateFactory(options: ValidateOptions): ValidationReport {
   const effective = resolveExtends(scoped, reporters);
 
   // 3. Per-document checks.
+  const world = { ws: scoped, effective };
   for (const e of scoped.entries) {
     const kind = kinds.get(e);
     if (kind === undefined) continue;
     const r = reporters.get(e) as Reporter;
     if (kind === "WorkflowTemplate") checkStageIds(e, r);
     checkReferences(scoped, e, kind, effective.get(e), r);
-    checkCel(e, kind, seams.cel, r);
+    checkCel(e, kind, seams.cel, world, r);
   }
 
   const final = finalizeProblems(problems);
@@ -103,9 +127,9 @@ export function validateFactory(options: ValidateOptions): ValidationReport {
   return {
     ok: errors === 0,
     root: ws.rootDisplay,
-    files: ws.entries.map((e) => e.file).sort(),
+    files: [...new Set(ws.entries.map((e) => e.file))].sort(),
     problems: final,
-    summary: { errors, warnings, files: ws.entries.length },
+    summary: { errors, warnings, files: new Set(ws.entries.map((e) => e.file)).size },
     seams: describeSeams(seams),
   };
 }

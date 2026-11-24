@@ -8,8 +8,21 @@ spec:
   defaults: { permissions: read_only, limits: { max_minutes: 20 } }
 
   artifacts:
-    hypotheses: { type: sre/hypothesis_set, sensitivity: restricted }
-    mitigation_plan: { type: sre/mitigation_plan, sensitivity: restricted }
+    hypotheses:
+      type: sre/hypothesis_set
+      sensitivity: restricted
+      schema:
+        type: object
+        properties:
+          top:
+            type: object
+            properties:
+              summary: { type: string }
+              confidence: { type: string, enum: [low, medium, high] }
+    mitigation_plan:
+      type: sre/mitigation_plan
+      sensitivity: restricted
+      schema: { type: object, properties: { needs_code_fix: { type: boolean } } }
 
   stages:
     - id: investigate
@@ -22,7 +35,8 @@ spec:
       profile: sre-readonly
       inputs: [hypotheses]
       outputs: [mitigation_plan]
-      when: "hypotheses.top.confidence >= 'medium'"
+      # Confidence is a level, not a number: name the levels that qualify.
+      when: "hypotheses.top.confidence in ['medium', 'high']"
       gates: [dry_run]
     # oncall_fast is a reusable policy in ../approvals/: on-call resolver, escalates after 10m.
     - { id: approve, kind: approval, policy: oncall_fast }

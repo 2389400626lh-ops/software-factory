@@ -27,7 +27,8 @@ spec:
     - { id: baseline, kind: gate, runner: bench, gates: [aa_noise], outputs: [baseline] }
     - id: search
       kind: loop
-      until: "loop.generations_without_gain >= 2 || loop.generation >= 6"
+      # A loop's progress is read through its id: `loop` is a reserved word in CEL.
+      until: "search.generations_without_gain >= 2 || search.generation >= 6"
       max_iterations: 6
       body:
         - id: generate
@@ -80,7 +81,7 @@ spec:
     aa_noise:
       kind: builtin.bench_compare
       compare: baseline_vs_baseline
-      pass_when: "ci95.half_width < params.min_effect / 2"
+      pass_when: "ci95.half_width < params.min_effect / 2.0"
       enforcement: hard_mandatory
     quick_bench:
       { kind: builtin.bench_compare, reps: 10, order: interleaved, enforcement: advisory }
@@ -90,7 +91,7 @@ spec:
       order: random_interleaved
       inputs: holdout
       fresh_measurements: true
-      pass_when: "ci95.lower >= 1 + params.min_effect"
+      pass_when: "ci95.lower >= 1.0 + params.min_effect"
       enforcement: hard_mandatory
     guard_metrics:
       kind: builtin.guard_metrics

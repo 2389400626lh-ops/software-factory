@@ -11,22 +11,50 @@
  */
 
 /** The document kinds that appear in `.factory/`. Values match the `kind:` field in the YAML. */
-export type Kind =
+export type DocumentKind =
   | "Factory"
   | "WorkflowTemplate"
   | "Gate"
   | "ApprovalPolicy"
   | "TaskProfile"
-  | "Runner";
+  | "Runner"
+  | "Pool";
 
-export const KINDS: readonly Kind[] = [
+export const KINDS: readonly DocumentKind[] = [
   "Factory",
   "WorkflowTemplate",
   "Gate",
   "ApprovalPolicy",
   "TaskProfile",
   "Runner",
+  "Pool",
 ];
+
+/**
+ * Runtime records: events, manifests, work items and read models. A repo never holds them, and
+ * they have no `kind` field, so where a file sits (or `--kind`) says which schema applies.
+ */
+export type RecordKind =
+  | "Event"
+  | "WorkItem"
+  | "ArtifactManifest"
+  | "InboxItem"
+  | "RunSummary"
+  | "EvidenceCard";
+
+export const RECORD_KINDS: readonly RecordKind[] = [
+  "Event",
+  "WorkItem",
+  "ArtifactManifest",
+  "InboxItem",
+  "RunSummary",
+  "EvidenceCard",
+];
+
+export type Kind = DocumentKind | RecordKind;
+
+export const isRecordKind = (k: string | undefined): k is RecordKind =>
+  RECORD_KINDS.some((r) => r === k);
 
 export interface SchemaIssue {
   /** RFC 6901 JSON pointer to the offending node in the document ("" is the root). */
@@ -34,6 +62,10 @@ export interface SchemaIssue {
   message: string;
   /** Point at the property name instead of its value (for example an unknown property). */
   at?: "key" | "value";
+  /** The JSON Schema keyword that failed, such as `enum` or `required`. */
+  keyword?: string;
+  /** The keyword's details, such as `{ missingProperty: "policy" }`. */
+  params?: Readonly<Record<string, unknown>>;
 }
 
 export interface SchemaValidator {
@@ -47,20 +79,37 @@ export interface SchemaValidator {
 
 /** Where in a factory definition an expression sits. It decides which variables are in scope. */
 export type CelSite =
-  /** `risk.classify[].when`: sees `work` and `change`, yields a bool. */
+  /** `risk.classify[].when`: yields a bool. */
   | "risk-classify"
-  /** A stage's `when`: sees `work`, `change`, `risk` and `run`, yields a bool. */
+  /** A stage's `when` or `until`: yields a bool. */
   | "stage-when"
   /** Any other condition (`when` elsewhere, a policy gate or approver rule): yields a bool. */
   | "condition"
   /** The inside of a `{{ ... }}` template: any result type. */
   | "template";
 
+/** A CEL declaration: a scalar type name, `[item]` for a list, or a map of fields for a record. */
+export type CelDeclaration =
+  | "bool"
+  | "string"
+  | "int"
+  | "double"
+  | readonly [CelDeclaration]
+  | CelVariables;
+export interface CelVariables {
+  readonly [name: string]: CelDeclaration;
+}
+
 export interface CelCheckRequest {
   expression: string;
   site: CelSite;
-  /** The result type the site needs. */
-  expect: "bool" | "any";
+  /** The result type the site needs. `string` is for a template that names something. */
+  expect: "bool" | "string" | "any";
+  /**
+   * The variables in scope, built from the document and what it references (see
+   * `checks/cel-scope.ts`). A checker without them falls back to a fixed table per site.
+   */
+  variables?: CelVariables;
 }
 
 export type CelCheckResult =

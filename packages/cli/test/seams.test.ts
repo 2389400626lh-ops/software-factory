@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import { defaultSeams } from "../src/defaults.ts";
 import { run } from "../src/main.ts";
 import type { CelChecker, SchemaValidator, Seams } from "../src/seams.ts";
+import { stubCelChecker } from "../src/stubs/cel-checker.ts";
+import { stubSchemaValidator } from "../src/stubs/schema-validator.ts";
 import type { ValidationReport } from "../src/validate.ts";
 
 const fixtures = join(import.meta.dirname, "fixtures");
@@ -29,13 +31,13 @@ describe("swapping the seams", () => {
     expect(errs.map((p) => [p.file, p.line, p.column, p.message])).toEqual([
       [
         ".factory/workflows/dev.issue-to-pr.yaml",
-        18,
+        19,
         38,
         `CEL expression "risk.tier != 'low'": undeclared reference to 'risk' (at character 0)`,
       ],
       [
         ".factory/workflows/dev.issue-to-pr.yaml",
-        25,
+        26,
         45,
         `template expression "risk.tier == 'high' ? 'two' : 'one'": undeclared reference to 'risk' (at character 0)`,
       ],
@@ -56,7 +58,9 @@ describe("swapping the seams", () => {
     report("valid-minimal", { ...defaultSeams(), cel });
     expect(seen).toContainEqual(["change.lines_changed > 400", "risk-classify", "bool"]);
     expect(seen).toContainEqual(["risk.tier != 'low'", "stage-when", "bool"]);
-    expect(seen).toContainEqual(["triage.profile", "template", "any"]);
+    // A whole-value template in a reference (here a profile) must name something: a string.
+    expect(seen).toContainEqual(["triage.profile", "template", "string"]);
+    expect(seen).toContainEqual(["runner.verify_commands.test", "template", "any"]);
     expect(seen).toContainEqual([
       "change.paths.all(p, !p.startsWith('.factory/'))",
       "condition",
@@ -85,18 +89,75 @@ describe("swapping the seams", () => {
     expect(schema.map((p) => [p.line, p.column, p.message])).toEqual([
       [3, 13, "bad name"],
       [5, 3, "path that doesn't exist"],
-      [18, 13, "value is not allowed"],
+      [19, 13, "value is not allowed"],
     ]);
     expect(r.seams.schemas).toEqual({ name: "fake-schema", stub: false });
   });
 });
 
+describe("the defaults", () => {
+  it("are the real checkers", () => {
+    const seams = defaultSeams();
+    expect([seams.schemas.stub, seams.cel.stub]).toEqual([false, false]);
+  });
+
+  it("the stubs still plug in, and the output says what they skip", () => {
+    const out = run(["validate", "valid-minimal"], {
+      cwd: fixtures,
+      seams: { schemas: stubSchemaValidator, cel: stubCelChecker },
+    });
+    expect(out.code).toBe(0);
+    expect(out.stdout).toContain("not type-checked yet  [cel-not-type-checked]");
+    expect(out.stdout).toContain(
+      "note: schema validation is a minimal structural check; CEL expressions are not type-checked yet.",
+    );
+  });
+});
+
+describe("one file on its own", () => {
+  const invalid = join(
+    import.meta.dirname,
+    "..",
+    "..",
+    "..",
+    "schemas",
+    "v1beta1",
+    "fixtures",
+    "invalid",
+  );
+
+  it("takes its kind from its `kind:` field", () => {
+    const out = run(["validate", "workflow-stage-kind-typo.yaml"], { cwd: invalid });
+    expect(out.code).toBe(1);
+    expect(out.stdout).toContain("workflow-stage-kind-typo.yaml:9:30  error  must be one of");
+    expect(out.stdout).toContain("in 1 file.");
+  });
+
+  it("needs --kind for a runtime record, which has no `kind:`", () => {
+    const out = run(["validate", "event-type-unknown.yaml"], { cwd: invalid });
+    expect(out.code).toBe(1);
+    expect(out.stdout).toContain("pass --kind to say which schema applies  [unknown-kind]");
+  });
+
+  it("rejects a --kind that isn't a schema kind", () => {
+    const out = run(["validate", "x.yaml", "--kind", "Banana"], { cwd: invalid });
+    expect(out.code).toBe(2);
+    expect(out.stderr).toContain("--kind needs one of: Factory,");
+  });
+
+  it("doesn't look for names in other files", () => {
+    const out = run(["validate", "workflow-gate-no-enforcement.yaml"], { cwd: invalid });
+    expect(out.stdout).not.toContain("[unknown-");
+    expect(out.stdout).not.toContain("[name-filename-mismatch]");
+  });
+});
+
 describe("exit codes and output", () => {
   it("warnings never fail the run", () => {
-    const out = run(["validate", "valid-minimal"], { cwd: fixtures });
+    const out = run(["validate", "valid-warnings"], { cwd: fixtures });
     expect(out.code).toBe(0);
-    expect(out.stdout).toContain("warning");
-    expect(out.stdout).toContain("0 errors");
+    expect(out.stdout).toContain("  warning  ");
+    expect(out.stdout).toContain("0 errors, 2 warnings");
   });
 
   it("errors fail the run", () => {
