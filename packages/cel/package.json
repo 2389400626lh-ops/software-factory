@@ -1,0 +1,13 @@
+{
+  "name": "@agentrail/cel",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "imports": {
+    "#cel-wasm": {
+      "bun": "./src/asset-bun.ts",
+      "default": "./src/asset-node.ts"
+    }
+  }
+}
