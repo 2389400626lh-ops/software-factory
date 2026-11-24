@@ -81,4 +81,10 @@ Models are chosen per task, as in Phase 0. Every task runs in its own worktree, 
 
 ## Integration notes (lead)
 
-Filled in as branches merge.
+Wave 1 branches merge into `phase-1/wave-1`, which lands on `main` through a pull request.
+
+- **P1-07 (merged, first step).** `decideCatalog`/`reduceCatalog` emit and replay `run.status_changed` for the transitions the machine can describe alone; `runDomain` still writes its own facts. Most other mappings need data only the coordinator has (stage attempts, gate pass IDs, approval bindings, lease epochs, outbox identity), so the full switch moves to the 1b workflow-interpreter task. Its prerequisites, from P1-07's mapping table in `packages/runs/README.md`:
+  - a catalog event `artifact.rebased` (run, stage, old and new artifact, clean-rebase result, patch-id, authenticated last pusher), needed even when no approval exists;
+  - core exposes the previous run event id to the deciding domain and appends with the decision's timestamp instead of re-reading the clock;
+  - core's private `effect.succeeded` payload is reconciled with the catalog's;
+  - the legacy waiver reason (non-blank) is aligned with the catalog's 10-character minimum.
