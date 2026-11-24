@@ -35,7 +35,7 @@ export function driver(overrides: Partial<Config> = {}) {
     at = (state?.at ?? 0) + 1,
     revision = state?.revision ?? 0,
   ) {
-    const events = decide({ command, at, revision }, state, actor);
+    const events = decide({ command, revision }, state, actor, at);
     for (const event of events) {
       const fact = { ...event, actor };
       log.push(fact);

@@ -83,11 +83,12 @@ function failure(s: Run, key: string, fingerprint: string): Run {
   return { ...implement(next), retries: s.retries + 1 };
 }
 
-function evolve(s: Run, c: Command, actor: Actor): Run | null {
+function evolve(s: Run, c: Command, actor: Actor, legacy: boolean): Run | null {
   const user = actor.kind === "user" ? actor.id : null;
   const requester = user !== null && user === s.config.requester;
   const system = actor.kind === "system";
   const artifact = s.artifact;
+  const applied = !legacy && verification(s) === "verifying_live";
   switch (c.type) {
     case "create":
       return null;
@@ -101,7 +102,9 @@ function evolve(s: Run, c: Command, actor: Actor): Run | null {
         : null;
     case "submit": {
       const editable =
-        s.status !== "blocked" || s.reason === "gate_failed" || s.reason === "gate_error";
+        s.status !== "blocked" ||
+        s.reason === "gate_error" ||
+        (legacy && s.reason === "gate_failed");
       if (s.status === "paused" && s.pausedFrom === "awaiting_input" && s.input !== "gate")
         return null;
       if (
@@ -132,6 +135,7 @@ function evolve(s: Run, c: Command, actor: Actor): Run | null {
       if (
         s.gates.some(
           (other) =>
+            (legacy || other.enforcement !== "shadow") &&
             (other.tier ?? 0) < (g.tier ?? 0) &&
             (other.result === "pending" || other.result === "retrying"),
         )
@@ -206,6 +210,7 @@ function evolve(s: Run, c: Command, actor: Actor): Run | null {
         !user ||
         requester ||
         user === s.config.agent ||
+        (!legacy && (user === s.config.starter || user === artifact?.lastPusher)) ||
         !s.config.overrideActors.includes(user) ||
         !c.reason.trim() ||
         artifact?.hash !== c.hash ||
@@ -234,7 +239,7 @@ function evolve(s: Run, c: Command, actor: Actor): Run | null {
       return !c.pass && mandatory(g) ? failure(next, g.id, `inconclusive:${g.id}`) : next;
     }
     case "reject":
-      return user && (requester || (artifact && eligible(s.config, user, artifact)))
+      return !applied && user && (requester || (artifact && eligible(s.config, user, artifact)))
         ? { ...s, status: "rejected" }
         : null;
     case "request_changes":
@@ -265,9 +270,9 @@ function evolve(s: Run, c: Command, actor: Actor): Run | null {
     case "resume":
       return system && s.pausedFrom ? { ...s, status: s.pausedFrom, pausedFrom: null } : null;
     case "timer_fired":
-      return system ? { ...s, status: "expired" } : null;
+      return system ? { ...s, status: applied ? "rolling_back" : "expired" } : null;
     case "cancel":
-      return system || requester ? { ...s, status: "canceled" } : null;
+      return !applied && (system || requester) ? { ...s, status: "canceled" } : null;
     case "fanout":
       return system && s.stage === "implement" && !s.branches.length && unique(c.branches)
         ? { ...s, branches: c.branches.map((id) => ({ id, artifact: null })) }
@@ -315,9 +320,19 @@ function owner(s: Run) {
       return null;
   }
 }
-function transition(s: Run | null, input: Input, actor: Actor): Run | null {
+// Replay v1 decisions with the guards in force when they were recorded.
+function transition(
+  s: Run | null,
+  input: Input,
+  actor: Actor,
+  version: Recorded["typeVersion"],
+): Run | null {
   const { command: c, at, revision } = input;
-  const destinations = transitions[c.type][s?.status ?? "initial"];
+  const legacy = version === 1;
+  const destinations =
+    legacy && s?.status === "verifying_live" && c.type === "cancel"
+      ? ["canceled"]
+      : transitions[c.type][s?.status ?? "initial"];
   if (
     revision !== (s?.revision ?? 0) ||
     at < (s?.at ?? 0) ||
@@ -354,7 +369,7 @@ function transition(s: Run | null, input: Input, actor: Actor): Run | null {
       input: null,
       human: false,
     };
-  } else if (s) next = evolve(s, c, actor);
+  } else if (s) next = evolve(s, c, actor, legacy);
   if (!next || !destinations.includes(next.status)) return null;
   const who = owner(next);
   const keep = s?.wait && (next.status === s.status || c.type === "pause" || c.type === "resume");
@@ -363,13 +378,20 @@ function transition(s: Run | null, input: Input, actor: Actor): Run | null {
   return { ...next, at, revision: revision + 1, wait: who ? { owner: who, deadline } : null };
 }
 // Invalid or outdated commands emit no facts. Neither entry point reads the clock.
-export function decide(input: Input, s: Run | null, actor: Actor): RunEvent[] {
-  return transition(s, input, actor)
-    ? [{ type: eventNames[input.command.type], typeVersion: 1, payload: input }]
+export function decide(
+  request: Omit<Input, "at">,
+  s: Run | null,
+  actor: Actor,
+  now: number,
+): RunEvent[] {
+  const input = { command: request.command, revision: request.revision, at: now };
+  return transition(s, input, actor, 2)
+    ? [{ type: eventNames[input.command.type], typeVersion: 2, payload: input }]
     : [];
 }
 export function reduce(s: Run | null, e: Recorded): Run | null {
-  return e.typeVersion === 1 && e.type === eventNames[e.payload.command.type]
-    ? (transition(s, e.payload, e.actor) ?? s)
+  return (e.typeVersion === 1 || e.typeVersion === 2) &&
+    e.type === eventNames[e.payload.command.type]
+    ? (transition(s, e.payload, e.actor, e.typeVersion) ?? s)
     : s;
 }

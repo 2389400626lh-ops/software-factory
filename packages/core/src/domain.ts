@@ -15,16 +15,24 @@ export interface Command<C extends Json> {
 }
 export type Views = Record<string, Json>;
 export type Projections<S extends Views> = {
-  [K in keyof S]: { initial: S[K]; reduce: (state: S[K], event: EventEnvelope) => S[K] };
+  [K in keyof S]: {
+    perStream?: boolean;
+    appliesTo?(event: EventEnvelope): boolean;
+    initial: S[K];
+    reduce: (state: S[K], event: EventEnvelope) => S[K];
+  };
 };
 export interface Domain<C extends Json, S extends Views> {
   projections: Projections<S>;
-  decide(command: Readonly<Command<C>>, state: Readonly<S>): readonly Fact[];
+  decide(command: Readonly<Command<C>>, state: Readonly<S>, now: number): readonly Fact[];
   /** Called only for newly emitted local events. Keys must be unique per intent. */
   intents?(event: EventEnvelope): {
     effects?: readonly { key: string; request: Json }[];
     timers?: readonly { key: string; due: number; event: Fact }[];
   };
+  /** Explicit allowlists for worker-originated commands and replicated events. */
+  workerCommand?(command: Readonly<Command<C>>): boolean;
+  acceptsPeer?(event: EventEnvelope): boolean;
   /** Payload/version check for domain events, including inbound peer events. */
   accepts(event: EventEnvelope): boolean;
 }

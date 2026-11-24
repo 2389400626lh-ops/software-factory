@@ -4,47 +4,26 @@ import type { EventStore, StoreTransaction } from "@agentrail/store";
 import { tick } from "./clock.ts";
 import type { Command, Domain, Effect, Fact, Fence, Json, Views } from "./domain.ts";
 import { validEnvelope } from "./envelope.ts";
+import { encode } from "./json.ts";
 import { deadline, leases, permits } from "./leases.ts";
+import { projectionStore } from "./projections.ts";
 
 const component: Actor = { kind: "system", component: "coordinator" };
-// Reject lossy serialization (e.g. NaN, undefined) before live reducers see it.
-function encode(value: unknown) {
-  const text = JSON.stringify(value);
-  if (text === undefined || !isDeepStrictEqual(value, JSON.parse(text)))
-    throw new TypeError("Expected lossless JSON");
-  return text;
-}
-
 export function engine<C extends Json, S extends Views>(
   store: EventStore,
   node: string,
   domain: Domain<C, S>,
   clock = Date.now,
+  { coordinatorNode = node, maxPeerSkewMs = 300_000 } = {},
 ) {
   formatEventId(node, 1);
-  const names = Object.keys(domain.projections) as (keyof S & string)[];
-  async function state(tx?: StoreTransaction): Promise<S> {
-    const entries = await Promise.all(
-      names.map(async (name) => {
-        const raw = await tx?.get("projection", name);
-        return [
-          name,
-          raw === undefined
-            ? JSON.parse(encode(domain.projections[name].initial))
-            : JSON.parse(raw),
-        ];
-      }),
-    );
-    return Object.fromEntries(entries);
-  }
-  function reduce(s: S, e: EventEnvelope) {
-    for (const name of names) s[name] = domain.projections[name].reduce(s[name], e);
-  }
+  if (!Number.isSafeInteger(maxPeerSkewMs) || maxPeerSkewMs < 0)
+    throw new RangeError("invalid maximum peer skew");
+  const projections = projectionStore(store, domain.projections);
+  const { transaction, state } = projections;
   async function append(tx: StoreTransaction, e: EventEnvelope, local: boolean) {
     await tx.append(e);
-    const s = await state(tx);
-    reduce(s, e);
-    for (const name of names) await tx.put("projection", name, encode(s[name]));
+    await projections.apply(tx, e);
     const prior = await tx.get("clock", "hlc");
     if (!prior || e.hlc > prior) await tx.put("clock", "hlc", e.hlc);
     if (!local) return;
@@ -59,11 +38,14 @@ export function engine<C extends Json, S extends Views>(
     }
     for (const { key, event, due } of intents?.timers ?? []) {
       if (!Number.isSafeInteger(due) || due < 0) throw new RangeError("invalid timer deadline");
+      const preview = await makeEvent(tx, event, e.stream, component, e.correlationId, e.id);
+      if (!validEnvelope(preview) || !accepted(preview)) throw new TypeError("Invalid timer event");
       await tx.enqueue({ kind: "timer", key, due, body: encode({ ...origin, event }) });
     }
   }
   function accepted(e: EventEnvelope) {
-    if (e.type !== "effect.succeeded") return domain.accepts(e);
+    if (e.type !== "effect.succeeded" && e.type !== "effect.result_invalid")
+      return domain.accepts(e);
     const payload = e.payload;
     return (
       e.typeVersion === 1 &&
@@ -72,10 +54,10 @@ export function engine<C extends Json, S extends Views>(
       payload !== null &&
       "key" in payload &&
       typeof payload.key === "string" &&
-      "result" in payload
+      (e.type === "effect.result_invalid" || "result" in payload)
     );
   }
-  async function emit(
+  async function makeEvent(
     tx: StoreTransaction,
     fact: Fact,
     stream: string,
@@ -97,36 +79,45 @@ export function engine<C extends Json, S extends Views>(
       ...(cause === undefined ? {} : { causationId: cause }),
       ...(correlationId === undefined ? {} : { correlationId }),
     };
-    encode(event);
+    return JSON.parse(encode(event)) as EventEnvelope;
+  }
+  async function emit(tx: StoreTransaction, event: EventEnvelope) {
     if (!validEnvelope(event) || !accepted(event))
       throw new TypeError("Domain emitted invalid event");
     await append(tx, event, true);
     return event.id;
   }
 
+  function handle(command: Command<C>, worker: boolean, token?: Fence) {
+    const cmd: Command<C> = JSON.parse(encode(command));
+    const fence = token && { ...token };
+    return transaction(async (tx) => {
+      const now = clock();
+      if (worker && (!fence || !(await permits(tx, cmd.stream, fence, now))))
+        return { ok: false, error: "stale-fence" } as const;
+      if (worker && !domain.workerCommand?.(cmd))
+        return { ok: false, error: "worker-command-denied" } as const;
+      const raw = await tx.get("receipt", cmd.key);
+      if (raw !== undefined) {
+        const receipt = JSON.parse(raw) as { command: unknown; ids: EventId[] };
+        if (!isDeepStrictEqual(receipt.command, cmd))
+          return { ok: false, error: "key-conflict" } as const;
+        return { ok: true, ids: receipt.ids } as const;
+      }
+      const ids: EventId[] = [];
+      for (const fact of domain.decide(cmd, await state(tx, cmd.stream), now))
+        ids.push(
+          await emit(tx, await makeEvent(tx, fact, cmd.stream, cmd.actor, cmd.correlationId)),
+        );
+      await tx.put("receipt", cmd.key, JSON.stringify({ command: cmd, ids }));
+      return { ok: true, ids } as const;
+    });
+  }
   return {
     leases: leases(store, clock),
-    handle(command: Command<C>, token?: Fence) {
-      const cmd: Command<C> = JSON.parse(encode(command));
-      const fence = token && { ...token };
-      return store.transaction(async (tx) => {
-        if (!(await permits(tx, cmd.stream, fence, clock())))
-          return { ok: false, error: "stale-fence" } as const;
-        const raw = await tx.get("receipt", cmd.key);
-        if (raw !== undefined) {
-          const receipt = JSON.parse(raw) as { command: unknown; ids: EventId[] };
-          if (!isDeepStrictEqual(receipt.command, cmd))
-            return { ok: false, error: "key-conflict" } as const;
-          return { ok: true, ids: receipt.ids } as const;
-        }
-        const ids: EventId[] = [];
-        for (const fact of domain.decide(cmd, await state(tx)))
-          ids.push(await emit(tx, fact, cmd.stream, cmd.actor, cmd.correlationId));
-        await tx.put("receipt", cmd.key, JSON.stringify({ command: cmd, ids }));
-        return { ok: true, ids } as const;
-      });
-    },
-    async ingest(input: unknown) {
+    handle: (command: Command<C>, fence?: Fence) => handle(command, fence !== undefined, fence),
+    handleWorker: (command: Command<C>, fence: Fence) => handle(command, true, fence),
+    async ingest(input: unknown, sender: string) {
       let value: unknown;
       try {
         value = JSON.parse(encode(input));
@@ -134,13 +125,21 @@ export function engine<C extends Json, S extends Views>(
         return { ok: false, error: "invalid-event" } as const;
       }
       if (!validEnvelope(value)) return { ok: false, error: "invalid-event" } as const;
-      return store.transaction(async (tx) => {
+      if (sender !== value.node) return { ok: false, error: "invalid-event" } as const;
+      return transaction(async (tx) => {
         const existing = await tx.event(value.id);
         if (existing)
           return isDeepStrictEqual(existing, value)
             ? ({ ok: true, inserted: false } as const)
             : ({ ok: false, error: "id-conflict" } as const);
-        if (value.node === node || !accepted(value))
+        if (
+          value.node === node ||
+          !accepted(value) ||
+          (sender !== coordinatorNode &&
+            (value.actor.kind === "user" || !domain.acceptsPeer?.(value))) ||
+          Number(value.hlc.slice(0, 16)) > clock() + maxPeerSkewMs ||
+          value.hlc.startsWith("8640000000000000-")
+        )
           return { ok: false, error: "invalid-event" } as const;
         const last = await tx.latest(value.node);
         if (value.seq !== (last?.seq ?? 0) + 1)
@@ -151,20 +150,19 @@ export function engine<C extends Json, S extends Views>(
       });
     },
     history: () => store.transaction((tx) => tx.history()),
-    projections: () => store.transaction((tx) => state(tx)),
-    replay() {
-      return store.transaction(async (tx) => {
-        const rebuilt = await state();
-        for (const event of await tx.history()) reduce(rebuilt, event);
-        return { rebuilt, matches: isDeepStrictEqual(rebuilt, await state(tx)) };
-      });
-    },
+    projections: (stream: string) => transaction((tx) => state(tx, stream)),
+    replay: () => transaction(projections.replay),
     fireTimer() {
-      return store.transaction(async (tx) => {
+      return transaction(async (tx) => {
         const row = await tx.next("timer", clock());
         if (!row) return false;
         const { event, cause, stream, correlationId } = JSON.parse(row.body);
-        await emit(tx, event, stream, component, correlationId, cause);
+        const fact = await makeEvent(tx, event, stream, component, correlationId, cause);
+        if (!validEnvelope(fact) || !accepted(fact)) {
+          await tx.failTimer(row.key);
+          return true;
+        }
+        await append(tx, fact, true);
         await tx.finish("timer", row.key);
         return true;
       });
@@ -184,17 +182,26 @@ export function engine<C extends Json, S extends Views>(
       } catch {
         return { status: "retry", key: job.key } as const;
       }
-      return store.transaction(async (tx) => {
+      let completion: Fact;
+      try {
+        completion = {
+          type: "effect.succeeded",
+          typeVersion: 1,
+          payload: { key: job.key, result: JSON.parse(encode(result)) },
+        };
+      } catch {
+        completion = { type: "effect.result_invalid", typeVersion: 1, payload: { key: job.key } };
+      }
+      return transaction(async (tx) => {
         if (!(await tx.finish("effect", job.key))) return { status: "already-recorded" } as const;
         await emit(
           tx,
-          { type: "effect.succeeded", typeVersion: 1, payload: { key: job.key, result } },
-          job.stream,
-          component,
-          job.correlationId,
-          job.cause,
+          await makeEvent(tx, completion, job.stream, component, job.correlationId, job.cause),
         );
-        return { status: "recorded", key: job.key } as const;
+        return {
+          status: completion.type === "effect.succeeded" ? "recorded" : "invalid-result",
+          key: job.key,
+        } as const;
       });
     },
   };

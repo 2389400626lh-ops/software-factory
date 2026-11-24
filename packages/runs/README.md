@@ -1,10 +1,10 @@
 # Run state machine
 
-`decide(input, run, actor)` emits zero or one fact. Attach the authenticated envelope actor and fold facts with `reduce`, starting from `null`. A run enters the queue with a resolved policy and ordered gate definitions. The ledger retains every accepted submission, finding, decision and waiver. The projection retains the current version.
+`decide(request, run, actor, now)` emits zero or one fact. Attach the authenticated envelope actor and fold facts with `reduce`, starting from `null`. A run enters the queue with a resolved policy and ordered gate definitions. The ledger retains every accepted submission, finding, decision and waiver. The projection retains the current version.
 
-Each command carries the revision it observed and a coordinator timestamp in milliseconds. A stale command emits no fact. Parallel reporters must reconcile with the latest snapshot and resubmit only evidence for the same artifact and attempt. Gate results also name the artifact hash. The same guards apply to replay. Only trusted coordinator components report operational outcomes, freshness checks and clean rebases. Only an effector presenting the current run-scoped approval ID and hash can start applying.
+Each command carries its observed revision. The engine supplies trusted coordinator time in milliseconds separately, and the decision records it for replay. A stale command emits no fact. Parallel reporters must reconcile with the latest snapshot and resubmit only evidence for the same artifact and attempt. Gate results also name the artifact hash. The same guards apply to replay. Only trusted coordinator components report operational outcomes, freshness checks and clean rebases. Only an effector presenting the current run-scoped approval ID and hash can start applying.
 
-Submit ends the agent stage. A plan submission requests spec approval. An implementation submission starts a gate pass. Gates with the same numeric tier may report in any order. Later tiers wait for cheaper checks. The coordinator reports a verifier timeout as a failure with a fingerprint. The coordinator calls `finish_verification` after the pass closes. A missing mandatory result then counts as a failure. A first gate error leaves that gate retrying. A second mandatory error blocks the run for the workflow maintainer. Manual guidance and takeover reopen implementation without replenishing the automatic fix budget. A waiver requires an explicit override actor and a written reason. The live gate pass sends mandatory artifact failures to rollback.
+Submit ends the agent stage. A plan submission requests spec approval. An implementation submission starts a gate pass. Gates with the same numeric tier may report in any order. Later tiers wait for cheaper checks. The coordinator reports a verifier timeout as a failure with a fingerprint. The coordinator calls `finish_verification` after the pass closes. A missing mandatory result then counts as a failure. A first gate error leaves that gate retrying. A second mandatory error blocks the run for the workflow maintainer. Manual guidance and takeover reopen implementation without replenishing the automatic fix budget. A waiver requires an explicit override actor and a written reason. The override actor must also be independent of the requester, starter, agent and last pusher. After effect completion, cancel and reject are refused. A live mandatory failure or an expired live wait enters rollback, including when the wait was paused or blocked.
 
 ## Verification
 
@@ -50,7 +50,7 @@ stateDiagram-v2
     awaiting_input --> verifying_live: resolve_gate
     awaiting_input --> running: resolve_gate, respond
     awaiting_input --> blocked: resolve_gate
-    awaiting_input --> rolling_back: resolve_gate
+    awaiting_input --> rolling_back: resolve_gate, timer_fired
     approved --> applying: apply
     applying --> verifying_live: effect_completed
     rolling_back --> rolled_back: rollback_completed
@@ -70,16 +70,17 @@ stateDiagram-v2
     paused --> canceled: cancel
     stalled --> canceled: cancel
     blocked --> canceled: cancel
-    verifying_live --> canceled: cancel
     running --> stalled: lease_expired
     provisioning --> stalled: lease_expired
     verifying --> stalled: lease_expired
     queued --> expired: timer_fired
-    awaiting_input --> expired: timer_fired
     awaiting_approval --> expired: timer_fired
-    paused --> expired: timer_fired
-    blocked --> expired: timer_fired
     stalled --> expired: timer_fired
+    awaiting_input --> expired: timer_fired
+    paused --> expired: timer_fired
+    paused --> rolling_back: timer_fired
+    blocked --> expired: timer_fired
+    blocked --> rolling_back: timer_fired
     awaiting_approval --> paused: pause
     awaiting_input --> paused: pause
     paused --> awaiting_input: resume
@@ -104,9 +105,9 @@ stateDiagram-v2
 
 ## Open questions
 
-- P0-01 has yet to publish the run event catalog. The local v1 facts use dotted names, the observed revision, coordinator time and the accepted command data. Replace those codecs and confirm event granularity with the catalog owner.
-- The provisional P0-02 adapter maintains a projection keyed by run stream. Rejected commands return an empty fact list. The engine can therefore record an empty successful receipt. A caller needing an explanation will need a richer decision result. The engine owns serialization, timers, effects and stale worker fencing.
+- P0-01 has yet to publish the run event catalog. New decisions emit v2 facts. Replay retains the v1 decision rules for existing history. The local facts use dotted names, the observed revision, coordinator time and the accepted command data. Replace those codecs and confirm event granularity with the catalog owner.
+- The adapter persists one row per run. Read it with `engine.projections(stream)`. Workers report provisioning, stage completion, submissions, questions, branch completion and no-op outcomes through the fenced worker entry point. All other commands originate with the coordinator API or its scheduler. Rejected commands return an empty fact list. The engine can therefore record an empty successful receipt. A caller needing an explanation will need a richer decision result. The engine owns serialization, timers, effects and stale worker fencing.
 - The snapshot holds resolved actor IDs and one approval count. Resolver lookups, group and sequential approvals, audit sampling and authorization of system components belong to integration. Bind authenticated commands to the run stream. Policy excludes starter, agent and last pusher even when requester exclusion is disabled.
 - All human waits use the configured maximum age and expire when a coordinator timer reports the deadline. Pause preserves the deadline. A scheduler should target the current wait and revision. Reminder, escalation and custom expiry outcomes require policy and timer contracts.
-- Owner roles for connection, budget, capacity, dependency, policy and reservation blocks are provisional. A trusted retry signals the underlying condition has cleared. An operator may explicitly restart a failed infrastructure check. Gate failures require guidance, takeover, waiver, a revised artifact or rejection.
+- Owner roles for connection, budget, capacity, dependency, policy and reservation blocks are provisional. A trusted retry signals the underlying condition has cleared. An operator may explicitly restart a failed infrastructure check. Gate failures require guidance, takeover, waiver or rejection.
 - Fanout waits for all declared branches and verifies the selected artifact. Selection policy and loop continuation are resolved upstream. The projection enforces the iteration cap. Partition integration and the revert workflow itself need workflow orchestration.

@@ -37,7 +37,13 @@ function worker(dir: string, kind: Backend, schema: string, stage: string) {
 }
 
 for (const kind of backends)
-  for (const stage of ["command-committed", "claimed", "receiver-committed", "result-committed"]) {
+  for (const stage of [
+    "before-commit",
+    "command-committed",
+    "claimed",
+    "receiver-committed",
+    "result-committed",
+  ]) {
     it(`${kind} recovers after SIGKILL at ${stage}`, async () => {
       const dir = await mkdtemp(join(tmpdir(), "sf-p0-02-kill-"));
       try {

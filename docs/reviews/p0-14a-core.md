@@ -338,3 +338,25 @@ The explorer's only findings were RUNS-01, RUNS-04 and the inconclusive-gate obs
 - Coordinator promotion across machines. There is no transport yet.
 - Long runs. Nothing here ran for more than a few minutes, and the largest store held about 6,000 runs.
 - The real event catalog. P0-12 uses its provisional one.
+
+## Responses
+
+P0-18 accepted all 15 findings. The tagged regression proofs now run by default.
+
+| Finding | Resolution |
+| --- | --- |
+| CORE-01 | The trusted API and scheduler can decide commands during or after a worker lease. The worker entry point requires a domain-allowed command and checks the fence before consulting the receipt. |
+| CORE-02 | Each epoch records its grant or renewal time. Observing expiry, or a clock correction behind that grant, retires the epoch durably. Reacquisition uses the current wall clock. |
+| CORE-03 | Enqueue validates timer facts. A validator change can quarantine an already queued row when it comes due. Other timers continue. |
+| CORE-04 | Ingest enforces configurable future skew and reserves the ceiling of the HLC range. |
+| CORE-05 | JSON round-trip checks accept negative zero and canonicalize it before reduction. A receiver result that still cannot be represented gets a durable failure fact and finishes the row. |
+| CORE-06 | Durable enqueue ordinals order eligible effects. Claims move retries behind the existing queue and ahead of later arrivals. Version 1 rows recover originating event order. Old intents from the same event retain key order because v1 did not record their relative positions. |
+| CORE-07 | Per-stream projections reduce one row. The proof now uses a scalar count per stream. A second test measures projection reads and writes through the real run adapter. Replay uses keyset pages within the transaction. |
+| CORE-08 | Ingest binds the envelope node to the authenticated sender. Replicas accept user-attributed facts only from the configured coordinator. Worker-originated facts require domain opt-in. The run proof now exercises actual ingest on both stores. |
+| RUNS-01 | Live verification, including waits originating there, refuses cancel and reject. Expiry of a live wait enters rollback. |
+| RUNS-02 | A gate-failure block refuses fresh submissions until human intervention. |
+| RUNS-03 | The engine passes trusted decision time separately. The proofs pass a forged legacy body timestamp and an independent coordinator time. |
+| RUNS-04 | A waiver also excludes the starter and last pusher. |
+| RUNS-05 | Pending and retrying shadow gates do not hold up later tiers. |
+| TEST-01 | The generator explores reachable snapshots with valid evidence and actor capabilities. It asserts every command/source/destination edge, quorum and gate clearance at approval, and the allowed post-effect terminal outcomes. |
+| TEST-02 | Fast-check selects a fresh seed and reports it on failure. The suite runs 64 command histories, models lease operations across clock jumps, checks invalid and regressing peer events, and kills a process after the transaction callback's writes and before database commit. |

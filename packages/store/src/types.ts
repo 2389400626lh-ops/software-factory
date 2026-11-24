@@ -16,10 +16,17 @@ export interface StoreTransaction {
   event(id: string): Promise<EventEnvelope | undefined>;
   latest(node: string): Promise<EventEnvelope | undefined>;
   append(event: EventEnvelope): Promise<void>;
+  historyPage(
+    after: number | string,
+    limit: number,
+  ): Promise<{ position: number | string; event: EventEnvelope }[]>;
+  projectionRows(): Promise<{ key: string; value: string }[]>;
+  removeProjection(key: string): Promise<void>;
   history(): Promise<EventEnvelope[]>;
   enqueue(row: Pending): Promise<void>;
   next(kind: Queue, through: number): Promise<Pending | undefined>;
   deferEffect(key: string, due: number): Promise<void>;
+  failTimer(key: string): Promise<void>;
   finish(kind: Queue, key: string): Promise<boolean>;
 }
 
