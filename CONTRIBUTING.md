@@ -1,8 +1,8 @@
 # Contributing
 
-Thanks for your interest. The project is in Phase 0, so the contracts are still moving; the best contributions right now are issues and design feedback.
+Thanks for your interest. Phase 0 is done, but the contracts are still moving until v1beta1 is frozen, so the best contributions right now are issues and design feedback.
 
-## Good first areas, once Phase 0 lands
+## Good first areas
 
 - **Sandbox adapters.** Implement `SandboxProvider` for a new provider in `packages/sandbox/adapters/<name>`, and make it pass the shared conformance suite. The adapter guide lives in `packages/sandbox/README.md`.
 - **Domain packs.** New workflow templates, gates and artifact renderers.
@@ -13,4 +13,29 @@ Thanks for your interest. The project is in Phase 0, so the contracts are still 
 - Read [AGENTS.md](AGENTS.md); its toolchain and code-style rules apply to humans too.
 - `bun run check` must pass.
 - Copied third-party code needs an entry in [THIRD_PARTY.md](THIRD_PARTY.md).
-- Licensing and contributor terms (DCO or CLA) will be settled before the repository goes public.
+- Open a pull request against `main`. It merges once the `CI passed` check is green.
+
+## License
+
+The project is licensed under the [Apache License 2.0](LICENSE). By contributing, you agree that your contribution is licensed under it too (section 5 of the license). You keep the copyright on your work.
+
+## Sign off your commits
+
+We use the [Developer Certificate of Origin](https://developercertificate.org/) (DCO) instead of a contributor license agreement. Signing off a commit certifies that you wrote it, or otherwise have the right to submit it under the project's license. Add the sign-off with `-s`:
+
+```sh
+git commit -s -m "Fix the lease renewal race"
+```
+
+That appends a line with the name and email from your git config, which must match the commit's author:
+
+```text
+Signed-off-by: Your Name <you@example.com>
+```
+
+The `DCO sign-off` CI job checks every commit in a pull request. If it fails, add the missing sign-offs and force-push:
+
+```sh
+git rebase --signoff origin/main
+git push --force-with-lease
+```

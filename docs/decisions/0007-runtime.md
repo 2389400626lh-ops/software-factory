@@ -119,7 +119,7 @@ Rules for runtime-neutral code:
 
 ## Open questions
 
-- Raise the repo's Bun floor to 1.4.5 (`packageManager`, `engines.bun`)? Recommended, and outside this task's lane.
+- ~~Raise the repo's Bun floor to 1.4.5 (`packageManager`, `engines.bun`)?~~ Done on 2026-11-24: `packageManager`, `engines.bun`, CI and the lead's machine are on 1.4.5.
 - `bun.lock` was not committed with this branch: adding `spikes/runtime` needs the lead to regenerate it after merge (`@hono/node-server`, `ajv`, `dockerode`, `hono`, `kysely`, `yaml`, `@types/dockerode`).
 - Root `tsconfig.json` does not include `spikes/*`, and root Vitest/`bun test` don't run them. `spikes/runtime` has its own `tsconfig.json` (`bunx tsc -p spikes/runtime/tsconfig.json` passes). P0-13 can decide whether the spike's selftest belongs in CI. The best outcome is that the real coordinator takes over the same smoke test.
 - Should the Node fallback ship as JavaScript built with a bundler (esbuild/tsdown), or as Node SEA? Not decided here; the first is simpler.

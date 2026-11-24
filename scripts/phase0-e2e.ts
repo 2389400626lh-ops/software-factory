@@ -23,12 +23,13 @@
  *   bun run phase0:e2e --only adrs,cel # a subset, by step id
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LOGS = join(ROOT, ".phase0-e2e");
+const ARR_EVIDENCE = join(LOGS, "arr-evidence");
 const PG_URL = "postgres://postgres:test-token-p0-02@127.0.0.1:55432/factory_test";
 
 type Outcome = "pass" | "fail" | "skip";
@@ -59,13 +60,14 @@ function cmdStep(
   covers: string,
   name: string,
   argv: string[],
-  opts: { cwd?: string; env?: Record<string, string>; expect?: RegExp } = {},
+  opts: { cwd?: string; env?: Record<string, string>; expect?: RegExp; before?: () => void } = {},
 ): Step {
   return {
     id,
     covers,
     name,
     run() {
+      opts.before?.();
       const r = sh(id, argv, opts);
       if (r.status !== 0)
         return { outcome: "fail", note: `exit ${r.status}, see .phase0-e2e/${id}.log` };
@@ -167,11 +169,14 @@ const STEPS: Step[] = [
     "spikes/gateway/run.sh",
     "--mutations",
   ]),
-  cmdStep("spike-arr", "6", "P0-05 ARR: self-host, strict pulls, tamper", [
-    "bash",
-    "spikes/arr/run.sh",
-    join(LOGS, "arr-evidence.txt"),
-  ]),
+  cmdStep(
+    "spike-arr",
+    "6",
+    "P0-05 ARR: self-host, strict pulls, tamper",
+    ["bash", "spikes/arr/run.sh", ARR_EVIDENCE],
+    // run.sh refuses an output directory that already exists, so clear the last run's evidence.
+    { before: () => rmSync(ARR_EVIDENCE, { recursive: true, force: true }) },
+  ),
   { id: "adrs", covers: "7", name: "ADRs complete (go/no-go, not verified)", run: checkAdrs },
 ];
 

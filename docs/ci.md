@@ -19,11 +19,12 @@ CI lives in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Every job
 | `store-postgres` | Store tests against a Postgres service container | hook | `scripts/ci/store-postgres.sh` |
 | `factory-binary` | The compiled `factory` binary runs | hook | `scripts/ci/factory-binary-smoke.sh` |
 | `factory-net` | `gofmt`, `go vet` and `go test` for `go/factory-net` | hook | `scripts/ci/factory-net-test.sh` |
+| `dco` | Every commit in a pull request has a DCO sign-off from its author | pull requests | `scripts/ci/dco-check.sh` |
 | `ci-passed` | Fails if any job above failed or was cancelled | always | inline `jq` check |
 
-Branch protection should require `CI passed`, not each job. A job skipped by design (a hook that doesn't apply yet) counts as passed.
+Branch protection on `main` requires `CI passed` (from GitHub Actions), not each job. A job skipped by design (a hook that doesn't apply yet, or `dco` on a push) counts as passed.
 
-Setup shared by the jobs lives in [`.github/actions/setup-workspace`](../.github/actions/setup-workspace/action.yml): Node 24 from `.nvmrc`, Bun 1.2.15, a cache of Bun's install cache keyed on `bun.lock`, and `bun install --frozen-lockfile`.
+Setup shared by the jobs lives in [`.github/actions/setup-workspace`](../.github/actions/setup-workspace/action.yml): Node 24 from `.nvmrc`, Bun 1.4.5, a cache of Bun's install cache keyed on `bun.lock`, and `bun install --frozen-lockfile`.
 
 The workflow runs on pushes to `main` and on every pull request. Its `permissions` are `contents: read`. A new run cancels the run it supersedes for the same PR or branch. No job uses a secret.
 
@@ -106,7 +107,7 @@ Use the port range for your task from `docs/phase-0/plan.md`. Never put a real p
 ## Pinned versions
 
 - Actions are pinned by commit SHA, with the tag in a trailing comment. Current pins: `actions/checkout` v7.0.1, `actions/setup-node` v7.1.0, `actions/setup-go` v7.1.0, `actions/cache` v6.1.0, `oven-sh/setup-bun` v2.2.0. They were resolved from the tags on 2026-11-24.
-- Bun is pinned to 1.2.15, the same as `packageManager` in `package.json`. Node comes from `.nvmrc`.
+- Bun is pinned to 1.4.5, the same as `packageManager` in `package.json`. Node comes from `.nvmrc`.
 - gitleaks 8.30.1 and actionlint 1.7.12, each checked against a SHA-256 in its install script.
 - The Postgres service is `postgres:17-alpine`, pinned by digest.
 
@@ -142,7 +143,7 @@ Verified locally on macOS arm64, Node 24.22.3, Bun 1.2.15:
 
 Not verified:
 
-- The workflow has not run on GitHub Actions. Push is out of scope for this task, so the first real run is the test. In particular, the `services:` port mapping and the `ci-passed` `jq` check have only been reasoned about.
+- ~~The workflow has not run on GitHub Actions.~~ It has run on every push to `main` since 2026-11-24, including the Postgres service and the `ci-passed` check.
 - The Linux install paths of gitleaks and actionlint have only been checked against their published checksums, not run on a Linux machine.
 - The license check has not been run against a package set with a real GPL dependency. Its logic was checked with probes only.
 
@@ -152,8 +153,8 @@ Not verified:
 2. **Postgres port in CI.** The job binds the service to `127.0.0.1:5432`. Locally the plan's range is 55432. The two don't need to match, because the URL comes from the job.
 3. **`factory` entry point and smoke check.** The default entry is `packages/cli/src/index.ts`, and the smoke test only runs `--help`. P0-11 should replace that with real commands such as `validate examples/`, and say whether `--help` should exit 0.
 4. **Go integration tests.** The `factory-net` hook runs unit tests only. Tests that need Docker or Headscale should get their own job with their own switch.
-5. **MPL-2.0 is allowed.** `lightningcss`, pulled in by Vite, is MPL-2.0. The allow list accepts it as file-level copyleft that we use unmodified. Confirm that before the public release.
+5. ~~**MPL-2.0 is allowed.**~~ Confirmed by the owner on 2026-11-24. `lightningcss`, pulled in by Vite, is MPL-2.0, file-level copyleft that we use unmodified.
 6. **License check reads `node_modules`, not `bun.lock`.** It depends on `bun install` having placed every package. A lockfile-based check would be stricter; it would need a tool that reads `bun.lock`.
-7. **macOS binary re-sign.** `factory-binary-smoke.sh` ad-hoc re-signs the compiled binary on Darwin, because Bun's output was SIGKILLed on this machine. It's unclear whether this affects every Bun version or only this one. CI runs on Linux, so this is local-only.
+7. **macOS binary re-sign.** `factory-binary-smoke.sh` ad-hoc re-signs the compiled binary on Darwin, because Bun 1.2.15's output was SIGKILLed on this machine. ADR-0007 found Bun 1.4.5 fixes it, and the repo now requires 1.4.5; the re-sign stays as a harmless fallback. CI runs on Linux, so this is local-only.
 8. **Dependency updates.** No Dependabot or Renovate config is in place. Action SHA pins will go stale until one exists. That config is outside this task's lane.
-9. **Branch protection.** Make `CI passed` a required check on `main`. That's a repo setting, not a file.
+9. ~~**Branch protection.**~~ Done on 2026-11-24: `main` requires `CI passed`. Admins can still push directly in an emergency.
