@@ -16,7 +16,7 @@ const db =
   backend === "sqlite"
     ? await openSqlite(join(dir, "factory.db"))
     : await openPostgres({
-        connectionString: process.env.SF_P0_02_PG_URL,
+        connectionString: process.env.SF_TEST_POSTGRES_URL,
         options: `-c search_path=${schema}`,
       });
 const app = engine(db, "test", toy, () => (stop === "recover" ? 1000 : 100));

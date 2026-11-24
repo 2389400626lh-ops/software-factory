@@ -42,7 +42,7 @@ From the repository root, run the full matrix with the disposable test database:
 source ~/.nvm/nvm.sh && nvm use
 bun install
 packages/store/scripts/postgres.sh start
-export SF_P0_02_PG_URL='postgres://postgres:test-token-p0-02@127.0.0.1:55432/factory_test'
+export SF_TEST_POSTGRES_URL='postgres://postgres:test-token-p0-02@127.0.0.1:55432/factory_test'
 bun run check
 packages/store/scripts/postgres.sh stop
 ```

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Hook (P0-02): store tests against Postgres.
 #
-# Runs packages/store under Vitest (Node 24) and under `bun test`. It needs
+# The store is exercised through the engine tests in packages/core, under
+# Vitest (Node 24) and under `bun test`. It needs
 # SF_TEST_POSTGRES_URL. CI points it at a Postgres service container; locally
 # the hook is skipped unless you set the variable yourself.
 set -euo pipefail
@@ -23,6 +24,6 @@ if [ -z "${SF_TEST_POSTGRES_URL:-}" ]; then
 fi
 
 echo "store-postgres: Vitest on Node"
-bun run test -- packages/store
+bun run test -- packages/core
 echo "store-postgres: bun test"
-bun test packages/store
+bun test packages/core
