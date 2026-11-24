@@ -1,0 +1,15 @@
+{
+  "name": "@agentrail/verifier",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@agentrail/cel": "workspace:*",
+    "@agentrail/contracts": "workspace:*",
+    "@agentrail/gates": "workspace:*",
+    "@agentrail/sandbox": "workspace:*",
+    "saxes": "6.0.0"
+  }
+}
