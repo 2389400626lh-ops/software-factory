@@ -5,6 +5,13 @@ import { expect, it } from "vitest";
 import { type CatalogSnapshot, type Command, decideCatalog, reduceCatalog } from "../src/index.ts";
 import { driver, sys } from "./fixture.ts";
 
+// The test picks the SQLite driver for its runtime (ADR-0007); each import is lazy.
+const sqliteOpen = (
+  process.versions.bun
+    ? await import("@agentrail/store/sqlite-bun")
+    : await import("@agentrail/store/sqlite-node")
+).open;
+
 const statusCommands = [
   { type: "pause" },
   { type: "resume" },
@@ -139,7 +146,7 @@ it("appends a catalog event to SQLite and replays its stored envelope", async ()
   if (result.kind !== "event") throw Error(JSON.stringify(result));
   const created = d.log[0];
   if (!created) throw Error("missing creation fact");
-  const db = await openSqlite(":memory:");
+  const db = await openSqlite(sqliteOpen, ":memory:");
   try {
     await db.transaction(async (tx) => {
       await tx.append({ ...envelope, ...created, id: snapshot.lastEventId, seq: 1, hlc: "1" });

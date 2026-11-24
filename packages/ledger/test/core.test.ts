@@ -10,6 +10,13 @@ import { describe, expect, it } from "vitest";
 import { entriesOf, type LedgerState, ledgerProjection, projectLedger } from "../src/index.ts";
 import { exampleEvents, gatePass, hash, makeLog, resolve, startRun } from "./support.ts";
 
+// The test picks the SQLite driver for its runtime (ADR-0007); each import is lazy.
+const sqliteOpen = (
+  process.versions.bun
+    ? await import("@agentrail/store/sqlite-bun")
+    : await import("@agentrail/store/sqlite-node")
+).open;
+
 type Body = { type: string; typeVersion: number; payload: Json };
 
 const domain: Domain<Body, { ledger: Json }> = {
@@ -52,7 +59,7 @@ describe("the ledger as a core projection", () => {
       ...verifyOnlyLog(),
     ];
     let now = 0;
-    const store = await openSqlite(":memory:");
+    const store = await openSqlite(sqliteOpen, ":memory:");
     const factory = engine(store, "coord", domain, () => now);
     for (const event of source) {
       now = Date.parse(event.occurredAt);

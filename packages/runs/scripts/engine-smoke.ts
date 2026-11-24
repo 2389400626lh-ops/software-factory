@@ -12,7 +12,19 @@ const source = (pkg: string) =>
   pathToFileURL(resolve(checkout, "packages", pkg, "src", "index.ts")).href;
 const { engine } = await import(source("core"));
 const { openSqlite } = await import(source("store"));
-const store = await openSqlite(":memory:");
+// The entry point picks the SQLite driver for its runtime (ADR-0007).
+const { open } = await import(
+  pathToFileURL(
+    resolve(
+      checkout,
+      "packages",
+      "store",
+      "src",
+      process.versions.bun ? "sqlite-bun.ts" : "sqlite-node.ts",
+    ),
+  ).href
+);
+const store = await openSqlite(open, ":memory:");
 try {
   let now = 0;
   const coordinator = engine(store, "local", runDomain, () => now);

@@ -85,9 +85,33 @@ function runTs(args: string[], env: Record<string, string>): Promise<Result> {
   });
 }
 
-function runLive(bin: string): Promise<Result> {
+/**
+ * A port nothing is listening on right now. A fixed port collided when several checkouts ran
+ * this suite at once (parallel agents), and the losing run printed nothing.
+ */
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const { port } = probe.address() as AddressInfo;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+async function runLive(bin: string): Promise<Result> {
+  const port = await freePort();
   return runTs(
-    ["--live", "--scenario", "claude.recipe", "--out", join(dir, "out"), "--proxy-port", "55611"],
+    [
+      "--live",
+      "--scenario",
+      "claude.recipe",
+      "--out",
+      join(dir, "out"),
+      "--proxy-port",
+      String(port),
+    ],
     {
       PATH: `${bin}:${process.env.PATH ?? ""}`,
       SF_ALLOW_LIVE: "1",
