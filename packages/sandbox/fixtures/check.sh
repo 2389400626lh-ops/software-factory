@@ -2,6 +2,10 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/../../.."
+if ! command -v docker >/dev/null || ! docker info >/dev/null 2>&1; then
+  echo "Skipping Docker and SSH conformance: Docker CLI or daemon unavailable."
+  exit 0
+fi
 if [[ $(node -p 'process.versions.node.split(".")[0]') != 24 ]]; then
   echo "Load the repository's Node 24 with nvm use before running this script." >&2
   exit 1
@@ -32,8 +36,8 @@ chmod 644 "$SANDBOX_SSH_PUBLIC_KEY"
 ready=0
 for attempt in {1..30}; do
   if public_key=$("${compose[@]}" exec -T sshd cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null); then
-    printf '[127.0.0.1]:57022 %s\n' "$public_key" > "$SANDBOX_SSH_KNOWN_HOSTS"
-    if ssh -F /dev/null -T -p 57022 -l sandbox -i "$SANDBOX_SSH_IDENTITY_FILE" \
+    printf '[127.0.0.1]:57122 %s\n' "$public_key" > "$SANDBOX_SSH_KNOWN_HOSTS"
+    if ssh -F /dev/null -T -p 57122 -l sandbox -i "$SANDBOX_SSH_IDENTITY_FILE" \
       -o BatchMode=yes -o StrictHostKeyChecking=yes \
       -o "UserKnownHostsFile=$SANDBOX_SSH_KNOWN_HOSTS" -o ConnectTimeout=2 \
       127.0.0.1 true 2>/dev/null; then

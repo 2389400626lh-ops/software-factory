@@ -1,55 +1,84 @@
 // These helpers run at the execution site on all three reference transports.
 // Keep credentials in the worker. Only non-secret command arguments travel here.
 export const supervisor = `
-import json, os, pathlib, select, signal, subprocess, sys, time
+import json, os, pathlib, select, signal, subprocess, sys, threading, time
 
-root, cwd, overrides, timeout, *argv = sys.argv[1:]
+root, cwd, overrides, env_mode, timeout, input_size, *argv = sys.argv[1:]
 root = pathlib.Path(root).resolve(strict=True)
 cwd = (root / cwd).resolve(strict=True)
 if not cwd.is_relative_to(root):
     sys.exit("Working directory escapes sandbox workspace")
-env = {**os.environ, "HOME": str(root), **json.loads(overrides)}
+env = json.loads(overrides)
+if env_mode == "merge":
+    env = {**os.environ, "HOME": str(root), **env}
 deadline = time.monotonic() + float(timeout) if timeout else None
-readable, _, _ = select.select([0], [], [], 0)
-if readable and not os.read(0, 1):
-    sys.exit(253)
+
+# Read exactly the initial frame, leaving any queued control bytes untouched.
+payload = bytearray()
+size = int(input_size)
+while len(payload) < size:
+    chunk = os.read(0, min(size - len(payload), 65536))
+    if not chunk:
+        sys.exit(253)
+    payload.extend(chunk)
 
 try:
-    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+    proc = subprocess.Popen(argv, cwd=cwd, env=env,
+                            stdin=subprocess.PIPE if payload else subprocess.DEVNULL,
                             start_new_session=True)
 except FileNotFoundError:
     sys.exit(127)
 except PermissionError:
     sys.exit(126)
 
-def kill_group():
+def signal_group(signum):
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(proc.pid, signum)
     except ProcessLookupError:
         pass
-    proc.wait()
 
 def disconnected(_signum, _frame):
-    kill_group()
     sys.exit(253)
 
 signal.signal(signal.SIGHUP, disconnected)
 signal.signal(signal.SIGTERM, disconnected)
 
-while True:
-    result = proc.poll()
-    if result is not None:
-        # Do not leave background jobs in the command's process group.
-        kill_group()
-        sys.exit(result if result >= 0 else 128 - result)
-    left = deadline - time.monotonic() if deadline else 0.05
-    if left <= 0:
-        kill_group()
-        sys.exit(252)
-    readable, _, _ = select.select([0], [], [], min(left, 0.05))
-    if readable and not os.read(0, 1):
-        kill_group()
-        sys.exit(253)
+def write_input():
+    try:
+        with proc.stdin as dest:
+            dest.write(payload)
+    except BrokenPipeError:
+        pass
+
+signals = {b"I": signal.SIGINT, b"T": signal.SIGTERM, b"K": signal.SIGKILL}
+sent = set()
+try:
+    # A child that never reads stdin must still be interruptible.
+    if payload:
+        threading.Thread(target=write_input, daemon=True).start()
+    while True:
+        result = proc.poll()
+        if result is not None:
+            if -result in sent:
+                sys.exit(253)
+            sys.exit(result if result >= 0 else 128 - result)
+        left = deadline - time.monotonic() if deadline else 0.05
+        if left <= 0:
+            sys.exit(252)
+        readable, _, _ = select.select([0], [], [], min(left, 0.05))
+        if readable:
+            control = os.read(0, 1)
+            if not control:
+                sys.exit(253)
+            if control == b"X":
+                sys.exit(252)
+            signum = signals[control]
+            sent.add(signum)
+            signal_group(signum)
+finally:
+    # Also clean up any remaining members of the command's process group.
+    signal_group(signal.SIGKILL)
+    proc.wait()
 `;
 
 export const fileTool = `

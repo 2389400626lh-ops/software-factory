@@ -124,6 +124,90 @@ export function sandboxConformance(
     );
 
     it(
+      "writes string and binary stdin, then closes it",
+      () =>
+        withSandbox(async (box) => {
+          for (const stdin of ["a prompt\n☃\0", Uint8Array.of(0, 255, 13, 10)]) {
+            const proc = await box.exec(["cat"], { stdin, timeoutMs: 5_000 });
+            const [stdout, stderr, exit] = await Promise.all([
+              collect(proc.stdout),
+              collect(proc.stderr),
+              proc.exit,
+            ]);
+            assert.deepEqual(stdout, Buffer.from(stdin));
+            assert.equal(stderr.length, 0);
+            assert.deepEqual(exit, { code: 0, reason: "exit" });
+          }
+        }),
+      timeout,
+    );
+
+    it(
+      "delivers SIGINT to a command that traps it",
+      () =>
+        withSandbox(async (box) => {
+          const proc = await box.exec(
+            [
+              "sh",
+              "-c",
+              'trap "printf handled; exit 42" INT; echo ready; while :; do sleep 1; done',
+            ],
+            { timeoutMs: 5_000 },
+          );
+          let stdout = "";
+          const read = (async () => {
+            for await (const chunk of proc.stdout) {
+              const wasReady = stdout.includes("\n");
+              stdout += Buffer.from(chunk).toString();
+              if (!wasReady && stdout.includes("\n")) await proc.kill("SIGINT");
+            }
+          })();
+          const [exit] = await Promise.all([proc.exit, read, collect(proc.stderr)]);
+          assert.equal(stdout, "ready\nhandled");
+          assert.deepEqual(exit, { code: 42, reason: "exit" });
+        }),
+      timeout,
+    );
+
+    it(
+      "can escalate through SIGINT and SIGTERM to SIGKILL",
+      () =>
+        withSandbox(async (box) => {
+          const proc = await box.exec(
+            [
+              "sh",
+              "-c",
+              `trap 'echo int' INT; trap 'echo term' TERM; echo "$$"; while :; do sleep 1; done`,
+            ],
+            { stdin: new Uint8Array(256 * 1024), timeoutMs: 8_000 },
+          );
+          const signals = [] as Promise<void>[];
+          let stdout = "";
+          const requests = ["SIGINT", "SIGTERM", "SIGKILL"] as const;
+          const read = (async () => {
+            for await (const chunk of proc.stdout) {
+              stdout += Buffer.from(chunk).toString();
+              const signal = requests[signals.length];
+              if (signal && stdout.split("\n").length > signals.length + 1) {
+                signals.push(proc.kill(signal));
+              }
+            }
+          })();
+          const [exit] = await Promise.all([proc.exit, read, collect(proc.stderr)]);
+          await Promise.all(signals);
+          assert.equal(exit.reason, "killed");
+          const [pid, ...messages] = stdout.trim().split("\n");
+          assert(pid && /^[1-9]\d*$/.test(pid));
+          assert.deepEqual(messages, ["int", "term"]);
+          assert.equal(
+            (await run(box, ["sh", "-c", 'kill -0 "$1" 2>/dev/null', "fixture", pid])).exit.code,
+            1,
+          );
+        }),
+      timeout,
+    );
+
+    it(
       "kills the command on timeout before reporting exit",
       () =>
         withSandbox(async (box) => {

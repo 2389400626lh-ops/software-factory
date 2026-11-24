@@ -11,6 +11,9 @@
   "scripts": {
     "goldens": "bun scripts/update-goldens.ts"
   },
+  "dependencies": {
+    "@agentrail/sandbox": "workspace:*"
+  },
   "devDependencies": {
     "fast-check": "^4.3.0"
   }

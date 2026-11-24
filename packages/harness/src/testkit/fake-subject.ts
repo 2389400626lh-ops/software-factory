@@ -14,7 +14,7 @@ import { DEFAULT_PERMISSION_POLICY } from "../permission.ts";
 import type { ProcessRunner } from "../process.ts";
 import { claudeCodeProtocol, codexProtocol } from "../protocols.ts";
 import type { ConformanceScenario, ConformanceSubject, ScenarioSetup } from "./conformance.ts";
-import { FAKE_HARNESS_PATH, fixtureScenario } from "./fixtures.ts";
+import { FAKE_HARNESS_PATH, type FixtureScenario, fixtureScenario } from "./fixtures.ts";
 
 /** Made-up prices for a made-up model, so cost estimation has something to work on. */
 export const TEST_PRICE_TABLE: PriceTable = {
@@ -80,8 +80,31 @@ const CODEX_PLANS: Record<ConformanceScenario, ScenarioPlan> = {
 
 export interface FakeExecSubjectOptions {
   readonly runner?: ProcessRunner;
+  /** Stage the fake harness at the execution site and return paths as seen there. */
+  readonly workspace?: (fixture: FixtureScenario) => Promise<FakeExecWorkspace>;
   /** Gap between escalating signals. Default 300 ms, to keep the suite fast. */
   readonly signalGraceMs?: number;
+}
+
+interface FakeExecWorkspace {
+  readonly runner: ProcessRunner;
+  readonly command: { path: string; prefixArgs: readonly string[] };
+  readonly cwd: string;
+  readonly env: SessionSpec["env"];
+  readonly configDir: string;
+  readonly cleanup: NonNullable<ScenarioSetup["cleanup"]>;
+}
+
+function localWorkspace(runner = createLocalProcessRunner()): FakeExecWorkspace {
+  const dir = mkdtempSync(join(tmpdir(), "sf-p0-03-"));
+  return {
+    runner,
+    command: { path: process.execPath, prefixArgs: [FAKE_HARNESS_PATH] },
+    cwd: dir,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir },
+    configDir: join(dir, "config"),
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
 }
 
 export function fakeExecSubject(
@@ -95,23 +118,25 @@ export function fakeExecSubject(
     async setup(scenario): Promise<ScenarioSetup> {
       const plan = plans[scenario];
       const fixture = fixtureScenario(plan.fixture);
-      const dir = mkdtempSync(join(tmpdir(), "sf-p0-03-"));
+      const { runner, command, cwd, env, configDir, cleanup } = options.workspace
+        ? await options.workspace(fixture)
+        : localWorkspace(options.runner);
       const driver = createExecDriver({
         protocol: harness === "claude-code" ? claudeCodeProtocol() : codexProtocol(),
-        runner: options.runner ?? createLocalProcessRunner(),
-        command: { path: process.execPath, prefixArgs: [FAKE_HARNESS_PATH] },
+        runner,
+        command,
         extraEnv: { FAKE_HARNESS_SCENARIO: plan.fixture, ...plan.knobs },
         timing: { signalGraceMs: options.signalGraceMs ?? 300, exitGraceMs: 1000 },
       });
       const spec: SessionSpec = {
         runId: "r_conformance",
         stageId: "implement",
-        cwd: dir,
-        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir },
+        cwd,
+        env,
         model: harness === "claude-code" ? "claude-sonnet-4-6" : "gpt-test-model",
         modelProxy: { baseUrl: "http://127.0.0.1:55500/model-proxy" },
         permissions: DEFAULT_PERMISSION_POLICY,
-        isolation: { configDir: join(dir, "config") },
+        isolation: { configDir },
         priceTable: TEST_PRICE_TABLE,
         ...(plan.idleTimeoutMs ? { limits: { idleTimeoutMs: plan.idleTimeoutMs } } : {}),
       };
@@ -120,7 +145,7 @@ export function fakeExecSubject(
         spec,
         prompts: fixture.turns.map((t) => t.prompt),
         expectedResults: fixture.turns.map((t) => t.expect.result),
-        cleanup: () => rmSync(dir, { recursive: true, force: true }),
+        cleanup,
       };
     },
   };

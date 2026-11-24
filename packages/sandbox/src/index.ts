@@ -62,8 +62,14 @@ export type ExecOptions = {
   cwd?: string;
   /** Overrides the non-secret environment set at creation. */
   env?: Readonly<Record<string, string>>;
+  /** Supply the entire child environment instead of inheriting or merging defaults. */
+  envMode?: "merge" | "replace";
+  /** UTF-8 text or raw bytes. The child's stdin is closed after the input. */
+  stdin?: string | Uint8Array;
   timeoutMs?: number;
 };
+
+export type SandboxSignal = "SIGINT" | "SIGTERM" | "SIGKILL";
 
 export type ProcessExit =
   | { reason: "exit"; code: number }
@@ -75,8 +81,11 @@ export type SandboxProcess = {
   stderr: AsyncIterable<Uint8Array>;
   /** Settles when the command exits, independently of fully consuming its output. */
   exit: Promise<ProcessExit>;
-  /** Idempotent. Terminates the command in the sandbox and waits for termination. */
-  kill(): Promise<void>;
+  /**
+   * Sends a signal at the execution site and waits for exit. Defaults to SIGTERM.
+   * A caller can request a stronger signal while an earlier call is still waiting.
+   */
+  kill(signal?: SandboxSignal): Promise<void>;
 };
 
 export type SandboxFiles = {
