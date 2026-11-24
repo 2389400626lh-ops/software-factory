@@ -12,7 +12,7 @@ const grant: RunGrant = {
 };
 
 // REVIEW P0-14b: MP-01
-it.skip("checks run liveness at budget reservation before dispatch", async () => {
+it("checks run liveness at budget reservation before dispatch", async () => {
   const registry = new RunRegistry({ now: () => 1 });
   await registry.issue(grant);
   registry.revoke(grant.runId);
@@ -20,14 +20,14 @@ it.skip("checks run liveness at budget reservation before dispatch", async () =>
 });
 
 // REVIEW P0-14b: MP-02
-it.skip("issues at most one model credential across concurrent coordinator retries", async () => {
+it("issues at most one model credential across concurrent coordinator retries", async () => {
   const registry = new RunRegistry({ now: () => 1 });
   const results = await Promise.allSettled([registry.issue(grant), registry.issue(grant)]);
   expect(results.filter((entry) => entry.status === "fulfilled").length).toBe(1);
 });
 
 // REVIEW P0-14b: MP-03
-it.skip("accounts for billable output when a successful response omits usage", async () => {
+it("accounts for billable output when a successful response omits usage", async () => {
   const registry = new RunRegistry({ now: () => 1 });
   const token = await registry.issue(grant);
   const handler = createModelProxy({

@@ -10,6 +10,7 @@ export type {
   RunGrant,
   RunUsageSummary,
   Usage,
+  UsageBasis,
   UsageRecord,
 } from "./types.ts";
 export { extractUsage, mergeUsage, SseUsageTracker, totalTokens, ZERO_USAGE } from "./usage.ts";

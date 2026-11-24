@@ -50,6 +50,12 @@ export function mergeUsage(a: Usage, b: Usage): Usage {
 /** Watches SSE bytes as they pass and keeps the running usage. It never changes the bytes. */
 export class SseUsageTracker {
   usage: Usage = ZERO_USAGE;
+  /**
+   * True once the provider's closing usage report has passed: Anthropic's `message_delta`
+   * (`message_start` only carries the input count and a placeholder for output), or any usage
+   * object from OpenAI, which reports once at the end. Until then `usage` is a lower bound.
+   */
+  final = false;
   #provider: Provider;
   #decoder = new TextDecoder();
   #buffer = "";
@@ -74,8 +80,12 @@ export class SseUsageTracker {
     const data = line.slice(5).trim();
     if (data === "" || data === "[DONE]") return;
     try {
-      const u = extractUsage(this.#provider, JSON.parse(data));
-      if (u) this.usage = mergeUsage(this.usage, u);
+      const event: unknown = JSON.parse(data);
+      const u = extractUsage(this.#provider, event);
+      if (!u) return;
+      this.usage = mergeUsage(this.usage, u);
+      const type = (event as { type?: unknown }).type;
+      if (this.#provider !== "anthropic" || type === "message_delta") this.final = true;
     } catch {
       // Not JSON: ignore. The bytes still reach the client unchanged.
     }

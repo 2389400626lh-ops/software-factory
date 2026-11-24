@@ -44,6 +44,14 @@ export type Outcome =
   | "refused_body"
   | "refused_unconfigured";
 
+/**
+ * Where a charged usage figure came from.
+ * - `reported`: the provider's own final count for the response.
+ * - `reserved`: the provider did not report a final count for work it did (or may have done),
+ *   so the request's reserved worst case was charged in its place.
+ */
+export type UsageBasis = "reported" | "reserved";
+
 /** One line of the usage log. Never holds a token or a key. */
 export interface UsageRecord {
   ts: number;
@@ -54,7 +62,9 @@ export interface UsageRecord {
   status: number;
   outcome: Outcome;
   streamed: boolean;
+  /** What the run was charged for this request. */
   usage: Usage;
+  usageBasis: UsageBasis;
   durationMs: number;
 }
 

@@ -1,5 +1,5 @@
 import { modelMatches, type Reservation, type RunRegistry } from "./registry.ts";
-import type { Outcome, Provider, Usage, UsageRecord } from "./types.ts";
+import type { Outcome, Provider, Usage, UsageBasis, UsageRecord } from "./types.ts";
 import { extractUsage, SseUsageTracker, totalTokens, ZERO_USAGE } from "./usage.ts";
 
 type WebBody = NonNullable<ConstructorParameters<typeof Response>[0]>;
@@ -30,19 +30,36 @@ interface Route {
   method: "GET" | "POST";
   pattern: RegExp;
   needsModel: boolean;
+  /** The provider charges for a successful answer on this path. */
+  billable: boolean;
 }
 
 /** Only these upstream paths are reachable. Everything else (files, admin, batches) is refused. */
 const ROUTES: Record<Provider, Route[]> = {
   anthropic: [
-    { method: "POST", pattern: /^\/v1\/messages$/, needsModel: true },
-    { method: "POST", pattern: /^\/v1\/messages\/count_tokens$/, needsModel: true },
-    { method: "GET", pattern: /^\/v1\/models(\/[A-Za-z0-9._-]+)?$/, needsModel: false },
+    { method: "POST", pattern: /^\/v1\/messages$/, needsModel: true, billable: true },
+    {
+      method: "POST",
+      pattern: /^\/v1\/messages\/count_tokens$/,
+      needsModel: true,
+      billable: false,
+    },
+    {
+      method: "GET",
+      pattern: /^\/v1\/models(\/[A-Za-z0-9._-]+)?$/,
+      needsModel: false,
+      billable: false,
+    },
   ],
   openai: [
-    { method: "POST", pattern: /^\/v1\/responses$/, needsModel: true },
-    { method: "POST", pattern: /^\/v1\/chat\/completions$/, needsModel: true },
-    { method: "GET", pattern: /^\/v1\/models(\/[A-Za-z0-9._:-]+)?$/, needsModel: false },
+    { method: "POST", pattern: /^\/v1\/responses$/, needsModel: true, billable: true },
+    { method: "POST", pattern: /^\/v1\/chat\/completions$/, needsModel: true, billable: true },
+    {
+      method: "GET",
+      pattern: /^\/v1\/models(\/[A-Za-z0-9._:-]+)?$/,
+      needsModel: false,
+      billable: false,
+    },
   ],
 };
 
@@ -130,15 +147,56 @@ function requestedOutput(body: Record<string, unknown>, fallback: number): numbe
 }
 
 /**
+ * Decides what a finished request is charged.
+ *
+ * The rule for missing usage is: **charge the reserved worst case.** By the time a response
+ * arrives the provider has done the work and will bill for it, so refusing the response would
+ * not unspend anything; charging zero would let a run spend without limit. So a successful
+ * answer on a billable path is charged what the provider reported only if that report is its
+ * final one. Otherwise each part the provider did not settle is charged from the reservation:
+ * the estimated input if no input count was seen, and for output the larger of what was
+ * reported so far and the most the request allowed. This covers a body with no `usage`, a
+ * stream that never reports usage, and a stream cut off (by either side) before its closing
+ * report.
+ *
+ * A failed request (no answer, or a 4xx/5xx) and a path the provider does not charge for
+ * settle at what was reported, which is normally nothing.
+ */
+function chargeFor(
+  reservation: Reservation,
+  billed: boolean,
+  reported: Usage | undefined,
+  final: boolean,
+): { usage: Usage; usageBasis: UsageBasis } {
+  if (!billed || (reported !== undefined && final && totalTokens(reported) > 0)) {
+    return { usage: reported ?? ZERO_USAGE, usageBasis: "reported" };
+  }
+  return {
+    usage: {
+      inputTokens:
+        reported !== undefined && reported.inputTokens > 0
+          ? reported.inputTokens
+          : reservation.estInputTokens,
+      outputTokens: Math.max(reported?.outputTokens ?? 0, reservation.maxOutputTokens),
+      cacheTokens: reported?.cacheTokens ?? 0,
+    },
+    usageBasis: "reserved",
+  };
+}
+
+/**
  * Builds the request handler. It uses web-standard Request and Response, so it runs on Node 24
  * and Bun. `serveProxy` in server.ts wraps it in an HTTP listener.
  *
  * What it does for each request:
  * 1. Reads the run token from `x-api-key` or `Authorization: Bearer` and looks it up.
  * 2. Checks the provider, the path and the model against the run's grant.
- * 3. Reserves budget for the worst case, or refuses.
+ * 3. Reserves budget for the worst case, or refuses. The reservation re-checks that the run is
+ *    still alive, and nothing is awaited between it and sending the request.
  * 4. Replaces the client's credentials with the real key and forwards the request.
  * 5. Streams the response back byte for byte, counting usage as it passes.
+ * 6. Charges the run what the provider reported, or the reservation where it reported nothing
+ *    (see `chargeFor`).
  */
 export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<Response> {
   const doFetch = opts.fetch ?? fetch;
@@ -159,6 +217,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
         path: url.pathname,
         streamed: false,
         usage: ZERO_USAGE,
+        usageBasis: "reported",
         durationMs: now() - started,
         ...r,
       });
@@ -238,6 +297,11 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
           requestedOutput(parsed, defaultOut),
         );
         if (!reserved.ok) {
+          if (reserved.code !== "budget") {
+            // Revoked or expired while the body was being read: same answer as at the door.
+            record({ ...base, model, status: 401, outcome: "refused_auth" });
+            return jsonError(401, "authentication_error", "invalid or expired run token");
+          }
           record({ ...base, model, status: 402, outcome: "refused_budget" });
           return jsonError(402, "budget_exceeded", `run budget: ${reserved.reason}`);
         }
@@ -257,11 +321,26 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     req.signal.addEventListener("abort", () => abort.abort(), { once: true });
 
     let finished = false;
-    const finish = (status: number, outcome: Outcome, usage: Usage, streamed: boolean): void => {
+    /**
+     * Settles the request once. `reported` is the usage the provider stated, if any, and
+     * `final` says whether that was its closing figure. `answered` is false when the provider
+     * never answered or answered with an error: nothing was generated, so nothing is assumed.
+     */
+    const finish = (
+      status: number,
+      outcome: Outcome,
+      streamed: boolean,
+      reported: Usage | undefined,
+      final: boolean,
+    ): void => {
       if (finished) return;
       finished = true;
-      if (reservation) opts.registry.settle(reservation, model, usage);
-      record({ ...base, model, status, outcome, streamed, usage });
+      const answered = status >= 200 && status < 300;
+      const charge = reservation
+        ? chargeFor(reservation, answered && route.billable, reported, final)
+        : { usage: reported ?? ZERO_USAGE, usageBasis: "reported" as const };
+      if (reservation) opts.registry.settle(reservation, model, charge.usage);
+      record({ ...base, model, status, outcome, streamed, ...charge });
     };
 
     const target = `${upstream.baseUrl.replace(/\/+$/, "")}${subPath}${url.search}`;
@@ -277,7 +356,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
       if (bodyBytes) init.body = bodyBytes as unknown as WebBody;
       res = await doFetch(target, init);
     } catch {
-      finish(502, "upstream_error", ZERO_USAGE, false);
+      finish(502, "upstream_error", false, undefined, false);
       return jsonError(502, "api_error", "upstream unreachable");
     }
 
@@ -288,19 +367,20 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     const isSse = (res.headers.get("content-type") ?? "").includes("text/event-stream");
 
     if (!res.body) {
-      finish(res.status, "ok", ZERO_USAGE, false);
+      finish(res.status, "ok", false, undefined, false);
       return new Response(null, { status: res.status, headers: outHeaders });
     }
 
     if (!isSse) {
       const buf = new Uint8Array(await res.arrayBuffer());
-      let usage = ZERO_USAGE;
+      let usage: Usage | undefined;
       try {
-        usage = extractUsage(provider, JSON.parse(new TextDecoder().decode(buf))) ?? ZERO_USAGE;
+        usage = extractUsage(provider, JSON.parse(new TextDecoder().decode(buf)));
       } catch {
-        // Not JSON: nothing to count.
+        // Not JSON, so no usage was reported.
       }
-      finish(res.status, "ok", usage, false);
+      // A whole body is the whole answer: whatever usage it carries is final.
+      finish(res.status, "ok", false, usage, true);
       return new Response(buf as unknown as WebBody, { status: res.status, headers: outHeaders });
     }
 
@@ -314,7 +394,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
         try {
           const { done, value } = await reader.read();
           if (done) {
-            finish(res.status, "ok", tracker.usage, true);
+            finish(res.status, "ok", true, tracker.usage, tracker.final);
             controller.close();
             return;
           }
@@ -327,17 +407,17 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
             })}\n\n`;
             controller.enqueue(new TextEncoder().encode(msg));
             abort.abort();
-            finish(res.status, "cut_budget", tracker.usage, true);
+            finish(res.status, "cut_budget", true, tracker.usage, tracker.final);
             controller.close();
           }
         } catch (err) {
-          finish(res.status, "upstream_error", tracker.usage, true);
+          finish(res.status, "upstream_error", true, tracker.usage, tracker.final);
           controller.error(err);
         }
       },
       cancel() {
         abort.abort();
-        finish(res.status, "client_closed", tracker.usage, true);
+        finish(res.status, "client_closed", true, tracker.usage, tracker.final);
       },
     });
     return new Response(stream, { status: res.status, headers: outHeaders });

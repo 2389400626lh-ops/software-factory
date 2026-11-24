@@ -3,11 +3,23 @@ import { totalTokens } from "./usage.ts";
 
 export interface Reservation {
   runId: string;
+  /** `estInputTokens + maxOutputTokens`: the worst case set aside for the request. */
   tokens: number;
   usd: number;
+  /** The input estimated from the request's size. */
+  estInputTokens: number;
+  /** The most output the request allows. */
+  maxOutputTokens: number;
 }
 
-export type ReserveResult = { ok: true; reservation: Reservation } | { ok: false; reason: string };
+export type ReserveResult =
+  | { ok: true; reservation: Reservation }
+  | {
+      ok: false;
+      /** `budget`: the run is alive but may not spend this. The rest: the run may not spend at all. */
+      code: "unknown_run" | "revoked" | "expired" | "budget";
+      reason: string;
+    };
 
 interface RunState {
   grant: RunGrant;
@@ -53,7 +65,7 @@ export function priceFor(prices: Record<string, Price>, model: string): Price | 
  */
 export class RunRegistry {
   #byHash = new Map<string, RunState>();
-  #byRun = new Map<string, { hash: string; state: RunState }>();
+  #byRun = new Map<string, { state: RunState }>();
   #now: () => number;
   #prices: Record<string, Price>;
 
@@ -62,12 +74,15 @@ export class RunRegistry {
     this.#prices = opts.prices ?? {};
   }
 
-  /** Issues a token for a run. The token is returned once and is not stored in clear. */
+  /**
+   * Issues a token for a run. The token is returned once and is not stored in clear.
+   *
+   * A run has at most one token, also when two calls for it race: the run id is
+   * claimed before the first `await`, so the second call is refused instead of
+   * minting a credential that `revoke` could not reach.
+   */
   async issue(grant: RunGrant): Promise<string> {
     if (this.#byRun.has(grant.runId)) throw new Error(`run ${grant.runId} already has a token`);
-    const bytes = crypto.getRandomValues(new Uint8Array(32));
-    const token = `sfrun_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
-    const hash = await sha256Hex(token);
     const state: RunState = {
       grant,
       requests: 0,
@@ -77,8 +92,19 @@ export class RunRegistry {
       reservedUsd: 0,
       revoked: false,
     };
+    // Nothing above this line awaits. From here the run is taken, and a
+    // `revoke` that arrives while the hash is computed marks this same state.
+    this.#byRun.set(grant.runId, { state });
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    const token = `sfrun_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+    let hash: string;
+    try {
+      hash = await sha256Hex(token);
+    } catch (cause) {
+      this.#byRun.delete(grant.runId);
+      throw cause;
+    }
     this.#byHash.set(hash, state);
-    this.#byRun.set(grant.runId, { hash, state });
     return token;
   }
 
@@ -115,6 +141,10 @@ export class RunRegistry {
    * Sets aside the worst case for one request before it is sent: the estimated input plus the
    * output the request allows. The reservation is replaced by the real usage when the response
    * ends, so concurrent requests cannot overspend together.
+   *
+   * This is also the last liveness check before a request is dispatched. It is synchronous, and
+   * the caller sends the request without awaiting anything in between, so a run that was revoked
+   * or expired while its request body was still arriving cannot start a new paid request.
    */
   reserve(
     runId: string,
@@ -123,33 +153,40 @@ export class RunRegistry {
     maxOutputTokens: number,
   ): ReserveResult {
     const s = this.#byRun.get(runId)?.state;
-    if (!s) return { ok: false, reason: "unknown run" };
+    if (!s) return { ok: false, code: "unknown_run", reason: "unknown run" };
+    if (s.revoked) return { ok: false, code: "revoked", reason: "run revoked" };
+    if (this.#now() >= s.grant.expiresAt) {
+      return { ok: false, code: "expired", reason: "run expired" };
+    }
     const b = s.grant.budget;
     if (b.maxRequests !== undefined && s.requests >= b.maxRequests) {
-      return { ok: false, reason: "request budget used up" };
+      return { ok: false, code: "budget", reason: "request budget used up" };
     }
     const tokens = estInputTokens + maxOutputTokens;
     if (s.tokens + s.reservedTokens + tokens > b.maxTokens) {
-      return { ok: false, reason: "token budget would be exceeded" };
+      return { ok: false, code: "budget", reason: "token budget would be exceeded" };
     }
     let usd = 0;
     if (b.maxUsd !== undefined) {
       const price = priceFor(this.#prices, model);
-      if (!price) return { ok: false, reason: `no price for model ${model}` };
+      if (!price) return { ok: false, code: "budget", reason: `no price for model ${model}` };
       usd =
         (estInputTokens * price.inputUsdPerMTok + maxOutputTokens * price.outputUsdPerMTok) /
         1_000_000;
       if (s.usd + s.reservedUsd + usd > b.maxUsd) {
-        return { ok: false, reason: "dollar budget would be exceeded" };
+        return { ok: false, code: "budget", reason: "dollar budget would be exceeded" };
       }
     }
     s.requests += 1;
     s.reservedTokens += tokens;
     s.reservedUsd += usd;
-    return { ok: true, reservation: { runId, tokens, usd } };
+    return { ok: true, reservation: { runId, tokens, usd, estInputTokens, maxOutputTokens } };
   }
 
-  /** Replaces a reservation with what the request really used. */
+  /**
+   * Replaces a reservation with what the request is charged: the usage the provider reported,
+   * or, where it reported none, the reserved worst case (see `chargeFor` in proxy.ts).
+   */
   settle(reservation: Reservation, model: string | null, usage: Usage): void {
     const s = this.#byRun.get(reservation.runId)?.state;
     if (!s) return;
