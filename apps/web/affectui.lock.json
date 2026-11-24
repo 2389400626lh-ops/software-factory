@@ -1,0 +1,855 @@
+{
+  "agent-checkpoints": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/agent-checkpoints.tsx",
+        "sha256": "2d75370d7af5d68268daaf30db84170d7961ad9111594cbfb23ff9d41c525357"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "agent-fleet": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/agent-fleet.tsx",
+        "sha256": "7f692301f6c5b13e496d816701d876b9749ef1985154824569e68a411f9754a5"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "agent-inbox": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/agent-inbox.tsx",
+        "sha256": "7604fc051a9cc4954f7d5def57705a4b7b57aeb3b3fa3ce839f7307c136703d6"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "agent-lanes": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/agent-lanes.tsx",
+        "sha256": "19eed3b39d64174dd0a4f9e929af15c0d6f0b344de1e8bf26a88ecacdfb6863a"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "agent-ledger": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/agent-ledger.tsx",
+        "sha256": "998dab22586056c462737e21111e90928b01081a70cc51235f1acb36da45d7fd"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "agent-plan": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/agent-plan.tsx",
+        "sha256": "09211515a372418a91267bd1a11f26cf8e66769331286ff4322287e006deb284"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "agent-queue": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/agent-queue.tsx",
+        "sha256": "a005d337f8a67d897483f9e4a1000164f40a7ea655983c09fd436b09fd8e9287"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "agent-recap": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/agent-recap.tsx",
+        "sha256": "fc97c13856567fd271339fdff79820ad9fa6b8402d503f908832fb7a27688de0"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "agent-state-machine": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/agent-state-machine.tsx",
+        "sha256": "9b5172acc685a58dafcd17d43c762fe49bc8ae74cf45101d460073620cde4330"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "agent-steering": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/agent-steering.tsx",
+        "sha256": "f6c3a8ce529521d78baa7297324e4d9bb29661cae54be192d7aba4ea0ca9a8c4"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "agent-trail": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/agent-trail.tsx",
+        "sha256": "0471d3988c632e0bf7e092cbbb9b5148e6c5f024bc3edb68bcc1afe0b349ec17"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "agent-tree": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/agent-tree.tsx",
+        "sha256": "c16b7cf34d08d5e4080cefbf4efddacf99e6d1e1e99e6d78563dcaf6c5f796d4"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "approval-card": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/approval-card.tsx",
+        "sha256": "c3b32017f1d4fc775a82ec2527971a6248f57ac54cf2e18c885b06bccb7e31ae"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "approval-gates": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/approval-gates.tsx",
+        "sha256": "57eaa79c3facf63b4a438614a7ebf77e9e90c15a893e112a746534940370e7f1"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "autonomy-dial": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/autonomy-dial.tsx",
+        "sha256": "0d0867dfc720277a1fb18c9b332fc9f3dcdbd9c5c4c03bf609e8e67286b60f07"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "avatar": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/avatar.tsx",
+        "sha256": "860343add045d1275eea1a2024d6119756e6f69e3aa562606191503d77c26875"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "badge": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/badge.tsx",
+        "sha256": "d08ed5ce421b57d2aeee7c7863d6d10f5b65defc0f91b0297fc2ccd21d2b7244"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "breadcrumb": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/breadcrumb.tsx",
+        "sha256": "5a0d21c34027dde4bd1e07962d5afdb0bbd47d57b00521d4f902558d2087a5f3"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "button": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/button.tsx",
+        "sha256": "7c04dbc5edbe5153c522eb0b564430b32208ec86ab88ee2aa3843362f653e38b"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "card": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/card.tsx",
+        "sha256": "a6f082bfd90f20a79db3dbf07d48ccbca04862adff2a7d20a5aecf5ddded64e3"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "change-summary": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/change-summary.tsx",
+        "sha256": "e80df257ef6db0c2e109f2c2a53efdf221f3f54e95d505021912e4fb631afdc3"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "checkbox": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/checkbox.tsx",
+        "sha256": "697d838a4b4b6dbf7466949e5066670dbfd78157fbba61c789fa3876bb20addf"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "code-block": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/code-block.tsx",
+        "sha256": "3077adb840b09f73d6af5236d17c3db9752150791504cfce633a4e88969bef4c"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "combobox": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/combobox.tsx",
+        "sha256": "6bdc998a405ac2599637932d429b80af98984c882afb395ab8684b810c59536f"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "command-menu": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/command-menu.tsx",
+        "sha256": "b804be9cb15b7ff256a8eef5f0dd8e73eff121b67518c14fb97386b33d39a699"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "commit-trail": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/commit-trail.tsx",
+        "sha256": "950a27c2f70171b7acd892ea03ac863b5aeb9d0e46bbd03aa3ff746bb4f70c86"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "conflict-radar": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/conflict-radar.tsx",
+        "sha256": "3f6365331871fff5d5ea1849c2a39eb3f3a80fbaec8950b1036feae17915552e"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "context-menu": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/context-menu.tsx",
+        "sha256": "bcaa9ad15bc53524b8845594fece53c2fdad6e67bac8ef4c2f282642597ef775"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "cost-waterfall": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/cost-waterfall.tsx",
+        "sha256": "f04d0b0ccbd85c6c6f4b9acfa82a766fd74ba55121cc42ab89e72d6283637927"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "data-table": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/data-table.tsx",
+        "sha256": "9e17c7cce3969e704fa9c77f567d30fb274b2d1f14a2b7d19ec58ffe86793db6"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "decision-card": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/decision-card.tsx",
+        "sha256": "1edc156a1f279c0e013a926f5718d1cc317cf2cf9ae807cafb917b9609c93da0"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "decision-inbox": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/decision-inbox.tsx",
+        "sha256": "2ace7c51a22611b4ef581a8d5598973e75ee25b616a1f83a8900aa410a2d32fe"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "dialog": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/dialog.tsx",
+        "sha256": "2dc8e3cb724dcfb3b8394e3e2ec5632613f3e042e55c4298450f89879fb1928a"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "diff-timeline": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/diff-timeline.tsx",
+        "sha256": "25560ccf9d509c96d7e00c69752555ba9dbfe09e867219f8c441c291b18b2fce"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "dropdown-menu": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/dropdown-menu.tsx",
+        "sha256": "75428e1899a95ef218ec253d4273fe9b1bb512c05e006e4f771bc70d8c1165a8"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "empty-state": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/empty-state.tsx",
+        "sha256": "425c9c03937cbb1d289cc1632958f4b94e018bcdb9de2c980b60968ff929793f"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "fan-out-grid": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/fan-out-grid.tsx",
+        "sha256": "b9a356f5f156d0125e7c12e1162bdd4c1b22bbcb0ebe5935d0eb6f946fc824d1"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "filter-menu": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/filter-menu.tsx",
+        "sha256": "e84e29eab1cd3e46a6a3ce61a1bd77798cef536ac2d5aaf641a2cf7c82d9ce6e"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "flow-builder": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/flow-builder.tsx",
+        "sha256": "d1c39bc99b58cf0e48323aff76dacf1c378089ec1852ed017eff2d807132add0"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "form-field": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/form-field.tsx",
+        "sha256": "2ff9984013f76b2dc7250ce6285d7e194d4b0f801974469f023c79b99d988d71"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "guardrail-funnel": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/guardrail-funnel.tsx",
+        "sha256": "ffe87b144fa1f3b39c5c24b17e03480278ac5b864b5c2421b0a9d02f40ae931f"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "hover-card": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/hover-card.tsx",
+        "sha256": "ab71189ee9171cf372376e864a5417c17454dda83c0a9371633bd52539b2301d"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "icon-button": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/icon-button.tsx",
+        "sha256": "56e6324b18b26134160c9da87409c70e112eb734fa856a6825ecd730ed433f6b"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "judge-bracket": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/judge-bracket.tsx",
+        "sha256": "0e0e4505ebc6ec7443a6d02c90c750d3a66ee627de1673ab3043d5c81d972867"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "kbd": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/kbd.tsx",
+        "sha256": "641b06e265e47347431d542ae7847ce05d22791ca2b37acbc4c8afd444177ba4"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "mission-control": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/mission-control.tsx",
+        "sha256": "05da4c57a1672de9d421a325627710be89af9a101f10b13fd6c8cadab94e52fb"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": [
+      "agent-recap",
+      "agent-fleet",
+      "agent-inbox"
+    ]
+  },
+  "notification-stack": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/notification-stack.tsx",
+        "sha256": "b5136de9b6a800d534ba5d0f9e928273bf9a230d4b358f484f8c4e71ed250551"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "pagination": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/pagination.tsx",
+        "sha256": "c01b75849cbc2f71e966448723d085fe75e1819f89da83b1aece6daf593a852e"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "parallel-attempts": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/parallel-attempts.tsx",
+        "sha256": "ede9d906a045584c862503aec2294755bb296e96ad87fe24a0830eca78e103ad"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "plan-vs-actual": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/plan-vs-actual.tsx",
+        "sha256": "6fca7943cf74b086df080479e47ba118ad28f55b0f17847099c8cca9d740da76"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "popover": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/popover.tsx",
+        "sha256": "a31e284aeb0c783b569425eeb087aa542415256d8d98bff4c9417701ba7d72ee"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "profile-menu": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/profile-menu.tsx",
+        "sha256": "c78c375eed2c4a5d50e94195a3817ff370547ff2ea0967a42af82ad2e49fa173"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "resizable": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/resizable.tsx",
+        "sha256": "81446094762dccb6eaf2fd1e981bc19e1897efae2d5d331a86f154bf3ace7d90"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "review-center": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/review-center.tsx",
+        "sha256": "c119ab296a182bfd53e569c8255694476b68bbb08a28da8b1571354f61395baf"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "root-cause-tree": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/root-cause-tree.tsx",
+        "sha256": "869473dcb7d8c4c405d7c659f05b993190d3148773008eaa54c74385c430d9ce"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "run-controls": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/run-controls.tsx",
+        "sha256": "12b19212c2287af137cf15a2773dbd6a79d87fd8c0034e88bd09466bbcf27ab8"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "run-inspector": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/run-inspector.tsx",
+        "sha256": "a03b55ee3f1bc30293b12031ef61b65f67ea72be9a710cc1d26f6d38df2823cb"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": [
+      "agent-tree"
+    ]
+  },
+  "running-now": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/running-now.tsx",
+        "sha256": "b58630594d89eb8ec4520e2619e8db7e9bf23ea99cbf90732813bd90db376e07"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "scroll-area": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/scroll-area.tsx",
+        "sha256": "c56e5f0046718a6d6c97ac89a5b932be92b03052da822f4a4f3c5538c1139de7"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "segmented-control": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/segmented-control.tsx",
+        "sha256": "6e4303382350f70b232e451816113855311512e7197410984bac4a764064f730"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "select": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/select.tsx",
+        "sha256": "9caad90bfa8e9f6d6ef1f544d81486cef0f9ef427c48c1e3da34295ce5faca09"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "separator": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/separator.tsx",
+        "sha256": "65c0f129115f0e95421fd62be17451b20d82e80199d81a2bd6d7e597c7c60acd"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "skeleton": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/skeleton.tsx",
+        "sha256": "a2e1dffc943448bbae17d83170cd4ff6d4940dd1e8da90fcc428d04eeac4b759"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "spinner": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/spinner.tsx",
+        "sha256": "34fab447f22df019280f53dc5e59f61ef036e97433531b9d3acc6ef93ba2b1dc"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "stat-card": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/stat-card.tsx",
+        "sha256": "2123c9085dcb45d2a59ee00d46203f8d9cb19286d0916cd3714085f7d84844e0"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "switch": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/switch.tsx",
+        "sha256": "f6c54a7808dff4d7bd1dc7c4379242a590d2386de24465c8616796f44c5b910d"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "tag-input": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/tag-input.tsx",
+        "sha256": "4ca64c55fe71710a7bae24772fa656b17f7fc1a92639fdb40fec4638787d3922"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "text-area": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/text-area.tsx",
+        "sha256": "1ad809803815e0b6908e07f81b1db18a4b3c3b3ecbfb9d8bf09b70bcce8dd50e"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "text-field": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/text-field.tsx",
+        "sha256": "466dc0c3d4eaf6bcfb7a0eca035b6d4affd26dc254f6f5a0ff985d660cbfb1b6"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "toaster": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/toaster.tsx",
+        "sha256": "489cda966577694c24c67d01aa9bc1a677aa76fdbcff590ac221b55d5e1e3f7c"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "toggle-group": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/toggle-group.tsx",
+        "sha256": "1ddf35a0ed451bfcf2c53715d0dcb90ac15321f32db8d3b369534743c3e045d1"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "tool-call-card": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/tool-call-card.tsx",
+        "sha256": "91ab651c72b613be544e2b2e83b557e2f522c9a6c458d05ade85365086865766"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "tooltip": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/tooltip.tsx",
+        "sha256": "8d1634b5f7ea343fee1439fd87c110c175e5abba832fa2fc962fde9d7ab4b6e7"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "trace-waterfall": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/trace-waterfall.tsx",
+        "sha256": "970561321da3f547790bfe49f3a2d812c6c8c33bdae90e85c6e0dac2b51c6a66"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "tree-view": {
+    "tier": "free",
+    "files": [
+      {
+        "path": "src/components/ui/tree-view.tsx",
+        "sha256": "d43ffcd54776400684a89a571dc752e8ef895a494832b62447d254cfa7f46a58"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "trend-chart": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/trend-chart.tsx",
+        "sha256": "7063ba17342f5ad70999ba020f89d54b418b2f4e79b245c6f56f5df8e34dcb7f"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  },
+  "usage-meter": {
+    "tier": "pro",
+    "files": [
+      {
+        "path": "src/components/ui/usage-meter.tsx",
+        "sha256": "bf48dc0023fd19e27c8ffa791343f0ce756d3c9d2bc281ed7d9c57985f012869"
+      }
+    ],
+    "dependencies": [],
+    "registryDependencies": []
+  }
+}

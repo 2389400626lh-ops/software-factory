@@ -17,8 +17,13 @@ Phase 1 then builds on all three.
 - **UI gets its own track.** P0-01 adds the read models the UI needs (Inbox item, run summary, evidence card). P0-16 builds a clickable prototype on fixture data, after the schemas land and the direction in [docs/ui/mockups-v0.html](../ui/mockups-v0.html) is agreed.
 - **Design system: [affectUI](https://www.affectui.com/design-system)** (added 2026-11-22; build starts 2026-11-23). It provides tokens (colors, typography, radius, shadows, spacing, motion, iconography, focus, layers) in light and dark as CSS variables, and components installed with the shadcn CLI or copied as single files. It also offers an MCP server and an agent skill for coding agents.
   - **Access token:** read from the `AFFECTUI_TOKEN` environment variable (a local `.env`, which git ignores) or the secure prompt. It never goes into the repo, task briefs, logs or CI config. If CI ever needs it, it becomes a GitHub Actions secret.
-  - **License check comes first.** The repo will be public. Free items are described as open source, but Pro items are paid source under a commercial license whose full terms we haven't read. Before any Pro component source is committed, confirm that redistributing it in a public repo is allowed. If it isn't, keep Pro components out of the public tree, for example as a private overlay pulled with the token at build time, and make sure the public build still works with free components only.
-  - **Fit with T3 Code components.** affectUI targets the shadcn ecosystem. Check which primitives it uses (Radix or Base UI) before porting T3 Code's diff panel and timeline rows, which use Base UI.
+  - **License: settled (2026-11-24).** affectUI's [license page](https://www.affectui.com/license) allows Pro items "in an open-source product with a public repository – with the affectUI notice kept in those files". Those files stay under the Pro license, not ours. Not allowed: publishing Pro source on its own (files, package, registry, download), or shipping Pro items in a UI kit, template or component library, open source or not. Consequences for us:
+    - every Pro file carries the notice at its top; `bun run ui:check` enforces it
+    - `apps/web` never becomes a published component package, and the domain-pack renderer SDK (§4) must expose only our own components or free (MIT) affectUI items, never Pro ones
+    - a seat covers one person who works with the Pro source; a second human developer on the UI means the Team plan
+    - anyone who forks the project may run it, but needs their own license to reuse the Pro files elsewhere
+  - **Vendored (P0-16a, done by the lead):** 37 free and 40 Pro items in `apps/web/src/components/ui/`, listed in `apps/web/affectui.json`, with hashes in `affectui.lock.json`. `bun run affectui:pull` refreshes them and needs the key only for Pro items. Each item is one self-contained `.tsx` file with its own styles: React 19, no Tailwind, dark mode when an ancestor has the class `dark` or `data-theme="dark"`.
+  - **Fit with T3 Code components.** affectUI components depend on nothing but React, so there's no primitive clash. T3 Code's diff panel uses Tailwind and Base UI; P0-16 decides whether to port it or use affectUI's `diff-timeline` plus a plain diff view.
 - **License and contributor terms** (DCO or CLA) are decided before the repo goes public. No `LICENSE` file until then.
 
 ## Exit criteria
@@ -69,7 +74,7 @@ Phase 1 then builds on all three.
 | **P0-12** | Run state machine on the core | Typed events from the catalog; a reducer for the §2.4 run state machine (states and transitions only, no execution). Property tests: no illegal transitions, and replay always matches | P0-01, P0-02 | **GPT-6.2 Astra**, high | Builds on P0-02's code. Correctness-critical |
 | **P0-13** | CI pipeline | A GitHub Actions workflow and `bun run ci` locally: lint, typecheck, tests on Bun and Node 24, store tests on SQLite and Postgres, a smoke test of the compiled binary, a secret scan and a dependency-license check (the repo will be public) | P0-02, P0-09, P0-11 | **Claude Haiku 5.5**, medium | Simple, well-specified configuration. The fastest and cheapest model fits |
 | **P0-14** | Cross-vendor reviews | A read-only review of P0-02 and P0-12 (the core), and of P0-08 (gateway and broker). A findings list for each | P0-02, P0-08, P0-12 | **Claude Fable 5.2** reviews the core; **GPT-6.2 Astra** reviews the gateway | A reviewer from the author's own vendor shares its blind spots |
-| **P0-16** | UI prototype | `apps/web`: React, Vite, Tailwind, built on the **affectUI** design system (tokens mapped to our semantic states: pass, fail, waiting, blocked, stale), light and dark. Inbox, decision view and run detail on fixture data generated from the P0-01 schemas. Keyboard triage. Component tests. Step one is the affectUI license check and a written note on its primitives (Radix or Base UI) against the T3 Code components we plan to port | P0-01; your sign-off on the UI direction; the affectUI token through the secure prompt. **Starts 2026-11-23** | **Claude Opus 5.5**, high | Design judgment plus a component base Phase 1 keeps |
+| **P0-16** | UI prototype | **16a (lead, done):** `apps/web` scaffold (React 19, Vite) and the vendored affectUI items. **16b:** the app shell and routes; Inbox, decision view, run detail and live fanout on fixture data, composed from affectUI components; our semantic states (pass, fail, waiting, blocked, stale) mapped onto affectUI's tokens; light and dark; keyboard triage; component tests. Uses local view-model types until P0-01's generated read-model types land, then switches | P0-01 for the final types. Started 2026-11-24 | **Claude Opus 5.5**, high | Design judgment plus a component base Phase 1 keeps |
 | **P0-15** | Integration and exit check | Merge every branch; fix small review findings; run the end-to-end check; update the architecture plan with the decisions; tag `v1beta1`; write the Phase 0 report | All | **Lead** (Claude Opus 5.5) | Ownership of the whole build stays with one agent |
 
 ## Sequence
@@ -145,9 +150,9 @@ Small fixes the lead makes directly.
 ## What needs you
 
 - **Sign-off on the UI direction** before P0-16 starts.
-- **The affectUI token** through the secure prompt when P0-16 starts, and the license answer: may Pro component source sit in a public repo?
+- Nothing more for affectUI: the key was given through the secure prompt and the license question is answered.
 - **License and contributor terms** before the repo goes public.
-- Nothing else: apart from the affectUI token, Phase 0 needs no API keys and makes no live agent runs.
+- Nothing else: Phase 0 needs no other keys and makes no live agent runs.
 
 ## Notes on model tiers
 

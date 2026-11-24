@@ -15,7 +15,9 @@
       "!**/generated",
       "!docs/ui",
       "!go",
-      "!**/*.md"
+      "!**/*.md",
+      "!apps/web/src/components/ui",
+      "!apps/web/affectui.lock.json"
     ]
   },
   "formatter": {
