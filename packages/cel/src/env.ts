@@ -23,6 +23,7 @@ export const factoryVariables = {
     class: "string",
     risk: "string",
     repo: "string",
+    labels: ["string"],
   },
   change: { paths: ["string"], lines_changed: "int" },
   risk: { tier: "string" },

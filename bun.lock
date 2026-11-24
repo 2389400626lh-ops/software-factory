@@ -25,6 +25,10 @@
         "vite": "^8.3.8",
       },
     },
+    "packages/cel": {
+      "name": "@agentrail/cel",
+      "version": "0.0.0",
+    },
     "packages/cli": {
       "name": "@agentrail/cli",
       "version": "0.0.0",
@@ -32,6 +36,7 @@
         "factory": "./src/bin.ts",
       },
       "dependencies": {
+        "@agentrail/cel": "workspace:*",
         "yaml": "2.8.1",
       },
     },
@@ -99,6 +104,8 @@
     },
   },
   "packages": {
+    "@agentrail/cel": ["@agentrail/cel@workspace:packages/cel"],
+
     "@agentrail/cli": ["@agentrail/cli@workspace:packages/cli"],
 
     "@agentrail/contracts": ["@agentrail/contracts@workspace:packages/contracts"],

@@ -13,4 +13,4 @@
 .factory/workflows/list-doc.yaml:1:1  error  the document must be a mapping  [schema]
 
 factory validate: failed. 10 errors, 3 warnings in 10 files.
-note: schema validation is a minimal structural check; CEL expressions are not type-checked yet.
+note: schema validation is a minimal structural check.

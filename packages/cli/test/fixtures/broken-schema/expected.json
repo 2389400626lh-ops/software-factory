@@ -142,8 +142,8 @@
       "stub": true
     },
     "cel": {
-      "name": "stub",
-      "stub": true
+      "name": "cel-go Wasm",
+      "stub": false
     }
   }
 }

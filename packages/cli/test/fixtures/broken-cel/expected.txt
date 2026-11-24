@@ -1,8 +1,7 @@
-.factory/workflows/cel.yaml:7:17  error  CEL expression "": expression must be a non-empty string  [cel-error]
+.factory/workflows/cel.yaml:7:17  error  CEL expression "": expression must be a non-empty string (at character 0)  [cel-error]
 .factory/workflows/cel.yaml:8:17  error  this must be a CEL expression written as a string  [cel-error]
-.factory/workflows/cel.yaml:9:17  warning  CEL expression "change.lines_changed > 400" not type-checked yet  [cel-not-type-checked]
-.factory/workflows/cel.yaml:11:35  error  CEL expression "   ": expression must be a non-empty string  [cel-error]
-.factory/workflows/cel.yaml:12:38  error  template expression "": expression must be a non-empty string  [cel-error]
+.factory/workflows/cel.yaml:11:35  error  CEL expression "   ": expression must be a non-empty string (at character 0)  [cel-error]
+.factory/workflows/cel.yaml:12:38  error  template expression "": expression must be a non-empty string (at character 0)  [cel-error]
 
-factory validate: failed. 4 errors, 1 warning in 2 files.
-note: schema validation is a minimal structural check; CEL expressions are not type-checked yet.
+factory validate: failed. 4 errors, 0 warnings in 2 files.
+note: schema validation is a minimal structural check.

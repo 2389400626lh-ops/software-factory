@@ -1,5 +1,5 @@
+import { celGoChecker } from "./real/cel-checker.ts";
 import type { Seams } from "./seams.ts";
-import { stubCelChecker } from "./stubs/cel-checker.ts";
 import { stubSchemaValidator } from "./stubs/schema-validator.ts";
 
 /**
@@ -7,5 +7,5 @@ import { stubSchemaValidator } from "./stubs/schema-validator.ts";
  * implementations".
  */
 export function defaultSeams(): Seams {
-  return { schemas: stubSchemaValidator, cel: stubCelChecker };
+  return { schemas: stubSchemaValidator, cel: celGoChecker };
 }

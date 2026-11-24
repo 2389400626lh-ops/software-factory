@@ -632,7 +632,7 @@ spec:
       {
         kind: builtin.bench_compare,
         compare: baseline_vs_baseline,
-        pass_when: "ci95.half_width < params.min_effect / 2",
+        pass_when: "ci95.half_width < params.min_effect / 2.0",
       }
     quick_bench:
       { kind: builtin.bench_compare, reps: 10, order: interleaved, enforcement: advisory }
@@ -643,7 +643,7 @@ spec:
         order: random_interleaved,
         inputs: holdout,
         fresh_measurements: true,
-        pass_when: "ci95.lower >= 1 + params.min_effect",
+        pass_when: "ci95.lower >= 1.0 + params.min_effect",
         enforcement: hard_mandatory,
       }
 ```

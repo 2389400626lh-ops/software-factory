@@ -4,4 +4,4 @@
 .factory/gates/tab.yaml:4:1  error  Tabs are not allowed as indentation  [yaml-syntax]
 
 factory validate: failed. 4 errors, 0 warnings in 4 files.
-note: schema validation is a minimal structural check; CEL expressions are not type-checked yet.
+note: schema validation is a minimal structural check.

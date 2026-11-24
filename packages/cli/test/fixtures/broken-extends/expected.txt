@@ -1,4 +1,3 @@
-.factory/factory.yaml:6:15  warning  CEL expression "work.labels.exists(l, l == 'factory')" not type-checked yet  [cel-not-type-checked]
 .factory/workflows/a.flow.yaml:4:10  error  `extends` forms a cycle: a.flow@1 → b.flow@1 → a.flow@1  [extends-cycle]
 .factory/workflows/bad-ref.yaml:4:10  error  `extends` must look like name@version, such as dev.issue-to-pr@7  [extends-invalid]
 .factory/workflows/from-pack.yaml:4:10  warning  base template some.pack.template@4 isn't in .factory/workflows. Pack templates aren't available offline yet, so references that could come from it aren't checked  [extends-unresolved]
@@ -8,5 +7,5 @@
 .factory/workflows/overlay.yaml:10:7  error  stage "extra" is new in this overlay, so it needs a `kind`  [overlay-incomplete]
 .factory/workflows/overlay.yaml:11:40  error  unknown gate "missing": not defined in this workflow's `gates` or in .factory/gates/  [unknown-gate]
 
-factory validate: failed. 7 errors, 2 warnings in 7 files.
-note: schema validation is a minimal structural check; CEL expressions are not type-checked yet.
+factory validate: failed. 7 errors, 1 warning in 7 files.
+note: schema validation is a minimal structural check.

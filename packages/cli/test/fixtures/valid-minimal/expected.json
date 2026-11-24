@@ -10,74 +10,10 @@
     ".factory/runners/default.yaml",
     ".factory/workflows/dev.issue-to-pr.yaml"
   ],
-  "problems": [
-    {
-      "severity": "warning",
-      "code": "cel-not-type-checked",
-      "message": "CEL expression \"work.labels.exists(l, l == 'factory')\" not type-checked yet",
-      "file": ".factory/factory.yaml",
-      "line": 7,
-      "column": 15,
-      "pointer": "/spec/intake/0/when"
-    },
-    {
-      "severity": "warning",
-      "code": "cel-not-type-checked",
-      "message": "CEL expression \"change.paths.all(p, !p.startsWith('.factory/'))\" not type-checked yet",
-      "file": ".factory/gates/protected_paths.yaml",
-      "line": 6,
-      "column": 15,
-      "pointer": "/spec/expression"
-    },
-    {
-      "severity": "warning",
-      "code": "cel-not-type-checked",
-      "message": "CEL expression \"change.lines_changed > 400\" not type-checked yet",
-      "file": ".factory/workflows/dev.issue-to-pr.yaml",
-      "line": 14,
-      "column": 17,
-      "pointer": "/spec/risk/classify/0/when"
-    },
-    {
-      "severity": "warning",
-      "code": "cel-not-type-checked",
-      "message": "CEL expression \"risk.tier != 'low'\" not type-checked yet",
-      "file": ".factory/workflows/dev.issue-to-pr.yaml",
-      "line": 18,
-      "column": 38,
-      "pointer": "/spec/stages/1/when"
-    },
-    {
-      "severity": "warning",
-      "code": "cel-not-type-checked",
-      "message": "template expression \"triage.profile\" not type-checked yet",
-      "file": ".factory/workflows/dev.issue-to-pr.yaml",
-      "line": 21,
-      "column": 16,
-      "pointer": "/spec/stages/2/profile"
-    },
-    {
-      "severity": "warning",
-      "code": "cel-not-type-checked",
-      "message": "template expression \"risk.tier == 'high' ? 'two' : 'one'\" not type-checked yet",
-      "file": ".factory/workflows/dev.issue-to-pr.yaml",
-      "line": 25,
-      "column": 45,
-      "pointer": "/spec/stages/3/policy"
-    },
-    {
-      "severity": "warning",
-      "code": "cel-not-type-checked",
-      "message": "template expression \"runner.verify_commands.test\" not type-checked yet",
-      "file": ".factory/workflows/dev.issue-to-pr.yaml",
-      "line": 28,
-      "column": 34,
-      "pointer": "/spec/gates/tests/run"
-    }
-  ],
+  "problems": [],
   "summary": {
     "errors": 0,
-    "warnings": 7,
+    "warnings": 0,
     "files": 7
   },
   "seams": {
@@ -86,8 +22,8 @@
       "stub": true
     },
     "cel": {
-      "name": "stub",
-      "stub": true
+      "name": "cel-go Wasm",
+      "stub": false
     }
   }
 }

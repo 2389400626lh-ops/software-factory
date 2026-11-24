@@ -1,10 +1,2 @@
-.factory/factory.yaml:7:15  warning  CEL expression "work.labels.exists(l, l == 'factory')" not type-checked yet  [cel-not-type-checked]
-.factory/gates/protected_paths.yaml:6:15  warning  CEL expression "change.paths.all(p, !p.startsWith('.factory/'))" not type-checked yet  [cel-not-type-checked]
-.factory/workflows/dev.issue-to-pr.yaml:14:17  warning  CEL expression "change.lines_changed > 400" not type-checked yet  [cel-not-type-checked]
-.factory/workflows/dev.issue-to-pr.yaml:18:38  warning  CEL expression "risk.tier != 'low'" not type-checked yet  [cel-not-type-checked]
-.factory/workflows/dev.issue-to-pr.yaml:21:16  warning  template expression "triage.profile" not type-checked yet  [cel-not-type-checked]
-.factory/workflows/dev.issue-to-pr.yaml:25:45  warning  template expression "risk.tier == 'high' ? 'two' : 'one'" not type-checked yet  [cel-not-type-checked]
-.factory/workflows/dev.issue-to-pr.yaml:28:34  warning  template expression "runner.verify_commands.test" not type-checked yet  [cel-not-type-checked]
-
-factory validate: ok. 0 errors, 7 warnings in 7 files.
-note: schema validation is a minimal structural check; CEL expressions are not type-checked yet.
+factory validate: ok. 0 errors, 0 warnings in 7 files.
+note: schema validation is a minimal structural check.

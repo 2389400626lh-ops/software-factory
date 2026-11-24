@@ -12,24 +12,6 @@
   ],
   "problems": [
     {
-      "severity": "warning",
-      "code": "cel-not-type-checked",
-      "message": "CEL expression \"work.labels.exists(l, l == 'factory')\" not type-checked yet",
-      "file": ".factory/factory.yaml",
-      "line": 7,
-      "column": 15,
-      "pointer": "/spec/intake/0/when"
-    },
-    {
-      "severity": "warning",
-      "code": "cel-not-type-checked",
-      "message": "CEL expression \"change.paths.all(p, !p.startsWith('.factory/'))\" not type-checked yet",
-      "file": ".factory/gates/protected_paths.yaml",
-      "line": 6,
-      "column": 15,
-      "pointer": "/spec/expression"
-    },
-    {
       "severity": "error",
       "code": "unknown-runner",
       "message": "unknown runner \"nonexistent-runner\": no file in .factory/runners/ has that metadata.name",
@@ -104,7 +86,7 @@
   ],
   "summary": {
     "errors": 7,
-    "warnings": 3,
+    "warnings": 1,
     "files": 7
   },
   "seams": {
@@ -113,8 +95,8 @@
       "stub": true
     },
     "cel": {
-      "name": "stub",
-      "stub": true
+      "name": "cel-go Wasm",
+      "stub": false
     }
   }
 }

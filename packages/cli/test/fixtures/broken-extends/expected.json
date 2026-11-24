@@ -12,15 +12,6 @@
   ],
   "problems": [
     {
-      "severity": "warning",
-      "code": "cel-not-type-checked",
-      "message": "CEL expression \"work.labels.exists(l, l == 'factory')\" not type-checked yet",
-      "file": ".factory/factory.yaml",
-      "line": 6,
-      "column": 15,
-      "pointer": "/spec/intake/0/when"
-    },
-    {
       "severity": "error",
       "code": "extends-cycle",
       "message": "`extends` forms a cycle: a.flow@1 → b.flow@1 → a.flow@1",
@@ -95,7 +86,7 @@
   ],
   "summary": {
     "errors": 7,
-    "warnings": 2,
+    "warnings": 1,
     "files": 7
   },
   "seams": {
@@ -104,8 +95,8 @@
       "stub": true
     },
     "cel": {
-      "name": "stub",
-      "stub": true
+      "name": "cel-go Wasm",
+      "stub": false
     }
   }
 }
