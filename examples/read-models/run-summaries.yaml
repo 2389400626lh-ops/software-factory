@@ -20,21 +20,28 @@ waiting:
 riskTier: low
 autonomyMode: shadow
 requester: { kind: user, id: bob, displayName: Bob Ortiz }
+initiator: { kind: bot, id: acme-factory-bot }
 stages:
   - { id: triage, kind: agent, state: done }
   - { id: plan, kind: agent, state: skipped, note: skipped (low) }
   - { id: implement, kind: agent, state: done, attempts: 2 }
-  - { id: review, kind: approval, state: active }
+  - { id: review, kind: approval, state: waiting }
   - { id: merge, kind: effect, state: pending }
   - { id: live, kind: verify_live, state: pending }
 currentStage: review
 gates:
   { total: 7, passed: 6, failed: 0, advisory: 1, inconclusive: 0, error: 0, waived: 0, pending: 0 }
-approvals: { required: 1, received: 0 }
+approvals:
+  required: 1
+  received: 0
+  eligible:
+    - { kind: user, id: alice, displayName: Alice Chen }
+    - { kind: user, id: carol, displayName: Carol Diaz }
 artifact:
   name: change
   type: git/pull_request
   hash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+  version: 2
   label: "PR #913"
   url: https://github.com/acme/web/pull/913
 cost: { usd: 2.10, inputTokens: 417200, outputTokens: 10210 }
@@ -53,7 +60,7 @@ requester: { kind: user, id: hana, displayName: Hana Sato }
 stages:
   - { id: frame, kind: agent, state: done }
   - { id: baseline, kind: gate, state: done }
-  - { id: search, kind: loop, state: active, note: generation 2 of 4 }
+  - { id: search, kind: loop, state: running, note: generation 2 of 4 }
   - { id: confirm, kind: gate, state: pending }
   - { id: review, kind: approval, state: pending }
   - { id: merge, kind: effect, state: pending }
@@ -74,6 +81,7 @@ fanout:
   strategy: pareto
   keep: 3
   baseline: { noise: 0.008, minEffect: 0.03 }
+  guards: ["Peak RSS may rise at most 10%."]
   branches:
     - branch: b2
       summary: Arena allocator for row buffers
@@ -105,6 +113,8 @@ fanout:
       gates: { passed: 3, total: 5 }
       diffLines: 57
       worker: mini-2
+      cost: { usd: 0.90 }
+      startedAt: "2026-11-23T14:02:00Z"
     - branch: b3
       summary: Memoize tokenizer
       state: disqualified
@@ -120,17 +130,18 @@ fanout:
       failedGate: { name: protected_paths, detail: edited bench/ }
       diffLines: 12
   blackboard:
-    - {
-        branch: b3,
-        text: "Memoizing breaks on multi-byte quotes; don't retry.",
-        at: "2026-11-23T14:05:10Z",
-      }
-    - { branch: b1, text: "Profile: 61% of time in quote scanning.", at: "2026-11-23T14:06:10Z" }
-    - {
-        branch: b2,
-        text: "Allocations drop 9x with the arena; peak RSS +3%.",
-        at: "2026-11-23T14:12:40Z",
-      }
+    - id: n_01
+      branch: b3
+      text: Memoizing breaks on multi-byte quotes; don't retry.
+      at: "2026-11-23T14:05:10Z"
+    - id: n_02
+      branch: b1
+      text: "Profile: 61% of time in quote scanning."
+      at: "2026-11-23T14:06:10Z"
+    - id: n_03
+      branch: b2
+      text: Allocations drop 9x with the arena; peak RSS +3%.
+      at: "2026-11-23T14:12:40Z"
   next: >-
     The top 3 (Pareto on speed vs diff size) seed generation 3. The winner is then re-measured:
     50 interleaved runs on a dedicated bench machine, with held-out inputs.

@@ -92,6 +92,8 @@ export type InboxItemBase = {
   riskTier?: RiskTier;
   /** Whose move it is. Every waiting item has one. */
   owner: Principal;
+  /** The people who can act on the item. A client-side 'mine' filter uses this. */
+  assignees?: Principal[];
   /** True when the viewer is the owner or an eligible approver. */
   mine: boolean;
   /** Why it needs someone, in plain language. */
@@ -121,6 +123,12 @@ export type ApprovalAsk = {
     reason: boolean;
     channels: ApprovalChannel[];
   };
+  /** When the timeout ladder's next steps happen. */
+  ladder?: {
+    remindAt?: Timestamp;
+    escalateAt?: Timestamp;
+    expireAt?: Timestamp;
+  };
   autonomyMode?: AutonomyMode;
 };
 
@@ -137,6 +145,8 @@ export type Question = {
   text: string;
   options?: string[];
   askedAt: Timestamp;
+  /** The stage whose agent asked. */
+  stageId?: string;
 };
 
 export type GateAsk = {

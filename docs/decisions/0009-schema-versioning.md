@@ -148,7 +148,11 @@ What the tests show:
 
 - **The `$id` domain.** I could not confirm that `schemas.agentrail.dev` is ours. If it is not, the base URL is one constant in `packages/contracts/src/schemas.ts` and one prefix in the 16 schema files. Change it before the freeze, never after.
 - **CEL.** No expression in the examples has been parsed or type-checked. P0-10 and P0-11 do that. The examples use the names the plan uses (`work`, `change`, `risk`, `run`, `params`, `loop`, `runner`, artifact names), which may not all be in P0-10's typed environment.
-- **Fit with P0-12 and P0-16b.** Neither had code to compare against when this was written. The catalog and the read models are derived from the plan and the mockups, not from their needs.
+- **Fit with P0-12.** It had no code to compare against when this was written. The catalog is derived from the plan, not from the reducer's needs.
+- **Fit with P0-16b, in part.** I compared the read models with the local types in its uncommitted worktree (`apps/web/src/model/types.ts`) and added the fields it used that were missing. I did not build its app against the generated types. Three differences remain for it to adapt:
+  - Its `EvidenceCard` is one gate's result. Here that is a `GateRow`, and `EvidenceCard` is the whole decision view.
+  - Its timestamps are epoch milliseconds. Here they are RFC 3339 strings.
+  - Its timeline, trace and run-detail types have no schema yet.
 - **Other validators.** The schemas use only standard 2020-12 keywords plus the annotations above, but only Ajv has run them. No Go validator has been tried, and no Go types were generated for `factory-net`.
 - **The compiled binary, in part.** On this machine (macOS, Bun 1.2.15) every Bun-compiled binary was killed at start (exit 137), including one that only prints "hello". After `codesign --force --sign -` the probe ran and validated correctly. So the bundling is verified. The signing problem belongs to P0-09.
 - **The canonical form for digests.** Decision 4 needs one. RFC 8785 (JCS) is the obvious candidate. Nothing here implements it.

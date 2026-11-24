@@ -14,6 +14,9 @@ workItem:
 workflow: { name: dev.issue-to-pr, version: 7 }
 riskTier: low
 owner: { kind: user, id: alice, displayName: Alice Chen }
+assignees:
+  - { kind: user, id: alice, displayName: Alice Chen }
+  - { kind: user, id: carol, displayName: Carol Diaz }
 mine: true
 why: Needs 1 approval from CODEOWNERS of /billing.
 since: "2026-11-23T09:20:00Z"
@@ -22,7 +25,7 @@ stages:
   - { id: triage, kind: agent, state: done }
   - { id: plan, kind: agent, state: skipped, note: skipped (low) }
   - { id: implement, kind: agent, state: done, attempts: 2 }
-  - { id: review, kind: approval, state: active }
+  - { id: review, kind: approval, state: waiting }
   - { id: merge, kind: effect, state: pending }
   - { id: live, kind: verify_live, state: pending }
 gates:
@@ -53,6 +56,10 @@ approval:
   quorum: { required: 1, received: 0 }
   viewerApproved: false
   friction: { viewArtifact: false, reason: false, channels: [web, github_review, slack] }
+  ladder:
+    remindAt: "2026-11-23T17:20:00Z"
+    escalateAt: "2026-11-25T09:20:00Z"
+    expireAt: "2026-11-30T09:20:00Z"
   autonomyMode: shadow
 ---
 id: inbox_r_b2d1_ap_04
@@ -69,7 +76,7 @@ since: "2026-11-23T11:00:00Z"
 deadline: { at: "2026-11-24T11:00:00Z", action: escalates }
 stages:
   - { id: plan, kind: agent, state: done }
-  - { id: review, kind: approval, state: active }
+  - { id: review, kind: approval, state: waiting }
   - { id: apply, kind: effect, state: pending }
 gates:
   { total: 6, passed: 5, failed: 0, advisory: 1, inconclusive: 0, error: 0, waived: 0, pending: 0 }
@@ -110,7 +117,7 @@ since: "2026-11-23T12:30:00Z"
 stages:
   - { id: triage, kind: agent, state: done }
   - { id: implement, kind: agent, state: done }
-  - { id: review, kind: approval, state: active }
+  - { id: review, kind: approval, state: waiting }
   - { id: merge, kind: effect, state: pending }
 actions:
   - { id: review_interdiff, label: Review interdiff, primary: true }
@@ -133,7 +140,7 @@ why: The agent asked a question and the run is waiting.
 since: "2026-11-23T12:00:00Z"
 deadline: { at: "2026-11-25T12:00:00Z", action: expires }
 stages:
-  - { id: draft, kind: agent, state: active }
+  - { id: draft, kind: agent, state: running }
   - { id: review, kind: approval, state: pending }
 actions:
   - { id: answer, label: Answer, primary: true }
@@ -142,6 +149,7 @@ question:
   text: Should exports include archived invoices?
   options: ["Yes", "No"]
   askedAt: "2026-11-23T12:00:00Z"
+  stageId: draft
 ---
 id: inbox_r_477b_blocked
 kind: blocked
@@ -241,7 +249,7 @@ why: citations_resolve could not decide whether one claim is backed by a recorde
 since: "2026-11-23T14:20:00Z"
 deadline: { at: "2026-11-23T14:30:00Z", action: escalates }
 stages:
-  - { id: investigate, kind: agent, state: active }
+  - { id: investigate, kind: agent, state: running }
   - { id: propose, kind: agent, state: pending }
 actions:
   - { id: resolve, label: Decide, primary: true }
@@ -269,7 +277,7 @@ stages:
   - { id: triage, kind: agent, state: done }
   - { id: plan, kind: agent, state: done }
   - { id: implement, kind: agent, state: done, attempts: 2 }
-  - { id: review, kind: approval, state: active }
+  - { id: review, kind: approval, state: waiting }
   - { id: merge, kind: effect, state: pending }
 gates:
   { total: 7, passed: 7, failed: 0, advisory: 0, inconclusive: 0, error: 0, waived: 0, pending: 0 }

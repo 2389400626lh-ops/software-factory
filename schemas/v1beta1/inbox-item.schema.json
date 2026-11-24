@@ -231,6 +231,13 @@
           "description": "Whose move it is. Every waiting item has one.",
           "$ref": "common.schema.json#/$defs/Principal"
         },
+        "assignees": {
+          "description": "The people who can act on the item. A client-side 'mine' filter uses this.",
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Principal"
+          }
+        },
         "mine": {
           "description": "True when the viewer is the owner or an eligible approver.",
           "type": "boolean"
@@ -326,6 +333,22 @@
             }
           }
         },
+        "ladder": {
+          "description": "When the timeout ladder's next steps happen.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "remindAt": {
+              "$ref": "common.schema.json#/$defs/Timestamp"
+            },
+            "escalateAt": {
+              "$ref": "common.schema.json#/$defs/Timestamp"
+            },
+            "expireAt": {
+              "$ref": "common.schema.json#/$defs/Timestamp"
+            }
+          }
+        },
         "autonomyMode": {
           "$ref": "common.schema.json#/$defs/AutonomyMode"
         }
@@ -376,6 +399,11 @@
         },
         "askedAt": {
           "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "stageId": {
+          "description": "The stage whose agent asked.",
+          "type": "string",
+          "minLength": 1
         }
       }
     },

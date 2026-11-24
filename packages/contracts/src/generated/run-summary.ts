@@ -7,6 +7,7 @@ import type {
   Code,
   DottedName,
   GitSha,
+  Id,
   Identifier,
   IsolationTier,
   Name,
@@ -39,6 +40,10 @@ export type RunSummary = {
   riskTier?: RiskTier;
   autonomyMode?: AutonomyMode;
   requester?: Principal;
+  /** Who or what started the run. Excluded from approving by default. */
+  initiator?: Principal;
+  /** Who last pushed to the run's branch. Excluded from approving by default. */
+  lastPusher?: Principal;
   /** The stage rail, in workflow order. */
   stages: StageRailItem[];
   currentStage?: string;
@@ -99,7 +104,8 @@ export type BlockedInfo = {
 export type StageRailItem = {
   id: string;
   kind: StageKind;
-  state: "done" | "active" | "pending" | "skipped" | "failed";
+  /** 'running' means work is in progress. 'waiting' means the stage waits on a person. */
+  state: "done" | "running" | "waiting" | "pending" | "skipped" | "failed";
   attempts?: number;
   /** Shown beside the stage, such as 'skipped (low)'. */
   note?: string;
@@ -131,6 +137,8 @@ export type QuorumProgress = {
   required: number;
   received: number;
   groups?: QuorumGroupProgress[];
+  /** Who may still approve, after separation of duties. */
+  eligible?: Principal[];
 };
 
 /** The git coordinates of a code artifact, for display beside its hash. */
@@ -139,6 +147,8 @@ export type GitRefs = {
   commit: GitSha;
   baseRef?: string;
   baseCommit?: GitSha;
+  /** 'git patch-id' of the change. Unchanged by a clean rebase. */
+  patchId?: string;
   pullRequest?: {
     number: number;
     url?: string;
@@ -150,6 +160,8 @@ export type BoundArtifact = {
   name: Identifier;
   type: ArtifactType;
   hash: Sha256;
+  /** Counts this run's versions of the artifact, from 1. */
+  version?: number;
   /** A short display label, such as 'PR #913'. */
   label?: string;
   url?: string;
@@ -188,9 +200,12 @@ export type Score = {
  */
 export type FanoutBranchRow = {
   branch: string;
+  /** The loop iteration the branch belongs to. */
+  iteration?: number;
   /** What the branch is trying, in one line. */
   summary?: string;
   state: 
+    | "queued"
     | "running"
     | "candidate"
     | "kept"
@@ -211,9 +226,13 @@ export type FanoutBranchRow = {
   /** Where it is running, while it runs. */
   worker?: string;
   artifactHash?: Sha256;
+  cost?: Cost;
+  startedAt?: Timestamp;
+  endedAt?: Timestamp;
 };
 
 export type BlackboardNote = {
+  id: Id;
   branch: string;
   text: string;
   at: Timestamp;
@@ -233,6 +252,8 @@ export type FanoutView = {
     noise?: number;
     minEffect?: number;
   };
+  /** The guard metrics in force, one plain-language line each. */
+  guards?: string[];
   branches: FanoutBranchRow[];
   blackboard: BlackboardNote[];
   /** What happens after this fanout, in plain language. */

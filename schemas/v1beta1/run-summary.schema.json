@@ -55,6 +55,14 @@
     "requester": {
       "$ref": "common.schema.json#/$defs/Principal"
     },
+    "initiator": {
+      "description": "Who or what started the run. Excluded from approving by default.",
+      "$ref": "common.schema.json#/$defs/Principal"
+    },
+    "lastPusher": {
+      "description": "Who last pushed to the run's branch. Excluded from approving by default.",
+      "$ref": "common.schema.json#/$defs/Principal"
+    },
     "stages": {
       "description": "The stage rail, in workflow order.",
       "type": "array",
@@ -263,8 +271,9 @@
           "$ref": "stage.schema.json#/$defs/StageKind"
         },
         "state": {
+          "description": "'running' means work is in progress. 'waiting' means the stage waits on a person.",
           "type": "string",
-          "enum": ["done", "active", "pending", "skipped", "failed"]
+          "enum": ["done", "running", "waiting", "pending", "skipped", "failed"]
         },
         "attempts": {
           "type": "integer",
@@ -367,6 +376,13 @@
           "items": {
             "$ref": "#/$defs/QuorumGroupProgress"
           }
+        },
+        "eligible": {
+          "description": "Who may still approve, after separation of duties.",
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Principal"
+          }
         }
       }
     },
@@ -389,6 +405,11 @@
         },
         "baseCommit": {
           "$ref": "common.schema.json#/$defs/GitSha"
+        },
+        "patchId": {
+          "description": "'git patch-id' of the change. Unchanged by a clean rebase.",
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
         },
         "pullRequest": {
           "type": "object",
@@ -421,6 +442,11 @@
         },
         "hash": {
           "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "version": {
+          "description": "Counts this run's versions of the artifact, from 1.",
+          "type": "integer",
+          "minimum": 1
         },
         "label": {
           "description": "A short display label, such as 'PR #913'.",
@@ -523,6 +549,11 @@
           "type": "string",
           "pattern": "^b[1-9][0-9]*$"
         },
+        "iteration": {
+          "description": "The loop iteration the branch belongs to.",
+          "type": "integer",
+          "minimum": 1
+        },
         "summary": {
           "description": "What the branch is trying, in one line.",
           "type": "string",
@@ -530,7 +561,16 @@
         },
         "state": {
           "type": "string",
-          "enum": ["running", "candidate", "kept", "dropped", "disqualified", "failed", "canceled"]
+          "enum": [
+            "queued",
+            "running",
+            "candidate",
+            "kept",
+            "dropped",
+            "disqualified",
+            "failed",
+            "canceled"
+          ]
         },
         "score": {
           "$ref": "#/$defs/Score"
@@ -575,14 +615,26 @@
         },
         "artifactHash": {
           "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "cost": {
+          "$ref": "#/$defs/Cost"
+        },
+        "startedAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "endedAt": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
         }
       }
     },
     "BlackboardNote": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["branch", "text", "at"],
+      "required": ["id", "branch", "text", "at"],
       "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
         "branch": {
           "type": "string",
           "pattern": "^b[1-9][0-9]*$"
@@ -642,6 +694,14 @@
             "minEffect": {
               "type": "number"
             }
+          }
+        },
+        "guards": {
+          "description": "The guard metrics in force, one plain-language line each.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "branches": {

@@ -186,7 +186,7 @@
       "description": "One gate's latest result for the artifact under decision.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "kind", "enforcement"],
+      "required": ["name", "kind", "enforcement", "state", "artifactHash"],
       "properties": {
         "name": {
           "$ref": "common.schema.json#/$defs/Identifier"
@@ -197,12 +197,30 @@
         "enforcement": {
           "$ref": "gate.schema.json#/$defs/Enforcement"
         },
+        "state": {
+          "type": "string",
+          "enum": ["pending", "running", "done"]
+        },
         "result": {
-          "description": "Absent while the gate is still running.",
+          "description": "Present once the gate is done.",
           "$ref": "gate.schema.json#/$defs/GateResult"
+        },
+        "artifactHash": {
+          "description": "The artifact version the result is for. A result for an older hash does not count.",
+          "$ref": "common.schema.json#/$defs/Sha256"
         },
         "summary": {
           "description": "One line, such as '412 passed'.",
+          "type": "string",
+          "minLength": 1
+        },
+        "detail": {
+          "description": "Longer evidence: a log excerpt or the failing test names.",
+          "type": "string",
+          "minLength": 1
+        },
+        "reproduce": {
+          "description": "The command that reproduces the result.",
           "type": "string",
           "minLength": 1
         },
@@ -274,6 +292,20 @@
           "if": {
             "type": "object",
             "properties": {
+              "state": {
+                "const": "done"
+              }
+            },
+            "required": ["state"]
+          },
+          "then": {
+            "required": ["result"]
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
               "result": {
                 "const": "waived"
               }
@@ -320,6 +352,10 @@
         "status": {
           "type": "string",
           "enum": ["added", "modified", "deleted", "renamed"]
+        },
+        "protected": {
+          "description": "The file is on a protected path.",
+          "type": "boolean"
         }
       }
     },
@@ -334,7 +370,7 @@
         },
         "outcome": {
           "type": "string",
-          "enum": ["passed", "gate_failed", "changes_requested", "error"]
+          "enum": ["passed", "gate_failed", "changes_requested", "error", "running", "canceled"]
         },
         "summary": {
           "type": "string",
@@ -345,6 +381,10 @@
           "items": {
             "$ref": "common.schema.json#/$defs/Identifier"
           }
+        },
+        "feedbackSent": {
+          "description": "A structured failure report went back to the agent.",
+          "type": "boolean"
         }
       }
     },
@@ -368,6 +408,9 @@
         },
         "stale": {
           "type": "boolean"
+        },
+        "channel": {
+          "$ref": "approval-policy.schema.json#/$defs/ApprovalChannel"
         },
         "comment": {
           "type": "string",

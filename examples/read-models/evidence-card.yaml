@@ -13,6 +13,7 @@ approving:
   - name: change
     type: git/pull_request
     hash: sha256:a3f9000000000000000000000000000000000000000000000000000000000000
+    version: 2
     label: "PR #913"
     url: https://github.com/acme/web/pull/913
     git:
@@ -32,14 +33,19 @@ gates:
       name: required_checks,
       kind: builtin.required_checks,
       enforcement: hard_mandatory,
+      state: done,
       result: pass,
+      artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000",
       summary: CI 3/3 green on 7c2e1d4,
     }
   - name: tests
     kind: command
     enforcement: hard_mandatory
+    state: done
     result: pass
+    artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000"
     summary: 412 passed · 0 flaky
+    reproduce: pnpm test --run
     durationMs: 91000
     evidence:
       - {
@@ -50,13 +56,17 @@ gates:
   - name: fail_to_pass
     kind: builtin.fail_to_pass
     enforcement: soft_mandatory
+    state: done
     result: pass
+    artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000"
     summary: export_handles_null_customer fails on base, passes on head
   - {
       name: diff_limits,
       kind: builtin.diff_limits,
       enforcement: hard_mandatory,
+      state: done,
       result: pass,
+      artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000",
       summary: +38 −6 in 2 files,
       metrics: { files: 2, lines: 44 },
     }
@@ -64,20 +74,26 @@ gates:
       name: protected_paths,
       kind: builtin.protected_paths,
       enforcement: hard_mandatory,
+      state: done,
       result: pass,
+      artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000",
       summary: No protected files touched,
     }
   - {
       name: secret_scan,
       kind: builtin.secret_scan,
       enforcement: hard_mandatory,
+      state: done,
       result: pass,
+      artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000",
       summary: Clean,
     }
   - name: ai_review
     kind: llm_judge
     enforcement: advisory
+    state: done
     result: fail
+    artifactHash: "sha256:a3f9000000000000000000000000000000000000000000000000000000000000"
     summary: 1 finding
     judge: { model: openai/gpt-6.2-sol, confidence: 0.74 }
     findings:
@@ -95,8 +111,9 @@ history:
   - {
       attempt: 1,
       outcome: gate_failed,
-      summary: Failed tests (2 failures). Feedback sent.,
+      summary: Failed tests (2 failures).,
       failedGates: [tests],
+      feedbackSent: true,
     }
   - { attempt: 2, outcome: passed, summary: Passed all mandatory gates. }
 approvals: []
