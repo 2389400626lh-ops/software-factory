@@ -3,20 +3,11 @@
  * JSON Schemas (artifacts, the work item) and literal values (workflow params, runner config).
  *
  * The result is a `CelShape`, which can say `dyn` where the source leaves the type open.
- * `toDeclaration` turns a shape into the `CelDeclaration` the engine takes. The engine has no
- * `dyn` declaration yet, so an open field is left out, and the path is reported so a caller can
- * explain an "undefined field" error. See README, "Where declarations come from".
+ * Shapes are engine declarations. `toDeclaration` also reports the paths typed as `dyn`.
  */
 import type { CelDeclaration, CelVariables } from "./env.ts";
 
-export type CelShape =
-  | "bool"
-  | "string"
-  | "int"
-  | "double"
-  | "dyn"
-  | readonly [CelShape]
-  | { readonly [field: string]: CelShape };
+export type CelShape = CelDeclaration;
 
 export type JsonSchemaNode = boolean | { readonly [keyword: string]: unknown };
 
@@ -31,8 +22,16 @@ const MAX_DEPTH = 16;
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-const isRecordShape = (s: CelShape): s is { readonly [field: string]: CelShape } =>
+const isRecordShape = (s: CelShape): s is CelVariables =>
   typeof s === "object" && !Array.isArray(s);
+
+const isListShape = (s: CelShape): s is readonly [CelShape] => Array.isArray(s) && s.length === 1;
+
+const isMapShape = (s: CelShape): s is readonly ["map", CelShape] =>
+  Array.isArray(s) && s[0] === "map";
+
+const isOpenRecordShape = (s: CelShape): s is readonly ["record", CelVariables, CelShape] =>
+  Array.isArray(s) && s[0] === "record";
 
 const same = (a: CelShape, b: CelShape) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -84,11 +83,12 @@ function scalarOf(value: unknown): CelShape {
  * | `number` | `double` |
  * | `boolean` | `bool` |
  * | `array` with `items` | `list(<items>)` |
- * | `object` with `properties` | a record of those properties |
+ * | `object` with `properties` | a record of those properties, with a fallback for explicit additional properties |
+ * | `object` with free keys | `map(string, <additional property type>)` |
  * | `const` / `enum` | the type of the values, when they share one |
  * | `allOf` | the records merged |
  * | `oneOf` / `anyOf` | the branches' type when they all agree |
- * | `{}`, `true`, an object with no `properties`, mixed types | `dyn` (open) |
+ * | `{}`, `true`, mixed types | `dyn` (open) |
  */
 export function fromJsonSchema(
   schema: JsonSchemaNode,
@@ -124,9 +124,13 @@ export function fromJsonSchema(
         if (type === undefined) return "dyn";
       }
     }
-    if (type === undefined && (isObject(node.properties) || Array.isArray(node.allOf))) {
+    if (
+      type === undefined &&
+      (isObject(node.properties) || "additionalProperties" in node || Array.isArray(node.allOf))
+    ) {
       type = "object";
     }
+    if (depth === MAX_DEPTH && (type === "array" || type === "object")) return "dyn";
     switch (type) {
       case "string":
         return "string";
@@ -139,23 +143,30 @@ export function fromJsonSchema(
       case "array":
         return [node.items === undefined ? "dyn" : visit(node.items, base, depth + 1)];
       case "object": {
-        const fields: Record<string, CelShape> = {};
-        let declared = false;
+        const fields: Record<string, CelShape> = Object.create(null);
+        let additional: CelShape | undefined;
         for (const part of Array.isArray(node.allOf) ? node.allOf : []) {
           const shape = visit(part, base, depth + 1);
           if (isRecordShape(shape)) {
             Object.assign(fields, shape);
-            declared = true;
+          } else if (isOpenRecordShape(shape)) {
+            Object.assign(fields, shape[1]);
+            additional = shape[2];
+          } else if (isMapShape(shape)) {
+            additional = shape[1];
           }
         }
         if (isObject(node.properties)) {
-          declared = true;
           for (const [name, sub] of Object.entries(node.properties)) {
             fields[name] = visit(sub, base, depth + 1);
           }
         }
-        // A map with free keys can't be a record, and the engine has no map declarations yet.
-        return declared ? fields : "dyn";
+        if (node.additionalProperties === false) return fields;
+        if (node.additionalProperties !== undefined) {
+          additional = visit(node.additionalProperties, base, depth + 1);
+        }
+        if (Object.keys(fields).length === 0) return ["map", additional ?? "dyn"];
+        return additional === undefined ? fields : ["record", fields, additional];
       }
       default:
         return "dyn";
@@ -188,7 +199,8 @@ export function fromValue(value: unknown): CelShape {
 export function unify(a: CelShape, b: CelShape): CelShape {
   if (same(a, b)) return a;
   if ((a === "int" && b === "double") || (a === "double" && b === "int")) return "double";
-  if (Array.isArray(a) && Array.isArray(b)) return [unify(a[0], b[0])];
+  if (isListShape(a) && isListShape(b)) return [unify(a[0], b[0])];
+  if (isMapShape(a) && isMapShape(b)) return ["map", unify(a[1], b[1])];
   if (isRecordShape(a) && isRecordShape(b)) {
     const out: Record<string, CelShape> = { ...a };
     for (const [k, v] of Object.entries(b)) out[k] = k in out ? unify(out[k] as CelShape, v) : v;
@@ -209,7 +221,8 @@ function unifyAll(shapes: readonly CelShape[]): CelShape {
  */
 export function intersect(a: CelShape, b: CelShape): CelShape {
   if (same(a, b)) return a;
-  if (Array.isArray(a) && Array.isArray(b)) return [intersect(a[0], b[0])];
+  if (isListShape(a) && isListShape(b)) return [intersect(a[0], b[0])];
+  if (isMapShape(a) && isMapShape(b)) return ["map", intersect(a[1], b[1])];
   if (isRecordShape(a) && isRecordShape(b)) {
     const out: Record<string, CelShape> = {};
     for (const [k, v] of Object.entries(a)) {
@@ -222,36 +235,30 @@ export function intersect(a: CelShape, b: CelShape): CelShape {
 }
 
 export interface Declared {
-  /** Undefined when the whole shape is open. */
-  readonly declaration: CelDeclaration | undefined;
-  /** Dotted paths, from the given root name, whose type is open (`dyn`) and was left out. */
+  readonly declaration: CelDeclaration;
+  /** Paths to `dyn` declarations. `[]` indicates list items and `.*` free keys. */
   readonly open: readonly string[];
 }
 
-/**
- * Turns a shape into an engine declaration. The engine has no `dyn` yet, so open fields are
- * dropped (an expression that reads one fails with "undefined field") and listed in `open`.
- */
+/** Returns the engine declaration and lists its dynamic paths. */
 export function toDeclaration(shape: CelShape, root: string): Declared {
   const open: string[] = [];
-  const go = (s: CelShape, path: string): CelDeclaration | undefined => {
+  const visit = (s: CelShape, path: string): void => {
     if (s === "dyn") {
       open.push(path);
-      return undefined;
+    } else if (isListShape(s)) {
+      visit(s[0], `${path}[]`);
+    } else if (isMapShape(s)) {
+      visit(s[1], `${path}.*`);
+    } else if (isOpenRecordShape(s)) {
+      visit(s[1], path);
+      visit(s[2], `${path}.*`);
+    } else if (isRecordShape(s)) {
+      for (const [k, v] of Object.entries(s)) visit(v, `${path}.${k}`);
     }
-    if (typeof s === "string") return s;
-    if (Array.isArray(s)) {
-      const item = go(s[0], `${path}[]`);
-      return item === undefined ? undefined : [item];
-    }
-    const fields: Record<string, CelDeclaration> = {};
-    for (const [k, v] of Object.entries(s)) {
-      const d = go(v, `${path}.${k}`);
-      if (d !== undefined) fields[k] = d;
-    }
-    return fields;
   };
-  return { declaration: go(shape, root), open };
+  visit(shape, root);
+  return { declaration: shape, open };
 }
 
 /** Turns a map of shapes into engine variables, collecting every open path. */
@@ -264,7 +271,7 @@ export function toVariables(shapes: { readonly [name: string]: CelShape }): {
   for (const [name, shape] of Object.entries(shapes)) {
     const d = toDeclaration(shape, name);
     open.push(...d.open);
-    if (d.declaration !== undefined) variables[name] = d.declaration;
+    variables[name] = d.declaration;
   }
   return { variables, open };
 }

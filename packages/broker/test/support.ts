@@ -77,6 +77,8 @@ export interface World {
 export interface WorldOptions {
   readonly accessTokenTtlSeconds?: number;
   readonly refreshDelayMs?: number;
+  /** See SimulatedAuthorizationServerOptions.refreshGate. */
+  readonly refreshGate?: () => Promise<void>;
   readonly maxTokenTtlSeconds?: number;
   /** The longest upstream token lifetime the broker accepts. Defaults to the broker's 300 s. */
   readonly maxAccessTokenTtlSeconds?: number;
@@ -100,6 +102,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       ? {}
       : { accessTokenTtlSeconds: options.accessTokenTtlSeconds }),
     ...(options.refreshDelayMs === undefined ? {} : { refreshDelayMs: options.refreshDelayMs }),
+    ...(options.refreshGate === undefined ? {} : { refreshGate: options.refreshGate }),
   });
 
   let upstreamDown = false;
@@ -298,4 +301,35 @@ export function tamper(
     encode({ ...decode(payload), ...change.payload }),
     signature,
   ].join(".");
+}
+
+/**
+ * Holds the first refresh open: `entered` resolves once it reaches the
+ * authorization server, and it returns only after `release()`. Later
+ * refreshes pass straight through.
+ */
+export function holdFirstRefresh(): {
+  gate: () => Promise<void>;
+  entered: Promise<void>;
+  release: () => void;
+} {
+  let signalEntered = () => {};
+  let release = () => {};
+  const entered = new Promise<void>((resolve) => {
+    signalEntered = resolve;
+  });
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let held = false;
+  return {
+    gate: () => {
+      if (held) return Promise.resolve();
+      held = true;
+      signalEntered();
+      return released;
+    },
+    entered,
+    release,
+  };
 }

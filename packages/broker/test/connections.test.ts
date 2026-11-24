@@ -9,6 +9,7 @@ import {
   BOT,
   BROKER_CLIENT,
   createWorld,
+  holdFirstRefresh,
   READ_ONLY,
   TRACKER,
   UPSTREAM_AS,
@@ -70,10 +71,11 @@ describe("a changed connection takes effect for active runs at once", () => {
   });
 
   it("discards a refresh that was in flight when the grant changed, and keeps the new grant", async () => {
-    const world = await createWorld({ refreshDelayMs: 30 });
+    const hold = holdFirstRefresh();
+    const world = await createWorld({ refreshGate: hold.gate });
     const run = await world.startRun();
     const pending = world.exchange(run.token);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await hold.entered;
     const narrowed = world.as.issueGrant({
       subject: BOT,
       resource: TRACKER,
@@ -84,6 +86,9 @@ describe("a changed connection takes effect for active runs at once", () => {
       refreshToken: secret(narrowed),
       scopes: ["issues:write"],
     });
+    // connect() invalidates the old grant synchronously, then waits its turn behind the held
+    // refresh. Release the refresh only now, so it returns into an already-changed grant.
+    hold.release();
     const result = await pending;
     await connected;
     // The token minted under the old grant was never handed out, and was revoked.

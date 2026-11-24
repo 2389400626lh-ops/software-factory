@@ -41,7 +41,7 @@ export type ChangeAuthor = {
  * `artifactHash`.
  */
 export type Change = {
-  /** sha256 (hex) of the artifact version. Same inputs, same hash. */
+  /** `sha256:<64 hex>` (the Sha256 format in common.schema.json). Same inputs, same hash. */
   artifactHash: string;
   repo: {
     /** "owner/name" on the forge, or a local name. */
@@ -118,7 +118,7 @@ export type VerifierProvider = (
 export type ResolvedGate = {
   name: string;
   spec: GateSpec;
-  /** sha256 of the canonical JSON of `spec`. Part of the cache key. */
+  /** `sha256:<64 hex>` of the canonical JSON of `spec`. Part of the cache key. */
   definitionDigest: string;
   /** Milliseconds; from spec.timeout or the engine default. A timeout counts as a fail. */
   timeoutMs: number;

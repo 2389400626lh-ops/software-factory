@@ -1,0 +1,17 @@
+{
+  "name": "@agentrail/judge",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@agentrail/contracts": "workspace:*",
+    "@agentrail/gates": "workspace:*",
+    "ajv": "8.20.0"
+  },
+  "devDependencies": {
+    "@agentrail/model-proxy": "workspace:*",
+    "fast-check": "4.11.0"
+  }
+}

@@ -65,6 +65,11 @@ export interface SimulatedAuthorizationServerOptions {
   readonly now?: () => number;
   /** Artificial latency per refresh, to make races visible in tests. */
   readonly refreshDelayMs?: number;
+  /**
+   * Awaited at the start of every refresh. Tests use it to hold a refresh open
+   * while they change the world, instead of racing a timer.
+   */
+  readonly refreshGate?: () => Promise<void>;
 }
 
 interface GrantState {
@@ -133,6 +138,7 @@ export async function createSimulatedAuthorizationServer(
     inFlight += 1;
     stats.maxConcurrentRefreshes = Math.max(stats.maxConcurrentRefreshes, inFlight);
     try {
+      if (options.refreshGate !== undefined) await options.refreshGate();
       if (options.refreshDelayMs !== undefined) {
         await new Promise((resolve) => setTimeout(resolve, options.refreshDelayMs));
       }

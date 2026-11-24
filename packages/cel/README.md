@@ -20,9 +20,11 @@ if (checked.ok) {
 
 - `compile` defaults to the factory variables and expects a boolean. Supply
   `{ variables, expect }` for an exact set of declarations and a different expected type.
-  Declarations use CEL scalar names, a single-element tuple for a list, and a field map for
-  a record. Integer and double declarations are distinct. CEL requires `1.0` and `2.0` for
-  arithmetic with doubles.
+  Declarations use CEL scalar names, `"dyn"`, `[item]` for a list, `["map", value]` for
+  a string-keyed map, and a field map for a record. Use `["record", fields, additional]`
+  for a record with typed named fields and a fallback type for extra fields accessed by
+  member selection. For an extra key that cannot be written as a CEL identifier, use
+  `dyn(record)["key-with-dash"]`.
 - Compile failures include all available parser or checker diagnostics. Lines and Unicode
   code-point columns are one-based. Offsets are zero-based UTF-16 indices into the expression.
 - `evaluate` takes JSON bindings. Declared integers must be safe JavaScript integers.
@@ -30,11 +32,13 @@ if (checked.ok) {
   return `ok: false` so mandatory-gate callers can fail closed.
 - CEL integer results are `bigint`. Lists and maps become arrays and read-only maps.
   Protobuf-valued results carry a type tag and JSON value. Map results have a stable iteration
-  order. Comprehensions are restricted to statically typed lists. Engine time and randomness
-  are unavailable to expressions. Pass an explicit time binding when a policy needs one.
+  order. Comprehensions are restricted to statically typed lists, including `list(dyn)`.
+  Engine time and randomness are unavailable to expressions. Pass an explicit time binding
+  when a policy needs one.
 - Source is bounded to 4,096 code points with AST limits, each JSON request and encoded result
-  to 256 KiB, and evaluation to 10,000 cel-go cost units. The cost units measure CEL operations.
-  They are distinct from elapsed time.
+  to 256 KiB, binding depth to 64, and evaluation to 10,000 cel-go cost units. The synchronous
+  API budgets CEL operations. A caller that needs a wall-clock timeout must run the evaluation
+  in an interruptible worker or process.
 
 The synchronous `checkExpression` function is the CLI's `CelChecker.check`. `factory validate`
 passes it the exact `variables` in scope at each expression (see packages/cli's README,
@@ -58,10 +62,13 @@ data. It produces a `CelShape`, which can say `dyn` where the source leaves a ty
 | `["integer", "number"]` | `double` |
 | `[T, "null"]` | `T` |
 | `array` with `items` | `list(items)` |
-| `object` with `properties` (and its `allOf` parts) | a record of those properties |
+| `array` with no `items` | `list(dyn)` |
+| `object` with declared fields (including its `allOf` parts) | a record of those fields, with an extra-field type when `additionalProperties` explicitly allows extras |
+| `object` with free keys and no declared fields | `map(string, T)` for an `additionalProperties` schema of type `T`, otherwise `map(string, dyn)` |
+| `object` with no declared fields and `additionalProperties: false` | an empty record |
 | `const`, `enum` | the type the values share |
 | `oneOf` / `anyOf` whose branches agree | that type |
-| `{}`, `true`, `object` with no `properties` (including a map with `additionalProperties`), `array` with no `items`, mixed types, an unresolved `$ref` | `dyn` |
+| `{}`, `true`, mixed types, an unresolved `$ref` | `dyn` |
 
 **From a value** (`fromValue`), for workflow `params` (the defaults fix their types) and runner
 config. A `bigint` is an `int` and a `number` is a `double`, as `evaluate` returns them; the CLI
@@ -78,16 +85,42 @@ different runners. `unify` is its opposite.
 `gateResultVariables` (what a gate kind's `pass_when` reads: `ci95` for
 `builtin.bench_compare`; `verdict`, `confidence` and `findings` for `llm_judge`).
 
-**`dyn`.** The Wasm engine accepts only `bool`, `string`, `int`, `double`, lists and records. It
-has no `dyn` and no map declaration, so `toDeclaration` leaves an open field out and lists its
-path in `open`. An expression that reads one fails with "undefined field", and the CLI adds a
-note naming the open path. In the examples nothing CEL reads is open: every artifact that an
-expression reads declares a closed schema. Adding `"dyn": cel.DynType` (and a pass-through
-`bind`) to `go/cel-wasm/schema.go` would let `toDeclaration` keep those fields.
+## Working with dynamic values
 
-Two CEL rules the examples ran into: `int` and `double` don't mix in arithmetic (`x / 2.0`,
-`1.0 + x`), though they may be compared; and `loop` is a reserved word, so a loop's progress is
-read through the loop stage's id (`search.generation`).
+`work.params` in the v1beta1 WorkItem is a string-keyed map with dynamic values.
+`toDeclaration` and `toVariables` report dynamic paths such as `work.params.*` in `open`.
+Artifact schemas can declare free-form metadata or lists in the same way.
+
+```ts
+const checked = compile(
+  "has(metadata.flags) && metadata.flags.enabled && items.exists(x, x.name == 'smoke')",
+  { variables: { metadata: ["map", "dyn"], items: ["dyn"] } },
+);
+if (checked.ok) {
+  evaluate(checked.program, {
+    metadata: { flags: { enabled: true } },
+    items: [{ name: "smoke" }],
+  });
+  // { ok: true, value: true }
+}
+```
+
+The checker still rejects undeclared names, unknown fields on closed records, and operators
+with incompatible static operands. Missing dynamic keys and lookups or overloads that depend
+on the value can fail at evaluation. Use `has()` to test for a field before reading it.
+A site's expected result type still applies. For example, a condition consisting of
+`metadata.enabled` checks as `dyn` and evaluates successfully only if the value is a CEL
+`bool`.
+
+Dynamic bindings accept JSON nulls, booleans, strings, arrays and objects. At every nesting
+level, a safe integral JavaScript number becomes a CEL `int` and other finite numbers
+become `double`. JavaScript serializes `3.0` and `3` identically. Use a declared
+`double` or an explicit CEL conversion such as `double(metadata.count)` when you need
+double arithmetic. CEL allows mixed numeric comparisons, and arithmetic requires matching
+numeric types such as `double(metadata.count) / 2.0`. `loop` is a reserved word, so read
+a loop's progress through the stage id (`search.generation`).
+
+## Rebuilding the reactor
 
 Run `go/cel-wasm/build.sh` from the repository to regenerate the tracked asset. Go 1.24.1 was
 used for the checked-in build. Include [licenses](licenses/) alongside a redistributed binary.

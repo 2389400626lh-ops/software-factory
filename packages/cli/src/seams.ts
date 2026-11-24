@@ -88,17 +88,10 @@ export type CelSite =
   /** The inside of a `{{ ... }}` template: any result type. */
   | "template";
 
-/** A CEL declaration: a scalar type name, `[item]` for a list, or a map of fields for a record. */
-export type CelDeclaration =
-  | "bool"
-  | "string"
-  | "int"
-  | "double"
-  | readonly [CelDeclaration]
-  | CelVariables;
-export interface CelVariables {
-  readonly [name: string]: CelDeclaration;
-}
+/** CEL declarations are the engine's own (scalars, `dyn`, lists, maps, records); see @agentrail/cel. */
+import type { CelDeclaration, CelVariables } from "@agentrail/cel";
+
+export type { CelDeclaration, CelVariables };
 
 export interface CelCheckRequest {
   expression: string;
