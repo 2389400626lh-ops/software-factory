@@ -57,7 +57,7 @@ describe("agent API", () => {
     expect(first).toMatchObject({
       ...form,
       requester: OWNER,
-      source: { type: "web", deliveryId: expect.any(String) },
+      source: { type: "factory.web", deliveryId: expect.any(String) },
       dedupeKey: expect.any(String),
     });
     expect(first?.dedupeKey).toEqual(second?.dedupeKey);

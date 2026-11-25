@@ -306,7 +306,7 @@ export function createApp(options: AppOptions) {
       .digest("hex");
     const request: WorkItemRequest = {
       ...form,
-      source: { type: "web", deliveryId: randomUUID() },
+      source: { type: "factory.web", deliveryId: randomUUID() },
       requester: options.me,
       dedupeKey: `web:${dedupeKey}`,
     };
