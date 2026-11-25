@@ -2,6 +2,13 @@
  * The outputs a stage asks for, where the agent writes them, and how they
  * are checked. Content outputs are files in `.factory-out/` in the checkout
  * (excluded from git); a `git/change` is the checkout itself.
+ *
+ * Precedence when several files exist after a turn:
+ * 1. `.factory-out/question.json` wins over `.factory-out/no-op.md` and stage
+ *    outputs (outputs written alongside a question are ignored; the next
+ *    attempt redoes them with the answer).
+ * 2. `.factory-out/no-op.md` wins over stage outputs.
+ * 3. The stage's declared outputs.
  */
 import type { Identifier, RiskTier } from "@agentrail/contracts";
 import type { TriageResult } from "@agentrail/workflow";
@@ -19,6 +26,9 @@ export type PlannedOutput = {
   mediaType?: string;
 };
 
+/** Written by the agent when it needs an answer from the requester before continuing. */
+export const QUESTION_FILE = `${OUTPUT_DIR}/question.json`;
+
 /** Written by the agent when it decides nothing needs doing. Its content is the reason. */
 export const NO_OP_FILE = `${OUTPUT_DIR}/no-op.md`;
 
@@ -26,6 +36,15 @@ export const TRIAGE_MEDIA_TYPE = "application/json";
 export const TEXT_MEDIA_TYPE = "text/markdown; charset=utf-8";
 /** The most bytes a content output may have. */
 export const MAX_OUTPUT_BYTES = 1024 * 1024;
+/** Limits for `.factory-out/question.json`. */
+export const MAX_QUESTION_CHARS = 2000;
+export const MAX_QUESTION_OPTIONS = 6;
+export const MAX_OPTION_CHARS = 200;
+
+export type QuestionOutput = {
+  question: string;
+  options?: string[];
+};
 
 /** The output types this executor produces. Anything else is refused before the sandbox starts. */
 export function planOutputs(
@@ -131,4 +150,60 @@ export function triageJson(result: TriageResult): string {
   if (result.duplicateOf !== undefined) ordered.duplicateOf = result.duplicateOf;
   if (result.question !== undefined) ordered.question = result.question;
   return `${JSON.stringify(ordered, null, 2)}\n`;
+}
+
+const QUESTION_KEYS = new Set(["question", "options"]);
+
+/** Checks a parsed `.factory-out/question.json`. Problems are sentences the agent can act on. */
+export function checkQuestion(
+  value: unknown,
+): { ok: true; value: QuestionOutput } | { ok: false; problems: string[] } {
+  const problems: string[] = [];
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return { ok: false, problems: ["the file must hold one JSON object"] };
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!QUESTION_KEYS.has(key)) problems.push(`"${key}" is not a question field`);
+  }
+  const q = record.question;
+  if (q === undefined) {
+    problems.push('"question" is required');
+  } else if (typeof q !== "string" || q.trim() === "") {
+    problems.push('"question" must be a non-empty string');
+  } else if (q.length > MAX_QUESTION_CHARS) {
+    problems.push(`"question" must be at most ${MAX_QUESTION_CHARS} characters`);
+  }
+  let options: string[] | undefined;
+  if (record.options !== undefined) {
+    if (!Array.isArray(record.options)) {
+      problems.push('"options" must be an array of strings');
+    } else if (record.options.length > 0) {
+      if (record.options.length < 2) {
+        problems.push('"options" must have at least 2 items when provided');
+      } else if (record.options.length > MAX_QUESTION_OPTIONS) {
+        problems.push(`"options" must have at most ${MAX_QUESTION_OPTIONS} items`);
+      }
+      const trimmed: string[] = [];
+      for (let i = 0; i < record.options.length; i++) {
+        const item = record.options[i];
+        if (typeof item !== "string" || item.trim() === "") {
+          problems.push(`"options[${i}]" must be a non-empty string`);
+        } else if (item.length > MAX_OPTION_CHARS) {
+          problems.push(`"options[${i}]" must be at most ${MAX_OPTION_CHARS} characters`);
+        } else {
+          trimmed.push(item.trim());
+        }
+      }
+      if (trimmed.length === record.options.length) options = trimmed;
+    }
+  }
+  if (problems.length > 0) return { ok: false, problems };
+  return {
+    ok: true,
+    value: {
+      question: (q as string).trim(),
+      ...(options ? { options } : {}),
+    },
+  };
 }

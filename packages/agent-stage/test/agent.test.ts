@@ -229,4 +229,13 @@ describe("the default agents", () => {
       implement: "workspace_write",
     });
   });
+
+  it("explain when to ask the requester via .factory-out/question.json", async () => {
+    for (const name of DEFAULT_AGENTS) {
+      const loaded = await loadAgent(defaultAgentsFactoryDir(), name);
+      if (!loaded.ok) throw new Error(loaded.error.message);
+      expect(loaded.value.instructions).toContain(".factory-out/question.json");
+      expect(loaded.value.instructions).not.toContain("ask tool");
+    }
+  });
 });

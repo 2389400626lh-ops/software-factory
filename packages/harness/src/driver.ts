@@ -162,6 +162,16 @@ export interface ResumeBundle {
    * or read it.
    */
   readonly stateArchive?: { readonly hash: string; readonly mediaType: string };
+  /**
+   * The question the attempt asked when it paused for input, so the next
+   * attempt can quote it alongside the requester's answer even if the session
+   * cannot be resumed. Drivers never set or read it.
+   */
+  readonly pendingQuestion?: {
+    readonly questionId: string;
+    readonly text: string;
+    readonly options?: readonly string[];
+  };
 }
 
 export interface SessionUsage {
