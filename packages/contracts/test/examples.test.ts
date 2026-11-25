@@ -58,6 +58,7 @@ describe("examples", () => {
       "meta.improve",
       "perf.optimize",
       "sre.investigate",
+      "verify.pull-request",
       "web.issue-to-pr",
     ]);
     expect(named("TaskProfile")).toContain("bugfix-small");

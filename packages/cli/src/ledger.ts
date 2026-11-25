@@ -1,0 +1,140 @@
+/**
+ * `factory ledger import <file>`: ledger entries from elsewhere (a GitHub Action's
+ * `factory gate run --ledger-out`) into the local event store, as `ledger.entry_imported` events.
+ *
+ * The plan comes from @agentrail/ledger (`parseJsonl`, `planImport`, `importFacts`): only entries
+ * that change the ledger are appended, and each append's key is the entry's content digest, so
+ * importing the same file twice, or overlapping files, never duplicates anything.
+ *
+ * Also the store helpers `factory gate run` shares: opening the state directory and reading the
+ * whole log.
+ */
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import type { EventId, FactoryEvent, Principal } from "@agentrail/contracts";
+import { canonicalJson, sha256Hex } from "@agentrail/gates";
+import { importFacts, parseJsonl, planImport, projectLedger } from "@agentrail/ledger";
+import { type CoreSource, coreSource } from "@agentrail/server";
+import type { EventStore } from "@agentrail/store";
+import type { LedgerImportArgs } from "./ledger-args.ts";
+import { defaultStateDir } from "./up.ts";
+
+export interface StoreRuntime {
+  /** Opens (or creates) a SQLite event store; ":memory:" for a throwaway one. */
+  openStore: (path: string) => Promise<EventStore>;
+  cwd: string;
+  out: (text: string) => void;
+  err: (text: string) => void;
+}
+
+/** Creates the state directory, private and ignored by git (as `factory up` does). */
+export function prepareStateDir(dir: string): void {
+  const fresh = !existsSync(dir);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const ignore = join(dir, ".gitignore");
+  if (fresh || !existsSync(ignore))
+    writeFileSync(ignore, "# Local factory state (event store). Never commit it.\n*\n");
+}
+
+export type OpenedLog = {
+  store: EventStore;
+  source: CoreSource;
+  /** The state directory, or undefined for an in-memory store. */
+  dir: string | undefined;
+  close(): Promise<void>;
+};
+
+/** Opens the event store in `dir`, or an in-memory one when `dir` is undefined. */
+export async function openLog(
+  rt: Pick<StoreRuntime, "openStore">,
+  dir: string | undefined,
+  options: { node?: string; owner?: Principal } = {},
+): Promise<OpenedLog> {
+  if (dir !== undefined) prepareStateDir(dir);
+  const store = await rt.openStore(dir === undefined ? ":memory:" : join(dir, "factory.sqlite"));
+  try {
+    const source = await coreSource(store, {
+      ...(options.node === undefined ? {} : { node: options.node }),
+      ...(options.owner === undefined ? {} : { owner: options.owner }),
+    });
+    return {
+      store,
+      source,
+      dir,
+      async close() {
+        await source.close();
+        await store.close();
+      },
+    };
+  } catch (error) {
+    await store.close();
+    throw error;
+  }
+}
+
+/** Every catalog event in the log, in order. */
+export async function allEvents(source: CoreSource): Promise<FactoryEvent[]> {
+  const events: FactoryEvent[] = [];
+  let after: EventId | undefined;
+  for (;;) {
+    const page = await source.events({ limit: 1000, ...(after === undefined ? {} : { after }) });
+    if (!page.ok) throw new Error(`reading the event log: ${page.error}`);
+    events.push(...page.events);
+    if (page.events.length < 1000) return events;
+    after = page.events[page.events.length - 1]?.id;
+  }
+}
+
+export async function ledgerImport(args: LedgerImportArgs, rt: StoreRuntime): Promise<number> {
+  const path = resolve(rt.cwd, args.file);
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    rt.err(`factory: cannot read ${args.file}\n`);
+    return 2;
+  }
+  const parsed = parseJsonl(text);
+  for (const p of parsed.problems) rt.err(`factory: ${args.file}:${p.line}: ${p.message}\n`);
+  if (parsed.entries.length === 0 && parsed.problems.length > 0) {
+    rt.err("factory: no ledger entries could be read\n");
+    return 1;
+  }
+
+  const dir = args.stateDir ? resolve(rt.cwd, args.stateDir) : defaultStateDir(rt.cwd);
+  let log: OpenedLog;
+  try {
+    log = await openLog(rt, dir);
+  } catch (error) {
+    rt.err(`factory: cannot open the event store in ${dir}: ${String(error)}\n`);
+    return 1;
+  }
+  try {
+    const current = projectLedger(await allEvents(log.source));
+    const plan = planImport(current, parsed.entries);
+    const fileDigest = `sha256:${await sha256Hex(text)}`;
+    const facts = importFacts(plan.changed, { name: basename(path), digest: fileDigest });
+    const keyed = [];
+    for (const f of facts)
+      keyed.push({
+        ...f,
+        key: `ledger-import:${f.payload.entry.id}:${await sha256Hex(canonicalJson(f.payload.entry))}`,
+        stream: "ledger:import",
+        actor: { kind: "system" as const, component: "ledger-import" },
+      });
+    await log.source.append(keyed);
+    const report = plan.report;
+    if (args.json)
+      rt.out(`${JSON.stringify({ file: args.file, problems: parsed.problems, ...report })}\n`);
+    else {
+      rt.out(
+        `factory ledger import: ${report.added.length} added, ${report.replaced.length} updated, ${report.unchanged.length} unchanged, ${parsed.problems.length} bad line${parsed.problems.length === 1 ? "" : "s"} (${dir})\n`,
+      );
+      for (const c of report.conflicts)
+        rt.out(`  conflict: ${c.id} version ${c.version} differs; kept the ${c.kept} entry\n`);
+    }
+    return 0;
+  } finally {
+    await log.close();
+  }
+}

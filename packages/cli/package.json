@@ -17,9 +17,12 @@
   "dependencies": {
     "@agentrail/cel": "workspace:*",
     "@agentrail/contracts": "workspace:*",
+    "@agentrail/gates": "workspace:*",
     "@agentrail/github": "workspace:*",
     "@agentrail/github-app": "workspace:*",
     "@agentrail/intake": "workspace:*",
+    "@agentrail/judge": "workspace:*",
+    "@agentrail/ledger": "workspace:*",
     "@agentrail/server": "workspace:*",
     "@agentrail/store": "workspace:*",
     "@agentrail/verify": "workspace:*",

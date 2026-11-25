@@ -54,9 +54,12 @@
       "dependencies": {
         "@agentrail/cel": "workspace:*",
         "@agentrail/contracts": "workspace:*",
+        "@agentrail/gates": "workspace:*",
         "@agentrail/github": "workspace:*",
         "@agentrail/github-app": "workspace:*",
         "@agentrail/intake": "workspace:*",
+        "@agentrail/judge": "workspace:*",
+        "@agentrail/ledger": "workspace:*",
         "@agentrail/server": "workspace:*",
         "@agentrail/store": "workspace:*",
         "@agentrail/verify": "workspace:*",
@@ -230,7 +233,16 @@
       "version": "0.0.0",
       "dependencies": {
         "@agentrail/contracts": "workspace:*",
+        "@agentrail/core": "workspace:*",
         "@agentrail/gates": "workspace:*",
+        "@agentrail/github": "workspace:*",
+        "@agentrail/judge": "workspace:*",
+        "@agentrail/sandbox": "workspace:*",
+        "@agentrail/verifier": "workspace:*",
+      },
+      "devDependencies": {
+        "@agentrail/ledger": "workspace:*",
+        "yaml": "2.8.1",
       },
     },
     "spikes/gateway": {

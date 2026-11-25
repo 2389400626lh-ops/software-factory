@@ -1,0 +1,23 @@
+# The verifier runner for dogfooding this repository: Bun 1.4.5 and Node 24 in one image, with the
+# workspace's dependencies installed when the image is built (outside the sandbox, which has no
+# network). action/runner/Dockerfile builds it; both base images are pinned by digest there.
+#
+#   docker build -f action/runner/Dockerfile -t agentrail-factory-ci:bun1.4.5-node24 .
+#
+# The image is built from the base revision's lockfile, so a PR that changes dependencies is
+# tested against the base's installed packages; rebuild the image when bun.lock changes.
+apiVersion: factory/v1beta1
+kind: Runner
+metadata: { name: factory-ci }
+spec:
+  environment: { image: "agentrail-factory-ci:bun1.4.5-node24" }
+  resources: { cpu: 4, memory_gb: 8 }
+  isolation: [container]
+  setup:
+    # Bring the prebuilt node_modules trees (root and per workspace) into the checkout.
+    - (cd /opt/factory-ci && find . -name node_modules -prune -type d | tar -cf - -T -) | tar -xf -
+  verify_commands:
+    lint: bun run lint
+    typecheck: bun run typecheck
+    test: bun run test && bun run test:bun
+  lifetime: { ttl: 2h }

@@ -1,4 +1,11 @@
+import { GATE_USAGE, GATE_USAGE_LINE, type GateRunArgs, parseGateArgs } from "./gate-args.ts";
 import { APP_USAGE } from "./github-app.ts";
+import {
+  LEDGER_USAGE,
+  LEDGER_USAGE_LINE,
+  type LedgerImportArgs,
+  parseLedgerArgs,
+} from "./ledger-args.ts";
 import { isRecordKind, KINDS, type Kind, RECORD_KINDS } from "./seams.ts";
 import { parseUpArgs, UP_USAGE, UP_USAGE_LINE, type UpArgs } from "./up-args.ts";
 
@@ -6,6 +13,8 @@ export type Parsed =
   | { command: "github-app"; argv: string[] }
   | { command: "validate"; dir: string | undefined; json: boolean; kind: Kind | undefined }
   | { command: "up"; args: UpArgs }
+  | { command: "gate"; args: GateRunArgs }
+  | { command: "ledger"; args: LedgerImportArgs }
   | { command: "help" }
   | { command: "version" }
   | { command: "error"; message: string };
@@ -27,6 +36,20 @@ export function parseArgs(argv: readonly string[]): Parsed {
     const up = parseUpArgs(args);
     if (up === "help") return { command: "help" };
     return up.ok ? { command: "up", args: up.args } : { command: "error", message: up.message };
+  }
+  if (command === "gate") {
+    const gate = parseGateArgs(args);
+    if (gate === "help") return { command: "help" };
+    return gate.ok
+      ? { command: "gate", args: gate.args }
+      : { command: "error", message: gate.message };
+  }
+  if (command === "ledger") {
+    const ledger = parseLedgerArgs(args);
+    if (ledger === "help") return { command: "help" };
+    return ledger.ok
+      ? { command: "ledger", args: ledger.args }
+      : { command: "error", message: ledger.message };
   }
   if (command !== "validate") {
     return { command: "error", message: `unknown command: ${command}` };
@@ -61,6 +84,8 @@ Usage:
   factory validate <file.yaml> [--kind <Kind>] [--json]
   ${UP_USAGE_LINE}
   ${APP_USAGE}
+  ${GATE_USAGE_LINE}
+  ${LEDGER_USAGE_LINE}
 
 validate  Check .factory/ offline: schemas, references, extends chains and CEL expressions.
           dir is a project directory or a .factory directory; without it, the nearest
@@ -74,7 +99,9 @@ Options:
   -h, --help     Show this help.
   -v, --version  Show the version.
 
-Exit code: 0 when there are no errors (warnings never fail the run), 1 when there are errors,
-2 when the command line is wrong.
+validate exit code: 0 when there are no errors (warnings never fail the run), 1 when there are
+errors, 2 when the command line is wrong.
 
-${UP_USAGE}`;
+${UP_USAGE}
+${GATE_USAGE}
+${LEDGER_USAGE}`;
