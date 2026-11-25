@@ -92,7 +92,17 @@ export type ApiError = { ok: false; error: string; code?: ActionRefusal };
 export const EVENT_HEAD_HEADER = "x-factory-event-head";
 
 /** GET health */
-export type HealthResponse = { ok: true; version: string; mode: "local" };
+export type HealthResponse = {
+  ok: true;
+  version: string;
+  mode: "local";
+  /**
+   * What this server can do beyond reading runs: `verify` (verify-only runs and `rerun_gate`),
+   * `agents` (agent runs: work items, the estimate, decisions and every other action). Absent on
+   * an older server: probe as before.
+   */
+  capabilities?: ("verify" | "agents")[];
+};
 
 /** GET me: the local owner in solo mode. */
 export type MeResponse = Principal;
@@ -117,6 +127,10 @@ export type RunDetailResponse = {
   question?: QuestionView;
   /** The estimate made before the run started, to compare with `run.cost`. */
   estimate?: CostEstimate;
+  /** The run's budgets (`run.created`'s `limits`), to show spend against them. */
+  limits?: { maxCostUsd?: number; maxMinutes?: number; maxGateRetries?: number };
+  /** Each agent stage attempt's transcript (harness events, JSON lines), fetched from `blob`. */
+  transcripts?: { stage: StageInstance; hash: Sha256 }[];
 };
 
 /** One artifact a stage produced. Content artifacts are fetched from `blob` by `hash`. */

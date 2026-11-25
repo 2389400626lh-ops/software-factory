@@ -66,6 +66,28 @@
     "cost": {
       "$ref": "#/$defs/LedgerCost"
     },
+    "byStage": {
+      "description": "Spend and active time per stage, summed over the stage's attempts. Lets estimates break a run's cost down from what was observed.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stage", "usd"],
+        "properties": {
+          "stage": {
+            "$ref": "common.schema.json#/$defs/Identifier"
+          },
+          "usd": {
+            "type": "number",
+            "minimum": 0
+          },
+          "activeMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
     "time": {
       "$ref": "#/$defs/LedgerTime"
     },

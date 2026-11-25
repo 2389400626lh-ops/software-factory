@@ -172,7 +172,7 @@ export type RunView = {
   reason?: string;
   /** The timer that ends the current wait, if any. */
   waitTimer?: string;
-  risk?: { tier: RiskTier; rule: number | "default" };
+  risk?: { tier: RiskTier; rule: number | "default" | "triage" };
   workClass?: string;
   current: Current;
   /** The last stage the normal flow started (not a detour stage). */

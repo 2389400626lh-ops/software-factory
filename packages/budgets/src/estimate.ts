@@ -25,21 +25,14 @@ import {
 const MS_PER_MINUTE = 60_000;
 export const DEFAULT_MIN_HISTORY_RUNS = 5;
 
-export type StageUsageRecord = {
-  readonly stage: string;
-  readonly usd: number;
-  readonly minutes?: number;
-  readonly activeMs?: number;
-};
+/** One stage's spend in a ledger entry (`LedgerEntry.byStage`, Wave 8 schema). */
+export type StageUsageRecord = NonNullable<LedgerEntry["byStage"]>[number];
 
 /**
- * Optional per-stage breakdown a ledger entry may carry in future schema revisions.
- * Current v1beta1 `LedgerEntry` records omit it; when absent, `byStage` is allocated
- * proportionally from stage-kind assumptions and list prices.
+ * A ledger entry, which may carry the per-stage breakdown. Older entries omit it; then the
+ * estimate's `byStage` is allocated proportionally from stage-kind assumptions and list prices.
  */
-export type LedgerEntryWithStages = LedgerEntry & {
-  readonly byStage?: readonly StageUsageRecord[];
-};
+export type LedgerEntryWithStages = LedgerEntry;
 
 export type CostEstimatorOptions = {
   /** Model list prices in USD per million tokens, used for price fallback and stage weights. */
@@ -115,15 +108,12 @@ function percentileRange(
 }
 
 function extractStageRecords(entry: LedgerEntry): readonly StageUsageRecord[] | undefined {
-  const candidate = (entry as LedgerEntryWithStages).byStage;
+  const candidate = entry.byStage;
   if (!Array.isArray(candidate) || candidate.length === 0) return undefined;
   return candidate;
 }
 
 function stageRecordMinutes(record: StageUsageRecord): number {
-  if (record.minutes !== undefined && Number.isFinite(record.minutes) && record.minutes >= 0) {
-    return record.minutes;
-  }
   if (record.activeMs !== undefined && Number.isFinite(record.activeMs) && record.activeMs >= 0) {
     return record.activeMs / MS_PER_MINUTE;
   }

@@ -158,7 +158,7 @@ describe("costEstimator", () => {
           byStage: [
             { stage: "triage", usd: n * 0.1, activeMs: n * 30_000 },
             { stage: "implement", usd: n * 1.4, activeMs: n * 210_000 },
-            { stage: "verify", usd: 0, minutes: n * 0.5 },
+            { stage: "verify", usd: 0, activeMs: n * 30_000 },
           ],
         }),
       );

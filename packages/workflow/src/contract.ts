@@ -165,7 +165,12 @@ export type AgentStageRequest = {
     hash?: Sha256;
   };
   /** The requester's answer to the question the previous attempt asked. */
-  answer?: { questionId: string; text: string };
+  answer?: {
+    questionId: string;
+    text: string;
+    /** The question it answers, from `run.input_requested`, so it shows even without `resume`. */
+    question?: string;
+  };
   /** Continue the previous attempt's harness session (after a question or a retry). */
   resume?: ResumeBundle;
   /** What is left of the run's budget for this attempt, after the spend so far. */
@@ -187,38 +192,47 @@ export type AgentStageHooks = {
 
 export type AgentStageOutcome =
   /** Every output produced. For a `git/change`, the commits are already pushed. */
-  | {
-      kind: "submitted";
-      artifacts: ProducedArtifact[];
-      usage: Usage;
-      /** The agent's own summary of what it did, one paragraph. */
-      summary?: string;
-      transcript?: EvidenceRef;
-      resume?: ResumeBundle;
-    }
-  /** The agent asked the requester something (the harness's `ask` tool). */
-  | {
-      kind: "question";
-      questionId: string;
-      question: string;
-      options?: string[];
-      usage: Usage;
-      resume: ResumeBundle;
-      transcript?: EvidenceRef;
-    }
-  /** The agent decided nothing needs doing, and why. */
-  | { kind: "no_op"; reason: string; usage: Usage; transcript?: EvidenceRef }
-  | { kind: "budget_exceeded"; usage: Usage; resume?: ResumeBundle; transcript?: EvidenceRef }
-  /** `retryable`: infrastructure trouble (sandbox, harness crash), worth one more attempt. */
-  | {
-      kind: "failed";
-      error: ErrorInfo;
-      retryable: boolean;
-      usage: Usage;
-      resume?: ResumeBundle;
-      transcript?: EvidenceRef;
-    }
-  | { kind: "canceled"; usage: Usage };
+  (
+    | {
+        kind: "submitted";
+        artifacts: ProducedArtifact[];
+        usage: Usage;
+        /** The agent's own summary of what it did, one paragraph. */
+        summary?: string;
+        transcript?: EvidenceRef;
+        resume?: ResumeBundle;
+      }
+    /** The agent asked the requester something (the harness's `ask` tool). */
+    | {
+        kind: "question";
+        questionId: string;
+        question: string;
+        options?: string[];
+        usage: Usage;
+        resume: ResumeBundle;
+        transcript?: EvidenceRef;
+      }
+    /** The agent decided nothing needs doing, and why. */
+    | { kind: "no_op"; reason: string; usage: Usage; transcript?: EvidenceRef }
+    | { kind: "budget_exceeded"; usage: Usage; resume?: ResumeBundle; transcript?: EvidenceRef }
+    /** `retryable`: infrastructure trouble (sandbox, harness crash), worth one more attempt. */
+    | {
+        kind: "failed";
+        error: ErrorInfo;
+        retryable: boolean;
+        usage: Usage;
+        resume?: ResumeBundle;
+        transcript?: EvidenceRef;
+      }
+    | { kind: "canceled"; usage: Usage }
+  ) & {
+    /**
+     * What the executor couldn't honour, in plain sentences for the run's timeline, such as a tool
+     * rule a harness has no equivalent for ("Codex has no per-tool rules: Bash(git push *) was not
+     * enforced"). Never secrets.
+     */
+    notes?: string[];
+  };
 
 export interface AgentStageExecutor {
   /** Never rejects: a throw is reported as `failed` with `retryable: false`. */

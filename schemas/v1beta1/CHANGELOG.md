@@ -2,6 +2,19 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (P1, Wave 8 contracts)
+
+All additive, asked for by the Wave 6 and 7 tasks:
+
+- **`run.created.limits`** (`Limits`): the run's budgets as resolved when it started, so readers can
+  show spend against them.
+- **`approval.decided.comments`**: comments anchored to lines of the bound artifact (plan review),
+  each `{ text, line?, quote? }`, at most 200.
+- **`stage.completed.resume`** and **`run.input_requested.resume`** (`Sha256`): the stored harness
+  resume bundle, so it needn't be recorded as an artifact.
+- **`run.risk_classified.rule`** may be `"triage"`: the triage agent's own tier set it.
+- **`LedgerEntry.byStage`**: spend (`usd`) and `activeMs` per stage, summed over attempts.
+
 ## Unreleased (P1, Wave 5 contracts for Milestone 1b)
 
 - **Added `agent.schema.json`** (`Agent`, a new `validate` kind): the front matter of an agent
