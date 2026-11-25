@@ -1,0 +1,331 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApprovalPolicy",
+  "description": "A reusable approval policy, stored in .factory/approvals/. Approval stages refer to it by metadata.name.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": {
+      "$ref": "common.schema.json#/$defs/ApiVersion"
+    },
+    "kind": {
+      "const": "ApprovalPolicy"
+    },
+    "metadata": {
+      "$ref": "common.schema.json#/$defs/IdentifierMetadata"
+    },
+    "spec": {
+      "$ref": "#/$defs/ApprovalPolicySpec"
+    }
+  },
+  "$defs": {
+    "Decision": {
+      "description": "'request_changes' sends comments back to the agent stage. 'edit' approves a version the approver changed. 'respond' answers without deciding.",
+      "type": "string",
+      "enum": ["approve", "request_changes", "edit", "reject", "respond"]
+    },
+    "ApprovalChannel": {
+      "description": "Where a decision may be made. Chat and push channels re-check identity and policy on the server.",
+      "type": "string",
+      "enum": ["web", "github_review", "slack", "teams", "mobile_push"]
+    },
+    "Exclusion": {
+      "description": "A party that may not approve, for separation of duties.",
+      "type": "string",
+      "enum": ["requester", "run_initiator", "agent", "last_pusher"]
+    },
+    "Approvers": {
+      "description": "Who may approve. Exactly one of: 'static' (a fixed list), 'resolver' (looked up at decision time) or 'policy' (a CEL expression).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "static": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/PrincipalRef"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "resolver": {
+          "description": "A built-in resolver (codeowners, team, oncall, service_owner, requester) or one a pack contributes, as '<pack>.<name>'.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)*$"
+        },
+        "with": {
+          "description": "Arguments for the resolver, such as the team or the on-call schedule.",
+          "type": "object"
+        },
+        "fallback": {
+          "description": "Who approves when the resolver finds nobody.",
+          "$ref": "common.schema.json#/$defs/PrincipalRef"
+        },
+        "policy": {
+          "$ref": "common.schema.json#/$defs/Cel"
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["static"]
+        },
+        {
+          "required": ["resolver"]
+        },
+        {
+          "required": ["policy"]
+        }
+      ],
+      "dependentRequired": {
+        "with": ["resolver"],
+        "fallback": ["resolver"]
+      }
+    },
+    "QuorumGroup": {
+      "description": "One group that must reach its own count.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "approvers", "count"],
+      "properties": {
+        "name": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "approvers": {
+          "$ref": "#/$defs/Approvers"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "when": {
+          "description": "The group is required only when this is true.",
+          "$ref": "common.schema.json#/$defs/Cel"
+        }
+      }
+    },
+    "ApprovalTimeout": {
+      "description": "The timeout ladder: remind, then escalate, then expire.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "remind_every": {
+          "$ref": "common.schema.json#/$defs/Duration"
+        },
+        "escalate_after": {
+          "$ref": "common.schema.json#/$defs/Duration"
+        },
+        "escalate_to": {
+          "$ref": "#/$defs/Approvers"
+        },
+        "expire_after": {
+          "$ref": "common.schema.json#/$defs/Duration"
+        },
+        "on_expire": {
+          "description": "What an expired approval does to the run: 'expire' ends it as expired, 'reject' as rejected. It never approves.",
+          "type": "string",
+          "enum": ["expire", "reject"]
+        }
+      }
+    },
+    "ApprovalRequirements": {
+      "description": "Friction an approver must go through before deciding.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "view_artifact": {
+          "description": "The approver must open the artifact first.",
+          "type": "boolean"
+        },
+        "reason": {
+          "description": "The approver must type a reason.",
+          "type": "boolean"
+        }
+      }
+    },
+    "ApprovalPolicySpec": {
+      "description": "Who decides, how many, and with what separation of duties. Every approval is tied to the hash of the artifacts in 'binds_to'; a new version clears it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["binds_to"],
+      "properties": {
+        "approvers": {
+          "$ref": "#/$defs/Approvers"
+        },
+        "count": {
+          "description": "How many approvals 'approvers' must give. Defaults to 1.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "quorum": {
+          "description": "Several groups, each with its own count. Use instead of 'approvers' and 'count'.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuorumGroup"
+          },
+          "minItems": 1
+        },
+        "order": {
+          "description": "'sequential' asks the quorum groups one after another, in list order.",
+          "type": "string",
+          "enum": ["any", "sequential"]
+        },
+        "exclude": {
+          "description": "Who may not approve. When omitted, all four are excluded.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Exclusion"
+          },
+          "uniqueItems": true
+        },
+        "binds_to": {
+          "description": "The artifact, or artifacts, whose hash the approval is tied to.",
+          "oneOf": [
+            {
+              "$ref": "common.schema.json#/$defs/ArtifactRef"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "common.schema.json#/$defs/ArtifactRef"
+              },
+              "uniqueItems": true,
+              "minItems": 1
+            }
+          ]
+        },
+        "decisions": {
+          "description": "The decisions offered. Defaults to approve, request_changes and reject.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Decision"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "timeout": {
+          "$ref": "#/$defs/ApprovalTimeout"
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ApprovalChannel"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "require": {
+          "$ref": "#/$defs/ApprovalRequirements"
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["approvers"]
+        },
+        {
+          "required": ["quorum"]
+        }
+      ],
+      "dependentSchemas": {
+        "quorum": {
+          "properties": {
+            "count": false
+          }
+        },
+        "order": {
+          "required": ["quorum"]
+        }
+      }
+    },
+    "ApprovalPolicyPatch": {
+      "description": "Overrides fields of an inherited approval policy, or defines a new one. Completeness is checked after the merge, against ApprovalPolicySpec.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "approvers": {
+          "$ref": "#/$defs/Approvers"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "quorum": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuorumGroup"
+          },
+          "minItems": 1
+        },
+        "order": {
+          "type": "string",
+          "enum": ["any", "sequential"]
+        },
+        "exclude": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Exclusion"
+              },
+              "uniqueItems": true
+            },
+            {
+              "$ref": "common.schema.json#/$defs/ListPatch"
+            }
+          ]
+        },
+        "binds_to": {
+          "oneOf": [
+            {
+              "$ref": "common.schema.json#/$defs/ArtifactRef"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "common.schema.json#/$defs/ArtifactRef"
+              },
+              "uniqueItems": true,
+              "minItems": 1
+            }
+          ]
+        },
+        "decisions": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Decision"
+              },
+              "uniqueItems": true,
+              "minItems": 1
+            },
+            {
+              "$ref": "common.schema.json#/$defs/ListPatch"
+            }
+          ]
+        },
+        "timeout": {
+          "$ref": "#/$defs/ApprovalTimeout"
+        },
+        "channels": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ApprovalChannel"
+              },
+              "uniqueItems": true,
+              "minItems": 1
+            },
+            {
+              "$ref": "common.schema.json#/$defs/ListPatch"
+            }
+          ]
+        },
+        "require": {
+          "$ref": "#/$defs/ApprovalRequirements"
+        }
+      },
+      "minProperties": 1
+    }
+  }
+}

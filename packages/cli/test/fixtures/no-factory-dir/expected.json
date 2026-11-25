@@ -7,9 +7,12 @@
       "severity": "error",
       "code": "no-factory-dir",
       "message": "no .factory directory found in no-factory-dir",
+      "hint": "Run `factory init` (or `factory init --verify-only`) in the repository root.",
       "file": "no-factory-dir",
       "line": null,
-      "column": null
+      "column": null,
+      "pointer": null,
+      "keyword": null
     }
   ],
   "summary": {

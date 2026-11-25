@@ -59,3 +59,36 @@ export function matchPath(
   };
   return go(0, 0);
 }
+
+/** The closest known name, if it is within `max` edits, so it is a likely typo. */
+export function suggest(key: string, names: readonly string[], max: number): string | undefined {
+  let best: string | undefined;
+  let bestDistance = max + 1;
+  for (const name of names) {
+    if (name === key) continue;
+    const d = distance(key, name);
+    if (d < bestDistance) {
+      best = name;
+      bestDistance = d;
+    }
+  }
+  return best;
+}
+
+export function distance(a: string, b: string): number {
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = row[0] as number;
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = row[j] as number;
+      row[j] = Math.min(
+        (row[j] as number) + 1,
+        (row[j - 1] as number) + 1,
+        prev + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+      prev = tmp;
+    }
+  }
+  return row[b.length] as number;
+}

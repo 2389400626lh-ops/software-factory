@@ -1,10 +1,64 @@
 # @agentrail/cli
 
-The `factory` command. Today it has one subcommand, `factory validate` (P0-11, v0). `factory plan`, `factory explain` and `factory simulate` come later (architecture plan §3.1, §3.3).
+Author and inspect a repository's `.factory/` with the commands below. From this
+source checkout, substitute `bun packages/cli/src/bin.ts` for `factory`.
 
-`factory validate` is **offline**: it reads files, opens no sockets, and starts no agent.
+## `factory init`
 
-## Usage
+Run `factory init --dry-run` to preview the files for this repository. The CLI detects
+Node package managers (including Bun), Python and Go projects, their check commands,
+and devcontainer settings. `factory init` writes the workflows, gate definitions,
+runner, and editor support, reports each file and validates the result. Review the
+runner image and its installed dependencies before running gates in a sandbox.
+
+Use `factory init --verify-only` for PR verification. Its intake matches a PR with the
+`factory:verify` label or a listed bot author and selects a single gate-stage workflow.
+The full starter also includes issue intake and an implementation workflow. Existing
+files are preserved unless you supply `--force`. Both modes accept a project directory,
+`--json` for automation and `--no-editor` to omit workspace settings.
+
+## `factory schemas`
+
+Run `factory schemas` after upgrading the CLI or adding a config file. It refreshes
+`.factory/.schemas/`, writes local YAML language-server modelines and maps configuration
+paths through `yaml.schemas` in `.vscode/settings.json`. The schema references resolve
+to sibling files offline. Existing plain JSON settings are merged. For a commented
+settings file the CLI prints the mapping to insert. Use `--no-editor` to rely on
+modelines alone. `factory schemas --check` reads without writing and exits 1 if an
+update is needed. Both modes support `--json`.
+
+## `factory plan`
+
+`factory plan --base HEAD` compares the last commit with the working tree, including
+untracked configuration. Without `--base`, the CLI uses the merge base with the
+default branch, or HEAD if it cannot find a default branch. The report groups
+effective changes by document and by the file that supplied the value. A change
+in an extended template also appears under the workflows that inherit it. The
+plan includes changes to policy files and rubrics.
+
+Use `factory plan --base <rev> --head <rev> --json` to compare two Git revisions
+without checking either out. The report includes revision IDs, validation problems,
+changed documents and their layers. Exit codes are 0 for valid configuration, 1
+for invalid configuration, 2 for usage and 3 for Git or publication errors. The
+example PR workflow uses `--publish` to attach the validation and diff to the head
+commit. [Factory config workflow](../../action/examples/factory-config.yml)
+
+## `factory explain`
+
+`factory explain verify.pull-request` shows the selected workflow version, its
+extends chain, and the effective settings with their source file, line and column.
+It includes factory defaults, stage overrides, referenced gates and runners, and
+engine defaults. Select a specific version with `name@version`. Use `--json`
+to read the values and their origins programmatically.
+
+`factory explain <run-id> --state-dir <dir>` reads the run's template pin and
+parameters from its local SQLite event store. For a verify-only run it uses the
+first pass's recorded base commit when the object is available locally. Otherwise
+it identifies the working tree as the source. Compare the reported workflow and
+verification configuration digests with the run's pins. Coordinator policy and
+uninstalled pack defaults are unavailable offline.
+
+## `factory validate`
 
 ```sh
 factory validate            # nearest .factory/ at or above the current directory
@@ -23,7 +77,9 @@ Human output, one line per problem, sorted by file then position:
 .factory/workflows/dev.issue-to-pr.yaml:12:21  error  unknown gate "no_such_gate": not defined in this workflow's `gates` or in .factory/gates/  [unknown-gate]
 ```
 
-`--json` prints `{ ok, root, files, problems[], summary, seams }`. Each problem has `severity`, `code` (stable, kebab-case), `message`, `file`, `line`, `column` (1-based, `null` for whole-file problems) and `pointer` (JSON pointer). A `schema` problem also has `keyword` (the JSON Schema keyword that failed, such as `enum`) and `params` (its details, such as `{ missingProperty: "policy" }`); the human output shows the keyword as `[schema:enum]`. An unknown property's `pointer`, line and column are those of the property's key. `seams` says whether each checker is a stub, so a tool can tell that a pass is weak.
+`--json` prints `{ ok, root, files, problems[], summary, seams }`. Each problem has `severity`, `code` (stable, kebab-case), `message`, `file`, `line`, `column` (1-based, `null` for whole-file problems) and `pointer` (JSON pointer). The `hint` suggests an edit. Inapplicable `line`, `column`, `pointer`, `keyword` and `hint` fields are null. A `schema` problem also has `keyword` (the JSON Schema keyword that failed, such as `enum`) and `params` (its details, such as `{ missingProperty: "policy" }`); the human output shows the keyword as `[schema:enum]`. An unknown property's `pointer`, line and column are those of the property's key. `seams` says whether each checker is a stub, so a tool can tell that a pass is weak.
+
+For an agent editing the configuration, follow the [authoring skill](../../skills/factory-config/SKILL.md).
 
 Schema messages say what was expected: the allowed values and the value given, the missing or unknown property (with a "did you mean" for a near miss), the expected and actual type, and what a pattern means when the schema describes it:
 

@@ -1,0 +1,25 @@
+# Copy to .github/workflows/factory-config.yml. In another repository, replace
+# ./action/config with agentrail-co/software-factory/action/config@<full commit SHA>.
+name: Review factory configuration
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+    paths: [".factory/**"]
+
+permissions:
+  contents: read
+  checks: write
+
+jobs:
+  config:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the trusted base revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          # The action uses the checkout credential to fetch head objects in private repos.
+          persist-credentials: true
+
+      - uses: ./action/config

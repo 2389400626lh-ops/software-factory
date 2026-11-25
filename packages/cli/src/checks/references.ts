@@ -1,8 +1,9 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { nameHint } from "../hints.ts";
 import type { Reporter } from "../report.ts";
 import type { Kind } from "../seams.ts";
-import { hasTemplate, isRec, matchPath, walkStrings } from "../util.ts";
+import { hasTemplate, isRec, matchPath, suggest, walkStrings } from "../util.ts";
 import { type DocEntry, entriesOf, type Workspace } from "../workspace.ts";
 import type { Effective } from "./extends.ts";
 
@@ -132,25 +133,56 @@ export function checkReferences(
         }
         return;
       }
+      const existing = names.get(site.target) ?? new Set<string>();
       if (site.target === "workflow") {
         const bare = value.split("@")[0] as string;
-        if (!names.get("workflow")?.has(bare)) {
+        if (!existing.has(bare)) {
           r.add(
             entry,
             severity,
             "unknown-workflow",
             `no workflow named ${JSON.stringify(value)} in .factory/workflows`,
             path,
+            "value",
+            { hint: referenceHint("workflow", bare, existing) },
           );
         }
         return;
       }
-      if (!names.get(site.target)?.has(value)) {
-        r.add(entry, severity, `unknown-${site.target}`, unknownMessage(site.target, value), path);
+      if (!existing.has(value)) {
+        r.add(
+          entry,
+          severity,
+          `unknown-${site.target}`,
+          unknownMessage(site.target, value),
+          path,
+          "value",
+          { hint: referenceHint(site.target, value, existing) },
+        );
       }
       return;
     }
   });
+}
+
+const TARGET_WORDS: Record<Target, string> = {
+  gate: "gate",
+  approval: "approval policy",
+  profile: "task profile",
+  runner: "runner",
+  stage: "stage",
+  artifact: "artifact",
+  workflow: "workflow",
+  rubric: "rubric",
+  pool: "pool",
+};
+
+/** What to change: the name that was probably meant, or the names that exist. */
+function referenceHint(target: Target, value: string, known: ReadonlySet<string>): string {
+  const close = suggest(value, [...known], value.length < 6 ? 1 : 2);
+  if (close !== undefined)
+    return `Change it to ${JSON.stringify(close)}, the closest name that exists.`;
+  return nameHint(TARGET_WORDS[target], value, known);
 }
 
 function unknownMessage(target: Target, value: string): string {

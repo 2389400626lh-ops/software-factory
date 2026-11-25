@@ -1,0 +1,146 @@
+/**
+ * Fixture repositories for `factory init`, `factory plan` and `factory explain`: each is a map of
+ * path to content, written into a fresh temporary directory, because those commands write into
+ * (or read git history from) the repository they are given.
+ */
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+
+export type Files = Record<string, string>;
+
+/** A Bun workspace with Vitest, Biome and TypeScript, like this repository. */
+export const BUN_REPO: Files = {
+  "package.json": JSON.stringify(
+    {
+      name: "acme-web",
+      packageManager: "bun@1.4.5",
+      scripts: {
+        test: "vitest run",
+        lint: "biome check .",
+        typecheck: "tsc -p tsconfig.json",
+        build: "vite build",
+      },
+      devDependencies: { vitest: "^5.1.1", typescript: "^7.0.2", "@biomejs/biome": "^2.6.8" },
+    },
+    null,
+    2,
+  ),
+  "bun.lock": "{}\n",
+  "tsconfig.json": "{}\n",
+  "src/index.ts": "export const one = 1;\n",
+};
+
+/** npm with Jest and no lint or typecheck script; TypeScript is a dependency. */
+export const NPM_REPO: Files = {
+  "package.json": JSON.stringify({
+    name: "api",
+    scripts: { test: "jest" },
+    devDependencies: { jest: "^30.0.0", typescript: "^7.0.2" },
+  }),
+  "package-lock.json": "{}\n",
+  "tsconfig.json": "{}\n",
+};
+
+/** A uv project with pytest, ruff and mypy configured in pyproject.toml. */
+export const PYTHON_REPO: Files = {
+  "pyproject.toml": `[project]
+name = "billing"
+version = "0.1.0"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff", "mypy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.mypy]
+strict = true
+`,
+  "uv.lock": "version = 1\n",
+  "billing/__init__.py": "",
+  "tests/test_billing.py": "def test_one():\n    assert 1 == 1\n",
+};
+
+/** Plain pip with a requirements file and a tests directory, no pytest. */
+export const PIP_REPO: Files = {
+  "requirements.txt": "requests==2.32.3\n",
+  "setup.py": "from setuptools import setup\nsetup(name='tool')\n",
+  "tests/test_tool.py": "import unittest\n",
+};
+
+/** A Go module with golangci-lint configured. */
+export const GO_REPO: Files = {
+  "go.mod": "module example.com/svc\n\ngo 1.24\n",
+  ".golangci.yml": "linters:\n  enable: [govet]\n",
+  "main.go": "package main\n\nfunc main() {}\n",
+};
+
+/** Nothing recognizable at the top. */
+export const EMPTY_REPO: Files = { "README.md": "# docs\n" };
+
+export const DEVCONTAINER: Files = {
+  ".devcontainer/devcontainer.json": '{ "image": "mcr.microsoft.com/devcontainers/base:ubuntu" }\n',
+};
+
+export function writeFiles(dir: string, files: Files): void {
+  for (const [path, content] of Object.entries(files)) {
+    const abs = join(dir, path);
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, content);
+  }
+}
+
+export interface TempRepo {
+  dir: string;
+  write(files: Files): void;
+  remove(path: string): void;
+  /** Runs git with no ambient configuration; returns stdout, trimmed. */
+  git(...args: string[]): string;
+  /** `git init`, on a branch named `main`. */
+  init(): void;
+  /** Stages everything and commits; returns the commit id. */
+  commit(message?: string): string;
+  dispose(): void;
+}
+
+/** A temporary directory named `<prefix><random>`, holding `files`. Not a git repository yet. */
+export function tempRepo(files: Files = {}, prefix = "sf-p1-17-"): TempRepo {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  writeFiles(dir, files);
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", dir, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        PATH: process.env.PATH,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.invalid",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.invalid",
+      },
+    }).trim();
+  return {
+    dir,
+    write: (more) => writeFiles(dir, more),
+    remove: (path) => rmSync(join(dir, path), { recursive: true, force: true }),
+    git,
+    init: () => {
+      git("init", "--quiet", "--initial-branch=main");
+    },
+    commit: (message = "change") => {
+      git("add", "--all");
+      git("commit", "--quiet", "--allow-empty", "--message", message);
+      return git("rev-parse", "HEAD");
+    },
+    dispose: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
