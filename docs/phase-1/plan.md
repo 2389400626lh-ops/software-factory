@@ -1,6 +1,6 @@
 # Phase 1: solo factory, release 0.1
 
-**Status:** Milestone 1a merged (2026-11-25); its live check waits for the owner. Milestone 1b: Waves 5 (contracts) and 6 (building blocks) merged; Wave 7 (assembly: `factory up --agents`, the Docker egress gateway, questions, init for agents) integrated on `phase-1/wave-7`. Next is the first live agent run, which needs the owner.
+**Status:** Milestone 1a merged (2026-11-25); its live check waits for the owner. Milestone 1b: Waves 5 to 7 merged; Wave 8 (leftover work, three cross-vendor reviews, the red team, and every fix) integrated on `phase-1/wave-8-contracts`. Next is the first live agent run, which needs the owner.
 
 The goal, scope and exit criteria are in [architecture-plan §9](../architecture-plan.md#phase-1-solo-factory-release-01-8-weeks). This file is the task board. The lead (Opus 5.5) owns it: writes the shared contracts, briefs every task, reviews and merges each branch through a pull request, and runs the end-to-end checks.
 
@@ -412,4 +412,70 @@ Branches from the Wave 8 contracts commit (`c91869b`): additive fields the Wave 
   - one status comment per run on the issue, updated in place;
   - per-pool and global run concurrency, with queued time not counted against the run's time limit.
 - **At integration (lead):** the default agents write a first draft of their output early.
+
+#### Wave 8 integration notes (lead, 2026-11-25)
+
+Everything below was merged into `phase-1/wave-8-contracts`. Every review and red-team finding is fixed, and its test is enabled and passing.
+
+**Leftover work:**
+- **P1-29** (GPT-6.2 Sol): Codex and SSH through the whole loop. ADR-0012 is a go with conditions: an SSH pool must be a dedicated VM attested `config.egress: tunnels-only`, reached through two loopback reverse tunnels, and the operator enforces its firewall.
+- **P1-33** (Opus 5.5):
+  - `verify_live` (post-merge checks in a window; rollback opens a revert PR as a new review);
+  - the 14-day revert watch;
+  - waiting for a queued merge;
+  - the Wave 8 fields written and read;
+  - `stalled`.
+- **P1-35** (Gemini 4 Neon; its quota ran out after both commits): `packages/runs` retired; `factory up --prices`. Dollar budgets fail open, with a warning, for a model that has no price.
+- **P1-36** (GPT-6.2 Astra, after an Opus attempt failed on a network outage):
+  - every review remark reaches the agent with its location, and the agent's response is posted;
+  - one status comment per run on the issue, updated in place;
+  - `--max-agents` (default 2) plus pool caps; queued time isn't counted.
+
+**Reviews:**
+- **P1-R2a** (GPT-6.2 Astra, on the Claude-written code): 11 high, 10 medium, 1 low.
+- **P1-R2b** (Fable 5.2, on the code GPT and Gemini wrote): the security path holds; 1 high (the draft-PR merge), 4 medium, 10 low.
+- **P1-R2c** (Gemini 4 Neon, the whole system; the lead committed it after a quota stop): 4 high, 13 medium, 5 low, plus a credential map.
+- **P1-34** (Fable 5.2), the red team: the red-team issue fails safely. Its 7 findings are fixed, and the Docker suite runs in its own CI job (`redteam`, `REDTEAM_SUITE=1`).
+
+**Fixes:**
+- **P1-F5** (Opus 5.5), the engine and approvals:
+  - the policy's rules are enforced on every decision;
+  - the bot is never on both sides of an approval;
+  - review binding;
+  - fail-stricter risk;
+  - the lease and recovery fixes;
+  - a `mark_ready` stage;
+  - time budgets count active agent time only.
+- **P1-F6** (GPT-6.2 Sol), server and effectors: the merge readies a draft and checks the base commit; revert targets the named PR; recovery binds only an open PR on the same base; the Inbox offers only what the engine accepts.
+- **P1-F7** (GPT-6.2 Astra): the git proxy's push records capped and the proxy exits with its parent; credential fixes; the verifier as UID 65534 with no capabilities; recovery from a redelivered attempt; intake and cron fixes.
+- **P1-F8** (Sonnet 5.5): the web app shows the new states, transcripts, line comments, limits and capabilities.
+- **P1-F9** (GPT-6.2 Astra), the red-team fixes:
+  - run tokens limited to the workflow's models;
+  - bounded reads from the sandbox;
+  - default limits for agent sandboxes;
+  - refusals always recorded;
+  - prompt fields fenced.
+- **P1-F10/F10b** (Sonnet, then GPT-6.2 Sol after an API stall): approval rules, withdrawal and escalation in the server and the web app.
+
+**Lead changes:**
+- the Wave 8 contracts;
+- the review tests committed for R2c;
+- `factory simulate` on the real policies;
+- `ApprovalPolicies.escalation` and `ApprovalView.rules` / `viewer.canWithdraw` in the contracts;
+- the scheduler keeps the lease while recording an outcome;
+- the git refusal message names every reason;
+- the red-team suite has its own CI job;
+- the e2e GitHub fake refuses to merge a draft;
+- a 30 s timeout on the pipeline test that flaked under load;
+- the default agents write their output early;
+- the piomin/ai-software-factory comparison (architecture plan §8).
+
+**Open, for later:**
+- an optional `path` on `PlanComment` (review remarks carry the path in `quote` today);
+- an event field recording a named rerun's gate selection;
+- `require.view_artifact` isn't enforced (the engine can't know what a person opened);
+- Linux-native and rootless Docker are unverified;
+- a real VM's firewall for SSH pools.
+
+**Next:** the first live agent run, which needs the owner: approval to run Claude Code, `ANTHROPIC_API_KEY`, the GitHub App, and Docker for the gateway and runner images. Then two weeks of dogfooding.
 
