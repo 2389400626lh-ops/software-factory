@@ -3,7 +3,9 @@
  *
  * Runtime-neutral: it is a fetch handler. serve-node.ts and serve-bun.ts put it on a socket.
  */
+import { createHash, randomUUID } from "node:crypto";
 import {
+  type ActionRefusal,
   API_PREFIX,
   API_ROUTES,
   type ApiError,
@@ -18,11 +20,17 @@ import {
   type RunActionResponse,
   type RunDetailResponse,
   type RunsResponse,
+  type WorkflowsResponse,
+  type WorkItemCreated,
 } from "@agentrail/contracts";
 import { type Context, Hono } from "hono";
+import type { BlobStore, Coordinator, WorkItemRequest } from "../../workflow/src/contract.ts";
+import { isRefusal, parseAction, parseWorkItem, SHA256 } from "./requests.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
 import { type SseOptions, sseHub } from "./sse.ts";
 import { notBuiltPage, serveStatic } from "./static.ts";
+
+export { parseAction } from "./requests.ts";
 
 export type ActionHandler = (
   runId: string,
@@ -38,8 +46,11 @@ export interface AppOptions {
   port: () => number;
   /** A built web app directory (with index.html). Undefined serves a "not built" page. */
   webDir?: string | undefined;
-  /** Carries out run actions. Without it, POST runs/:id/actions answers 501. */
+  /** Verify-only fallback for rerun_gate when no coordinator is installed. */
   actions?: ActionHandler | undefined;
+  coordinator?: Pick<Coordinator, "submitWorkItem" | "act" | "estimate">;
+  workflows?: () => WorkflowsResponse | Promise<WorkflowsResponse>;
+  blobs?: Pick<BlobStore, "get">;
   sse?: SseOptions;
 }
 
@@ -73,8 +84,7 @@ export const SECURITY_HEADERS: Record<string, string> = {
 export const HEAD_HEADER = EVENT_HEAD_HEADER;
 
 const RUN_ID = /^r_[A-Za-z0-9]{1,40}$/;
-const GATE = /^[a-z][a-z0-9_]{0,62}$/;
-const MAX_ACTION_BYTES = 16 * 1024;
+const MAX_JSON_BYTES = 16 * 1024;
 
 /**
  * Reads a request body as UTF-8, stopping (and cancelling the body) as soon as it passes `max`
@@ -110,8 +120,14 @@ export async function readLimited(request: Request, max: number): Promise<string
 }
 const SAFE = new Set(["GET", "HEAD", "OPTIONS"]);
 
-function error(c: Context, status: number, message: string, headers: Record<string, string> = {}) {
-  const body: ApiError = { ok: false, error: message };
+function error(
+  c: Context,
+  status: number,
+  message: string,
+  headers: Record<string, string> = {},
+  code?: ActionRefusal,
+) {
+  const body: ApiError = { ok: false, error: message, ...(code ? { code } : {}) };
   return c.json(body, status as 400, headers);
 }
 
@@ -122,7 +138,9 @@ export function createApp(options: AppOptions) {
 
   app.use("*", async (c, next) => {
     await next();
-    for (const [name, value] of Object.entries(SECURITY_HEADERS)) c.res.headers.set(name, value);
+    for (const [name, value] of Object.entries(SECURITY_HEADERS))
+      if (name !== "content-security-policy" || !c.res.headers.has(name))
+        c.res.headers.set(name, value);
     if (c.req.path.startsWith(`${API_PREFIX}/`) && !c.res.headers.has("cache-control"))
       c.res.headers.set("cache-control", "no-store");
   });
@@ -142,34 +160,44 @@ export function createApp(options: AppOptions) {
     await next();
   });
 
-  app.get(API_ROUTES.health, (c) => {
+  app.get(API_ROUTES.health, async (c) => {
+    const head = await source.head();
+    if (head) c.header(HEAD_HEADER, head);
     const body: HealthResponse = { ok: true, version: options.version, mode: "local" };
     return c.json(body);
   });
 
-  app.get(API_ROUTES.me, (c) => c.json(options.me satisfies MeResponse));
+  app.get(API_ROUTES.me, async (c) => {
+    const head = await source.head();
+    if (head) c.header(HEAD_HEADER, head);
+    return c.json(options.me satisfies MeResponse);
+  });
 
   app.get(API_ROUTES.runs, async (c) => {
-    const head = await source.head();
-    const body: RunsResponse = await source.listRuns();
+    const [head, body]: [EventId | undefined, RunsResponse] = await Promise.all([
+      source.head(),
+      source.listRuns(),
+    ]);
     if (head) c.header(HEAD_HEADER, head);
     return c.json(body);
   });
 
   app.get(API_ROUTES.run, async (c) => {
     const id = c.req.param("id");
-    const head = await source.head();
-    const body: RunDetailResponse | undefined = RUN_ID.test(id)
-      ? await source.getRun(id)
-      : undefined;
-    if (!body) return error(c, 404, `unknown run: ${id}`);
+    const [head, body]: [EventId | undefined, RunDetailResponse | undefined] = await Promise.all([
+      source.head(),
+      RUN_ID.test(id) ? source.getRun(id, options.me) : undefined,
+    ]);
     if (head) c.header(HEAD_HEADER, head);
+    if (!body) return error(c, 404, `unknown run: ${id}`);
     return c.json(body);
   });
 
   app.get(API_ROUTES.inbox, async (c) => {
-    const head = await source.head();
-    const body: InboxResponse = await source.inbox();
+    const [head, body]: [EventId | undefined, InboxResponse] = await Promise.all([
+      source.head(),
+      source.inbox(options.me),
+    ]);
     if (head) c.header(HEAD_HEADER, head);
     return c.json(body);
   });
@@ -182,8 +210,10 @@ export function createApp(options: AppOptions) {
       if (!isTimestamp(value)) return error(c, 400, `${name} must be an RFC 3339 timestamp`);
       window[name] = value;
     }
-    const head = await source.head();
-    const body: LedgerResponse = await source.ledger(window);
+    const [head, body]: [EventId | undefined, LedgerResponse] = await Promise.all([
+      source.head(),
+      source.ledger(window),
+    ]);
     if (head) c.header(HEAD_HEADER, head);
     return c.json(body);
   });
@@ -222,25 +252,102 @@ export function createApp(options: AppOptions) {
   app.post(API_ROUTES.runActions, async (c) => {
     const id = c.req.param("id");
     if (!RUN_ID.test(id) || !(await source.hasRun(id))) return error(c, 404, `unknown run: ${id}`);
-    const type = c.req.header("content-type") ?? "";
-    if (!/^application\/json\b/i.test(type))
-      return error(c, 415, "content-type must be application/json");
-    const text = await readLimited(c.req.raw, MAX_ACTION_BYTES);
-    if (text === undefined) return error(c, 413, "request body too large");
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      return error(c, 400, "request body is not JSON");
-    }
-    const request = parseAction(parsed);
+    const parsed = await jsonBody(c);
+    if (!parsed.ok) return parsed.response;
+    const request = parseAction(parsed.value);
     if (typeof request === "string") return error(c, 400, request);
-    if (!options.actions)
-      return error(c, 501, "run actions are not available in this mode (verify mode adds them)");
-    const result = await options.actions(id, request);
-    if (!result.ok)
-      return error(c, "status" in result && result.status ? result.status : 409, result.error);
+    if (options.coordinator) {
+      const key = c.req.header("idempotency-key") ?? randomUUID();
+      const result = await options.coordinator.act(id, request, options.me, key);
+      if (!result.ok) {
+        const code = result.error.code;
+        return error(
+          c,
+          isRefusal(code) ? 409 : 500,
+          result.error.message,
+          {},
+          isRefusal(code) ? code : undefined,
+        );
+      }
+    } else {
+      if (!options.actions || request.kind !== "rerun_gate")
+        return error(c, 501, "this run action is not available in this mode");
+      const result = await options.actions(id, request);
+      if (!result.ok)
+        return error(
+          c,
+          result.code ? 409 : (("status" in result ? result.status : undefined) ?? 409),
+          result.error,
+          {},
+          result.code,
+        );
+    }
     return c.json({ ok: true } satisfies RunActionResponse, 202);
+  });
+
+  app.get(API_ROUTES.workItems, async (c) => {
+    // Both projection reads run in the same turn before a writer can append.
+    const [head, body] = await Promise.all([source.head(), source.listWorkItems()]);
+    if (head) c.header(HEAD_HEADER, head);
+    return c.json(body);
+  });
+
+  async function workItem(c: Context, estimate: boolean) {
+    const parsed = await jsonBody(c);
+    if (!parsed.ok) return parsed.response;
+    const form = parseWorkItem(parsed.value);
+    if (typeof form === "string") return error(c, 400, form);
+    if (!options.coordinator)
+      return error(c, 501, "work item handling is not available in this mode");
+    const dedupeKey = createHash("sha256")
+      .update(
+        JSON.stringify(["web", form.repo?.toLowerCase() ?? "", form.title.trim().toLowerCase()]),
+      )
+      .digest("hex");
+    const request: WorkItemRequest = {
+      ...form,
+      source: { type: "web", deliveryId: randomUUID() },
+      requester: options.me,
+      dedupeKey: `web:${dedupeKey}`,
+    };
+    if (estimate) {
+      const result = await options.coordinator.estimate(request);
+      return result.ok ? c.json(result.value) : error(c, 400, result.error.message);
+    }
+    const result = await options.coordinator.submitWorkItem(request);
+    return result.ok
+      ? c.json({ ...result.value, ok: true } satisfies WorkItemCreated, 202)
+      : error(c, 400, result.error.message);
+  }
+
+  app.post(API_ROUTES.workItems, (c) => workItem(c, false));
+  app.post(API_ROUTES.estimate, (c) => workItem(c, true));
+
+  app.get(API_ROUTES.workflows, async (c) => {
+    const head = await source.head();
+    if (head) c.header(HEAD_HEADER, head);
+    if (!options.workflows) return error(c, 501, "workflows are not available in this mode");
+    const body = await options.workflows();
+    return c.json(body);
+  });
+
+  app.get(API_ROUTES.blob, async (c) => {
+    const hash = c.req.param("hash");
+    const [head, referenced] = await Promise.all([
+      source.head(),
+      SHA256.exec(hash)?.[0] === hash && source.referencesBlob(hash),
+    ]);
+    if (head) c.header(HEAD_HEADER, head);
+    if (!options.blobs) return error(c, 501, "blobs are not available in this mode");
+    if (!referenced) return error(c, 404, "unknown blob");
+    const blob = await options.blobs.get(hash);
+    if (!blob || !(await source.referencesBlob(hash))) return error(c, 404, "unknown blob");
+    const headers = new Headers({
+      "content-type": blobMediaType(blob.mediaType),
+      "content-security-policy": "sandbox",
+    });
+    if (head) headers.set(HEAD_HEADER, head);
+    return new Response(new Uint8Array(blob.content), { headers });
   });
 
   // Known API paths with the wrong method.
@@ -254,6 +361,10 @@ export function createApp(options: AppOptions) {
     [API_ROUTES.events, "GET, HEAD"],
     [API_ROUTES.runEvents, "GET, HEAD"],
     [API_ROUTES.runActions, "POST"],
+    [API_ROUTES.workItems, "GET, HEAD, POST"],
+    [API_ROUTES.estimate, "POST"],
+    [API_ROUTES.workflows, "GET, HEAD"],
+    [API_ROUTES.blob, "GET, HEAD"],
   ];
   for (const [route, allow] of allowed)
     app.all(route, (c) => error(c, 405, `method not allowed: ${c.req.method}`, { allow }));
@@ -302,15 +413,24 @@ export function isTimestamp(value: string): boolean {
   return RFC3339.test(value) && Number.isFinite(Date.parse(value));
 }
 
-/** Validates a POST runs/:id/actions body. Returns the request, or a message for a 400. */
-export function parseAction(body: unknown): RunActionRequest | string {
-  if (typeof body !== "object" || body === null || Array.isArray(body))
-    return "request body must be a JSON object";
-  const { kind, gate, ...rest } = body as Record<string, unknown>;
-  if (kind !== "rerun_gate") return `unknown action kind: ${JSON.stringify(kind)}`;
-  const extra = Object.keys(rest);
-  if (extra.length > 0) return `unexpected field: ${extra[0]}`;
-  if (gate === undefined) return { kind };
-  if (typeof gate !== "string" || !GATE.test(gate)) return "gate must be a gate name";
-  return { kind, gate };
+const BLOB_MEDIA_TYPE =
+  /^(?:text\/(?:plain|markdown)|application\/json)(?: *; *charset=(?:utf-8|us-ascii))?$/i;
+
+function blobMediaType(mediaType: string): string {
+  return BLOB_MEDIA_TYPE.test(mediaType) ? mediaType : "text/plain; charset=utf-8";
+}
+
+async function jsonBody(
+  c: Context,
+): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
+  const type = c.req.header("content-type") ?? "";
+  if (!/^application\/json(?:\s*;|\s*$)/i.test(type))
+    return { ok: false, response: error(c, 415, "content-type must be application/json") };
+  const text = await readLimited(c.req.raw, MAX_JSON_BYTES);
+  if (text === undefined) return { ok: false, response: error(c, 413, "request body too large") };
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    return { ok: false, response: error(c, 400, "request body is not JSON") };
+  }
 }

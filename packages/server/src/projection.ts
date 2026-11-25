@@ -9,9 +9,11 @@
 import { createHash } from "node:crypto";
 import type {
   ArtifactManifest,
+  ArtifactView,
   BlockedInfo,
   BlockedReason,
   BoundArtifact,
+  CostEstimate,
   EventId,
   EvidenceCard,
   FactoryEvent,
@@ -20,13 +22,28 @@ import type {
   InboxAction,
   InboxItem,
   Principal,
+  QuestionView,
   RunDetailResponse,
   RunSummary,
   StageKind,
   StageRailItem,
   WorkItem,
   WorkItemLink,
+  WorkItemsResponse,
 } from "@agentrail/contracts";
+
+import { readinessOf } from "../../verify/src/card.ts";
+import {
+  type ApprovalState,
+  approvalView,
+  artifactView,
+  budgetDetail,
+  quorumProgress,
+  type RecordedLimits,
+  readEstimate,
+  readLimits,
+  samePrincipal,
+} from "./agent-views.ts";
 
 const FINAL = new Set<string>([
   "succeeded",
@@ -78,6 +95,14 @@ interface RunState {
   cardOrder: string[];
   currentHash?: string;
   mainArtifact?: string;
+  verifyOnly: boolean;
+  manifests: Map<string, ArtifactManifest>;
+  produced: Map<string, ArtifactView>;
+  openPullRequests: Map<string, string>;
+  approvals: Map<string, ApprovalState>;
+  question?: Omit<QuestionView, "owner">;
+  estimate?: CostEstimate;
+  limits?: RecordedLimits;
   stageKinds: Map<string, StageKind>;
   /** The latest known kind and enforcement of each gate, for passes without a plan. */
   gateSpecs: Map<string, Pick<GateRow, "kind" | "enforcement">>;
@@ -212,6 +237,8 @@ export function createProjection(options: ProjectionOptions) {
   const runs = new Map<string, RunState>();
   const workItems = new Map<string, WorkItem>();
   const artifacts = new Map<string, ArtifactManifest>();
+  const blobReferences = new Set<string>();
+  const tombstones = new Set<string>();
 
   function card(run: RunState, hash: string): CardState {
     let c = run.cards.get(hash);
@@ -227,7 +254,7 @@ export function createProjection(options: ProjectionOptions) {
       run.cards.set(hash, c);
       run.cardOrder.push(hash);
     }
-    run.currentHash = hash;
+    if (run.verifyOnly || run.currentHash === undefined) run.currentHash = hash;
     return c;
   }
 
@@ -278,7 +305,14 @@ export function createProjection(options: ProjectionOptions) {
           if (b.conflictsWith !== undefined) info.conflictsWith = b.conflictsWith;
           s.blocked = info;
         } else delete s.blocked;
-        if (p.stage) s.currentStage = p.stage.id;
+        if (p.stage) {
+          s.currentStage = p.stage.id;
+          if (!run.verifyOnly && (p.to === "awaiting_approval" || p.to === "awaiting_input")) {
+            const item = rail(run, p.stage.id);
+            item.attempts = p.stage.attempt;
+            item.state = "waiting";
+          }
+        }
         if (FINAL.has(p.to)) s.completedAt = e.occurredAt;
         else delete s.completedAt;
         break;
@@ -286,11 +320,25 @@ export function createProjection(options: ProjectionOptions) {
       case "run.risk_classified":
         s.riskTier = e.payload.tier;
         break;
-      case "run.input_requested":
-        rail(run, e.payload.stage.id).state = "waiting";
+      case "run.input_requested": {
+        const { questionId, stage, question, options } = e.payload;
+        rail(run, stage.id).state = "waiting";
+        run.question = {
+          questionId,
+          stage,
+          question,
+          askedAt: e.occurredAt,
+          ...(options ? { options } : {}),
+        };
         break;
-      case "run.input_received":
+      }
+      case "run.input_received": {
+        if (run.question?.questionId === e.payload.questionId) {
+          rail(run, run.question.stage.id).state = "pending";
+          delete run.question;
+        }
         break;
+      }
       case "stage.started": {
         const p = e.payload;
         run.stageKinds.set(p.stage.id, p.kind);
@@ -298,6 +346,7 @@ export function createProjection(options: ProjectionOptions) {
         item.kind = p.kind;
         item.state = "running";
         item.attempts = p.stage.attempt;
+        if (!run.verifyOnly) delete item.note;
         s.currentStage = p.stage.id;
         if (p.isolation) s.isolation = p.isolation;
         if (p.pool) s.pool = p.pool;
@@ -315,7 +364,18 @@ export function createProjection(options: ProjectionOptions) {
       case "stage.completed": {
         const p = e.payload;
         const item = rail(run, p.stage.id);
-        item.state = p.outcome === "succeeded" ? "done" : "failed";
+        item.state =
+          !run.verifyOnly &&
+          run.question?.stage.id === p.stage.id &&
+          run.question.stage.attempt === p.stage.attempt
+            ? "waiting"
+            : p.outcome === "succeeded"
+              ? "done"
+              : "failed";
+        if (!run.verifyOnly) {
+          item.attempts = p.stage.attempt;
+          if (p.error && item.state === "failed") item.note = p.error.message;
+        }
         if (p.outcome === "canceled") item.note = "canceled";
         if (p.usage) {
           const cost = s.cost;
@@ -333,6 +393,7 @@ export function createProjection(options: ProjectionOptions) {
         run.retriesMax = p.retriesMax;
         const item = rail(run, p.stage.id);
         item.attempts = p.stage.attempt;
+        if (!run.verifyOnly) item.state = "pending";
         item.note = `retry ${p.retriesUsed} of ${p.retriesMax}`;
         if (p.feedback && run.currentHash) {
           const c = run.cards.get(run.currentHash);
@@ -341,14 +402,163 @@ export function createProjection(options: ProjectionOptions) {
         break;
       }
       case "artifact.recorded": {
-        // The first artifact a run records is its main one; later versions share its name.
         const m = e.payload.manifest;
-        run.mainArtifact ??= m.name;
-        if (m.name === run.mainArtifact) card(run, m.hash);
+        run.manifests.set(m.hash, m);
+        if (run.verifyOnly) {
+          // The first artifact a verify-only run records is the change being verified.
+          run.mainArtifact ??= m.name;
+          if (m.name === run.mainArtifact) card(run, m.hash);
+          break;
+        }
+        const previous = m.supersedes ? run.produced.get(m.supersedes) : undefined;
+        if (previous && previous.hash !== m.hash) previous.supersededBy = m.hash;
+        if (!run.produced.has(m.hash)) run.produced.set(m.hash, artifactView(m));
+        if (m.type === "git/change" && !run.produced.get(m.hash)?.supersededBy) {
+          run.currentHash = m.hash;
+          card(run, m.hash);
+        }
+        break;
+      }
+      case "approval.requested": {
+        const p = e.payload;
+        if (run.approvals.has(p.approvalId)) break;
+        run.approvals.set(p.approvalId, {
+          requestedAt: e.occurredAt,
+          groups: new Map(),
+          view: {
+            approvalId: p.approvalId,
+            stage: p.stage,
+            policy: p.policy,
+            bindsTo: p.bindsTo,
+            status: "open",
+            decisions: [],
+            excluded: p.excluded ?? [],
+            quorum: p.quorum.map((q) => ({ ...q, eligible: q.eligible ?? [], approvals: 0 })),
+            ...(p.expiresAt ? { expiresAt: p.expiresAt } : {}),
+          },
+        });
+        if (p.autonomyMode) s.autonomyMode = p.autonomyMode;
+        run.stageKinds.set(p.stage.id, "approval");
+        const item = rail(run, p.stage.id);
+        item.kind = "approval";
+        item.state = "waiting";
+        item.attempts = p.stage.attempt;
+        s.currentStage = p.stage.id;
+        break;
+      }
+      case "approval.decided": {
+        const p = e.payload;
+        const approval = run.approvals.get(p.approvalId);
+        const actor = e.actor;
+        if (
+          approval?.view.status !== "open" ||
+          approval.view.decisions.some((d) => d.actor.id === actor.id)
+        )
+          break;
+        const principal: Principal = approval.view.quorum
+          .flatMap((q) => q.eligible)
+          .find((person) => person.kind === "user" && person.id === actor.id) ?? {
+          kind: "user",
+          id: actor.id,
+        };
+        approval.groups.set(actor.id, p.group);
+        approval.view.decisions.push({
+          actor: principal,
+          decision: p.decision,
+          channel: p.channel,
+          at: e.occurredAt,
+          ...(p.comment === undefined ? {} : { comment: p.comment }),
+        });
+        if (p.decision === "reject" || p.decision === "request_changes") {
+          approval.view.status = p.decision === "reject" ? "rejected" : "changes_requested";
+          rail(run, approval.view.stage.id).state = "failed";
+        }
+        break;
+      }
+      case "approval.auto_approved": {
+        const p = e.payload;
+        const approval = run.approvals.get(p.approvalId);
+        if (approval) approval.view.status = "satisfied";
+        else
+          run.approvals.set(p.approvalId, {
+            requestedAt: e.occurredAt,
+            groups: new Map(),
+            view: {
+              approvalId: p.approvalId,
+              stage: p.stage,
+              policy: p.policy,
+              bindsTo: p.bindsTo,
+              status: "satisfied",
+              decisions: [],
+              excluded: [],
+              quorum: [],
+            },
+          });
+        run.stageKinds.set(p.stage.id, "approval");
+        const item = rail(run, p.stage.id);
+        item.kind = "approval";
+        item.state = "done";
+        item.attempts = p.stage.attempt;
+        break;
+      }
+      case "approval.satisfied":
+      case "approval.expired":
+      case "approval.invalidated": {
+        const approval = run.approvals.get(e.payload.approvalId);
+        if (!approval) break;
+        const { id, attempt } = approval.view.stage;
+        const item = rail(run, id);
+        if (e.type === "approval.satisfied") {
+          approval.view.status = "satisfied";
+          if (item.attempts === attempt) item.state = "done";
+        } else {
+          approval.view.status = e.type === "approval.expired" ? e.payload.outcome : "invalidated";
+          if (item.attempts === attempt) item.state = "failed";
+        }
+        break;
+      }
+      case "approval.carried_over": {
+        const p = e.payload;
+        const approval = run.approvals.get(p.approvalId);
+        if (approval)
+          approval.view.bindsTo = approval.view.bindsTo.map((binding) =>
+            binding.name === p.from.name && binding.hash === p.from.hash ? p.to : binding,
+          );
+        break;
+      }
+      case "effect.requested": {
+        const p = e.payload;
+        if (p.effect === "github.open_pull_request" && p.artifactHash)
+          run.openPullRequests.set(p.idempotencyKey, p.artifactHash);
+        break;
+      }
+      case "effect.succeeded": {
+        const p = e.payload;
+        if (p.effect !== "github.open_pull_request") break;
+        const result = p.result;
+        const number = result?.number;
+        const url = result?.url ?? p.externalUrl;
+        if (
+          typeof number !== "number" ||
+          !Number.isSafeInteger(number) ||
+          number < 1 ||
+          typeof url !== "string" ||
+          !/^https?:\/\//i.test(url)
+        )
+          break;
+        const hash = run.openPullRequests.get(p.idempotencyKey);
+        const artifact = hash ? run.produced.get(hash) : undefined;
+        if (
+          artifact?.type === "git/change" &&
+          (result?.headSha === undefined ||
+            result.headSha === run.manifests.get(artifact.hash)?.git?.commit)
+        )
+          artifact.pullRequest = { number, url };
         break;
       }
       case "gate.pass_started": {
         const p = e.payload;
+        if (p.trigger === "verify_only") run.verifyOnly = true;
         const c = card(run, p.artifactHash);
         delete c.outcome;
         c.notRun.clear();
@@ -371,7 +581,14 @@ export function createProjection(options: ProjectionOptions) {
             artifactHash: p.artifactHash,
           });
         }
-        rail(run, p.stage.id);
+        if (!run.verifyOnly) run.stageKinds.set(p.stage.id, "gate");
+        const item = rail(run, p.stage.id);
+        if (!run.verifyOnly) {
+          item.kind = "gate";
+          item.attempts = p.stage.attempt;
+          item.state = "running";
+          s.currentStage = p.stage.id;
+        }
         break;
       }
       case "gate.result_recorded": {
@@ -427,6 +644,13 @@ export function createProjection(options: ProjectionOptions) {
         const c = card(run, e.payload.artifactHash);
         c.outcome = e.payload.outcome;
         c.verifiedAt = e.occurredAt;
+        if (!run.verifyOnly)
+          rail(run, e.payload.stage.id).state =
+            e.payload.outcome === "satisfied"
+              ? "done"
+              : e.payload.outcome === "inconclusive"
+                ? "waiting"
+                : "failed";
         // Gates still without a result did not run: the pass stopped before their tier
         // (§5.5), or the judge waited for mandatory gates that did not pass.
         for (const row of c.rows.values()) {
@@ -455,9 +679,13 @@ export function createProjection(options: ProjectionOptions) {
 
     if (event.type === "work_item.created") {
       const item = event.payload.workItem;
-      workItems.set(item.id, item);
-      for (const run of runs.values())
-        if (run.workItemId === item.id) run.summary.workItem = link(item);
+      workItems.set(item.id, clone(item));
+      for (const run of runs.values()) {
+        if (run.workItemId !== item.id) continue;
+        run.summary.workItem = link(item);
+        run.summary.requester = item.requester;
+        if (item.source.type === "github.pull_request") run.verifyOnly = true;
+      }
     } else if (event.type === "work_item.classified") {
       const item = workItems.get(event.payload.workItemId);
       if (item) {
@@ -466,6 +694,15 @@ export function createProjection(options: ProjectionOptions) {
       }
     } else if (event.type === "artifact.recorded") {
       artifacts.set(event.payload.manifest.hash, event.payload.manifest);
+      blobReferences.add(event.payload.manifest.hash);
+    } else if (event.type === "gate.result_recorded") {
+      for (const evidence of event.payload.evidence) blobReferences.add(evidence.hash);
+    } else if (event.type === "stage.retry_scheduled" && event.payload.feedback) {
+      blobReferences.add(event.payload.feedback);
+    } else if (event.type === "intake.event_received" && event.payload.payloadHash) {
+      blobReferences.add(event.payload.payloadHash);
+    } else if (event.type === "artifact.tombstoned") {
+      tombstones.add(event.payload.hash);
     }
 
     if (event.type === "run.created") {
@@ -489,8 +726,17 @@ export function createProjection(options: ProjectionOptions) {
         if (item?.riskTier) summary.riskTier = item.riskTier;
         if (p.parentRunId !== undefined) summary.parentRunId = p.parentRunId;
         if (p.retryOf !== undefined) summary.retryOf = p.retryOf;
+        const estimate = readEstimate(p.params?.estimate);
+        const limits = readLimits(p.params?.limits);
         runs.set(p.runId, {
           summary,
+          verifyOnly: item?.source.type === "github.pull_request",
+          produced: new Map(),
+          manifests: new Map(),
+          openPullRequests: new Map(),
+          approvals: new Map(),
+          ...(estimate ? { estimate } : {}),
+          ...(limits ? { limits } : {}),
           workItemId: p.workItemId,
           position,
           cards: new Map(),
@@ -519,13 +765,38 @@ export function createProjection(options: ProjectionOptions) {
 
   function summaryOf(run: RunState): RunSummary {
     const s = clone(run.summary) as Mutable<RunSummary>;
+    if (!run.verifyOnly && s.blocked?.reason === "budget_exceeded" && !s.detail && run.limits) {
+      const detail = budgetDetail(run.limits, s.cost.usd, s.time.wallMs);
+      if (detail) s.detail = detail;
+    }
     const c = currentCard(run);
     s.gates = c ? summarizeGates(c.rows.values(), c.notRun) : zeroGates();
     if (c) s.artifact = boundFor(run, c.hash);
+    const approval =
+      [...run.approvals.values()].findLast((a) => a.view.status === "open") ??
+      [...run.approvals.values()].at(-1);
+    if (!run.verifyOnly && approval)
+      s.approvals = clone(quorumProgress(approval, approvalView(approval, options.owner)));
     return s;
   }
 
   function boundFor(run: RunState, hash: string) {
+    if (!run.verifyOnly) {
+      const manifest = run.manifests.get(hash);
+      const sameName = [...run.produced.values()].filter((a) => a.name === manifest?.name);
+      const artifact = bound(
+        hash,
+        manifest,
+        Math.max(1, sameName.findIndex((a) => a.hash === hash) + 1),
+      );
+      const pullRequest = run.produced.get(hash)?.pullRequest;
+      if (pullRequest && artifact.git) {
+        artifact.git.pullRequest = { ...pullRequest };
+        artifact.label = `PR #${pullRequest.number}`;
+        artifact.url = pullRequest.url;
+      }
+      return artifact;
+    }
     const manifest = artifacts.get(hash);
     const name = manifest?.name ?? "change";
     let version = 0;
@@ -584,6 +855,17 @@ export function createProjection(options: ProjectionOptions) {
       cost: summary.cost,
       time: summary.time,
     };
+    if (!run.verifyOnly) {
+      const approval = [...run.approvals.values()].findLast((a) =>
+        a.view.bindsTo.some((binding) => binding.hash === c.hash),
+      );
+      result.readiness = readinessOf(rows, {
+        artifactHash: c.hash,
+        current: run.currentHash === c.hash && !run.produced.get(c.hash)?.supersededBy,
+        status: approval?.view.status,
+        checking: c.outcome === undefined,
+      });
+    }
     if (summary.riskTier) result.riskTier = summary.riskTier;
     if (c.verifiedAt) result.verifiedAt = c.verifiedAt;
     if (summary.isolation) result.verifier = { isolation: summary.isolation };
@@ -591,10 +873,10 @@ export function createProjection(options: ProjectionOptions) {
     return result;
   }
 
-  function inboxFor(run: RunState): InboxItem[] {
+  function inboxFor(run: RunState, viewer: Principal): InboxItem[] {
     const s = summaryOf(run);
     const owner = s.waiting?.owner ?? options.owner;
-    const mine = owner.kind === options.owner.kind && owner.id === options.owner.id;
+    const mine = samePrincipal(owner, viewer);
     const open: InboxAction = { id: "open", label: "Open run", href: `/runs/${s.id}` };
     const base = {
       title: s.workItem.title,
@@ -611,6 +893,88 @@ export function createProjection(options: ProjectionOptions) {
     };
     const items: InboxItem[] = [];
     if (FINAL.has(s.status)) return items;
+    if (!run.verifyOnly) {
+      if (s.status === "awaiting_approval") {
+        for (const approval of run.approvals.values()) {
+          if (approval.view.status !== "open") continue;
+          const view = approvalView(approval, viewer);
+          const quorum = quorumProgress(approval, view);
+          const assignees = quorum.eligible ?? [];
+          const approving = view.bindsTo.map((b) => boundFor(run, b.hash));
+          const plan = approving.some((a) => a.type === "text/spec");
+          const disabledReason = view.viewer.refusal?.replaceAll("_", " ");
+          const decide = (
+            id: "approve" | "request_changes" | "reject",
+            label: string,
+          ): InboxAction => ({
+            id,
+            label,
+            ...(disabledReason ? { disabledReason } : {}),
+          });
+          items.push({
+            ...base,
+            id: view.approvalId,
+            kind: "approval",
+            owner: s.waiting?.owner ?? assignees[0] ?? options.owner,
+            assignees,
+            mine: view.viewer.canDecide,
+            why: s.detail ?? (plan ? "The plan needs review." : "The change needs review."),
+            since: approval.requestedAt,
+            ...(view.expiresAt ? { deadline: { at: view.expiresAt, action: "expires" } } : {}),
+            actions: [
+              { ...open, label: plan ? "Review plan" : "Review change", primary: true },
+              decide("approve", "Approve"),
+              decide("request_changes", "Request changes"),
+              decide("reject", "Reject"),
+            ],
+            approval: {
+              approvalId: view.approvalId,
+              policy: view.policy,
+              approving,
+              quorum,
+              viewerApproved: view.decisions.some(
+                (d) => samePrincipal(d.actor, viewer) && d.decision === "approve",
+              ),
+              friction: {
+                viewArtifact: plan || s.riskTier !== "low",
+                reason: s.riskTier === "high",
+                channels: ["web"],
+              },
+              ...(s.autonomyMode ? { autonomyMode: s.autonomyMode } : {}),
+            },
+          });
+        }
+      }
+      const question = questionOf(run);
+      if (question) {
+        const ownQuestion = samePrincipal(question.owner, viewer);
+        items.push({
+          ...base,
+          id: question.questionId,
+          kind: "question",
+          owner: question.owner,
+          assignees: [question.owner],
+          mine: ownQuestion,
+          since: question.askedAt,
+          why: question.question,
+          actions: [
+            { ...open, primary: true },
+            {
+              id: "answer",
+              label: "Answer",
+              ...(!ownQuestion ? { disabledReason: "Only the question owner can answer" } : {}),
+            },
+          ],
+          question: {
+            questionId: question.questionId,
+            text: question.question,
+            askedAt: question.askedAt,
+            stageId: question.stage.id,
+            ...(question.options ? { options: question.options } : {}),
+          },
+        });
+      }
+    }
     if (s.status === "blocked" && s.blocked) {
       const gateBlock = s.blocked.reason === "gate_failed" || s.blocked.reason === "gate_error";
       items.push({
@@ -619,12 +983,17 @@ export function createProjection(options: ProjectionOptions) {
         kind: "blocked",
         why: s.detail ?? `Blocked: ${s.blocked.reason}`,
         since: run.statusSince,
-        actions: gateBlock
+        actions: !run.verifyOnly
           ? [
               { ...open, primary: true },
-              { id: "retry", label: "Re-run gates" },
+              { id: "retry", label: "Retry" },
             ]
-          : [{ ...open, primary: true }],
+          : gateBlock
+            ? [
+                { ...open, primary: true },
+                { id: "retry", label: "Re-run gates" },
+              ]
+            : [{ ...open, primary: true }],
         blocked: s.blocked,
       });
     }
@@ -653,6 +1022,15 @@ export function createProjection(options: ProjectionOptions) {
     return items;
   }
 
+  function questionOf(run: RunState): QuestionView | undefined {
+    if (run.summary.status !== "awaiting_input" || !run.question) return;
+    return {
+      ...run.question,
+      owner:
+        run.summary.waiting?.owner ?? workItems.get(run.workItemId)?.requester ?? options.owner,
+    };
+  }
+
   const newestFirst = (a: RunState, b: RunState) =>
     b.summary.createdAt.localeCompare(a.summary.createdAt) || b.position - a.position;
 
@@ -679,21 +1057,56 @@ export function createProjection(options: ProjectionOptions) {
       return list.slice(lo, lo + limit).map((p) => clone(log[p] as FactoryEvent));
     },
     listRuns: (): RunSummary[] => [...runs.values()].sort(newestFirst).map(summaryOf),
-    getRun(id: string): RunDetailResponse | undefined {
+    getRun(id: string, viewer = options.owner): RunDetailResponse | undefined {
       const run = runs.get(id);
       if (!run) return undefined;
-      const cards = run.cardOrder.map((hash, i) =>
-        cardOf(run, run.cards.get(hash) as CardState, i),
-      );
-      return {
+      const cards = run.cardOrder
+        .map((hash, i) => cardOf(run, run.cards.get(hash) as CardState, i))
+        .reverse();
+      if (!run.verifyOnly)
+        cards.sort(
+          (a, b) =>
+            Number(b.approving[0]?.hash === run.currentHash) -
+            Number(a.approving[0]?.hash === run.currentHash),
+        );
+      const detail: RunDetailResponse = {
         run: summaryOf(run),
-        evidence: cards.reverse(),
+        evidence: cards,
         events: run.events.map((p) => clone(log[p] as FactoryEvent)),
       };
+      if (!run.verifyOnly) {
+        const item = workItems.get(run.workItemId);
+        if (item) detail.workItem = clone(item);
+        detail.artifacts = clone([...run.produced.values()]);
+        detail.approvals = clone(
+          [...run.approvals.values()]
+            .map((approval) => approvalView(approval, viewer))
+            .sort((a, b) => Number(a.status === "open") - Number(b.status === "open")),
+        );
+        const question = questionOf(run);
+        if (question) detail.question = clone(question);
+        if (run.estimate) detail.estimate = clone(run.estimate);
+      }
+      return detail;
     },
-    inbox(): InboxItem[] {
-      const items = [...runs.values()].flatMap(inboxFor);
-      return items.sort((a, b) => a.since.localeCompare(b.since) || a.id.localeCompare(b.id));
+    listWorkItems(): WorkItemsResponse {
+      const byItem = new Map<string, string[]>();
+      for (const run of [...runs.values()].sort(newestFirst)) {
+        const ids = byItem.get(run.workItemId) ?? [];
+        if (!byItem.has(run.workItemId)) byItem.set(run.workItemId, ids);
+        ids.push(run.summary.id);
+      }
+      return [...workItems.values()]
+        .reverse()
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+        .map((workItem) => ({ workItem: clone(workItem), runIds: byItem.get(workItem.id) ?? [] }));
+    },
+    referencesBlob: (hash: string) => blobReferences.has(hash) && !tombstones.has(hash),
+    inbox(viewer = options.owner): InboxItem[] {
+      const items = [...runs.values()].flatMap((run) => inboxFor(run, viewer));
+      return clone(
+        items.sort((a, b) => a.since.localeCompare(b.since) || a.id.localeCompare(b.id)),
+      );
     },
   };
 }

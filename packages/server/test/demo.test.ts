@@ -217,7 +217,7 @@ const ALLOWED = new Set([
 ]);
 
 describe("demo runs follow the verify-only lifecycle", () => {
-  const events = all();
+  const events = all().filter((e) => e.stream !== "run:r_demoagent");
   const runs = new Map<string, FactoryEvent[]>();
   for (const e of events) {
     const runId = (e.payload as { runId?: string }).runId;
@@ -301,7 +301,7 @@ describe("demo runs follow the verify-only lifecycle", () => {
   });
 
   it("gives the ledger every outcome but abandoned, several task kinds, and pending open runs", () => {
-    const entries = projectLedger(demoEvents());
+    const entries = projectLedger(demoEvents()).filter((entry) => entry.runId !== "r_demoagent");
     const outcomes = new Set(entries.map((e) => e.outcome.value));
     expect(outcomes).toEqual(
       new Set(["accepted_untouched", "accepted_after_edits", "rejected", "reverted", "pending"]),
