@@ -8,7 +8,7 @@ import { GateSummary, RiskBadge, RunStateBadge, StageRail } from "@/components/b
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
-import { type DataColumn, type DataRow, DataTable, type TagTone } from "@/components/ui/data-table";
+import { type DataRow, DataTable, type TagTone } from "@/components/ui/data-table";
 import { EmptyState } from "@/components/ui/empty-state";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -20,6 +20,7 @@ import { checkBulkApprove } from "@/model/bulk";
 import { BOARD_COLUMNS, boardColumnOf, RUN_STATE_LABEL, semanticOfRun } from "@/model/states";
 import type { RunSummary, SemanticState } from "@/model/types";
 import { usePrefs } from "@/theme/prefs";
+import { RUNS_COLUMNS } from "./runs-columns.ts";
 
 const STATE_TAG: Record<SemanticState, TagTone> = {
   pass: "green",
@@ -88,76 +89,67 @@ export function RunsScreen() {
 
 function Board({ runs, now }: { runs: RunSummary[]; now: number }) {
   return (
-    <div className="sf-board">
-      {BOARD_COLUMNS.map((col) => {
-        const items = runs.filter((r) => boardColumnOf(r.state) === col.id);
-        return (
-          <section key={col.id} className="sf-board__col" aria-labelledby={`col-${col.id}`}>
-            <h2 id={`col-${col.id}`} className="sf-h">
-              {col.label} · {items.length}
-            </h2>
-            <ul className="sf-board__list">
-              {items.map((r) => (
-                <li key={r.id}>
-                  <Card interactive>
-                    <CardHeader
-                      titleAs="h3"
-                      title={
-                        <Link to="/runs/$runId" params={{ runId: r.id }}>
-                          {r.title}
-                        </Link>
-                      }
-                      description={
-                        <code>
-                          {r.template.name} v{r.template.version}
-                        </code>
-                      }
-                    />
-                    <CardContent>
-                      <div className="sf-board__meta">
-                        <RunStateBadge state={r.state} />
-                        <RiskBadge risk={r.risk} />
-                        {r.verifyOnly && <Badge tone="info">verify-only</Badge>}
-                        {r.forgeStatus && (
-                          <span className="sf-muted" data-forge-status>
-                            {r.forgeStatus}
-                          </span>
-                        )}
-                        {r.blocked && (
-                          <code className="sf-s" data-s="blocked">
-                            {r.blocked.reason}
+    <div className="sf-board-frame">
+      <div className="sf-board">
+        {BOARD_COLUMNS.map((col) => {
+          const items = runs.filter((r) => boardColumnOf(r.state) === col.id);
+          return (
+            <section key={col.id} className="sf-board__col" aria-labelledby={`col-${col.id}`}>
+              <h2 id={`col-${col.id}`} className="sf-h">
+                {col.label} · {items.length}
+              </h2>
+              <ul className="sf-board__list">
+                {items.map((r) => (
+                  <li key={r.id}>
+                    <Card interactive>
+                      <CardHeader
+                        titleAs="h3"
+                        title={
+                          <Link to="/runs/$runId" params={{ runId: r.id }}>
+                            {r.title}
+                          </Link>
+                        }
+                        description={
+                          <code>
+                            {r.template.name} v{r.template.version}
                           </code>
-                        )}
-                      </div>
-                      <StageRail stages={r.stages} />
-                      <div className="sf-board__meta sf-muted">
-                        <GateSummary gates={r.gates} />
-                        <span className="sf-mono">{money(r.costUsd)}</span>
-                        <span>{relative(r.updatedAt, now)}</span>
-                      </div>
-                    </CardContent>
-                  </Card>
-                </li>
-              ))}
-              {items.length === 0 && <li className="sf-muted sf-board__empty">None</li>}
-            </ul>
-          </section>
-        );
-      })}
+                        }
+                      />
+                      <CardContent>
+                        <div className="sf-board__meta">
+                          <RunStateBadge state={r.state} />
+                          <RiskBadge risk={r.risk} />
+                          {r.verifyOnly && <Badge tone="info">verify-only</Badge>}
+                          {r.forgeStatus && (
+                            <span className="sf-muted" data-forge-status>
+                              {r.forgeStatus}
+                            </span>
+                          )}
+                          {r.blocked && (
+                            <code className="sf-s" data-s="blocked">
+                              {r.blocked.reason}
+                            </code>
+                          )}
+                        </div>
+                        <StageRail stages={r.stages} />
+                        <div className="sf-board__meta sf-muted">
+                          <GateSummary gates={r.gates} />
+                          <span className="sf-mono">{money(r.costUsd)}</span>
+                          <span>{relative(r.updatedAt, now)}</span>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  </li>
+                ))}
+                {items.length === 0 && <li className="sf-muted sf-board__empty">None</li>}
+              </ul>
+            </section>
+          );
+        })}
+      </div>
     </div>
   );
 }
-
-const COLUMNS: DataColumn[] = [
-  { key: "title", label: "Run", type: "title", width: "30%" },
-  { key: "template", label: "Template", type: "tag", width: "15%" },
-  { key: "state", label: "State", type: "tag", width: "14%" },
-  { key: "risk", label: "Risk", type: "tag", width: "9%" },
-  { key: "gates", label: "Gates", type: "text", width: "8%" },
-  { key: "cost", label: "Cost", type: "number", format: (n) => money(n), width: "8%" },
-  { key: "agent", label: "Agent", type: "text", width: "7%" },
-  { key: "updated", label: "Updated", type: "text", width: "9%" },
-];
 
 function Table({ runs, now }: { runs: RunSummary[]; now: number }) {
   const [selected, setSelected] = useState<string[]>([]);
@@ -268,7 +260,7 @@ function Table({ runs, now }: { runs: RunSummary[]; now: number }) {
       <DataTable
         key={version}
         title="Runs"
-        columns={COLUMNS}
+        columns={RUNS_COLUMNS}
         rows={rows}
         tagTones={tagTones}
         editable={false}

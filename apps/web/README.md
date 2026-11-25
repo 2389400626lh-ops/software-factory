@@ -360,4 +360,13 @@ No vendored file needed a change. Things a Phase 1 author should know:
   baseline", with the exact speedup in the note.
 - `Button` animates its label when it mounts; headless screenshots with short virtual time can catch
   it mid-fade.
+- Many items enter with motion that starts from nothing (a button label at opacity 0, chart bars at
+  zero height, a stat's number rolling up from 0). A page rendered while hidden (a background tab,
+  an off-screen window, the WebKit check's snapshots) draws no frames, so that motion never runs:
+  buttons looked empty and Insights showed no bars and "$0.00". `src/lib/still.ts` treats motion
+  as reduced until the page is first shown (`<html data-still>` in `app.css`, and `matchMedia`
+  answers the reduced-motion query), which every item already honours.
+- `DataTable`'s `title` column draws a logo slot in front of each name, an empty square when a row
+  has no `logo`; the Runs table uses a `text` column instead. Its header cells spend ~50px before
+  the label, so narrow columns get pixel widths (`src/screens/runs-columns.ts`).
 - Headless Chrome on macOS won't lay out narrower than 500px; use device emulation to check phones.

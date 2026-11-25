@@ -5,6 +5,7 @@ import { createFixtureClient } from "@/data/fixture-client";
 import { FactoryProvider } from "@/data/react";
 import { selectClient } from "@/data/select";
 import type { EventSourceFactory } from "@/data/sse";
+import { holdStillWhileHidden } from "@/lib/still";
 import { applyTheme, initialTheme, PrefsProvider } from "@/theme/prefs";
 import { router } from "./router.tsx";
 import "./styles/tokens.css";
@@ -12,6 +13,8 @@ import "./styles/app.css";
 
 // Set the theme before the first paint so nothing flashes
 applyTheme(initialTheme());
+// A page rendered while hidden draws no frames, so entrance motion would leave it half drawn
+holdStillWhileHidden(document, window);
 
 const root = document.getElementById("root");
 if (!root) throw new Error("missing #root");

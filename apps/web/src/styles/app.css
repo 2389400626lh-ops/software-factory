@@ -919,19 +919,55 @@ h3 {
 
 /* ---------- Runs ---------- */
 
+/*
+ * The board has more columns than fit, so it scrolls sideways. It shows as many whole columns as
+ * fit its width (each at least 220px; the thresholds below are n × 220px + (n − 1) × 12px), so
+ * the edge never cuts a column in half, and the scroll snaps to columns. A 1280px window shows 4.
+ */
+.sf-board-frame {
+  container-type: inline-size;
+}
 .sf-board {
+  --sf-board-cols: 1;
   display: grid;
   grid-auto-flow: column;
-  grid-auto-columns: minmax(250px, 1fr);
+  grid-auto-columns: calc((100% - (var(--sf-board-cols) - 1) * 12px) / var(--sf-board-cols));
   gap: 12px;
   overflow-x: auto;
+  scroll-snap-type: x mandatory;
   padding-bottom: 8px;
   align-items: start;
+}
+@container (min-width: 452px) {
+  .sf-board {
+    --sf-board-cols: 2;
+  }
+}
+@container (min-width: 684px) {
+  .sf-board {
+    --sf-board-cols: 3;
+  }
+}
+@container (min-width: 916px) {
+  .sf-board {
+    --sf-board-cols: 4;
+  }
+}
+@container (min-width: 1148px) {
+  .sf-board {
+    --sf-board-cols: 5;
+  }
+}
+@container (min-width: 1380px) {
+  .sf-board {
+    --sf-board-cols: 6;
+  }
 }
 .sf-board__col {
   display: grid;
   gap: 8px;
   min-width: 0;
+  scroll-snap-align: start;
 }
 .sf-board__col > h2 {
   padding: 0 4px;
@@ -1502,4 +1538,21 @@ h3 {
 }
 .sf-wf__stages td:last-child code {
   white-space: nowrap;
+}
+
+/*
+ * A page rendered while hidden shows where every animation ends (src/lib/still.ts). Last in the
+ * file, and !important, because it must win over the affectUI items' own animation rules.
+ */
+:root[data-still] *,
+:root[data-still] *::before,
+:root[data-still] *::after {
+  /* biome-ignore lint/complexity/noImportantStyles: must override every component's animation */
+  animation-duration: 0s !important;
+  /* biome-ignore lint/complexity/noImportantStyles: as above */
+  animation-delay: 0s !important;
+  /* biome-ignore lint/complexity/noImportantStyles: as above */
+  transition-duration: 0s !important;
+  /* biome-ignore lint/complexity/noImportantStyles: as above */
+  transition-delay: 0s !important;
 }
