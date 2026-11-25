@@ -1,12 +1,34 @@
 import type { Sandbox } from "@agentrail/sandbox";
 import type { ProcessRunner, ProcessSignal } from "./process.ts";
 
-export function sandboxProcessRunner(sandbox: Sandbox): ProcessRunner {
+export interface SandboxRunnerOptions {
+  /**
+   * The workspace root's absolute path inside the sandbox. With it, a spawn
+   * may give an absolute `cwd` under the root, which is passed to the sandbox
+   * as the workspace-relative path it requires. Harnesses that key state by
+   * their absolute working directory (Claude Code's `projects/<cwd>/`) need
+   * the absolute form in `SessionSpec.cwd`.
+   */
+  readonly root?: string;
+}
+
+export function sandboxProcessRunner(
+  sandbox: Sandbox,
+  options: SandboxRunnerOptions = {},
+): ProcessRunner {
+  const toWorkspace = (cwd: string): string => {
+    const root = options.root?.replace(/\/+$/, "");
+    if (!root || !cwd.startsWith("/")) return cwd;
+    if (cwd === root) return ".";
+    if (cwd.startsWith(`${root}/`)) return cwd.slice(root.length + 1);
+    // Outside the workspace: the sandbox refuses it with its own error.
+    return cwd;
+  };
   return {
     async spawn(spec) {
       try {
         const process = await sandbox.exec([spec.command, ...spec.args], {
-          cwd: spec.cwd,
+          cwd: toWorkspace(spec.cwd),
           env: spec.env,
           envMode: "replace",
           ...(spec.stdin !== undefined ? { stdin: spec.stdin } : {}),

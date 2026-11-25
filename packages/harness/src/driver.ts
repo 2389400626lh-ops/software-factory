@@ -155,6 +155,13 @@ export interface ResumeBundle {
   readonly stateFiles: readonly string[];
   readonly usage: Usage;
   readonly cost: Cost;
+  /**
+   * Where the sandbox layer archived the state files' contents after export,
+   * so a fresh box can restore them before resume: a content hash in the
+   * factory's blob store. Absent when nothing was archived. Drivers never set
+   * or read it.
+   */
+  readonly stateArchive?: { readonly hash: string; readonly mediaType: string };
 }
 
 export interface SessionUsage {

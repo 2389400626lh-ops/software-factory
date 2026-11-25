@@ -6,11 +6,15 @@
  * `bun fake-harness.ts <agent args>`. It checks the arguments the way the real
  * CLI would need them (stream-json output, the resume id on follow-up turns),
  * reads the prompt from stdin, picks the scenario turn whose prompt matches,
- * and writes that turn's lines to stdout.
+ * runs the turn's `run` script if it has one (the agent's side effects: files
+ * it writes, git commands it runs), and writes that turn's lines to stdout.
  *
  * Knobs, all through env:
  * - `FAKE_HARNESS_SCENARIO`   scenario name, e.g. `claude/simple` (required)
  * - `FAKE_HARNESS_MANIFEST`   manifest path (default: the package's fixtures)
+ * - `FAKE_HARNESS_PROMPT_MATCH` `exact` (default): a turn's prompt equals the
+ *   prompt sent; `contains`: the first turn whose prompt occurs in the prompt
+ *   sent, for callers that build long prompts around a marker
  * - `FAKE_HARNESS_DELAY_MS`   pause between lines
  * - `FAKE_HARNESS_CHUNK_BYTES` write in pieces of this many bytes, splitting lines
  * - `FAKE_HARNESS_MALFORMED_AT` comma-separated line indexes to put a garbage line before
@@ -24,9 +28,15 @@
  * - `FAKE_HARNESS_RECORD`     append `{ args, prompt, env }` as one JSON line to this file
  * - `FAKE_HARNESS_RECORD_ENV` comma-separated env names whose values to record
  *
- * Exit codes of its own: 64 bad usage, 65 wrong resume id, 66 unknown prompt.
+ * A manifest turn may carry `run`: a `sh -c` script run in the working
+ * directory, with the harness's env, before any line is written. Its output
+ * goes to stderr, so stdout stays the recorded stream.
+ *
+ * Exit codes of its own: 64 bad usage, 65 wrong resume id, 66 unknown prompt,
+ * 67 the turn's `run` script failed.
  */
 
+import { spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,6 +44,7 @@ import { fileURLToPath } from "node:url";
 interface ManifestTurn {
   readonly prompt: string;
   readonly stdout: string;
+  readonly run?: string;
 }
 interface ManifestScenario {
   readonly name: string;
@@ -121,8 +132,14 @@ if (scenario.harness === "claude-code") {
 }
 
 const prompt = await readStdin();
-const turnIndex = scenario.turns.findIndex(
-  (t) => t.prompt === prompt || t.prompt === prompt.trim(),
+const matchMode = env.FAKE_HARNESS_PROMPT_MATCH ?? "exact";
+if (matchMode !== "exact" && matchMode !== "contains") {
+  fail(64, "FAKE_HARNESS_PROMPT_MATCH must be exact or contains");
+}
+const turnIndex = scenario.turns.findIndex((t) =>
+  matchMode === "contains"
+    ? prompt.includes(t.prompt)
+    : t.prompt === prompt || t.prompt === prompt.trim(),
 );
 if (turnIndex === -1)
   fail(66, `no turn in ${scenario.name} for prompt ${JSON.stringify(prompt.slice(0, 80))}`);
@@ -145,6 +162,12 @@ if (env.FAKE_HARNESS_RECORD) {
 }
 
 const turn = scenario.turns[turnIndex] as ManifestTurn;
+if (turn.run !== undefined) {
+  const script = spawnSync("sh", ["-c", turn.run], { stdio: "pipe", env: process.env });
+  if (script.stdout?.length) process.stderr.write(script.stdout);
+  if (script.stderr?.length) process.stderr.write(script.stderr);
+  if (script.status !== 0) fail(67, `the run script of turn ${turnIndex + 1} failed`);
+}
 const lines = readFileSync(resolve(dirname(manifestPath), turn.stdout), "utf8")
   .split("\n")
   .filter((line) => line.length > 0);
