@@ -1,6 +1,5 @@
 /**
  * P1-R2b review proofs for @agentrail/effectors (docs/reviews/p1-r2b-codex-gemini-code.md).
- * Each test is skipped. Remove `.skip` to see it fail on the commented assertion.
  *
  * The forge here is a small model of GitHub's rules, not a list of expected calls, so a fix may
  * make different requests. Two rules matter: GitHub refuses to merge a draft pull request, and it
@@ -52,6 +51,7 @@ function forge(options: { mergeRefusal?: string } = {}) {
         state: pull.merged ? "closed" : "open",
         draft: pull.draft,
         body: pull.body,
+        base: { ref: "main" },
         user: { login: "factory[bot]" },
         head: { sha: headSha, ref, label: `example:${ref}`, repo: { full_name: slug } },
       };
@@ -79,6 +79,7 @@ function forge(options: { mergeRefusal?: string } = {}) {
           url,
           headRefOid: headSha,
           baseRefName: "main",
+          baseRefOid: change.git.baseSha,
           isDraft: pull.draft,
           merged: pull.merged,
           mergeCommit: pull.merged ? { oid: mergeSha } : null,
@@ -122,23 +123,20 @@ function forge(options: { mergeRefusal?: string } = {}) {
 }
 
 describe("P1-R2b effectors", () => {
-  it.skip("EFF-01: the pull request the factory opens can be merged after its approval", async () => {
+  it("EFF-01: the pull request the factory opens can be merged after its approval", async () => {
     const apply = forge();
-    // The built-in template's effect stages, in order: `open_pr`, then (after `review`) `merge`
-    // (packages/workflow/templates/dev.issue-to-pr.yaml). Nothing calls `github.mark_ready`.
+    // A workflow can call merge directly after approval, without a separate ready stage.
     const opened = await apply("github.open_pull_request", "open_pr", { params: { draft: true } });
     expect(opened.ok).toBe(true);
     const merged = await apply("github.merge_pull_request", "merge", { approval });
-    // Got { ok: false, error: { code: "not_mergeable", message: "Pull Request is still a draft" },
-    // retryable: false }: the pull request is still the draft `open_pr` made.
     expect(merged).toMatchObject({ ok: true, result: { status: "merged", mergeSha } });
   });
 
-  it.skip("EFF-02: a merge GitHub refuses because the base branch just moved is retried", async () => {
+  it("EFF-02: a merge GitHub refuses because the base branch just moved is retried", async () => {
     const apply = forge({
       mergeRefusal: "Base branch was modified. Review and try the merge again.",
     });
-    await apply("github.open_pull_request", "open_pr", { params: { draft: false } });
+    await apply("github.open_pull_request", "open_pr");
     await apply("github.mark_ready", "ready");
     const first = await apply("github.merge_pull_request", "merge", { approval });
     // Got retryable: false. GitHub answers 405 with this message when another merge landed on the

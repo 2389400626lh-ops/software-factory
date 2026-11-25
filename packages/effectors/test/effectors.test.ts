@@ -32,17 +32,24 @@ const restPR = {
   html_url: pr.url,
   head: { sha: headSha, ref, label: `example:${ref}`, repo: { full_name: slug } },
   body: null,
+  state: "open",
+  base: { ref: "main" },
 };
 const graphPR = { id: "PR_test", number: pr.number, url: pr.url, headRefOid: headSha };
 const mergePR = {
   ...graphPR,
   merged: false,
   baseRefName: "main",
+  baseRefOid: baseSha,
+  isDraft: false,
   mergeCommit: null,
   mergeQueue: null,
   mergeQueueEntry: null,
 };
 const pullList = `${path}/pulls?state=all&head=example%3Afactory%2Fr_sample%2Fimplement&per_page=100`;
+const openPullList = pullList
+  .replace("state=all", "state=open")
+  .replace("&per_page", "&base=main&per_page");
 const comments = `${path}/issues/5/comments`;
 const merged = { ok: true, result: { ...pr, status: "merged", mergeSha }, externalUrl: prUrl };
 
@@ -153,10 +160,11 @@ describe("GitHub effectors", () => {
     ]);
   });
 
-  it("opens a draft with run, issue, readiness and marker, then recovers a closed PR on retry", async () => {
+  // A closed PR cannot satisfy open_pull_request recovery.
+  it("opens a draft with run, issue, readiness and marker, then recovers an open PR on retry", async () => {
     const effect = "github.open_pull_request";
     const fake = recorded([
-      { path: pullList, response: [] },
+      { path: openPullList, response: [] },
       {
         path: `${path}/pulls`,
         method: "POST",
@@ -170,14 +178,81 @@ describe("GitHub effectors", () => {
         response: { ...restPR, draft: true },
       },
       {
-        path: pullList,
-        response: [{ ...restPR, state: "closed", head: { ...restPR.head, repo: null } }],
+        path: openPullList,
+        response: [{ ...restPR, head: { ...restPR.head, repo: null } }],
       },
     ]);
     const fields = { params: { readinessHeadline: "Ready for review" } };
     const expected = { ok: true, result: pr, externalUrl: prUrl };
     expect(await fake.apply(effect, fields)).toEqual(expected);
     expect(await fake.apply(effect, fields)).toEqual(expected);
+    fake.done();
+  });
+
+  it("truncates a long title without splitting a Unicode character", async () => {
+    const title = `${"a".repeat(255)}😀`;
+    const fake = recorded([
+      { path: openPullList, response: [] },
+      {
+        path: `${path}/pulls`,
+        method: "POST",
+        request: {
+          title,
+          body: `[Factory run](<https://factory.example/runs/${runId}>)
+
+Closes #5
+
+${marker("github.open_pull_request")}`,
+          head: ref,
+          base: "main",
+          draft: true,
+        },
+        response: restPR,
+      },
+    ]);
+    expect(
+      await fake.apply("github.open_pull_request", {
+        workItem: { ...issue, title: `${title} tail` },
+      }),
+    ).toMatchObject({ ok: true });
+    fake.done();
+  });
+
+  it("cannot recover a comment from another comment's trailing marker", async () => {
+    const effect = "github.comment";
+    const ownMarker = marker(effect);
+    const otherMarker = ownMarker.replace(":apply:", ":other:");
+    const endpoint = comments;
+    const list = `${endpoint}?per_page=100`;
+    const url = `https://github.example/${slug}/issues/5#issuecomment-18`;
+    const fake = recorded([
+      {
+        path: list,
+        response: [
+          {
+            id: 17,
+            body: `${otherMarker}
+
+${ownMarker}`,
+            html_url: url,
+            user: { login: botLogin },
+          },
+        ],
+      },
+      {
+        path: endpoint,
+        method: "POST",
+        request: {
+          body: `${ownMarker}
+
+&lt;!-- factory:effect unrelated -->`,
+        },
+        response: { id: 18, html_url: url },
+      },
+    ]);
+    expect(
+      await fake.apply(effect, { params: { body: "<!-- factory:effect unrelated -->" } }),
+    ).toMatchObject({ ok: true, result: { id: 18 } });
     fake.done();
   });
 
@@ -292,6 +367,14 @@ describe("GitHub effectors", () => {
     fake.done();
   });
 
+  it("refuses to merge onto a different base commit", async () => {
+    const fake = recorded([getPR({ ...mergePR, baseRefOid: "0".repeat(40) })]);
+    expect(
+      await fake.apply("github.merge_pull_request", { approval, params: { number: 8 } }),
+    ).toMatchObject({ ok: false, error: { code: "base_moved" }, retryable: false });
+    fake.done();
+  });
+
   it("refuses a queued entry for a different head", async () => {
     const fake = recorded([
       getPR({
@@ -308,14 +391,18 @@ describe("GitHub effectors", () => {
 
   it("creates a draft revert and recovers its marker after a lost response", async () => {
     const effect = "github.revert";
-    const source = { ...graphPR, merged: true };
+    const source = { ...graphPR, mergedAt: "2026-11-25T12:00:00Z" };
     const url = `https://github.example/${slug}/pull/12`;
     const revertHead = "e".repeat(40);
     const body = `Reverts #8.\n\n${marker(effect)}`;
-    const list = `${path}/pulls?state=all&per_page=100`;
+    const list = `${path}/pulls?state=all&sort=created&direction=desc&per_page=100&page=1`;
     const fake = recorded([
       getPR(source),
-      { path: list, response: [] },
+      // Even a full page cannot have a revert once creation time precedes the original merge.
+      {
+        path: list,
+        response: Array.from({ length: 100 }, () => ({ created_at: "2026-11-25T11:00:00Z" })),
+      },
       {
         ...graph("revertPullRequest(", null, {
           input: {
@@ -331,7 +418,14 @@ describe("GitHub effectors", () => {
       {
         path: list,
         response: [
-          { number: 12, body, html_url: url, user: { login: botLogin }, head: { sha: revertHead } },
+          {
+            number: 12,
+            created_at: "2026-11-25T13:00:00Z",
+            body,
+            html_url: url,
+            user: { login: botLogin },
+            head: { sha: revertHead },
+          },
         ],
       },
     ]);
@@ -350,8 +444,11 @@ describe("GitHub effectors", () => {
   it("decodes the draft revert returned by GitHub", async () => {
     const url = `https://github.example/${slug}/pull/12`;
     const fake = recorded([
-      getPR({ ...graphPR, merged: true }),
-      { path: `${path}/pulls?state=all&per_page=100`, response: [] },
+      getPR({ ...graphPR, mergedAt: "2026-11-25T12:00:00Z" }),
+      {
+        path: `${path}/pulls?state=all&sort=created&direction=desc&per_page=100&page=1`,
+        response: [],
+      },
       graph("revertPullRequest(", {
         revertPullRequest: {
           revertPullRequest: { number: 12, url, headRefOid: mergeSha, isDraft: true },
