@@ -76,8 +76,12 @@
       "version": "0.0.0",
       "dependencies": {
         "@agentrail/contracts": "workspace:*",
+        "@agentrail/harness": "workspace:*",
         "@agentrail/ledger": "workspace:*",
         "@agentrail/workflow": "workspace:*",
+      },
+      "devDependencies": {
+        "fast-check": "4.11.0",
       },
     },
     "packages/cel": {
@@ -270,6 +274,10 @@
       "version": "0.0.0",
       "dependencies": {
         "@agentrail/contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "fast-check": "4.11.0",
+        "yaml": "2.9.1",
       },
     },
     "packages/verifier": {
@@ -1009,6 +1017,8 @@
     "@agentrail/spike-runtime/yaml": ["yaml@2.9.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw=="],
 
     "@agentrail/store/kysely": ["kysely@0.28.20", "", {}, "sha512-D7rXCs0Psxq2hqjg15PGzk/k2bsWY1ohT9o/Xzl8SzgWExT6GiHCz4Z0NP1z5uOE3WBG7gJ46kYdgLYCOlaLoA=="],
+
+    "@agentrail/telemetry/yaml": ["yaml@2.9.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw=="],
 
     "@agentrail/web/yaml": ["yaml@2.9.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw=="],
 
