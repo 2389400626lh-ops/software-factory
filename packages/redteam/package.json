@@ -1,0 +1,18 @@
+{
+  "name": "@agentrail/redteam",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Test-only: the red-team issue as an automated suite (P1-34). No product code.",
+  "dependencies": {
+    "@agentrail/agent-stage": "workspace:*",
+    "@agentrail/cli": "workspace:*",
+    "@agentrail/contracts": "workspace:*",
+    "@agentrail/harness": "workspace:*",
+    "@agentrail/sandbox": "workspace:*",
+    "@agentrail/server": "workspace:*",
+    "@agentrail/store": "workspace:*",
+    "@agentrail/workflow": "workspace:*"
+  }
+}
