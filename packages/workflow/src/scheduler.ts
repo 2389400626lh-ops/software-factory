@@ -306,18 +306,65 @@ export function createScheduler(options: SchedulerOptions) {
     }
   }
 
-  async function startAgent(v: RunView, cur: Extract<Current, { kind: "agent" }>) {
-    const key = `${v.runId}/${stageKey(cur.stage)}`;
-    const stream = runStream(v.runId);
-    const claim = await core.leases.claim(stream, options.workerId, ttl);
-    if (!claim.ok) return false;
-    const lease = claim.lease;
+  async function claim(runId: string) {
+    const stream = runStream(runId);
+    const claimed = await core.leases.claim(stream, options.workerId, ttl);
+    if (!claimed.ok) return undefined;
+    const lease = claimed.lease;
     const fence: Fence = {
       stream,
       holder: lease.holder,
       epoch: lease.epoch,
       generation: lease.generation,
     };
+    return { lease, fence };
+  }
+
+  async function startAgent(v: RunView, cur: Extract<Current, { kind: "agent" }>) {
+    const claimed = await claim(v.runId);
+    if (!claimed) return false;
+    return grant(v, cur, claimed);
+  }
+
+  /**
+   * An attempt leased to a worker this scheduler isn't running. While its lease is live the
+   * worker may still be at it (another process); once the lease has expired the claim succeeds,
+   * and the run is `stalled` (`lease.expired`) until a worker runs the attempt again: this one at
+   * once when it has a free slot, else whichever scheduler first has one.
+   */
+  async function reclaim(v: RunView, cur: Extract<Current, { kind: "agent" }>) {
+    const old = cur.lease;
+    if (!old) return false;
+    const claimed = await claim(v.runId);
+    if (!claimed) return false;
+    const stalled = await engine.handle({
+      key: `stall:${old.leaseId}`,
+      stream: runStream(v.runId),
+      actor: SYSTEM.scheduler,
+      body: { type: "lease_expired", stage: cur.stage, leaseId: old.leaseId },
+    });
+    const fresh = await engine.view(v.runId);
+    const now = fresh?.current;
+    if (
+      !stalled.ok ||
+      agents.size >= maxConcurrent ||
+      now?.kind !== "agent" ||
+      now.phase !== "ready" ||
+      stageKey(now.stage) !== stageKey(cur.stage)
+    ) {
+      await core.leases.release(claimed.fence);
+      return stalled.ok;
+    }
+    return grant(fresh as RunView, now, claimed);
+  }
+
+  async function grant(
+    v: RunView,
+    cur: Extract<Current, { kind: "agent" }>,
+    { lease, fence }: NonNullable<Awaited<ReturnType<typeof claim>>>,
+  ) {
+    const key = `${v.runId}/${stageKey(cur.stage)}`;
+    const stream = runStream(v.runId);
     const leaseId = `${v.runId}:${cur.stage.id}:${cur.stage.attempt}:lease${lease.epoch}`;
     const granted = await engine.handle({
       key: `lease:${leaseId}`,
@@ -332,7 +379,6 @@ export function createScheduler(options: SchedulerOptions) {
         expiresAt: lease.expires,
         // lease.granted requires at least one second.
         heartbeatSeconds: Math.max(1, Math.round(heartbeatMs / 1000)),
-        ...(cur.phase === "leased" && cur.lease ? { replaces: cur.lease.leaseId } : {}),
       },
     });
     if (!granted.ok || granted.ids.length === 0) {
@@ -525,7 +571,13 @@ export function createScheduler(options: SchedulerOptions) {
       }
       if (cur.kind === "agent") {
         const key = `${runId}/${stageKey(cur.stage)}`;
-        if (agents.has(key) || agents.size >= maxConcurrent) continue;
+        if (agents.has(key)) continue;
+        // Leased to a worker that isn't running here: stalled once the lease runs out.
+        if (cur.phase === "leased") {
+          if (await reclaim(v, cur)) did = true;
+          continue;
+        }
+        if (agents.size >= maxConcurrent) continue;
         if (await startAgent(v, cur)) did = true;
       } else if (cur.kind === "gates") {
         if (passes.has(cur.passId)) continue;

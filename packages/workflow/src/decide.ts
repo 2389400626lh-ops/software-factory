@@ -139,6 +139,11 @@ export type RunCommand =
       replaces?: string;
     }
   | { type: "lease_released"; stage: StageInstance; leaseId: string }
+  /**
+   * A scheduler found the attempt's lease expired (its worker stopped renewing it) and holds the
+   * stream now. The run is `stalled` until a worker runs the attempt again.
+   */
+  | { type: "lease_expired"; stage: StageInstance; leaseId: string }
   | {
       type: "agent_outcome";
       stage: StageInstance;
@@ -1903,6 +1908,34 @@ export function decideRun(
           epoch: body.epoch,
           expiresAt: iso(body.expiresAt),
           heartbeatSeconds: body.heartbeatSeconds,
+        });
+        if (m.s.status === "stalled")
+          status(m, "running", {
+            reason: "lease_reclaimed",
+            detail: `${body.worker} picked up ${body.stage.id} again.`,
+            stage: body.stage,
+          });
+        break;
+      }
+      case "lease_expired": {
+        const cur = m.s?.current;
+        if (
+          cur?.kind !== "agent" ||
+          !sameStage(cur.stage, body.stage) ||
+          cur.lease?.leaseId !== body.leaseId ||
+          TERMINAL.has(m.s.status)
+        )
+          break;
+        emit(m, "lease.expired", {
+          leaseId: cur.lease.leaseId,
+          runId: m.s.runId,
+          epoch: cur.lease.epoch,
+        });
+        // The worker is gone: infrastructure, so the factory's owner owns the wait.
+        wait(m, "stalled", m.deps.identity.owner, {
+          reason: "lease_expired",
+          detail: `The worker running ${body.stage.id} (${cur.lease.worker}) stopped renewing its lease; the attempt runs again when a worker is free.`,
+          stage: body.stage,
         });
         break;
       }
