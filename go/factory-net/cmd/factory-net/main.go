@@ -1,7 +1,4 @@
-// Command factory-net is the software factory's network sidecar. Phase 0
-// ships one subcommand, `node`: an embedded Tailscale node (tsnet) that
-// joins a tailnet, possibly through a self-hosted Headscale, and serves a
-// local HTTP API on a Unix socket for the TypeScript side.
+// Command factory-net runs the tailnet sidecar and the scoped Git proxy.
 package main
 
 import (
@@ -20,6 +17,7 @@ import (
 	"time"
 
 	"github.com/agentrail-co/software-factory/go/factory-net/internal/api"
+	"github.com/agentrail-co/software-factory/go/factory-net/internal/gitproxy"
 	"github.com/agentrail-co/software-factory/go/factory-net/internal/node"
 )
 
@@ -30,6 +28,7 @@ const usage = `factory-net: the software factory's network sidecar
 
 Usage:
   factory-net node [flags]   join a tailnet and serve the local API
+  factory-net git-proxy [flags]   serve Git and its local control API without a tailnet
   factory-net version        print versions
 
 Run "factory-net node -h" for node flags.
@@ -43,6 +42,8 @@ func main() {
 	switch os.Args[1] {
 	case "node":
 		os.Exit(runNode(os.Args[2:]))
+	case "git-proxy":
+		os.Exit(runGit(os.Args[2:]))
 	case "version", "--version", "-v":
 		fmt.Printf("factory-net %s (tailscale.com %s)\n", version, tailscaleModuleVersion())
 	case "help", "-h", "--help":
@@ -97,6 +98,7 @@ func runNode(args []string) int {
 		expose      = &exposeFlag{tls: api.TLSNone}
 		exposeTLS   = &exposeFlag{tls: api.TLSTailnetCert}
 	)
+	gitConfig := gitFlags(fs)
 	fs.Var(&tags, "tag", "tag to advertise, e.g. tag:worker (repeat or comma-separate)")
 	fs.Var(expose, "expose", "PORT=TARGET: serve a local HTTP server on a tailnet port, plain HTTP inside WireGuard (repeatable)")
 	fs.Var(exposeTLS, "expose-https", "PORT=TARGET: like --expose, with a control-plane-issued certificate (Tailscale SaaS only)")
@@ -155,7 +157,15 @@ func runNode(args []string) int {
 		return 1
 	}
 
+	git, err := gitproxy.Start(*gitConfig)
+	if err != nil {
+		log.Error("start git proxy", "err", err)
+		n.Close()
+		return 1
+	}
+	defer git.Close()
 	apiSrv := api.New(api.Config{
+		GitProxy:   git,
 		Tailnet:    n,
 		ControlURL: *controlURL,
 		Build:      api.BuildInfo{Version: version, TailscaleVersion: tailscaleModuleVersion()},

@@ -1,0 +1,186 @@
+package gitproxy
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func discovery(remote string) string { return remote + "/info/refs?service=git-upload-pack" }
+
+func httpStatus(t *testing.T, u string) int {
+	t.Helper()
+	res, err := http.Get(u)
+	if err != nil {
+		t.Fatal("git listener unavailable")
+	}
+	res.Body.Close()
+	return res.StatusCode
+}
+
+func TestSessionScope(t *testing.T) {
+	p := proxy(t, 0)
+	r := request("http://127.0.0.1")
+	for _, ref := range []string{"refs/heads/main", "refs/heads/factory/run-11/stage", "refs/tags/factory/run-1/a", "refs/heads/factory/run-1/", "refs/heads/factory/run-1/../main", "refs/heads/factory/run-1/a\x00b"} {
+		r.PushRefs = []string{branch, ref}
+		if _, err := p.Open(r); err != ErrInvalid {
+			t.Fatal("accepted invalid ref scope")
+		}
+	}
+	r.PushRefs = nil // fetch-only
+	s := open(t, p, r)
+	if again := open(t, p, r); again != s {
+		t.Fatal("retry minted another capability")
+	}
+	r.PushRefs = []string{branch}
+	if _, err := p.Open(r); err != ErrConflict {
+		t.Fatal("retry changed scope")
+	}
+	for _, bad := range []string{"http://example.invalid/owner/project.git", "https://example.invalid/owner/other.git", "https://test-token-user@example.invalid/owner/project.git", "https://example.invalid/owner/project.git?service=other"} {
+		r.Upstream = bad
+		if _, err := p.Open(r); err != ErrInvalid {
+			t.Fatal("accepted invalid upstream")
+		}
+	}
+	// The TCP surface never serves the administrative API.
+	if httpStatus(t, "http://"+p.loopAddr+"/git/sessions") != 404 {
+		t.Fatal("exposed control plane")
+	}
+	if _, err := Start(Config{DockerGateway: "0.0.0.0"}); err == nil {
+		t.Fatal("accepted wildcard gateway")
+	}
+}
+
+func TestRefreshExpiryAndRevocation(t *testing.T) {
+	var value atomic.Value
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		user, token, _ := r.BasicAuth()
+		if user != "x-access-token" || r.URL.RequestURI() != "/owner/project.git/info/refs?service=git-upload-pack" {
+			t.Error("unexpected upstream identity or path")
+		}
+		value.Store(token)
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+		w.Write([]byte("0000"))
+	}))
+	defer up.Close()
+	p := proxy(t, 0)
+	r := request(up.URL)
+	s := open(t, p, r)
+	wrong := s.RemoteURL[:strings.LastIndex(s.RemoteURL, "/")] + "/test-wrong-secret"
+	if httpStatus(t, discovery(wrong)) != 404 || calls.Load() != 0 {
+		t.Fatal("unauthorized session reached forge")
+	}
+	if httpStatus(t, discovery(s.RemoteURL)) != 200 || value.Load() != token {
+		t.Fatal("initial credential missing")
+	}
+	if err := p.Update(s.ID, Credential{"test-token-new", time.Now().Add(time.Minute).UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	if httpStatus(t, discovery(s.RemoteURL)) != 200 || value.Load() != "test-token-new" {
+		t.Fatal("refresh did not take effect")
+	}
+	p.Revoke(s.ID)
+	p.Revoke(s.ID)
+	if httpStatus(t, discovery(s.RemoteURL)) != 404 || p.Update(s.ID, r.Credential) != ErrMissing {
+		t.Fatal("revoked session still active")
+	}
+	r.ExpiresAt = time.Now().Add(500 * time.Millisecond).UnixMilli()
+	s = open(t, p, r)
+	<-time.After(time.Until(time.UnixMilli(r.ExpiresAt)))
+	if httpStatus(t, discovery(s.RemoteURL)) != 404 {
+		t.Fatal("expired session still active")
+	}
+	r.ExpiresAt = time.Now().Add(time.Hour).UnixMilli()
+	r.Credential.ExpiresAt = time.Now().Add(500 * time.Millisecond).UnixMilli()
+	s = open(t, p, r)
+	<-time.After(time.Until(time.UnixMilli(r.Credential.ExpiresAt)))
+	if httpStatus(t, discovery(s.RemoteURL)) != 404 || calls.Load() != 2 {
+		t.Fatal("used expired credential")
+	}
+}
+
+func TestCancelInFlight(t *testing.T) {
+	started, canceled := make(chan struct{}), make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { close(started); <-r.Context().Done(); close(canceled) }))
+	defer up.Close()
+	p := proxy(t, 0)
+	s := open(t, p, request(up.URL))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", discovery(s.RemoteURL), nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		res, err := http.DefaultClient.Do(req)
+		if err == nil {
+			res.Body.Close()
+		}
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("upstream did not start")
+	}
+	p.Revoke(s.ID)
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		t.Fatal("revoke did not cancel upstream")
+	}
+	<-done
+}
+
+func TestRedirectsAndSensitiveResponses(t *testing.T) {
+	var calls atomic.Int32
+	dest := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer dest.Close()
+	r := request("http://127.0.0.1")
+	var mode atomic.Value
+	mode.Store("redirect")
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("X-Test", req.Header.Get("Authorization"))
+		switch mode.Load() {
+		case "redirect":
+			http.Redirect(w, req, dest.URL, 307)
+		case "error":
+			http.Error(w, req.Header.Get("Authorization"), 403)
+		case "reflect":
+			w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+			// Force a credential across two reads in the buffered copier.
+			io.WriteString(w, strings.Repeat("x", 32765)+token)
+		}
+	}))
+	defer up.Close()
+	r.Upstream = up.URL + "/owner/project.git"
+	p := proxy(t, 0)
+	s := open(t, p, r)
+	for _, m := range []string{"redirect", "error", "reflect"} {
+		mode.Store(m)
+		res, err := http.Get(discovery(s.RemoteURL))
+		if err != nil {
+			if m != "reflect" {
+				t.Fatal("unexpected connection error")
+			}
+			continue
+		}
+		body, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.Header.Get("Location") != "" || res.Header.Get("X-Test") != "" || bytes.Contains(body, []byte(token)) || strings.Contains(string(body), "Basic ") || strings.Contains(string(body), s.RemoteURL) {
+			t.Fatal("upstream response disclosed sensitive data")
+		}
+		if m != "reflect" && res.StatusCode != 502 {
+			t.Fatal("expected generic upstream refusal")
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("followed an upstream redirect")
+	}
+}
