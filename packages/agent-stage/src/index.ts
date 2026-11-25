@@ -36,7 +36,14 @@ export {
 } from "./prompt.ts";
 export { STATE_MEDIA_TYPE } from "./resume-state.ts";
 export type { ChosenProvider, EgressInput, SandboxEntry } from "./sandbox-spec.ts";
-export { defaultEgress, egressAllowlist, parseDuration, sandboxTtl } from "./sandbox-spec.ts";
+export {
+  defaultEgress,
+  egressAllowlist,
+  modelBindingName,
+  modelBindings,
+  parseDuration,
+  sandboxTtl,
+} from "./sandbox-spec.ts";
 export type {
   FetchedSkill,
   GitSkillFetcherOptions,

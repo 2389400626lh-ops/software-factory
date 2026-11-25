@@ -27,7 +27,7 @@ import {
   type SessionSpec,
   type TurnResult,
 } from "@agentrail/harness";
-import type { EgressPolicy, Sandbox } from "@agentrail/sandbox";
+import type { EgressPolicy, Sandbox, SandboxSpec } from "@agentrail/sandbox";
 import type {
   AgentStageExecutor,
   AgentStageHooks,
@@ -82,6 +82,7 @@ import {
   defaultEgress,
   type EgressInput,
   egressAllowlist,
+  modelBindings,
   type SandboxEntry,
   sandboxSpec,
   sandboxTtl,
@@ -400,7 +401,16 @@ class Attempt {
       capabilities: provider.entry.provider.capabilities(),
     });
     if (!egress.ok) return this.failed(egress.error);
-    const created = await this.createSandbox(provider.entry, ttlMs, egress.value);
+    const bindings = modelBindings({
+      runId: request.runId,
+      modelProxyUrl,
+      network: egress.value,
+      isolation: provider.isolation,
+      capabilities: provider.entry.provider.capabilities(),
+      providerType: provider.type,
+    });
+    if (!bindings.ok) return this.failed(bindings.error);
+    const created = await this.createSandbox(provider.entry, ttlMs, egress.value, bindings.value);
     if (this.reason) return this.stopped();
     if (!created.ok) return this.failed(created.error);
     const sandbox = created.value;
@@ -578,12 +588,14 @@ class Attempt {
     entry: SandboxEntry,
     ttlMs: number,
     network: EgressPolicy | undefined,
+    secretBindings?: SandboxSpec["secretBindings"],
   ): Promise<Step<Sandbox>> {
     const { request } = this;
     const spec = sandboxSpec({
       runner: request.runner.spec,
       ttlMs,
       network,
+      ...(secretBindings ? { secretBindings } : {}),
       labels: {
         "io.agentrail.run": request.runId,
         "io.agentrail.stage": request.stage.id,

@@ -187,7 +187,8 @@ runSuite("agent stage in a Docker sandbox", () => {
         skills: {
           fetch: async () => ({ ok: false, error: { code: "skill_invalid", message: "none" } }),
         },
-        // The Docker provider has deny-all or allow-all, no allowlist; this test needs no network.
+        // This test needs no network at all (the allowlist path through the egress gateway is
+        // tested in packages/sandbox, ADR-0011).
         egress: () => ({ ok: true, value: { mode: "deny-all" } }),
         idleTimeoutMs: 60_000,
       });
@@ -222,7 +223,7 @@ runSuite("agent stage in a Docker sandbox", () => {
       if (outcome.kind !== "submitted") throw new Error(JSON.stringify(outcome, null, 2));
       expect(JSON.parse(text(blobs, outcome.artifacts[0]?.hash ?? ""))).toEqual(JSON.parse(triage));
       expect(outcome.summary).toBe("fixture simple ok");
-      expect(proxy.opened[0]).toMatchObject({ reach: "docker", pushRefs: [] });
+      expect(proxy.opened[0]).toMatchObject({ reach: "loopback", pushRefs: [] });
       expect(proxy.closed).toEqual(["gs_docker"]);
       expect(inspected).toEqual([
         { name: expect.stringMatching(/^sf-p1-19-agent-/), network: "none", running: true },

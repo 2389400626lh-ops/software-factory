@@ -27,7 +27,12 @@ import {
   sandboxTtl,
 } from "../src/index.ts";
 import { archiveState, restoreState } from "../src/resume-state.ts";
-import { chooseProvider, sandboxSpec } from "../src/sandbox-spec.ts";
+import {
+  chooseProvider,
+  modelBindingName,
+  modelBindings,
+  sandboxSpec,
+} from "../src/sandbox-spec.ts";
 import { createSecretGuard, redactDeep, sessionUrlSecrets } from "../src/secrets.ts";
 import { fetchSkills } from "../src/skills.ts";
 import { baseRequest, git, memoryBlobs } from "./support.ts";
@@ -262,7 +267,7 @@ describe("sandbox spec", () => {
       chooseProvider("p", pool, { isolation: ["container"] }, { local, docker }),
     ).toMatchObject({
       ok: true,
-      value: { type: "docker", reach: "docker" },
+      value: { type: "docker", reach: "loopback" },
     });
     const none = chooseProvider("p", pool, { isolation: ["vm"] }, { local, docker });
     expect(none.ok ? "" : none.error.message).toBe(
@@ -297,6 +302,39 @@ describe("sandbox spec", () => {
       network: { mode: "allowlist", allow: ["127.0.0.1:7400"] },
       image: "ghcr.io/acme/runner:1",
       resources: { cpus: 2, memoryMiB: 4096, gpu: { type: "any", count: 1 }, pids: 256 },
+    });
+  });
+
+  it("binds the run's model key outside the box where the provider can, and refuses where it can't", () => {
+    const caps = createLocalProvider().capabilities();
+    const network = { mode: "allowlist" as const, allow: ["host.docker.internal:7360"] };
+    const base = {
+      runId: "r_1",
+      modelProxyUrl: "http://host.docker.internal:7360/anthropic",
+      network,
+      isolation: "container" as const,
+      providerType: "docker",
+    };
+    expect(
+      modelBindings({
+        ...base,
+        capabilities: { ...caps, egressControl: true, secretInjection: true },
+      }),
+    ).toEqual({
+      ok: true,
+      value: [{ name: modelBindingName("r_1"), host: "host.docker.internal:7360" }],
+    });
+    expect(modelBindingName("r_1")).toBe("model-proxy:r_1");
+    // Restricted egress without a resolver: the box couldn't authenticate, so it isn't started.
+    const refused = modelBindings({ ...base, capabilities: { ...caps, egressControl: true } });
+    expect(refused).toMatchObject({ ok: false, error: { code: "model_key_unavailable" } });
+    // A direct (local) box has no gateway: nothing to bind; open egress: nothing to bind either.
+    expect(
+      modelBindings({ ...base, isolation: "direct", providerType: "local", capabilities: caps }),
+    ).toEqual({ ok: true, value: undefined });
+    expect(modelBindings({ ...base, network: undefined, capabilities: caps })).toEqual({
+      ok: true,
+      value: undefined,
     });
   });
 
