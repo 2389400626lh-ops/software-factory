@@ -2,16 +2,19 @@ import type {
   ApiError,
   HealthResponse,
   InboxResponse,
+  LedgerEntry,
+  LedgerResponse,
   MeResponse,
   RunActionRequest,
   RunActionResponse,
   RunDetailResponse,
   RunsResponse,
 } from "@agentrail/contracts";
-import { API_ROUTES } from "@agentrail/contracts";
+import { API_ROUTES, validate } from "@agentrail/contracts";
+import { projectLedger } from "@agentrail/ledger";
 import { describe, expect, it, vi } from "vitest";
-import { HEAD_HEADER } from "../src/index.ts";
-import { demoApp, demoEvents, ORIGIN, OWNER } from "./helpers.ts";
+import { HEAD_HEADER, isTimestamp } from "../src/index.ts";
+import { demoApp, demoEvents, demoLive, ORIGIN, OWNER } from "./helpers.ts";
 
 const route = (template: string, id: string) => template.replace(":id", id);
 
@@ -45,13 +48,18 @@ describe("GET routes", () => {
     const res = await request(API_ROUTES.runs);
     expect(res.status).toBe(200);
     const runs = await json<RunsResponse>(res);
-    expect(runs.map((r) => r.id)).toEqual([
+    // The five open runs, then four weeks of resolved history, newest first.
+    expect(runs.slice(0, 6).map((r) => r.id)).toEqual([
       "r_demo925",
       "r_demo902",
       "r_demo921",
       "r_demo917",
       "r_demo913",
+      "r_demo909",
     ]);
+    expect(runs.at(-1)?.id).toBe("r_demo861");
+    const created = runs.map((r) => Date.parse(r.createdAt));
+    expect(created).toEqual([...created].sort((a, b) => b - a));
     expect(res.headers.get(HEAD_HEADER)).toBe(demoEvents().at(-1)?.id);
   });
 
@@ -171,5 +179,101 @@ describe("POST runs/:id/actions", () => {
       post({ kind: "rerun_gate" }),
     );
     expect(res.status).toBe(404);
+  });
+});
+
+describe("GET ledger", () => {
+  it("serves @agentrail/ledger's projection of the log, sorted by id, with the event head", async () => {
+    const { request } = demoApp();
+    const res = await request(API_ROUTES.ledger);
+    expect(res.status).toBe(200);
+    expect(res.headers.get(HEAD_HEADER)).toBe(demoEvents().at(-1)?.id);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const body = await json<LedgerResponse>(res);
+    expect(body).toEqual(projectLedger(demoEvents()));
+    expect(body.map((e) => e.id)).toEqual([...body.map((e) => e.id)].sort());
+    expect(body.length).toBeGreaterThan(25);
+    for (const entry of body) {
+      const checked = validate("LedgerEntry", entry);
+      expect(checked.ok ? [] : checked.errors, entry.id).toEqual([]);
+    }
+    // The run still verifying has no entry until its pass completes.
+    expect(body.some((e) => e.runId === "r_demo925")).toBe(false);
+  });
+
+  it("from (inclusive) and to (exclusive) keep entries whose run finished in the window", async () => {
+    const { request } = demoApp();
+    const all = await json<LedgerResponse>(await request(API_ROUTES.ledger));
+    const from = "2026-11-10T00:00:00Z";
+    const to = "2026-11-17T00:00:00.000+00:00";
+    const res = await request(`${API_ROUTES.ledger}?from=${from}&to=${encodeURIComponent(to)}`);
+    expect(res.status).toBe(200);
+    const body = await json<LedgerResponse>(res);
+    const when = (e: LedgerEntry) => Date.parse(e.finishedAt ?? e.updatedAt);
+    const expected = all.filter((e) => when(e) >= Date.parse(from) && when(e) < Date.parse(to));
+    expect(body).toEqual(expected);
+    expect(body.length).toBeGreaterThan(0);
+    expect(body.length).toBeLessThan(all.length);
+    const onlyFrom = await json<LedgerResponse>(await request(`${API_ROUTES.ledger}?from=${from}`));
+    expect(onlyFrom).toEqual(all.filter((e) => when(e) >= Date.parse(from)));
+    // An entry finishing exactly at `to` is left out; at `from` it is kept.
+    const edge = all[0] as LedgerEntry;
+    const at = edge.finishedAt ?? edge.updatedAt;
+    const exact = await json<LedgerResponse>(
+      await request(
+        `${API_ROUTES.ledger}?from=${encodeURIComponent(at)}&to=${encodeURIComponent(at)}`,
+      ),
+    );
+    expect(exact).toEqual([]);
+    const kept = await json<LedgerResponse>(
+      await request(`${API_ROUTES.ledger}?from=${encodeURIComponent(at)}`),
+    );
+    expect(kept.some((e) => e.id === edge.id)).toBe(true);
+  });
+
+  it("400 with ApiError for a window that is not RFC 3339", async () => {
+    const { request } = demoApp();
+    for (const query of [
+      "from=yesterday",
+      "to=2026-11-10",
+      "from=2026-11-10T00:00:00",
+      "from=",
+      "to=2026-13-45T00:00:00Z",
+    ]) {
+      const res = await request(`${API_ROUTES.ledger}?${query}`);
+      expect(res.status, query).toBe(400);
+      const body = await json<ApiError>(res);
+      expect(body.ok).toBe(false);
+      expect(body.error).toMatch(/RFC 3339/);
+    }
+  });
+
+  it("grows as runs finish: the live run's entry appears once its pass completes", async () => {
+    const { request, source } = demoApp();
+    const before = await json<LedgerResponse>(await request(API_ROUTES.ledger));
+    source.append(demoLive());
+    const after = await json<LedgerResponse>(await request(API_ROUTES.ledger));
+    expect(after).toHaveLength(before.length + 1);
+    expect(after.find((e) => e.runId === "r_demo925")?.outcome.value).toBe("pending");
+  });
+
+  it("only GET and HEAD", async () => {
+    const { request } = demoApp();
+    const res = await request(API_ROUTES.ledger, { method: "POST", headers: { origin: ORIGIN } });
+    expect(res.status).toBe(405);
+    expect(res.headers.get("allow")).toBe("GET, HEAD");
+  });
+});
+
+describe("isTimestamp", () => {
+  it("accepts RFC 3339 date-times only", () => {
+    for (const ok of [
+      "2026-11-24T12:00:00Z",
+      "2026-11-24t12:00:00.5+01:00",
+      "2026-11-24T12:00:00.123456789z",
+    ])
+      expect(isTimestamp(ok), ok).toBe(true);
+    for (const bad of ["2026-11-24", "2026-11-24T12:00Z", "2026-02-30T00:00:00Zx", "now", ""])
+      expect(isTimestamp(bad), bad).toBe(false);
   });
 });

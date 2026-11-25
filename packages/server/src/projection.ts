@@ -51,9 +51,15 @@ const BLOCKED_REASONS = new Set<string>([
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
+type GateTier = "static" | "execution" | "external" | "judge";
+
 interface CardState {
   hash: string;
   rows: Map<string, GateRow>;
+  /** Tiers of the gates in the latest pass, from `gate.pass_started.plan` (or guessed by kind). */
+  tiers: Map<string, GateTier>;
+  /** Gates the latest pass did not run because it stopped, with the reason. */
+  notRun: Map<string, string>;
   recordedAt: Map<string, string>;
   verifiedAt?: string;
   verifier?: EvidenceCard["verifier"];
@@ -73,6 +79,8 @@ interface RunState {
   currentHash?: string;
   mainArtifact?: string;
   stageKinds: Map<string, StageKind>;
+  /** The latest known kind and enforcement of each gate, for passes without a plan. */
+  gateSpecs: Map<string, Pick<GateRow, "kind" | "enforcement">>;
   retriesMax?: number;
   statusSince: string;
   activeMs: number;
@@ -106,12 +114,19 @@ const zeroGates = (): GateSummary => ({
   pending: 0,
 });
 
-export function summarizeGates(rows: Iterable<GateRow>): GateSummary {
+/**
+ * Counts of gate rows. Rows named in `notRun` (the pass stopped before them) count toward
+ * `total` but not `pending`: they will not run on this version.
+ */
+export function summarizeGates(
+  rows: Iterable<GateRow>,
+  notRun: ReadonlySet<string> | ReadonlyMap<string, unknown> = new Set(),
+): GateSummary {
   const s = zeroGates();
   for (const row of rows) {
     s.total++;
     if (row.state !== "done" || row.result === undefined) {
-      s.pending++;
+      if (!notRun.has(row.name)) s.pending++;
       continue;
     }
     const soft = row.enforcement === "advisory" || row.enforcement === "shadow";
@@ -170,6 +185,26 @@ function elapsed(from: string, to: string) {
   return Number.isFinite(ms) && ms > 0 ? ms : 0;
 }
 
+/**
+ * The engine's tier for a gate kind (§5.5 "Order inside one pass"), for passes whose
+ * `gate.pass_started` has no `plan`. Built-in execution gates run in the verifier sandbox.
+ */
+export function tierOfKind(kind: string): GateTier {
+  if (kind === "llm_judge") return "judge";
+  if (kind === "external_check" || kind === "builtin.required_checks") return "external";
+  if (kind === "command" || kind === "builtin.fail_to_pass" || kind === "builtin.secret_scan")
+    return "execution";
+  return "static";
+}
+
+/** Why the engine did not run a gate: the same words `runGatePass` uses. */
+export function notRunReason(tier: GateTier, stoppedAt: string | undefined): string {
+  if (stoppedAt === undefined) return "Not run: the pass ended without a result for this gate.";
+  return tier === "judge"
+    ? `Not run: the judge runs only once every mandatory gate has passed, and ${stoppedAt} did not.`
+    : `Not run: the pass stopped at ${stoppedAt}.`;
+}
+
 /** An incremental fold of the event log into API v0 read models. */
 export function createProjection(options: ProjectionOptions) {
   const log: FactoryEvent[] = [];
@@ -181,7 +216,14 @@ export function createProjection(options: ProjectionOptions) {
   function card(run: RunState, hash: string): CardState {
     let c = run.cards.get(hash);
     if (!c) {
-      c = { hash, rows: new Map(), recordedAt: new Map(), feedbackSent: false };
+      c = {
+        hash,
+        rows: new Map(),
+        tiers: new Map(),
+        notRun: new Map(),
+        recordedAt: new Map(),
+        feedbackSent: false,
+      };
       run.cards.set(hash, c);
       run.cardOrder.push(hash);
     }
@@ -262,7 +304,10 @@ export function createProjection(options: ProjectionOptions) {
         break;
       }
       case "stage.skipped": {
+        const kind = e.payload.kind;
+        if (kind !== undefined) run.stageKinds.set(e.payload.stage.id, kind);
         const item = rail(run, e.payload.stage.id);
+        if (kind !== undefined) item.kind = kind;
         item.state = "skipped";
         item.note = `skipped (${e.payload.reason})`;
         break;
@@ -306,12 +351,22 @@ export function createProjection(options: ProjectionOptions) {
         const p = e.payload;
         const c = card(run, p.artifactHash);
         delete c.outcome;
+        c.notRun.clear();
+        c.tiers.clear();
+        const plan = new Map((p.plan ?? []).map((g) => [g.gate, g]));
         for (const gate of p.gates) {
-          const prior = c.rows.get(gate);
+          // The plan says what each gate is. Without one (events from before Wave 2), the
+          // last known kind for this gate name, then a guess.
+          const planned = plan.get(gate);
+          const known = planned ?? run.gateSpecs.get(gate) ?? c.rows.get(gate);
+          const kind = known?.kind ?? "command";
+          const enforcement = known?.enforcement ?? "hard_mandatory";
+          if (planned) run.gateSpecs.set(gate, { kind, enforcement });
+          c.tiers.set(gate, planned?.tier ?? tierOfKind(kind));
           c.rows.set(gate, {
             name: gate,
-            kind: prior?.kind ?? "command",
-            enforcement: prior?.enforcement ?? "hard_mandatory",
+            kind,
+            enforcement,
             state: "pending",
             artifactHash: p.artifactHash,
           });
@@ -339,6 +394,8 @@ export function createProjection(options: ProjectionOptions) {
         if (p.judge !== undefined) row.judge = p.judge;
         if (p.evidence.length > 0) row.evidence = p.evidence;
         c.rows.set(p.gate, row);
+        c.notRun.delete(p.gate);
+        run.gateSpecs.set(p.gate, { kind: p.kind, enforcement: p.enforcement });
         c.recordedAt.set(p.gate, e.occurredAt);
         c.verifiedAt = e.occurredAt;
         break;
@@ -370,6 +427,18 @@ export function createProjection(options: ProjectionOptions) {
         const c = card(run, e.payload.artifactHash);
         c.outcome = e.payload.outcome;
         c.verifiedAt = e.occurredAt;
+        // Gates still without a result did not run: the pass stopped before their tier
+        // (§5.5), or the judge waited for mandatory gates that did not pass.
+        for (const row of c.rows.values()) {
+          if (row.state === "done") continue;
+          const reason = notRunReason(
+            c.tiers.get(row.name) ?? tierOfKind(row.kind),
+            e.payload.stoppedAt,
+          );
+          c.notRun.set(row.name, reason);
+          row.summary = "Not run";
+          row.detail = reason;
+        }
         break;
       }
       default:
@@ -427,6 +496,7 @@ export function createProjection(options: ProjectionOptions) {
           cards: new Map(),
           cardOrder: [],
           stageKinds: new Map(),
+          gateSpecs: new Map(),
           statusSince: event.occurredAt,
           activeMs: 0,
           events: [],
@@ -450,7 +520,7 @@ export function createProjection(options: ProjectionOptions) {
   function summaryOf(run: RunState): RunSummary {
     const s = clone(run.summary) as Mutable<RunSummary>;
     const c = currentCard(run);
-    s.gates = c ? summarizeGates(c.rows.values()) : zeroGates();
+    s.gates = c ? summarizeGates(c.rows.values(), c.notRun) : zeroGates();
     if (c) s.artifact = boundFor(run, c.hash);
     return s;
   }
@@ -509,7 +579,7 @@ export function createProjection(options: ProjectionOptions) {
       approving: [boundFor(run, c.hash)],
       evidenceHash: evidenceHash(c.hash, rows),
       gates: rows,
-      gateSummary: summarizeGates(rows),
+      gateSummary: summarizeGates(rows, c.notRun),
       claims: [],
       cost: summary.cost,
       time: summary.time,
