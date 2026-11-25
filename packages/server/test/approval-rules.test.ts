@@ -8,7 +8,7 @@ import {
 import { expect, it } from "vitest";
 import { demoAgent } from "../src/demo-agent.ts";
 import { DEMO_HIGH_RISK_RUN, DEMO_MERGED_RUN, DEMO_MINE_RUN } from "../src/demo-agent-runs.ts";
-import { memorySource, toEvents } from "../src/index.ts";
+import { memorySource, staticPolicies, toEvents } from "../src/index.ts";
 import { demoApp, NOW, OWNER } from "./helpers.ts";
 
 it("reads a run's pinned policy on the first request even when the blob read is pending", async () => {
@@ -22,11 +22,11 @@ it("reads a run's pinned policy on the first request even when the blob read is 
     }),
   );
   const digest = `sha256:${createHash("sha256").update(content).digest("hex")}`;
-  const facts = [...seed, ...live.map((f) => ({ ...f, at: NOW }))].map((f) =>
+  const events = toEvents([...seed, ...live.map((f) => ({ ...f, at: NOW }))]).map((f) =>
     f.type === "run.created" ? { ...f, payload: { ...f.payload, configDigest: digest } } : f,
   );
-  const source = memorySource(toEvents(facts), { now: () => NOW });
-  const pending = Promise.withResolvers<{ content: Uint8Array }>();
+  const source = memorySource(events, { now: () => NOW });
+  const pending = Promise.withResolvers<{ content: Uint8Array; mediaType: string }>();
   const read = Promise.withResolvers<void>();
   const { request } = demoApp({
     source,
@@ -42,12 +42,48 @@ it("reads a run's pinned policy on the first request even when the blob read is 
   await read.promise;
   // Let the request enter the route while the configuration is still loading.
   await new Promise((resolve) => setTimeout(resolve, 0));
-  pending.resolve({ content });
+  pending.resolve({ content, mediaType: "application/json" });
   const body = (await (await response).json()) as RunDetailResponse;
   expect(body.approvals?.at(-1)).toMatchObject({
     rules: { reason: true, decisions: ["approve"], channels: ["github_review"] },
     viewer: { canDecide: false, refusal: "invalid_decision" },
   });
+});
+
+it("blocks approving out of order while leaving an offered rejection available", async () => {
+  const { seed, live } = demoAgent(NOW, OWNER);
+  const digest = `sha256:${"d".repeat(64)}`;
+  const events = toEvents([...seed, ...live.map((f) => ({ ...f, at: NOW }))]).map((event) => {
+    if (event.type === "run.created")
+      return { ...event, payload: { ...event.payload, configDigest: digest } };
+    if (event.type !== "approval.requested" || event.payload.policy !== "review") return event;
+    return {
+      ...event,
+      payload: {
+        ...event.payload,
+        quorum: [
+          { group: "first", required: 1, eligible: [{ kind: "user" as const, id: "first" }] },
+          { group: "second", required: 1, eligible: [OWNER] },
+        ],
+      },
+    };
+  });
+  const source = memorySource(events, {
+    now: () => NOW,
+    policies: staticPolicies({
+      [digest]: { review: { order: "sequential", decisions: ["approve", "reject"] } },
+    }),
+  });
+  const row = (await source.inbox(OWNER)).find((item) => item.kind === "approval");
+  expect(row?.actions).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        id: "approve",
+        disabledReason: "An earlier approval group decides first",
+      }),
+      { id: "reject", label: "Reject" },
+    ]),
+  );
 });
 
 it("shows the high-risk review, withdrawal and escalation in the server demo", async () => {

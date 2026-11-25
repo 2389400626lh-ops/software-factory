@@ -7,7 +7,7 @@
  */
 import { createHash } from "node:crypto";
 
-export const DEMO_APPROVALS = {
+export const DEMO_APPROVALS: Readonly<Record<string, unknown>> = {
   plan_review: {
     approvers: { resolver: "requester" },
     count: 1,

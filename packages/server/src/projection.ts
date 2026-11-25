@@ -1028,7 +1028,16 @@ export function createProjection(options: ProjectionOptions) {
             since: approval.requestedAt,
             ...(view.expiresAt ? { deadline: { at: view.expiresAt, action: "expires" } } : {}),
             actions: [
-              { ...open, label: plan ? "Review plan" : "Review change", primary: true },
+              {
+                ...open,
+                label:
+                  view.viewer.canWithdraw && !view.viewer.canDecide
+                    ? "Withdraw request"
+                    : plan
+                      ? "Review plan"
+                      : "Review change",
+                primary: true,
+              },
               ...decide("approve", "Approve"),
               ...decide("request_changes", "Request changes"),
               ...decide("reject", "Reject"),

@@ -363,6 +363,7 @@ export function demoAgentRuns(
     to: [DEMO_LEAD],
   });
   seed.push(...mine.facts);
+  for (const [hash, blob] of mine.texts) blobs.set(hash, blob);
 
   // Approved, marked ready for review on GitHub, merged.
   const merged = runUpToReview(
@@ -452,6 +453,7 @@ export function demoAgentRuns(
     detail: "Every stage of the workflow completed.",
   });
   seed.push(...merged.facts);
+  for (const [hash, blob] of merged.texts) blobs.set(hash, blob);
 
   return { seed, blobs };
 }

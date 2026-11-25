@@ -117,7 +117,7 @@ export function mayApproveInOrder(
   const actors = approvingActors(view);
   const current = currentSequentialGroup(view.quorum, actors);
   if (!current) return true;
-  const prefix = view.quorum.slice(0, view.quorum.indexOf(current) + 1);
+  const prefix = view.quorum.slice(0, view.quorum.findIndex((q) => q.group === current.group) + 1);
   return assignSeats(prefix, [...actors, viewer]).filled > assignSeats(prefix, actors).filled;
 }
 
@@ -170,7 +170,7 @@ export function approvalView(
     offered.includes("reject") &&
     requester !== undefined &&
     viewer.kind === "user" &&
-    sameAccount(viewer, requester)
+    samePrincipal(viewer, requester)
   )
     rights.canWithdraw = true;
   return {
