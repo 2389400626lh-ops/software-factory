@@ -75,7 +75,12 @@ function jsonType(v: unknown) {
   return Array.isArray(v) ? "array" : v === null ? "null" : typeof v;
 }
 
-export function createCoordinator(options: CoordinatorOptions): Coordinator {
+export type ReviewDelivery = { channel: ApprovalChannel; reviewApprovalId?: string };
+export type WorkflowCoordinator = Coordinator & {
+  finishReviews(runId: string, approvalId: string): Promise<void>;
+};
+
+export function createCoordinator(options: CoordinatorOptions): WorkflowCoordinator {
   const { engine, factory } = options;
 
   function workflowFor(request: WorkItemRequest): Result<CompiledWorkflow> {
@@ -192,7 +197,7 @@ export function createCoordinator(options: CoordinatorOptions): Coordinator {
       action: RunActionRequest,
       actor: Principal,
       key: string,
-      via?: { channel: ApprovalChannel },
+      via?: ReviewDelivery,
     ): Promise<Result<void>> {
       try {
         if (actor.kind !== "user") return fail("not_eligible", "Only a person can act on a run.");
@@ -201,7 +206,12 @@ export function createCoordinator(options: CoordinatorOptions): Coordinator {
           type: "action",
           action,
           actor,
-          ...(via ? { channel: via.channel } : {}),
+          ...(via
+            ? {
+                channel: via.channel,
+                ...(via.reviewApprovalId ? { reviewApprovalId: via.reviewApprovalId } : {}),
+              }
+            : {}),
         };
         const before = await engine.view(runId);
         if (!before) return fail("not_applicable", `There is no run ${runId}.`);
@@ -232,15 +242,31 @@ export function createCoordinator(options: CoordinatorOptions): Coordinator {
             ? fail(again.refusal.code, again.refusal.message)
             : fail("not_applicable", "The action was refused when it was first submitted.");
         }
-        if (action.kind === "rerun_gate" && action.gate !== undefined) {
+        if (action.kind === "rerun_gate") {
+          // The new pass bypasses the cache: for the gate named, or (none named) for every gate.
           const after = await engine.view(runId);
-          if (after?.lastPassId) options.scheduler?.rerun(after.lastPassId, [action.gate]);
+          if (after?.lastPassId)
+            options.scheduler?.rerun(
+              after.lastPassId,
+              action.gate === undefined ? [] : [action.gate],
+            );
         }
         options.scheduler?.kick();
         return { ok: true, value: undefined };
       } catch (error) {
         return fail("act_failed", errorText(error));
       }
+    },
+
+    async finishReviews(runId, approvalId) {
+      const result = await engine.handle({
+        key: `finish-reviews:${approvalId}`,
+        stream: runStream(runId),
+        actor: SYSTEM.coordinator,
+        body: { type: "finish_reviews", approvalId },
+      });
+      if (!result.ok) throw Error(result.error);
+      options.scheduler?.kick();
     },
 
     async estimate(request) {

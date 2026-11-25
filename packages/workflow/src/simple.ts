@@ -104,13 +104,16 @@ export function simpleApprovalPolicies(
     decide(state: ApprovalState, decision, parties: ApprovalParties): ApprovalVerdict {
       if (state.status !== "open")
         return { accepted: false, code: "not_open", message: "the approval is closed" };
+      // As in @agentrail/approvals: the requester may withdraw (reject) though excluded.
+      const withdrawing = decision.decision === "reject" && same(decision.actor, parties.requester);
       if (
-        state.opened.excluded.some((e) => same(e, decision.actor)) ||
-        same(decision.actor, parties.agent)
+        !withdrawing &&
+        (state.opened.excluded.some((e) => same(e, decision.actor)) ||
+          same(decision.actor, parties.agent))
       )
         return { accepted: false, code: "excluded", message: "excluded for separation of duties" };
       const group = state.opened.quorum[0];
-      if (!group?.eligible.some((e) => same(e, decision.actor)))
+      if (!withdrawing && !group?.eligible.some((e) => same(e, decision.actor)))
         return {
           accepted: false,
           code: "not_eligible",
@@ -126,7 +129,7 @@ export function simpleApprovalPolicies(
             actor: decision.actor,
             decision: decision.decision,
             channel: decision.channel,
-            group: group.group,
+            ...(group ? { group: group.group } : {}),
             ...(decision.comment === undefined ? {} : { comment: decision.comment }),
             at: decision.at,
           },
@@ -141,17 +144,20 @@ export function simpleApprovalPolicies(
       if (decision.decision === "reject")
         return { accepted: true, state: { ...next, status: "rejected" }, closed: "rejected" };
       const approvals = next.decisions.filter((d) => d.decision === "approve").length;
-      if (approvals >= group.required)
+      if (group && approvals >= group.required)
         return { accepted: true, state: { ...next, status: "satisfied" }, closed: "satisfied" };
       return { accepted: true, state: next };
     },
   };
 }
 
-/** Cost from the recorded usage, time from the run's start. */
+/**
+ * Cost from the recorded usage; time as the agents' active time (`activeMs`), as
+ * @agentrail/budgets counts it: waiting for a person uses none of it.
+ */
 export function simpleBudgetPolicy(): BudgetPolicy {
   return {
-    status(limits: Limits, spent: Usage[], startedAt: number, now: number): BudgetStatus {
+    status(limits: Limits, spent: Usage[], _startedAt: number, _now: number): BudgetStatus {
       const spentUsd = Math.round(spent.reduce((n, u) => n + u.costUsd, 0) * 1e6) / 1e6;
       const limitMs =
         limits.max_minutes !== undefined
@@ -159,7 +165,7 @@ export function simpleBudgetPolicy(): BudgetPolicy {
           : limits.max_hours !== undefined
             ? limits.max_hours * 3_600_000
             : undefined;
-      const elapsedMs = Math.max(0, now - startedAt);
+      const elapsedMs = spent.reduce((n, u) => n + Math.max(0, u.activeMs ?? 0), 0);
       const exceeded =
         limits.max_cost_usd !== undefined && spentUsd >= limits.max_cost_usd
           ? "cost"

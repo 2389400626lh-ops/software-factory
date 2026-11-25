@@ -4,7 +4,8 @@
  * packages/core has the projection machinery (per-stream reducers committed with each event) but
  * no catalog projections yet, so this module folds catalog `FactoryEvent`s into the API v0 read
  * models itself. It is incremental (`apply` one event at a time, in log order) and pure: the same
- * log always gives the same read models. Every getter returns fresh copies.
+ * log always gives the same recorded state. Views check approval expiry against the read clock.
+ * Every getter returns fresh copies.
  */
 import { createHash } from "node:crypto";
 import type {
@@ -18,9 +19,9 @@ import type {
   EvidenceCard,
   FactoryEvent,
   GateRow,
-  GateSummary,
   InboxAction,
   InboxItem,
+  Limits,
   Principal,
   QuestionView,
   RunDetailResponse,
@@ -32,21 +33,31 @@ import type {
   WorkItemsResponse,
 } from "@agentrail/contracts";
 
-import { readinessOf } from "../../verify/src/card.ts";
+import { readinessOf, summaryOfRows } from "../../verify/src/card.ts";
 import {
   type ApprovalState,
   approvalView,
   artifactView,
   budgetDetail,
+  escalateApproval,
+  mayApproveInOrder,
+  type PolicyRules,
   quorumProgress,
   type RecordedLimits,
   readEstimate,
   readLimits,
+  rulesOf,
   samePrincipal,
 } from "./agent-views.ts";
+import { DEMO_APPROVALS, DEMO_CONFIG_DIGEST } from "./demo-config.ts";
 
-/** The artifact type the workflow engine records an agent's resume bundle under (P1-18). */
+/**
+ * The artifact type the workflow engine recorded an agent's resume bundle under before Wave 8
+ * (P1-18). Newer logs carry it as `stage.completed.resume`; old ones are still read.
+ */
 const RESUME_ARTIFACT_TYPE = "harness/resume";
+/** An agent attempt's transcript (harness events, JSON lines), recorded by the engine (P1-33). */
+const TRANSCRIPT_ARTIFACT_TYPE = "harness/transcript";
 
 const FINAL = new Set<string>([
   "succeeded",
@@ -78,8 +89,6 @@ interface CardState {
   rows: Map<string, GateRow>;
   /** Tiers of the gates in the latest pass, from `gate.pass_started.plan` (or guessed by kind). */
   tiers: Map<string, GateTier>;
-  /** Gates the latest pass did not run because it stopped, with the reason. */
-  notRun: Map<string, string>;
   recordedAt: Map<string, string>;
   verifiedAt?: string;
   verifier?: EvidenceCard["verifier"];
@@ -91,6 +100,8 @@ interface CardState {
 interface RunState {
   summary: Mutable<RunSummary>;
   workItemId: string;
+  /** `run.created.configDigest`: the pinned configuration its approval policies come from. */
+  configDigest: string;
   /** Log position of run.created, for stable newest-first ordering. */
   position: number;
   cards: Map<string, CardState>;
@@ -106,19 +117,36 @@ interface RunState {
   question?: Omit<QuestionView, "owner">;
   estimate?: CostEstimate;
   limits?: RecordedLimits;
+  /** `run.created.limits`, as the API names them. */
+  budgets?: RunDetailResponse["limits"];
+  transcripts: NonNullable<RunDetailResponse["transcripts"]>;
   stageKinds: Map<string, StageKind>;
   /** The latest known kind and enforcement of each gate, for passes without a plan. */
   gateSpecs: Map<string, Pick<GateRow, "kind" | "enforcement">>;
   retriesMax?: number;
+  queuedMergeDetail?: string;
   statusSince: string;
   activeMs: number;
   /** Log positions of the run's events. */
   events: number[];
 }
 
+/**
+ * The approval policies of pinned run configurations, by `configDigest`: the `approvals` map of a
+ * compiled workflow (packages/workflow `RunConfig`). Read when a view is built, so a configuration
+ * loaded after its events were folded still applies. `prime` loads one, when the book can.
+ */
+export interface PolicyBook {
+  get(configDigest: string): Readonly<Record<string, unknown>> | undefined;
+  prime?(configDigest: string): Promise<void>;
+}
+
 export interface ProjectionOptions {
   /** The local owner, who owns gate asks in solo mode. */
   owner: Principal;
+  now?: () => number;
+  /** Where approval policies' rules come from. Without it, `ApprovalView.rules` is absent. */
+  policies?: PolicyBook | (() => PolicyBook | undefined);
 }
 
 /** Which run an event belongs to, if any. */
@@ -131,42 +159,7 @@ export function runIdOf(event: FactoryEvent): string | undefined {
   return undefined;
 }
 
-const zeroGates = (): GateSummary => ({
-  total: 0,
-  passed: 0,
-  failed: 0,
-  advisory: 0,
-  inconclusive: 0,
-  error: 0,
-  waived: 0,
-  pending: 0,
-});
-
-/**
- * Counts of gate rows. Rows named in `notRun` (the pass stopped before them) count toward
- * `total` but not `pending`: they will not run on this version.
- */
-export function summarizeGates(
-  rows: Iterable<GateRow>,
-  notRun: ReadonlySet<string> | ReadonlyMap<string, unknown> = new Set(),
-): GateSummary {
-  const s = zeroGates();
-  for (const row of rows) {
-    s.total++;
-    if (row.state !== "done" || row.result === undefined) {
-      if (!notRun.has(row.name)) s.pending++;
-      continue;
-    }
-    const soft = row.enforcement === "advisory" || row.enforcement === "shadow";
-    if (row.result === "pass") s.passed++;
-    else if (row.result === "waived") s.waived++;
-    else if (soft) s.advisory++;
-    else if (row.result === "fail") s.failed++;
-    else if (row.result === "error") s.error++;
-    else s.inconclusive++;
-  }
-  return s;
-}
+export { summaryOfRows as summarizeGates };
 
 function link(item: WorkItem): WorkItemLink {
   return {
@@ -233,13 +226,29 @@ export function notRunReason(tier: GateTier, stoppedAt: string | undefined): str
     : `Not run: the pass stopped at ${stoppedAt}.`;
 }
 
+/** `run.created.limits` in the API's words. Undefined when nothing was recorded. */
+function budgetsOf(limits: Limits | undefined): RunDetailResponse["limits"] {
+  if (!limits) return undefined;
+  const minutes =
+    limits.max_minutes ?? (limits.max_hours === undefined ? undefined : limits.max_hours * 60);
+  const out = {
+    ...(limits.max_cost_usd === undefined ? {} : { maxCostUsd: limits.max_cost_usd }),
+    ...(minutes === undefined ? {} : { maxMinutes: minutes }),
+    ...(limits.max_gate_retries === undefined ? {} : { maxGateRetries: limits.max_gate_retries }),
+  };
+  return Object.keys(out).length === 0 ? undefined : out;
+}
+
 /** An incremental fold of the event log into API v0 read models. */
 export function createProjection(options: ProjectionOptions) {
+  const now = options.now ?? Date.now;
   const log: FactoryEvent[] = [];
   const positions = new Map<string, number>();
   const runs = new Map<string, RunState>();
   const workItems = new Map<string, WorkItem>();
   const artifacts = new Map<string, ArtifactManifest>();
+  /** Log positions of events on a run's stream that came before its run.created. */
+  const early = new Map<string, number[]>();
   const blobReferences = new Set<string>();
   const tombstones = new Set<string>();
 
@@ -250,7 +259,6 @@ export function createProjection(options: ProjectionOptions) {
         hash,
         rows: new Map(),
         tiers: new Map(),
-        notRun: new Map(),
         recordedAt: new Map(),
         feedbackSent: false,
       };
@@ -270,6 +278,24 @@ export function createProjection(options: ProjectionOptions) {
     return item;
   }
 
+  function book(): PolicyBook | undefined {
+    return typeof options.policies === "function" ? options.policies() : options.policies;
+  }
+
+  /** The pinned policy's rules for an approval of this run, when its configuration is known. */
+  function rulesFor(run: RunState, policy: string): PolicyRules | undefined {
+    const approvals =
+      run.configDigest === DEMO_CONFIG_DIGEST ? DEMO_APPROVALS : book()?.get(run.configDigest);
+    return approvals && Object.hasOwn(approvals, policy) ? rulesOf(approvals[policy]) : undefined;
+  }
+
+  function viewOf(run: RunState, approval: ApprovalState, viewer: Principal) {
+    return approvalView(approval, viewer, now(), {
+      rules: rulesFor(run, approval.view.policy),
+      requester: workItems.get(run.workItemId)?.requester,
+    });
+  }
+
   function touch(run: RunState, at: string) {
     run.summary.updatedAt = at;
     run.summary.time = {
@@ -284,6 +310,7 @@ export function createProjection(options: ProjectionOptions) {
       case "run.status_changed": {
         const p = e.payload;
         s.status = p.to;
+        if (p.to !== "applying") delete run.queuedMergeDetail;
         run.statusSince = e.occurredAt;
         if (p.reason === undefined) delete s.reason;
         else s.reason = p.reason;
@@ -408,6 +435,12 @@ export function createProjection(options: ProjectionOptions) {
         const m = e.payload.manifest;
         // A harness resume bundle (P1-18) is the engine's own bookkeeping, not a run artifact.
         if (m.type === RESUME_ARTIFACT_TYPE) break;
+        // A transcript is the stage's evidence: listed with the run's transcripts, not its artifacts.
+        if (m.type === TRANSCRIPT_ARTIFACT_TYPE) {
+          if (!run.transcripts.some((t) => t.hash === m.hash))
+            run.transcripts.push({ stage: m.producedBy.stage, hash: m.hash });
+          break;
+        }
         run.manifests.set(m.hash, m);
         if (run.verifyOnly) {
           // The first artifact a verify-only run records is the change being verified.
@@ -429,7 +462,6 @@ export function createProjection(options: ProjectionOptions) {
         if (run.approvals.has(p.approvalId)) break;
         run.approvals.set(p.approvalId, {
           requestedAt: e.occurredAt,
-          groups: new Map(),
           view: {
             approvalId: p.approvalId,
             stage: p.stage,
@@ -438,7 +470,12 @@ export function createProjection(options: ProjectionOptions) {
             status: "open",
             decisions: [],
             excluded: p.excluded ?? [],
-            quorum: p.quorum.map((q) => ({ ...q, eligible: q.eligible ?? [], approvals: 0 })),
+            // Copied: escalation adds people, and the logged event must not change.
+            quorum: p.quorum.map((q) => ({
+              ...q,
+              eligible: [...(q.eligible ?? [])],
+              approvals: 0,
+            })),
             ...(p.expiresAt ? { expiresAt: p.expiresAt } : {}),
           },
         });
@@ -457,7 +494,11 @@ export function createProjection(options: ProjectionOptions) {
         const actor = e.actor;
         if (
           approval?.view.status !== "open" ||
-          approval.view.decisions.some((d) => d.actor.id === actor.id)
+          (p.decision !== "respond" &&
+            approval.view.decisions.some(
+              (d) =>
+                d.decision !== "respond" && d.actor.id.toLowerCase() === actor.id.toLowerCase(),
+            ))
         )
           break;
         const principal: Principal = approval.view.quorum
@@ -466,13 +507,15 @@ export function createProjection(options: ProjectionOptions) {
           kind: "user",
           id: actor.id,
         };
-        approval.groups.set(actor.id, p.group);
         approval.view.decisions.push({
           actor: principal,
           decision: p.decision,
           channel: p.channel,
           at: e.occurredAt,
           ...(p.comment === undefined ? {} : { comment: p.comment }),
+          ...(p.comments === undefined || p.comments.length === 0
+            ? {}
+            : { comments: p.comments.map((c) => ({ ...c })) }),
         });
         if (p.decision === "reject" || p.decision === "request_changes") {
           approval.view.status = p.decision === "reject" ? "rejected" : "changes_requested";
@@ -487,7 +530,6 @@ export function createProjection(options: ProjectionOptions) {
         else
           run.approvals.set(p.approvalId, {
             requestedAt: e.occurredAt,
-            groups: new Map(),
             view: {
               approvalId: p.approvalId,
               stage: p.stage,
@@ -522,6 +564,11 @@ export function createProjection(options: ProjectionOptions) {
         }
         break;
       }
+      case "approval.escalated": {
+        const approval = run.approvals.get(e.payload.approvalId);
+        if (approval) escalateApproval(approval, e.payload.to);
+        break;
+      }
       case "approval.carried_over": {
         const p = e.payload;
         const approval = run.approvals.get(p.approvalId);
@@ -537,8 +584,22 @@ export function createProjection(options: ProjectionOptions) {
           run.openPullRequests.set(p.idempotencyKey, p.artifactHash);
         break;
       }
+      case "change.resolved":
+        delete run.queuedMergeDetail;
+        break;
       case "effect.succeeded": {
         const p = e.payload;
+        if (p.effect === "github.merge_pull_request") {
+          if (p.result?.status === "queued" && s.status === "applying") {
+            const number = p.result.number;
+            const subject =
+              typeof number === "number" && Number.isSafeInteger(number) && number > 0
+                ? `Pull request #${number}`
+                : "The pull request";
+            run.queuedMergeDetail = `${subject} is waiting in the merge queue.`;
+          } else delete run.queuedMergeDetail;
+          break;
+        }
         if (p.effect !== "github.open_pull_request") break;
         const result = p.result;
         const number = result?.number;
@@ -566,7 +627,6 @@ export function createProjection(options: ProjectionOptions) {
         if (p.trigger === "verify_only") run.verifyOnly = true;
         const c = card(run, p.artifactHash);
         delete c.outcome;
-        c.notRun.clear();
         c.tiers.clear();
         const plan = new Map((p.plan ?? []).map((g) => [g.gate, g]));
         for (const gate of p.gates) {
@@ -586,10 +646,12 @@ export function createProjection(options: ProjectionOptions) {
             artifactHash: p.artifactHash,
           });
         }
-        if (!run.verifyOnly) run.stageKinds.set(p.stage.id, "gate");
+        // A live pass (verify_live, trigger post_effect) belongs to its own stage kind.
+        const kind = p.trigger === "post_effect" ? "verify_live" : "gate";
+        if (!run.verifyOnly) run.stageKinds.set(p.stage.id, kind);
         const item = rail(run, p.stage.id);
         if (!run.verifyOnly) {
-          item.kind = "gate";
+          item.kind = kind;
           item.attempts = p.stage.attempt;
           item.state = "running";
           s.currentStage = p.stage.id;
@@ -616,7 +678,6 @@ export function createProjection(options: ProjectionOptions) {
         if (p.judge !== undefined) row.judge = p.judge;
         if (p.evidence.length > 0) row.evidence = p.evidence;
         c.rows.set(p.gate, row);
-        c.notRun.delete(p.gate);
         run.gateSpecs.set(p.gate, { kind: p.kind, enforcement: p.enforcement });
         c.recordedAt.set(p.gate, e.occurredAt);
         c.verifiedAt = e.occurredAt;
@@ -664,7 +725,6 @@ export function createProjection(options: ProjectionOptions) {
             c.tiers.get(row.name) ?? tierOfKind(row.kind),
             e.payload.stoppedAt,
           );
-          c.notRun.set(row.name, reason);
           row.summary = "Not run";
           row.detail = reason;
         }
@@ -699,6 +759,12 @@ export function createProjection(options: ProjectionOptions) {
       }
     } else if (
       event.type === "artifact.recorded" &&
+      event.payload.manifest.type === TRANSCRIPT_ARTIFACT_TYPE
+    ) {
+      // Served from `blob` for the Trace tab; not one of the artifacts a card binds to.
+      blobReferences.add(event.payload.manifest.hash);
+    } else if (
+      event.type === "artifact.recorded" &&
       // Resume bundles carry an agent's session state: never listed, never served as blobs.
       event.payload.manifest.type !== RESUME_ARTIFACT_TYPE
     ) {
@@ -725,7 +791,7 @@ export function createProjection(options: ProjectionOptions) {
           status: "queued",
           initiator: p.initiator,
           stages: [],
-          gates: zeroGates(),
+          gates: summaryOfRows([]),
           cost: { usd: 0 },
           time: { activeMs: 0, wallMs: 0 },
           createdAt: event.occurredAt,
@@ -736,7 +802,8 @@ export function createProjection(options: ProjectionOptions) {
         if (p.parentRunId !== undefined) summary.parentRunId = p.parentRunId;
         if (p.retryOf !== undefined) summary.retryOf = p.retryOf;
         const estimate = readEstimate(p.params?.estimate);
-        const limits = readLimits(p.params?.limits);
+        const limits = readLimits(p.limits ?? p.params?.limits);
+        const budgets = budgetsOf(p.limits);
         runs.set(p.runId, {
           summary,
           verifyOnly: item?.source.type === "github.pull_request",
@@ -746,7 +813,10 @@ export function createProjection(options: ProjectionOptions) {
           approvals: new Map(),
           ...(estimate ? { estimate } : {}),
           ...(limits ? { limits } : {}),
+          ...(budgets ? { budgets } : {}),
+          transcripts: [],
           workItemId: p.workItemId,
+          configDigest: p.configDigest,
           position,
           cards: new Map(),
           cardOrder: [],
@@ -754,8 +824,11 @@ export function createProjection(options: ProjectionOptions) {
           gateSpecs: new Map(),
           statusSince: event.occurredAt,
           activeMs: 0,
-          events: [],
+          // The run's stream may begin before run.created: the engine writes the work item
+          // first, in the same transaction (its payload names no run).
+          events: early.get(event.stream) ?? [],
         });
+        early.delete(event.stream);
       }
     }
 
@@ -764,6 +837,8 @@ export function createProjection(options: ProjectionOptions) {
     if (run) {
       run.events.push(position);
       applyToRun(run, event);
+    } else if (event.stream.startsWith("run:") && runId === event.stream.slice(4)) {
+      early.set(event.stream, [...(early.get(event.stream) ?? []), position]);
     }
     return true;
   }
@@ -774,18 +849,31 @@ export function createProjection(options: ProjectionOptions) {
 
   function summaryOf(run: RunState): RunSummary {
     const s = clone(run.summary) as Mutable<RunSummary>;
+    // Demo recordings stop at review, before either effector starts.
+    if (run.configDigest === DEMO_CONFIG_DIGEST) {
+      const review = s.stages.findIndex((stage) => stage.id === "review");
+      if (review >= 0) {
+        for (const [offset, id] of ["mark_ready", "merge"].entries())
+          if (!s.stages.some((stage) => stage.id === id))
+            s.stages.splice(review + 1 + offset, 0, { id, kind: "effect", state: "pending" });
+      }
+    }
+    if (s.status === "applying" && run.queuedMergeDetail) {
+      s.reason = "merge_queued";
+      s.detail = run.queuedMergeDetail;
+    }
     if (!run.verifyOnly && s.blocked?.reason === "budget_exceeded" && !s.detail && run.limits) {
       const detail = budgetDetail(run.limits, s.cost.usd, s.time.wallMs);
       if (detail) s.detail = detail;
     }
     const c = currentCard(run);
-    s.gates = c ? summarizeGates(c.rows.values(), c.notRun) : zeroGates();
+    s.gates = summaryOfRows(c?.rows.values() ?? []);
     if (c) s.artifact = boundFor(run, c.hash);
     const approval =
       [...run.approvals.values()].findLast((a) => a.view.status === "open") ??
       [...run.approvals.values()].at(-1);
     if (!run.verifyOnly && approval)
-      s.approvals = clone(quorumProgress(approval, approvalView(approval, options.owner)));
+      s.approvals = clone(quorumProgress(approval, viewOf(run, approval, options.owner)));
     return s;
   }
 
@@ -859,7 +947,7 @@ export function createProjection(options: ProjectionOptions) {
       approving: [boundFor(run, c.hash)],
       evidenceHash: evidenceHash(c.hash, rows),
       gates: rows,
-      gateSummary: summarizeGates(rows, c.notRun),
+      gateSummary: summaryOfRows(rows),
       claims: [],
       cost: summary.cost,
       time: summary.time,
@@ -900,41 +988,59 @@ export function createProjection(options: ProjectionOptions) {
       cost: s.cost,
       time: s.time,
     };
+    const canSteer = [s.requester ?? owner, s.initiator, options.owner].some(
+      (actor) => actor !== undefined && samePrincipal(actor, viewer),
+    );
     const items: InboxItem[] = [];
     if (FINAL.has(s.status)) return items;
     if (!run.verifyOnly) {
       if (s.status === "awaiting_approval") {
         for (const approval of run.approvals.values()) {
           if (approval.view.status !== "open") continue;
-          const view = approvalView(approval, viewer);
+          const view = viewOf(run, approval, viewer);
+          const rules = rulesFor(run, view.policy);
           const quorum = quorumProgress(approval, view);
           const assignees = quorum.eligible ?? [];
           const approving = view.bindsTo.map((b) => boundFor(run, b.hash));
           const plan = approving.some((a) => a.type === "text/spec");
+          const outsideWeb = view.rules?.channels && !view.rules.channels.includes("web");
           const disabledReason = view.viewer.refusal?.replaceAll("_", " ");
           const decide = (
             id: "approve" | "request_changes" | "reject",
             label: string,
-          ): InboxAction => ({
-            id,
-            label,
-            ...(disabledReason ? { disabledReason } : {}),
-          });
+          ): InboxAction[] => {
+            if (outsideWeb || (rules && !rules.decisions.includes(id))) return [];
+            const reason =
+              disabledReason ??
+              (id === "approve" && !mayApproveInOrder(view, viewer, rules)
+                ? "An earlier approval group decides first"
+                : undefined);
+            return [{ id, label, ...(reason ? { disabledReason: reason } : {}) }];
+          };
           items.push({
             ...base,
             id: view.approvalId,
             kind: "approval",
             owner: s.waiting?.owner ?? assignees[0] ?? options.owner,
             assignees,
-            mine: view.viewer.canDecide,
+            mine: view.viewer.canDecide || view.viewer.canWithdraw === true,
             why: s.detail ?? (plan ? "The plan needs review." : "The change needs review."),
             since: approval.requestedAt,
             ...(view.expiresAt ? { deadline: { at: view.expiresAt, action: "expires" } } : {}),
             actions: [
-              { ...open, label: plan ? "Review plan" : "Review change", primary: true },
-              decide("approve", "Approve"),
-              decide("request_changes", "Request changes"),
-              decide("reject", "Reject"),
+              {
+                ...open,
+                label:
+                  view.viewer.canWithdraw && !view.viewer.canDecide
+                    ? "Withdraw request"
+                    : plan
+                      ? "Review plan"
+                      : "Review change",
+                primary: true,
+              },
+              ...decide("approve", "Approve"),
+              ...decide("request_changes", "Request changes"),
+              ...decide("reject", "Reject"),
             ],
             approval: {
               approvalId: view.approvalId,
@@ -944,11 +1050,19 @@ export function createProjection(options: ProjectionOptions) {
               viewerApproved: view.decisions.some(
                 (d) => samePrincipal(d.actor, viewer) && d.decision === "approve",
               ),
-              friction: {
-                viewArtifact: plan || s.riskTier !== "low",
-                reason: s.riskTier === "high",
-                channels: ["web"],
-              },
+              // The pinned policy's rules when its configuration is known; else a guess by risk.
+              friction: rules
+                ? {
+                    viewArtifact: rules.viewArtifact || plan,
+                    reason: rules.reason,
+                    // No list: any channel; these are the two this factory has.
+                    channels: rules.channels ?? ["web", "github_review"],
+                  }
+                : {
+                    viewArtifact: plan || s.riskTier !== "low",
+                    reason: s.riskTier === "high",
+                    channels: ["web"],
+                  },
               ...(s.autonomyMode ? { autonomyMode: s.autonomyMode } : {}),
             },
           });
@@ -956,14 +1070,13 @@ export function createProjection(options: ProjectionOptions) {
       }
       const question = questionOf(run);
       if (question) {
-        const ownQuestion = samePrincipal(question.owner, viewer);
         items.push({
           ...base,
           id: question.questionId,
           kind: "question",
           owner: question.owner,
           assignees: [question.owner],
-          mine: ownQuestion,
+          mine: canSteer,
           since: question.askedAt,
           why: question.question,
           actions: [
@@ -971,7 +1084,11 @@ export function createProjection(options: ProjectionOptions) {
             {
               id: "answer",
               label: "Answer",
-              ...(!ownQuestion ? { disabledReason: "Only the question owner can answer" } : {}),
+              ...(!canSteer
+                ? {
+                    disabledReason: "Only the requester, run initiator or factory owner can answer",
+                  }
+                : {}),
             },
           ],
           question: {
@@ -985,24 +1102,25 @@ export function createProjection(options: ProjectionOptions) {
       }
     }
     if (s.status === "blocked" && s.blocked) {
-      const gateBlock = s.blocked.reason === "gate_failed" || s.blocked.reason === "gate_error";
+      const { reason } = s.blocked;
+      const actions: InboxAction[] = [{ ...open, primary: true }];
+      if (run.verifyOnly) {
+        if (reason === "gate_failed" || reason === "gate_error")
+          actions.push({ id: "retry", label: "Re-run gates" });
+      } else if (reason === "gate_failed") {
+        if (canSteer && s.currentStage && run.stageKinds.get(s.currentStage) === "agent")
+          actions.push({ id: "guide", label: "Guide" });
+        if (canSteer) actions.push({ id: "cancel", label: "Cancel" });
+      } else {
+        actions.push({ id: "retry", label: "Retry" });
+      }
       items.push({
         ...base,
         id: `blocked:${s.id}`,
         kind: "blocked",
         why: s.detail ?? `Blocked: ${s.blocked.reason}`,
         since: run.statusSince,
-        actions: !run.verifyOnly
-          ? [
-              { ...open, primary: true },
-              { id: "retry", label: "Retry" },
-            ]
-          : gateBlock
-            ? [
-                { ...open, primary: true },
-                { id: "retry", label: "Re-run gates" },
-              ]
-            : [{ ...open, primary: true }],
+        actions,
         blocked: s.blocked,
       });
     }
@@ -1052,6 +1170,23 @@ export function createProjection(options: ProjectionOptions) {
     /** The id of the last event, if any. */
     head: (): EventId | undefined => log.at(-1)?.id,
     hasRun: (id: string) => runs.has(id),
+    approvalConfigDigest(id: string) {
+      const run = runs.get(id);
+      if (run?.approvals.size && run.configDigest !== DEMO_CONFIG_DIGEST) return run.configDigest;
+    },
+    inboxConfigDigests() {
+      return [
+        ...new Set(
+          [...runs.values()].flatMap((run) =>
+            run.summary.status === "awaiting_approval" &&
+            run.approvals.size &&
+            run.configDigest !== DEMO_CONFIG_DIGEST
+              ? [run.configDigest]
+              : [],
+          ),
+        ),
+      ];
+    },
     /** Events strictly after `after` (a log position, -1 for the start), optionally one run's. */
     eventsAfter(after: number, limit: number, runId?: string): FactoryEvent[] {
       if (runId === undefined) return log.slice(after + 1, after + 1 + limit).map(clone);
@@ -1089,12 +1224,14 @@ export function createProjection(options: ProjectionOptions) {
         detail.artifacts = clone([...run.produced.values()]);
         detail.approvals = clone(
           [...run.approvals.values()]
-            .map((approval) => approvalView(approval, viewer))
+            .map((approval) => viewOf(run, approval, viewer))
             .sort((a, b) => Number(a.status === "open") - Number(b.status === "open")),
         );
         const question = questionOf(run);
         if (question) detail.question = clone(question);
         if (run.estimate) detail.estimate = clone(run.estimate);
+        if (run.budgets) detail.limits = clone(run.budgets);
+        if (run.transcripts.length > 0) detail.transcripts = clone(run.transcripts);
       }
       return detail;
     },

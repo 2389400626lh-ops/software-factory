@@ -1,3 +1,4 @@
+import { usageCostUsd } from "./prices.ts";
 import { modelMatches, type Reservation, type RunRegistry } from "./registry.ts";
 import type { Outcome, Provider, Usage, UsageBasis, UsageRecord } from "./types.ts";
 import { extractUsage, SseUsageTracker, totalTokens, ZERO_USAGE } from "./usage.ts";
@@ -209,6 +210,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     const started = now();
     const url = new URL(req.url);
     const record = (r: Partial<UsageRecord> & { status: number; outcome: Outcome }): void => {
+      if (r.runId && r.outcome.startsWith("refused_")) opts.registry.countRefusal(r.runId);
       opts.onUsage?.({
         ts: started,
         runId: null,
@@ -225,7 +227,9 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
 
     const seg = /^\/(anthropic|openai)(\/.*)?$/.exec(url.pathname);
     if (!seg) {
-      record({ status: 404, outcome: "refused_path" });
+      const key = clientToken(req.headers, "anthropic");
+      const owner = key ? await opts.registry.lookup(key) : undefined;
+      record({ runId: owner?.runId ?? null, status: 404, outcome: "refused_path" });
       return jsonError(404, "not_found", "unknown route");
     }
     const provider = seg[1] as Provider;
@@ -238,7 +242,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     }
     const found = await opts.registry.lookup(token);
     if (!found.ok) {
-      record({ status: 401, outcome: "refused_auth", provider });
+      record({ runId: found.runId ?? null, status: 401, outcome: "refused_auth", provider });
       return jsonError(401, "authentication_error", "invalid or expired run token");
     }
     const { runId, grant } = found;
@@ -286,7 +290,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
       }
       if (route.needsModel) {
         model = typeof parsed.model === "string" ? parsed.model : null;
-        if (!model || !modelMatches(grant.models, model)) {
+        if (!model || !modelMatches(grant.models, model, provider)) {
           record({ ...base, model, status: 403, outcome: "refused_model" });
           return jsonError(403, "permission_error", "model not allowed for this run");
         }
@@ -295,6 +299,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
           model,
           Math.ceil(raw.byteLength / bytesPerToken),
           requestedOutput(parsed, defaultOut),
+          provider,
         );
         if (!reserved.ok) {
           if (reserved.code !== "budget") {
@@ -339,7 +344,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
       const charge = reservation
         ? chargeFor(reservation, answered && route.billable, reported, final)
         : { usage: reported ?? ZERO_USAGE, usageBasis: "reported" as const };
-      if (reservation) opts.registry.settle(reservation, model, charge.usage);
+      if (reservation) opts.registry.settle(reservation, model, charge.usage, provider);
       record({ ...base, model, status, outcome, streamed, ...charge });
     };
 
@@ -389,6 +394,9 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     const reader = res.body.getReader();
     const settledBefore = opts.registry.settledTokens(runId);
     const limit = opts.registry.maxTokens(runId);
+    const settledUsdBefore = opts.registry.settledUsd(runId);
+    const usdLimit = opts.registry.maxUsd(runId);
+    const streamPrice = model ? opts.registry.priceOf(model, provider) : undefined;
     const stream = new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
@@ -400,7 +408,12 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
           }
           tracker.push(value);
           controller.enqueue(value);
-          if (settledBefore + totalTokens(tracker.usage) > limit) {
+          const overTokens = settledBefore + totalTokens(tracker.usage) > limit;
+          const overUsd =
+            usdLimit !== undefined &&
+            streamPrice !== undefined &&
+            settledUsdBefore + usageCostUsd(streamPrice, tracker.usage) > usdLimit;
+          if (overTokens || overUsd) {
             const msg = `event: error\ndata: ${JSON.stringify({
               type: "error",
               error: { type: "budget_exceeded", message: "run budget used up" },

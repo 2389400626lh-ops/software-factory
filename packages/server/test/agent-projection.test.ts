@@ -12,7 +12,7 @@ function recording() {
 describe("agent runs", () => {
   it("replays a complete recorded run into the rail, artifacts, approval history, and spend", async () => {
     const events = recording();
-    const source = memorySource(events);
+    const source = memorySource(events, { now: () => NOW });
     const detail = await source.getRun(DEMO_AGENT_RUN);
     expect(detail?.workItem).toMatchObject({ class: "feature", riskTier: "medium" });
     expect(detail?.run).toMatchObject({
@@ -31,6 +31,8 @@ describe("agent runs", () => {
       ["verify", "done"],
       ["open_pr", "done"],
       ["review", "waiting"],
+      ["mark_ready", "pending"],
+      ["merge", "pending"],
     ]);
     expect(detail?.artifacts?.map(({ name }) => name)).toEqual(["triage", "spec", "change"]);
     expect(detail?.artifacts?.at(-1)).toMatchObject({
@@ -59,6 +61,63 @@ describe("agent runs", () => {
     expect(validate("InboxItem", inbox[0]).ok).toBe(true);
   });
 
+  it("shows a queued merge in the runs list until the forge resolves it", async () => {
+    const runId = DEMO_AGENT_RUN;
+    const fact = {
+      stream: `run:${runId}`,
+      at: NOW,
+      actor: {
+        kind: "effector" as const,
+        name: "github.merge_pull_request",
+        approvalId: "demo-change-review",
+      },
+      typeVersion: 1 as const,
+    };
+    const source = memorySource(recording());
+    source.append(
+      toEvents(
+        [
+          {
+            ...fact,
+            type: "run.status_changed",
+            payload: { runId, from: "approved", to: "applying", reason: "effect_started" },
+          },
+          {
+            ...fact,
+            type: "effect.succeeded",
+            payload: {
+              runId,
+              effect: "github.merge_pull_request",
+              kind: "effector",
+              idempotencyKey: `${runId}:merge:1:github.merge_pull_request`,
+              result: { status: "queued", number: 936 },
+            },
+          },
+        ],
+        "merge",
+      ),
+    );
+    expect((await source.listRuns())[0]).toMatchObject({
+      status: "applying",
+      reason: "merge_queued",
+      detail: "Pull request #936 is waiting in the merge queue.",
+    });
+    source.append(
+      toEvents(
+        [
+          {
+            ...fact,
+            actor: { kind: "system", component: "observer" },
+            type: "change.resolved",
+            payload: { runId, resolution: "merged", headSha: "a".repeat(40), observedVia: "poll" },
+          },
+        ],
+        "resolution",
+      ),
+    );
+    expect((await source.listRuns())[0]?.reason).toBe("effect_started");
+  });
+
   it("never lists or serves an agent's resume bundle", async () => {
     const { seed, live } = demoAgent(NOW, OWNER);
     const facts = [...seed, ...live.map((fact, i) => ({ ...fact, at: NOW + i * 1000 }))];
@@ -79,7 +138,7 @@ describe("agent runs", () => {
   it("shows the plan review while open and distinguishes excluded and ineligible viewers", async () => {
     const events = recording();
     const decision = events.findIndex((event) => event.type === "approval.decided");
-    const source = memorySource(events.slice(0, decision));
+    const source = memorySource(events.slice(0, decision), { now: () => NOW });
     expect((await source.inbox())[0]).toMatchObject({
       kind: "approval",
       approval: { approving: [{ type: "text/spec" }] },
@@ -90,7 +149,12 @@ describe("agent runs", () => {
     const outsider = { kind: "user" as const, id: "outsider" };
     const viewer = async (principal: typeof outsider | typeof excluded) =>
       (await source.getRun(DEMO_AGENT_RUN, principal))?.approvals?.[0]?.viewer;
-    expect(await viewer(excluded)).toEqual({ canDecide: false, refusal: "separation_of_duties" });
+    // The requester is excluded from deciding, but may withdraw their own request.
+    expect(await viewer(excluded)).toEqual({
+      canDecide: false,
+      refusal: "separation_of_duties",
+      canWithdraw: true,
+    });
     expect(await viewer(outsider)).toEqual({ canDecide: false, refusal: "not_eligible" });
     expect((await source.inbox(outsider))[0]?.mine).toBe(false);
   });

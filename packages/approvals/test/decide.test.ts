@@ -79,6 +79,26 @@ describe("decide: refusals", () => {
     }
   });
 
+  it("refuses the factory's own account under its person-shaped alias, even unlisted in exclude", () => {
+    // A token acting as a person shows the factory as bot:<login>; its reviews arrive as user:<login>.
+    const asPerson = { ...parties, agent: { kind: "bot" as const, id: "Svc-Account" } };
+    const listed = state(
+      { approvers: { static: ["user:bob", "user:svc-account"] }, exclude: ["requester"] },
+      { parties: asPerson },
+    );
+    expect(listed.opened.quorum[0]?.eligible).toEqual([user("bob")]);
+    expect(refusal(listed, decision("svc-account"), asPerson)).toBe("excluded");
+  });
+
+  it("requires a written reason to approve when the policy says so", () => {
+    const strict = state({ require: { reason: true } });
+    expect(refusal(strict, decision("bob"), parties)).toBe("comment_required");
+    expect(refusal(strict, decision("bob", { comment: " " }), parties)).toBe("comment_required");
+    expect(refusal(strict, decision("bob", { comment: "Read the diff." }), parties)).toBe(
+      "accepted",
+    );
+  });
+
   it("refuses decisions and channels the policy doesn't offer", () => {
     expect(
       refusal(

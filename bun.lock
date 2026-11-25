@@ -244,15 +244,18 @@
       "name": "@agentrail/net",
       "version": "0.0.0",
     },
-    "packages/runs": {
-      "name": "@agentrail/runs",
+    "packages/redteam": {
+      "name": "@agentrail/redteam",
       "version": "0.0.0",
       "dependencies": {
+        "@agentrail/agent-stage": "workspace:*",
+        "@agentrail/cli": "workspace:*",
         "@agentrail/contracts": "workspace:*",
-        "zod": "4.6.7",
-      },
-      "devDependencies": {
-        "fast-check": "^4.3.0",
+        "@agentrail/harness": "workspace:*",
+        "@agentrail/sandbox": "workspace:*",
+        "@agentrail/server": "workspace:*",
+        "@agentrail/store": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
       },
     },
     "packages/sandbox": {
@@ -421,7 +424,7 @@
 
     "@agentrail/net": ["@agentrail/net@workspace:packages/net"],
 
-    "@agentrail/runs": ["@agentrail/runs@workspace:packages/runs"],
+    "@agentrail/redteam": ["@agentrail/redteam@workspace:packages/redteam"],
 
     "@agentrail/sandbox": ["@agentrail/sandbox@workspace:packages/sandbox"],
 

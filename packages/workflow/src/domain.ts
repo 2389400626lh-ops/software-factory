@@ -8,6 +8,10 @@
  *   idempotency key). The receiver's result comes back through `completed` as an `effect_result`
  *   command, decided in the transaction that finishes the row: the catalog's `effect.succeeded`
  *   or `effect.failed`, never core's private completion event.
+ * - A fired `revert_watch` timer enqueues the revert watch's search as an outbox row (an
+ *   `ObserveJob`, not an effect: nothing is applied, so no `effect.*` is recorded). Its result
+ *   comes back through `completed` as a `revert_watch_result` command. This works on a run that
+ *   ended, which the scheduler no longer walks.
  * - Workers may send only `agent_outcome`, with their lease's fence.
  */
 import { type Actor, validate } from "@agentrail/contracts";
@@ -31,6 +35,12 @@ export const SYSTEM = {
  * records its outcome (an effector's own identity under its approval; the system otherwise).
  */
 export type EffectJob = { runId: string; idempotencyKey: string; actor: Actor };
+
+/** An outbox row that only reads the forge: the revert watch's search when its timer fires. */
+export type ObserveJob = { observe: "revert_watch"; runId: string; timerId: string };
+
+export const isObserveJob = (job: unknown): job is ObserveJob =>
+  typeof job === "object" && job !== null && "observe" in job;
 
 export function effectActor(p: { kind: string; effect: string; approvalId?: string }): Actor {
   return p.kind === "effector"
@@ -92,6 +102,14 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
       }
       if (e.type === "timer.canceled")
         return { cancelTimers: [(e.payload as { timerId: string }).timerId] };
+      if (
+        e.type === "timer.fired" &&
+        (e.payload as { purpose?: string }).purpose === "revert_watch"
+      ) {
+        const timerId = (e.payload as { timerId: string }).timerId;
+        const job: ObserveJob = { observe: "revert_watch", runId: e.stream.slice(4), timerId };
+        return { effects: [{ key: `${timerId}@${e.id}`, request: job }] };
+      }
       if (e.type === "effect.requested") {
         const p = e.payload as {
           runId: string;
@@ -110,6 +128,17 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
       return {};
     },
     completed(effect, result) {
+      if (isObserveJob(effect.request))
+        return {
+          key: `observed:${effect.key}`,
+          stream: effect.stream,
+          actor: SYSTEM.scheduler,
+          body: {
+            type: "revert_watch_result",
+            timerId: effect.request.timerId,
+            result: result ?? null,
+          } as Json,
+        };
       const job = effect.request as EffectJob;
       return {
         key: `effect-result:${effect.key}`,

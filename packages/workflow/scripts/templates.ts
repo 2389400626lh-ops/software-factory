@@ -7,19 +7,22 @@
  */
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 
 const dir = new URL("../templates/", import.meta.url).pathname;
 const check = process.argv.includes("--check");
 let stale = 0;
 for (const file of readdirSync(dir).filter((f) => f.endsWith(".yaml"))) {
-  const json = `${JSON.stringify(parse(readFileSync(join(dir, file), "utf8")), null, 2)}\n`;
+  const value = parse(readFileSync(join(dir, file), "utf8"));
+  const json = `${JSON.stringify(value, null, 2)}\n`;
   const target = join(dir, file.replace(/\.yaml$/, ".json"));
-  let current = "";
+  let current: unknown;
   try {
-    current = readFileSync(target, "utf8");
+    current = JSON.parse(readFileSync(target, "utf8"));
   } catch {}
-  if (current === json) continue;
+  // Compared as values: the twin is formatted by Biome (`bun run format`) after it is written.
+  if (isDeepStrictEqual(current, value)) continue;
   stale++;
   if (check) console.error(`${target} is stale: run bun packages/workflow/scripts/templates.ts`);
   else writeFileSync(target, json);

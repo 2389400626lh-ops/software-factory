@@ -146,7 +146,8 @@ func (p *Proxy) receive(w http.ResponseWriter, r *http.Request, s *session, svc 
 		http.NotFound(w, r)
 		return
 	}
-	if r.Header.Get("Content-Encoding") != "" {
+	if len(r.Header.Values("Content-Encoding")) != 0 {
+		p.recordUnparsedPush(s, "unsupported_encoding")
 		http.Error(w, "factory: unsupported push encoding", 415)
 		return
 	}
@@ -161,6 +162,7 @@ func (p *Proxy) receive(w http.ResponseWriter, r *http.Request, s *session, svc 
 
 	p.mu.Lock()
 	secrets := sensitive(s.credential, secret)
+	remaining := maxPushRecords - len(s.pushes)
 	p.mu.Unlock()
 	at := time.Now().UnixMilli()
 	denied := false
@@ -177,6 +179,8 @@ func (p *Proxy) receive(w http.ResponseWriter, r *http.Request, s *session, svc 
 		denied = denied || entry.Reason != ""
 	}
 	switch {
+	case len(u.updates) > remaining:
+		u.reject("record_limit")
 	case u.reason != "":
 		u.reject(u.reason)
 	case denied:
@@ -193,14 +197,25 @@ func (p *Proxy) receive(w http.ResponseWriter, r *http.Request, s *session, svc 
 			u.reject("busy")
 		}
 	}
-	p.mu.Lock()
-	s.pushes = append(s.pushes, u.updates...)
-	p.mu.Unlock()
+	if len(u.updates) == 0 {
+		p.recordUnparsedPush(s, u.reason)
+	} else {
+		p.mu.Lock()
+		s.record(u.updates)
+		p.mu.Unlock()
+	}
 	// A chunked Git client may still be sending its pack. Finish reading
 	// before returning status so libcurl can deliver the Git refusal. The
 	// server read deadline bounds this discard; none of it goes upstream.
 	io.Copy(io.Discard, reader)
 	w.Write(u.report())
+}
+
+// An unparseable request has no trustworthy ref or OIDs to publish.
+func (p *Proxy) recordUnparsedPush(s *session, reason string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s.record([]Push{{Ref: "[unparsed]", Reason: reason, At: time.Now().UnixMilli()}})
 }
 
 func (p *Proxy) forwardPack(r *http.Request, s *session, svc service, reader io.Reader, u *updateList) {

@@ -8,7 +8,7 @@ import {
   string,
   transportError,
 } from "./github.ts";
-import { branch, graphPull, mutationInput, readPull } from "./pulls.ts";
+import { branch, graphPull, markReadyPull, mutationInput, readPull } from "./pulls.ts";
 
 function queueEntry(value: unknown) {
   const entry = object(value);
@@ -41,11 +41,13 @@ export async function merge(context: Context) {
 
   const status = await readPull(
     context,
-    "baseRefName merged mergeCommit { oid } mergeQueue { id } mergeQueueEntry { id headCommit { oid } }",
+    "baseRefName baseRefOid isDraft merged mergeCommit { oid } mergeQueue { id } mergeQueueEntry { id headCommit { oid } }",
     (pr) => ({
       id: string(pr.id),
       pull: graphPull(pr),
       base: string(pr.baseRefName),
+      baseSha: string(pr.baseRefOid),
+      draft: boolean(pr.isDraft),
       merged: boolean(pr.merged),
       mergeSha: pr.mergeCommit == null ? undefined : string(object(pr.mergeCommit).oid),
       needsQueue: pr.mergeQueue !== null && !!string(object(pr.mergeQueue).id),
@@ -72,6 +74,18 @@ export async function merge(context: Context) {
     if (entry.headSha !== headSha) return headMoved();
     return applied({ ...pull, status: "queued", queueEntryId: entry.id });
   }
+  if (status.value.baseSha !== change.git.baseSha)
+    return fail(
+      "base_moved",
+      "The pull request base commit changed. A new version requires a new approval.",
+    );
+
+  if (status.value.draft) {
+    const ready = await markReadyPull(context, status.value.id, pull.number);
+    if (!ready.ok) return ready;
+    if (ready.value.headSha !== headSha) return headMoved();
+  }
+
   if (needsQueue) {
     const queued = await graphql(
       context,
@@ -103,7 +117,12 @@ export async function merge(context: Context) {
     { method: "PUT", body: { sha: headSha, merge_method: method }, signal },
   );
   if (!result.ok) {
-    if (result.error.status === 405) return fail("not_mergeable", result.error.message);
+    if (result.error.status === 405)
+      return fail(
+        "not_mergeable",
+        result.error.message,
+        /\bbase branch was modified\b/i.test(result.error.message),
+      );
     if (result.error.status === 409) return headMoved();
     return transportError(result.error);
   }

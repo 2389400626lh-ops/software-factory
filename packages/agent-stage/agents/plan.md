@@ -38,6 +38,7 @@ You write the plan for one work item. A person reads it and approves it before a
    ```
 
 3. Keep it under about 60 lines. Name real files and real commands; check each one exists. Show code only where a signature or a small snippet settles a question.
+   **Write the spec early:** put a first complete draft in the output file (as described in the stage's outputs) as soon as you have the approach, then improve it. If you run out of turns, the factory uses the latest version you wrote.
 4. If a reviewer sent the previous plan back, the feedback is in the stage's context: answer every point it raises, in the plan itself.
 5. If the plan depends on a decision only the requester can make (for example, choosing between two valid designs or clarifying an ambiguous requirement the repository cannot settle), ask one specific question by writing `.factory-out/question.json` (as described in the stage's outputs) and stop instead of guessing. Include concrete `options` when there are clear choices. Don't ask about anything you can find out from the repository.
 

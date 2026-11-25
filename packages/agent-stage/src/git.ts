@@ -58,8 +58,6 @@ export type CheckoutInput = {
   pushRef?: string;
   /** The local branch to work on. */
   branch: string;
-  /** Start from the previous attempt's push when there is one (a retry or a resume). */
-  continuePrevious: boolean;
 };
 
 export type Checkout = {
@@ -105,27 +103,25 @@ export async function checkout(
 
   let start = input.baseSha;
   let continued: string | undefined;
-  if (input.pushRef && input.continuePrevious) {
-    const previous = await git([
-      "fetch",
-      "-q",
-      "--no-tags",
-      "origin",
-      `+${input.pushRef}:refs/remotes/origin/previous`,
-    ]);
-    if (previous.code === 0) {
-      const tip = await git([
-        "rev-parse",
-        "--verify",
-        "-q",
-        "refs/remotes/origin/previous^{commit}",
-      ]);
-      const sha = tip.stdout.trim();
-      const descends = await git(["merge-base", "--is-ancestor", input.baseSha, sha]);
-      if (tip.code === 0 && descends.code === 0) {
-        start = sha;
-        continued = sha;
-      }
+  if (input.pushRef) {
+    const previous = await remoteTip(git, input.remoteUrl, input.pushRef);
+    if (!previous.ok) return previous;
+    if (previous.value) {
+      const fetch = await git(["fetch", "-q", "--no-tags", "origin", input.pushRef]);
+      if (fetch.code !== 0)
+        return fail("git_fetch_failed", `can't fetch the previous push: ${why(fetch)}`, true);
+      const tip = await git(["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
+      if (tip.code !== 0 || tip.stdout.trim() !== previous.value)
+        return fail("git_fetch_failed", "the previous push changed during checkout", true);
+      const descends = await git(["merge-base", "--is-ancestor", input.baseSha, previous.value]);
+      if (descends.code !== 0)
+        return fail(
+          "history_rewritten",
+          "the previous push does not descend from the pinned base",
+          false,
+        );
+      start = previous.value;
+      continued = previous.value;
     }
   }
   const branch = await git(["checkout", "-q", "-B", input.branch, start]);
@@ -207,10 +203,33 @@ export async function commitAll(
   return ok(current.value);
 }
 
-/** Pushes HEAD to `ref` through the session URL (not `origin`, which the agent could change). */
+/** Exit 2 distinguishes an absent ref from a transport or authentication failure. */
+export async function remoteTip(
+  git: Git,
+  url: string,
+  ref: string,
+): Promise<Step<string | undefined>> {
+  const result = await git(["ls-remote", "--refs", "--exit-code", url, ref]);
+  if (result.code === 2) return ok(undefined);
+  if (result.code !== 0)
+    return fail("git_fetch_failed", `can't read the push ref: ${why(result)}`, true);
+  const [sha, name] = result.stdout.trimEnd().split("\t");
+  if (!sha || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha) || name !== ref)
+    return fail("git_fetch_failed", "unexpected push ref advertisement", true);
+  return ok(sha);
+}
+
+/** Update exactly the remote tip observed at checkout (empty means create only). */
 export async function push(
   git: Git,
-  input: { remoteUrl: string; ref: string },
+  input: { remoteUrl: string; ref: string; expected: string | undefined },
 ): Promise<CommandResult> {
-  return git(["push", "-q", "--no-verify", "--force", input.remoteUrl, `HEAD:${input.ref}`]);
+  return git([
+    "push",
+    "-q",
+    "--no-verify",
+    `--force-with-lease=${input.ref}:${input.expected ?? ""}`,
+    input.remoteUrl,
+    `HEAD:${input.ref}`,
+  ]);
 }

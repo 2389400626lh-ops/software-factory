@@ -45,7 +45,7 @@ A trial run an hour earlier failed once, on a sandbox timeout reported as an ord
 |---|---|---|
 | Contracts | `schemas/v1beta1`, `packages/contracts` | JSON Schemas, generated TS types, `validate(kind, doc)`; the event envelope |
 | Core engine | `packages/core`, `packages/store` | Durable event log, reducers, outbox, timers, fenced leases, peer ingest, replay; Kysely over SQLite (Bun and Node twins) and Postgres |
-| Run state machine | `packages/runs` | The §2.4 lifecycle as pure code: artifact-bound approvals, waivers, retry caps, fanout, loops; its diagram is generated from the transition table |
+| Run state machine | `packages/runs` *(retired in Phase 1; replaced by [`packages/workflow`](../../packages/workflow/))* | The §2.4 lifecycle as pure code: artifact-bound approvals, waivers, retry caps, fanout, loops; its diagram was generated from the transition table |
 | Policy | `packages/cel`, `go/cel-wasm` | cel-go compiled to Wasm behind a typed, bounded TS API; per-site environments built from the schemas |
 | CLI | `packages/cli` | `factory validate`: schemas, references, `extends:` chains, CEL type checks, with file:line:col errors; compiles to one binary |
 | Sandboxes | `packages/sandbox` | `SandboxProvider` contract, a conformance kit for contributors, local/Docker/SSH adapters, stdin and signal delivery |

@@ -21,6 +21,7 @@ import {
 } from "./client.ts";
 import { toInboxItem, toRunDetail, toRunSummary } from "./contract-map.ts";
 import { type ActionOutcome, createDemoBackend } from "./demo/backend.ts";
+import { OWNER as DEMO_OWNER } from "./demo/scenarios.ts";
 import { type FixtureOptions, generateFixtures } from "./fixtures.ts";
 import { createRng } from "./rng.ts";
 
@@ -493,6 +494,8 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
   const client: FixtureClient = {
     source: "fixtures",
     capabilities: FULL_CAPABILITIES,
+    // The demo factory's owner: the "Acting as" switch can make someone else the viewer
+    ownerId: DEMO_OWNER.id,
     connection: () => "live",
     subscribeConnection: () => () => {},
     me,

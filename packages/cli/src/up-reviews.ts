@@ -1,4 +1,9 @@
 /**
+ * What `factory up --agents` reads back from GitHub about its runs, with the intake's reader
+ * (ETags where they help, and the connection's shared rate-limit backoff): reviews as approval
+ * decisions (`createReviewBridge`), and, after the merge, the forge observer the scheduler asks
+ * (`createForgeObserver`).
+ *
  * GitHub reviews as approval decisions: a PR review on the bound head reaches `Coordinator.act`
  * with channel `github_review` (architecture plan: review in the web app or as a GitHub review).
  *
@@ -9,33 +14,43 @@
  * person, on the approval's exact head commit), and hands the decision to the coordinator, whose
  * decider checks eligibility, separation of duties and the bindings like any other decision.
  *
+ * - Only each reviewer's current position counts: their latest review that took one (approved,
+ *   changes requested or dismissed; a comment takes none). An approval the same person has since
+ *   replaced with a changes request, or that was dismissed, is never forwarded. Within one poll
+ *   changes requests go first, so a stale approval can't close the quorum over them.
+ * - Every page of the review list is read on every poll, each with its own ETag: an unchanged
+ *   first page doesn't hide a review on a later one.
  * - The act key is `github-review:<repo>#<pr>:<review id>`, so a review seen again (after a
  *   restart) lands once.
- * - The channel is not a field of `RunActionRequest`, so a browser can't claim it: it travels as
- *   the fifth argument of `act` (`ActWithChannel`). Today's coordinator takes four and records
- *   `web`; see the P1-32 report for the one-line contract change that records `github_review`.
+ * - Eligible comment-only reviews contribute guidance. The bridge finishes collecting same-head
+ *   remarks before scheduling one implementation retry. Each contribution has its own receipt.
  * - A refused decision (not an approver, excluded, stale) is reported once and not retried; a
  *   transient failure is retried on the next poll.
  */
 
 import { decisionFromGitHubReview, type GitHubReview } from "@agentrail/approvals";
-import type { ApprovalChannel, Principal, RunActionRequest } from "@agentrail/contracts";
+import type { PlanComment, Principal, RunActionRequest } from "@agentrail/contracts";
 import type { reader as intakeReader } from "@agentrail/intake";
-import { type Coordinator, gitChangeOf, type Result, type RunView } from "@agentrail/workflow";
+import {
+  type ForgeObserver,
+  feedbackText,
+  gitChangeOf,
+  type LiveCheckResult,
+  latestPull,
+  type PullState,
+  type Result,
+  type RevertFound,
+  type ReviewDelivery,
+  type RunView,
+  type WorkflowCoordinator,
+} from "@agentrail/workflow";
 
-/** `Coordinator.act` with the channel the decision arrived on, outside the browser's reach. */
-export type ActWithChannel = (
-  runId: string,
-  action: RunActionRequest,
-  actor: Principal,
-  key: string,
-  via: { channel: ApprovalChannel },
-) => Promise<Result<void>>;
+export type ActWithChannel = WorkflowCoordinator["act"];
 
 export type ReviewBridgeOptions = {
   get: ReturnType<typeof intakeReader>["get"];
   runs: { active(): Promise<string[]>; view(runId: string): Promise<RunView | null> };
-  coordinator: Pick<Coordinator, "act">;
+  coordinator: Pick<WorkflowCoordinator, "act" | "finishReviews">;
   /** GitHub login (lowercased) → factory principal. Default: `user:<login>`. */
   identities?: Record<string, Principal>;
   now?: () => number;
@@ -44,14 +59,13 @@ export type ReviewBridgeOptions = {
 
 /** The pull request the factory opened for a run, from its recorded effects. */
 export function pullRequestOf(view: RunView): { number: number; url: string } | undefined {
-  for (const effect of Object.values(view.effects)) {
-    if (effect.effect !== "github.open_pull_request" || effect.status !== "succeeded") continue;
-    const r = effect.result as { number?: unknown; url?: unknown } | undefined;
-    if (typeof r?.number === "number" && typeof r.url === "string")
-      return { number: r.number, url: r.url };
-  }
-  return undefined;
+  const pull = latestPull(view);
+  return pull?.url ? { number: pull.number, url: pull.url } : undefined;
 }
+
+/** The `rel="next"` page of a paged GitHub list, from its Link header. */
+const nextLink = (response: Response) =>
+  response.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
 
 function parseReviews(data: unknown): GitHubReview[] {
   if (!Array.isArray(data)) throw Error("Invalid review list");
@@ -64,89 +78,208 @@ function parseReviews(data: unknown): GitHubReview[] {
   );
 }
 
+const SUBSTANTIVE = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
+
+/**
+ * Each reviewer's current position on the pull request: their latest review that took one
+ * (`APPROVED`, `CHANGES_REQUESTED` or `DISMISSED`; a comment or a pending review takes none), as
+ * GitHub itself counts them. Changes requests come first, then by review id.
+ */
+export function currentPositions(reviews: readonly GitHubReview[]): GitHubReview[] {
+  const latest = new Map<string, GitHubReview>();
+  for (const review of [...reviews].sort((a, b) => a.id - b.id)) {
+    if (!SUBSTANTIVE.has(review.state.toUpperCase())) continue;
+    const who = review.user ? `user:${review.user.login.toLowerCase()}` : `review:${review.id}`;
+    latest.set(who, review);
+  }
+  const rank = (r: GitHubReview) => (r.state.toUpperCase() === "CHANGES_REQUESTED" ? 0 : 1);
+  return [...latest.values()].sort((a, b) => rank(a) - rank(b) || a.id - b.id);
+}
+
 export function createReviewBridge(options: ReviewBridgeOptions) {
   const now = options.now ?? Date.now;
-  const act: ActWithChannel = (...a) =>
-    (options.coordinator as unknown as { act: ActWithChannel }).act(...a);
   /** Reviews decided or ignored, by act key. */
   const done = new Set<string>();
-  /** ETag and reviews per first page, by PR. */
-  const cache = new Map<string, { etag: string | null; reviews: GitHubReview[] }>();
+  /** Each page of a review list as last read: its ETag, its reviews and the next page's link. */
+  const cache = new Map<
+    string,
+    { etag: string | null; reviews: GitHubReview[]; next: string | undefined }
+  >();
 
+  async function page(path: string) {
+    const cached = cache.get(path);
+    const response = await options.get(path, cached?.etag);
+    if (response.status === 304 && cached) return cached;
+    const entry = {
+      etag: response.headers.get("etag"),
+      reviews: parseReviews(await response.json()),
+      next: nextLink(response),
+    };
+    cache.set(path, entry);
+    return entry;
+  }
+
+  /** Every review on the pull request: each page validated on its own, through the last. */
   async function reviewsOf(slug: string, number: number): Promise<GitHubReview[]> {
-    const first = `repos/${slug}/pulls/${number}/reviews?per_page=100`;
-    const cached = cache.get(first);
-    const response = await options.get(first, cached?.etag);
-    let reviews: GitHubReview[];
-    if (response.status === 304 && cached) reviews = cached.reviews;
-    else {
-      reviews = parseReviews(await response.json());
-      let next = response.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
-      for (let pages = 1; next && pages < 30; pages++) {
-        const more = await options.get(next);
-        reviews.push(...parseReviews(await more.json()));
-        next = more.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
-      }
-      cache.set(first, { etag: response.headers.get("etag"), reviews });
+    const reviews: GitHubReview[] = [];
+    let next: string | undefined = `repos/${slug}/pulls/${number}/reviews?per_page=100`;
+    const seen = new Set<string>();
+    while (next) {
+      if (seen.has(next)) throw Error("Repeated GitHub review page");
+      seen.add(next);
+      const read = await page(next);
+      reviews.push(...read.reviews);
+      next = read.next;
     }
-    return [...reviews].sort((a, b) => a.id - b.id);
+    return reviews;
+  }
+
+  async function inlineRemarks(
+    slug: string,
+    pull: number,
+    review: GitHubReview,
+  ): Promise<PlanComment[]> {
+    const remarks: PlanComment[] = [];
+    let next: string | undefined =
+      `repos/${slug}/pulls/${pull}/reviews/${review.id}/comments?per_page=100`;
+    const seen = new Set<string>();
+    while (next) {
+      if (seen.has(next)) throw Error("Repeated GitHub review comment page");
+      seen.add(next);
+      const response = await options.get(next);
+      const page: unknown = await response.json();
+      if (!Array.isArray(page)) throw Error("Invalid review comment list");
+      for (const item of page) {
+        if (
+          !isObject(item) ||
+          !isObject(item.user) ||
+          item.user.type === "Bot" ||
+          typeof item.user.login !== "string" ||
+          item.user.login.toLowerCase() !== review.user?.login.toLowerCase() ||
+          (item.commit_id !== review.commit_id && item.original_commit_id !== review.commit_id) ||
+          typeof item.body !== "string" ||
+          !item.body.trim() ||
+          typeof item.path !== "string"
+        )
+          continue;
+        const at = item.line ?? item.original_line;
+        const line = typeof at === "number" && Number.isSafeInteger(at) && at > 0 ? at : undefined;
+        // The v1beta1 comment has line and quote. Preserve long paths verbatim in the text.
+        const quote = `File: ${item.path}`;
+        remarks.push(
+          quote.length <= 500
+            ? { text: item.body, quote, ...(line === undefined ? {} : { line }) }
+            : { text: `${item.path}${line === undefined ? "" : `:${line}`} — ${item.body}` },
+        );
+      }
+      next = nextLink(response);
+    }
+    return remarks;
   }
 
   async function pollRun(runId: string): Promise<number> {
     const view = await options.runs.view(runId);
     if (view?.current.kind !== "approval" || view.current.approvalId === undefined) return 0;
     const approval = view.approvals[view.current.approvalId];
-    if (approval?.status !== "open") return 0;
+    if (!approval || !["open", "changes_requested"].includes(approval.status)) return 0;
     const bound = approval.bindsTo.find((b) => view.artifacts[b.name]?.type === "git/change");
     const change = bound ? gitChangeOf(view, bound.hash) : undefined;
     const pull = pullRequestOf(view);
     if (!change || !pull) return 0;
     const slug = change.git.repo;
+    const reviews = await reviewsOf(slug, pull.number);
+    const positions = currentPositions(reviews);
+    const requests = positions.filter((r) => r.state.toUpperCase() === "CHANGES_REQUESTED");
+    const requestIds = new Set(requests.map((r) => r.id));
+    // A later vote replaces this reviewer's position, but its earlier remarks still need answers.
+    const comments = reviews.filter((r) => {
+      const state = r.state.toUpperCase();
+      return state === "COMMENTED" || (state === "CHANGES_REQUESTED" && !requestIds.has(r.id));
+    });
+    const approvingReviews = reviews.filter((r) => r.state.toUpperCase() === "APPROVED");
+    const approvals = positions.filter((r) => r.state.toUpperCase() === "APPROVED");
     let decided = 0;
-    for (const review of await reviewsOf(slug, pull.number)) {
-      const key = `github-review:${slug}#${pull.number}:${review.id}`;
+    let needsRetry = approval.status === "changes_requested" || !!approval.guidance?.length;
+    // Read inline remarks on approving reviews before any vote can close the quorum.
+    // On an unchanged head the vote can still be taken after the agent answers.
+    const contributions = [
+      ...requests.map((review) => ({ review, kind: "changes" as const })),
+      ...comments.map((review) => ({ review, kind: "guidance" as const })),
+      ...approvingReviews.map((review) => ({ review, kind: "inline" as const })),
+      ...approvals.map((review) => ({ review, kind: "vote" as const })),
+    ];
+    for (const { review, kind } of contributions) {
+      const key = `github-review:${slug}#${pull.number}:${review.id}${kind === "inline" ? ":remarks" : ""}`;
       if (done.has(key)) continue;
-      const mapped = decisionFromGitHubReview(review, {
-        approvalId: approval.approvalId,
-        bindsTo: approval.bindsTo,
-        change: { headSha: change.git.headSha },
-        ...(options.identities ? { identities: options.identities } : {}),
-        receivedAt: now(),
-      });
+      if (kind === "vote" && needsRetry) break;
+      const guidance = kind === "guidance" || kind === "inline";
+      // Validate a comment-only review's author and exact head through the same mapping.
+      const mapped = decisionFromGitHubReview(
+        guidance ? { ...review, state: "CHANGES_REQUESTED" } : review,
+        {
+          approvalId: approval.approvalId,
+          bindsTo: approval.bindsTo,
+          change: { headSha: change.git.headSha },
+          ...(options.identities ? { identities: options.identities } : {}),
+          receivedAt: now(),
+        },
+      );
       if (mapped.kind === "ignored") {
-        done.add(key);
+        // A push can reach the forge before its approval is opened. Re-evaluate stale heads.
+        if (mapped.reason !== "stale_commit") done.add(key);
         continue;
       }
       const d = mapped.decision;
-      if (d.decision !== "approve" && d.decision !== "request_changes") {
+      if (d.decision !== "approve" && d.decision !== "request_changes") continue;
+      const collect = kind !== "vote";
+      const inline = collect ? await inlineRemarks(slug, pull.number, review) : [];
+      if (kind === "inline" && !inline.length) {
         done.add(key);
         continue;
       }
-      const result = await act(
-        runId,
-        {
+      let action: RunActionRequest;
+      if (guidance) {
+        const message = feedbackText(review.body ?? undefined, inline, "github_review");
+        if (!message) {
+          done.add(key);
+          continue;
+        }
+        action = { kind: "guide", message };
+      } else {
+        // Keep remarks beyond the catalog's structured-comment limits in the unbounded body.
+        const structured: PlanComment[] = [];
+        const overflow: PlanComment[] = [];
+        for (const c of inline)
+          (structured.length < 200 && c.text.length <= 4000 ? structured : overflow).push(c);
+        const comment = feedbackText(d.comment, overflow, "github_review");
+        action = {
           kind: "decide",
           approvalId: d.approvalId,
           decision: d.decision,
           bindsTo: d.bindsTo,
-          ...(d.comment === undefined ? {} : { comment: d.comment }),
-        },
-        d.actor,
-        key,
-        { channel: "github_review" },
-      );
+          ...(comment ? { comment } : {}),
+          ...(structured.length ? { comments: structured } : {}),
+        };
+      }
+      const via: ReviewDelivery = {
+        channel: "github_review",
+        ...(collect ? { reviewApprovalId: approval.approvalId } : {}),
+      };
+      const result = await options.coordinator.act(runId, action, d.actor, key, via);
       if (result.ok) {
         done.add(key);
         decided++;
-        // The approval may be closed now; the next review belongs to a later poll.
-        break;
+        if (!collect) break;
+        needsRetry = true;
+      } else {
+        if (result.error.code === "act_failed") return decided;
+        done.add(key);
+        options.onWarning(
+          `GitHub review ${review.id} by ${review.user?.login ?? "?"} on ${slug}#${pull.number} was not counted: ${result.error.message}`,
+        );
       }
-      if (result.error.code === "act_failed") continue;
-      done.add(key);
-      options.onWarning(
-        `GitHub review ${review.id} by ${review.user?.login ?? "?"} on ${slug}#${pull.number} was not counted: ${result.error.message}`,
-      );
     }
+    if (needsRetry) await options.coordinator.finishReviews(runId, approval.approvalId);
     return decided;
   }
 
@@ -164,6 +297,247 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
         }
       }
       return decided;
+    },
+  };
+}
+
+// ─── After the merge: the forge observer ──────────────────────────────────────────────────────
+
+export type ForgeObserverOptions = {
+  get: ReturnType<typeof intakeReader>["get"];
+  /** Check runs the factory publishes itself, never counted as CI. Default: "Factory gates". */
+  ownChecks?: readonly string[];
+  /**
+   * A live gate that names no checks passes when none ran on the merge commit, once this long
+   * has passed since the merge (CI may not have started yet). Default 2 minutes.
+   */
+  graceMs?: number;
+  /** Pages read per list (check runs, events, commits). Default 10 of 100. */
+  maxPages?: number;
+  now?: () => number;
+};
+
+type Json = Record<string, unknown>;
+const isObject = (v: unknown): v is Json =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const text = (v: unknown) => (typeof v === "string" && v !== "" ? v : undefined);
+const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+const sha = (v: unknown) => (typeof v === "string" && SHA.test(v) ? v : undefined);
+const failure = (message: string): Result<never> => ({
+  ok: false,
+  error: { code: "forge_read_failed", message },
+});
+const why = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+function principal(user: unknown): Principal | undefined {
+  if (!isObject(user) || typeof user.login !== "string" || user.login === "") return undefined;
+  return { kind: user.type === "Bot" ? "bot" : "user", id: user.login };
+}
+
+/** One check's state, from a check run or a commit status. */
+type CheckState = "pass" | "fail" | "pending";
+const PASSING = new Set(["success", "neutral", "skipped"]);
+
+/**
+ * A `ForgeObserver` over GitHub's REST API:
+ *
+ * - **Pull requests** (`pulls/<n>`): merged (with the merge commit and the head it merged), closed,
+ *   or open. An open one is in the merge queue when its latest `added_to_merge_queue` /
+ *   `removed_from_merge_queue` issue event is the first (no such event: unknown).
+ * - **Live gates** on the merge commit: its check runs and commit statuses, the factory's own
+ *   check left out. `builtin.required_checks` with `checks:` (or `external_check`'s `name`) needs
+ *   each named one present and passing; without names, every check that ran must pass, and a
+ *   commit with none passes after `graceMs`. A failing conclusion fails; an unfinished one is
+ *   pending.
+ * - **Reverts**: commits on the base branch in the watch's window whose message says
+ *   `This reverts commit <merge or head>`, `Reverts <owner/name>#<n>` or `Reverts #<n>` (GitHub's
+ *   revert), or that come from a `revert-<n>-` branch.
+ */
+export function createForgeObserver(options: ForgeObserverOptions): ForgeObserver {
+  const now = options.now ?? Date.now;
+  const own = new Set(options.ownChecks ?? ["Factory gates"]);
+  const grace = options.graceMs ?? 120_000;
+  const maxPages = options.maxPages ?? 10;
+
+  async function json(path: string, allow: readonly number[] = []) {
+    const response = await options.get(path, null, allow);
+    return { response, body: response.ok ? ((await response.json()) as unknown) : undefined };
+  }
+  /** Every item of a paged list, up to `maxPages`. */
+  async function pages(path: string, items: (body: unknown) => unknown[]): Promise<unknown[]> {
+    const out: unknown[] = [];
+    let next: string | undefined = path;
+    for (let n = 0; next && n < maxPages; n++) {
+      const { response, body } = await json(next);
+      out.push(...items(body));
+      next = nextLink(response);
+    }
+    return out;
+  }
+
+  async function queued(repo: string, number: number): Promise<boolean | undefined> {
+    const events = await pages(`repos/${repo}/issues/${number}/events?per_page=100`, (b) =>
+      Array.isArray(b) ? b : [],
+    );
+    const last = events
+      .filter(
+        (e) =>
+          isObject(e) &&
+          (e.event === "added_to_merge_queue" || e.event === "removed_from_merge_queue"),
+      )
+      .at(-1) as Json | undefined;
+    return last === undefined ? undefined : last.event === "added_to_merge_queue";
+  }
+
+  async function checks(repo: string, commit: string): Promise<Map<string, CheckState>> {
+    const found = new Map<string, CheckState>();
+    const runs = await pages(`repos/${repo}/commits/${commit}/check-runs?per_page=100`, (b) =>
+      isObject(b) && Array.isArray(b.check_runs) ? b.check_runs : [],
+    );
+    for (const run of runs) {
+      if (!isObject(run) || typeof run.name !== "string" || own.has(run.name)) continue;
+      const state: CheckState =
+        run.status !== "completed"
+          ? "pending"
+          : PASSING.has(String(run.conclusion))
+            ? "pass"
+            : "fail";
+      // A check re-run under the same name: any failing run fails, a pending one waits.
+      const before = found.get(run.name);
+      if (before !== "fail" && !(before === "pending" && state === "pass"))
+        found.set(run.name, state);
+    }
+    const { body } = await json(`repos/${repo}/commits/${commit}/status`, [404]);
+    const statuses = isObject(body) && Array.isArray(body.statuses) ? body.statuses : [];
+    for (const status of statuses) {
+      if (!isObject(status) || typeof status.context !== "string" || own.has(status.context))
+        continue;
+      if (found.has(status.context)) continue;
+      found.set(
+        status.context,
+        status.state === "success" ? "pass" : status.state === "pending" ? "pending" : "fail",
+      );
+    }
+    return found;
+  }
+
+  return {
+    async pullRequest({ repo, number }) {
+      try {
+        const { body } = await json(`repos/${repo}/pulls/${number}`);
+        if (!isObject(body) || body.number !== number) return failure("unexpected pull request");
+        const head = isObject(body.head) ? sha(body.head.sha) : undefined;
+        if (!head) return failure("the pull request has no head commit");
+        const url = text(body.html_url);
+        const base = { headSha: head, ...(url ? { url } : {}) };
+        let state: PullState;
+        if (body.merged === true) {
+          const mergeSha = sha(body.merge_commit_sha);
+          const by = principal(body.merged_by);
+          state = {
+            state: "merged",
+            ...base,
+            ...(mergeSha ? { mergeSha } : {}),
+            ...(by ? { by } : {}),
+          };
+        } else if (body.state === "closed") state = { state: "closed", ...base };
+        else {
+          const inQueue = await queued(repo, number);
+          state = { state: "open", ...base, ...(inQueue === undefined ? {} : { queued: inQueue }) };
+        }
+        return { ok: true, value: state };
+      } catch (error) {
+        return failure(`could not read ${repo}#${number}: ${why(error)}`);
+      }
+    },
+
+    async liveCheck(request) {
+      const short = request.sha.slice(0, 7);
+      const spec = request.spec as { kind: string; checks?: string[]; name?: string };
+      const named =
+        spec.kind === "external_check"
+          ? [spec.name ?? request.gate]
+          : spec.kind === "builtin.required_checks"
+            ? spec.checks
+            : undefined;
+      if (spec.kind !== "external_check" && spec.kind !== "builtin.required_checks")
+        return {
+          ok: true,
+          value: { result: "error", summary: `${spec.kind} gates can't be watched after a merge.` },
+        };
+      let found: Map<string, CheckState>;
+      try {
+        found = await checks(request.repo, request.sha);
+      } catch (error) {
+        return failure(`could not read the checks on ${short}: ${why(error)}`);
+      }
+      const done = (result: LiveCheckResult): Result<LiveCheckResult> => ({
+        ok: true,
+        value: result,
+      });
+      const failed = (names: string[]) =>
+        done({ result: "fail", summary: `${names.join(", ")} failed on ${short}.` });
+      if (named && named.length > 0) {
+        const states = named.map((n) => [n, found.get(n)] as const);
+        const bad = states.filter(([, s]) => s === "fail").map(([n]) => n);
+        if (bad.length > 0) return failed(bad);
+        const waiting = states.filter(([, s]) => s !== "pass").map(([n]) => n);
+        if (waiting.length > 0)
+          return done({ result: "pending", summary: `Waiting for ${waiting.join(", ")}.` });
+        return done({ result: "pass", summary: `${named.join(", ")} passed on ${short}.` });
+      }
+      const all = [...found];
+      const bad = all.filter(([, s]) => s === "fail").map(([n]) => n);
+      if (bad.length > 0) return failed(bad);
+      if (all.some(([, s]) => s === "pending")) return done({ result: "pending" });
+      if (all.length > 0)
+        return done({
+          result: "pass",
+          summary: `${all.length} ${all.length === 1 ? "check" : "checks"} passed on ${short}.`,
+        });
+      if (now() - request.since < grace) return done({ result: "pending" });
+      return done({
+        result: "pass",
+        summary: `No checks ran on ${short}, and the gate names none to wait for.`,
+      });
+    },
+
+    async findRevert(search) {
+      const branch = search.baseRef.replace(/^refs\/heads\//, "");
+      const params = new URLSearchParams({
+        sha: branch,
+        since: new Date(search.since).toISOString(),
+        until: new Date(search.until).toISOString(),
+        per_page: "100",
+      });
+      let commits: unknown[];
+      try {
+        commits = await pages(`repos/${search.repo}/commits?${params}`, (b) =>
+          Array.isArray(b) ? b : [],
+        );
+      } catch (error) {
+        return failure(`could not read ${search.repo}'s ${branch} history: ${why(error)}`);
+      }
+      const named = [search.mergeSha, search.headSha].filter((s): s is string => !!s);
+      const pr = search.pullRequest;
+      const escaped = search.repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const reverts = (message: string) =>
+        named.some((s) => message.includes(`This reverts commit ${s}`)) ||
+        (pr !== undefined &&
+          (new RegExp(`\\bReverts (?:${escaped})?#${pr}\\b`, "i").test(message) ||
+            new RegExp(`\\brevert-${pr}-`).test(message)));
+      // Oldest first: GitHub lists newest first.
+      for (const c of [...commits].reverse()) {
+        if (!isObject(c) || !isObject(c.commit)) continue;
+        const id = sha(c.sha);
+        const message = text(c.commit.message);
+        if (!id || !message || named.includes(id) || !reverts(message)) continue;
+        const url = text(c.html_url);
+        const by = principal(c.author);
+        const found: RevertFound = { sha: id, ...(url ? { url } : {}), ...(by ? { by } : {}) };
+        return { ok: true, value: found };
+      }
+      return { ok: true, value: null };
     },
   };
 }

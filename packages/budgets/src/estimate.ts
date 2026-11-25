@@ -25,21 +25,14 @@ import {
 const MS_PER_MINUTE = 60_000;
 export const DEFAULT_MIN_HISTORY_RUNS = 5;
 
-export type StageUsageRecord = {
-  readonly stage: string;
-  readonly usd: number;
-  readonly minutes?: number;
-  readonly activeMs?: number;
-};
+/** One stage's spend in a ledger entry (`LedgerEntry.byStage`, Wave 8 schema). */
+export type StageUsageRecord = NonNullable<LedgerEntry["byStage"]>[number];
 
 /**
- * Optional per-stage breakdown a ledger entry may carry in future schema revisions.
- * Current v1beta1 `LedgerEntry` records omit it; when absent, `byStage` is allocated
- * proportionally from stage-kind assumptions and list prices.
+ * A ledger entry, which may carry the per-stage breakdown. Older entries omit it; then the
+ * estimate's `byStage` is allocated proportionally from stage-kind assumptions and list prices.
  */
-export type LedgerEntryWithStages = LedgerEntry & {
-  readonly byStage?: readonly StageUsageRecord[];
-};
+export type LedgerEntryWithStages = LedgerEntry;
 
 export type CostEstimatorOptions = {
   /** Model list prices in USD per million tokens, used for price fallback and stage weights. */
@@ -76,15 +69,41 @@ function safeMul(a: number, factor: number): number {
   return Number.isFinite(prod) ? prod : a;
 }
 
-/** Duration in minutes for a finished ledger entry: active agent time when present, else wall clock. */
-function entryMinutes(entry: LedgerEntry): number {
-  const ms =
-    entry.time.agentActiveMs !== undefined &&
-    Number.isFinite(entry.time.agentActiveMs) &&
-    entry.time.agentActiveMs >= 0
-      ? entry.time.agentActiveMs
-      : nonNegFinite(entry.time.wallClockMs);
+/**
+ * A finished run's active agent minutes, the unit the time budget counts (policy.ts), or
+ * undefined when its ledger entry has none: its wall clock includes the hours it waited for
+ * people, which no budget counts, so it says nothing about the minutes a run will use.
+ */
+function entryMinutes(entry: LedgerEntry): number | undefined {
+  const ms = entry.time.agentActiveMs;
+  if (ms === undefined || !Number.isFinite(ms) || ms < 0) return undefined;
   return ms / MS_PER_MINUTE;
+}
+
+/** The minutes range over the runs that measured active time, or the stages' assumptions. */
+function minutesRange(
+  runs: readonly LedgerEntry[],
+  baselines: readonly StageBaseline[],
+): { low: number; expected: number; high: number } {
+  const measured = runs.map(entryMinutes).filter((m): m is number => m !== undefined);
+  if (measured.length > 0) return percentileRange(measured, roundMinutes);
+  return assumedRange(
+    baselines.reduce((n, b) => safeAdd(n, b.minutes), 0),
+    roundMinutes,
+  );
+}
+
+/** A list-price style range around an expected value (0.5x to 2x). */
+function assumedRange(
+  expected: number,
+  round: (v: number) => number,
+): { low: number; expected: number; high: number } {
+  return orderedRange(
+    safeMul(expected, PRICE_RANGE_MULTIPLIERS.low),
+    expected,
+    safeMul(expected, PRICE_RANGE_MULTIPLIERS.high),
+    round,
+  );
 }
 
 function entryUsd(entry: LedgerEntry): number {
@@ -115,15 +134,12 @@ function percentileRange(
 }
 
 function extractStageRecords(entry: LedgerEntry): readonly StageUsageRecord[] | undefined {
-  const candidate = (entry as LedgerEntryWithStages).byStage;
+  const candidate = entry.byStage;
   if (!Array.isArray(candidate) || candidate.length === 0) return undefined;
   return candidate;
 }
 
 function stageRecordMinutes(record: StageUsageRecord): number {
-  if (record.minutes !== undefined && Number.isFinite(record.minutes) && record.minutes >= 0) {
-    return record.minutes;
-  }
   if (record.activeMs !== undefined && Number.isFinite(record.activeMs) && record.activeMs >= 0) {
     return record.activeMs / MS_PER_MINUTE;
   }
@@ -318,7 +334,7 @@ export function costEstimator(options: CostEstimatorOptions = {}): CostEstimator
         );
         if (classRuns.length >= minRuns) {
           const usd = percentileRange(classRuns.map(entryUsd), roundUsd);
-          const minutes = percentileRange(classRuns.map(entryMinutes), roundMinutes);
+          const minutes = minutesRange(classRuns, baselines);
           return {
             usd,
             minutes,
@@ -330,7 +346,7 @@ export function costEstimator(options: CostEstimatorOptions = {}): CostEstimator
 
       if (finishedForWorkflow.length >= minRuns) {
         const usd = percentileRange(finishedForWorkflow.map(entryUsd), roundUsd);
-        const minutes = percentileRange(finishedForWorkflow.map(entryMinutes), roundMinutes);
+        const minutes = minutesRange(finishedForWorkflow, baselines);
         return {
           usd,
           minutes,
@@ -357,12 +373,7 @@ export function costEstimator(options: CostEstimatorOptions = {}): CostEstimator
         safeMul(expectedUsd, PRICE_RANGE_MULTIPLIERS.high),
         roundUsd,
       );
-      const minutes = orderedRange(
-        safeMul(expectedMinutes, PRICE_RANGE_MULTIPLIERS.low),
-        expectedMinutes,
-        safeMul(expectedMinutes, PRICE_RANGE_MULTIPLIERS.high),
-        roundMinutes,
-      );
+      const minutes = assumedRange(expectedMinutes, roundMinutes);
 
       return {
         usd,

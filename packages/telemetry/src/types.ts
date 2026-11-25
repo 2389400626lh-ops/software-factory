@@ -143,6 +143,8 @@ export type OtlpExporterOptions = {
   readonly maxBackoffMs?: number;
   /** Per-request timeout in milliseconds. Default 10000. */
   readonly timeoutMs?: number;
+  /** Overall shutdown drain budget in milliseconds. Default 3000. */
+  readonly shutdownTimeoutMs?: number;
   /** Optional periodic flush interval in milliseconds. Disabled (0) by default. */
   readonly flushIntervalMs?: number;
   /** Injected sleep function for deterministic backoff testing. */
@@ -164,7 +166,7 @@ export interface OtlpExporter {
   enqueue(spans: readonly TelemetrySpan[]): void;
   /** Flushes queued spans in batches; drops and counts failed batches rather than throwing. */
   flush(): Promise<void>;
-  /** Stops any periodic timer and flushes remaining queued spans. */
+  /** Drains until the shutdown deadline, then aborts and counts unsent spans as dropped. */
   shutdown(): Promise<void>;
   /** Snapshot of exporter counters. */
   stats(): ExporterStats;

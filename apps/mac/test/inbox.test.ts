@@ -110,7 +110,7 @@ describe("watchInbox over API v0", () => {
     cleanups.push(() => watch.stop());
 
     const firstUpdate = await until(() => updates[0]);
-    expect(firstUpdate.count).toBe(2);
+    expect(firstUpdate.count).toBe(4);
     expect(firstUpdate.added).toEqual([]);
     await until(() => (states.includes("live") ? true : undefined));
     // The stream resumed from the snapshot's head, not from the start of the log.
@@ -118,7 +118,7 @@ describe("watchInbox over API v0", () => {
     expect(eventsRequest).toMatch(/^\/api\/v0\/events demo:\d+$/);
 
     appendLater();
-    const grown = await until(() => updates.find((u) => u.count === 3));
+    const grown = await until(() => updates.find((u) => u.count === 5));
     expect(grown.added.map((i) => i.id)).toEqual(["blocked:r_demo902"]);
     expect(grown.added[0]?.run.id).toBe("r_demo902");
     // Many events, few re-reads: they were coalesced.
@@ -147,7 +147,7 @@ describe("watchInbox over API v0", () => {
     });
     cleanups.push(() => watch.stop());
     const u = await until(() => updates[0]);
-    expect(u.count).toBe(2);
+    expect(u.count).toBe(4);
     expect(states.slice(0, 3)).toEqual(["connecting", "retrying", "retrying"]);
   });
 

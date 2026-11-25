@@ -87,6 +87,54 @@ describe("the demo agent runs", () => {
     expect(b.detail("r_a04", OWNER)?.evidence[0]?.readiness?.state).toBe("not_ready");
   });
 
+  it("shows a high-risk review that requires a reason and leaves the second seat open", () => {
+    const b = backend();
+    const detail = b.detail("r_a16", OWNER);
+    expect(detail?.run).toMatchObject({ riskTier: "high", status: "awaiting_approval" });
+    expect(detail?.run.stages.map((s) => s.id).slice(-4)).toEqual([
+      "review",
+      "mark_ready",
+      "merge",
+      "verify_live",
+    ]);
+    expect(openApproval(b, "r_a16")).toMatchObject({
+      rules: { reason: true, channels: ["web"], decisions: ["approve", "reject"] },
+    });
+    expect(
+      decide(b, "r_a16", "request_changes", { comment: "Review the key rotation" }),
+    ).toMatchObject({ code: "invalid_decision" });
+    expect(decide(b, "r_a16", "approve", { comment: "Too short" })).toMatchObject({
+      code: "reason_required",
+    });
+    expect(decide(b, "r_a16", "approve", { comment: "Both keys overlap during deploy" })).toEqual({
+      ok: true,
+    });
+    expect(openApproval(b, "r_a16")).toMatchObject({
+      status: "open",
+      quorum: [{ approvals: 1, required: 2 }],
+    });
+  });
+
+  it("lists an escalated reviewer and accepts the requester's withdrawal as a reasoned rejection", () => {
+    const b = backend();
+    const detail = b.detail("r_a17", OWNER);
+    const a = openApproval(b, "r_a17");
+    expect(a.viewer).toMatchObject({ canWithdraw: true, canDecide: false });
+    expect(openApproval(b, "r_a17", SECOND).viewer.canWithdraw).toBeUndefined();
+    expect(
+      toRunDetail(detail as NonNullable<typeof detail>).escalatedApprovers?.[a.approvalId],
+    ).toEqual([STRANGER.id]);
+    expect(a.quorum[0]?.eligible).toContainEqual(STRANGER);
+    expect(decide(b, "r_a17", "reject")).toMatchObject({ code: "reason_required" });
+    const comment = "The rollout is postponed";
+    expect(decide(b, "r_a17", "reject", { comment })).toEqual({ ok: true });
+    expect(openApproval(b, "r_a17")).toMatchObject({
+      status: "rejected",
+      decisions: [{ decision: "reject", comment }],
+    });
+    expect(openApproval(b, "r_a17").viewer.canWithdraw).toBeUndefined();
+  });
+
   it("are valid v1beta1 read models and catalog events", () => {
     expectAllValid(backend());
   });
@@ -102,9 +150,10 @@ describe("the demo agent runs", () => {
       const content = (d?.artifacts ?? [])
         .filter((a) => a.type !== "git/change")
         .map((a) => a.hash);
-      const transcripts = (d?.evidence ?? []).flatMap((c) =>
-        c.transcript ? [c.transcript.hash] : [],
-      );
+      const transcripts = [
+        ...(d?.evidence ?? []).flatMap((c) => (c.transcript ? [c.transcript.hash] : [])),
+        ...(d?.transcripts ?? []).map((t) => t.hash),
+      ];
       for (const hash of [...content, ...transcripts]) expect(b.blob(hash)).not.toBeNull();
     }
     expect(b.blob(`sha256:${"0".repeat(64)}`)).toBeNull();
@@ -120,7 +169,13 @@ describe("the demo agent runs", () => {
     expect(plan.verifyOnly).toBeUndefined();
     const review = toRunDetail(b.detail("r_a05", OWNER) as never);
     expect(review.readiness?.state).toBe("ready");
-    expect(review.transcripts?.[0]?.hash).toBe(BLOB_HASH.transcriptInvite);
+    // One transcript per agent stage attempt (Wave 8), not the evidence card's link
+    expect(review.stageTranscripts).toEqual([
+      { stageId: "triage", attempt: 1, hash: BLOB_HASH.transcriptTriage },
+      { stageId: "implement", attempt: 1, hash: BLOB_HASH.transcriptInvite },
+    ]);
+    expect(review.transcripts).toBeUndefined();
+    expect(review.limits).toEqual({ maxCostUsd: 6, maxMinutes: 120, maxGateRetries: 2 });
     expect(review.sandbox).toMatchObject({
       runner: "docker-local",
       pool: "laptop",
@@ -148,6 +203,7 @@ describe("the viewer's rights", () => {
     expect(openApproval(b, "r_a05", SECOND).viewer).toEqual({ canDecide: true });
     expect(openApproval(b, "r_a05", REQUESTER).viewer).toEqual({
       canDecide: false,
+      canWithdraw: true,
       refusal: "separation_of_duties",
     });
     expect(openApproval(b, "r_a05", BOT).viewer).toEqual({
@@ -177,7 +233,7 @@ describe("the viewer's rights", () => {
   it("reach the Inbox as disabled actions with the reason", () => {
     const b = backend();
     const forRequester = b.inbox(REQUESTER).find((i) => i.run.id === "r_a05") as InboxItem;
-    expect(forRequester.mine).toBe(false);
+    expect(forRequester.mine).toBe(true);
     expect(forRequester.actions.find((a) => a.id === "approve")?.disabledReason).toMatch(
       /Separation of duties/,
     );
@@ -198,7 +254,16 @@ describe("the viewer's rights", () => {
         .inbox(OWNER)
         .map((i) => i.kind)
         .sort(),
-    ).toEqual(["approval", "approval", "blocked", "question"]);
+    ).toEqual([
+      "approval",
+      "approval",
+      "approval",
+      "approval",
+      "blocked",
+      "blocked",
+      "question",
+      "question",
+    ]);
   });
 });
 
@@ -469,7 +534,7 @@ describe("every other action kind", () => {
 describe("work items, the estimate and workflows", () => {
   it("lists every work item with its run, newest first", () => {
     const rows = backend().workItems();
-    expect(rows.length).toBe(9);
+    expect(rows.length).toBe(17);
     expect(rows[0]?.runIds).toEqual(["r_a01"]);
     for (const row of rows) expectValid("WorkItem", row.workItem);
   });

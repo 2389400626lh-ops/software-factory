@@ -10,6 +10,42 @@
 const triage = (cls: string, risk: string, summary: string, profile?: string) =>
   `${JSON.stringify({ class: cls, risk, summary, ...(profile ? { profile } : {}) }, null, 2)}\n`;
 
+const TRIAGE_SESSIONS = triage(
+  "refactor",
+  "low",
+  "Sessions live in process memory and are lost on every deploy. The request asks for a Redis store behind the existing session interface; src/session/ is the only place that changes.",
+  "refactor-small",
+);
+const TRIAGE_AUDIT = triage(
+  "bugfix",
+  "low",
+  "The audit log shows times in UTC without saying so. Label the time zone in src/audit/format.ts and its snapshot test.",
+  "bugfix-small",
+);
+const TRIAGE_SEARCH = triage(
+  "bugfix",
+  "low",
+  "Search ignores accents, so 'cafe' doesn't find 'café'. Normalize the query and the index to NFKD without marks, in src/search/normalize.ts.",
+  "bugfix-small",
+);
+const TRIAGE_TIMEZONE = triage(
+  "bugfix",
+  "low",
+  "Scheduled reports run an hour late after a daylight-saving change. The scheduler adds 24 hours instead of one calendar day, in src/reports/schedule.ts.",
+  "bugfix-small",
+);
+const TRIAGE_SIGNATURE = triage(
+  "bugfix",
+  "low",
+  "Webhook signatures are compared with ===, which leaks timing. Use a constant-time comparison in src/webhooks/verify.ts and test both outcomes.",
+  "bugfix-small",
+);
+const TRIAGE_LOCALE = triage(
+  "feature",
+  "low",
+  "Invoices are always formatted in en-US. The request asks for the customer's locale; whether the currency follows the locale isn't said.",
+  "feature-small",
+);
 const TRIAGE_CSV = triage(
   "bugfix",
   "low",
@@ -401,6 +437,47 @@ const TRANSCRIPT_INVITE = `${[
   }),
 ].join("\n")}\n`;
 
+/** A triage attempt: reads the issue, answers with the class and risk. */
+const TRANSCRIPT_TRIAGE = `${[
+  line({ seq: 1, turn: 1, type: "turn.started" }),
+  line({
+    seq: 2,
+    turn: 1,
+    type: "session.started",
+    sessionId: "demo-session-triage",
+    model: "claude-haiku-5-5",
+    cwd: "/work/repo",
+    tools: ["Read", "Grep"],
+  }),
+  line({
+    seq: 3,
+    turn: 1,
+    type: "tool.started",
+    callId: "c1",
+    name: "Grep",
+    kind: "search",
+    input: { pattern: "lastRow|readRows", path: "src" },
+  }),
+  line({
+    seq: 4,
+    turn: 1,
+    type: "tool.completed",
+    callId: "c1",
+    name: "Grep",
+    status: "ok",
+    output: "src/export/csv.ts:41:export function readRows(text: string): string[][] {",
+  }),
+  line({
+    seq: 5,
+    turn: 1,
+    type: "turn.completed",
+    status: "completed",
+    result: "A bugfix, low risk: one function in one file, with a test.",
+    usage: usage(6_800, 420),
+    cost: { usd: 0.09, source: "reported" },
+  }),
+].join("\n")}\n`;
+
 export type DemoBlob = { mediaType: string; text: string };
 
 export const BLOB_TEXT = {
@@ -412,11 +489,18 @@ export const BLOB_TEXT = {
   triageDates: { mediaType: "application/json", text: TRIAGE_DATES },
   triageReadme: { mediaType: "application/json", text: TRIAGE_README },
   triagePricing: { mediaType: "application/json", text: TRIAGE_PRICING },
+  triageSessions: { mediaType: "application/json", text: TRIAGE_SESSIONS },
+  triageAudit: { mediaType: "application/json", text: TRIAGE_AUDIT },
+  triageSearch: { mediaType: "application/json", text: TRIAGE_SEARCH },
+  triageTimezone: { mediaType: "application/json", text: TRIAGE_TIMEZONE },
+  triageSignature: { mediaType: "application/json", text: TRIAGE_SIGNATURE },
+  triageLocale: { mediaType: "application/json", text: TRIAGE_LOCALE },
   planWebhookV1: { mediaType: "text/markdown", text: PLAN_WEBHOOK_V1 },
   planWebhookV2: { mediaType: "text/markdown", text: PLAN_WEBHOOK_V2 },
   planRateLimit: { mediaType: "text/markdown", text: PLAN_RATE_LIMIT },
   transcriptCsv: { mediaType: "application/x-ndjson", text: TRANSCRIPT_IMPLEMENT },
   transcriptInvite: { mediaType: "application/x-ndjson", text: TRANSCRIPT_INVITE },
+  transcriptTriage: { mediaType: "application/x-ndjson", text: TRANSCRIPT_TRIAGE },
 } as const satisfies Record<string, DemoBlob>;
 
 export type BlobName = keyof typeof BLOB_TEXT;
@@ -436,6 +520,13 @@ export const BLOB_HASH: Record<BlobName, string> = {
   planRateLimit: "sha256:98f4be189842d043d75cb895521878eee126bd4ed9c2b739f73e875700aa7c85",
   transcriptCsv: "sha256:8da91b2340327cf9bc0c97bb161c99bd610ec3627b1200e3794914b1740c4106",
   transcriptInvite: "sha256:ec75568369d2303619fea7638e854cc56b0273856ce1b505c135bf813cc2444b",
+  transcriptTriage: "sha256:95512724e1d55c5cc41f8357585894f241811b72477c9f3798365ecd73d92560",
+  triageSessions: "sha256:ff302d92a7134a39b705035395b02b81553beddeac4e93472cfde08fb125fcc0",
+  triageAudit: "sha256:d8dde10a81fd5ead19abf2f7e012c0da3bd0d0dc70b46c8f87e14bb8f76c5e58",
+  triageSearch: "sha256:c5b92ffe3b6b5ed87102729847b32d87c5910751ef60c052a46a6bff97f421e2",
+  triageTimezone: "sha256:61d63398ebf8728c22a5e7992af5a3c2b723e58df42d782afe4779c444645a0e",
+  triageSignature: "sha256:95cc5ca916fd947f88fa1c1ebd86ea0e3966ac5d0dd925eb2c92482af514c0ad",
+  triageLocale: "sha256:bf0018a581b44eb2d276147916a5c7cc198575eb5e47142ebcf64aecd4ab01cb",
 };
 
 /** Every demo blob by hash, as the blob route serves them. */

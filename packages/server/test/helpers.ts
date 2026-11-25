@@ -22,7 +22,7 @@ export function demoLive(): FactoryEvent[] {
 
 /** An app over the demo seed, reached in-process with `request`. */
 export function demoApp(options: Partial<Parameters<typeof createApp>[0]> = {}) {
-  const source = memorySource(demoEvents(), { owner: OWNER });
+  const source = memorySource(demoEvents(), { owner: OWNER, now: () => NOW });
   const api = createApp({
     source,
     version: "0.0.0-test",

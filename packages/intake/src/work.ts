@@ -303,7 +303,7 @@ export function workIntake(deps: WorkIntakeDeps) {
         deps.onError(`Could not notify the requester of ${externalId}`);
       }
     };
-    const requester = await findRequester(deps.get, repo, issue.number, source);
+    const requester = await findRequester(deps.get, repo, issue, source);
     if (!requester) return reject("requester_unknown");
     if (requester.bot && admission.ignoreBots) {
       await record({ ...base(source), outcome: "ignored", reason: "requester_is_bot" });

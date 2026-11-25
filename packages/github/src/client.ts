@@ -13,6 +13,8 @@ export const success = <T>(value: T): Result<T> => ({ ok: true, value });
 
 export interface TokenProvider {
   getToken(signal: AbortSignal): Promise<Result<string>>;
+  /** Installation providers return the token and its forge-issued expiration (epoch ms) together. */
+  getTokenWithExpiry?(signal: AbortSignal): Promise<Result<{ token: string; expiresAt: number }>>;
   readonly readOnly?: boolean;
 }
 export function staticToken(token: string): TokenProvider {

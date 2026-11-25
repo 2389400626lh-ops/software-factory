@@ -43,6 +43,8 @@ export type ScriptedExecutorOptions = {
   costUsd?: number;
   /** A run whose bundle the executor exports with every outcome. Default true. */
   exportResume?: boolean;
+  /** Store a transcript (JSON lines) for each attempt and return it with the outcome. */
+  transcripts?: boolean;
 };
 
 export type ScriptedExecutor = AgentStageExecutor & {
@@ -149,6 +151,18 @@ export function scriptedExecutor(options: ScriptedExecutorOptions): ScriptedExec
       counts.set(req.stage.id, n + 1);
       const step = options.script?.[req.stage.id]?.[n] ?? "submit";
       const resume = options.exportResume === false ? {} : { resume: bundle(req, n + 1) };
+      const transcript = options.transcripts
+        ? {
+            transcript: {
+              kind: "transcript" as const,
+              mediaType: "application/x-ndjson",
+              hash: await options.blobs.put(
+                `${JSON.stringify({ type: "turn", stage: req.stage, attempt: n + 1 })}\n`,
+                "application/x-ndjson",
+              ),
+            },
+          }
+        : {};
       if (step === "crash") return new Promise<AgentStageOutcome>(() => {});
       if (step === "hang") {
         while (!hooks.signal.aborted) {
@@ -170,6 +184,7 @@ export function scriptedExecutor(options: ScriptedExecutorOptions): ScriptedExec
           usage: usage(),
           summary: "Done.",
           ...resume,
+          ...transcript,
         };
       if (step === "budget_exceeded") return { kind: "budget_exceeded", usage: usage(), ...resume };
       if ("question" in step)
@@ -180,6 +195,7 @@ export function scriptedExecutor(options: ScriptedExecutorOptions): ScriptedExec
           ...(step.options ? { options: step.options } : {}),
           usage: usage(),
           resume: bundle(req, n + 1),
+          ...transcript,
         };
       if ("no_op" in step) return { kind: "no_op", reason: step.no_op, usage: usage() };
       return {
@@ -301,7 +317,8 @@ export function scriptedGates(
   };
 }
 
-export type EffectScript = "ok" | "fail" | "retryable";
+/** `queued`: a merge joins the merge queue (`status: "queued"`), as GitHub's does with one. */
+export type EffectScript = "ok" | "fail" | "retryable" | "queued";
 
 export type ScriptedEffectors = Effector[] & {
   /** Every call, in order (a redelivery included). */
@@ -323,6 +340,9 @@ export function scriptedEffectors(script: Record<string, EffectScript[]> = {}): 
   const calls: EffectRequest[] = [];
   const applied = new Map<string, EffectResult>();
   const tries = new Map<string, number>();
+  /** The pull request each run opened, by run id. */
+  const opened = new Map<string, number>();
+  let nextPullNumber = 100;
   const list = Object.entries(APPROVAL).map(
     ([name, requiresApproval]): Effector => ({
       name,
@@ -346,18 +366,31 @@ export function scriptedEffectors(script: Record<string, EffectScript[]> = {}): 
             error: { code: "forge_unavailable", message: "502 from the forge" },
             retryable: true,
           };
-        const number = 100 + applied.size;
+        // A ready mark and a merge act on the pull request the run opened; anything else opens
+        // a new one.
+        const number =
+          name === "github.merge_pull_request" || name === "github.mark_ready"
+            ? (opened.get(req.runId) ?? nextPullNumber)
+            : nextPullNumber;
+        if (name !== "github.comment") nextPullNumber++;
+        if (name === "github.open_pull_request") opened.set(req.runId, number);
+        const url = `https://github.example/${req.workItem.repo ?? "acme/app"}/pull/${number}`;
+        const pull = { number, url, headSha: req.change?.git.headSha ?? "" };
+        // The merge effector's shape: the pull request, then `merged` with the commit that landed
+        // on the base, or `queued` when the base has a merge queue.
         const result: EffectResult = {
           ok: true,
           result:
-            name === "github.merge_pull_request"
-              ? { merged: true, sha: req.change?.git.headSha ?? "" }
-              : {
-                  number,
-                  url: `https://github.example/${req.workItem.repo ?? "acme/app"}/pull/${number}`,
-                  headSha: req.change?.git.headSha ?? "",
-                },
-          externalUrl: `https://github.example/${req.workItem.repo ?? "acme/app"}/pull/${number}`,
+            name !== "github.merge_pull_request"
+              ? pull
+              : step === "queued"
+                ? { ...pull, status: "queued", queueEntryId: `MQE_${number}` }
+                : {
+                    ...pull,
+                    status: "merged",
+                    mergeSha: sha256Hex(`merge:${req.idempotencyKey}`).slice(0, 40),
+                  },
+          externalUrl: url,
         };
         applied.set(req.idempotencyKey, result);
         return result;

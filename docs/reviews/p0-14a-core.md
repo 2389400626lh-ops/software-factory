@@ -1,6 +1,6 @@
 # P0-14a: review of the durable core and the run state machine
 
-- **Scope:** `packages/core` and `packages/store` (P0-02), `packages/runs` (P0-12), as merged on `main` at `7a3072c`.
+- **Scope:** `packages/core` and `packages/store` (P0-02), `packages/runs` (P0-12; since retired in Phase 1 and replaced by `packages/workflow`), as merged on `main` at `7a3072c`.
 - **Reviewer:** Claude Fable 5.2, for the lead to triage. No code under review was changed.
 - **Date:** 2026-11-24.
 

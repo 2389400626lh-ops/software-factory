@@ -4,6 +4,7 @@
  */
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
+import { RunPhaseNote } from "@/components/agent/RunPhase";
 import { GateSummary, RiskBadge, RunStateBadge, StageRail } from "@/components/bits";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -17,7 +18,8 @@ import { NOT_AVAILABLE } from "@/data/client";
 import { useFactory, useMe, useNow, useRuns } from "@/data/react";
 import { minutes, money, plural, relative } from "@/lib/format";
 import { checkBulkApprove } from "@/model/bulk";
-import { BOARD_COLUMNS, boardColumnOf, RUN_STATE_LABEL, semanticOfRun } from "@/model/states";
+import { phaseOf, retryable, runStateLabel } from "@/model/phase";
+import { BOARD_COLUMNS, boardColumnOf, semanticOfRun } from "@/model/states";
 import type { RunSummary, SemanticState } from "@/model/types";
 import { usePrefs } from "@/theme/prefs";
 import { RUNS_COLUMNS } from "./runs-columns.ts";
@@ -99,48 +101,52 @@ function Board({ runs, now }: { runs: RunSummary[]; now: number }) {
                 {col.label} · {items.length}
               </h2>
               <ul className="sf-board__list">
-                {items.map((r) => (
-                  <li key={r.id}>
-                    <Card interactive>
-                      <CardHeader
-                        titleAs="h3"
-                        title={
-                          <Link to="/runs/$runId" params={{ runId: r.id }}>
-                            {r.title}
-                          </Link>
-                        }
-                        description={
-                          <code>
-                            {r.template.name} v{r.template.version}
-                          </code>
-                        }
-                      />
-                      <CardContent>
-                        <div className="sf-board__meta">
-                          <RunStateBadge state={r.state} />
-                          <RiskBadge risk={r.risk} />
-                          {r.verifyOnly && <Badge tone="info">verify-only</Badge>}
-                          {r.forgeStatus && (
-                            <span className="sf-muted" data-forge-status>
-                              {r.forgeStatus}
-                            </span>
-                          )}
-                          {r.blocked && (
-                            <code className="sf-s" data-s="blocked">
-                              {r.blocked.reason}
+                {items.map((r) => {
+                  const phase = phaseOf(r);
+                  return (
+                    <li key={r.id}>
+                      <Card interactive>
+                        <CardHeader
+                          titleAs="h3"
+                          title={
+                            <Link to="/runs/$runId" params={{ runId: r.id }}>
+                              {r.title}
+                            </Link>
+                          }
+                          description={
+                            <code>
+                              {r.template.name} v{r.template.version}
                             </code>
-                          )}
-                        </div>
-                        <StageRail stages={r.stages} />
-                        <div className="sf-board__meta sf-muted">
-                          <GateSummary gates={r.gates} />
-                          <span className="sf-mono">{money(r.costUsd)}</span>
-                          <span>{relative(r.updatedAt, now)}</span>
-                        </div>
-                      </CardContent>
-                    </Card>
-                  </li>
-                ))}
+                          }
+                        />
+                        <CardContent>
+                          <div className="sf-board__meta">
+                            <RunStateBadge state={r.state} phase={phase} />
+                            <RiskBadge risk={r.risk} />
+                            {r.verifyOnly && <Badge tone="info">verify-only</Badge>}
+                            {r.forgeStatus && (
+                              <span className="sf-muted" data-forge-status>
+                                {r.forgeStatus}
+                              </span>
+                            )}
+                            {r.blocked && (
+                              <code className="sf-s" data-s="blocked">
+                                {r.blocked.reason}
+                              </code>
+                            )}
+                          </div>
+                          {phase && <RunPhaseNote phase={phase} now={now} compact />}
+                          <StageRail stages={r.stages} />
+                          <div className="sf-board__meta sf-muted">
+                            <GateSummary gates={r.gates} />
+                            <span className="sf-mono">{money(r.costUsd)}</span>
+                            <span>{relative(r.updatedAt, now)}</span>
+                          </div>
+                        </CardContent>
+                      </Card>
+                    </li>
+                  );
+                })}
                 {items.length === 0 && <li className="sf-muted sf-board__empty">None</li>}
               </ul>
             </section>
@@ -160,7 +166,7 @@ function Table({ runs, now }: { runs: RunSummary[]; now: number }) {
     id: r.id,
     title: r.title,
     template: `${r.template.name} v${r.template.version}`,
-    state: RUN_STATE_LABEL[r.state],
+    state: runStateLabel(r),
     risk: r.risk ?? (r.verifyOnly ? "verify-only" : "—"),
     gates: r.gates.total
       ? `${r.gates.passed}/${r.gates.total}${r.gates.advisoryFindings ? " !" : ""}`
@@ -175,7 +181,8 @@ function Table({ runs, now }: { runs: RunSummary[]; now: number }) {
     high: "pink",
     "verify-only": "blue",
   };
-  for (const r of runs) tagTones[RUN_STATE_LABEL[r.state]] = STATE_TAG[semanticOfRun(r.state)];
+  for (const r of runs)
+    tagTones[runStateLabel(r)] = STATE_TAG[phaseOf(r)?.s ?? semanticOfRun(r.state)];
 
   // DataTable keeps its own copy of the rows: remount it when what a row says changes
   const version = runs
@@ -197,10 +204,16 @@ function Table({ runs, now }: { runs: RunSummary[]; now: number }) {
     if (r.ok) toast.success(`Approved ${plural(r.value.approved.length, "run")}`);
     else toast.error("Bulk approve refused", { description: r.error });
   };
+  // A retry the engine would refuse (a gate failure) is never sent
+  const canRetry = retryable(chosen);
   const each = async (kind: "cancel" | "retry") => {
     let n = 0;
-    for (const x of chosen) if ((await client.act(x.id, { kind })).ok) n++;
-    toast(`${kind === "cancel" ? "Canceled" : "Retried"} ${plural(n, "run")}`);
+    const targets = kind === "retry" ? canRetry : chosen;
+    for (const x of targets) if ((await client.act(x.id, { kind })).ok) n++;
+    const skipped = chosen.length - targets.length;
+    toast(
+      `${kind === "cancel" ? "Canceled" : "Retried"} ${plural(n, "run")}${skipped > 0 ? ` · skipped ${plural(skipped, "run")} a retry can't help` : ""}`,
+    );
   };
 
   return (
@@ -231,10 +244,16 @@ function Table({ runs, now }: { runs: RunSummary[]; now: number }) {
           <Button
             size="sm"
             variant="secondary"
-            disabled={selected.length === 0}
+            disabled={canRetry.length === 0}
+            title={
+              selected.length > 0 && canRetry.length === 0
+                ? "Only a blocked run whose block a retry can clear; a gate failure needs guidance, a waiver or cancel"
+                : undefined
+            }
             onClick={() => each("retry")}
           >
             Retry
+            {canRetry.length > 0 && canRetry.length < chosen.length ? ` ${canRetry.length}` : ""}
           </Button>
         )}
         {caps.actions.has("cancel") && (

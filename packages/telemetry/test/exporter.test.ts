@@ -239,6 +239,31 @@ describe("createOtlpExporter", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  it("interrupts in-flight retries and counts the full remaining queue at the shutdown deadline", async () => {
+    const backingOff = Promise.withResolvers<void>();
+    const exporter = createOtlpExporter({
+      endpoint: "http://collector.test/v1/traces",
+      maxBatchSize: 1,
+      shutdownTimeoutMs: 25,
+      fetch: async () => ({ ok: false, status: 503 }),
+      sleep: () => {
+        backingOff.resolve();
+        return new Promise(() => {});
+      },
+    });
+    exporter.enqueue([makeSpan(1), makeSpan(2), makeSpan(3)]);
+    await backingOff.promise;
+    await Promise.all([exporter.shutdown(), exporter.shutdown(), exporter.flush()]);
+    expect(exporter.stats()).toEqual({
+      exported: 0,
+      dropped: 3,
+      queued: 0,
+      retries: 1,
+      failures: 1,
+      batches: 0,
+    });
+  });
+
   it("aborts timed-out requests and retries before dropping", async () => {
     let aborts = 0;
     const fetchMock = vi.fn<FetchLike>(

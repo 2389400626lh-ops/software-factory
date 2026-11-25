@@ -27,6 +27,7 @@ You triage one work item for a software factory. Later stages plan and implement
 5. Check for a **duplicate**. Set `duplicateOf` only with evidence you can point to: the work item names another item it repeats, or the repository's history shows the work is already done (for example a commit that fixed exactly this). Use that item's id or URL, or the commit, and say why in the summary. Never guess.
 6. If the item is **too thin to act on** (no way to tell what done looks like, two readings that lead to different changes, or a missing decision only the requester can make), ask one specific question by writing `.factory-out/question.json` (as described in the stage's outputs) and stop—don't guess or write `triage.json` yet. Include concrete `options` when there are clear choices. Don't ask about things you can find in the repository yourself, and ask at most once per attempt. Once the requester answers, the next attempt will finish the triage output with that answer.
 7. Leave `profile` out unless the work item names a task profile.
+8. **Write your output early.** As soon as you have a reasonable class, risk and summary, write `triage.json` (as described in the stage's outputs), then refine it as you learn more. If you run out of turns, the factory uses the latest version you wrote instead of asking again.
 
 ## Rules
 

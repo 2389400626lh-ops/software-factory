@@ -38,6 +38,13 @@ export type ChangeStats = { paths: string[]; linesChanged: number; filesChanged:
 
 export const NO_CHANGE: ChangeStats = { paths: [], linesChanged: 0, filesChanged: 0 };
 
+/**
+ * A change whose paths and size couldn't be read (the forge didn't answer). It is not an empty
+ * diff: CEL sees no `change` at all, so an expression that reads it fails, and a risk rule that
+ * fails counts as matching (`classify` fails closed).
+ */
+export const UNKNOWN_CHANGE = "unknown" as const;
+
 export type CelScope = {
   shapes: Record<string, CelShape>;
   bindings: Record<string, unknown>;
@@ -48,7 +55,7 @@ export type ScopeInput = {
   params?: Record<string, unknown>;
   risk?: RiskTier;
   run?: { id: string; status: string; reason?: string };
-  change?: ChangeStats;
+  change?: ChangeStats | typeof UNKNOWN_CHANGE;
   /** Artifacts CEL may read: their declared schema and, when known, their JSON content. */
   artifacts?: Record<string, { schema?: ArtifactSchema; content?: unknown }>;
 };
@@ -67,7 +74,9 @@ function workShape(): CelShape {
 const RESERVED = new Set(["work", "change", "risk", "run", "params", "runner", "event"]);
 
 export function scopeOf(input: ScopeInput): CelScope {
-  const change = input.change ?? NO_CHANGE;
+  const unknown = input.change === UNKNOWN_CHANGE;
+  const change: ChangeStats =
+    input.change === undefined || input.change === UNKNOWN_CHANGE ? NO_CHANGE : input.change;
   const params = input.params ?? {};
   const shapes: Record<string, CelShape> = {
     work: workShape(),
@@ -92,6 +101,7 @@ export function scopeOf(input: ScopeInput): CelScope {
     },
     params,
   };
+  if (unknown) delete bindings.change;
   for (const [name, artifact] of Object.entries(input.artifacts ?? {})) {
     if (RESERVED.has(name) || artifact.schema === undefined) continue;
     shapes[name] = fromJsonSchema(artifact.schema as JsonSchemaNode);
@@ -214,8 +224,11 @@ export function tierAbove(a: RiskTier, b: RiskTier): boolean {
 
 export type Classification = {
   tier: RiskTier;
-  /** The rule that set the tier, or `default`. */
-  rule: number | "default";
+  /**
+   * The rule that set the tier, `default`, or what set the floor when the floor won (`triage`
+   * for the triage agent's own tier).
+   */
+  rule: number | "default" | "triage";
   /** Rules that failed to evaluate. They count as matching: classification fails closed. */
   errors: { rule: number; error: string }[];
 };
@@ -228,9 +241,11 @@ export function classify(
   risk: { classify?: { when: string; tier: RiskTier }[]; default: RiskTier } | undefined,
   scope: CelScope,
   floor?: RiskTier,
+  /** What set the floor: `triage` (the agent's own tier) or the rule an earlier pass found. */
+  floorRule: Classification["rule"] = "default",
 ): Classification {
   let tier: RiskTier = risk?.default ?? "low";
-  let rule: number | "default" = "default";
+  let rule: Classification["rule"] = "default";
   const errors: Classification["errors"] = [];
   (risk?.classify ?? []).forEach((r, i) => {
     const matched = evalCondition(r.when, scope);
@@ -242,7 +257,7 @@ export function classify(
   });
   if (floor !== undefined && tierAbove(floor, tier)) {
     tier = floor;
-    rule = "default";
+    rule = floorRule;
   }
   return { tier, rule, errors };
 }

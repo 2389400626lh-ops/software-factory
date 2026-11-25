@@ -335,7 +335,7 @@ spec:
     } finally {
       await gh.close();
     }
-  });
+  }, 30_000); // Three verifications with real git: 2-3 s alone, over 5 s on a loaded 2-CPU runner.
 
   it("skips a repository whose base has no .factory/ and reports a broken workflow as an error", async () => {
     const bare = await fixtureRepo();

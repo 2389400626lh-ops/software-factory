@@ -89,6 +89,11 @@ export type Capabilities = {
   workflows: boolean;
   /** Stored blobs by hash: plans, triage results, transcripts (Milestone 1b) */
   blobs: boolean;
+  /**
+   * Agent runs (Milestone 1b): plan review, decisions, questions and every agent action. False on
+   * a verify-only server, which shows no agent screens or actions.
+   */
+  agents: boolean;
 };
 
 export const ALL_ACTIONS: ReadonlySet<RunAction["kind"]> = new Set<RunAction["kind"]>([
@@ -117,6 +122,7 @@ export const FULL_CAPABILITIES: Capabilities = {
   workItems: true,
   workflows: true,
   blobs: true,
+  agents: true,
 };
 
 /** The live stream's health, for the "live · synced" footer and the shell. */
@@ -137,6 +143,12 @@ export type BlobText = { hash: string; mediaType: string; text: string };
 export interface FactoryClient {
   readonly source: DataSource;
   readonly capabilities: Capabilities;
+  /**
+   * The factory's owner. The engine lets the owner answer an agent's question on anyone's run
+   * (and steer it), not only the person the question asks. Over the API the signed-in person is
+   * the owner (GET me: "the local owner in solo mode").
+   */
+  readonly ownerId: string;
   /** The live stream's health; fixtures are always live */
   connection(): ConnectionState;
   subscribeConnection(listener: (state: ConnectionState) => void): Unsubscribe;

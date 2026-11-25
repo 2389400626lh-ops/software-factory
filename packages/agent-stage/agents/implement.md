@@ -15,6 +15,7 @@ You implement one work item in a checkout of the repository. Deterministic gates
 4. Make the change. Touch only what the work item needs; no drive-by refactors, renames or formatting of code you didn't change.
 5. **Run the repository's own checks**: the lint, typecheck and test commands from its scripts, Makefile or CI configuration. Fix every failure your change causes. If a check fails on the base commit too, leave it and say so in your summary.
 6. If gate results from a previous attempt are in the stage's context, fix exactly what they report first, then run the checks again.
+7. When you receive review remarks on a pull request, answer each one in `.factory-out/review-response.md`. Include the file and line when given. Describe the change you made or explain why you kept the code as written. The factory posts your response on the pull request.
 
 ## Rules
 

@@ -32,23 +32,21 @@ export function graphPull(pull: Record<string, unknown>): PullResult {
   return { number: number(pull.number), url: link(pull.url), headSha: string(pull.headRefOid) };
 }
 
-function pulls(context: Context, head?: string) {
-  const query = new URLSearchParams({ state: "all" });
-  if (head) query.set("head", `${context.owner}:${head}`);
+async function findByHead(context: Context, ref: string, base: string, openOnly = false) {
+  const query = new URLSearchParams({
+    state: openOnly ? "open" : "all",
+    head: `${context.owner}:${ref}`,
+  });
+  if (openOnly) query.set("base", base);
   query.set("per_page", "100");
-  return context.options.client.pages(
+  const result = await context.options.client.pages(
     `${context.path}/pulls?${query}`,
     (value) => array(value).map(object),
-    {
-      signal: context.signal,
-    },
+    { signal: context.signal },
   );
-}
-
-async function findByHead(context: Context, ref: string) {
-  const result = await pulls(context, ref);
   if (!result.ok) return transportError(result.error);
   const matches = result.value.filter((pull) => {
+    if ((openOnly && pull.state !== "open") || object(pull.base).ref !== base) return false;
     const head = object(pull.head);
     if (head.ref !== ref) return false;
     if (head.repo != null)
@@ -57,7 +55,7 @@ async function findByHead(context: Context, ref: string) {
     return owner?.toLowerCase() === context.owner.toLowerCase() && labelRef === ref;
   });
   const pull =
-    matches.find((pull) => hasMarker(pull, context)) ??
+    matches.find((pull) => hasMarker(pull, context, "end")) ??
     matches.find((pull) => pull.state === "open") ??
     matches[0];
   return { ok: true as const, value: pull && restPull(pull) };
@@ -80,12 +78,22 @@ function sourceNumber(context: Context, kind: "issue" | "pull_request") {
   return positiveInt(value) ? value : undefined;
 }
 
-function hasMarker(item: Record<string, unknown>, { options, marker }: Context) {
+function hasMarker(
+  item: Record<string, unknown>,
+  { options, marker }: Context,
+  position: "start" | "end",
+) {
   if (typeof item.body !== "string") return false;
   const body = item.body.trimEnd();
-  if (body !== marker && !body.startsWith(`${marker}\n\n`) && !body.endsWith(`\n\n${marker}`))
-    return false;
-  return item.user != null && object(item.user).login === options.botLogin;
+  const marked =
+    position === "start" ? body.startsWith(`${marker}\n\n`) : body.endsWith(`\n\n${marker}`);
+  return (
+    (marked || body === marker) && item.user != null && object(item.user).login === options.botLogin
+  );
+}
+
+function escapeMarkers(text: string) {
+  return text.replaceAll("<!-- factory:effect ", "&lt;!-- factory:effect ");
 }
 
 export async function openPull(context: Context) {
@@ -102,7 +110,7 @@ export async function openPull(context: Context) {
   if (headline !== undefined && typeof headline !== "string")
     return fail("invalid_params", "The readiness headline must be text");
 
-  const earlier = await findByHead(context, head);
+  const earlier = await findByHead(context, head, base, true);
   if (!earlier.ok) return earlier;
   if (earlier.value) return applied(earlier.value);
 
@@ -121,13 +129,19 @@ export async function openPull(context: Context) {
     (value) => restPull(object(value)),
     {
       method: "POST",
-      body: { title: request.workItem.title, body, base, head, draft: true },
+      body: {
+        title: Array.from(request.workItem.title).slice(0, 256).join(""),
+        body,
+        base,
+        head,
+        draft: true,
+      },
       signal,
     },
   );
   if (!created.ok && created.error.status === 422) {
     // GitHub may have accepted a concurrent create between the lookup and this POST.
-    const recovered = await findByHead(context, head);
+    const recovered = await findByHead(context, head, base, true);
     if (!recovered.ok) return recovered;
     if (recovered.value) return applied(recovered.value);
   }
@@ -140,8 +154,12 @@ export async function comment(context: Context) {
     options: { client },
     path,
     signal,
-    marker,
   } = context;
+  const update = request.params.mode === "update_in_place";
+  const revision = request.params.revision;
+  if (update && (!positiveInt(revision) || !/^r_[A-Za-z0-9]+$/.test(request.runId)))
+    return fail("invalid_params", "Updating a status comment requires a run and positive revision");
+  const marker = update ? `<!-- factory:status ${request.runId} -->` : context.marker;
   const target =
     request.params.number ??
     sourceNumber(context, "issue") ??
@@ -160,12 +178,32 @@ export async function comment(context: Context) {
     const comment = object(value);
     return { id: number(comment.id), number: target, url: link(comment.html_url) };
   };
-  const existing = prior.value.find((item) => hasMarker(item, context));
-  if (existing) return applied(decode(existing));
+  const existing = prior.value.find((item) => hasMarker(item, { ...context, marker }, "start"));
+  const body = [
+    marker,
+    ...(update ? [`<!-- factory:revision ${revision} -->`] : []),
+    escapeMarkers(text),
+  ].join("\n\n");
+  if (existing) {
+    if (!update) return applied(decode(existing));
+    const previous = Number(
+      String(existing.body)
+        .split("\n\n")[1]
+        ?.match(/^<!-- factory:revision (\d+) -->$/)?.[1] ?? 0,
+    );
+    if (previous >= Number(revision)) return applied(decode(existing));
+    return asEffect(
+      await client.request(`${path}/issues/comments/${number(existing.id)}`, decode, {
+        method: "PATCH",
+        body: { body },
+        signal,
+      }),
+    );
+  }
   return asEffect(
     await client.request(endpoint, decode, {
       method: "POST",
-      body: { body: `${marker}\n\n${text}` },
+      body: { body },
       signal,
     }),
   );
@@ -178,7 +216,7 @@ async function resolvePullNumber(context: Context): Promise<number | EffectFailu
       ? params.number
       : fail("invalid_params", "The pull request number must be a positive integer");
   if (change) {
-    const found = await findByHead(context, branch(change.git.ref));
+    const found = await findByHead(context, branch(change.git.ref), branch(change.git.baseRef));
     if (!found.ok) return found;
     if (found.value) return found.value.number;
   }
@@ -192,8 +230,9 @@ export async function readPull<T>(
   context: Context,
   fields: string,
   decode: (pull: Record<string, unknown>) => T,
+  number?: number,
 ) {
-  const target = await resolvePullNumber(context);
+  const target = number ?? (await resolvePullNumber(context));
   if (typeof target !== "number") return target;
   const response = await graphql(
     context,
@@ -230,36 +269,93 @@ export async function markReady(context: Context) {
   if (!prior.ok) return prior;
   if (!prior.value.draft) return applied(prior.value.pull);
 
-  const result = await graphql(
+  const result = await markReadyPull(context, prior.value.id, prior.value.pull.number);
+  return result.ok ? applied(result.value) : result;
+}
+
+export function markReadyPull(context: Context, id: string, target: number) {
+  return graphql(
     context,
     `mutation EffectMarkReady($input: MarkPullRequestReadyForReviewInput!) {
       markPullRequestReadyForReview(input: $input) { pullRequest { ${pullFields} isDraft } }
     }`,
-    { input: mutationInput(context, prior.value.id) },
+    { input: mutationInput(context, id) },
     (data) => {
       const pull = object(object(data.markPullRequestReadyForReview).pullRequest);
-      if (pull.isDraft !== false || pull.number !== prior.value.pull.number) throw Error();
+      if (pull.isDraft !== false || pull.number !== target) throw Error();
       return graphPull(pull);
     },
   );
-  return result.ok ? applied(result.value) : result;
+}
+
+async function findRevert(context: Context, mergedAt: number) {
+  const perPage = 100;
+  for (let page = 1; ; page++) {
+    // A revert can only have been opened after the original PR merged. Read newest first
+    // so recovery stops at the marker or that date, even if the revert has been closed.
+    const result = await context.options.client.request(
+      `${context.path}/pulls?state=all&sort=created&direction=desc&per_page=${perPage}&page=${page}`,
+      (value) =>
+        array(value).map((item) => {
+          const pull = object(item);
+          const createdAt = Date.parse(string(pull.created_at));
+          if (!Number.isFinite(createdAt)) throw Error();
+          return { pull, createdAt };
+        }),
+      { signal: context.signal },
+    );
+    if (!result.ok) return transportError(result.error);
+    for (const { pull, createdAt } of result.value) {
+      if (createdAt < mergedAt) return { ok: true as const, value: undefined };
+      if (hasMarker(pull, context, "end")) return { ok: true as const, value: restPull(pull) };
+    }
+    if (result.value.length < perPage) return { ok: true as const, value: undefined };
+  }
 }
 
 export async function revert(context: Context) {
-  const original = await readPull(context, "merged", (item) => ({
-    number: number(item.number),
-    id: string(item.id),
-    merged: boolean(item.merged),
-  }));
+  const { pullRequest, reason } = context.request.params;
+  let target: number | undefined;
+  if (pullRequest !== undefined) {
+    const number =
+      pullRequest !== null && typeof pullRequest === "object" && "number" in pullRequest
+        ? pullRequest.number
+        : undefined;
+    if (!positiveInt(number))
+      return fail("invalid_params", "The source pull request must have a positive integer number");
+    target = number;
+  }
+  if (reason !== undefined && typeof reason !== "string")
+    return fail("invalid_params", "The revert reason must be text");
+
+  const original = await readPull(
+    context,
+    "mergedAt",
+    (item) => ({
+      number: number(item.number),
+      id: string(item.id),
+      mergedAt: item.mergedAt === null ? undefined : Date.parse(string(item.mergedAt)),
+    }),
+    target,
+  );
   if (!original.ok) return original;
-  if (!original.value.merged)
+  if (original.value.mergedAt === undefined)
     return fail("not_merged", "Only a merged pull request can be reverted");
+  if (!Number.isFinite(original.value.mergedAt))
+    return fail("github_response", "GitHub returned an invalid pull request merge date");
 
-  const existing = await pulls(context);
-  if (!existing.ok) return transportError(existing.error);
-  const recovered = existing.value.find((pull) => hasMarker(pull, context));
-  if (recovered) return applied(restPull(recovered));
+  const recovered = await findRevert(context, original.value.mergedAt);
+  if (!recovered.ok) return recovered;
+  if (recovered.value) return applied(recovered.value);
 
+  const explanation = reason?.trim();
+  const body = [
+    `Reverts #${original.value.number}.`,
+    explanation && escapeMarkers(explanation),
+    context.marker,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
   const result = await graphql(
     context,
     `mutation EffectRevert($input: RevertPullRequestInput!) {
@@ -269,7 +365,7 @@ export async function revert(context: Context) {
       input: {
         ...mutationInput(context, original.value.id),
         draft: true,
-        body: `Reverts #${original.value.number}.\n\n${context.marker}`,
+        body,
       },
     },
     (data) => {

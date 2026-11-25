@@ -22,6 +22,7 @@ CI lives in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Every job
 | `cel-wasm` | `gofmt`, `go vet` and `go test` for `go/cel-wasm` (the CEL engine's Go side, including the cost estimator for `dyn` operands) | hook | `scripts/ci/cel-wasm-test.sh` |
 | `sandbox-suite` | Docker and SSH sandbox conformance (P0-06, P0-17), with `bun run check` on | hook | `scripts/ci/sandbox-suite.sh` (wraps `packages/sandbox/fixtures/check.sh`) |
 | `gateway-stack` | The gateway stack (P0-08) on Docker, its tests on Node and Bun, and the mutation check | hook | `scripts/ci/gateway-stack.sh` (wraps `spikes/gateway/run.sh --mutations`) |
+| `redteam` | The red-team suite (P1-34): a compromised agent against the real sandbox, gateway, git proxy, model proxy and gates, on Docker | always | `REDTEAM_SUITE=1 bun run test packages/redteam`, after building `factory-net` |
 | `dco` | Every commit in a pull request has a DCO sign-off from its author | pull requests | `scripts/ci/dco-check.sh` |
 | `ci-passed` | Fails if any job above failed or was cancelled | always | inline `jq` check |
 
@@ -55,7 +56,7 @@ Locally, a hook whose code exists but whose input is missing (no `SF_TEST_POSTGR
 
 To narrow this later, add a changed-paths step to `detect` and gate both jobs on it, keeping `push` to `main` unconditional. Skipped jobs count as passed in `CI passed`, so a gate would not break branch protection.
 
-Both suites bind fixed ports and fixed container names on `127.0.0.1`: `57122` (sshd) for the sandbox suite, `59000`–`59041` for the gateway, and containers named `sf-p0-17-*` and `sf-p0-08-*`. Each job runs on its own runner, so there is no clash in CI. `bun run ci` runs them one after the other, and it must: the gateway's mutation check edits broker source while the sandbox suite reads it.
+The sandbox suite publishes its sshd fixture on an ephemeral `127.0.0.1` port (P1-29; it passes the port to the tests as `SANDBOX_SSH_PORT`). The gateway suite binds fixed ports `59000`–`59041`. Containers are named `sf-p0-17-*` and `sf-p0-08-*`, all on `127.0.0.1`. Each job runs on its own runner, so there is no clash in CI. `bun run ci` runs them one after the other, and it must: the gateway's mutation check edits broker source while the sandbox suite reads it.
 
 ### Adding a hook
 
@@ -171,7 +172,7 @@ Phase 1 (P1-10), verified locally on macOS arm64 with Node 24.22.3, Bun 1.4.5, D
 Not verified:
 
 - ~~The workflow has not run on GitHub Actions.~~ It has run on every push to `main` since 2026-11-24, including the Postgres service and the `ci-passed` check.
-- The two new jobs have not run on GitHub Actions. On `ubuntu-latest` they need Compose v2 and `ssh-keygen`, and the gateway runs its read-only containers as the runner's own UID (`id -u`), which has not been checked on a runner. Their timeouts (20 and 25 minutes) are set from local timings, not runner timings. Anonymous Docker Hub pulls on shared runners can be rate-limited, which would fail the job.
+- The two new jobs have not run on GitHub Actions. On `ubuntu-latest` they need Compose v2 and `ssh-keygen`, and the gateway runs its read-only containers as the runner's own UID (`id -u`), which has not been checked on a runner. Their timeouts were set from local timings (20 and 25 minutes); the sandbox suite's became 40 after Wave 8 grew the suite past 20 minutes on a runner. Anonymous Docker Hub pulls on shared runners can be rate-limited, which would fail the job.
 - The Linux install paths of gitleaks and actionlint have only been checked against their published checksums, not run on a Linux machine.
 - The license check has not been run against a package set with a real GPL dependency. Its logic was checked with probes only.
 

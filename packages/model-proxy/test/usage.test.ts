@@ -14,7 +14,13 @@ describe("extractUsage", () => {
           cache_read_input_tokens: 2,
         },
       }),
-    ).toEqual({ inputTokens: 10, outputTokens: 4, cacheTokens: 5 });
+    ).toEqual({
+      inputTokens: 10,
+      outputTokens: 4,
+      cacheTokens: 5,
+      cacheReadTokens: 2,
+      cacheWriteTokens: 3,
+    });
     expect(extractUsage("openai", { usage: { prompt_tokens: 7, completion_tokens: 2 } })).toEqual({
       inputTokens: 7,
       outputTokens: 2,

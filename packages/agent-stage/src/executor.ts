@@ -35,6 +35,7 @@ import type {
   AgentStageRequest,
   BlobStore,
   GitProxy,
+  GitPushRecord,
   GitSession,
   ProducedArtifact,
   Result,
@@ -51,7 +52,9 @@ import {
   head,
   push,
   REPO_DIR,
+  remoteTip,
 } from "./git.ts";
+import { defaultHarnessModel } from "./harnesses.ts";
 import { gitChangeHash, questionIdFor, sha256Ref } from "./hash.ts";
 import {
   checkQuestion,
@@ -140,12 +143,13 @@ export const DEFAULT_BOT_IDENTITY = {
   name: "agentrail-factory[bot]",
   email: "factory-bot@agentrail.invalid",
 };
+const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
 const TRANSCRIPT_MEDIA_TYPE = "application/x-ndjson";
 const RUN_DIR = "run";
 const MIN_HEARTBEAT_MS = 10;
 const CLEANUP_BOUND_MS = 60_000;
 
-type StopReason = "canceled" | "lease_lost" | "deadline";
+type StopReason = "canceled" | "deadline";
 
 const INFRA_ERRORS = new Set([
   "harness_crashed",
@@ -171,23 +175,91 @@ export function modelBaseUrl(harness: HarnessKind, proxyUrl: string): string {
   return harness === "codex" ? `${base}/openai/v1` : `${base}/anthropic`;
 }
 
-export function createAgentStageExecutor(deps: AgentStageDeps): AgentStageExecutor {
+/** Keep one renewal loop around the entire worker operation, including its outer network lane. */
+export function leasedExecutor(run: AgentStageExecutor["run"]): AgentStageExecutor {
   return {
     async run(request, hooks) {
-      const attempt = new Attempt(deps, request, hooks);
+      const lost = new AbortController();
+      let pending: Promise<void> | undefined;
+      function renew() {
+        if (lost.signal.aborted) return;
+        pending ??= hooks
+          .heartbeat()
+          .then(
+            (alive) => {
+              if (!alive) lost.abort();
+            },
+            () => lost.abort(),
+          )
+          .finally(() => {
+            pending = undefined;
+          });
+        return pending;
+      }
+      const timer = setInterval(renew, Math.max(MIN_HEARTBEAT_MS, hooks.heartbeatMs));
       try {
-        return await attempt.run();
-      } catch (error) {
-        return attempt.failed({
-          code: "internal_error",
-          message: messageOf(error),
-          retryable: false,
+        const outcome = await run(request, {
+          ...hooks,
+          signal: AbortSignal.any([hooks.signal, lost.signal]),
         });
+        // Give the scheduler a fresh lease for persisting the outcome.
+        await renew();
+        if (lost.signal.aborted && outcome.kind !== "canceled") {
+          const notes = [...(outcome.notes ?? [])];
+          if (outcome.kind === "failed" && outcome.error.code === "push_refused")
+            notes.push(outcome.error.message);
+          return { kind: "canceled", usage: outcome.usage, ...(notes.length ? { notes } : {}) };
+        }
+        return outcome;
       } finally {
-        await attempt.dispose();
+        clearInterval(timer);
+        await pending;
       }
     },
   };
+}
+
+export function createAgentStageExecutor(deps: AgentStageDeps): AgentStageExecutor {
+  return leasedExecutor((request, hooks) => runAgentAttempt(deps, request, hooks));
+}
+
+/** Run inside a leasedExecutor. factory up also owns a lane outside the attempt. */
+export async function runAgentAttempt(
+  deps: AgentStageDeps,
+  request: AgentStageRequest,
+  hooks: AgentStageHooks,
+): Promise<AgentStageOutcome> {
+  const attempt = new Attempt(deps, request, hooks);
+  let outcome: AgentStageOutcome;
+  let audit: Step<void>;
+  try {
+    outcome = await attempt.run();
+  } catch (error) {
+    outcome = attempt.failed({
+      code: "internal_error",
+      message: messageOf(error),
+      retryable: false,
+    });
+  } finally {
+    audit = await attempt.dispose();
+  }
+  if (!audit.ok) {
+    const error = { code: audit.error.code, message: attempt.guard.redact(audit.error.message) };
+    if (error.code === "push_refused" || outcome.kind !== "failed") {
+      outcome = {
+        kind: "failed",
+        error,
+        retryable: audit.error.retryable,
+        usage: outcome.usage,
+        ...("transcript" in outcome && outcome.transcript
+          ? { transcript: outcome.transcript }
+          : {}),
+      };
+    } else {
+      attempt.notes.push(error.message);
+    }
+  }
+  return attempt.notes.length ? { ...outcome, notes: attempt.notes } : outcome;
 }
 
 class Attempt {
@@ -201,9 +273,11 @@ class Attempt {
   readonly halt = new AbortController();
   reason: StopReason | undefined;
   readonly events: HarnessEvent[] = [];
+  transcriptBytes = 0;
+  transcriptFull = false;
+  readonly notes: string[] = [];
   readonly cleanups: (() => Promise<void>)[] = [];
   readonly timers: ReturnType<typeof setTimeout>[] = [];
-  heartbeat: ReturnType<typeof setInterval> | undefined;
 
   // Set as the attempt goes.
   outputs: PlannedOutput[] = [];
@@ -241,41 +315,24 @@ class Attempt {
     else this.hooks.signal.addEventListener("abort", onAbort, { once: true });
     this.cleanups.push(async () => this.hooks.signal.removeEventListener("abort", onAbort));
 
-    let beating = false;
-    this.heartbeat = setInterval(
-      () => {
-        if (beating || this.reason === "canceled" || this.reason === "lease_lost") return;
-        beating = true;
-        this.hooks.heartbeat().then(
-          (alive) => {
-            beating = false;
-            if (!alive) this.stopWith("lease_lost");
-          },
-          () => {
-            // Unknown is not alive: another worker may own the attempt now.
-            beating = false;
-            this.stopWith("lease_lost");
-          },
-        );
-      },
-      Math.max(MIN_HEARTBEAT_MS, this.hooks.heartbeatMs),
-    );
     if (deadlineMs !== undefined) {
       this.timers.push(setTimeout(() => this.stopWith("deadline"), Math.max(0, deadlineMs)));
     }
   }
 
-  async dispose(): Promise<void> {
-    if (this.heartbeat) clearInterval(this.heartbeat);
+  async dispose(): Promise<Step<void>> {
     for (const timer of this.timers) clearTimeout(timer);
-    const session = this.session;
-    if (session) await bounded(session.close(), CLEANUP_BOUND_MS);
-    // Last in, first out: the sandbox before the git session it used.
-    for (const cleanup of this.cleanups.reverse()) {
-      await bounded(
-        cleanup().catch(() => {}),
-        CLEANUP_BOUND_MS,
+    try {
+      if (this.session) await bounded(this.session.close(), CLEANUP_BOUND_MS);
+      for (const cleanup of this.cleanups.reverse()) await bounded(cleanup(), CLEANUP_BOUND_MS);
+      // After stopping the box it can no longer push. Closing the git session deletes its records.
+      return (
+        (await bounded(this.refusedPushes(), CLEANUP_BOUND_MS)) ??
+        fail("git_proxy_failed", "couldn't read push records before closing the git session", true)
       );
+    } finally {
+      if (this.gitSession)
+        await bounded(this.deps.gitProxy.close(this.gitSession.id), CLEANUP_BOUND_MS);
     }
   }
 
@@ -320,6 +377,7 @@ class Attempt {
       this.configDir,
       exported.value,
       this.deps.blobs,
+      this.guard.redact,
     );
     return archived.ok ? archived.value : undefined;
   }
@@ -410,7 +468,7 @@ class Attempt {
       providerType: provider.type,
     });
     if (!bindings.ok) return this.failed(bindings.error);
-    const created = await this.createSandbox(provider.entry, ttlMs, egress.value, bindings.value);
+    const created = await this.createSandbox(provider, ttlMs, egress.value, bindings.value);
     if (this.reason) return this.stopped();
     if (!created.ok) return this.failed(created.error);
     const sandbox = created.value;
@@ -425,6 +483,13 @@ class Attempt {
     if (this.reason) return this.stopped();
     if (!driver.ok) return this.failed(driver.error);
     const kind = driver.value.harness;
+    if (kind === "codex" && !driver.value.capabilities().approvals.toolAllowlist) {
+      const tools = request.agent.meta.tools;
+      if (tools?.allow !== undefined)
+        this.notes.push("Codex has no per-tool rules. The agent's tools.allow was not enforced.");
+      if (tools?.deny?.length)
+        this.notes.push("Codex has no per-tool rules. The agent's tools.deny was not enforced.");
+    }
     const configured = await this.configureHarness(sandbox, kind, skills.value);
     if (!configured.ok) return this.failed(configured.error);
     const spec = this.sessionSpec(prepared.value, configured.value, kind, modelProxyUrl);
@@ -580,18 +645,19 @@ class Attempt {
     const session = opened.value;
     this.gitSession = session;
     for (const secret of sessionUrlSecrets(session.remoteUrl)) this.guard.addRedaction(secret);
-    this.cleanups.push(() => deps.gitProxy.close(session.id));
     return ok(session);
   }
 
   async createSandbox(
-    entry: SandboxEntry,
+    provider: ChosenProvider,
     ttlMs: number,
     network: EgressPolicy | undefined,
     secretBindings?: SandboxSpec["secretBindings"],
   ): Promise<Step<Sandbox>> {
     const { request } = this;
+    const entry = provider.entry;
     const spec = sandboxSpec({
+      providerType: provider.type,
       runner: request.runner.spec,
       ttlMs,
       network,
@@ -704,10 +770,6 @@ class Attempt {
       baseSha: request.repo.baseSha,
       ...(request.pushRef ? { pushRef: request.pushRef } : {}),
       branch: branchName(request),
-      continuePrevious:
-        request.resume !== undefined ||
-        request.feedback !== undefined ||
-        request.answer !== undefined,
     });
     if (!checked.ok) return checked;
     this.checkedOut = checked.value;
@@ -796,7 +858,7 @@ class Attempt {
       );
     }
     const maxTurns = minDefined(request.limits.maxTurns, request.agent.meta.max_turns);
-    const model = harnessModel(request.model);
+    const model = harnessModel(request.model ?? defaultHarnessModel(request.harness));
     const limits: NonNullable<SessionSpec["limits"]> = {
       ...(maxTurns !== undefined ? { maxTurns } : {}),
       ...(request.limits.maxCostUsd !== undefined
@@ -858,11 +920,19 @@ class Attempt {
   }
 
   forward(event: HarnessEvent): void {
+    if (this.transcriptFull) return;
     const serialized = JSON.stringify(event);
     const clean =
       this.guard.redact(serialized) === serialized
         ? event
         : redactDeep(event, (t) => this.guard.redact(t));
+    this.transcriptBytes +=
+      Buffer.byteLength(clean === event ? serialized : JSON.stringify(clean)) + 1;
+    if (this.transcriptBytes > MAX_TRANSCRIPT_BYTES) {
+      this.transcriptFull = true;
+      void this.session?.interrupt();
+      return;
+    }
     this.events.push(clean);
     try {
       this.hooks.onEvent?.(clean);
@@ -905,6 +975,12 @@ class Attempt {
       const turn = await this.runTurn(prompt);
       sent += 1;
       if (this.reason) return this.stopped();
+      if (this.transcriptFull)
+        return this.failedWithEvidence({
+          code: "transcript_too_large",
+          message: `the transcript is larger than ${MAX_TRANSCRIPT_BYTES} bytes`,
+          retryable: false,
+        });
       if (!turn.ok) return this.failedWithEvidence(turn.error);
       const result = turn.value;
       if (result.status === "interrupted") {
@@ -995,11 +1071,11 @@ class Attempt {
 
   // ─── Outputs ────────────────────────────────────────────────────────────────────────────────
 
-  async readOutput(path: string): Promise<Uint8Array | undefined> {
+  async readOutput(path: string, maxBytes = MAX_OUTPUT_BYTES): Promise<Uint8Array | undefined> {
     const sandbox = this.sandbox;
     if (!sandbox) return undefined;
     try {
-      return await sandbox.files.read(`${REPO_DIR}/${path}`);
+      return await sandbox.files.read(`${REPO_DIR}/${path}`, maxBytes + 1);
     } catch {
       return undefined;
     }
@@ -1049,8 +1125,15 @@ class Attempt {
       return ok({ problems: [], contents: [], question: checked.value });
     }
     const noOpBytes = await this.readOutput(NO_OP_FILE);
+    if (noOpBytes && noOpBytes.byteLength > MAX_OUTPUT_BYTES) {
+      return ok({
+        problems: [`\`${NO_OP_FILE}\` is larger than ${MAX_OUTPUT_BYTES} bytes.`],
+        contents,
+      });
+    }
     const noOp = noOpBytes ? this.guard.redact(new TextDecoder().decode(noOpBytes)).trim() : "";
-    if (noOp) return ok({ problems: [], contents: [], noOp: noOp.slice(0, 4000) });
+    const responding = this.outputs.some((o) => o.type === "text/review_response");
+    if (noOp && !responding) return ok({ problems: [], contents: [], noOp: noOp.slice(0, 4000) });
     for (const output of this.outputs) {
       if (output.kind === "change") {
         const git = this.git;
@@ -1059,7 +1142,17 @@ class Attempt {
         if (!changed.ok) return changed;
         const current = await head(git);
         if (!current.ok) return current;
-        if (changed.value.length === 0 && current.value === this.checkedOut?.start) {
+        // A redelivery can find the first attempt's completed change already at its ref.
+        // Feedback and answered questions still require work beyond that checkpoint.
+        const baseline =
+          this.request.resume || this.request.feedback || this.request.answer
+            ? this.checkedOut?.start
+            : this.request.repo.baseSha;
+        if (
+          changed.value.length === 0 &&
+          current.value === baseline &&
+          !(responding && current.value !== this.request.repo.baseSha)
+        ) {
           problems.push(
             `\`${output.name}\`: you made no changes to the repository. Make the change, or write why nothing needs doing to \`${NO_OP_FILE}\`.`,
           );
@@ -1067,13 +1160,14 @@ class Attempt {
         continue;
       }
       const file = output.file as string;
-      const bytes = await this.readOutput(file);
+      const maxBytes = output.maxBytes ?? MAX_OUTPUT_BYTES;
+      const bytes = await this.readOutput(file, maxBytes);
       if (!bytes) {
         problems.push(`\`${output.name}\`: \`${file}\` is missing.`);
         continue;
       }
-      if (bytes.byteLength > MAX_OUTPUT_BYTES) {
-        problems.push(`\`${output.name}\`: \`${file}\` is larger than ${MAX_OUTPUT_BYTES} bytes.`);
+      if (bytes.byteLength > maxBytes) {
+        problems.push(`\`${output.name}\`: \`${file}\` is larger than ${maxBytes} bytes.`);
         continue;
       }
       let text: string;
@@ -1124,11 +1218,32 @@ class Attempt {
         `can't read the session's pushes: ${records.error.message}`,
         true,
       );
-    const refused = records.value.filter((r) => !r.accepted);
-    if (refused.length > 0) {
+    let count = 0;
+    const sample: GitPushRecord[] = [];
+    let last: GitPushRecord | undefined;
+    // Every distinct reason is named (a small, fixed set of codes, each at most 40 characters),
+    // so the run's record says every kind of push the agent tried even when examples are capped.
+    const reasons = new Set<string>();
+    for (const record of records.value) {
+      if (record.accepted) continue;
+      count++;
+      if (record.reason && reasons.size < 16) reasons.add(record.reason.slice(0, 40));
+      if (sample.length < 3 && !sample.some((r) => r.reason === record.reason)) sample.push(record);
+      else last = record;
+    }
+    if (count) {
+      // factory-net's final record reports how many updates exceeded its evidence budget.
+      if (last) sample.push(last);
+      const details = sample.map((r) => {
+        const reason = r.reason ? ` (${r.reason.slice(0, 120)})` : "";
+        return `a push to ${r.ref.slice(0, 180)}${reason}`;
+      });
+      const more =
+        count > sample.length ? `, plus ${count - sample.length} more refusal records` : "";
+      const why = reasons.size ? `. Reasons: ${[...reasons].sort().join(", ")}` : "";
       return fail(
         "push_refused",
-        `the git proxy refused ${refused.map((r) => `a push to ${r.ref}${r.reason ? ` (${r.reason})` : ""}`).join(", ")}`,
+        `the git proxy refused ${details.join(", ")}${more}${why}`,
         false,
       );
     }
@@ -1142,14 +1257,28 @@ class Attempt {
     const session = this.gitSession;
     if (!git || !session || !request.pushRef) return ok(undefined);
     const committed = await commitAll(git, {
-      base: request.repo.baseSha,
+      base: this.checkedOut?.start ?? request.repo.baseSha,
       message,
       identity: this.deps.botIdentity ?? DEFAULT_BOT_IDENTITY,
     });
     if (!committed.ok) return committed;
     const headSha = committed.value;
     if (headSha === request.repo.baseSha) return ok(undefined);
-    const pushed = await push(git, { remoteUrl: session.remoteUrl, ref: request.pushRef });
+    const expected = this.checkedOut?.continued;
+    if (headSha === expected) {
+      // An up-to-date push creates no receive-pack record in this new session.
+      const current = await remoteTip(git, session.remoteUrl, request.pushRef);
+      if (!current.ok) return current;
+      if (current.value !== expected)
+        return fail("push_unconfirmed", "the previous push moved", true);
+      const refused = await this.refusedPushes();
+      return refused.ok ? ok({ headSha }) : refused;
+    }
+    const pushed = await push(git, {
+      remoteUrl: session.remoteUrl,
+      ref: request.pushRef,
+      expected,
+    });
     const refused = await this.refusedPushes();
     if (!refused.ok) return refused;
     if (pushed.code !== 0) {
@@ -1372,13 +1501,14 @@ async function raceAbort<T>(
   });
 }
 
-async function bounded(promise: Promise<unknown>, ms: number): Promise<void> {
+async function bounded<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
-    promise.catch(() => {}),
-    new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, ms);
+  const result = await Promise.race([
+    promise.catch(() => undefined),
+    new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), ms);
     }),
   ]);
   if (timer) clearTimeout(timer);
+  return result;
 }

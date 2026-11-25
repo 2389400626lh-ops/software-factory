@@ -12,6 +12,7 @@ import type {
   Id,
   Identifier,
   IsolationTier,
+  Limits,
   Name,
   Principal,
   RiskTier,
@@ -297,6 +298,11 @@ export type RunCreatedPayload = {
   /** Digest of the effective config (all layers merged) the run started with. */
   configDigest: Sha256;
   params?: { [key: string]: unknown };
+  /**
+   * The run's budgets as the workflow resolved them when it started (defaults, then the agent and
+   * stage overrides), so a reader can show spend against them.
+   */
+  limits?: Limits;
   /** Who or what started the run. */
   initiator: Principal;
   /** The run whose spawn stage created this one. */
@@ -358,8 +364,11 @@ export type RunRiskClassifiedPayload = {
   runId: RunId;
   tier: RiskTier;
   previousTier?: RiskTier;
-  /** Index of the rule in risk.classify that set the tier, or 'default'. */
-  rule: number | "default";
+  /**
+   * Index of the rule in risk.classify that set the tier, 'default', or 'triage' when the triage
+   * agent's own tier set it.
+   */
+  rule: number | "default" | "triage";
 };
 
 /** The run's risk tier was computed from the workflow's risk rules. */
@@ -375,6 +384,11 @@ export type RunInputRequestedPayload = {
   questionId: Id;
   question: string;
   options?: string[];
+  /**
+   * The harness resume bundle stored in the blob store, so the next attempt can continue the
+   * session.
+   */
+  resume?: Sha256;
 };
 
 /** The agent asked a question through the factory MCP 'ask' tool. */
@@ -457,6 +471,11 @@ export type StageCompletedPayload = {
   outcome: "succeeded" | "failed" | "canceled";
   usage?: Usage;
   error?: ErrorInfo;
+  /**
+   * The harness resume bundle stored in the blob store, so the next attempt can continue the
+   * session.
+   */
+  resume?: Sha256;
 };
 
 /** A stage attempt ended. */
@@ -659,6 +678,15 @@ export type ApprovalDecidedPayload = {
   group?: Identifier;
   channel: ApprovalChannel;
   comment?: string;
+  /**
+   * Comments anchored to lines of the bound artifact (plan review). Sent to the agent with
+   * 'request_changes'.
+   */
+  comments?: Array<{
+    text: string;
+    line?: number;
+    quote?: string;
+  }>;
   /** For 'edit': the version the approver produced. */
   editedArtifact?: Binding;
 };

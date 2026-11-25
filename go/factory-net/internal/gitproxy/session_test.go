@@ -184,3 +184,38 @@ func TestRedirectsAndSensitiveResponses(t *testing.T) {
 		t.Fatal("followed an upstream redirect")
 	}
 }
+
+func TestUnparsedPushAudit(t *testing.T) {
+	p := proxy(t, 0)
+	remote := open(t, p, request("http://127.0.0.1:9"))
+	s := p.sessions[remote.ID]
+	svc := service{name: "git-receive-pack"}
+	for _, tc := range []struct{ body, encoding, reason string }{
+		{"0000", "", ""}, // Git's flush-only discovery request
+		{"", "", "malformed"},
+		{"", "gzip", "unsupported_encoding"},
+	} {
+		req := httptest.NewRequest("POST", "/", strings.NewReader(tc.body))
+		if tc.encoding != "" {
+			req.Header.Set("Content-Encoding", tc.encoding)
+		}
+		p.receive(httptest.NewRecorder(), req, s, svc, "")
+		records, err := p.Pushes(remote.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.reason == "" {
+			if len(records) != 0 {
+				t.Fatal("flush-only probe recorded as a push")
+			}
+			continue
+		}
+		if len(records) == 0 {
+			t.Fatal("missing refusal record")
+		}
+		last := records[len(records)-1]
+		if last.Accepted || last.Reason != tc.reason || last.Ref != "[unparsed]" || last.At == 0 {
+			t.Fatalf("unexpected refusal record: %+v", last)
+		}
+	}
+}

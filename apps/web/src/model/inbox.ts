@@ -115,8 +115,16 @@ export function filterScope(
   items: readonly InboxItem[],
   scope: Scope,
   userId: string,
+  /** The factory's owner, who may answer every agent's question */
+  ownerId?: string,
 ): InboxItem[] {
-  return scope === "team" ? [...items] : items.filter((i) => i.assigneeIds.includes(userId));
+  if (scope === "team") return [...items];
+  return items.filter(
+    (i) =>
+      i.mine ||
+      i.assigneeIds.includes(userId) ||
+      (i.section === "questions" && ownerId !== undefined && userId === ownerId),
+  );
 }
 
 export type InboxGroup = { section: InboxSection; items: InboxItem[] };

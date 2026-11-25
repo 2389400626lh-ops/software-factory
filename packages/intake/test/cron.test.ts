@@ -14,9 +14,8 @@ function matches(c: Cron, t: number) {
   const d = new Date(t);
   const day = c.days.has(d.getUTCDate());
   const weekday = c.weekdays.has(d.getUTCDay());
-  const dayOk = c.eitherDay
-    ? day || weekday
-    : (!c.dayRestricted || day) && (!c.weekdayRestricted || weekday);
+  // A leading star selects AND; its step still restricts the set of matching dates.
+  const dayOk = c.eitherDay ? day || weekday : day && weekday;
   return (
     c.minutes.has(d.getUTCMinutes()) &&
     c.hours.has(d.getUTCHours()) &&

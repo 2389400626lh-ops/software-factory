@@ -19,12 +19,14 @@ import {
   memoryBlobStore,
   memoryStore,
   NO_CHANGE,
+  type ObserverScript,
   type RunView,
   replayStore,
   SIMULATED,
   scriptedEffectors,
   scriptedExecutor,
   scriptedGates,
+  scriptedObserver,
   simpleApprovalPolicies,
   simpleBudgetPolicy,
   type TriageResult,
@@ -104,9 +106,17 @@ export type SetupOptions = {
   blobs?: ReturnType<typeof memoryBlobStore>;
   workerId?: string;
   leaseTtlMs?: number;
+  heartbeatMs?: number;
+  /** Replaces the change's statistics lookup (a slow one, for lease tests). Gets the clock. */
+  describeChange?: (clock: { now: number }) => Promise<ChangeStats>;
   costUsd?: number;
   overrideActors?: Principal[];
   recordGates?: boolean;
+  transcripts?: boolean;
+  /** What the forge shows after the merge. Default: merged, checks pass, no revert. */
+  observer?: ObserverScript;
+  /** Leave the scheduler without a forge observer. */
+  noObserver?: boolean;
 };
 
 export async function setup(options: SetupOptions = {}) {
@@ -125,7 +135,9 @@ export async function setup(options: SetupOptions = {}) {
     effectors,
     identity: { owner, agent, overrideActors: options.overrideActors ?? [owner] },
     describeChange: async () =>
-      options.change ?? { paths: ["src/parser.ts"], linesChanged: 12, filesChanged: 1 },
+      options.describeChange
+        ? options.describeChange(clock)
+        : (options.change ?? { paths: ["src/parser.ts"], linesChanged: 12, filesChanged: 1 }),
     clock: () => clock.now,
   });
   const executor = scriptedExecutor({
@@ -133,6 +145,7 @@ export async function setup(options: SetupOptions = {}) {
     ...(options.agents ? { script: options.agents } : {}),
     ...(options.triage ? { triage: options.triage } : {}),
     ...(options.costUsd === undefined ? {} : { costUsd: options.costUsd }),
+    ...(options.transcripts ? { transcripts: true } : {}),
   });
   const workflow = factory.get("dev.issue-to-pr");
   const gates = scriptedGates({
@@ -143,11 +156,13 @@ export async function setup(options: SetupOptions = {}) {
       ? {}
       : { record: (runId, facts) => engine.recordGateEvents(runId, facts) }),
   });
+  const observer = scriptedObserver(options.observer);
   const scheduler = createScheduler({
     engine,
     executor,
     gates,
     effectors,
+    ...(options.noObserver ? {} : { observer }),
     resolveRepo: async (slug) => ({
       ok: true,
       value: {
@@ -158,6 +173,7 @@ export async function setup(options: SetupOptions = {}) {
     }),
     workerId: options.workerId ?? "worker-1",
     ...(options.leaseTtlMs === undefined ? {} : { leaseTtlMs: options.leaseTtlMs }),
+    ...(options.heartbeatMs === undefined ? {} : { heartbeatMs: options.heartbeatMs }),
     onError: (e) => {
       throw e;
     },
@@ -201,6 +217,7 @@ export async function setup(options: SetupOptions = {}) {
     executor,
     gates,
     effectors,
+    observer,
     scheduler,
     coordinator,
     factory,

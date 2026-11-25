@@ -1,0 +1,141 @@
+import { expect, it } from "vitest";
+import { reviewer, second, setup } from "../../../workflow/test/fixture.ts";
+import { createReviewBridge } from "../../src/up-reviews.ts";
+
+async function waitingReview() {
+  const t = await setup();
+  const id = await t.submit();
+  await t.drain();
+  const head = (await t.view(id)).artifacts.change?.git?.commit;
+  if (!head) throw Error("missing change");
+  return { t, review: { user: { login: "reviewer", type: "User" }, commit_id: head } };
+}
+
+// REV-01: both positions are visible in one response. Observe which decision the bridge forwards.
+it("uses the reviewer's latest substantive position on the current head", async () => {
+  const { t, review } = await waitingReview();
+  const decisions: string[] = [];
+  const bridge = createReviewBridge({
+    runs: t.engine,
+    onWarning: () => {},
+    get: async () =>
+      Response.json([
+        { ...review, id: 10, state: "APPROVED" },
+        { ...review, id: 11, state: "CHANGES_REQUESTED", body: "Please add a test." },
+      ]),
+    coordinator: {
+      finishReviews: async () => {},
+      async act(_id, action) {
+        if (action.kind === "decide") decisions.push(action.decision);
+        return { ok: true, value: undefined };
+      },
+    },
+  });
+  await bridge.poll();
+  expect(decisions).toEqual(["request_changes"]);
+});
+
+// REV-02: a quiet first page has its own ETag; the last page can still gain a review.
+it("rechecks the last review page after a 304 on the first page", async () => {
+  const { t, review } = await waitingReview();
+  let secondPoll = false;
+  const next = "https://forge.example/page2";
+  const bridge = createReviewBridge({
+    runs: t.engine,
+    onWarning: () => {},
+    coordinator: {
+      finishReviews: async () => {},
+      act: async () => ({ ok: true, value: undefined }),
+    },
+    async get(path, etag) {
+      if (path === next)
+        return Response.json(secondPoll ? [{ ...review, id: 102, state: "APPROVED" }] : []);
+      const headers = { etag: '"first"', link: `<${next}>; rel="next"` };
+      if (etag) return new Response(null, { status: 304, headers });
+      return Response.json([{ ...review, id: 1, state: "COMMENTED" }], { headers });
+    },
+  });
+  expect(await bridge.poll()).toBe(0);
+  secondPoll = true;
+  expect(await bridge.poll()).toBe(1);
+});
+
+// P1-F5 (REV-01): a later comment takes no position, so the approval before it still counts; a
+// dismissed review counts for nothing; another reviewer's changes request goes first.
+it("keeps a position through a later comment, and forwards changes requests first", async () => {
+  const { t, review } = await waitingReview();
+  const decisions: string[] = [];
+  const other = { ...review, user: { login: "second", type: "User" } };
+  const third = { ...review, user: { login: "third", type: "User" } };
+  const bridge = createReviewBridge({
+    runs: t.engine,
+    onWarning: () => {},
+    get: async () =>
+      Response.json([
+        { ...review, id: 20, state: "APPROVED" },
+        { ...review, id: 21, state: "COMMENTED", body: "Nice." },
+        { ...third, id: 22, state: "DISMISSED" },
+        { ...other, id: 23, state: "CHANGES_REQUESTED", body: "Rename it." },
+      ]),
+    coordinator: {
+      finishReviews: async () => {},
+      async act(_id, action) {
+        if (action.kind === "decide") decisions.push(action.decision);
+        return { ok: false, error: { code: "not_eligible", message: "probe" } };
+      },
+    },
+  });
+  await bridge.poll();
+  expect(decisions).toEqual(["request_changes", "approve"]);
+});
+
+it("delivers a later changes request from a reviewer whose GitHub vote was already counted", async () => {
+  const t = await setup({
+    approvers: [reviewer, second],
+    docs: [
+      {
+        file: ".factory/workflows/two.yaml",
+        data: {
+          apiVersion: "factory/v1beta1",
+          kind: "WorkflowTemplate",
+          metadata: { name: "two", version: 1 },
+          extends: "dev.issue-to-pr@1",
+          spec: { approvals: { review: { count: 2 } } },
+        },
+      },
+    ],
+  });
+  const id = await t.submit({ workflow: "two" });
+  await t.drain();
+  const head = (await t.view(id)).artifacts.change?.git?.commit;
+  const first = {
+    id: 1,
+    commit_id: head,
+    user: { login: reviewer.id, type: "User" },
+    state: "APPROVED",
+    body: "Looks good.",
+  };
+  const reviews = [first];
+  const bridge = createReviewBridge({
+    runs: t.engine,
+    coordinator: t.coordinator,
+    onWarning: (msg) => {
+      throw Error(msg);
+    },
+    get: async (path) => Response.json(path.includes("/comments?") ? [] : reviews),
+  });
+  expect(await bridge.poll()).toBe(1);
+  expect((await t.view(id)).status).toBe("awaiting_approval");
+  reviews.push({
+    ...first,
+    id: 2,
+    state: "CHANGES_REQUESTED",
+    body: "Please cover the null case.",
+  });
+  expect(await bridge.poll()).toBe(1);
+  await t.drain();
+  expect(t.executor.requests.at(-1)?.feedback).toMatchObject({
+    cause: "changes_requested",
+    text: "Please cover the null case.",
+  });
+});

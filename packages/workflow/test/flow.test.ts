@@ -32,7 +32,9 @@ describe("the low-risk path", () => {
       "implement",
       "open_pr",
       "review",
+      "mark_ready",
       "merge",
+      "verify_live",
     ]);
     expect(ofType(events, "run.risk_classified").map((e) => e.payload.tier)).toEqual([
       "low",
@@ -83,7 +85,9 @@ describe("the low-risk path", () => {
       ["implement", "done"],
       ["open_pr", "done"],
       ["review", "done"],
+      ["mark_ready", "done"],
       ["merge", "done"],
+      ["verify_live", "done"],
     ]);
     expect(detail?.run.cost.usd).toBeCloseTo(0.5);
   });
@@ -168,7 +172,9 @@ describe("medium risk", () => {
       "plan_review",
       "open_pr",
       "review",
+      "mark_ready",
       "merge",
+      "verify_live",
     ]);
     expect(ofType(events, "run.risk_classified").map((e) => e.payload)).toEqual([
       { runId, tier: "low", rule: "default" },
@@ -185,15 +191,20 @@ describe("medium risk", () => {
     await t.drain();
     let v = await t.view(runId);
     expect(v.approvals[`${runId}:review:1:approval`]?.policy).toBe("review_high");
-    await t.decide(runId, "approve", reviewer);
+    // review_high requires a written reason (`require.reason`).
+    expect(await t.decide(runId, "approve", reviewer)).toMatchObject({
+      ok: false,
+      error: { code: "reason_required" },
+    });
+    await t.decide(runId, "approve", reviewer, "Checked the migration.");
     await t.drain();
     v = await t.view(runId);
     expect(v.status).toBe("awaiting_approval");
-    expect(await t.decide(runId, "approve", reviewer)).toMatchObject({
+    expect(await t.decide(runId, "approve", reviewer, "Again.")).toMatchObject({
       ok: false,
       error: { code: "already_decided" },
     });
-    await t.decide(runId, "approve", second);
+    await t.decide(runId, "approve", second, "Read every file.");
     await t.drain();
     expect((await t.view(runId)).status).toBe("succeeded");
   });
@@ -363,8 +374,25 @@ describe("questions, budgets and cancel", () => {
     ).toBe(true);
     await t.drain();
     const triage = t.executor.requests.filter((r) => r.stage.id === "triage");
-    expect(triage[1]?.answer).toEqual({ questionId, text: "The JSON one." });
+    // The answer carries the question it answers, so it reads well even without the session.
+    expect(triage[1]?.answer).toEqual({
+      questionId,
+      text: "The JSON one.",
+      question: "Which parser, the JSON one or the YAML one?",
+    });
     expect(triage[1]?.resume).toMatchObject({ version: 1, stageId: "triage", turns: 1 });
+    // The bundle rides on stage.completed and run.input_requested, not as an artifact.
+    const asked = ofType(await t.events(runId), "run.input_requested")[0]?.payload;
+    expect(asked?.resume).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(
+      ofType(await t.events(runId), "stage.completed").find((e) => e.payload.stage.attempt === 1)
+        ?.payload.resume,
+    ).toBe(asked?.resume);
+    expect(
+      ofType(await t.events(runId), "artifact.recorded").some(
+        (e) => e.payload.manifest.type === "harness/resume",
+      ),
+    ).toBe(false);
     expect((await t.view(runId)).current).toMatchObject({
       kind: "approval",
       stage: { id: "review" },
@@ -420,7 +448,8 @@ describe("questions, budgets and cancel", () => {
     });
     const implement = t.executor.requests.find((r) => r.stage.id === "implement");
     expect(implement?.limits.maxCostUsd).toBe(13);
-    expect(implement?.limits.maxMinutes).toBeGreaterThan(59);
+    // Time is the agents' active time: triage worked one minute of the 60.
+    expect(implement?.limits.maxMinutes).toBe(59);
     expect((await t.act(runId, { kind: "retry" }, requester)).ok).toBe(true);
     await t.drain();
     expect(

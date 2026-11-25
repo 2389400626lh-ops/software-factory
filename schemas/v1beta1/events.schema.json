@@ -1189,6 +1189,10 @@
         "params": {
           "type": "object"
         },
+        "limits": {
+          "description": "The run's budgets as the workflow resolved them when it started (defaults, then the agent and stage overrides), so a reader can show spend against them.",
+          "$ref": "common.schema.json#/$defs/Limits"
+        },
         "initiator": {
           "description": "Who or what started the run.",
           "$ref": "common.schema.json#/$defs/Principal"
@@ -1518,7 +1522,7 @@
           "$ref": "common.schema.json#/$defs/RiskTier"
         },
         "rule": {
-          "description": "Index of the rule in risk.classify that set the tier, or 'default'.",
+          "description": "Index of the rule in risk.classify that set the tier, 'default', or 'triage' when the triage agent's own tier set it.",
           "oneOf": [
             {
               "type": "integer",
@@ -1526,6 +1530,9 @@
             },
             {
               "const": "default"
+            },
+            {
+              "const": "triage"
             }
           ]
         }
@@ -1577,6 +1584,10 @@
             "minLength": 1
           },
           "minItems": 2
+        },
+        "resume": {
+          "description": "The harness resume bundle stored in the blob store, so the next attempt can continue the session.",
+          "$ref": "common.schema.json#/$defs/Sha256"
         }
       }
     },
@@ -1817,6 +1828,10 @@
         },
         "error": {
           "$ref": "#/$defs/ErrorInfo"
+        },
+        "resume": {
+          "description": "The harness resume bundle stored in the blob store, so the next attempt can continue the session.",
+          "$ref": "common.schema.json#/$defs/Sha256"
         }
       },
       "allOf": [
@@ -2448,6 +2463,32 @@
         "comment": {
           "type": "string",
           "minLength": 1
+        },
+        "comments": {
+          "description": "Comments anchored to lines of the bound artifact (plan review). Sent to the agent with 'request_changes'.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["text"],
+            "properties": {
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4000
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "quote": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              }
+            }
+          },
+          "maxItems": 200
         },
         "editedArtifact": {
           "description": "For 'edit': the version the approver produced.",

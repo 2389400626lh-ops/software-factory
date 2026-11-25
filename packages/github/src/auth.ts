@@ -18,7 +18,7 @@ export interface AppOptions extends TransportOptions {
 export function appTokenProvider(options: AppOptions): TokenProvider {
   const now = options.now ?? Date.now;
   const privateKey = secret(options.privateKeyPem);
-  let cached: { token: string; expires: number } | undefined;
+  let cached: { token: string; expiresAt: number } | undefined;
   const jwt: TokenProvider = {
     async getToken() {
       try {
@@ -30,23 +30,28 @@ export function appTokenProvider(options: AppOptions): TokenProvider {
     },
   };
   const client = createGitHubClient({ ...options, tokenProvider: jwt });
+  async function getTokenWithExpiry(signal: AbortSignal) {
+    if (cached && now() < cached.expiresAt - 60_000) return success({ ...cached });
+    const minted = await client.request(
+      `app/installations/${options.installationId}/access_tokens`,
+      (value) => {
+        const data = object(value);
+        const token = string(data.token);
+        const expiresAt = Date.parse(string(data.expires_at));
+        if (!token || !(expiresAt > now())) throw Error();
+        return { token, expiresAt };
+      },
+      { method: "POST", signal },
+    );
+    if (!minted.ok) return failure("Could not obtain installation token", minted.error.status);
+    cached = minted.value;
+    return success({ ...cached });
+  }
   return {
+    getTokenWithExpiry,
     async getToken(signal) {
-      if (cached && now() < cached.expires - 60_000) return success(cached.token);
-      const minted = await client.request(
-        `app/installations/${options.installationId}/access_tokens`,
-        (value) => {
-          const data = object(value);
-          const token = string(data.token);
-          const expires = Date.parse(string(data.expires_at));
-          if (!token || !(expires > now())) throw Error();
-          return { token, expires };
-        },
-        { method: "POST", signal },
-      );
-      if (!minted.ok) return minted;
-      cached = minted.value;
-      return success(cached.token);
+      const result = await getTokenWithExpiry(signal);
+      return result.ok ? success(result.value.token) : result;
     },
   };
 }

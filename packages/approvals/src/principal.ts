@@ -12,6 +12,27 @@ export function samePrincipal(a: Principal, b: Principal): boolean {
   return principalKey(a) === principalKey(b);
 }
 
+/**
+ * The forge account a principal names. A person and a bot with the same login are one account:
+ * when the factory acts with a person's own GitHub token, it is shown as `bot:<login>`, while that
+ * account's reviews arrive as `user:<login>`. Separation of duties compares accounts, so the
+ * factory's own identity can't come back as a reviewer under its other kind. Teams, groups and
+ * roles keep their kind.
+ */
+export function accountKey(p: Principal): string {
+  return p.kind === "user" || p.kind === "bot" ? `account:${p.id.toLowerCase()}` : principalKey(p);
+}
+
+export function sameAccount(a: Principal, b: Principal): boolean {
+  return accountKey(a) === accountKey(b);
+}
+
+/** Whether `p` is one of `list`'s accounts (see `accountKey`). */
+export function includesAccount(list: readonly Principal[], p: Principal): boolean {
+  const key = accountKey(p);
+  return list.some((x) => accountKey(x) === key);
+}
+
 export function includesPrincipal(list: readonly Principal[], p: Principal): boolean {
   const key = principalKey(p);
   return list.some((x) => principalKey(x) === key);

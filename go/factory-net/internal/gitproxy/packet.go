@@ -158,6 +158,12 @@ func (u *updateList) readStatus(r io.Reader) bool {
 		return false
 	}
 	status := make(map[string]bool, len(u.updates))
+	commands := make(map[string]Push, len(u.updates))
+	for _, update := range u.updates {
+		commands[update.Ref] = update
+	}
+	v2 := slices.Contains(u.caps, "report-status-v2")
+	var lastOK Push
 	for {
 		b, err = packet(r)
 		if err != nil {
@@ -168,13 +174,46 @@ func (u *updateList) readStatus(r io.Reader) bool {
 		}
 		verb, rest, _ := strings.Cut(strings.TrimSuffix(string(b), "\n"), " ")
 		ref, detail, hasDetail := strings.Cut(rest, " ")
+		if verb == "option" && v2 && lastOK.Ref != "" {
+			// A proc-receive hook may report a different ref or object. Only
+			// attest an update that describes the exact command we authorized.
+			switch ref {
+			case "refname":
+				if detail != lastOK.Ref {
+					return false
+				}
+			case "old-oid":
+				if detail != lastOK.OldSHA {
+					return false
+				}
+			case "new-oid":
+				if detail != lastOK.NewSHA {
+					return false
+				}
+			case "forced-update":
+				if hasDetail {
+					return false
+				}
+			default:
+				return false
+			}
+			continue
+		}
+		lastOK = Push{}
 		if (verb != "ok" && verb != "ng") || (verb == "ok" && hasDetail) || (verb == "ng" && detail == "") {
 			return false
 		}
 		if _, dup := status[ref]; dup {
 			return false
 		}
+		cmd, known := commands[ref]
+		if !known {
+			return false
+		}
 		status[ref] = verb == "ok"
+		if verb == "ok" {
+			lastOK = cmd
+		}
 	}
 	if len(status) != len(u.updates) {
 		return false
@@ -201,6 +240,8 @@ func message(p Push) string {
 		return "tags are not allowed"
 	case "delete_refused":
 		return "deletes are not allowed"
+	case "record_limit":
+		return "session push record limit exceeded"
 	case "too_large":
 		return "pack exceeds the size limit"
 	case "batch_refused":

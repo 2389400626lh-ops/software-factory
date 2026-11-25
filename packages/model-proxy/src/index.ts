@@ -1,6 +1,20 @@
 export { harnessEnv, upstreamsFromEnv } from "./env.ts";
+export {
+  estimateReserveUsd,
+  loadPriceTableFile,
+  type ModelPrice,
+  normalizePrice,
+  normalizePriceTable,
+  type PriceInput,
+  type PriceTable,
+  type PriceTableError,
+  type PriceTableResult,
+  parsePriceTable,
+  priceFor,
+  usageCostUsd,
+} from "./prices.ts";
 export { createModelProxy, type ProxyOptions, type Upstream } from "./proxy.ts";
-export { modelMatches, priceFor, type RegistryOptions, RunRegistry } from "./registry.ts";
+export { modelMatches, type RegistryOptions, RunRegistry } from "./registry.ts";
 export { type RunningProxy, serveProxy } from "./server.ts";
 export type {
   Budget,

@@ -25,6 +25,7 @@ import {
 } from "@agentrail/contracts";
 import { type Context, Hono } from "hono";
 import type { BlobStore, Coordinator, WorkItemRequest } from "../../workflow/src/contract.ts";
+import { blobPolicies } from "./policies.ts";
 import { isRefusal, parseAction, parseWorkItem, SHA256 } from "./requests.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
 import { type SseOptions, sseHub } from "./sse.ts";
@@ -133,6 +134,8 @@ function error(
 
 export function createApp(options: AppOptions) {
   const { source } = options;
+  // Approval policies come from the pinned configurations the engine stored as blobs.
+  if (options.blobs) source.usePolicies?.(blobPolicies(options.blobs));
   const hub = sseHub(source, options.sse);
   const app = new Hono();
 
@@ -163,7 +166,17 @@ export function createApp(options: AppOptions) {
   app.get(API_ROUTES.health, async (c) => {
     const head = await source.head();
     if (head) c.header(HEAD_HEADER, head);
-    const body: HealthResponse = { ok: true, version: options.version, mode: "local" };
+    // What this server handles beyond reading runs, so a client needn't probe the action routes.
+    const capabilities: NonNullable<HealthResponse["capabilities"]> = [
+      ...(options.actions ? (["verify"] as const) : []),
+      ...(options.coordinator ? (["agents"] as const) : []),
+    ];
+    const body: HealthResponse = {
+      ok: true,
+      version: options.version,
+      mode: "local",
+      capabilities,
+    };
     return c.json(body);
   });
 
@@ -286,6 +299,8 @@ export function createApp(options: AppOptions) {
   });
 
   app.get(API_ROUTES.workItems, async (c) => {
+    if (!options.coordinator)
+      return error(c, 501, "work item handling is not available in this mode");
     // Both projection reads run in the same turn before a writer can append.
     const [head, body] = await Promise.all([source.head(), source.listWorkItems()]);
     if (head) c.header(HEAD_HEADER, head);

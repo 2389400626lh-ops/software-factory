@@ -32,6 +32,7 @@ import type {
   WorkItemCreateRequest,
   WorkItemsResponse,
 } from "@agentrail/contracts";
+import { MIN_REASON, webChannelRestriction, webDecisions } from "../../model/decisions.ts";
 import { REFUSAL_TEXT } from "../actions.ts";
 import { type DemoBlob, demoBlobs } from "./blobs.ts";
 import {
@@ -98,18 +99,43 @@ const sameBindings = (a: readonly Binding[], b: readonly Binding[]): boolean =>
 const has = (list: readonly Principal[], p: Principal) => list.some((x) => x.id === p.id);
 
 /** May this person decide this approval now? The same answer `decide` gives. */
-export function viewerRights(approval: StoredApproval, viewer: Principal): ApprovalView["viewer"] {
+export function viewerRights(
+  approval: StoredApproval,
+  viewer: Principal,
+  requester?: Principal,
+): ApprovalView["viewer"] {
   if (approval.status !== "open") return { canDecide: false, refusal: "already_decided" };
-  if (has(approval.excluded, viewer) || viewer.kind !== "user")
-    return { canDecide: false, refusal: "separation_of_duties" };
-  if (!approval.quorum.some((g) => has(g.eligible, viewer)))
-    return { canDecide: false, refusal: "not_eligible" };
-  if (approval.decisions.some((d) => d.actor.id === viewer.id && d.decision === "approve"))
+  const offered = webDecisions(approval.rules);
+  if (webChannelRestriction(approval.rules?.channels) || offered.length === 0)
+    return { canDecide: false, refusal: "invalid_decision" };
+  if (approval.decisions.some((d) => d.actor.id === viewer.id && d.decision !== "respond"))
     return { canDecide: false, refusal: "already_decided" };
-  return { canDecide: true };
+  const canWithdraw =
+    viewer.kind === "user" && requester?.id === viewer.id && offered.includes("reject");
+  const rights = canWithdraw ? { canWithdraw: true } : {};
+  if (has(approval.excluded, viewer) || viewer.kind !== "user")
+    return { ...rights, canDecide: false, refusal: "separation_of_duties" };
+  if (!approval.quorum.some((g) => has(g.eligible, viewer)))
+    return { ...rights, canDecide: false, refusal: "not_eligible" };
+  return { ...rights, canDecide: true };
 }
 
 const openApproval = (r: AgentRun) => r.approvals.findLast((a) => a.status === "open");
+
+/**
+ * Who may answer a question, steer or retry a run: the engine's rule (packages/workflow,
+ * `requireSteerer`): the requester, whoever started the run, or the factory's owner.
+ */
+export function maySteer(r: AgentRun, actor: Principal): boolean {
+  return [r.workItem.requester, r.run.initiator, OWNER].some((p) => p?.id === actor.id);
+}
+
+/** The engine refuses `retry` on a gate failure, except after the merge (`verify_live`). */
+export function retryRefusal(r: AgentRun): string | undefined {
+  if (r.run.blocked?.reason !== "gate_failed") return undefined;
+  if (r.run.currentStage === "verify_live") return undefined;
+  return "Gate failures need guidance, a waiver or a rejection, not a retry.";
+}
 
 /** A rough class from the words of a request, for the estimate's basis. */
 function classOf(request: WorkItemCreateRequest): { cls: string; risk: "low" | "medium" } {
@@ -170,13 +196,21 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
     if (!a) return refuse("not_applicable", "This run has no such approval");
     // A decision made on a version that is no longer the approval's is never recorded
     if (!sameBindings(a.bindsTo, q.bindsTo)) return refuse("stale_binding");
-    const rights = viewerRights(a, actor);
-    if (!rights.canDecide) return refuse(rights.refusal ?? "not_eligible");
+    if (a.status !== "open") return refuse("already_decided");
+    const rights = viewerRights(a, actor, r.workItem.requester);
+    if (!webDecisions(a.rules).includes(q.decision)) return refuse("invalid_decision");
+    const withdrawing = q.decision === "reject" && rights.canWithdraw;
+    if (!rights.canDecide && !withdrawing) return refuse(rights.refusal ?? "not_eligible");
     const comment = q.comment?.trim() ?? "";
     // The contract: a comment is required to request changes or reject (line comments add to
     // it, they don't replace it), and a rejection's reason has at least 10 characters
-    if (q.decision !== "approve" && comment.length < (q.decision === "reject" ? 10 : 1))
-      return refuse("reason_required");
+    const min =
+      a.rules?.reason || q.decision === "reject"
+        ? MIN_REASON
+        : q.decision === "request_changes"
+          ? 1
+          : 0;
+    if (comment.length < min) return refuse("reason_required");
     a.decisions.push({
       actor,
       decision: q.decision,
@@ -210,7 +244,9 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
     if (q.decision === "reject") {
       a.status = "rejected";
       setStatus(r, "rejected", { reason: "approval_rejected" });
-      r.run.detail = `Rejected by ${actor.displayName ?? actor.id}`;
+      r.run.detail = withdrawing
+        ? "Withdrawn by the requester"
+        : `Rejected by ${actor.displayName ?? actor.id}`;
       r.run.stages = rail(a.stage.id, "failed", { skipPlan: r.run.riskTier === "low" });
       return { ok: true };
     }
@@ -237,6 +273,9 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
     }
     const group = a.quorum.find((g) => has(g.eligible, actor));
     if (group) group.approvals++;
+    const received = a.quorum.reduce((total, g) => total + Math.min(g.approvals, g.required), 0);
+    if (!plan && r.run.approvals) r.run.approvals = { ...r.run.approvals, received };
+    if (!plan && card?.quorum) card.quorum = { ...card.quorum, received };
     if (!a.quorum.every((g) => g.approvals >= g.required)) return { ok: true };
     a.status = "satisfied";
     emit(r, "approval.satisfied", system, { approvalId: a.approvalId, bindsTo: a.bindsTo });
@@ -251,8 +290,8 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
     } else {
       setStatus(r, "approved");
       r.run.detail = "Approved; the bot will merge the pull request";
-      r.run.stages = rail("merge", "pending", { skipPlan: r.run.riskTier === "low" });
-      r.run.currentStage = "merge";
+      r.run.stages = rail("mark_ready", "pending", { skipPlan: r.run.riskTier === "low" });
+      r.run.currentStage = "mark_ready";
     }
     return { ok: true };
   }
@@ -284,6 +323,11 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
       case "answer": {
         if (status !== "awaiting_input" || r.question?.questionId !== q.questionId)
           return refuse("not_applicable", "That question is no longer open");
+        if (r.question.owner.id !== actor.id && !maySteer(r, actor))
+          return refuse(
+            "not_eligible",
+            "Only the requester, whoever started the run, or the factory's owner can do this.",
+          );
         if (q.text.trim().length === 0) return refuse("reason_required", "Write an answer first");
         emit(r, "run.input_received", user(actor), { questionId: q.questionId, answer: q.text });
         const stage = r.question.stage.id;
@@ -313,6 +357,8 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
       case "retry": {
         if (status !== "blocked")
           return refuse("not_applicable", "Only a blocked run can be tried again");
+        const no = retryRefusal(r);
+        if (no) return refuse("not_applicable", no);
         setStatus(r, "queued");
         r.run.detail = "Queued to try again";
         r.run.stages = rail(r.run.currentStage ?? "implement", "pending", {
@@ -437,7 +483,7 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
   });
 
   function approvalItem(r: AgentRun, a: StoredApproval, viewer: Principal): ApprovalInboxItem {
-    const rights = viewerRights(a, viewer);
+    const rights = viewerRights(a, viewer, r.workItem.requester);
     const why = rights.refusal ? REFUSAL_TEXT[rights.refusal] : undefined;
     const eligible = a.quorum.flatMap((g) => g.eligible);
     const plan = a.stage.id === "plan_review";
@@ -458,17 +504,21 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
       ...link(r),
       owner: eligible[0] ?? OWNER,
       assignees: eligible,
-      mine: rights.canDecide,
+      mine: rights.canDecide || rights.canWithdraw === true,
       why: plan
         ? "The agent wrote a plan. Nothing is implemented until it is approved"
         : (r.evidence[0]?.readiness?.headline ?? "A change waits for review"),
       since: r.run.waiting?.since ?? r.run.updatedAt,
       ...(a.expiresAt ? { deadline: { at: a.expiresAt, action: "expires" as const } } : {}),
       actions: [
-        button("approve", "Approve", { primary: true, shortcut: "A" }),
-        button("request_changes", "Request changes"),
-        button("reject", "Reject"),
-        { id: "open", label: "Open", shortcut: "O" },
+        ...(!webChannelRestriction(a.rules?.channels)
+          ? webDecisions(a.rules).map((decision) => {
+              if (decision === "approve")
+                return button(decision, "Approve", { primary: true, shortcut: "A" });
+              return button(decision, decision === "reject" ? "Reject" : "Request changes");
+            })
+          : []),
+        { id: "open", label: rights.canWithdraw ? "Withdraw request" : "Open", shortcut: "O" },
       ],
       approval: {
         approvalId: a.approvalId,
@@ -489,8 +539,8 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
         ),
         friction: {
           viewArtifact: plan || r.run.riskTier !== "low",
-          reason: r.run.riskTier === "high",
-          channels: ["web", "github_review"],
+          reason: a.rules?.reason ?? false,
+          channels: a.rules?.channels ?? ["web", "github_review"],
         },
         ...(a.expiresAt ? { ladder: { expireAt: a.expiresAt } } : {}),
         autonomyMode: "approve",
@@ -504,7 +554,8 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
       const a = openApproval(r);
       if (a && r.run.status === "awaiting_approval") out.push(approvalItem(r, a, viewer));
       if (r.question && r.run.status === "awaiting_input") {
-        const mine = r.question.owner.id === viewer.id;
+        // The person asked, and anyone the engine lets answer (the factory's owner among them)
+        const mine = r.question.owner.id === viewer.id || maySteer(r, viewer);
         const item: QuestionInboxItem = {
           id: `question:${r.question.questionId}`,
           kind: "question",
@@ -546,12 +597,20 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
           mine: owner.id === viewer.id,
           why: r.run.detail ?? r.run.blocked.reason,
           since: r.run.waiting?.since ?? r.run.updatedAt,
-          actions: [
-            { id: "retry", label: "Try again", primary: true },
-            { id: "guide", label: "Guide" },
-            { id: "cancel", label: "Cancel" },
-            { id: "open", label: "Open" },
-          ],
+          // Only what the engine accepts: a gate failure takes guidance or a waiver, not a retry
+          actions: retryRefusal(r)
+            ? [
+                { id: "guide", label: "Guide", primary: true },
+                { id: "waive", label: "Waive" },
+                { id: "cancel", label: "Cancel" },
+                { id: "open", label: "Open" },
+              ]
+            : [
+                { id: "retry", label: "Try again", primary: true },
+                { id: "guide", label: "Guide" },
+                { id: "cancel", label: "Cancel" },
+                { id: "open", label: "Open" },
+              ],
           blocked: r.run.blocked,
         };
         out.push(item);
@@ -573,9 +632,14 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
         events: r.events,
         workItem: r.workItem,
         artifacts: r.artifacts,
-        approvals: r.approvals.map((a) => ({ ...a, viewer: viewerRights(a, viewer) })),
+        approvals: r.approvals.map((a) => ({
+          ...a,
+          viewer: viewerRights(a, viewer, r.workItem.requester),
+        })),
         ...(r.question ? { question: r.question } : {}),
         ...(r.estimate ? { estimate: r.estimate } : {}),
+        ...(r.limits ? { limits: r.limits } : {}),
+        ...(r.transcripts ? { transcripts: r.transcripts } : {}),
       });
     },
     inbox: (viewer) => structuredClone(inbox(viewer)),
@@ -605,7 +669,16 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
             approvalId: approved?.approvalId ?? "unknown",
           },
         );
+        emit(r, "stage.started", system, {
+          stage: { id: "mark_ready", attempt: 1 },
+          kind: "effect",
+        });
+        emit(r, "stage.completed", system, {
+          stage: { id: "mark_ready", attempt: 1 },
+          outcome: "succeeded",
+        });
         r.run.detail = "The bot is merging the pull request";
+        r.run.currentStage = "merge";
         r.run.stages = rail("merge", "running", { skipPlan: r.run.riskTier === "low" });
         return true;
       }
@@ -623,7 +696,7 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
         r.run.reason = "change_merged";
         r.run.detail = "Merged by the factory bot";
         r.run.completedAt = new Date(opts.now()).toISOString();
-        r.run.stages = rail("merge", "done", { skipPlan: r.run.riskTier === "low" });
+        r.run.stages = rail("verify_live", "done", { skipPlan: r.run.riskTier === "low" });
         const card = r.evidence[0];
         if (card?.readiness)
           card.readiness = {

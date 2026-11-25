@@ -362,7 +362,7 @@ describe("one credential per run", () => {
     const token = (issued[0] as PromiseFulfilledResult<string>).value;
     expect((await registry.lookup(token)).ok).toBe(true);
     registry.revoke("run-1");
-    expect(await registry.lookup(token)).toEqual({ ok: false, reason: "revoked" });
+    expect(await registry.lookup(token)).toMatchObject({ ok: false, reason: "revoked" });
     expect(registry.reserve("run-1", "test-model", 1, 1)).toMatchObject({
       ok: false,
       code: "revoked",
@@ -374,7 +374,7 @@ describe("one credential per run", () => {
     const issuing = registry.issue(grant());
     expect(registry.revoke("run-1")).toBe(true);
     const token = await issuing;
-    expect(await registry.lookup(token)).toEqual({ ok: false, reason: "revoked" });
+    expect(await registry.lookup(token)).toMatchObject({ ok: false, reason: "revoked" });
   });
 
   it("says why a reservation was refused", async () => {

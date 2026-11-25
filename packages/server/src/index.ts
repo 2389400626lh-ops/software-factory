@@ -25,9 +25,11 @@ export {
   simulatePass,
   toEvents,
 } from "./demo.ts";
+export { approvalsOfConfig, type BlobReader, blobPolicies, staticPolicies } from "./policies.ts";
 export {
   createProjection,
   notRunReason,
+  type PolicyBook,
   type Projection,
   runIdOf,
   summarizeGates,

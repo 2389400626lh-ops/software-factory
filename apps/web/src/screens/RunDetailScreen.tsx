@@ -5,15 +5,18 @@
  * gates, no agent, no approval) open on Gates, and the tabs that don't apply say so.
  */
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
+import { RunPhaseNote } from "@/components/agent/RunPhase";
 import { RiskBadge, RunStateBadge, StageRail } from "@/components/bits";
 import { Badge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useFactory, useMe, usePeople, useRun } from "@/data/react";
+import { useFactory, useMe, useNow, usePeople, useRun } from "@/data/react";
 import { minutes, money, relative } from "@/lib/format";
 import { currentEvidence, quorumStatus } from "@/model/approval";
 import { approvalAvailability, openApprovalOf, quorumOf } from "@/model/decisions";
+import { limitsLine } from "@/model/limits";
+import { phaseOf } from "@/model/phase";
 import type { RunDetail } from "@/model/types";
 import { AgentDecisionTab } from "./run/AgentDecisionTab";
 import { ApprovalsTab } from "./run/ApprovalsTab";
@@ -68,6 +71,7 @@ export function RunDetailScreen() {
   const people = usePeople();
   const me = useMe();
   const { client } = useFactory();
+  const now = useNow(30_000);
 
   if (loading) {
     return (
@@ -130,6 +134,9 @@ export function RunDetailScreen() {
       ? `awaiting ${run.policy.eligible.includes(me.id) && run.requesterId !== me.id ? "you" : "approvers"} (${run.policy.groupLabel})`
       : null;
 
+  const phase = phaseOf(run);
+  const limits = limitsLine(run);
+
   const tabs = verifyOnly ? VERIFY_ONLY_TABS : RUN_TABS.filter((t) => t !== "fanout" || run.fanout);
   const options = tabs.map((t) => ({
     value: t,
@@ -154,7 +161,7 @@ export function RunDetailScreen() {
             run {run.id} · {run.template.name} v{run.template.version}
           </code>
           <RiskBadge risk={run.risk} long />
-          <RunStateBadge state={run.state} />
+          <RunStateBadge state={run.state} phase={phase} />
           {run.blocked && (
             <code className="sf-s" data-s="blocked">
               {run.blocked.reason}
@@ -173,6 +180,20 @@ export function RunDetailScreen() {
               ? `${money(run.costUsd)} · ${minutes(run.wallMinutes)} wall`
               : `${money(run.costUsd)} · ${minutes(run.agentMinutes)} agent / ${minutes(run.wallMinutes)} wall`}
           </span>
+          {limits && (
+            <button
+              type="button"
+              className="sf-linkish sf-s"
+              data-s={
+                limits.state === "over" ? "fail" : limits.state === "near" ? "waiting" : "neutral"
+              }
+              data-limits-line={limits.state}
+              title="Spend against this run's limits"
+              onClick={() => setTab("sandbox")}
+            >
+              limits: {limits.text}
+            </button>
+          )}
           <span className="sf-muted">
             {verifyOnly
               ? `${run.artifact?.label ?? run.workItem.ref}${run.artifact?.repo ? ` · ${run.artifact.repo}` : ""}`
@@ -180,6 +201,7 @@ export function RunDetailScreen() {
           </span>
         </div>
         {verifyOnly && <ForgeStatus run={run} />}
+        {phase && <RunPhaseNote phase={phase} now={now} />}
         <StageRail stages={run.stages} labeled />
       </header>
 

@@ -217,7 +217,12 @@ const ALLOWED = new Set([
 ]);
 
 describe("demo runs follow the verify-only lifecycle", () => {
-  const events = all().filter((e) => e.stream !== "run:r_demoagent");
+  const verifyRuns = new Set(
+    projectLedger(all())
+      .filter((e) => e.verifyOnly)
+      .map((e) => e.runId),
+  );
+  const events = all().filter((e) => verifyRuns.has((e.payload as { runId?: string }).runId ?? ""));
   const runs = new Map<string, FactoryEvent[]>();
   for (const e of events) {
     const runId = (e.payload as { runId?: string }).runId;
@@ -301,13 +306,12 @@ describe("demo runs follow the verify-only lifecycle", () => {
   });
 
   it("gives the ledger every outcome but abandoned, several task kinds, and pending open runs", () => {
-    const entries = projectLedger(demoEvents()).filter((entry) => entry.runId !== "r_demoagent");
+    const entries = projectLedger(demoEvents()).filter((entry) => entry.verifyOnly);
     const outcomes = new Set(entries.map((e) => e.outcome.value));
     expect(outcomes).toEqual(
       new Set(["accepted_untouched", "accepted_after_edits", "rejected", "reverted", "pending"]),
     );
     expect(new Set(entries.map((e) => e.taskKind.value)).size).toBeGreaterThanOrEqual(5);
-    expect(entries.every((e) => e.verifyOnly === true)).toBe(true);
     expect(entries.some((e) => e.gates.some((g) => g.flaky))).toBe(true);
     const fingerprints = entries.flatMap((e) => e.gates.flatMap((g) => g.fingerprints));
     const counts = new Map<string, number>();

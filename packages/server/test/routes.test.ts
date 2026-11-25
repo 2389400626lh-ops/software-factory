@@ -33,8 +33,24 @@ describe("GET routes", () => {
       ok: true,
       version: "0.0.0-test",
       mode: "local",
+      capabilities: [],
     });
     expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("health: says which actions this server handles", async () => {
+    const coordinator = {
+      submitWorkItem: vi.fn(),
+      act: vi.fn(),
+      estimate: vi.fn(),
+    };
+    const actions = vi.fn();
+    const both = await demoApp({ coordinator, actions }).request(API_ROUTES.health);
+    expect((await json<HealthResponse>(both)).capabilities).toEqual(["verify", "agents"]);
+    const agents = await demoApp({ coordinator }).request(API_ROUTES.health);
+    expect((await json<HealthResponse>(agents)).capabilities).toEqual(["agents"]);
+    const verify = await demoApp({ actions }).request(API_ROUTES.health);
+    expect((await json<HealthResponse>(verify)).capabilities).toEqual(["verify"]);
   });
 
   it("me", async () => {
@@ -85,12 +101,18 @@ describe("GET routes", () => {
     }
   });
 
-  it("inbox: gate asks only", async () => {
+  it("inbox: gate asks and agent approvals", async () => {
     const { request } = demoApp();
     const res = await request(API_ROUTES.inbox);
     expect(res.status).toBe(200);
     const items = await json<InboxResponse>(res);
-    expect(items.map((i) => i.kind).sort()).toEqual(["blocked", "blocked", "inconclusive"]);
+    expect(items.map((i) => i.kind).sort()).toEqual([
+      "approval",
+      "approval",
+      "blocked",
+      "blocked",
+      "inconclusive",
+    ]);
     expect(items.every((i) => i.mine)).toBe(true);
   });
 

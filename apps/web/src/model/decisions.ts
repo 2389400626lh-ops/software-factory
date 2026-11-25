@@ -7,10 +7,15 @@
  * nothing here re-derives eligibility. The screens use these functions to explain a disabled
  * button, and the tests use them to walk each decision flow.
  */
-import type { ApprovalView, ArtifactView, PlanComment } from "@agentrail/contracts";
+import type {
+  ApprovalChannel,
+  ApprovalView,
+  ArtifactView,
+  PlanComment,
+} from "@agentrail/contracts";
 import { REFUSAL_TEXT } from "../data/actions.ts";
 import { type DecideInput, NOT_AVAILABLE } from "../data/client.ts";
-import type { Decision, InboxItem, RunDetail } from "./types.ts";
+import type { Decision, InboxItem, Question, RunDetail } from "./types.ts";
 
 export type Availability = { enabled: true } | { enabled: false; reason: string };
 
@@ -49,6 +54,29 @@ const CLOSED_TEXT: Record<Exclude<ApprovalView["status"], "open">, string> = {
   invalidated: "A newer version replaced what this approval was about",
 };
 
+const WEB_DECISIONS: readonly Decision[] = ["approve", "request_changes", "reject"];
+const CHANNEL_NAME: Record<ApprovalChannel, string> = {
+  web: "web",
+  github_review: "GitHub review",
+  slack: "Slack",
+  teams: "Teams",
+  mobile_push: "mobile push",
+};
+
+export function webDecisions(rules: ApprovalView["rules"]) {
+  return WEB_DECISIONS.filter((decision) => rules?.decisions?.includes(decision) ?? true);
+}
+
+export function webChannelRestriction(channels: readonly ApprovalChannel[] | undefined) {
+  if (!channels || channels.includes("web")) return undefined;
+  if (channels.length === 0) return "This approval accepts no decision channels.";
+  return `Decide through ${channels.map((channel) => CHANNEL_NAME[channel]).join(" or ")}.`;
+}
+
+export function mayWithdraw(approval: ApprovalView, caps: { decide: boolean }) {
+  return caps.decide && approval.status === "open" && approval.viewer.canWithdraw === true;
+}
+
 /** May the viewer decide this approval now? The reason comes from the server's refusal. */
 export function approvalAvailability(
   approval: ApprovalView | undefined,
@@ -57,6 +85,8 @@ export function approvalAvailability(
   if (!approval) return no("Nothing is waiting for a decision");
   if (!caps.decide) return no(NOT_AVAILABLE);
   if (approval.status !== "open") return no(CLOSED_TEXT[approval.status]);
+  const channel = webChannelRestriction(approval.rules?.channels);
+  if (channel) return no(channel);
   if (!approval.viewer.canDecide)
     return no(REFUSAL_TEXT[approval.viewer.refusal ?? "not_eligible"]);
   return YES;
@@ -74,26 +104,77 @@ export function rowDecision(
   if (item.section !== "approvals") return no("This row isn't an approval");
   if (!caps.decide) return no(NOT_AVAILABLE);
   if (!item.approval) return no("Open the run to decide");
+  const channel = webChannelRestriction(item.approval.friction?.channels);
+  if (channel) return no(channel);
   const button = item.actions?.find((a) => a.id === decision);
   if (!button) return no("Open the run to decide");
   return button.disabledReason ? no(button.disabledReason) : YES;
 }
 
-/** May the viewer answer the question on this row? */
+/** Who is looking: the viewer, and the factory's owner (`FactoryClient.ownerId`). */
+export type Viewer = { id: string; ownerId: string };
+
+/**
+ * May the viewer answer the agent's question? The person it asks may, and so may the factory's
+ * owner on anyone's run (the engine's rule: a question on an issue someone else filed would
+ * otherwise wait for a requester who isn't a user of this factory).
+ */
+export function mayAnswer(
+  question: Pick<Question, "ownerId"> | undefined,
+  viewer: Viewer,
+  caps: { actions: ReadonlySet<string> },
+): Availability {
+  if (!question) return no("Nothing is asked right now");
+  if (!caps.actions.has("answer")) return no(NOT_AVAILABLE);
+  if (viewer.id === viewer.ownerId) return YES;
+  if (question.ownerId === undefined || question.ownerId === viewer.id) return YES;
+  return no("The person asked, or the factory's owner, answers this");
+}
+
+/**
+ * May the viewer answer the question on this row? The factory's owner always may; anyone else
+ * follows the server's button (a `disabledReason` says why not).
+ */
 export function rowAnswer(
   item: Pick<InboxItem, "question" | "actions">,
   caps: { actions: ReadonlySet<string> },
+  viewer?: Viewer,
 ): Availability {
   if (!caps.actions.has("answer")) return no(NOT_AVAILABLE);
+  if (viewer && viewer.id === viewer.ownerId) return YES;
+  if (viewer && item.question?.ownerId === viewer.id) return YES;
   const button = item.actions?.find((a) => a.id === "answer");
   if (button?.disabledReason) return no(button.disabledReason);
   return YES;
 }
 
+/**
+ * A written reason the contract requires (a rejection, a waiver, a revert: at least
+ * `MIN_REASON` characters), checked before anything is sent, with what is still missing.
+ */
+export function reasonCheck(text: string, min = MIN_REASON): Availability & { count: string } {
+  const length = text.trim().length;
+  const count = `${Math.min(length, min)} of ${min} characters`;
+  if (length >= min) return { enabled: true, count };
+  const left = min - length;
+  return {
+    enabled: false,
+    count,
+    reason: `Write at least ${min} characters (${left} more)`,
+  };
+}
+
 export type DecisionDraft = { decision: Decision; comment: string; comments?: PlanComment[] };
 
 /** What must be written before a decision is sent: the server refuses it otherwise. */
-export function validateDecision(d: DecisionDraft): Availability {
+export function validateDecision(
+  d: DecisionDraft,
+  rules?: Pick<NonNullable<ApprovalView["rules"]>, "reason">,
+): Availability {
+  if (rules?.reason) {
+    const check = reasonCheck(d.comment);
+    return check.enabled ? YES : no(check.reason);
+  }
   const length = d.comment.trim().length;
   if (d.decision === "approve") return YES;
   if (d.decision === "request_changes")
@@ -106,7 +187,9 @@ export function validateDecision(d: DecisionDraft): Availability {
         );
   return length >= MIN_REASON
     ? YES
-    : no(`Say why you reject it (at least ${MIN_REASON} characters)`);
+    : no(
+        `Say why you reject it: at least ${MIN_REASON} characters${length > 0 ? ` (${MIN_REASON - length} more)` : ""}`,
+      );
 }
 
 /** The decision as the client sends it: the approval's id and the bindings that were on screen. */
@@ -241,4 +324,51 @@ export function exclusionReason(
   if (person.id === run.lastPusherId) return "pushed the last change";
   if (person.id === run.startedById) return "started the run";
   return "separation of duties";
+}
+
+/* ------------------------------------------------------------------ plan review history */
+
+export type PlanDecisionView = {
+  by: string;
+  at: string;
+  decision: ApprovalView["decisions"][number]["decision"];
+  channel: string;
+  comment?: string;
+  comments: PlanComment[];
+};
+
+export type PlanVersionHistory = {
+  /** 1-based */
+  version: number;
+  plan: ArtifactView;
+  status?: ApprovalView["status"];
+  decisions: PlanDecisionView[];
+};
+
+/**
+ * Every plan version, newest first, with the decisions taken on it and their line comments
+ * (`ApprovalView.decisions[].comments`): the plan review's history.
+ */
+export function planHistory(
+  run: Pick<RunDetail, "artifactViews" | "approvalViews">,
+): PlanVersionHistory[] {
+  const { all } = planVersions(run);
+  return all
+    .map((plan, i) => {
+      const approval = approvalOfPlan(run, plan);
+      return {
+        version: i + 1,
+        plan,
+        ...(approval ? { status: approval.status } : {}),
+        decisions: (approval?.decisions ?? []).map((d) => ({
+          by: d.actor.displayName ?? d.actor.id,
+          at: d.at,
+          decision: d.decision,
+          channel: d.channel,
+          ...(d.comment ? { comment: d.comment } : {}),
+          comments: [...(d.comments ?? [])].sort((a, b) => (a.line ?? 0) - (b.line ?? 0)),
+        })),
+      };
+    })
+    .reverse();
 }

@@ -42,6 +42,15 @@ export type LedgerEntry = {
   gates: LedgerGate[];
   attempts: LedgerAttempts;
   cost: LedgerCost;
+  /**
+   * Spend and active time per stage, summed over the stage's attempts. Lets estimates break a
+   * run's cost down from what was observed.
+   */
+  byStage?: Array<{
+    stage: Identifier;
+    usd: number;
+    activeMs?: number;
+  }>;
   time: LedgerTime;
   /** When the run was created. */
   createdAt: Timestamp;

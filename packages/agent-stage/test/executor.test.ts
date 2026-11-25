@@ -349,6 +349,40 @@ describe("triage", () => {
     expectCleanedUp();
   });
 
+  test("bounds the refusal message and preserves the proxy's omitted-update count", async () => {
+    const fake = await triageHarness();
+    const refused = {
+      ref: "r".repeat(1024),
+      oldSha: forge.baseSha,
+      newSha: forge.baseSha,
+      at: 1,
+      accepted: false,
+      reason: "ref_not_allowed",
+    };
+    const gitProxy = {
+      ...proxy,
+      async pushes() {
+        return {
+          ok: true as const,
+          value: [
+            ...Array.from({ length: 256 }, () => refused),
+            { ...refused, ref: "[omitted]", reason: "record_limit: 42 updates omitted" },
+          ],
+        };
+      },
+    };
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory, { gitProxy })).run(
+        triageRequest(),
+        hooks(),
+      ),
+      "failed",
+    );
+    expect(outcome.error.code).toBe("push_refused");
+    expect(outcome.error.message.length).toBeLessThan(1500);
+    expect(outcome.error.message).toContain("42 updates omitted");
+  });
+
   test("runs Codex the same way", async () => {
     const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
     const fake = await fakeHarness({
@@ -363,7 +397,16 @@ describe("triage", () => {
         },
       ],
     });
-    const request = { ...triageRequest(), harness: "codex", model: "openai/gpt-test-model" };
+    const triageStage = triageRequest();
+    const request = {
+      ...triageStage,
+      agent: {
+        ...triageStage.agent,
+        meta: { ...triageStage.agent.meta, tools: { allow: ["Read"], deny: ["Bash(git push *)"] } },
+      },
+      harness: "codex",
+      model: "openai/gpt-test-model",
+    };
     const outcome = kind(
       await createAgentStageExecutor(
         deps(fake.factory, {
@@ -373,6 +416,10 @@ describe("triage", () => {
       "submitted",
     );
     expect(JSON.parse(text(blobs, outcome.artifacts[0]?.hash ?? ""))).toEqual(TRIAGE);
+    expect(outcome.notes).toEqual([
+      "Codex has no per-tool rules. The agent's tools.allow was not enforced.",
+      "Codex has no per-tool rules. The agent's tools.deny was not enforced.",
+    ]);
     const [turn] = await fake.recorded();
     expect(turn?.env.CODEX_HOME).toMatch(/\/run\/codex$/);
     expect(turn?.env.OPENAI_API_KEY).toBe(MODEL_PROXY_PLACEHOLDER_KEY);
@@ -949,6 +996,49 @@ describe("failures", () => {
     expect(provider.boxes).toHaveLength(0);
   });
 
+  test("audits a crashed attempt after sandbox cleanup and before closing its git session", async () => {
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_DOCS,
+      turns: [{ prompt: HEADINGS.workItem, stdout: "claude/edit_files.jsonl" }],
+      knobs: { FAKE_HARNESS_CRASH_AFTER: "5" },
+    });
+    let audited = false;
+    const gitProxy = {
+      ...proxy,
+      async pushes(id: string) {
+        expect(provider.boxes[0]?.destroyed).toBe(true);
+        expect(proxy.closed.has(id)).toBe(false);
+        audited = true;
+        return {
+          ok: true as const,
+          value: [
+            {
+              ref: "refs/heads/main",
+              oldSha: "",
+              newSha: "",
+              at: 1,
+              accepted: false,
+              reason: "ref_not_allowed",
+            },
+          ],
+        };
+      },
+    };
+    const result = await createAgentStageExecutor(deps(fake.factory, { gitProxy })).run(
+      triageRequest(),
+      hooks(),
+    );
+    expect(audited).toBe(true);
+    expect(result).toMatchObject({
+      kind: "failed",
+      error: { code: "push_refused", message: expect.stringContaining("refs/heads/main") },
+      retryable: false,
+      transcript: expect.anything(),
+    });
+    expectCleanedUp();
+  });
+
   test("reports a harness crash as retryable, with the transcript", async () => {
     const fake = await fakeHarness({
       dir,
@@ -1029,6 +1119,33 @@ describe("failures", () => {
       error: { code: "internal_error", message: "bug in the egress policy" },
     });
     expect(proxy.closed.has("gs_1")).toBe(true);
+  });
+
+  test("asks for a smaller review response before storing it", async () => {
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: "claude/simple.jsonl",
+          run: "mkdir -p .factory-out && head -c 49153 /dev/zero > .factory-out/review-response.md",
+        },
+        {
+          prompt: "larger than 49152 bytes",
+          stdout: "claude/simple.jsonl",
+          run: "echo 'Covered the empty input.' > .factory-out/review-response.md",
+        },
+      ],
+    });
+    const req = triageRequest({
+      outputs: [{ name: "review_response", type: "text/review_response" }],
+    });
+    const submitted = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(req, hooks()),
+      "submitted",
+    );
+    expect(text(blobs, submitted.artifacts[0]?.hash ?? "")).toBe("Covered the empty input.\n");
   });
 
   test("never puts the git session URL in events, transcripts or errors", async () => {

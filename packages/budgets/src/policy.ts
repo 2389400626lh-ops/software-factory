@@ -1,9 +1,15 @@
 /**
  * Run budget enforcement math (`BudgetPolicy` from `@agentrail/workflow`).
  *
- * Pure, total, and exact on boundaries: a run whose spend or elapsed wall-clock time is at or
- * above its limit (`>=`) has reached it. When both cost and time limits are reached together,
- * `"cost"` is reported first.
+ * Pure, total, and exact on boundaries: a run whose spend or active time is at or above its limit
+ * (`>=`) has reached it. When both cost and time limits are reached together, `"cost"` is
+ * reported first.
+ *
+ * Time is the agents' active time: the sum of `Usage.activeMs` ("time spent working, excluding
+ * waits on people"). A plan that waits two hours for its approval, a review that takes a day and a
+ * question nobody answers until Monday use none of `max_minutes`; the estimate's minutes
+ * (estimate.ts) measure the same thing. An attempt in flight is bounded by its own clock (the
+ * `maxMinutes` `remaining` gives it), so `startedAt` and `now` don't enter the sum.
  */
 
 import type { Limits, Usage } from "@agentrail/contracts";
@@ -58,29 +64,31 @@ function sumSpentUsd(spent: readonly Usage[]): number {
   return total;
 }
 
-/** Computes non-negative elapsed milliseconds between `startedAt` and `now`. */
-function computeElapsedMs(startedAt: number, now: number): number {
-  if (!Number.isFinite(startedAt) || !Number.isFinite(now)) return 0;
-  const diff = now - startedAt;
-  if (!Number.isFinite(diff) || diff <= 0) return 0;
-  return diff;
+/** Sums non-negative finite `activeMs` across usage records: the agents' working time. */
+function sumActiveMs(spent: readonly Usage[]): number {
+  let total = 0;
+  for (const item of spent) {
+    const next = total + nonNegFinite(item.activeMs);
+    total = Number.isFinite(next) ? next : Number.MAX_VALUE;
+  }
+  return total;
 }
 
 /**
  * Creates the standard `BudgetPolicy`.
  *
- * - `status(limits, spent, startedAt, now)` sums spend and elapsed wall-clock time and reports
+ * - `status(limits, spent, startedAt, now)` sums spend and active time (`activeMs`) and reports
  *   `"cost"` or `"time"` in `exceeded` when a limit is reached (`spentUsd >= limitUsd` or
- *   `elapsedMs >= limitMs`).
+ *   `elapsedMs >= limitMs`). `elapsedMs` is the active time, never the wall clock.
  * - `remaining(limits, status)` returns what one attempt may still spend (`maxCostUsd` and/or
  *   `maxMinutes`). When `status` already carries a run-level limit and `limits` carries a tighter
  *   per-stage cap, the smaller of the run's remaining budget and the stage's cap is returned.
  */
 export function budgetPolicy(): BudgetPolicy {
   return {
-    status(limits: Limits, spent: Usage[], startedAt: number, now: number): BudgetStatus {
+    status(limits: Limits, spent: Usage[], _startedAt: number, _now: number): BudgetStatus {
       const spentUsd = sumSpentUsd(spent);
-      const elapsedMs = computeElapsedMs(startedAt, now);
+      const elapsedMs = sumActiveMs(spent);
       const limitUsd = resolveLimitUsd(limits);
       const limitMs = resolveLimitMs(limits);
 

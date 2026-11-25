@@ -22,10 +22,12 @@ import type {
 } from "@agentrail/contracts";
 import { type ChangeStats, NO_CHANGE } from "./cel.ts";
 import type { CompiledFactory, CompiledWorkflow } from "./compile.ts";
-import type { ApprovalPolicies, CostEstimator, TriageResult } from "./contract.ts";
+import type { BudgetPolicy, CostEstimator, TriageResult } from "./contract.ts";
 import { createCoordinator } from "./coordinator.ts";
+import type { EngineApprovalPolicies } from "./decide.ts";
 import { workflowEngine } from "./engine.ts";
 import { memoryStore } from "./memory-store.ts";
+import { type ObserverScript, scriptedObserver } from "./observe.ts";
 import { replayStore } from "./replay.ts";
 import { createScheduler } from "./scheduler.ts";
 import {
@@ -61,8 +63,18 @@ export type Scenario = {
   effects?: Record<string, EffectScript[]>;
   /** What the change touches (risk rules read it). */
   change?: ChangeStats;
-  /** The approval policies to use. Default: the reviewer approves; exclusions as declared. */
-  policies?: ApprovalPolicies;
+  /**
+   * The approval policies to use. Default: the reviewer approves; exclusions as declared. Pass
+   * @agentrail/approvals' `approvalPolicies()` to simulate what the live engine enforces.
+   */
+  policies?: EngineApprovalPolicies;
+  /** The budget policy. Default: a stand-in; pass @agentrail/budgets' `budgetPolicy()`. */
+  budget?: BudgetPolicy;
+  /**
+   * What the forge shows after the merge: the merge queue, `verify_live`'s checks, the revert
+   * pull request. Default: merged, checks pass, no revert.
+   */
+  observer?: ObserverScript;
 };
 
 export type SimulationStep = { stage: StageInstance; kind?: StageKind; skipped?: string };
@@ -106,7 +118,7 @@ export async function simulate(
     approvals:
       scenario.policies ??
       simpleApprovalPolicies({ approvers: [SIMULATED.reviewer, SIMULATED.secondReviewer] }),
-    budget: simpleBudgetPolicy(),
+    budget: scenario.budget ?? simpleBudgetPolicy(),
     effectors,
     identity: { owner: SIMULATED.owner, agent: SIMULATED.agent, overrideActors: [SIMULATED.owner] },
     describeChange: async () => scenario.change ?? NO_CHANGE,
@@ -126,6 +138,7 @@ export async function simulate(
       record: (runId, facts) => engine.recordGateEvents(runId, facts),
     }),
     effectors,
+    observer: scriptedObserver(scenario.observer),
     resolveRepo: async () => ({
       ok: true,
       value: {
@@ -178,7 +191,15 @@ export async function simulate(
       decisions.set(cur.stage.id, count + 1);
       const raw = scenario.approvals?.[cur.stage.id]?.[count] ?? "approve";
       const step = typeof raw === "string" ? { decision: raw } : raw;
-      const comment = step.comment ?? (step.decision === "approve" ? undefined : "Please revise.");
+      // A policy with `require.reason` takes no approval without one.
+      const reason = workflow.approvals[a.policy]?.require?.reason === true;
+      const comment =
+        step.comment ??
+        (step.decision !== "approve"
+          ? "Please revise."
+          : reason
+            ? "Approved in the simulation."
+            : undefined);
       // The next eligible person who hasn't decided yet.
       const decided = (p: Principal) =>
         a.decisions.some((d) => d.actor.kind === p.kind && d.actor.id === p.id);

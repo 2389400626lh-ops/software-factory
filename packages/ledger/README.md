@@ -35,6 +35,7 @@ verification. Examples: [`examples/ledger/ledger.jsonl`](../../examples/ledger/l
 | `gates` | Per gate, sorted: kind, enforcement, latest result (after waivers), executions, failures, failure fingerprints with counts, flaky flag and flaky test names |
 | `attempts` | Agent stage executions, gate passes, retries |
 | `cost` | USD and tokens, total and by model (`unknown` when the stage did not name one) |
+| `byStage` | USD and active time per stage id, summed over the stage's attempts (from `stage.completed.usage`); absent when no stage reported usage |
 | `time` | `agentActiveMs`, `wallClockMs`, `approvalLatencyMs`, `humanReviewMs` (only when a client measured it) |
 | `createdAt`, `finishedAt`, `updatedAt` | Run created; outcome determined (or last pass, while pending); latest event |
 | `provenance` | `coordinator` + node, or `github_action` + node, repo, workflow run id and attempt |
@@ -64,12 +65,13 @@ a verify-only run) a completed gate pass. Agent runs still in progress have none
 | `change.reverted` | `reverted`, with `acceptedAs` if it had been accepted | `change_reverted` |
 | `change.resolved` merged (the latest resolution wins) | `accepted_untouched` or `accepted_after_edits` | `change_merged` |
 | `change.resolved` closed | `rejected` | `change_closed` |
-| final `succeeded` after an effector's `effect.succeeded` | accepted | `effect_applied` |
+| final `succeeded` after an effector's `effect.succeeded` (not a merge that only joined the merge queue: its `result.status` is `queued`, and the queue's merge arrives as `change.resolved`) | accepted | `effect_applied` |
 | final `succeeded`, approved by a person or auto-approved | accepted | `approval` |
 | final `succeeded`, nothing approved or applied | accepted | `run_status` |
 | final `rolled_back` | `reverted` | `run_status` |
 | final `rejected` after a `reject` decision or an approval that expired as rejected | `rejected` | `approval` |
 | final `rejected` otherwise | `rejected` | `run_status` |
+| final `failed`, `canceled`, `expired` after an effector's `effect.succeeded` (the change landed, then the run ended another way) | accepted | `effect_applied` |
 | final `failed`, `canceled`, `expired`, `no_op` | `abandoned` (`reason` = the status) | `run_status` |
 | none of these | `pending` | `none` |
 
@@ -111,6 +113,10 @@ What the writers must do:
 
 - The forge observer (P1-12's Action on `pull_request: closed`, P1-13's poller) writes
   `change.resolved` with the head's `artifactHash` when it can compute it, and `change.reverted`.
+- The workflow engine (P1-33) writes `change.resolved` when a merge queue merges or closes a pull
+  request its effector queued, and `change.reverted` when its own revert pull request merges
+  (`detectedBy: observer`) or its 14-day revert watch finds a revert on the base
+  (`detectedBy: revert_watch`).
 - Verify-only intake sets the work item's `requester` to the PR author (`bot` or `user`), and gate
   passes on such PRs use `trigger: verify_only`. That is how `source` and `verifyOnly` are known.
 

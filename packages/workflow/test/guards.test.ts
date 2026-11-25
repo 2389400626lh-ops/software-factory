@@ -461,6 +461,160 @@ describe("leases and crashes", () => {
     expect((await t.checkLog()).matches).toBe(true);
   });
 
+  it("shows a run whose worker died as stalled until a worker with a free slot runs it again", async () => {
+    const t = await setup({ leaseTtlMs: 1000 });
+    const common = {
+      engine: t.engine,
+      gates: t.gates,
+      effectors: t.effectors,
+      resolveRepo: repoInfo,
+      onError: (e: unknown) => {
+        throw e;
+      },
+    };
+    // Worker A takes run A's triage, then dies: its executor never returns and never heartbeats.
+    let started = false;
+    const dead: AgentStageExecutor = {
+      run: () => {
+        started = true;
+        return new Promise(() => {});
+      },
+    };
+    const a = createScheduler({
+      ...common,
+      executor: dead,
+      workerId: "worker-a",
+      leaseTtlMs: 1000,
+    });
+    const runA = await t.submit();
+    for (let i = 0; i < 50 && !started; i++) await a.tick();
+    expect((await t.view(runA)).status).toBe("running");
+    // Worker B has one slot, busy with run B's triage (its own lease lasts a minute).
+    const hanging = scriptedExecutor({ blobs: t.blobs, script: { triage: ["hang"] } });
+    const b = createScheduler({
+      ...common,
+      executor: hanging,
+      workerId: "worker-b",
+      maxConcurrent: 1,
+      leaseTtlMs: 60_000,
+    });
+    // Run B is submitted with a's lease still live: B's slot goes to it, and A is left alone.
+    const runB = await t.submit(
+      t.request({ dedupeKey: `${REPO}#43`, source: { type: "github.issue", deliveryId: "d-b" } }),
+    );
+    await b.tick();
+    await hanging.started("triage");
+    expect((await t.view(runA)).status).toBe("running");
+    // A's lease runs out: B sees it, records the stall, and has no slot to run it in.
+    t.clock.now += 2000;
+    await b.tick();
+    let v = await t.view(runA);
+    expect(v.status).toBe("stalled");
+    expect(v.current).toMatchObject({ kind: "agent", phase: "ready", stage: { id: "triage" } });
+    const stalled = ofType(await t.events(runA), "run.status_changed").at(-1)?.payload;
+    expect(stalled).toMatchObject({
+      from: "running",
+      to: "stalled",
+      reason: "lease_expired",
+      stage: { id: "triage", attempt: 1 },
+      waiting: { owner },
+    });
+    expect(stalled?.detail).toContain("worker-a");
+    await b.tick();
+    expect((await t.view(runA)).status).toBe("stalled");
+    // B's slot frees (run B is canceled): A runs again, and the run is running once more.
+    expect((await t.act(runB, { kind: "cancel" }, requester)).ok).toBe(true);
+    await b.drain();
+    v = await t.view(runA);
+    expect(v.current).toMatchObject({ kind: "approval", stage: { id: "review" } });
+    const statuses = ofType(await t.events(runA), "run.status_changed").map(
+      (e) => `${e.payload.to}:${e.payload.reason ?? ""}`,
+    );
+    expect(statuses.slice(0, 4)).toEqual([
+      "queued:waiting_for_agent_slot",
+      "running:stage_started",
+      "stalled:lease_expired",
+      "running:lease_reclaimed",
+    ]);
+    const leases = ofType(await t.events(runA), "lease.granted").map((e) => e.payload.worker);
+    expect(leases.slice(0, 2)).toEqual(["worker-a", "worker-b"]);
+    // The stall's wait timer ended with the stall, so it never expires the run.
+    const timers = ofType(await t.events(runA), "timer.canceled").map((e) => e.payload.reason);
+    expect(timers).toContain("wait_ended");
+    expect((await t.checkLog()).matches).toBe(true);
+  });
+
+  it("a stall nobody recovers expires at its deadline", async () => {
+    const t = await setup({ leaseTtlMs: 1000 });
+    let started = false;
+    const a = createScheduler({
+      engine: t.engine,
+      gates: t.gates,
+      effectors: t.effectors,
+      resolveRepo: repoInfo,
+      executor: {
+        run: () => {
+          started = true;
+          return new Promise(() => {});
+        },
+      },
+      workerId: "worker-a",
+      leaseTtlMs: 1000,
+    });
+    const runId = await t.submit();
+    for (let i = 0; i < 50 && !started; i++) await a.tick();
+    // A scheduler with no slots at all sees the stall and can't help.
+    const b = createScheduler({
+      engine: t.engine,
+      gates: t.gates,
+      effectors: t.effectors,
+      resolveRepo: repoInfo,
+      executor: scriptedExecutor({ blobs: t.blobs }),
+      workerId: "worker-b",
+      maxConcurrent: 0,
+    });
+    t.clock.now += 2000;
+    await b.tick();
+    expect((await t.view(runId)).status).toBe("stalled");
+    t.clock.now += 8 * DAY;
+    await b.tick();
+    const v = await t.view(runId);
+    expect(v.status).toBe("expired");
+    expect(v.reason).toBe("wait_expired");
+    expect((await t.checkLog()).matches).toBe(true);
+  });
+
+  it("keeps the lease while a finished attempt's outcome is described and recorded", async () => {
+    // Describing the change outlasts the lease three times over; renewals keep it alive, so the
+    // finished attempt's outcome is recorded instead of being fenced off as stale (P1-F9).
+    const t = await setup({
+      leaseTtlMs: 1000,
+      heartbeatMs: 5,
+      describeChange: async (clock) => {
+        for (let i = 0; i < 6; i++) {
+          clock.now += 500;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        return { paths: ["src/parser.ts"], linesChanged: 12, filesChanged: 1 };
+      },
+    });
+    const runId = await t.submit();
+    for (let i = 0; i < 400; i++) {
+      const v = await t.view(runId);
+      if (v.artifacts.change) break;
+      await t.scheduler.tick();
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    const v = await t.view(runId);
+    expect(v.artifacts.change).toBeDefined();
+    // Recorded under the first lease: it never expired, and implement ran once.
+    const events = await t.events(runId);
+    expect(ofType(events, "lease.expired")).toHaveLength(0);
+    expect(
+      ofType(events, "stage.started").filter((e) => e.payload.stage.id === "implement"),
+    ).toHaveLength(1);
+  });
+
   it("stops an attempt whose lease another worker took over", async () => {
     const t = await setup({ agents: { implement: ["hang"] }, leaseTtlMs: 1000 });
     const runId = await t.submit();

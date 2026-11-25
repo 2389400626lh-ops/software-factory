@@ -1,0 +1,374 @@
+import { readFileSync } from "node:fs";
+import type { Price, Provider, Usage } from "./types.ts";
+
+/** Price in USD per million tokens for one model id or `vendor/prefix*` pattern. */
+export interface ModelPrice {
+  readonly inputPerMTok: number;
+  readonly outputPerMTok: number;
+  readonly cacheReadPerMTok?: number;
+  readonly cacheWritePerMTok?: number;
+}
+
+/**
+ * Unified price table shared by the model proxy, cost estimator, and harness drivers.
+ * Maps an exact model id (such as `"anthropic/claude-sonnet-5-5"` or `"claude-sonnet-5-5"`)
+ * or a prefix wildcard ending in `*` (such as `"anthropic/claude-sonnet-*"`, `"claude-haiku-*"`,
+ * or `"*"`) to USD per million tokens.
+ */
+export type PriceTable = Readonly<Record<string, ModelPrice>>;
+
+/** Either a unified `PriceTable` or the legacy `Record<string, Price>` shape. */
+export type PriceInput = Readonly<Record<string, ModelPrice | Price>>;
+
+export interface PriceTableError {
+  readonly code: "read_failed" | "invalid_json" | "invalid_price_table";
+  readonly message: string;
+  readonly problems: readonly string[];
+}
+
+export type PriceTableResult =
+  | { readonly ok: true; readonly value: PriceTable }
+  | { readonly ok: false; readonly error: PriceTableError };
+
+const ALLOWED_FIELDS = new Set([
+  "inputPerMTok",
+  "outputPerMTok",
+  "cacheReadPerMTok",
+  "cacheWritePerMTok",
+]);
+
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const VENDOR_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validatePattern(key: string): string | undefined {
+  if (key.length === 0) return "model pattern must not be empty";
+  if (FORBIDDEN_KEYS.has(key)) return `invalid model pattern "${key}"`;
+  if (/\s/.test(key)) return `invalid model pattern "${key}": must not contain whitespace`;
+
+  const firstStar = key.indexOf("*");
+  if (firstStar !== -1 && firstStar !== key.length - 1) {
+    return `invalid model pattern "${key}": "*" is allowed only as a single trailing wildcard`;
+  }
+
+  const slash = key.indexOf("/");
+  if (slash !== -1) {
+    if (key.indexOf("/", slash + 1) !== -1) {
+      return `invalid model pattern "${key}": expected at most one "/" (vendor/model)`;
+    }
+    const vendor = key.slice(0, slash);
+    const model = key.slice(slash + 1);
+    if (!VENDOR_PATTERN.test(vendor)) {
+      return `invalid model pattern "${key}": vendor before "/" must be non-empty alphanumeric (., _, - allowed)`;
+    }
+    if (model.length === 0) {
+      return `invalid model pattern "${key}": missing model id or prefix after "/"`;
+    }
+  }
+  return undefined;
+}
+
+function checkRate(
+  key: string,
+  field: string,
+  value: unknown,
+  required: boolean,
+  problems: string[],
+): number | undefined {
+  if (value === undefined) {
+    if (required) problems.push(`model "${key}": missing required field "${field}"`);
+    return undefined;
+  }
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    problems.push(`model "${key}": "${field}" must be a non-negative finite number`);
+    return undefined;
+  }
+  return value;
+}
+
+/**
+ * Validates a parsed JSON value as a `PriceTable`. No built-in prices are supplied: callers
+ * provide their own table and get clear errors for every invalid entry.
+ */
+export function parsePriceTable(raw: unknown, source?: string): PriceTableResult {
+  const prefix = source ? `price file ${source}` : "price table";
+  if (!isPlainObject(raw)) {
+    const problem =
+      "expected a JSON object mapping model ids or vendor/prefix* patterns to price objects";
+    return {
+      ok: false,
+      error: {
+        code: "invalid_price_table",
+        message: `${prefix}: ${problem}`,
+        problems: [problem],
+      },
+    };
+  }
+
+  const problems: string[] = [];
+  const table: Record<string, ModelPrice> = Object.create(null) as Record<string, ModelPrice>;
+
+  for (const [key, entry] of Object.entries(raw)) {
+    const keyError = validatePattern(key);
+    if (keyError) {
+      problems.push(keyError);
+      continue;
+    }
+    if (!isPlainObject(entry)) {
+      problems.push(
+        `model "${key}": expected an object with inputPerMTok and outputPerMTok (USD per million tokens)`,
+      );
+      continue;
+    }
+
+    for (const field of Object.keys(entry)) {
+      if (!ALLOWED_FIELDS.has(field)) {
+        problems.push(
+          `model "${key}": unknown field "${field}" (allowed: inputPerMTok, outputPerMTok, cacheReadPerMTok, cacheWritePerMTok)`,
+        );
+      }
+    }
+
+    const inputPerMTok = checkRate(key, "inputPerMTok", entry.inputPerMTok, true, problems);
+    const outputPerMTok = checkRate(key, "outputPerMTok", entry.outputPerMTok, true, problems);
+    const cacheReadPerMTok = checkRate(
+      key,
+      "cacheReadPerMTok",
+      entry.cacheReadPerMTok,
+      false,
+      problems,
+    );
+    const cacheWritePerMTok = checkRate(
+      key,
+      "cacheWritePerMTok",
+      entry.cacheWritePerMTok,
+      false,
+      problems,
+    );
+
+    if (inputPerMTok !== undefined && outputPerMTok !== undefined) {
+      table[key] = {
+        inputPerMTok,
+        outputPerMTok,
+        ...(cacheReadPerMTok === undefined ? {} : { cacheReadPerMTok }),
+        ...(cacheWritePerMTok === undefined ? {} : { cacheWritePerMTok }),
+      };
+    }
+  }
+
+  if (problems.length > 0) {
+    return {
+      ok: false,
+      error: {
+        code: "invalid_price_table",
+        message: `${prefix} is invalid:\n${problems.map((p) => `  - ${p}`).join("\n")}`,
+        problems,
+      },
+    };
+  }
+
+  return { ok: true, value: { ...table } };
+}
+
+/** Reads and validates a JSON price table file from disk. */
+export function loadPriceTableFile(filePath: string): PriceTableResult {
+  let rawText: string;
+  try {
+    rawText = readFileSync(filePath, "utf8");
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const problem = `cannot read price file ${filePath}: ${detail}`;
+    return {
+      ok: false,
+      error: { code: "read_failed", message: problem, problems: [problem] },
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const problem = `price file ${filePath} is not valid JSON: ${detail}`;
+    return {
+      ok: false,
+      error: { code: "invalid_json", message: problem, problems: [problem] },
+    };
+  }
+
+  return parsePriceTable(parsed, filePath);
+}
+
+function nonNegRate(v: number | undefined): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+}
+
+/** Normalizes either a `ModelPrice` or legacy `Price` entry into a `ModelPrice`. */
+export function normalizePrice(entry: ModelPrice | Price): ModelPrice {
+  if ("inputPerMTok" in entry) {
+    const cacheRead = nonNegRate(entry.cacheReadPerMTok);
+    const cacheWrite = nonNegRate(entry.cacheWritePerMTok);
+    return {
+      inputPerMTok: nonNegRate(entry.inputPerMTok) ?? 0,
+      outputPerMTok: nonNegRate(entry.outputPerMTok) ?? 0,
+      ...(cacheRead === undefined ? {} : { cacheReadPerMTok: cacheRead }),
+      ...(cacheWrite === undefined ? {} : { cacheWritePerMTok: cacheWrite }),
+    };
+  }
+  const cacheRead = nonNegRate(entry.cacheReadUsdPerMTok);
+  const cacheWrite = nonNegRate(entry.cacheWriteUsdPerMTok);
+  return {
+    inputPerMTok: nonNegRate(entry.inputUsdPerMTok) ?? 0,
+    outputPerMTok: nonNegRate(entry.outputUsdPerMTok) ?? 0,
+    ...(cacheRead === undefined ? {} : { cacheReadPerMTok: cacheRead }),
+    ...(cacheWrite === undefined ? {} : { cacheWritePerMTok: cacheWrite }),
+  };
+}
+
+/** Normalizes any `PriceInput` (unified `PriceTable` or legacy `Record<string, Price>`) into a `PriceTable`. */
+export function normalizePriceTable(prices: PriceInput | undefined): PriceTable {
+  if (!prices) return {};
+  const out: Record<string, ModelPrice> = {};
+  for (const [key, entry] of Object.entries(prices)) {
+    if (entry) out[key] = normalizePrice(entry);
+  }
+  return out;
+}
+
+function longestWildcard(
+  prices: PriceInput,
+  candidate: string,
+  requireBarePattern: boolean,
+): ModelPrice | undefined {
+  let bestLen = 0;
+  let best: ModelPrice | Price | undefined;
+  for (const [pattern, entry] of Object.entries(prices)) {
+    if (!pattern.endsWith("*")) continue;
+    if (requireBarePattern && pattern.includes("/")) continue;
+    const prefix = pattern.slice(0, -1);
+    if (prefix.length === 0) continue;
+    if (candidate.startsWith(prefix) && prefix.length > bestLen) {
+      bestLen = prefix.length;
+      best = entry;
+    }
+  }
+  return best ? normalizePrice(best) : undefined;
+}
+
+/**
+ * Matches a bare model id (no vendor) against `vendor/prefix*` entries whose model prefix
+ * after `/` is non-empty, picking the unique longest match. Entries like `anthropic/*` have
+ * an empty model prefix and do not match a bare model when the provider is unknown.
+ */
+function uniqueVendorWildcard(prices: PriceInput, bareModel: string): ModelPrice | undefined {
+  let bestLen = -1;
+  let matches: Array<ModelPrice | Price> = [];
+  for (const [pattern, entry] of Object.entries(prices)) {
+    if (!pattern.endsWith("*")) continue;
+    const slash = pattern.indexOf("/");
+    if (slash < 0) continue;
+    const modelPrefix = pattern.slice(slash + 1, -1);
+    if (modelPrefix.length === 0) continue;
+    if (!bareModel.startsWith(modelPrefix)) continue;
+    if (modelPrefix.length > bestLen) {
+      bestLen = modelPrefix.length;
+      matches = [entry];
+    } else if (modelPrefix.length === bestLen) {
+      matches.push(entry);
+    }
+  }
+  if (matches.length === 1 && matches[0]) return normalizePrice(matches[0]);
+  return undefined;
+}
+
+/**
+ * Looks up a model's price in a `PriceTable` (or legacy `Record<string, Price>`).
+ *
+ * Resolution order:
+ * 1. Exact match on the qualified id (`${provider}/${model}` when `provider` is supplied and
+ *    `model` has no `/`, else `model`).
+ * 2. Exact match on the bare model id (without `vendor/`).
+ * 3. When `model` has no `/` and `provider` is unknown, a unique `vendor/${model}` exact match.
+ * 4. Longest prefix wildcard matching the qualified id (e.g. `anthropic/claude-sonnet-*`,
+ *    `anthropic/*`, `*`).
+ * 5. Longest bare prefix wildcard (no `/`) matching the bare model id (e.g. `claude-sonnet-*`).
+ * 6. When `model` has no `/` and `provider` is unknown, a unique longest `vendor/prefix*` match
+ *    with a non-empty model prefix.
+ */
+export function priceFor(
+  prices: PriceInput,
+  model: string,
+  provider?: Provider,
+): ModelPrice | undefined {
+  const trimmed = model.trim();
+  if (trimmed === "") return undefined;
+
+  const slash = trimmed.indexOf("/");
+  const hasSlash = slash >= 0;
+  const qualified = !hasSlash && provider ? `${provider}/${trimmed}` : trimmed;
+  const bare = hasSlash ? trimmed.slice(slash + 1) : trimmed;
+
+  if (Object.hasOwn(prices, qualified)) {
+    const exact = prices[qualified];
+    if (exact) return normalizePrice(exact);
+  }
+  if (bare !== "" && bare !== qualified && Object.hasOwn(prices, bare)) {
+    const exactBare = prices[bare];
+    if (exactBare) return normalizePrice(exactBare);
+  }
+  if (!hasSlash && !provider) {
+    const suffix = `/${bare}`;
+    const suffixMatches = Object.entries(prices).filter(([k]) => k.endsWith(suffix));
+    if (suffixMatches.length === 1 && suffixMatches[0]?.[1]) {
+      return normalizePrice(suffixMatches[0][1]);
+    }
+  }
+
+  const wildQualified = longestWildcard(prices, qualified, false);
+  if (wildQualified) return wildQualified;
+
+  if (bare !== "") {
+    const wildBare = longestWildcard(prices, bare, true);
+    if (wildBare) return wildBare;
+  }
+
+  if (!hasSlash && !provider) {
+    const wildVendor = uniqueVendorWildcard(prices, bare);
+    if (wildVendor) return wildVendor;
+  }
+
+  if (Object.hasOwn(prices, "*")) {
+    const catchAll = prices["*"];
+    if (catchAll) return normalizePrice(catchAll);
+  }
+
+  return undefined;
+}
+
+/** Worst-case reservation USD for a request before the provider answers. */
+export function estimateReserveUsd(
+  price: ModelPrice,
+  estInputTokens: number,
+  maxOutputTokens: number,
+): number {
+  return (estInputTokens * price.inputPerMTok + maxOutputTokens * price.outputPerMTok) / 1_000_000;
+}
+
+/** USD cost for settled (or streaming) token usage, using cache rates when configured. */
+export function usageCostUsd(price: ModelPrice, usage: Usage): number {
+  const cacheRead = usage.cacheReadTokens ?? 0;
+  const cacheWrite = usage.cacheWriteTokens ?? 0;
+  const otherCache = Math.max(0, usage.cacheTokens - cacheRead - cacheWrite);
+  const cacheReadRate = price.cacheReadPerMTok ?? price.inputPerMTok;
+  const cacheWriteRate = price.cacheWritePerMTok ?? price.inputPerMTok;
+  return (
+    ((usage.inputTokens + otherCache) * price.inputPerMTok +
+      cacheRead * cacheReadRate +
+      cacheWrite * cacheWriteRate +
+      usage.outputTokens * price.outputPerMTok) /
+    1_000_000
+  );
+}

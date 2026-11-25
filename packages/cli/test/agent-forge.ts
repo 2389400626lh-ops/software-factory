@@ -3,7 +3,7 @@
  * network): the routes intake, the effectors, the review bridge, the repo resolver and the check
  * run publisher call, with GitHub's REST and GraphQL shapes (trimmed to what they read). Pull
  * request heads follow the bare repository's branches, as GitHub's do after a push, and a merge
- * moves `main` to the approved head.
+ * moves `main` to the approved head. As on GitHub, a draft is not merged until it is marked ready.
  *
  * It extends what `packages/intake/test/issue-forge.ts` (issues, events, permissions) and
  * `@agentrail/github/testing` (check runs) record, to the write routes those fakes don't have.
@@ -58,6 +58,7 @@ export type ForgeReview = {
   body: string;
   submitted_at: string;
 };
+type InlineRemark = { path: string; line: number; body: string };
 type Check = Record<string, unknown> & { id: number; head_sha: string; name: string };
 
 export type Request = { method: string; path: string; body: unknown };
@@ -97,11 +98,13 @@ export async function agentForge(options: {
   const roles = new Map<string, string>();
   const pulls: ForgePull[] = [];
   const reviews = new Map<number, ForgeReview[]>();
+  const inline = new Map<number, (InlineRemark & { user: Login; commit_id: string })[]>();
   const comments = new Map<number, { id: number; body: string; user: Login; html_url: string }[]>();
   const checks: Check[] = [];
   const requests: Request[] = [];
   let clock = Date.UTC(2026, 10, 25, 12);
   let ids = 100;
+  let rejectEdit = false;
 
   const refSha = (ref: string): string | undefined => {
     try {
@@ -164,6 +167,20 @@ export async function agentForge(options: {
   const missing = () => json({ message: "Not Found" }, 404);
 
   function graphql(body: { query: string; variables: Record<string, unknown> }) {
+    // `github.mark_ready`: a draft becomes ready for review (GitHub merges no draft).
+    if (/mutation EffectMarkReady/.test(body.query)) {
+      const input = body.variables.input as { pullRequestId?: string } | undefined;
+      const pr = pulls.find((p) => `PR_${p.number}` === input?.pullRequestId);
+      if (!pr) return json({ errors: [{ message: "Could not resolve to a PullRequest" }] });
+      pr.draft = false;
+      const pullRequest = {
+        number: pr.number,
+        url: pullUrl(pr.number),
+        headRefOid: headOf(pr),
+        isDraft: false,
+      };
+      return json({ data: { markPullRequestReadyForReview: { pullRequest } } });
+    }
     if (!/query EffectPullRequest/.test(body.query))
       return json({ errors: [{ message: "unsupported GraphQL operation" }] });
     const pr = pulls.find((p) => p.number === body.variables.number);
@@ -178,6 +195,7 @@ export async function agentForge(options: {
             headRefOid: headOf(pr),
             isDraft: pr.draft,
             baseRefName: pr.base,
+            baseRefOid: refSha(`refs/heads/${pr.base}`),
             merged: pr.merged,
             mergeCommit: pr.mergeSha ? { oid: pr.mergeSha } : null,
             mergeQueue: null,
@@ -241,6 +259,17 @@ export async function agentForge(options: {
       const role = roles.get(login);
       return role ? json({ permission: role, role_name: role, user: user(login) }) : missing();
     }
+    const editComment = /^\/issues\/comments\/(\d+)$/.exec(rest);
+    if (editComment && method === "PATCH") {
+      if (rejectEdit) {
+        rejectEdit = false;
+        return json({ message: "Fixture refused the edit" }, 422);
+      }
+      const comment = [...comments.values()].flat().find((c) => c.id === Number(editComment[1]));
+      if (!comment) return missing();
+      comment.body = body.body;
+      return json(comment);
+    }
     const issueComments = /^\/issues\/(\d+)\/comments$/.exec(rest);
     if (issueComments) {
       const n = Number(issueComments[1]);
@@ -277,6 +306,9 @@ export async function agentForge(options: {
       pulls.push(pr);
       return json(restPull(pr), 201);
     }
+    const reviewComments = /^\/pulls\/(\d+)\/reviews\/(\d+)\/comments$/.exec(rest);
+    if (reviewComments && method === "GET")
+      return json(inline.get(Number(reviewComments[2])) ?? []);
     const pull = /^\/pulls\/(\d+)(\/[a-z]+)?$/.exec(rest);
     if (pull) {
       const pr = pulls.find((p) => p.number === Number(pull[1]));
@@ -284,6 +316,8 @@ export async function agentForge(options: {
       if (pull[2] === "/reviews" && method === "GET")
         return tagged(reviews.get(pr.number) ?? [], conditional);
       if (pull[2] === "/merge" && method === "PUT") {
+        // GitHub refuses to merge a draft (R2a FLOW-01, R2b EFF-01: the first e2e missed that).
+        if (pr.draft) return json({ message: "Pull Request is still a draft" }, 405);
         const head = headOf(pr);
         if (body?.sha !== head) return json({ message: "Head branch was modified" }, 409);
         git(bare, ["update-ref", `refs/heads/${pr.base}`, head]);
@@ -294,6 +328,10 @@ export async function agentForge(options: {
       if (!pull[2] && method === "GET") return json(restPull(pr));
       return missing();
     }
+    // A commit's combined status: this forge has no CI, so no statuses.
+    const commitStatus = /^\/commits\/([a-f0-9]+)\/status$/.exec(rest);
+    if (commitStatus && method === "GET")
+      return json({ sha: commitStatus[1], state: "pending", total_count: 0, statuses: [] });
     const commitChecks = /^\/commits\/([a-f0-9]+)\/check-runs$/.exec(rest);
     if (commitChecks) {
       const list = checks.filter((c) => c.head_sha === commitChecks[1]);
@@ -344,6 +382,9 @@ export async function agentForge(options: {
     requests,
     refSha,
     headOf,
+    rejectNextCommentEdit() {
+      rejectEdit = true;
+    },
     grant(login: string, role: "read" | "write" | "admin") {
       roles.set(login, role);
     },
@@ -363,7 +404,13 @@ export async function agentForge(options: {
       return issue;
     },
     /** A review on a pull request, on its current head unless `commit` says otherwise. */
-    review(number: number, login: string, state: ForgeReview["state"], commit?: string) {
+    review(
+      number: number,
+      login: string,
+      state: ForgeReview["state"],
+      commit?: string,
+      remarks?: { body?: string; comments?: InlineRemark[] },
+    ) {
       const pr = pulls.find((p) => p.number === number);
       if (!pr) throw new Error(`no pull request #${number}`);
       const list = reviews.get(number) ?? [];
@@ -372,9 +419,17 @@ export async function agentForge(options: {
         user: user(login),
         state,
         commit_id: commit ?? headOf(pr),
-        body: state === "CHANGES_REQUESTED" ? "Please rename the helper." : "",
+        body: remarks?.body ?? (state === "CHANGES_REQUESTED" ? "Please rename the helper." : ""),
         submitted_at: new Date(clock).toISOString(),
       });
+      inline.set(
+        ids,
+        (remarks?.comments ?? []).map((c) => ({
+          ...c,
+          user: user(login),
+          commit_id: commit ?? headOf(pr),
+        })),
+      );
       reviews.set(number, list);
     },
   };

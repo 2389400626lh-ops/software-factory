@@ -1,0 +1,74 @@
+import type { FactoryEvent } from "@agentrail/contracts";
+import { latestPull, type RunView } from "./state.ts";
+
+/** Public destinations come from the recorded pull request, never the local factory server. */
+function pullLink(view: RunView): string | undefined {
+  const pull = latestPull(view);
+  if (!pull?.url) return undefined;
+  const url = URL.parse(pull.url);
+  if (
+    !url ||
+    !["https:", "http:"].includes(url.protocol) ||
+    /^(localhost|.*\.localhost|127\..*|\[::1\])$/i.test(url.hostname) ||
+    url.username ||
+    url.password
+  )
+    return undefined;
+  return `[pull request #${pull.number}](<${url.href}>)`;
+}
+
+/** The issue's next public update. Each returned message gets its own durable outbox delivery. */
+export function issueStatus(view: RunView, event: FactoryEvent): string | undefined {
+  switch (event.type) {
+    case "work_item.classified":
+      return `The factory triaged this issue as ${event.payload.class} with ${event.payload.riskTier} risk.`;
+    case "run.input_requested":
+      return `The agent needs an answer from the requester before work can continue.\n\n${event.payload.question
+        .split(/\r?\n/)
+        .map((line) => `> ${line}`)
+        .join("\n")}`;
+    case "effect.succeeded": {
+      if (event.payload.effect === "github.open_pull_request") {
+        const link = pullLink(view);
+        return link ? `The change is ready for review in ${link}.` : undefined;
+      }
+      if (event.payload.effect !== "github.merge_pull_request" || !view.merged) return undefined;
+      break;
+    }
+    case "change.resolved":
+      if (event.payload.resolution !== "merged") return undefined;
+      break;
+    case "change.reverted":
+      return `The change from ${pullLink(view) ?? "this run"} was reverted.`;
+    case "run.status_changed": {
+      const p = event.payload;
+      if (p.to === "awaiting_approval" && view.current.kind === "approval") {
+        const approval = view.approvals[view.current.approvalId ?? ""];
+        if (approval?.bindsTo.some((b) => view.artifacts[b.name]?.type === "text/spec"))
+          return "The plan is ready and waiting for approval. The requester can review it with the factory operator.";
+      }
+      if (p.to === "blocked" && p.blocked?.gate) {
+        const next =
+          p.reason === "gate_error"
+            ? "The factory operator can repair the check and retry it."
+            : "Review the gate result with the factory operator and provide guidance or rerun the check.";
+        return `The ${p.blocked.gate} gate is blocking this run. ${next}`;
+      }
+      if (p.reason === "gate_inconclusive" && p.detail)
+        return `${p.detail} Ask the factory operator to resolve the check.`;
+      if (p.to === "rolling_back")
+        return `${p.detail ?? "A check failed after the merge."} Review the revert pull request with the factory operator.`;
+      if (p.to === "failed")
+        return `The run failed${p.stage ? ` during ${p.stage.id}` : ""}. Contact the factory operator for the failure details.`;
+      if (p.to === "canceled") return "The run was canceled.";
+      if (p.to === "expired") return "The run expired while waiting for action.";
+      if (p.to === "rejected") return "The request was rejected.";
+      if (p.to === "no_op") return "The run finished without a change.";
+      return undefined;
+    }
+    default:
+      return undefined;
+  }
+  const link = pullLink(view);
+  return `The change was merged${link ? ` in ${link}` : ""}.`;
+}

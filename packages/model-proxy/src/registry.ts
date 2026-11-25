@@ -1,5 +1,16 @@
-import type { Price, RunGrant, RunUsageSummary, Usage } from "./types.ts";
+import {
+  estimateReserveUsd,
+  type ModelPrice,
+  normalizePriceTable,
+  type PriceInput,
+  type PriceTable,
+  priceFor,
+  usageCostUsd,
+} from "./prices.ts";
+import type { Provider, RunGrant, RunUsageSummary, Usage } from "./types.ts";
 import { totalTokens } from "./usage.ts";
+
+export { priceFor } from "./prices.ts";
 
 export interface Reservation {
   runId: string;
@@ -26,6 +37,7 @@ interface RunState {
   requests: number;
   tokens: number;
   usd: number;
+  refusals: number;
   reservedTokens: number;
   reservedUsd: number;
   revoked: boolean;
@@ -33,12 +45,24 @@ interface RunState {
 
 export type LookupResult =
   | { ok: true; runId: string; grant: RunGrant }
-  | { ok: false; reason: "unknown" | "expired" | "revoked" };
+  | { ok: false; reason: "unknown"; runId?: undefined }
+  | { ok: false; reason: "expired" | "revoked"; runId: string };
 
 export interface RegistryOptions {
   now?: () => number;
-  /** Prices by exact model id or prefix ending in `*`. Needed only for `maxUsd` budgets. */
-  prices?: Record<string, Price>;
+  /**
+   * Prices by exact model id or prefix ending in `*` (for example `anthropic/claude-sonnet-*`).
+   * Accepts the unified `PriceTable` or legacy `Record<string, Price>`. Needed for `maxUsd`.
+   */
+  prices?: PriceInput;
+  /**
+   * What to do when a run sets `maxUsd` and a requested model has no price in `prices`:
+   * - `"refuse"` (default): refuse the request with a budget error (402).
+   * - `"allow"`: fail open on dollars for that model while keeping `maxTokens` and `maxRequests`.
+   */
+  unpricedModel?: "refuse" | "allow";
+  /** Called once per distinct unpriced model when `unpricedModel: "allow"` skips dollar checks. */
+  onUnpricedModel?: (model: string, provider?: Provider) => void;
 }
 
 async function sha256Hex(text: string): Promise<string> {
@@ -46,17 +70,28 @@ async function sha256Hex(text: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export function modelMatches(patterns: string[], model: string): boolean {
-  return patterns.some((p) => (p.endsWith("*") ? model.startsWith(p.slice(0, -1)) : p === model));
-}
-
-export function priceFor(prices: Record<string, Price>, model: string): Price | undefined {
-  const exact = prices[model];
-  if (exact) return exact;
-  for (const [pattern, price] of Object.entries(prices)) {
-    if (pattern.endsWith("*") && model.startsWith(pattern.slice(0, -1))) return price;
-  }
-  return undefined;
+export function modelMatches(patterns: string[], model: string, provider?: Provider): boolean {
+  return patterns.some((pattern) => {
+    const slash = pattern.indexOf("/");
+    if (slash === -1 || provider === undefined) {
+      // Original proxy grants use bare IDs or trailing prefix wildcards.
+      return pattern.endsWith("*") ? model.startsWith(pattern.slice(0, -1)) : pattern === model;
+    }
+    if (pattern.slice(0, slash) !== provider || !/^[A-Za-z0-9][A-Za-z0-9.:_-]*$/.test(model))
+      return false;
+    // ModelSelector permits '*' anywhere in the model segment. Match literal pieces in order.
+    const [first, ...parts] = pattern.slice(slash + 1).split("*");
+    if (!parts.length) return model === first;
+    const last = parts.pop() ?? "";
+    if (!model.startsWith(first ?? "") || !model.endsWith(last)) return false;
+    let pos = first?.length ?? 0;
+    for (const piece of parts) {
+      const at = model.indexOf(piece, pos);
+      if (at < 0) return false;
+      pos = at + piece.length;
+    }
+    return pos <= model.length - last.length;
+  });
 }
 
 /**
@@ -67,11 +102,16 @@ export class RunRegistry {
   #byHash = new Map<string, RunState>();
   #byRun = new Map<string, { state: RunState }>();
   #now: () => number;
-  #prices: Record<string, Price>;
+  #prices: PriceTable;
+  #unpricedModel: "refuse" | "allow";
+  #onUnpricedModel?: (model: string, provider?: Provider) => void;
+  #warnedUnpriced = new Set<string>();
 
   constructor(opts: RegistryOptions = {}) {
     this.#now = opts.now ?? (() => Date.now());
-    this.#prices = opts.prices ?? {};
+    this.#prices = normalizePriceTable(opts.prices);
+    this.#unpricedModel = opts.unpricedModel ?? "refuse";
+    if (opts.onUnpricedModel) this.#onUnpricedModel = opts.onUnpricedModel;
   }
 
   /**
@@ -88,6 +128,7 @@ export class RunRegistry {
       requests: 0,
       tokens: 0,
       usd: 0,
+      refusals: 0,
       reservedTokens: 0,
       reservedUsd: 0,
       revoked: false,
@@ -111,8 +152,9 @@ export class RunRegistry {
   async lookup(token: string): Promise<LookupResult> {
     const state = this.#byHash.get(await sha256Hex(token));
     if (!state) return { ok: false, reason: "unknown" };
-    if (state.revoked) return { ok: false, reason: "revoked" };
-    if (this.#now() >= state.grant.expiresAt) return { ok: false, reason: "expired" };
+    if (state.revoked) return { ok: false, reason: "revoked", runId: state.grant.runId };
+    if (this.#now() >= state.grant.expiresAt)
+      return { ok: false, reason: "expired", runId: state.grant.runId };
     return { ok: true, runId: state.grant.runId, grant: state.grant };
   }
 
@@ -123,6 +165,11 @@ export class RunRegistry {
     return true;
   }
 
+  countRefusal(runId: string): void {
+    const state = this.#byRun.get(runId)?.state;
+    if (state) state.refusals += 1;
+  }
+
   summary(runId: string): RunUsageSummary | undefined {
     const entry = this.#byRun.get(runId);
     if (!entry) return undefined;
@@ -130,6 +177,7 @@ export class RunRegistry {
     return {
       runId,
       requests: s.requests,
+      refusals: s.refusals,
       tokens: s.tokens,
       usd: s.usd,
       revoked: s.revoked,
@@ -151,6 +199,7 @@ export class RunRegistry {
     model: string,
     estInputTokens: number,
     maxOutputTokens: number,
+    provider?: Provider,
   ): ReserveResult {
     const s = this.#byRun.get(runId)?.state;
     if (!s) return { ok: false, code: "unknown_run", reason: "unknown run" };
@@ -168,13 +217,22 @@ export class RunRegistry {
     }
     let usd = 0;
     if (b.maxUsd !== undefined) {
-      const price = priceFor(this.#prices, model);
-      if (!price) return { ok: false, code: "budget", reason: `no price for model ${model}` };
-      usd =
-        (estInputTokens * price.inputUsdPerMTok + maxOutputTokens * price.outputUsdPerMTok) /
-        1_000_000;
-      if (s.usd + s.reservedUsd + usd > b.maxUsd) {
-        return { ok: false, code: "budget", reason: "dollar budget would be exceeded" };
+      const price = priceFor(this.#prices, model, provider);
+      if (!price) {
+        if (this.#unpricedModel === "allow") {
+          const key = provider && !model.includes("/") ? `${provider}/${model}` : model;
+          if (!this.#warnedUnpriced.has(key)) {
+            this.#warnedUnpriced.add(key);
+            this.#onUnpricedModel?.(model, provider);
+          }
+        } else {
+          return { ok: false, code: "budget", reason: `no price for model ${model}` };
+        }
+      } else {
+        usd = estimateReserveUsd(price, estInputTokens, maxOutputTokens);
+        if (s.usd + s.reservedUsd + usd > b.maxUsd) {
+          return { ok: false, code: "budget", reason: "dollar budget would be exceeded" };
+        }
       }
     }
     s.requests += 1;
@@ -187,18 +245,15 @@ export class RunRegistry {
    * Replaces a reservation with what the request is charged: the usage the provider reported,
    * or, where it reported none, the reserved worst case (see `chargeFor` in proxy.ts).
    */
-  settle(reservation: Reservation, model: string | null, usage: Usage): void {
+  settle(reservation: Reservation, model: string | null, usage: Usage, provider?: Provider): void {
     const s = this.#byRun.get(reservation.runId)?.state;
     if (!s) return;
     s.reservedTokens = Math.max(0, s.reservedTokens - reservation.tokens);
     s.reservedUsd = Math.max(0, s.reservedUsd - reservation.usd);
     s.tokens += totalTokens(usage);
-    const price = model ? priceFor(this.#prices, model) : undefined;
+    const price = model ? priceFor(this.#prices, model, provider) : undefined;
     if (price) {
-      s.usd +=
-        ((usage.inputTokens + usage.cacheTokens) * price.inputUsdPerMTok +
-          usage.outputTokens * price.outputUsdPerMTok) /
-        1_000_000;
+      s.usd += usageCostUsd(price, usage);
     }
   }
 
@@ -209,5 +264,19 @@ export class RunRegistry {
 
   maxTokens(runId: string): number {
     return this.#byRun.get(runId)?.state.grant.budget.maxTokens ?? 0;
+  }
+
+  /** USD already settled for the run (not counting other requests in flight). */
+  settledUsd(runId: string): number {
+    return this.#byRun.get(runId)?.state.usd ?? 0;
+  }
+
+  maxUsd(runId: string): number | undefined {
+    return this.#byRun.get(runId)?.state.grant.budget.maxUsd;
+  }
+
+  /** Looks up a model's normalized price in this registry's table. */
+  priceOf(model: string, provider?: Provider): ModelPrice | undefined {
+    return priceFor(this.#prices, model, provider);
   }
 }

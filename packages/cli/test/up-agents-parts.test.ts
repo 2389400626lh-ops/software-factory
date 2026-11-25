@@ -5,14 +5,14 @@ import { dirname, join } from "node:path";
 import { MODEL_PROXY_PLACEHOLDER_KEY } from "@agentrail/harness";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
-import type { AgentStageRequest, RunView } from "@agentrail/workflow";
+import type { AgentStageRequest, CompiledWorkflow, RunView } from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startUp, type UpRuntime } from "../src/up.ts";
 import { agentLoader, workerId } from "../src/up-agents.ts";
 import { parseUpArgs } from "../src/up-args.ts";
 import { laneExecutor } from "../src/up-executor.ts";
 import { startModelProxy } from "../src/up-model-proxy.ts";
-import { createReviewBridge, pullRequestOf } from "../src/up-reviews.ts";
+import { createForgeObserver, createReviewBridge, pullRequestOf } from "../src/up-reviews.ts";
 import {
   type AgentSandboxes,
   agentSandboxes,
@@ -63,6 +63,15 @@ describe("factory up --agents: arguments", () => {
       ["--app", "x"],
     ])
       expect(parseUpArgs(bad), bad.join(" ")).toMatchObject({ ok: false });
+  });
+
+  it("parses the global agent cap as a positive, safe integer", () => {
+    expect(parseUpArgs(["--agents", "--max-agents", "3"])).toMatchObject({
+      args: { maxAgents: 3 },
+    });
+    expect(parseUpArgs(["--max-agents=1"])).toMatchObject({ args: { maxAgents: 1 } });
+    for (const n of ["0", "-1", "1.5", "Infinity", "9007199254740992", ""])
+      expect(parseUpArgs(["--agents", `--max-agents=${n}`])).toMatchObject({ ok: false });
   });
 
   it("names a worker id that is a valid node id", () => {
@@ -134,7 +143,7 @@ describe("model proxy and run tokens", () => {
       env: { ANTHROPIC_API_KEY: "test-token-real-key" },
       fetch: upstream as unknown as typeof fetch,
     });
-    const token = await proxy.tokens.tokenFor("r_lane", {});
+    const token = await proxy.tokens.tokenFor("r_lane", {}, ["anthropic/claude-sonnet-5-5"]);
     const lane = await keySwapForwarder(proxy.url, token);
     try {
       const send = (key: string) =>
@@ -172,15 +181,85 @@ describe("agent sandboxes: the egress seam", () => {
 
   it("refuses Docker without an egress gateway, and local without the development flag", () => {
     const plain = agentSandboxes({ devLocal: false });
-    expect(plain.types).toEqual([]);
+    expect(plain.types).toEqual(["ssh"]);
     expect(poolRefusal("box", docker, plain, { devLocal: false })).toBe(
       `pool box ${DOCKER_REFUSAL}`,
     );
     expect(poolRefusal("dev", local, plain, { devLocal: false })).toBe(`pool dev ${LOCAL_REFUSAL}`);
     const dev = agentSandboxes({ devLocal: true });
-    expect(dev.types).toEqual(["local"]);
+    expect(dev.types).toEqual(["ssh", "local"]);
     expect(poolRefusal("dev", local, dev, { devLocal: true })).toBeUndefined();
     expect(poolRefusal("box", docker, dev, { devLocal: true })).toMatch(/egress gateway/);
+  });
+
+  it("refuses an SSH pool without an egress attestation even with local development enabled", async () => {
+    const dev = agentSandboxes({ devLocal: true });
+    const pool = {
+      name: "remote",
+      spec: {
+        providers: [{ type: "ssh", isolation: "vm" as const }, ...local.providers],
+      },
+    };
+    expect(poolRefusal(pool.name, pool.spec, dev, { devLocal: true })).toMatch(
+      /tunnels-only.*ADR-0012/,
+    );
+    const outcome = await dev.open(
+      {
+        runId: "r_ssh",
+        stage: { id: "implement", attempt: 1 },
+        pool,
+        runToken: "test-token-run",
+        modelProxyUrl: "http://127.0.0.1:7000",
+      },
+      new AbortController().signal,
+    );
+    expect(outcome).toMatchObject({ ok: false, error: { code: "ssh_pool_unsupported" } });
+  });
+
+  it("refuses runner egress outside the two SSH proxy destinations", async () => {
+    const sandboxes = agentSandboxes({ devLocal: false });
+    const outcome = await sandboxes.open(
+      {
+        runId: "r_ssh",
+        stage: { id: "implement", attempt: 1 },
+        pool: {
+          name: "remote",
+          spec: {
+            providers: [
+              {
+                type: "ssh",
+                isolation: "vm",
+                config: {
+                  egress: "tunnels-only",
+                  host: "vm.example.test",
+                  user: "sandbox",
+                  identityFile: "/fixture/id",
+                  knownHostsFile: "/fixture/known_hosts",
+                },
+              },
+            ],
+          },
+        },
+        runToken: "test-token-run",
+        modelProxyUrl: "http://127.0.0.1:7000",
+      },
+      new AbortController().signal,
+    );
+    if (!outcome.ok) throw new Error(outcome.error.message);
+    const lane = outcome.value;
+    try {
+      const entry = lane.sandboxes.ssh;
+      if (!entry || !lane.egress) throw new Error("Expected an SSH lane");
+      const egress = lane.egress({
+        allow: [new URL(lane.modelProxyUrl).host, "127.0.0.1:7001", "example.test"],
+        capabilities: entry.provider.capabilities(),
+        providerType: "ssh",
+        isolation: "vm",
+      });
+      expect(egress).toMatchObject({ ok: false, error: { code: "egress_unsupported" } });
+    } finally {
+      await lane.close();
+    }
   });
 
   it("hands Docker pools to an installed gateway, with the run's token", async () => {
@@ -224,6 +303,10 @@ describe("agent sandboxes: the egress seam", () => {
 });
 
 describe("laneExecutor", () => {
+  const workflow = {
+    definition: { spec: { stages: [] } },
+    gates: {},
+  } as unknown as CompiledWorkflow;
   const request = {
     runId: "r_lane",
     stage: { id: "triage", attempt: 1 },
@@ -250,7 +333,7 @@ describe("laneExecutor", () => {
       sandboxes: refusing,
       tokens,
       modelProxyUrl: "http://127.0.0.1:1",
-      runLimits: async () => ({ max_cost_usd: 3 }),
+      runConfig: async () => ({ limits: { max_cost_usd: 3 }, workflow }),
       deps: {} as never,
     });
     expect(await executor.run(request, hooks)).toMatchObject({
@@ -258,7 +341,7 @@ describe("laneExecutor", () => {
       retryable: false,
       error: { code: "no_sandbox_provider" },
     });
-    expect(tokens.tokenFor).toHaveBeenCalledWith("r_lane", { max_cost_usd: 3 });
+    expect(tokens.tokenFor).toHaveBeenCalledWith("r_lane", { max_cost_usd: 3 }, []);
     tokens.tokenFor.mockRejectedValueOnce(new Error("run r_lane has ended"));
     expect(await executor.run(request, hooks)).toMatchObject({
       kind: "failed",
@@ -267,7 +350,14 @@ describe("laneExecutor", () => {
   });
 
   it("always closes the lane, also when the attempt fails", async () => {
-    const closed = vi.fn(async () => {});
+    let closing = false;
+    let beatDuringClose = false;
+    const closed = vi.fn(async () => {
+      closing = true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      closing = false;
+      throw new Error("fixture close failure");
+    });
     const sandboxes: AgentSandboxes = {
       types: ["local"],
       open: async () => ({
@@ -284,7 +374,7 @@ describe("laneExecutor", () => {
         revokeAll: () => {},
       },
       modelProxyUrl: "http://127.0.0.1:1",
-      runLimits: async () => ({}),
+      runConfig: async () => ({ limits: {}, workflow }),
       deps: {} as never,
       harnesses: () => ({}),
     });
@@ -299,10 +389,19 @@ describe("laneExecutor", () => {
         runner: { name: "r", spec: {} },
         limits: {},
       } as unknown as AgentStageRequest,
-      hooks,
+      {
+        ...hooks,
+        heartbeatMs: 10,
+        heartbeat: async () => {
+          if (closing) beatDuringClose = true;
+          return true;
+        },
+      },
     );
     expect(outcome.kind).toBe("failed");
     expect(closed).toHaveBeenCalledTimes(1);
+    expect(beatDuringClose).toBe(true);
+    expect(outcome.notes).toContain("The sandbox network lane could not be closed.");
   });
 });
 
@@ -378,6 +477,7 @@ describe("GitHub reviews into approvals", () => {
       },
       runs: { active: async () => ["r_1"], view: async () => view },
       coordinator: {
+        finishReviews: async () => {},
         act: async (...args: unknown[]) => {
           calls.push(args);
           return { ok: true, value: undefined };
@@ -420,7 +520,7 @@ describe("GitHub reviews into approvals", () => {
     const bridge = createReviewBridge({
       get: async () => Response.json([reviews[3]]),
       runs: { active: async () => ["r_1"], view: async () => view },
-      coordinator: { act },
+      coordinator: { finishReviews: async () => {}, act },
       onWarning: (m) => warnings.push(m),
     });
     await bridge.poll();
@@ -431,40 +531,270 @@ describe("GitHub reviews into approvals", () => {
   });
 });
 
+describe("the forge observer: GitHub after the merge", () => {
+  const head = "c".repeat(40);
+  const merge = "d".repeat(40);
+  /** A `get` over a table of paths; `null` is a 404. */
+  function forge(routes: Record<string, unknown>) {
+    const asked: string[] = [];
+    const get = async (path: string, _etag?: string | null, allow: readonly number[] = []) => {
+      asked.push(path);
+      const body = routes[path.replace(/^https:\/\/api\.github\.example\//, "")];
+      if (body === undefined || body === null) {
+        if (allow.includes(404)) return new Response("{}", { status: 404 });
+        throw new Error(`GitHub HTTP 404 for ${path}`);
+      }
+      if (isPaged(body))
+        return Response.json(body.items, {
+          headers: { link: `<https://api.github.example/${body.next}>; rel="next"` },
+        });
+      return Response.json(body);
+    };
+    return { get, asked };
+  }
+  const isPaged = (b: unknown): b is { items: unknown; next: string } =>
+    typeof b === "object" && b !== null && "next" in b;
+  const pull = (fields: Record<string, unknown>) => ({
+    number: 8,
+    html_url: "https://github.example/acme/widget/pull/8",
+    state: "open",
+    merged: false,
+    head: { sha: head },
+    ...fields,
+  });
+
+  it("reads a pull request: merged with its merge commit, closed, or open in or out of the queue", async () => {
+    const merged = forge({
+      "repos/acme/widget/pulls/8": pull({
+        state: "closed",
+        merged: true,
+        merge_commit_sha: merge,
+        merged_by: { login: "github-merge-queue[bot]", type: "Bot" },
+      }),
+    });
+    expect(
+      await createForgeObserver({ get: merged.get }).pullRequest(
+        { repo: "acme/widget", number: 8 },
+        new AbortController().signal,
+      ),
+    ).toEqual({
+      ok: true,
+      value: {
+        state: "merged",
+        headSha: head,
+        mergeSha: merge,
+        url: "https://github.example/acme/widget/pull/8",
+        by: { kind: "bot", id: "github-merge-queue[bot]" },
+      },
+    });
+    const events = (list: string[]) => list.map((event, i) => ({ id: i + 1, event }));
+    const observe = async (routes: Record<string, unknown>) =>
+      (
+        await createForgeObserver({ get: forge(routes).get }).pullRequest(
+          { repo: "acme/widget", number: 8 },
+          new AbortController().signal,
+        )
+      ).ok;
+    const open = (list: string[]) =>
+      createForgeObserver({
+        get: forge({
+          "repos/acme/widget/pulls/8": pull({}),
+          "repos/acme/widget/issues/8/events?per_page=100": events(list),
+        }).get,
+      }).pullRequest({ repo: "acme/widget", number: 8 }, new AbortController().signal);
+    expect(await open(["labeled", "added_to_merge_queue"])).toMatchObject({
+      value: { state: "open", queued: true },
+    });
+    expect(
+      await open(["added_to_merge_queue", "removed_from_merge_queue", "labeled"]),
+    ).toMatchObject({ value: { state: "open", queued: false } });
+    const unknown = await open(["labeled"]);
+    expect(unknown.ok && "queued" in unknown.value).toBe(false);
+    expect(await observe({ "repos/acme/widget/pulls/8": pull({ state: "closed" }) })).toBe(true);
+    // A read that fails is an error value, never a throw.
+    expect(await observe({})).toBe(false);
+  });
+
+  const live = (spec: Record<string, unknown>, since = 0) => ({
+    runId: "r_1",
+    stage: { id: "verify_live", attempt: 1 },
+    gate: "post_merge_ci",
+    spec: { enforcement: "advisory", ...spec } as never,
+    repo: "acme/widget",
+    baseRef: "main",
+    sha: merge,
+    since,
+    until: since + 1_800_000,
+  });
+  const runs = (list: Record<string, unknown>[]) => ({
+    total_count: list.length,
+    check_runs: list,
+  });
+  const checksAt = `repos/acme/widget/commits/${merge}/check-runs?per_page=100`;
+  const statusAt = `repos/acme/widget/commits/${merge}/status`;
+
+  it("passes named checks once each is green, fails on a red one, and waits for the rest", async () => {
+    const at = (list: Record<string, unknown>[], statuses: Record<string, unknown>[] = []) =>
+      createForgeObserver({
+        get: forge({ [checksAt]: runs(list), [statusAt]: { statuses } }).get,
+      }).liveCheck(
+        live({ kind: "builtin.required_checks", checks: ["ci", "deploy"] }),
+        new AbortController().signal,
+      );
+    const green = { status: "completed", conclusion: "success" };
+    expect(await at([{ name: "ci", ...green }], [{ context: "deploy", state: "success" }])).toEqual(
+      {
+        ok: true,
+        value: { result: "pass", summary: "ci, deploy passed on ddddddd." },
+      },
+    );
+    expect(await at([{ name: "ci", ...green }])).toEqual({
+      ok: true,
+      value: { result: "pending", summary: "Waiting for deploy." },
+    });
+    expect(
+      await at([
+        { name: "ci", status: "completed", conclusion: "failure" },
+        { name: "deploy", status: "in_progress" },
+      ]),
+    ).toEqual({ ok: true, value: { result: "fail", summary: "ci failed on ddddddd." } });
+  });
+
+  it("with no checks named, needs every check that ran to pass, and passes an empty commit after the grace", async () => {
+    const at = (list: Record<string, unknown>[], since: number) =>
+      createForgeObserver({
+        get: forge({ [checksAt]: runs(list), [statusAt]: null }).get,
+        graceMs: 60_000,
+        now: () => 100_000,
+      }).liveCheck(live({ kind: "builtin.required_checks" }, since), new AbortController().signal);
+    // The factory's own check run is never CI.
+    const own = { name: "Factory gates", status: "completed", conclusion: "failure" };
+    expect((await at([own], 90_000)).ok && (await at([own], 90_000))).toMatchObject({
+      value: { result: "pending" },
+    });
+    expect(await at([own], 0)).toMatchObject({
+      value: { result: "pass", summary: expect.stringMatching(/^No checks ran on ddddddd/) },
+    });
+    expect(
+      await at([{ name: "lint", status: "completed", conclusion: "skipped" }], 0),
+    ).toMatchObject({ value: { result: "pass", summary: "1 check passed on ddddddd." } });
+    expect(await at([{ name: "lint", status: "queued" }], 0)).toMatchObject({
+      value: { result: "pending" },
+    });
+    // A gate kind GitHub can't report is an error, and a failed read a value to retry.
+    const observer = createForgeObserver({ get: forge({}).get });
+    expect(
+      await observer.liveCheck(
+        live({ kind: "command", run: "make" }),
+        new AbortController().signal,
+      ),
+    ).toMatchObject({ ok: true, value: { result: "error" } });
+    expect(
+      (
+        await observer.liveCheck(
+          live({ kind: "external_check", name: "ci" }),
+          new AbortController().signal,
+        )
+      ).ok,
+    ).toBe(false);
+  });
+
+  it("finds the first commit on the base that reverts the change, across pages", async () => {
+    const commit = (id: string, message: string) => ({
+      sha: id.repeat(40),
+      html_url: `https://github.example/acme/widget/commit/${id}`,
+      commit: { message },
+      author: { login: "carol", type: "User" },
+    });
+    const search = {
+      repo: "acme/widget",
+      baseRef: "refs/heads/main",
+      mergeSha: merge,
+      headSha: head,
+      pullRequest: 8,
+      since: Date.parse("2026-11-25T12:00:00Z"),
+      until: Date.parse("2026-12-09T12:00:00Z"),
+    };
+    const first =
+      "repos/acme/widget/commits?sha=main&since=2026-11-25T12%3A00%3A00.000Z&until=2026-12-09T12%3A00%3A00.000Z&per_page=100";
+    // Newest first, as GitHub lists them; the revert is on the second page.
+    const found = forge({
+      [first]: { items: [commit("1", "Fix #80 (#81)"), commit("2", "Revert #18")], next: "page2" },
+      page2: [
+        commit("3", 'Revert "Fix add() (#8)" (#9)\n\nReverts acme/widget#8'),
+        commit("d", "merge"),
+      ],
+    });
+    expect(
+      await createForgeObserver({ get: found.get }).findRevert(
+        search,
+        new AbortController().signal,
+      ),
+    ).toEqual({
+      ok: true,
+      value: {
+        sha: "3".repeat(40),
+        url: "https://github.example/acme/widget/commit/3",
+        by: { kind: "user", id: "carol" },
+      },
+    });
+    const byMessage = forge({
+      [first]: [commit("4", `Revert "x"\n\nThis reverts commit ${merge}.`)],
+    });
+    expect(
+      (
+        await createForgeObserver({ get: byMessage.get }).findRevert(
+          search,
+          new AbortController().signal,
+        )
+      ).ok,
+    ).toBe(true);
+    const none = forge({
+      [first]: [commit("5", "Revert #18"), commit("6", "Reverts acme/widget#80")],
+    });
+    expect(
+      await createForgeObserver({ get: none.get }).findRevert(search, new AbortController().signal),
+    ).toEqual({ ok: true, value: null });
+  });
+});
+
 describe("telemetry", () => {
+  const at = "2026-11-25T12:00:00.000Z";
+  const events = [
+    {
+      id: "local:1",
+      type: "run.created",
+      typeVersion: 1,
+      stream: "run:r_t",
+      actor: { kind: "system", component: "intake" },
+      occurredAt: at,
+      payload: {
+        runId: "r_t",
+        workItemId: "w_t",
+        template: { name: "dev.issue-to-pr", version: 1, digest: `sha256:${"1".repeat(64)}` },
+        initiator: { kind: "user", id: "owner" },
+      },
+    },
+    {
+      id: "local:2",
+      type: "run.status_changed",
+      typeVersion: 1,
+      stream: "run:r_t",
+      actor: { kind: "system", component: "coordinator" },
+      occurredAt: at,
+      payload: { runId: "r_t", from: "queued", to: "canceled", reason: "cancel" },
+    },
+  ];
+
   it("exports a run's spans when it ends, only when an OTLP endpoint is set", async () => {
     expect(otlpEndpoint({})).toBeUndefined();
     expect(otlpEndpoint({ OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:4318/" })).toBe(
       "http://127.0.0.1:4318/v1/traces",
     );
-    const at = "2026-11-25T12:00:00.000Z";
-    const events = [
-      {
-        id: "local:1",
-        type: "run.created",
-        typeVersion: 1,
-        stream: "run:r_t",
-        actor: { kind: "system", component: "intake" },
-        occurredAt: at,
-        payload: {
-          runId: "r_t",
-          workItemId: "w_t",
-          template: { name: "dev.issue-to-pr", version: 1, digest: `sha256:${"1".repeat(64)}` },
-          initiator: { kind: "user", id: "owner" },
-        },
-      },
-      {
-        id: "local:2",
-        type: "run.status_changed",
-        typeVersion: 1,
-        stream: "run:r_t",
-        actor: { kind: "system", component: "coordinator" },
-        occurredAt: at,
-        payload: { runId: "r_t", from: "queued", to: "canceled", reason: "cancel" },
-      },
-    ];
     const posted: string[] = [];
+    const acknowledged = Promise.withResolvers<void>();
     const fetch = vi.fn(async (url: string, init?: { body?: string }) => {
+      await acknowledged.promise;
       posted.push(`${url} ${init?.body?.includes("r_t") ? "has the run" : ""}`);
       return { ok: true, status: 200 };
     });
@@ -484,9 +814,41 @@ describe("telemetry", () => {
     });
     await on.runsEnded(["r_t"]);
     await on.runsEnded(["r_t"]);
-    await on.close();
+    const closing = on.close();
+    expect(on.exporter.stats().exported).toBe(0);
+    acknowledged.resolve();
+    await closing;
     expect(posted).toEqual(["http://127.0.0.1:4318/v1/traces has the run"]);
+    expect(on.exporter.stats()).toMatchObject({ exported: 1, dropped: 0, queued: 0 });
   });
+
+  it("finishes the final run scan and counts pending spans when the collector hangs", async () => {
+    const end = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    let signal: AbortSignal | null | undefined;
+    const telemetry = runTelemetry({
+      env: { OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "http://collector.test/v1/traces" },
+      version: "0",
+      runEvents: async () => events as never,
+      fetch: Object.assign(
+        (_input: Request | string | URL, init?: RequestInit) => {
+          signal = init?.signal;
+          started.resolve();
+          return end.promise;
+        },
+        { preconnect: () => {} },
+      ),
+    });
+    try {
+      await telemetry.runsEnded(["r_t"]);
+      await started.promise;
+      await telemetry.close();
+      expect(signal?.aborted).toBe(true);
+      expect(telemetry.exporter.stats()).toMatchObject({ exported: 0, dropped: 1, queued: 0 });
+    } finally {
+      end.resolve(new Response());
+    }
+  }, 8_000);
 });
 
 describe("factory up --agents: what it refuses before starting anything", () => {
@@ -551,6 +913,18 @@ ${pools}
     expect(refused).toMatchObject({
       ok: false,
       message: expect.stringContaining("--dev-unsafe-local-sandbox"),
+    });
+  });
+
+  it("refuses an unattested SSH pool at startup", async () => {
+    const root = await factory({
+      "factory.yaml": yaml("    main: { providers: [{ type: ssh, isolation: vm }] }"),
+      "runners/default.yaml": runner,
+    });
+    const refused = await startUp(args, rt(root));
+    expect(refused).toMatchObject({
+      ok: false,
+      message: expect.stringMatching(/no pool can run agents here:.*tunnels-only.*ADR-0012/s),
     });
   });
 

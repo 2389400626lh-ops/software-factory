@@ -2,7 +2,9 @@
  * Approvals: quorum progress, who is excluded and why, and the audit trail of decisions. Agent
  * runs show the server's approvals (`ApprovalView`); the older demo runs derive theirs.
  */
+
 import type { ApprovalView } from "@agentrail/contracts";
+import { LineComments } from "@/components/agent/LineComments";
 import { Hash, Section } from "@/components/bits";
 import { useFactory, useNow, usePeople } from "@/data/react";
 import { clock, relative } from "@/lib/format";
@@ -84,7 +86,16 @@ function ServerApprovals({ run, approvals }: { run: RunDetail; approvals: Approv
                 </span>
                 <span className="sf-muted">
                   {" "}
-                  · may approve: {g.eligible.join(", ") || "nobody"}
+                  · may approve:{" "}
+                  {a.quorum
+                    .find((q) => q.group === g.group)
+                    ?.eligible.map((p) => {
+                      const escalated = run.escalatedApprovers?.[a.approvalId]?.includes(
+                        p.id.toLowerCase(),
+                      );
+                      return `${p.displayName ?? p.id}${escalated ? " (escalated)" : ""}`;
+                    })
+                    .join(", ") || "nobody"}
                 </span>
               </div>
             ))}
@@ -120,18 +131,7 @@ function ServerApprovals({ run, approvals }: { run: RunDetail; approvals: Approv
                   <span>
                     {DECISION[d.decision] ?? d.decision} via {d.channel.replace("_", " ")}
                     {d.comment && <span className="sf-muted"> · “{d.comment}”</span>}
-                    {d.comments && d.comments.length > 0 && (
-                      <ul className="sf-plain sf-muted">
-                        {d.comments.map((c) => (
-                          <li key={`${c.line}:${c.text}`}>
-                            {c.line !== undefined && (
-                              <span className="sf-mono">line {c.line} </span>
-                            )}
-                            {c.text}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
+                    {d.comments && d.comments.length > 0 && <LineComments comments={d.comments} />}
                   </span>
                 </li>
               ))}

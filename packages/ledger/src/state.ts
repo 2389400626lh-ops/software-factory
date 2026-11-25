@@ -71,6 +71,11 @@ export type RunFacts = {
   inputTokens?: number;
   outputTokens?: number;
   byModel: Record<string, { usd: number; inputTokens?: number; outputTokens?: number }>;
+  /**
+   * Spend and active time per stage id, summed over its attempts. Optional: state folded before
+   * the ledger kept it has none.
+   */
+  byStage?: Record<string, { usd: number; activeMs?: number }>;
   activeMs?: number;
   verifyOnly: boolean;
   versions: Record<string, StageVersions>;

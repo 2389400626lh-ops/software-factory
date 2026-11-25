@@ -10,11 +10,13 @@
  * literal path is written there; a glob keeps the path the file was found at.
  */
 import type { ResumeBundle } from "@agentrail/harness";
-import type { Sandbox } from "@agentrail/sandbox";
+import { type Sandbox, SandboxError } from "@agentrail/sandbox";
 import type { BlobStore } from "@agentrail/workflow";
 import { fail, messageOf, ok, type Step } from "./errors.ts";
 
 export const STATE_MEDIA_TYPE = "application/vnd.agentrail.harness-state+json";
+const MAX_STATE_ENTRIES = 4096;
+const MAX_LIST_BYTES = 1024 * 1024;
 const MAX_STATE_BYTES = 64 * 1024 * 1024;
 
 type Archive = {
@@ -36,10 +38,22 @@ function segmentMatches(pattern: string, name: string): boolean {
 async function expand(sandbox: Sandbox, base: string, pattern: string): Promise<string[]> {
   const segments = pattern.split("/").filter(Boolean);
   const found: string[] = [];
+  let visited = 0;
+  let listingBytes = MAX_LIST_BYTES;
   const list = async (dir: string): Promise<string[] | undefined> => {
+    if (++visited > MAX_STATE_ENTRIES)
+      throw new SandboxError("limit", "Too many harness state paths");
     try {
-      return await sandbox.files.list(dir === "" ? base : `${base}/${dir}`);
-    } catch {
+      const names = await sandbox.files.list(
+        dir === "" ? base : `${base}/${dir}`,
+        Math.max(1, listingBytes),
+      );
+      listingBytes -= Buffer.byteLength(JSON.stringify(names));
+      if (listingBytes < 0)
+        throw new SandboxError("limit", "Harness state listings exceed byte limit");
+      return names;
+    } catch (error) {
+      if (error instanceof SandboxError && error.code === "limit") throw error;
       return undefined;
     }
   };
@@ -70,6 +84,26 @@ async function expand(sandbox: Sandbox, base: string, pattern: string): Promise<
   return [...new Set(found)];
 }
 
+// Harness logs are UTF-8 JSONL. Escape sequences can split a credential or
+// hide its word boundary. Decode escaped string literals before scrubbing
+// them, preserving the surrounding JSON and all untouched bytes.
+function redactState(content: Uint8Array, redact: (text: string) => string): string {
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content);
+  if (!text.includes("\\")) return redact(text);
+  const scrubbed = text.replace(/"(?:[^"\\\r\n]|\\.)*"/g, (literal) => {
+    if (!literal.includes("\\")) return literal;
+    let decoded: string;
+    try {
+      decoded = JSON.parse(literal);
+    } catch {
+      return literal;
+    }
+    const clean = redact(decoded);
+    return clean === decoded ? literal : JSON.stringify(clean);
+  });
+  return redact(scrubbed);
+}
+
 /**
  * Reads the bundle's state files from `configDir` (workspace-relative) and
  * stores them. Returns the bundle with `stateArchive` set, or unchanged when
@@ -80,6 +114,7 @@ export async function archiveState(
   configDir: string,
   bundle: ResumeBundle,
   blobs: BlobStore,
+  redact: (text: string) => string,
 ): Promise<Step<ResumeBundle>> {
   try {
     const archive: Archive = { version: 1, files: [] };
@@ -89,7 +124,7 @@ export async function archiveState(
       for (const path of paths) {
         let content: Uint8Array;
         try {
-          content = await sandbox.files.read(`${configDir}/${path}`);
+          content = await sandbox.files.read(`${configDir}/${path}`, MAX_STATE_BYTES - bytes + 1);
         } catch {
           continue; // Not written (yet): nothing to carry.
         }
@@ -103,8 +138,8 @@ export async function archiveState(
         }
         archive.files.push({
           pattern: index,
-          path,
-          content: Buffer.from(content).toString("base64"),
+          path: redact(path),
+          content: Buffer.from(redactState(content, redact)).toString("base64"),
         });
       }
     }

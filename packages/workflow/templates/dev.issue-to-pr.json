@@ -5,7 +5,7 @@
     "name": "dev.issue-to-pr",
     "domain": "software",
     "version": 1,
-    "description": "An issue, triaged, planned when risky, implemented in a sandbox, gated, reviewed and merged."
+    "description": "An issue, triaged, planned when risky, implemented in a sandbox, gated, reviewed, merged and watched after the merge."
   },
   "spec": {
     "defaults": {
@@ -121,10 +121,23 @@
         "policy": "{{ risk.tier == 'high' ? 'review_high' : 'review' }}"
       },
       {
+        "id": "mark_ready",
+        "kind": "effect",
+        "effector": "github.mark_ready",
+        "input": "change"
+      },
+      {
         "id": "merge",
         "kind": "effect",
         "effector": "github.merge_pull_request",
         "input": "change"
+      },
+      {
+        "id": "verify_live",
+        "kind": "verify_live",
+        "gates": ["post_merge_ci"],
+        "window": "30m",
+        "on_fail": "rollback"
       }
     ],
     "gates": {
@@ -163,6 +176,11 @@
         "kind": "llm_judge",
         "rubric": "rubrics/code.md",
         "model": "openai/*",
+        "enforcement": "advisory"
+      },
+      "post_merge_ci": {
+        "kind": "builtin.required_checks",
+        "timeout": "30m",
         "enforcement": "advisory"
       }
     },

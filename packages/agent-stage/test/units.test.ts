@@ -186,12 +186,16 @@ describe("resume state", () => {
   it("archives globbed and literal state files and restores them where the new session expects them", async () => {
     const blobs = memoryBlobs();
     const provider = createLocalProvider();
+    const guard = createSecretGuard();
+    const remote = "http://127.0.0.1:1234/id/test-session-capability";
+    const token = `ghp_${"x".repeat(36)}`;
+    for (const value of sessionUrlSecrets(remote)) guard.addRedaction(value);
     const one = await provider.create({ ttlMs: 30_000 });
     const two = await provider.create({ ttlMs: 30_000 });
     try {
       await one.files.write(
         "run/codex/sessions/2026/11/25/rollout-1-abc.jsonl",
-        new TextEncoder().encode("rollout"),
+        new TextEncoder().encode(JSON.stringify({ remote, tokens: [token, `line\n${token}`] })),
       );
       await one.files.write(
         "run/codex/sessions/2026/11/25/rollout-1-other.jsonl",
@@ -201,6 +205,14 @@ describe("resume state", () => {
         "run/codex/projects/-old-repo/abc.jsonl",
         new TextEncoder().encode("claude"),
       );
+      const readState = one.files.read.bind(one.files);
+      let remaining = 64 * 1024 * 1024;
+      one.files.read = async (path, cap) => {
+        expect(cap).toBe(remaining + 1);
+        const content = await readState(path, cap);
+        remaining -= content.byteLength;
+        return content;
+      };
       const archived = await archiveState(
         one,
         "run/codex",
@@ -210,12 +222,22 @@ describe("resume state", () => {
           "missing/abc.jsonl",
         ]),
         blobs,
+        guard.redact,
       );
       if (!archived.ok) throw new Error(archived.error.message);
       expect(archived.value.stateArchive?.mediaType).toBe(
         "application/vnd.agentrail.harness-state+json",
       );
 
+      const stored = await blobs.get(archived.value.stateArchive?.hash ?? "");
+      if (!stored) throw Error("Expected a resume archive");
+      const archive = JSON.parse(new TextDecoder().decode(stored.content)) as {
+        files: { content: string }[];
+      };
+      for (const file of archive.files) {
+        const text = Buffer.from(file.content, "base64").toString();
+        expect(text.includes(token) || text.includes(remote)).toBe(false);
+      }
       const restored = await restoreState(
         two,
         "run/codex",
@@ -225,7 +247,10 @@ describe("resume state", () => {
       );
       expect(restored).toEqual({ ok: true, value: 2 });
       const read = async (path: string) => new TextDecoder().decode(await two.files.read(path));
-      expect(await read("run/codex/sessions/2026/11/25/rollout-1-abc.jsonl")).toBe("rollout");
+      expect(JSON.parse(await read("run/codex/sessions/2026/11/25/rollout-1-abc.jsonl"))).toEqual({
+        remote: "[redacted]",
+        tokens: ["[redacted]", "line\n[redacted]"],
+      });
       expect(await read("run/codex/projects/-new-repo/abc.jsonl")).toBe("claude");
       await expect(
         two.files.read("run/codex/sessions/2026/11/25/rollout-1-other.jsonl"),
@@ -240,7 +265,13 @@ describe("resume state", () => {
     const box = await createLocalProvider().create({ ttlMs: 30_000 });
     try {
       const plain = bundle(["sessions/**/rollout-*-abc.jsonl"]);
-      const archived = await archiveState(box, "run/codex", plain, memoryBlobs());
+      const archived = await archiveState(
+        box,
+        "run/codex",
+        plain,
+        memoryBlobs(),
+        createSecretGuard().redact,
+      );
       expect(archived).toEqual({ ok: true, value: plain });
     } finally {
       await box.destroy();
@@ -283,6 +314,22 @@ describe("sandbox spec", () => {
     expect(sandboxTtl({}, 30)).toBe(45 * 60_000);
     expect(sandboxTtl({ lifetime: { ttl: "20m" } }, 30)).toBe(20 * 60_000);
     expect(sandboxTtl({ lifetime: { ttl: "8h" } }, undefined)).toBe(8 * 3_600_000);
+  });
+
+  it("gives Docker agents default resource limits and honors explicit runner quotas", () => {
+    const base = { providerType: "docker", ttlMs: 1000, network: undefined, labels: {} };
+    expect(sandboxSpec({ ...base, runner: {} }).resources).toEqual({
+      cpus: 2,
+      memoryMiB: 2048,
+      pids: 512,
+      defaultDiskGiB: 10,
+    });
+    expect(
+      sandboxSpec({
+        ...base,
+        runner: { resources: { cpu: 1, memory_gb: 0.5, pids: 32, disk_gb: 3 } },
+      }).resources,
+    ).toEqual({ cpus: 1, memoryMiB: 512, pids: 32, diskGiB: 3 });
   });
 
   it("maps the runner's environment and resources", () => {
