@@ -120,7 +120,7 @@ describe("the demo agent runs", () => {
     expect(plan.verifyOnly).toBeUndefined();
     const review = toRunDetail(b.detail("r_a05", OWNER) as never);
     expect(review.readiness?.state).toBe("ready");
-    expect(review.transcripts?.[0]?.hash).toBe(BLOB_HASH.transcriptImplement);
+    expect(review.transcripts?.[0]?.hash).toBe(BLOB_HASH.transcriptInvite);
     expect(review.sandbox).toMatchObject({
       runner: "docker-local",
       pool: "laptop",

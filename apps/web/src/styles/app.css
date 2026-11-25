@@ -1465,9 +1465,24 @@ h3 {
   display: grid;
   gap: 5px;
 }
-.sf-wf__stages th[scope="row"] {
+.sf-table th[scope="row"] {
+  vertical-align: top;
   text-align: start;
   font-weight: 500;
+  font-size: inherit;
+  letter-spacing: 0;
+  text-transform: none;
+  color: inherit;
+}
+/* Line comments under a decision in the audit trail */
+.sf-events li ul {
+  grid-column: 1 / -1;
+  margin: 4px 0 0;
+  display: grid;
+  gap: 2px;
+}
+.sf-events li ul li {
+  display: block;
 }
 .sf-wf__stages code {
   margin-inline-end: 3px;
@@ -1480,4 +1495,11 @@ h3 {
   .sf-plan__line {
     grid-template-columns: 26px minmax(0, 1fr) 26px;
   }
+}
+
+.sf-kv--spend {
+  grid-template-columns: 150px minmax(0, 1fr);
+}
+.sf-wf__stages td:last-child code {
+  white-space: nowrap;
 }

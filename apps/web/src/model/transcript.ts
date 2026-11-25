@@ -58,7 +58,7 @@ const num = (v: unknown): number | undefined =>
 export function inputLine(input: unknown): string {
   if (typeof input === "string") return input;
   if (!isObject(input)) return input === undefined || input === null ? "" : JSON.stringify(input);
-  for (const key of ["command", "path", "file_path", "pattern", "query", "url"]) {
+  for (const key of ["command", "pattern", "query", "url", "path", "file_path"]) {
     const v = str(input[key]);
     if (v !== undefined) {
       const extra = key === "pattern" && str(input.path) ? ` in ${str(input.path)}` : "";

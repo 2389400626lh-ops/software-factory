@@ -109,8 +109,8 @@ function ServerApprovals({ run, approvals }: { run: RunDetail; approvals: Approv
                 {mine.enabled ? "You can decide this" : `You can't decide this: ${mine.reason}`}
               </p>
             )}
+            {a.decisions.length === 0 && <p className="sf-muted">No decisions yet.</p>}
             <ol className="sf-events">
-              {a.decisions.length === 0 && <li className="sf-muted">No decisions yet.</li>}
               {a.decisions.map((d) => (
                 <li key={`${d.actor.id}:${d.at}`}>
                   <time className="sf-mono sf-muted" dateTime={d.at}>

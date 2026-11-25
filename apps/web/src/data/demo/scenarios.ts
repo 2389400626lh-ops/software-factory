@@ -59,11 +59,12 @@ const iso = (t: number) => new Date(t).toISOString();
 const hex = (seed: string, length: number) => {
   // Stable fake hex from a label, so the same scenario always gets the same hashes
   let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) h = Math.imul(h ^ seed.charCodeAt(i), 16777619) >>> 0;
   let out = "";
   for (let i = 0; out.length < length; i++) {
-    h ^= seed.charCodeAt(i % seed.length) + i;
-    h = Math.imul(h, 16777619) >>> 0;
-    out += h.toString(16).padStart(8, "0");
+    h = Math.imul(h ^ (i + 0x9e3779b9), 16777619) >>> 0;
+    h ^= h >>> 13;
+    out += (h >>> 0).toString(16).padStart(8, "0");
   }
   return out.slice(0, length);
 };
@@ -457,6 +458,8 @@ type ChangeOpts = {
   readiness: NonNullable<EvidenceCard["readiness"]>;
   history?: EvidenceCard["history"];
   transcript?: keyof typeof BLOB_HASH;
+  /** What the agent says about its work (shown as unverified) */
+  claim?: string;
   files?: EvidenceCard["files"];
 };
 
@@ -496,11 +499,18 @@ function change(d: Draft, o: ChangeOpts): BoundArtifact {
       ...(o.pr && url ? { pullRequest: { number: o.pr, url } } : {}),
     },
   };
-  const rows = gateRows(hash, o.rows);
   const files = o.files ?? [
     { path: "src/export/csv.ts", added: 9, removed: 4, status: "modified" as const },
     { path: "test/export/csv.test.ts", added: 32, removed: 2, status: "modified" as const },
   ];
+  const added = files.reduce((sum, f) => sum + f.added, 0);
+  const removed = files.reduce((sum, f) => sum + f.removed, 0);
+  const rows = gateRows(hash, {
+    diff_limits: {
+      summary: `+${added} −${removed} in ${files.length} file${files.length === 1 ? "" : "s"}`,
+    },
+    ...o.rows,
+  });
   const card: EvidenceCard = {
     runId: id,
     workItem: d.run.workItem,
@@ -513,12 +523,12 @@ function change(d: Draft, o: ChangeOpts): BoundArtifact {
     gates: rows,
     gateSummary: summarize(rows),
     readiness: o.readiness,
-    claims: [{ text: "Keeps a final row that has no line break.", verified: false }],
+    claims: [{ text: o.claim ?? "Keeps a final row that has no line break.", verified: false }],
     files,
     diffStat: {
       files: files.length,
-      added: files.reduce((s, f) => s + f.added, 0),
-      removed: files.reduce((s, f) => s + f.removed, 0),
+      added,
+      removed,
     },
     ...(o.history ? { history: o.history } : {}),
     ...(o.transcript
@@ -578,7 +588,7 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
       cls: "feature",
       risk: "low",
       age: 1,
-      triage: "triageFeature",
+      triage: "triageWebhook",
     });
     d.run.stages = rail("triage", "running");
     d.run.currentStage = "triage";
@@ -600,7 +610,7 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
       cls: "feature",
       risk: "medium",
       age: 95,
-      triage: "triageFeature",
+      triage: "triageWebhook",
     });
     const id = d.run.id;
     triaged(d);
@@ -696,7 +706,7 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
       cls: "feature",
       risk: "medium",
       age: 38,
-      triage: "triageFeature",
+      triage: "triageRateLimit",
     });
     triaged(d);
     d.start("plan", 1, 2);
@@ -748,7 +758,7 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
       cls: "bugfix",
       risk: "low",
       age: 24,
-      triage: "triageBugfix",
+      triage: "triageCsv",
     });
     triaged(d);
     d.start("implement", 1, 2);
@@ -784,7 +794,7 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
         },
         { attempt: 2, outcome: "running", summary: "working on the failures" },
       ],
-      transcript: "transcriptImplement",
+      transcript: "transcriptCsv",
     });
     d.done("implement", 1, 11, 0.61);
     d.emit("stage.retry_scheduled", 14, COORDINATOR, {
@@ -813,7 +823,7 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
       cls: "bugfix",
       risk: "low",
       age: 52,
-      triage: "triageBugfix",
+      triage: "triageInvite",
     });
     const id = d.run.id;
     triaged(d);
@@ -840,7 +850,8 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
         headline: "Ready for review: 7 of 7 required checks passed, 1 advisory warning",
       },
       history: [{ attempt: 1, outcome: "passed", summary: "every mandatory gate passed" }],
-      transcript: "transcriptImplement",
+      transcript: "transcriptInvite",
+      claim: "Invite addresses are trimmed before they are validated.",
       files: [
         { path: "src/invites/send.ts", added: 3, removed: 1, status: "modified" },
         { path: "test/invites/send.test.ts", added: 18, removed: 0, status: "modified" },
@@ -889,7 +900,7 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
       cls: "feature",
       risk: "medium",
       age: 17,
-      triage: "triageFeature",
+      triage: "triageArchive",
     });
     triaged(d);
     d.start("plan", 1, 2);
@@ -934,7 +945,7 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
       cls: "refactor",
       risk: "low",
       age: 71,
-      triage: "triageBugfix",
+      triage: "triageDates",
     });
     triaged(d);
     d.start("implement", 1, 2);
@@ -969,7 +980,7 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
       cls: reverted ? "bugfix" : "docs",
       risk: "low",
       age: reverted ? 26 * 60 : 5 * 60,
-      triage: reverted ? "triageBugfix" : "triageDocs",
+      triage: reverted ? "triagePricing" : "triageReadme",
     });
     const id = d.run.id;
     const pr = reverted ? 1066 : 1069;
@@ -981,7 +992,9 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
       pr,
       readiness: { state: "ready", headline: "Merged: 7 of 7 required checks passed" },
       history: [{ attempt: 1, outcome: "passed", summary: "every mandatory gate passed" }],
-      transcript: "transcriptImplement",
+      claim: reverted
+        ? "The pricing table is read once an hour instead of on every request."
+        : "Every mention of --token-file now says --credentials.",
       files: reverted
         ? [{ path: "src/pricing/table.ts", added: 14, removed: 3, status: "modified" }]
         : [{ path: "README.md", added: 4, removed: 4, status: "modified" }],

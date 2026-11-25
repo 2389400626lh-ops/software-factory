@@ -118,8 +118,8 @@ export function TraceTab({ run }: { run: RunDetail }) {
       ))}
       {run.stageRuns && transcripts.length === 0 && (
         <p className="sf-muted">
-          No transcript is linked to this run yet: one arrives with the evidence card of the agent's
-          first submitted change.
+          No transcript is linked to this run: the run detail carries one only on the evidence card
+          of a submitted change.
         </p>
       )}
       {run.trace && (

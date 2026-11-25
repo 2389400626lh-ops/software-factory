@@ -61,7 +61,7 @@ function AgentSandbox({ run }: { run: RunDetail }) {
         </p>
       </Section>
       <Section title="Limits and spend">
-        <dl className="sf-kv" data-spend>
+        <dl className="sf-kv sf-kv--spend" data-spend>
           <dt>Spent</dt>
           <dd>
             <strong className="sf-mono">{money(run.costUsd)}</strong> · {minutes(run.agentMinutes)}{" "}

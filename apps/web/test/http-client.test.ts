@@ -116,12 +116,8 @@ describe("routes", () => {
       if (path === API_ROUTES.events) used.add("events");
       if (path === API_ROUTES.runEvents.replace(":id", VERIFY_ID)) used.add("runEvents");
     }
-    const notYetCalled = new Set<string>();
-    expect([...used].sort()).toEqual(
-      Object.keys(API_ROUTES)
-        .filter((route) => !notYetCalled.has(route))
-        .sort(),
-    );
+    // Every route of the contract, Milestone 1b's included
+    expect([...used].sort()).toEqual(Object.keys(API_ROUTES).sort());
     off1();
     off2();
   });
@@ -685,9 +681,9 @@ describe("blobs", () => {
     );
     await c.getBlob(BLOB_HASH.planWebhookV2);
     expect(server.hits.length).toBe(1);
-    const triage = await c.getBlob(BLOB_HASH.triageBugfix);
+    const triage = await c.getBlob(BLOB_HASH.triageCsv);
     expect(triage.ok && JSON.parse(triage.value.text).class).toBe("bugfix");
-    const transcript = await c.getBlob(BLOB_HASH.transcriptImplement);
+    const transcript = await c.getBlob(BLOB_HASH.transcriptInvite);
     expect(transcript.ok && transcript.value.mediaType).toBe("application/x-ndjson");
   });
 
