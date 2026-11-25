@@ -126,12 +126,12 @@ function dayMatches(cron: Cron, date: Date): boolean {
   const day = cron.days.has(date.getUTCDate());
   const weekday = cron.weekdays.has(date.getUTCDay());
   if (cron.eitherDay) return day || weekday;
-  return (!cron.dayRestricted || day) && (!cron.weekdayRestricted || weekday);
+  return day && weekday;
 }
 
 const MINUTE = 60_000;
-// Leap days can be eight years apart (2096 → 2104); search a little further.
-const HORIZON = 10 * 366 * 24 * 60 * MINUTE;
+// Leap days restricted by weekday can be decades apart. Gregorian dates repeat every 400 years.
+const HORIZON = 146_097 * 24 * 60 * MINUTE;
 
 /** The first due time strictly after `after` (ms since the epoch), on a minute boundary. */
 export function nextDue(cron: Cron, after: number): number | undefined {

@@ -22,7 +22,7 @@ export interface Issue {
   author: Login;
   url: string;
   updatedAt: string;
-  /** Changes when what intake matches on changes: state, labels, assignees. */
+  /** Identity of the issue fields visible to source predicates and matching. */
   fingerprint: string;
 }
 
@@ -56,21 +56,27 @@ export function parseIssue(value: unknown): Issue | undefined {
     .sort();
   const assignees = ((issue.assignees ?? []) as unknown[]).map((a) => login(a).login).sort();
   const state = issue.state;
+  const title = string(issue.title);
+  const author = login(issue.user);
+  const url = string(issue.html_url);
   return {
     number: issue.number,
     state,
-    title: string(issue.title),
+    title,
     ...(typeof issue.body === "string" && issue.body ? { body: issue.body } : {}),
     labels,
     assignees,
-    author: login(issue.user),
-    url: string(issue.html_url),
+    author,
+    url,
     updatedAt: string(issue.updated_at),
     fingerprint: createHash("sha256")
       .update(
         JSON.stringify([
           state,
-          labels.map((l) => l.toLowerCase()),
+          title,
+          url,
+          author.login,
+          labels,
           assignees.map((a) => a.toLowerCase()),
         ]),
       )
@@ -88,37 +94,51 @@ const maxEventPages = 10;
 export async function findRequester(
   get: Get,
   repo: string,
-  number: number,
+  issue: Issue,
   want: { labels: readonly string[]; assignee?: string },
 ): Promise<Login | undefined> {
-  const labels = new Set(want.labels.map((l) => l.toLowerCase()));
+  const configured = new Set(want.labels.map((l) => l.toLowerCase()));
+  const labels = new Set(issue.labels.map((l) => l.toLowerCase()).filter((l) => configured.has(l)));
   const assignee = want.assignee?.toLowerCase();
-  let path: string | null = `repos/${repo}/issues/${number}/events?per_page=100`;
-  let found: Login | undefined;
+  const assigned =
+    assignee !== undefined && issue.assignees.some((a) => a.toLowerCase() === assignee);
+  let path: string | null = `repos/${repo}/issues/${issue.number}/events?per_page=100`;
+  // Insertion order gives the latest surviving trigger across pages.
+  const active = new Map<string, Login | undefined>();
   for (let page = 0; path && page < maxEventPages; page++) {
     const response = await get(path);
     const data: unknown = await response.json();
     if (!Array.isArray(data)) throw Error("Invalid issue events");
     for (const raw of data) {
       const event = object(raw);
-      if (event.actor === null || event.actor === undefined) continue;
-      const label = event.label as { name?: unknown } | null | undefined;
-      const labelled =
-        event.event === "labeled" &&
-        typeof label?.name === "string" &&
-        labels.has(label.name.toLowerCase());
-      const target = event.assignee as { login?: unknown } | null | undefined;
-      const assigned =
-        event.event === "assigned" &&
-        assignee !== undefined &&
-        typeof target?.login === "string" &&
-        target.login.toLowerCase() === assignee;
-      if (labelled || assigned) found = login(event.actor); // events are oldest first
+      const label = (event.label as { name?: unknown } | null)?.name;
+      const target = (event.assignee as { login?: unknown } | null)?.login;
+      let key: string;
+      if (
+        (event.event === "labeled" || event.event === "unlabeled") &&
+        typeof label === "string" &&
+        labels.has(label.toLowerCase())
+      ) {
+        key = `label:${label.toLowerCase()}`;
+      } else if (
+        (event.event === "assigned" || event.event === "unassigned") &&
+        assigned &&
+        typeof target === "string" &&
+        target.toLowerCase() === assignee
+      ) {
+        key = "assignment";
+      } else continue;
+      active.delete(key);
+      if (event.event === "labeled" || event.event === "assigned") {
+        active.set(key, event.actor == null ? undefined : login(event.actor));
+      }
     }
     const next = response.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
     path = next ?? null;
   }
-  return found;
+  // Partial history or a list/events race cannot establish the current requester.
+  if (path || active.size !== labels.size + Number(assigned)) return undefined;
+  return [...active.values()].at(-1);
 }
 
 /**

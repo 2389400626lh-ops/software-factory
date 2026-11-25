@@ -7,7 +7,7 @@ import { createWorkIntake } from "../../src/index.ts";
 import { bot, fakeCoordinator, issueForge, repo } from "../issue-forge.ts";
 
 // INT-01: attribute an observation to the maintainer whose matching label is still present.
-it.skip("uses the actor for the active label after a second configured label was removed", async () => {
+it("uses the actor for the active label after a second configured label was removed", async () => {
   const gh = issueForge();
   gh.grant("active-writer", "write");
   gh.grant("former-writer", "write");
@@ -51,7 +51,7 @@ it.skip("uses the actor for the active label after a second configured label was
 });
 
 // INT-02: filters can read issue.title; it must be part of a decision's observation identity.
-it.skip("reconsiders a previously ignored issue when its title starts matching the source", async () => {
+it("reconsiders a previously ignored issue when its title starts matching the source", async () => {
   const gh = issueForge();
   gh.grant("writer", "write");
   const issue = gh.add({ labels: ["factory"], title: "Draft", actor: "writer" });
@@ -92,7 +92,7 @@ it.skip("reconsiders a previously ignored issue when its title starts matching t
 });
 
 // CRON-01: a leading star affects the Vixie AND/OR rule, but steps still constrain the day set.
-it.skip("honors the weekday step in a UTC schedule", () => {
+it("honors the weekday step in a UTC schedule", () => {
   const parsed = parseCron("0 0 * * */2");
   if (!parsed.ok) throw Error(parsed.error);
   // Sunday (0), Tuesday (2), Thursday (4), Saturday (6).
