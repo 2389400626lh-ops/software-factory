@@ -19,7 +19,13 @@
  *    (`AgentCheckPublisher`); before that there is nothing to attach it to, and the publisher is
  *    called again when the pull request opens.
  */
-import type { FactoryEvent, GateSpec, RunnerSpec, WorkItem } from "@agentrail/contracts";
+import type {
+  FactoryEvent,
+  GateSpec,
+  RunnerSpec,
+  StageInstance,
+  WorkItem,
+} from "@agentrail/contracts";
 import {
   buildFeedback,
   createMemoryGateCache,
@@ -58,7 +64,8 @@ export type GatePlan = {
 
 export type GatePassRunnerDeps = {
   changes: ChangeSource;
-  plan(runId: string): Promise<Result<GatePlan>>;
+  /** The pass's gates and runners, from the run's pinned configuration, for its stage. */
+  plan(runId: string, stage: StageInstance): Promise<Result<GatePlan>>;
   /** The run's events in log order (its waivers and resolutions are read from them). */
   runEvents(runId: string): Promise<readonly FactoryEvent[]>;
   /** Records gate.* events in the run's stream: `engine.recordGateEvents`. */
@@ -112,7 +119,7 @@ export function createGatePassRunner(deps: GatePassRunnerDeps): GatePassRunner {
     request: GatePassRequest,
     signal: AbortSignal,
   ): Promise<Result<GatePassResult>> {
-    const plan = await deps.plan(request.runId);
+    const plan = await deps.plan(request.runId, request.stage);
     if (!plan.ok) return plan;
     const gates: ResolvedGate[] = [];
     for (const name of request.gates) {
