@@ -55,3 +55,31 @@ it("rechecks the last review page after a 304 on the first page", async () => {
   secondPoll = true;
   expect(await bridge.poll()).toBe(1);
 });
+
+// P1-F5 (REV-01): a later comment takes no position, so the approval before it still counts; a
+// dismissed review counts for nothing; another reviewer's changes request goes first.
+it("keeps a position through a later comment, and forwards changes requests first", async () => {
+  const { t, review } = await waitingReview();
+  const decisions: string[] = [];
+  const other = { ...review, user: { login: "second", type: "User" } };
+  const third = { ...review, user: { login: "third", type: "User" } };
+  const bridge = createReviewBridge({
+    runs: t.engine,
+    onWarning: () => {},
+    get: async () =>
+      Response.json([
+        { ...review, id: 20, state: "APPROVED" },
+        { ...review, id: 21, state: "COMMENTED", body: "Nice." },
+        { ...third, id: 22, state: "DISMISSED" },
+        { ...other, id: 23, state: "CHANGES_REQUESTED", body: "Rename it." },
+      ]),
+    coordinator: {
+      async act(_id, action) {
+        if (action.kind === "decide") decisions.push(action.decision);
+        return { ok: false, error: { code: "not_eligible", message: "probe" } };
+      },
+    },
+  });
+  await bridge.poll();
+  expect(decisions).toEqual(["request_changes", "approve"]);
+});
