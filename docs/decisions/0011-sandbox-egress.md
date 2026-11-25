@@ -44,7 +44,7 @@ SANDBOX_REFERENCE_TESTS=1 bun run test packages/sandbox/test/{docker,gateway}.te
 SANDBOX_REFERENCE_TESTS=1 bun test packages/sandbox/test/{docker,gateway}.test.ts
 ```
 
-On Docker Desktop for macOS the Docker conformance and gateway cases passed on Node 24 and Bun. A separate Linux Node 24 worker in Docker Desktop's Linux VM exercised the native host-network path with both model headers and git clone/push to loopback fixtures. The scratch image on arm64 was 6.6 MB.
+On Docker Desktop for macOS, Node 24 and Bun each passed all 19 applicable conformance and gateway cases. The testkit skipped eight unsupported capabilities on each runner. Inside Docker Desktop's Linux VM, a Linux Node 24 worker exercised the host-network path with both model headers and git clone/push to loopback fixtures. A Linux Bun worker also passed the same 19 cases there, including the crash reaper. The scratch image on arm64 was 6.6 MB.
 
 ## Not verified
 
