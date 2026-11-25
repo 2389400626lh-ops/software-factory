@@ -25,15 +25,18 @@ For comparison, the screens that looked wrong were also opened in headless Chrom
 
 | Screen | WebKit | Notes |
 | --- | --- | --- |
-| Needs you (`/`) | renders | Action buttons have no visible label (problem 1) |
-| Runs, board (`/runs`) | renders | The fourth column (Blocked) is cut at the window's right edge (problem 4) |
-| Runs, table (`/runs?view=table`) | renders | Same as Chromium: two checkboxes per row, header cells truncated to "G…", "C…", "A…" (problem 3) |
-| Run detail, every tab (Gates, Artifact, Timeline, Decision, Approvals, Sandbox, Trace; `fanout` falls back to Gates) | renders | The "Re-run" button on the Gates tab has no visible label (problem 1) |
+| Needs you (`/`) | renders | Fixed (problem 1) |
+| Runs, board (`/runs`) | renders | Fixed: whole columns only (problem 4) |
+| Runs, table (`/runs?view=table`) | renders | Fixed (problem 3) |
+| Run detail, every tab (Gates, Artifact, Timeline, Decision, Approvals, Sandbox, Trace; `fanout` falls back to Gates) | renders | Fixed (problem 1) |
 | Run awaiting approval (`/runs/r_demo925`) | renders | The merge banner and gates render |
-| Insights (`/insights`) | renders | Bar chart without bars, empty "What changed" panel (problem 2) |
+| Insights (`/insights`) | renders | Fixed (problem 2) |
 | Work items, Workflows, Review queue, Runners, Connections | render | "Not available yet" placeholders, as designed |
 
-## Problems found (for the `apps/web` owner; nothing in `apps/web` was changed)
+## Problems found, and their fixes
+
+All four were fixed by P1-25b and checked again in WebKit and Chromium at 1280 px, light and dark. The screenshots under `webkit/` were regenerated after the fix. **Problems 1 and 2 had one cause:** the check's window is off screen, so the page is hidden and draws no frames. affectUI's entrance animations then stay on their first frame: labels at opacity 0, bars at zero height, numbers rolling up from 0. The same happens in a background Chrome tab, and in the Mac app whenever its window is hidden. The web app now treats motion as reduced until the page is first shown (`apps/web/src/lib/still.ts`). The original findings follow.
+
 
 1. **Buttons with no visible label.** The row actions in Needs you ("Re-run gate", "Open O", and the blocked items' action) and the Gates tab's re-run button render as empty boxes: the right size and border, no text. **The same in Chromium**, so not a WebKit problem. Likely the `Button` component's `sm` `secondary`/`ghost` styles (text colour or the label element). Screenshots: `webkit/light-inbox.jpg`, `webkit/dark-inbox.jpg`, `webkit/light-runs-r-demo921-tab-gates.jpg`.
 2. **Insights: the bar chart has axes but no bars, and "What changed" is an empty panel.** The same in Chromium. Either the demo data gives the chart nothing to draw (cost per accepted outcome is $0.00 in the demo) or the chart doesn't render; worth a look with real data. Screenshots: `webkit/light-insights.jpg`, `webkit/dark-insights.jpg`.

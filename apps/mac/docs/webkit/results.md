@@ -22,7 +22,7 @@ Automatic checks only (script errors, console errors and warnings, an error scre
 | light | `/runs/r_demo921?tab=trace` | Add CSV export for invoices | none | [light-runs-r-demo921-tab-trace.jpg](light-runs-r-demo921-tab-trace.jpg) |
 | light | `/runs/r_demo921?tab=sandbox` | Add CSV export for invoices | none | [light-runs-r-demo921-tab-sandbox.jpg](light-runs-r-demo921-tab-sandbox.jpg) |
 | light | `/runs/r_demo925` | Refactor retry helper | none | [light-runs-r-demo925.jpg](light-runs-r-demo925.jpg) |
-| light | `/work-items` | — | none | [light-work-items.jpg](light-work-items.jpg) |
+| light | `/work-items` | Work items | none | [light-work-items.jpg](light-work-items.jpg) |
 | light | `/workflows` | — | none | [light-workflows.jpg](light-workflows.jpg) |
 | light | `/review` | — | none | [light-review.jpg](light-review.jpg) |
 | light | `/insights` | Insights | none | [light-insights.jpg](light-insights.jpg) |
@@ -41,7 +41,7 @@ Automatic checks only (script errors, console errors and warnings, an error scre
 | dark | `/runs/r_demo921?tab=trace` | Add CSV export for invoices | none | [dark-runs-r-demo921-tab-trace.jpg](dark-runs-r-demo921-tab-trace.jpg) |
 | dark | `/runs/r_demo921?tab=sandbox` | Add CSV export for invoices | none | [dark-runs-r-demo921-tab-sandbox.jpg](dark-runs-r-demo921-tab-sandbox.jpg) |
 | dark | `/runs/r_demo925` | Refactor retry helper | none | [dark-runs-r-demo925.jpg](dark-runs-r-demo925.jpg) |
-| dark | `/work-items` | — | none | [dark-work-items.jpg](dark-work-items.jpg) |
+| dark | `/work-items` | Work items | none | [dark-work-items.jpg](dark-work-items.jpg) |
 | dark | `/workflows` | — | none | [dark-workflows.jpg](dark-workflows.jpg) |
 | dark | `/review` | — | none | [dark-review.jpg](dark-review.jpg) |
 | dark | `/insights` | Insights | none | [dark-insights.jpg](dark-insights.jpg) |
