@@ -9,8 +9,10 @@ import type { PlanComment } from "@agentrail/contracts";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DecisionControls } from "@/components/agent/DecisionControls";
+import { LineComments } from "@/components/agent/LineComments";
 import { PlanDiff } from "@/components/agent/PlanDiff";
 import { PlanDocument } from "@/components/agent/PlanDocument";
+import { PlanHistory } from "@/components/agent/PlanHistory";
 import { Hash, RiskBadge, RunStateBadge, Section } from "@/components/bits";
 import { EmptyState } from "@/components/ui/empty-state";
 import { SegmentedControl } from "@/components/ui/segmented-control";
@@ -24,6 +26,7 @@ import {
   type DecisionDraft,
   decisionInput,
   feedbackOn,
+  planHistory,
   planVersions,
   putComment,
   removeComment,
@@ -115,6 +118,7 @@ export function PlanReviewScreen() {
   const waiting = approval?.status === "open" && run.state === "awaiting_approval";
   const availability = approvalAvailability(waiting ? approval : undefined, client.capabilities);
   const asked = feedbackOn(approvalOfPlan(run, versions.previous));
+  const history = planHistory(run);
   const version = versions.all.findIndex((a) => a.hash === plan.hash) + 1;
 
   const decide = async (draft: DecisionDraft) => {
@@ -187,16 +191,7 @@ export function PlanReviewScreen() {
                 <span className="sf-muted">{relative(Date.parse(f.at), now)}</span>
                 {f.comment && <>: “{f.comment}”</>}
               </p>
-              <ul className="sf-plain">
-                {f.comments.map((c) => (
-                  <li key={`${c.line}:${c.text}`}>
-                    {c.line !== undefined && (
-                      <span className="sf-mono sf-muted">line {c.line} </span>
-                    )}
-                    {c.quote && <q className="sf-muted">{c.quote}</q>} {c.text}
-                  </li>
-                ))}
-              </ul>
+              <LineComments comments={f.comments} />
             </div>
           ))}
         </Section>
@@ -264,6 +259,12 @@ export function PlanReviewScreen() {
             </Link>
           </p>
         )
+      )}
+
+      {history.some((v) => v.decisions.length > 0) && (
+        <Section title="Review history">
+          <PlanHistory history={history} current={plan.hash} />
+        </Section>
       )}
     </div>
   );

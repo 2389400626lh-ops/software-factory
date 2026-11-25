@@ -38,8 +38,26 @@ export function StateBadge({
   );
 }
 
-export function RunStateBadge({ state, size }: { state: RunState; size?: "sm" | "md" }) {
-  return <StateBadge state={semanticOfRun(state)} label={RUN_STATE_LABEL[state]} size={size} />;
+/**
+ * A run's state. `phase` (model/phase.ts) relabels the states Wave 8 added where the status alone
+ * doesn't say enough: an `applying` run the merge queue holds is "merge queued".
+ */
+export function RunStateBadge({
+  state,
+  size,
+  phase,
+}: {
+  state: RunState;
+  size?: "sm" | "md";
+  phase?: { label: string; s: SemanticState } | undefined;
+}) {
+  return (
+    <StateBadge
+      state={phase?.s ?? semanticOfRun(state)}
+      label={phase?.label ?? RUN_STATE_LABEL[state]}
+      size={size}
+    />
+  );
 }
 
 const RISK_TONE = { low: "neutral", medium: "warning", high: "danger" } as const;

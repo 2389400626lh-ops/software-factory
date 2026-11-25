@@ -245,3 +245,60 @@ export function parseTranscript(text: string): Transcript {
     outputTokens: ordered.reduce((s, t) => s + (t.outputTokens ?? 0), 0),
   };
 }
+
+/* ------------------------------------------------------------------ one per stage attempt */
+
+/** One agent stage attempt and its transcript, when it recorded one. */
+export type AttemptTranscript = {
+  stageId: string;
+  attempt: number;
+  /** The transcript blob; absent while the attempt runs, or when its worker died before writing it */
+  hash?: string;
+  harness?: string;
+  model?: string;
+  state?: "running" | "succeeded" | "failed" | "canceled";
+  /** The worker stopped renewing its lease (the run is `stalled`) */
+  stalled?: boolean;
+};
+
+type Attempt = {
+  stageId: string;
+  attempt: number;
+  harness?: string;
+  model?: string;
+  state: "running" | "succeeded" | "failed" | "canceled";
+  leaseExpiredAt?: number;
+};
+
+/**
+ * Every agent stage attempt with its transcript (`RunDetailResponse.transcripts`), in the order
+ * the attempts started; a transcript whose attempt the events don't show comes after, in the
+ * server's order. A stage attempt holds at most one transcript: the first the server lists.
+ */
+export function attemptTranscripts(
+  transcripts: readonly { stageId: string; attempt: number; hash: string }[],
+  attempts: readonly Attempt[] = [],
+): AttemptTranscript[] {
+  const key = (s: { stageId: string; attempt: number }) => `${s.stageId}#${s.attempt}`;
+  const byAttempt = new Map<string, string>();
+  for (const t of transcripts) if (!byAttempt.has(key(t))) byAttempt.set(key(t), t.hash);
+  const out: AttemptTranscript[] = attempts.map((a) => {
+    const hash = byAttempt.get(key(a));
+    return {
+      stageId: a.stageId,
+      attempt: a.attempt,
+      state: a.state,
+      ...(hash ? { hash } : {}),
+      ...(a.harness ? { harness: a.harness } : {}),
+      ...(a.model ? { model: a.model } : {}),
+      ...(a.leaseExpiredAt !== undefined ? { stalled: true } : {}),
+    };
+  });
+  const seen = new Set(out.map(key));
+  for (const t of transcripts)
+    if (!seen.has(key(t))) {
+      seen.add(key(t));
+      out.push({ stageId: t.stageId, attempt: t.attempt, hash: t.hash });
+    }
+  return out;
+}

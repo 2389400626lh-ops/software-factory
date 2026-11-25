@@ -7,9 +7,13 @@
  */
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
+import { AnswerForm } from "@/components/agent/AnswerForm";
+import { BlockedActions } from "@/components/agent/BlockedActions";
 import { DecisionControls } from "@/components/agent/DecisionControls";
 import { EstimateView } from "@/components/agent/EstimateView";
 import { ReadinessHeadline } from "@/components/agent/Readiness";
+import { ReasonInput } from "@/components/agent/ReasonInput";
+import { RunPhaseNote } from "@/components/agent/RunPhase";
 import { Hash, Section } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
@@ -25,8 +29,10 @@ import {
   decisionInput,
   isPlanApproval,
   MIN_REASON,
+  mayAnswer,
   openApprovalOf,
 } from "@/model/decisions";
+import { blockedActions, noRetryReason, phaseOf } from "@/model/phase";
 import { BLOCKED, isFinal, semanticOfGate } from "@/model/states";
 import type { RunDetail } from "@/model/types";
 import type { RunTab } from "../RunDetailScreen";
@@ -61,7 +67,7 @@ const ASK: Record<Ask["kind"], Ask> = {
     kind: "revert",
     title: "Revert the merged change",
     label: "Why is it being reverted?",
-    hint: `At least ${MIN_REASON} characters. The bot opens a revert pull request; the ledger records the change as reverted.`,
+    hint: "The bot opens a revert pull request; the ledger records the change as reverted.",
     min: MIN_REASON,
     send: "Open the revert",
   },
@@ -107,6 +113,7 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
     else toast.error("Not recorded", { description: r.error });
   };
 
+  const phase = phaseOf(run);
   const merged = run.resolution?.kind === "merged";
   const reverted = run.resolution?.reverted;
   const working = !isFinal(run.state) && run.state !== "applying";
@@ -185,44 +192,45 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
       )}
 
       {run.state === "awaiting_input" && run.question && (
-        <AnswerForm
-          run={run}
-          busy={busy}
-          asked={run.question.ownerId ? name(run.question.ownerId) : undefined}
-          canAnswer={caps.actions.has("answer")}
-          onAnswer={(text) =>
-            act(
-              { kind: "answer", text, questionId: run.question?.questionId },
-              "Answer sent; the agent continues",
-            )
-          }
-        />
+        <Section title="The agent asked a question">
+          <AnswerForm
+            question={run.question}
+            busy={busy}
+            asked={run.question.ownerId ? name(run.question.ownerId) : undefined}
+            // The person asked, or the factory's owner on anyone's run (the engine's rule)
+            availability={mayAnswer(run.question, { id: me.id, ownerId: client.ownerId }, caps)}
+            onAnswer={(text) =>
+              act(
+                { kind: "answer", text, questionId: run.question?.questionId },
+                "Answer sent; the agent continues",
+              )
+            }
+          />
+        </Section>
       )}
 
       {run.state === "blocked" && run.blocked && (
         <Section title={`Blocked: ${BLOCKED[run.blocked.reason].label}`}>
-          <p>{run.blocked.detail}</p>
-          <div className="sf-row-actions">
-            {caps.actions.has("retry") && (
-              <Button
-                variant="primary"
-                disabled={busy}
-                onClick={() => act({ kind: "retry" }, "Queued to try again")}
-              >
-                Try again
-              </Button>
-            )}
-            {caps.actions.has("guide") && (
-              <Button variant="secondary" disabled={busy} onClick={() => setAsk(ASK.guide)}>
-                Guide the agent
-              </Button>
-            )}
-          </div>
+          <BlockedActions
+            reason={run.blocked.reason}
+            label={BLOCKED[run.blocked.reason].label}
+            detail={run.blocked.detail}
+            actions={blockedActions(run, caps.actions, gates)}
+            {...(noRetryReason(run) ? { noRetry: noRetryReason(run) } : {})}
+            busy={busy}
+            onAction={(id) => {
+              if (id === "retry") return act({ kind: "retry" }, "Queued to try again");
+              if (id === "guide") return setAsk(ASK.guide);
+              if (id === "waive") return onTab("gates");
+              return setAsk(ASK.cancel);
+            }}
+          />
         </Section>
       )}
 
       {merged && (
         <Section title={reverted ? "Merged, then reverted" : "Merged"}>
+          {phase && <RunPhaseNote phase={phase} now={now} />}
           <p data-merge-state={reverted ? "reverted" : "merged"}>
             {run.artifact?.pr ? `PR #${run.artifact.pr.number}` : "The change"} was merged
             {run.resolution?.by ? ` by ${run.resolution.by}` : ""}{" "}
@@ -274,7 +282,11 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
 
       {!approval && !run.question && run.state !== "blocked" && !merged && (
         <Section title={isFinal(run.state) ? "This run has ended" : "Nothing needs you right now"}>
-          <p className="sf-muted">{run.statusDetail ?? "The run is moving on its own."}</p>
+          {phase ? (
+            <RunPhaseNote phase={phase} now={now} />
+          ) : (
+            <p className="sf-muted">{run.statusDetail ?? "The run is moving on its own."}</p>
+          )}
         </Section>
       )}
 
@@ -415,68 +427,6 @@ function TriageSummary({ hash }: { hash: string }) {
   );
 }
 
-function AnswerForm({
-  run,
-  asked,
-  busy,
-  canAnswer,
-  onAnswer,
-}: {
-  run: RunDetail;
-  asked: string | undefined;
-  busy: boolean;
-  canAnswer: boolean;
-  onAnswer: (text: string) => void;
-}) {
-  const [text, setText] = useState("");
-  const q = run.question;
-  if (!q) return null;
-  return (
-    <Section title="The agent asked a question">
-      <p className="sf-question">“{q.text}”</p>
-      <p className="sf-muted">
-        Asked by the {q.askedBy} stage
-        {asked ? ` · ${asked === "you" ? "you are" : `${asked} is`} asked to answer` : ""}. The run
-        waits until someone does.
-      </p>
-      {q.options && q.options.length > 0 && (
-        <fieldset className="sf-row-actions sf-options">
-          <legend className="sf-sr">Suggested answers</legend>
-          {q.options.map((o) => (
-            <Button
-              key={o}
-              size="sm"
-              variant="secondary"
-              disabled={!canAnswer}
-              onClick={() => setText(o)}
-            >
-              {o}
-            </Button>
-          ))}
-        </fieldset>
-      )}
-      <TextArea
-        label="Your answer"
-        hint="Recorded with the run, so the question isn't asked again."
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        onSubmitShortcut={(v) => v.trim() && canAnswer && onAnswer(v.trim())}
-        minRows={2}
-        disabled={!canAnswer}
-      />
-      <div className="sf-row-actions">
-        <Button
-          variant="primary"
-          disabled={busy || !canAnswer || text.trim().length === 0}
-          onClick={() => onAnswer(text.trim())}
-        >
-          Send answer
-        </Button>
-      </div>
-    </Section>
-  );
-}
-
 function AskDialog({
   ask,
   busy,
@@ -509,14 +459,25 @@ function AskDialog({
         </>
       }
     >
-      <TextArea
-        label={ask.label}
-        hint={ask.hint}
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        minRows={3}
-        data-autofocus
-      />
+      {ask.min >= MIN_REASON ? (
+        <ReasonInput
+          label={ask.label}
+          hint={ask.hint}
+          value={text}
+          onChange={setText}
+          min={ask.min}
+          onSubmitShortcut={(v) => !busy && onSend(v)}
+        />
+      ) : (
+        <TextArea
+          label={ask.label}
+          hint={ask.hint}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          minRows={3}
+          data-autofocus
+        />
+      )}
     </Dialog>
   );
 }

@@ -1,14 +1,16 @@
 /**
- * Sandbox: where the run's agent works. Agent runs show the runner, isolation, pool and lease
- * with limits and spend; the older demo runs keep take control and release (thin).
+ * Sandbox: where the run's agent works. Agent runs show the runner, isolation, pool and lease,
+ * and spend against the run's limits (`RunDetailResponse.limits`) and the estimate; the older
+ * demo runs keep take control and release (thin).
  */
-
+import { LimitsView } from "@/components/agent/LimitsView";
 import { Section } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toaster";
 import { useFactory, useNow } from "@/data/react";
 import { clock, minutes, money, relative } from "@/lib/format";
 import { spendAgainst } from "@/model/estimate";
+import { limitRows } from "@/model/limits";
 import type { RunDetail } from "@/model/types";
 
 const ISOLATION: Record<string, string> = {
@@ -49,7 +51,11 @@ function AgentSandbox({ run }: { run: RunDetail }) {
             </dd>
             <dt>Held by</dt>
             <dd>
-              {sb.heldBy === "agent" ? "the agent, working now" : "nobody: the last attempt ended"}
+              {attempts.at(-1)?.leaseExpiredAt !== undefined
+                ? "nobody: the worker stopped renewing the lease; the attempt runs again when a worker is free"
+                : sb.heldBy === "agent"
+                  ? "the agent, working now"
+                  : "nobody: the last attempt ended"}
             </dd>
           </dl>
         ) : (
@@ -61,6 +67,7 @@ function AgentSandbox({ run }: { run: RunDetail }) {
         </p>
       </Section>
       <Section title="Limits and spend">
+        {run.limits && <LimitsView rows={limitRows(run)} />}
         <dl className="sf-kv sf-kv--spend" data-spend>
           <dt>Spent</dt>
           <dd>
@@ -127,14 +134,24 @@ function AgentSandbox({ run }: { run: RunDetail }) {
                 <td>{a.isolation ?? "–"}</td>
                 <td className="sf-mono">{clock(a.startedAt)}</td>
                 <td>
-                  <span
-                    className="sf-s"
-                    data-s={
-                      a.state === "succeeded" ? "pass" : a.state === "running" ? "running" : "fail"
-                    }
-                  >
-                    {a.state}
-                  </span>
+                  {a.leaseExpiredAt !== undefined ? (
+                    <span className="sf-s" data-s="waiting" data-stalled>
+                      stalled: lease expired {clock(a.leaseExpiredAt)}
+                    </span>
+                  ) : (
+                    <span
+                      className="sf-s"
+                      data-s={
+                        a.state === "succeeded"
+                          ? "pass"
+                          : a.state === "running"
+                            ? "running"
+                            : "fail"
+                      }
+                    >
+                      {a.state}
+                    </span>
+                  )}
                 </td>
                 <td className="sf-mono">{a.costUsd === undefined ? "–" : money(a.costUsd)}</td>
               </tr>

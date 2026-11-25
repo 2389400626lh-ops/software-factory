@@ -286,3 +286,50 @@ export function exclusionReason(
   if (person.id === run.startedById) return "started the run";
   return "separation of duties";
 }
+
+/* ------------------------------------------------------------------ plan review history */
+
+export type PlanDecisionView = {
+  by: string;
+  at: string;
+  decision: ApprovalView["decisions"][number]["decision"];
+  channel: string;
+  comment?: string;
+  comments: PlanComment[];
+};
+
+export type PlanVersionHistory = {
+  /** 1-based */
+  version: number;
+  plan: ArtifactView;
+  status?: ApprovalView["status"];
+  decisions: PlanDecisionView[];
+};
+
+/**
+ * Every plan version, newest first, with the decisions taken on it and their line comments
+ * (`ApprovalView.decisions[].comments`): the plan review's history.
+ */
+export function planHistory(
+  run: Pick<RunDetail, "artifactViews" | "approvalViews">,
+): PlanVersionHistory[] {
+  const { all } = planVersions(run);
+  return all
+    .map((plan, i) => {
+      const approval = approvalOfPlan(run, plan);
+      return {
+        version: i + 1,
+        plan,
+        ...(approval ? { status: approval.status } : {}),
+        decisions: (approval?.decisions ?? []).map((d) => ({
+          by: d.actor.displayName ?? d.actor.id,
+          at: d.at,
+          decision: d.decision,
+          channel: d.channel,
+          ...(d.comment ? { comment: d.comment } : {}),
+          comments: [...(d.comments ?? [])].sort((a, b) => (a.line ?? 0) - (b.line ?? 0)),
+        })),
+      };
+    })
+    .reverse();
+}

@@ -8,7 +8,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import type { Capabilities } from "@/data/client";
 import { useFactory } from "@/data/react";
 
-type Need = keyof Pick<Capabilities, "catalog" | "ledger" | "workItems" | "workflows">;
+type Need = keyof Pick<Capabilities, "catalog" | "ledger" | "workItems" | "workflows" | "agents">;
 
 export function NotAvailableYet({ title, text }: { title: string; text: string }) {
   return (
@@ -30,6 +30,8 @@ const WHY: Record<Need, string> = {
     "This factory server only verifies pull requests. Work items arrive when it runs agents.",
   workflows:
     "This factory server doesn't serve its workflows. Read them in the repository's .factory/ directory.",
+  agents:
+    "This factory server only verifies pull requests: no agent writes a plan, so there is nothing to review here.",
 };
 
 export function gated(Screen: () => React.ReactNode, need: Need, title: string) {

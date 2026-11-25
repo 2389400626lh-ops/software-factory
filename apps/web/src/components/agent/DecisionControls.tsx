@@ -5,10 +5,16 @@
  */
 import type { Binding, PlanComment } from "@agentrail/contracts";
 import { useState } from "react";
-import { type Availability, type DecisionDraft, validateDecision } from "../../model/decisions.ts";
+import {
+  type Availability,
+  type DecisionDraft,
+  MIN_REASON,
+  validateDecision,
+} from "../../model/decisions.ts";
 import type { Decision } from "../../model/types.ts";
 import { Button } from "../ui/button.tsx";
 import { TextArea } from "../ui/text-area.tsx";
+import { ReasonInput } from "./ReasonInput.tsx";
 
 export type DecisionControlsProps = {
   availability: Availability;
@@ -102,14 +108,25 @@ export function DecisionControls({
       </div>
       {open && availability.enabled && (
         <div className="sf-decide__form" data-form={open}>
-          <TextArea
-            label={FORM[open].label}
-            hint={check && !check.enabled ? check.reason : FORM[open].hint}
-            value={comment}
-            onChange={(e) => setComment(e.target.value)}
-            minRows={3}
-            data-autofocus
-          />
+          {open === "reject" ? (
+            // The contract's rule, shown before anything is sent (reason_required)
+            <ReasonInput
+              label={FORM.reject.label}
+              hint={FORM.reject.hint}
+              value={comment}
+              onChange={setComment}
+              min={MIN_REASON}
+            />
+          ) : (
+            <TextArea
+              label={FORM[open].label}
+              hint={check && !check.enabled ? check.reason : FORM[open].hint}
+              value={comment}
+              onChange={(e) => setComment(e.target.value)}
+              minRows={3}
+              data-autofocus
+            />
+          )}
           <div className="sf-row-actions">
             <Button
               variant={open === "reject" ? "destructive" : "primary"}

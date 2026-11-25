@@ -7,17 +7,18 @@
  */
 import { useState } from "react";
 import { ReadinessHeadline } from "@/components/agent/Readiness";
+import { ReasonInput } from "@/components/agent/ReasonInput";
 import { Hash, Section, StateBadge } from "@/components/bits";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { CodeBlock } from "@/components/ui/code-block";
 import { Dialog } from "@/components/ui/dialog";
-import { TextArea } from "@/components/ui/text-area";
 import { toast } from "@/components/ui/toaster";
 import { useFactory, useMe } from "@/data/react";
 import { plural } from "@/lib/format";
 import { currentEvidence } from "@/model/approval";
+import { reasonCheck } from "@/model/decisions";
 import { short } from "@/model/events";
 import { semanticOfGate } from "@/model/states";
 import type { EvidenceLink, GateEvidence, GateFinding, RunDetail } from "@/model/types";
@@ -392,19 +393,17 @@ function WaiveDialog({
           <Button variant="secondary" onClick={onClose}>
             Cancel
           </Button>
-          <Button variant="destructive" disabled={reason.trim().length < 10} onClick={send}>
+          <Button variant="destructive" disabled={!reasonCheck(reason).enabled} onClick={send}>
             Waive gate
           </Button>
         </>
       }
     >
-      <TextArea
+      <ReasonInput
         label="Reason"
-        hint="At least 10 characters. Shown on the evidence card."
+        hint="Shown on the evidence card and counted in Insights."
         value={reason}
-        onChange={(e) => setReason(e.target.value)}
-        minRows={3}
-        data-autofocus
+        onChange={setReason}
       />
     </Dialog>
   );
