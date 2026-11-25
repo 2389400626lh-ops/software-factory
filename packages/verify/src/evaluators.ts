@@ -199,6 +199,7 @@ export function buildVerifier(input: {
     ...(isolation === "docker"
       ? {
           sandboxProvider: createDockerProvider({
+            untrusted: true,
             image: DEFAULT_VERIFIER_IMAGE,
             containerNamePrefix: settings.containerPrefix ?? "agentrail-verifier",
           }),
