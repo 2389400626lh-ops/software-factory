@@ -3,7 +3,8 @@
  * apps/mac/src and is tested there; this file wires it to the window, the menu bar, notifications
  * and deep links.
  *
- * - Starts `factory up` on a free 127.0.0.1 port and supervises it (../../../src/supervisor.ts).
+ * - Starts `factory up --ready-json --parent-pid <this pid>` on a free 127.0.0.1 port and
+ *   supervises it (../../../src/supervisor.ts; an older `factory` is started without the flags).
  * - Shows the web UI that engine serves in one window.
  * - Keeps a "Needs you" count in the menu bar from GET inbox + the event stream.
  * - Posts a notification for each new item; clicking it opens that run.
@@ -107,7 +108,11 @@ function locateEngine(): { command: string[]; webDir?: string; source: string } 
 const engine = locateEngine();
 log.write(`[app] engine: ${engine.command.join(" ")} (${engine.source})`);
 
-/** A `factory up` left behind by a crashed app holds the store's lock: stop it first. */
+/**
+ * A `factory up` left behind by a crashed app holds the store's lock: stop it first. A current
+ * engine exits by itself within a second of the app dying (`--parent-pid`, passed by the
+ * supervisor); this covers an older `factory` that the supervisor starts without that flag.
+ */
 const pidFile = join(support, "engine.pid");
 function stopLeftover() {
   try {

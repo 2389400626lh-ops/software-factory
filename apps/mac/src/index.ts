@@ -15,10 +15,13 @@ export { engineLine, menuTitle, type Notice, noticeFor, notificationFor } from "
 export { type SseMessage, sseParser } from "./sse.ts";
 export {
   type ChildLike,
+  type EngineProtocol,
   type EngineState,
   type EngineStatus,
   type EngineSupervisor,
   nodeSpawn,
+  parseReady,
+  type Ready,
   type Spawn,
   type SupervisorOptions,
   superviseEngine,
