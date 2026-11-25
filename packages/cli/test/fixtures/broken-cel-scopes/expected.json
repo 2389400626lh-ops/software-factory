@@ -14,37 +14,45 @@
       "severity": "error",
       "code": "cel-error",
       "message": "CEL expression \"'release' in approver.teams && review.approved\": undeclared reference to 'review' (at character 31). Note: artifact \"review\" isn't one this approval policy `binds_to`",
+      "hint": "Fix the expression. Only the variables in scope at this position can be read, and CEL doesn't mix int and double (see the note in the message, and \"CEL scopes\" in packages/cli/README.md).",
       "file": ".factory/approvals/release.yaml",
       "line": 9,
       "column": 28,
-      "pointer": "/spec/quorum/1/approvers/policy"
+      "pointer": "/spec/quorum/1/approvers/policy",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "cel-error",
       "message": "CEL expression \"review.approved\": undeclared reference to 'review' (at character 0). Note: artifact \"review\" isn't written by a stage that runs before this expression",
+      "hint": "Fix the expression. Only the variables in scope at this position can be read, and CEL doesn't mix int and double (see the note in the message, and \"CEL scopes\" in packages/cli/README.md).",
       "file": ".factory/workflows/scopes.yaml",
       "line": 14,
       "column": 39,
-      "pointer": "/spec/stages/0/when"
+      "pointer": "/spec/stages/0/when",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "cel-error",
       "message": "template expression \"runner.verify_commands.build\": undefined field 'build' (at character 22). Note: runner.verify_commands.build isn't defined by every runner this runs on (default, gpu)",
+      "hint": "Fix the expression. Only the variables in scope at this position can be read, and CEL doesn't mix int and double (see the note in the message, and \"CEL scopes\" in packages/cli/README.md).",
       "file": ".factory/workflows/scopes.yaml",
       "line": 30,
       "column": 36,
-      "pointer": "/spec/gates/compile/run"
+      "pointer": "/spec/gates/compile/run",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "cel-error",
       "message": "CEL expression \"ci95.lower >= params.retries + 0.05\": found no matching overload for '_+_' applied to '(int, double)' (at character 29)",
+      "hint": "Fix the expression. Only the variables in scope at this position can be read, and CEL doesn't mix int and double (see the note in the message, and \"CEL scopes\" in packages/cli/README.md).",
       "file": ".factory/workflows/scopes.yaml",
       "line": 34,
       "column": 18,
-      "pointer": "/spec/gates/bench/pass_when"
+      "pointer": "/spec/gates/bench/pass_when",
+      "keyword": null
     }
   ],
   "summary": {

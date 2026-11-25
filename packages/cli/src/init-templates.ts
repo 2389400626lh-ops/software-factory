@@ -1,0 +1,358 @@
+/**
+ * The files `factory init` writes, built from what was detected. They follow `examples/`
+ * (factory.yaml, workflows/verify.pull-request.yaml, gates/, runners/), cut down to what a
+ * repository needs on day one and filled in with its own commands.
+ *
+ * Every gate is a file in `gates/`, so the two workflows share them and each one gets editor
+ * completion on its own. `test/init.test.ts` checks that every combination validates with no
+ * errors and no warnings.
+ */
+import type { Stack } from "./detect.ts";
+
+export interface InitInput {
+  /** The factory's `metadata.name`. */
+  name: string;
+  stack: Stack;
+  /** "owner/name" on GitHub, when the origin remote says so. */
+  repo: string | undefined;
+  verifyOnly: boolean;
+}
+
+export interface TemplateFile {
+  /** Path inside `.factory/`, `/`-separated. */
+  path: string;
+  content: string;
+}
+
+const q = (s: string) => JSON.stringify(s);
+
+/** The command gates a stack gets, in the order they run in a stage's list. */
+function commandGates(stack: Stack): Array<{ name: string; command: string; enforcement: string }> {
+  const { test, lint, typecheck } = stack.commands;
+  const out: Array<{ name: string; command: string; enforcement: string }> = [];
+  if (test) out.push({ name: "tests", command: "test", enforcement: "hard_mandatory" });
+  if (typecheck)
+    out.push({ name: "typecheck", command: "typecheck", enforcement: "hard_mandatory" });
+  // A lint failure blocks, but a person can waive it with a written reason.
+  if (lint) out.push({ name: "lint", command: "lint", enforcement: "soft_mandatory" });
+  return out;
+}
+
+/** The gates of a change, in list order: static checks first, then commands. */
+export function gateNames(stack: Stack): string[] {
+  return [
+    "protected_paths",
+    "diff_limits",
+    "secret_scan",
+    ...commandGates(stack).map((g) => g.name),
+    ...(stack.failToPass && stack.commands.test ? ["fail_to_pass"] : []),
+  ];
+}
+
+const AGENT_BOTS = ["claude[bot]", "copilot-swe-agent[bot]", "chatgpt-codex-connector[bot]"];
+
+function factoryYaml(input: InitInput): string {
+  const verifySource = `      # Verify-only mode: the factory's gates on pull requests that an agent or a person opened.
+      # A pull request matches on any listed label or any author; bot pull requests are the
+      # point, so this source admits bots.
+      - id: verify_prs
+        type: github.pull_request
+        filter:
+${input.repo ? `          repos: [${q(input.repo)}]\n` : ""}          labels: ["factory:verify"]
+          authors: [${AGENT_BOTS.map(q).join(", ")}]
+        admission: { ignore_bots: false }
+        workflow: verify.pull-request`;
+  const issueSource = `      # An issue with this label becomes a run of dev.issue-to-pr.
+      - id: issue_labeled
+        type: github.issue_labeled
+        filter: { label: factory }
+        workflow: dev.issue-to-pr
+`;
+  const admission = input.verifyOnly
+    ? ""
+    : `    # Who may start a run. Every inbound event is recorded with why it matched or didn't.
+    admission:
+      requester_roles: [write, maintain, admin]
+      ignore_bots: true
+      on_rejected: notify_requester
+`;
+  const defaults = input.verifyOnly
+    ? `  defaults:
+    runner: default
+`
+    : `  defaults:
+    runner: default
+    permissions: read_only
+    harness: claude-code
+    limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }
+
+  budgets:
+    daily: { max_cost_usd: 50 }
+    max_concurrent_runs: 2
+`;
+  return `# The factory for ${input.name}: which events start work, where it runs, and the defaults.
+# Written by \`factory init${input.verifyOnly ? " --verify-only" : ""}\`. Edit it, then run \`factory validate\` and \`factory plan\`.
+apiVersion: factory/v1beta1
+kind: Factory
+metadata:
+  name: ${input.name}
+spec:
+  intake:
+${admission}    sources:
+${input.verifyOnly ? "" : issueSource}${verifySource}
+
+  # Where sandboxes run: Docker on the machine that runs the factory.
+  pools:
+    local:
+      providers: [{ type: docker, isolation: container }]
+      max_concurrent_runs: 2
+
+  # First match wins. Exactly one entry is the default.
+  routing:
+    - { default: local }
+
+${defaults}`;
+}
+
+function gateList(names: string[], indent: string): string {
+  return names.map((n) => `${indent}- ${n}`).join("\n");
+}
+
+function verifyWorkflow(input: InitInput): string {
+  return `# Verify-only mode: the factory's gates on a pull request that another agent or a person
+# opened. The \`verify_prs\` intake source in factory.yaml picks the pull requests; this
+# workflow's one stage is the gate pass.
+#
+# The configuration is read from the pull request's base revision, never its head, so a pull
+# request can't remove the gates it is judged by. Each gate is a file in ../gates/.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata:
+  name: verify.pull-request
+  domain: software
+  version: 1
+  description: The factory's gates on a pull request from any agent or person.
+spec:
+  stages:
+    - id: verify
+      kind: gate
+      gates:
+${gateList(gateNames(input.stack), "        ")}
+
+  # Two more gates worth adding once they have what they need. Define each under \`gates:\` here
+  # (or as a file in ../gates/) and add its name to the stage's list.
+  #
+  # Wait for this repository's own CI. Name the checks: branch protection may also require
+  # "Factory gates", and this gate must not wait on itself.
+  #   required_checks:
+  #     { kind: builtin.required_checks, checks: ["<your CI check>"], timeout: 45m, enforcement: hard_mandatory }
+  #
+  # A model's review against a rubric you write (rubrics/code.md), by a model from a different
+  # vendor than the author's. It needs a judge model configured; see \`factory gate run\`.
+  #   ai_review:
+  #     { kind: llm_judge, rubric: rubrics/code.md, model: "openai/*", enforcement: advisory }
+`;
+}
+
+function devWorkflow(input: InitInput): string {
+  return `# Issue to pull request: an agent implements the issue in a sandbox, the gates check the
+# change, a person approves exactly what the gates checked, and the factory merges it.
+# Agent stages run from Milestone 1b on; until then \`factory validate\` checks this file and
+# verify.pull-request does the work.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata:
+  name: dev.issue-to-pr
+  domain: software
+  version: 1
+  description: An issue, implemented by an agent, gated, approved and merged.
+spec:
+  defaults:
+    permissions: read_only
+    limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }
+
+  artifacts:
+    change: { type: git/pull_request }
+    evidence: { type: evidence/bundle }
+
+  stages:
+    - id: implement
+      kind: agent
+      profile: implement
+      permissions: workspace_write
+      outputs: [change, evidence]
+      gates:
+${gateList(gateNames(input.stack), "        ")}
+      # A failing gate goes back to the agent, up to defaults.limits.max_gate_retries times.
+      on_gate_fail: { feedback_to: implement }
+    - { id: review, kind: approval, policy: one }
+    - { id: merge, kind: effect, effector: github.merge_pull_request }
+
+  approvals:
+    one:
+      approvers: { resolver: codeowners }
+      count: 1
+      # Nobody approves their own request, and the agent never approves.
+      exclude: [requester, agent, last_pusher]
+      binds_to: [change, evidence]
+      timeout: { remind_every: 8h, escalate_after: 48h, expire_after: 7d }
+`;
+}
+
+function gateFiles(input: InitInput): TemplateFile[] {
+  const files: TemplateFile[] = [
+    {
+      path: "gates/protected_paths.yaml",
+      content: `# Fails any change that touches a protected path. The globs are in ../policy/protected-paths.txt.
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: protected_paths }
+spec:
+  kind: builtin.protected_paths
+  paths_file: policy/protected-paths.txt
+  enforcement: hard_mandatory
+`,
+    },
+    {
+      path: "gates/diff_limits.yaml",
+      content: `# Caps the size of a change, so a person can still review it. Waivable with a written reason.
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: diff_limits }
+spec:
+  kind: builtin.diff_limits
+  max_files: 40
+  max_lines: 1500
+  enforcement: soft_mandatory
+`,
+    },
+    {
+      path: "gates/secret_scan.yaml",
+      content: `# The change contains no secrets. Keep this hard_mandatory.
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: secret_scan }
+spec:
+  kind: builtin.secret_scan
+  enforcement: hard_mandatory
+`,
+    },
+  ];
+  for (const gate of commandGates(input.stack)) {
+    files.push({
+      path: `gates/${gate.name}.yaml`,
+      content: `# Runs the runner's \`${gate.command}\` command in a fresh sandbox built from the change. Exit code 0 passes.
+# The command itself is in ../runners/default.yaml (verify_commands.${gate.command}).
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: ${gate.name} }
+spec:
+  kind: command
+  run: "{{ runner.verify_commands.${gate.command} }}"
+  timeout: 30m
+  enforcement: ${gate.enforcement}
+`,
+    });
+  }
+  if (gateNames(input.stack).includes("fail_to_pass"))
+    files.push({
+      path: "gates/fail_to_pass.yaml",
+      content: `# New or changed tests must fail on the base and pass on the change: a test that passes either
+# way proves nothing about the change. Waivable with a written reason.
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: fail_to_pass }
+spec:
+  kind: builtin.fail_to_pass
+  timeout: 20m
+  enforcement: soft_mandatory
+`,
+    });
+  return files;
+}
+
+const DEFAULT_IMAGES: Partial<Record<Stack["kind"], string>> = {
+  // The verifier's own base image: Python 3.13, which is also what its process wrapper needs.
+  python: "python:3.13-slim",
+};
+
+/** The image the generated runner names, and whether the repository has to build it. */
+export function runnerImage(input: InitInput): { image: string; placeholder: boolean } {
+  const stock = DEFAULT_IMAGES[input.stack.kind];
+  return stock
+    ? { image: stock, placeholder: false }
+    : { image: `${input.name}-factory-runner:latest`, placeholder: true };
+}
+
+function runnerYaml(input: InitInput): string {
+  const { stack } = input;
+  const commands = (["build", "test", "lint", "typecheck"] as const).flatMap((name) => {
+    const command = stack.commands[name];
+    return command ? [`    ${name}: ${q(command)}`] : [];
+  });
+  const { image, placeholder } = runnerImage(input);
+  const environment = stack.devcontainer
+    ? `  # This repository's devcontainer. The verifier can't build a devcontainer yet: build an image
+  # from it and replace this line with \`environment: { image: "<that image>" }\`.
+  environment: { devcontainer: ${q(stack.devcontainer)} }`
+    : placeholder
+      ? `  # Build this image yourself and keep the name in step with it. See the note above.
+  environment: { image: ${q(image)} }`
+      : `  environment: { image: ${q(image)} }`;
+  const verify =
+    commands.length > 0
+      ? `  # The commands the gates in ../gates/ run, as \`{{ runner.verify_commands.<name> }}\`.
+  verify_commands:
+${commands.join("\n")}`
+      : `  # No test, lint or type-check command was found. Add them here, for example
+  #   verify_commands: { test: "make test" }
+  # then add a \`command\` gate that runs \`{{ runner.verify_commands.test }}\` (see the README).`;
+  const found = stack.evidence.map((e) => `#   ${e}`).join("\n");
+  return `# The sandbox the gates run in. Written by \`factory init\` from what it found here:
+${found}
+#
+# The sandbox has no network and no credentials. So the image must already hold the toolchain,
+# the installed dependencies${stack.commands.install ? ` (\`${stack.commands.install}\`)` : ""} and Python 3.12+, which the sandbox's
+# process wrapper needs. Build it from the base branch, outside the sandbox.
+apiVersion: factory/v1beta1
+kind: Runner
+metadata: { name: default }
+spec:
+${environment}
+  resources: { cpu: 2, memory_gb: 4 }
+  isolation: [container]
+${verify}
+  lifetime: { ttl: 1h }
+`;
+}
+
+const PROTECTED_PATHS = `# One glob per line, relative to the repository root. The protected_paths gate fails any
+# change that touches one of these, so a person has to make it.
+.factory/**
+.github/workflows/**
+`;
+
+const IMPLEMENT_PROFILE = `# What the implementing agent gets: how much context, and which tools.
+apiVersion: factory/v1beta1
+kind: TaskProfile
+metadata: { name: implement, description: "Implements one issue in the run's own branch." }
+spec:
+  context: { budget_tokens: 12000 }
+`;
+
+/** Every file under `.factory/`, in the order they are reported. */
+export function initFiles(input: InitInput): TemplateFile[] {
+  return [
+    { path: "factory.yaml", content: factoryYaml(input) },
+    { path: "workflows/verify.pull-request.yaml", content: verifyWorkflow(input) },
+    ...(input.verifyOnly
+      ? []
+      : [
+          { path: "workflows/dev.issue-to-pr.yaml", content: devWorkflow(input) },
+          { path: "profiles/implement.yaml", content: IMPLEMENT_PROFILE },
+        ]),
+    ...gateFiles(input),
+    { path: "policy/protected-paths.txt", content: PROTECTED_PATHS },
+    { path: "runners/default.yaml", content: runnerYaml(input) },
+  ];
+}

@@ -1,0 +1,9 @@
+# yaml-language-server: $schema=../.schemas/gate.schema.json
+# Fails any change that touches a protected path. The globs are in ../policy/protected-paths.txt.
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: protected_paths }
+spec:
+  kind: builtin.protected_paths
+  paths_file: policy/protected-paths.txt
+  enforcement: hard_mandatory

@@ -15,91 +15,111 @@
       "severity": "error",
       "code": "unknown-pool",
       "message": "unknown pool \"gpu\": not in factory.yaml's `pools` or in .factory/pools/",
+      "hint": "Use one of the pools that exist: \"laptop\"; or define \"gpu\".",
       "file": ".factory/factory.yaml",
       "line": 10,
       "column": 48,
-      "pointer": "/spec/routing/0/pool"
+      "pointer": "/spec/routing/0/pool",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "unknown-pool",
       "message": "unknown pool \"gpu\": not in factory.yaml's `pools` or in .factory/pools/",
+      "hint": "Use one of the pools that exist: \"laptop\"; or define \"gpu\".",
       "file": ".factory/runners/default.yaml",
       "line": 6,
       "column": 9,
-      "pointer": "/spec/pool"
+      "pointer": "/spec/pool",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "unknown-runner",
       "message": "unknown runner \"nonexistent-runner\": no file in .factory/runners/ has that metadata.name",
+      "hint": "Use one of the runners that exist: \"default\"; or define \"nonexistent-runner\".",
       "file": ".factory/workflows/dev.issue-to-pr.yaml",
       "line": 5,
       "column": 23,
-      "pointer": "/spec/defaults/runner"
+      "pointer": "/spec/defaults/runner",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "unknown-profile",
       "message": "unknown task profile \"no-such-profile\": no file in .factory/profiles/ has that metadata.name",
+      "hint": "Use one of the task profiles that exist: \"bugfix-small\", \"triage\"; or define \"no-such-profile\".",
       "file": ".factory/workflows/dev.issue-to-pr.yaml",
       "line": 9,
       "column": 43,
-      "pointer": "/spec/stages/0/profile"
+      "pointer": "/spec/stages/0/profile",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "unknown-gate",
       "message": "unknown gate \"no_such_gate\": not defined in this workflow's `gates` or in .factory/gates/",
+      "hint": "Use one of the gates that exist: \"ai_review\", \"lint\", \"protected_paths\"; or define \"no_such_gate\".",
       "file": ".factory/workflows/dev.issue-to-pr.yaml",
       "line": 13,
       "column": 21,
-      "pointer": "/spec/stages/1/gates/1"
+      "pointer": "/spec/stages/1/gates/1",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "unknown-stage",
       "message": "unknown stage \"implementt\": no stage in this workflow has that id",
+      "hint": "Change it to \"implement\", the closest name that exists.",
       "file": ".factory/workflows/dev.issue-to-pr.yaml",
       "line": 14,
       "column": 36,
-      "pointer": "/spec/stages/1/on_gate_fail/feedback_to"
+      "pointer": "/spec/stages/1/on_gate_fail/feedback_to",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "duplicate-stage-id",
       "message": "stage id \"implement\" is used more than once (first at spec.stages[1])",
+      "hint": "Give this stage an id no other stage in the workflow uses.",
       "file": ".factory/workflows/dev.issue-to-pr.yaml",
       "line": 15,
       "column": 13,
-      "pointer": "/spec/stages/2/id"
+      "pointer": "/spec/stages/2/id",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "unknown-approval",
       "message": "unknown approval policy \"three\": not defined in this workflow's `approvals` or in .factory/approvals/",
+      "hint": "Use one of the approval policies that exist: \"one\"; or define \"three\".",
       "file": ".factory/workflows/dev.issue-to-pr.yaml",
       "line": 16,
       "column": 45,
-      "pointer": "/spec/stages/3/policy"
+      "pointer": "/spec/stages/3/policy",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "missing-rubric",
       "message": "rubric file rubrics/missing.md not found under .factory/",
+      "hint": "Create the rubric file, or correct the path (it is relative to .factory/, such as rubrics/code.md).",
       "file": ".factory/workflows/dev.issue-to-pr.yaml",
       "line": 18,
       "column": 43,
-      "pointer": "/spec/gates/ai_review/rubric"
+      "pointer": "/spec/gates/ai_review/rubric",
+      "keyword": null
     },
     {
       "severity": "warning",
       "code": "unknown-artifact",
       "message": "\"patch\" isn't declared under `spec.artifacts`",
+      "hint": "Use one of the artifacts that exist: \"change\"; or define \"patch\".",
       "file": ".factory/workflows/dev.issue-to-pr.yaml",
       "line": 20,
       "column": 69,
-      "pointer": "/spec/approvals/one/binds_to"
+      "pointer": "/spec/approvals/one/binds_to",
+      "keyword": null
     }
   ],
   "summary": {

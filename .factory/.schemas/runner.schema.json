@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Runner",
+  "description": "A sandbox profile: environment, resources, setup, egress and lifetime.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": {
+      "$ref": "common.schema.json#/$defs/ApiVersion"
+    },
+    "kind": {
+      "const": "Runner"
+    },
+    "metadata": {
+      "$ref": "common.schema.json#/$defs/Metadata"
+    },
+    "spec": {
+      "$ref": "#/$defs/RunnerSpec"
+    }
+  },
+  "$defs": {
+    "HostPattern": {
+      "description": "A host name, optionally with a leading '*.' and a port. No scheme and no path.",
+      "type": "string",
+      "pattern": "^(?:\\*\\.)?[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?$"
+    },
+    "SecretBinding": {
+      "description": "A secret the egress proxy attaches outside the sandbox. The value is never written here.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "ref", "hosts"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Z][A-Z0-9_]*$"
+        },
+        "ref": {
+          "description": "A reference into a secret store, such as 'keychain://factory/npm-read'.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9+.-]*://\\S+$"
+        },
+        "hosts": {
+          "description": "The secret is attached only to requests for these hosts.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HostPattern"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        }
+      }
+    },
+    "RunnerSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "environment": {
+          "description": "Exactly one of a devcontainer.json path or a container image.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "devcontainer": {
+              "type": "string",
+              "minLength": 1
+            },
+            "image": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "oneOf": [
+            {
+              "required": ["devcontainer"]
+            },
+            {
+              "required": ["image"]
+            }
+          ]
+        },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cpu", "memory_gb"],
+          "properties": {
+            "cpu": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "memory_gb": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "disk_gb": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "gpu": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "pids": {
+              "description": "The most processes the sandbox may run at once. The verifier defaults to 512.",
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "isolation": {
+          "description": "The isolation tiers this runner accepts.",
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/IsolationTier"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "pool": {
+          "description": "Pins the runner to one pool, such as a benchmark machine.",
+          "$ref": "common.schema.json#/$defs/PoolRef"
+        },
+        "setup": {
+          "description": "Commands run once when the sandbox is created.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        },
+        "verify_commands": {
+          "description": "Named commands gates can use, as '{{ runner.verify_commands.<name> }}'.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,62}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "egress": {
+          "description": "Network egress is denied by default. Only these hosts are reachable.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["allow"],
+          "properties": {
+            "allow": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/HostPattern"
+              },
+              "uniqueItems": true
+            }
+          }
+        },
+        "secrets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SecretBinding"
+          },
+          "minItems": 1
+        },
+        "lifetime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ttl": {
+              "$ref": "common.schema.json#/$defs/Duration"
+            },
+            "idle_timeout": {
+              "$ref": "common.schema.json#/$defs/Duration"
+            }
+          },
+          "minProperties": 1
+        },
+        "exclusive": {
+          "description": "No other lease runs on the machine during a measurement.",
+          "type": "boolean"
+        },
+        "cpu_pinning": {
+          "type": "boolean"
+        },
+        "cpu_governor": {
+          "type": "string",
+          "enum": ["performance", "powersave", "ondemand", "conservative", "schedutil", "userspace"]
+        }
+      }
+    }
+  }
+}

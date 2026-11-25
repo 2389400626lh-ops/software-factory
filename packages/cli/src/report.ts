@@ -15,7 +15,7 @@ export class Reporter {
     message: string,
     path: ReadonlyArray<string | number> = [],
     where: "key" | "value" = "value",
-    extra: Pick<Problem, "keyword" | "params"> = {},
+    extra: Pick<Problem, "keyword" | "params" | "hint"> = {},
   ): void {
     const pos = at(entry, path, where);
     this.problems.push({

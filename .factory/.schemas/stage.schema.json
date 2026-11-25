@@ -1,0 +1,915 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Stage",
+  "description": "One step of a workflow. 'kind' selects the remaining fields.",
+  "type": "object",
+  "required": ["kind"],
+  "properties": {
+    "kind": {
+      "$ref": "#/$defs/StageKind"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "agent"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/AgentStage"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "gate"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/GateStage"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "approval"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/ApprovalStage"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "effect"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/EffectStage"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "verify_live"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/VerifyLiveStage"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "spawn"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/SpawnStage"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "wait"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/WaitStage"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "fanout"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/FanoutStage"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "const": "loop"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#/$defs/LoopStage"
+      }
+    }
+  ],
+  "$defs": {
+    "StageKind": {
+      "description": "Seven kinds do work or wait. 'fanout' and 'loop' wrap other stages.",
+      "type": "string",
+      "enum": [
+        "agent",
+        "gate",
+        "approval",
+        "effect",
+        "verify_live",
+        "spawn",
+        "wait",
+        "fanout",
+        "loop"
+      ]
+    },
+    "StageCommon": {
+      "description": "Fields every stage kind has.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Unique within the workflow, including stages nested in loops.",
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "when": {
+          "description": "The stage is skipped when this is false.",
+          "$ref": "common.schema.json#/$defs/Cel"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "AgentStageBody": {
+      "description": "What an agent gets and produces.",
+      "type": "object",
+      "properties": {
+        "profile": {
+          "description": "The TaskProfile that picks the agent's resources. When omitted, the first profile whose 'match' fits the work item is used.",
+          "$ref": "common.schema.json#/$defs/ProfileRef"
+        },
+        "outputs": {
+          "description": "The artifacts the agent must submit.",
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/ArtifactRef"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "inputs": {
+          "description": "Artifacts handed to the agent, by hash.",
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/OutputRef"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "permissions": {
+          "$ref": "common.schema.json#/$defs/Permissions"
+        },
+        "harness": {
+          "$ref": "common.schema.json#/$defs/Harness"
+        },
+        "model": {
+          "$ref": "common.schema.json#/$defs/ModelSelector"
+        },
+        "limits": {
+          "$ref": "common.schema.json#/$defs/Limits"
+        },
+        "runner": {
+          "$ref": "common.schema.json#/$defs/RunnerRef"
+        }
+      }
+    },
+    "AgentStage": {
+      "description": "An agent works in a sandbox and submits artifacts. It can read and propose; it never holds write credentials.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/StageCommon"
+        },
+        {
+          "$ref": "#/$defs/AgentStageBody"
+        }
+      ],
+      "required": ["id", "kind", "outputs"],
+      "properties": {
+        "kind": {
+          "const": "agent"
+        },
+        "gates": {
+          "description": "Gates run against the submitted artifacts, in a fresh verifier sandbox.",
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/GateRef"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "approval": {
+          "description": "An approval of this stage's output, before the next stage starts.",
+          "$ref": "common.schema.json#/$defs/ApprovalRef"
+        },
+        "on_gate_fail": {
+          "description": "Where a structured failure report goes when a gate fails and retries are left.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feedback_to"],
+          "properties": {
+            "feedback_to": {
+              "$ref": "common.schema.json#/$defs/StageRef"
+            }
+          }
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "GateStage": {
+      "description": "Runs gates on an artifact without an agent.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/StageCommon"
+        }
+      ],
+      "required": ["id", "kind", "gates"],
+      "properties": {
+        "kind": {
+          "const": "gate"
+        },
+        "gates": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/GateRef"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "runner": {
+          "$ref": "common.schema.json#/$defs/RunnerRef"
+        },
+        "input": {
+          "$ref": "common.schema.json#/$defs/OutputRef"
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/ArtifactRef"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "on_fail": {
+          "description": "'block' (the default) blocks the run as gate_failed. 'no_op' ends it as no_op. 'fail' ends it as failed.",
+          "type": "string",
+          "enum": ["block", "no_op", "fail"]
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "ApprovalStage": {
+      "description": "Waits for people to decide on an artifact. The run is awaiting_approval and holds no sandbox.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/StageCommon"
+        }
+      ],
+      "required": ["id", "kind", "policy"],
+      "properties": {
+        "kind": {
+          "const": "approval"
+        },
+        "policy": {
+          "$ref": "common.schema.json#/$defs/ApprovalRef"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "EffectStage": {
+      "description": "A deterministic effector applies the approved artifact, with credentials the agent never had.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/StageCommon"
+        }
+      ],
+      "required": ["id", "kind", "effector"],
+      "properties": {
+        "kind": {
+          "const": "effect"
+        },
+        "effector": {
+          "$ref": "common.schema.json#/$defs/EffectorRef"
+        },
+        "input": {
+          "description": "The artifact to apply. Defaults to the artifact the preceding approval is bound to.",
+          "$ref": "common.schema.json#/$defs/OutputRef"
+        },
+        "preconditions": {
+          "description": "Freshness gates checked just before the effect.",
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/GateRef"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "with": {
+          "description": "Arguments for the effector.",
+          "type": "object"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "VerifyLiveStage": {
+      "description": "Gates watched over a window after an effect, such as post-merge CI or SLO recovery.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/StageCommon"
+        }
+      ],
+      "required": ["id", "kind", "gates"],
+      "properties": {
+        "kind": {
+          "const": "verify_live"
+        },
+        "gates": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/GateRef"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "window": {
+          "$ref": "common.schema.json#/$defs/Duration"
+        },
+        "runner": {
+          "$ref": "common.schema.json#/$defs/RunnerRef"
+        },
+        "on_fail": {
+          "description": "'rollback' (the default) starts a rollback that goes through review. 'block' blocks the run.",
+          "type": "string",
+          "enum": ["rollback", "block"]
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "SpawnStage": {
+      "description": "Creates a child work item handled by another workflow.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/StageCommon"
+        }
+      ],
+      "required": ["id", "kind", "template"],
+      "properties": {
+        "kind": {
+          "const": "spawn"
+        },
+        "template": {
+          "$ref": "common.schema.json#/$defs/WorkflowRef"
+        },
+        "inputs": {
+          "description": "Artifacts handed to the child, recorded in its lineage.",
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/OutputRef"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "params": {
+          "description": "Run parameters for the child.",
+          "type": "object"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "WaitStage": {
+      "description": "Waits for a duration, a condition or an event. Every wait has a maximum age.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/StageCommon"
+        }
+      ],
+      "required": ["id", "kind"],
+      "properties": {
+        "kind": {
+          "const": "wait"
+        },
+        "for": {
+          "$ref": "common.schema.json#/$defs/Duration"
+        },
+        "until": {
+          "$ref": "common.schema.json#/$defs/Cel"
+        },
+        "event": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": {
+              "$ref": "common.schema.json#/$defs/DottedName"
+            },
+            "when": {
+              "$ref": "common.schema.json#/$defs/Cel"
+            }
+          }
+        },
+        "timeout": {
+          "description": "The longest the stage may wait. Required with 'until' and 'event'.",
+          "$ref": "common.schema.json#/$defs/Duration"
+        },
+        "on_timeout": {
+          "type": "string",
+          "enum": ["continue", "expire", "fail"]
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["for"]
+        },
+        {
+          "required": ["until"]
+        },
+        {
+          "required": ["event"]
+        }
+      ],
+      "dependentRequired": {
+        "until": ["timeout"],
+        "event": ["timeout"]
+      },
+      "unevaluatedProperties": false
+    },
+    "FanoutStage": {
+      "description": "Runs copies of an agent stage in parallel, each in its own sandbox and branch. Either 'width' attempts followed by 'select', or 'partitions' of the work followed by 'integrate'.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/StageCommon"
+        }
+      ],
+      "required": ["id", "kind", "stage"],
+      "properties": {
+        "kind": {
+          "const": "fanout"
+        },
+        "width": {
+          "description": "How many parallel attempts.",
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 64
+        },
+        "share": {
+          "description": "'none' (the default) keeps the branches independent. 'blackboard' lets siblings read and append run-scoped notes.",
+          "type": "string",
+          "enum": ["none", "blackboard"]
+        },
+        "stage": {
+          "$ref": "#/$defs/FanoutBranch"
+        },
+        "gates": {
+          "description": "Gates run on every branch's output.",
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/GateRef"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "select": {
+          "$ref": "#/$defs/SelectPolicy"
+        },
+        "partitions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Partition"
+          },
+          "minItems": 2
+        },
+        "integrate": {
+          "$ref": "#/$defs/Integrate"
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["width", "select"],
+          "properties": {
+            "partitions": false,
+            "integrate": false
+          }
+        },
+        {
+          "required": ["partitions", "integrate"],
+          "properties": {
+            "width": false,
+            "select": false
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "LoopStage": {
+      "description": "Repeats a block of stages until a condition holds, the iteration cap is reached or the budget runs out.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/StageCommon"
+        }
+      ],
+      "required": ["id", "kind", "until", "body"],
+      "properties": {
+        "kind": {
+          "const": "loop"
+        },
+        "until": {
+          "description": "Checked after each iteration. The loop's own id gives its iteration count and progress, as in 'search.generation' ('loop' is a reserved word in CEL).",
+          "$ref": "common.schema.json#/$defs/Cel"
+        },
+        "body": {
+          "type": "array",
+          "items": {
+            "$ref": "#"
+          },
+          "minItems": 1
+        },
+        "max_iterations": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "FanoutBranch": {
+      "description": "The agent stage a fanout copies. Each copy gets the id '<fanout id>.b<n>'.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/AgentStageBody"
+        }
+      ],
+      "required": ["kind", "outputs"],
+      "properties": {
+        "kind": {
+          "const": "agent"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "Partition": {
+      "description": "One slice of split work. Its paths are reserved for the branch that owns it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "paths"],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/Identifier"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Glob"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "Integrate": {
+      "description": "Merges the partitions' branches with git. The gates then run on the merged result.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "gates": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/GateRef"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "on_conflict": {
+          "description": "'block' (the default) blocks the run as conflict. 'fail' ends it as failed.",
+          "type": "string",
+          "enum": ["block", "fail"]
+        }
+      }
+    },
+    "SelectPolicy": {
+      "description": "How a fanout picks among its branches. Only branches that pass their mandatory gates are eligible.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["strategy"],
+      "properties": {
+        "strategy": {
+          "description": "'best_by' ranks by one gate metric. 'pareto' keeps the non-dominated set over several. 'judge' asks an llm_judge gate. 'human' asks a person.",
+          "type": "string",
+          "enum": ["best_by", "pareto", "judge", "human"]
+        },
+        "by": {
+          "description": "A gate metric as '<gate>.<metric>'. A leading '-' means lower is better.",
+          "type": "string",
+          "pattern": "^-?[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+$"
+        },
+        "objectives": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^-?[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+$"
+          },
+          "uniqueItems": true,
+          "minItems": 2
+        },
+        "judge": {
+          "$ref": "common.schema.json#/$defs/GateRef"
+        },
+        "keep": {
+          "description": "How many branches to keep. Defaults to 1.",
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "strategy": {
+                "const": "best_by"
+              }
+            },
+            "required": ["strategy"]
+          },
+          "then": {
+            "required": ["by"]
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "strategy": {
+                "const": "pareto"
+              }
+            },
+            "required": ["strategy"]
+          },
+          "then": {
+            "required": ["objectives"]
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "strategy": {
+                "const": "judge"
+              }
+            },
+            "required": ["strategy"]
+          },
+          "then": {
+            "required": ["judge"]
+          }
+        }
+      ]
+    },
+    "StagePatch": {
+      "description": "Overrides fields of an inherited stage, matched by 'id'. It has no 'kind'; an entry with 'kind' replaces the stage. The result is checked after the merge, against Stage.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/StageRef"
+        },
+        "when": {
+          "$ref": "common.schema.json#/$defs/Cel"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile": {
+          "$ref": "common.schema.json#/$defs/ProfileRef"
+        },
+        "outputs": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "common.schema.json#/$defs/ArtifactRef"
+              },
+              "uniqueItems": true,
+              "minItems": 1
+            },
+            {
+              "$ref": "common.schema.json#/$defs/ListPatch"
+            }
+          ]
+        },
+        "inputs": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "common.schema.json#/$defs/OutputRef"
+              },
+              "uniqueItems": true,
+              "minItems": 1
+            },
+            {
+              "$ref": "common.schema.json#/$defs/ListPatch"
+            }
+          ]
+        },
+        "permissions": {
+          "$ref": "common.schema.json#/$defs/Permissions"
+        },
+        "harness": {
+          "$ref": "common.schema.json#/$defs/Harness"
+        },
+        "model": {
+          "$ref": "common.schema.json#/$defs/ModelSelector"
+        },
+        "limits": {
+          "$ref": "common.schema.json#/$defs/Limits"
+        },
+        "runner": {
+          "$ref": "common.schema.json#/$defs/RunnerRef"
+        },
+        "gates": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "common.schema.json#/$defs/GateRef"
+              },
+              "uniqueItems": true,
+              "minItems": 1
+            },
+            {
+              "$ref": "common.schema.json#/$defs/ListPatch"
+            }
+          ]
+        },
+        "approval": {
+          "$ref": "common.schema.json#/$defs/ApprovalRef"
+        },
+        "on_gate_fail": {
+          "type": "object"
+        },
+        "on_fail": {
+          "type": "string",
+          "enum": ["block", "no_op", "fail", "rollback"]
+        },
+        "policy": {
+          "$ref": "common.schema.json#/$defs/ApprovalRef"
+        },
+        "effector": {
+          "$ref": "common.schema.json#/$defs/EffectorRef"
+        },
+        "input": {
+          "$ref": "common.schema.json#/$defs/OutputRef"
+        },
+        "preconditions": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "common.schema.json#/$defs/GateRef"
+              },
+              "uniqueItems": true,
+              "minItems": 1
+            },
+            {
+              "$ref": "common.schema.json#/$defs/ListPatch"
+            }
+          ]
+        },
+        "with": {
+          "type": "object"
+        },
+        "window": {
+          "$ref": "common.schema.json#/$defs/Duration"
+        },
+        "template": {
+          "$ref": "common.schema.json#/$defs/WorkflowRef"
+        },
+        "params": {
+          "type": "object"
+        },
+        "for": {
+          "$ref": "common.schema.json#/$defs/Duration"
+        },
+        "until": {
+          "$ref": "common.schema.json#/$defs/Cel"
+        },
+        "event": {
+          "type": "object"
+        },
+        "timeout": {
+          "$ref": "common.schema.json#/$defs/Duration"
+        },
+        "on_timeout": {
+          "type": "string",
+          "enum": ["continue", "expire", "fail"]
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 64
+        },
+        "share": {
+          "type": "string",
+          "enum": ["none", "blackboard"]
+        },
+        "stage": {
+          "type": "object"
+        },
+        "select": {
+          "type": "object"
+        },
+        "partitions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Partition"
+          },
+          "minItems": 2
+        },
+        "integrate": {
+          "type": "object"
+        },
+        "body": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StageOverlayEntry"
+          },
+          "minItems": 1
+        },
+        "max_iterations": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "minProperties": 2
+    },
+    "StageOverlayEntry": {
+      "description": "An entry of spec.stages in a workflow that uses 'extends'. With 'kind' it replaces the inherited stage of the same id. Without 'kind' it patches that stage.",
+      "type": "object",
+      "if": {
+        "type": "object",
+        "required": ["kind"]
+      },
+      "then": {
+        "$ref": "#"
+      },
+      "else": {
+        "$ref": "#/$defs/StagePatch"
+      }
+    }
+  }
+}

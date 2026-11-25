@@ -16,7 +16,9 @@ export function checkSchema(
   if (!entry.parsed) return undefined;
   const data = entry.data;
   if (!isRec(data)) {
-    r.error(entry, "schema", "the document must be a mapping");
+    r.add(entry, "error", "schema", "the document must be a mapping", [], "value", {
+      hint: "Rewrite the file as a mapping with `apiVersion: factory/v1beta1`, `kind:`, `metadata:` and `spec:`.",
+    });
     return undefined;
   }
   if (isRecordKind(entry.dirKind)) {
@@ -37,7 +39,15 @@ export function checkSchema(
     return undefined;
   }
   if (data.kind === undefined) {
-    r.error(entry, "schema", `missing required property "kind" (expected ${entry.dirKind})`);
+    r.add(
+      entry,
+      "error",
+      "schema",
+      `missing required property "kind" (expected ${entry.dirKind})`,
+      [],
+      "value",
+      { hint: `Add \`kind: ${entry.dirKind}\` at the top level of the file.` },
+    );
     return undefined;
   }
   if (!KINDS.some((k) => k === declared)) {

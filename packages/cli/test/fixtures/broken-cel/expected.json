@@ -10,15 +10,18 @@
       "severity": "error",
       "code": "cel-error",
       "message": "CEL expression \"\": expression must be a non-empty string (at character 0)",
+      "hint": "Fix the expression. Only the variables in scope at this position can be read, and CEL doesn't mix int and double (see the note in the message, and \"CEL scopes\" in packages/cli/README.md).",
       "file": ".factory/workflows/cel.yaml",
       "line": 10,
       "column": 17,
-      "pointer": "/spec/risk/classify/0/when"
+      "pointer": "/spec/risk/classify/0/when",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "schema",
       "message": "must not be empty",
+      "hint": "Add the missing content, or remove the field if it is optional.",
       "file": ".factory/workflows/cel.yaml",
       "line": 10,
       "column": 17,
@@ -32,15 +35,18 @@
       "severity": "error",
       "code": "cel-error",
       "message": "this must be a CEL expression written as a string",
+      "hint": "Fix the expression. Only the variables in scope at this position can be read, and CEL doesn't mix int and double (see the note in the message, and \"CEL scopes\" in packages/cli/README.md).",
       "file": ".factory/workflows/cel.yaml",
       "line": 11,
       "column": 17,
-      "pointer": "/spec/risk/classify/1/when"
+      "pointer": "/spec/risk/classify/1/when",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "schema",
       "message": "must be a string, not a boolean",
+      "hint": "Change the value to a string.",
       "file": ".factory/workflows/cel.yaml",
       "line": 11,
       "column": 17,
@@ -54,64 +60,78 @@
       "severity": "error",
       "code": "cel-error",
       "message": "CEL expression \"   \": expression must be a non-empty string (at character 0)",
+      "hint": "Fix the expression. Only the variables in scope at this position can be read, and CEL doesn't mix int and double (see the note in the message, and \"CEL scopes\" in packages/cli/README.md).",
       "file": ".factory/workflows/cel.yaml",
       "line": 15,
       "column": 35,
-      "pointer": "/spec/stages/0/when"
+      "pointer": "/spec/stages/0/when",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "cel-error",
       "message": "template expression \"\": expression must be a non-empty string (at character 0)",
+      "hint": "Fix the expression. Only the variables in scope at this position can be read, and CEL doesn't mix int and double (see the note in the message, and \"CEL scopes\" in packages/cli/README.md).",
       "file": ".factory/workflows/cel.yaml",
       "line": 16,
       "column": 38,
-      "pointer": "/spec/stages/1/profile"
+      "pointer": "/spec/stages/1/profile",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "cel-error",
       "message": "CEL expression \"risk.tier\": expected bool result, got string (at character 4)",
+      "hint": "Fix the expression. Only the variables in scope at this position can be read, and CEL doesn't mix int and double (see the note in the message, and \"CEL scopes\" in packages/cli/README.md).",
       "file": ".factory/workflows/cel.yaml",
       "line": 18,
       "column": 35,
-      "pointer": "/spec/stages/2/when"
+      "pointer": "/spec/stages/2/when",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "cel-error",
       "message": "template expression \"report.score\": expected string result, got double (at character 6)",
+      "hint": "Fix the expression. Only the variables in scope at this position can be read, and CEL doesn't mix int and double (see the note in the message, and \"CEL scopes\" in packages/cli/README.md).",
       "file": ".factory/workflows/cel.yaml",
       "line": 18,
       "column": 57,
-      "pointer": "/spec/stages/2/profile"
+      "pointer": "/spec/stages/2/profile",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "cel-error",
       "message": "CEL expression \"notes.size > 1\": undeclared reference to 'notes' (at character 0). Note: artifact \"notes\" declares no `schema`, so CEL can't read its fields; add spec.artifacts.notes.schema",
+      "hint": "Fix the expression. Only the variables in scope at this position can be read, and CEL doesn't mix int and double (see the note in the message, and \"CEL scopes\" in packages/cli/README.md).",
       "file": ".factory/workflows/cel.yaml",
       "line": 20,
       "column": 35,
-      "pointer": "/spec/stages/3/when"
+      "pointer": "/spec/stages/3/when",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "cel-error",
       "message": "CEL expression \"report.score + 1 > 2.0\": found no matching overload for '_+_' applied to '(double, int)' (at character 13)",
+      "hint": "Fix the expression. Only the variables in scope at this position can be read, and CEL doesn't mix int and double (see the note in the message, and \"CEL scopes\" in packages/cli/README.md).",
       "file": ".factory/workflows/cel.yaml",
       "line": 21,
       "column": 35,
-      "pointer": "/spec/stages/4/when"
+      "pointer": "/spec/stages/4/when",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "cel-error",
       "message": "CEL expression \"work.nope == 'x'\": undefined field 'nope' (at character 4)",
+      "hint": "Fix the expression. Only the variables in scope at this position can be read, and CEL doesn't mix int and double (see the note in the message, and \"CEL scopes\" in packages/cli/README.md).",
       "file": ".factory/workflows/cel.yaml",
       "line": 22,
       "column": 35,
-      "pointer": "/spec/stages/5/when"
+      "pointer": "/spec/stages/5/when",
+      "keyword": null
     }
   ],
   "summary": {

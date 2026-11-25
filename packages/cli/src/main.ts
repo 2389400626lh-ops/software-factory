@@ -1,6 +1,8 @@
 import { parseArgs, USAGE } from "./args.ts";
 import { defaultSeams } from "./defaults.ts";
 import { formatHuman, formatJson } from "./format.ts";
+import { init } from "./init.ts";
+import { schemas } from "./schemas-cmd.ts";
 import type { Seams } from "./seams.ts";
 import { validateFactory } from "./validate.ts";
 
@@ -9,6 +11,8 @@ export const VERSION = "0.0.0";
 export interface Io {
   cwd: string;
   seams?: Seams;
+  /** For `init`: the origin remote's URL for a directory. Default: asks git. */
+  remoteUrl?: (dir: string) => string | undefined;
 }
 
 export interface Outcome {
@@ -36,9 +40,29 @@ export function run(argv: readonly string[], io: Io): Outcome {
     case "up":
       // Long-running and asynchronous: bin.ts starts it with up() from up.ts.
       return { code: 2, stdout: "", stderr: "factory: `up` runs only from the factory binary\n" };
+    case "init":
+    case "schemas": {
+      let stdout = "";
+      let stderr = "";
+      const rt = {
+        cwd: io.cwd,
+        out: (text: string) => {
+          stdout += text;
+        },
+        err: (text: string) => {
+          stderr += text;
+        },
+        ...(io.seams ? { seams: io.seams } : {}),
+        ...(io.remoteUrl ? { remoteUrl: io.remoteUrl } : {}),
+      };
+      const code = parsed.command === "init" ? init(parsed.args, rt) : schemas(parsed.args, rt);
+      return { code, stdout, stderr };
+    }
     case "gate":
     case "ledger":
-      // Asynchronous: bin.ts runs them with gateRun() and ledgerImport().
+    case "plan":
+    case "explain":
+      // Asynchronous: bin.ts runs them with gateRun(), ledgerImport(), plan() and explain().
       return {
         code: 2,
         stdout: "",
