@@ -729,39 +729,42 @@ describe("the forge observer: GitHub after the merge", () => {
 });
 
 describe("telemetry", () => {
+  const at = "2026-11-25T12:00:00.000Z";
+  const events = [
+    {
+      id: "local:1",
+      type: "run.created",
+      typeVersion: 1,
+      stream: "run:r_t",
+      actor: { kind: "system", component: "intake" },
+      occurredAt: at,
+      payload: {
+        runId: "r_t",
+        workItemId: "w_t",
+        template: { name: "dev.issue-to-pr", version: 1, digest: `sha256:${"1".repeat(64)}` },
+        initiator: { kind: "user", id: "owner" },
+      },
+    },
+    {
+      id: "local:2",
+      type: "run.status_changed",
+      typeVersion: 1,
+      stream: "run:r_t",
+      actor: { kind: "system", component: "coordinator" },
+      occurredAt: at,
+      payload: { runId: "r_t", from: "queued", to: "canceled", reason: "cancel" },
+    },
+  ];
+
   it("exports a run's spans when it ends, only when an OTLP endpoint is set", async () => {
     expect(otlpEndpoint({})).toBeUndefined();
     expect(otlpEndpoint({ OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:4318/" })).toBe(
       "http://127.0.0.1:4318/v1/traces",
     );
-    const at = "2026-11-25T12:00:00.000Z";
-    const events = [
-      {
-        id: "local:1",
-        type: "run.created",
-        typeVersion: 1,
-        stream: "run:r_t",
-        actor: { kind: "system", component: "intake" },
-        occurredAt: at,
-        payload: {
-          runId: "r_t",
-          workItemId: "w_t",
-          template: { name: "dev.issue-to-pr", version: 1, digest: `sha256:${"1".repeat(64)}` },
-          initiator: { kind: "user", id: "owner" },
-        },
-      },
-      {
-        id: "local:2",
-        type: "run.status_changed",
-        typeVersion: 1,
-        stream: "run:r_t",
-        actor: { kind: "system", component: "coordinator" },
-        occurredAt: at,
-        payload: { runId: "r_t", from: "queued", to: "canceled", reason: "cancel" },
-      },
-    ];
     const posted: string[] = [];
+    const acknowledged = Promise.withResolvers<void>();
     const fetch = vi.fn(async (url: string, init?: { body?: string }) => {
+      await acknowledged.promise;
       posted.push(`${url} ${init?.body?.includes("r_t") ? "has the run" : ""}`);
       return { ok: true, status: 200 };
     });
@@ -781,9 +784,41 @@ describe("telemetry", () => {
     });
     await on.runsEnded(["r_t"]);
     await on.runsEnded(["r_t"]);
-    await on.close();
+    const closing = on.close();
+    expect(on.exporter.stats().exported).toBe(0);
+    acknowledged.resolve();
+    await closing;
     expect(posted).toEqual(["http://127.0.0.1:4318/v1/traces has the run"]);
+    expect(on.exporter.stats()).toMatchObject({ exported: 1, dropped: 0, queued: 0 });
   });
+
+  it("finishes the final run scan and counts pending spans when the collector hangs", async () => {
+    const end = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    let signal: AbortSignal | null | undefined;
+    const telemetry = runTelemetry({
+      env: { OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "http://collector.test/v1/traces" },
+      version: "0",
+      runEvents: async () => events as never,
+      fetch: Object.assign(
+        (_input: Request | string | URL, init?: RequestInit) => {
+          signal = init?.signal;
+          started.resolve();
+          return end.promise;
+        },
+        { preconnect: () => {} },
+      ),
+    });
+    try {
+      await telemetry.runsEnded(["r_t"]);
+      await started.promise;
+      await telemetry.close();
+      expect(signal?.aborted).toBe(true);
+      expect(telemetry.exporter.stats()).toMatchObject({ exported: 0, dropped: 1, queued: 0 });
+    } finally {
+      end.resolve(new Response());
+    }
+  }, 8_000);
 });
 
 describe("factory up --agents: what it refuses before starting anything", () => {

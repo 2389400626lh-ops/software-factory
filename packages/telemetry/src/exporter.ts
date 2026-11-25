@@ -54,6 +54,19 @@ function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 429 || (status >= 500 && status <= 599);
 }
 
+/** Stop waiting even if an injected transport or sleep ignores its signal. */
+async function untilAbort<T>(signal: AbortSignal, start: () => Promise<T>): Promise<T | undefined> {
+  if (signal.aborted) return undefined;
+  const interrupted = Promise.withResolvers<undefined>();
+  const abort = () => interrupted.resolve(undefined);
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([start(), interrupted.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 export function createOtlpExporter(options: OtlpExporterOptions = {}): OtlpExporter {
   const rawEndpoint = options.endpoint?.trim();
   if (!rawEndpoint) {
@@ -97,6 +110,9 @@ export function createOtlpExporter(options: OtlpExporterOptions = {}): OtlpExpor
   let batches = 0;
   let retries = 0;
   let failures = 0;
+  const shutdownTimeoutMs = positiveInt(options.shutdownTimeoutMs, 3000);
+  const deadline = new AbortController();
+  let closing: Promise<void> | undefined;
   let closed = false;
   let draining: Promise<void> | null = null;
 
@@ -116,12 +132,16 @@ export function createOtlpExporter(options: OtlpExporterOptions = {}): OtlpExpor
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const response = await fetchImpl(endpoint, {
-        method: "POST",
-        headers: baseHeaders,
-        body,
-        signal: controller.signal,
-      });
+      const signal = AbortSignal.any([controller.signal, deadline.signal]);
+      const response = await untilAbort(signal, () =>
+        fetchImpl(endpoint, {
+          method: "POST",
+          headers: baseHeaders,
+          body,
+          signal,
+        }),
+      );
+      if (!response) return { ok: false, retryable: true };
       if (response.ok) return { ok: true, retryable: false };
       return { ok: false, retryable: isRetryableStatus(response.status) };
     } catch {
@@ -140,15 +160,14 @@ export function createOtlpExporter(options: OtlpExporterOptions = {}): OtlpExpor
         batches += 1;
         return;
       }
-      if (!result.retryable || attempt === maxRetries) {
-        failures += 1;
-        dropped += batch.length;
-        return;
-      }
+      if (deadline.signal.aborted || !result.retryable || attempt === maxRetries) break;
       retries += 1;
       const delayMs = Math.min(maxBackoffMs, baseBackoffMs * 2 ** attempt);
-      await sleepImpl(delayMs);
+      await untilAbort(deadline.signal, () => sleepImpl(delayMs, deadline.signal));
+      if (deadline.signal.aborted) break;
     }
+    failures += 1;
+    dropped += batch.length;
   }
 
   async function runDrain(): Promise<void> {
@@ -165,6 +184,10 @@ export function createOtlpExporter(options: OtlpExporterOptions = {}): OtlpExpor
       });
     }
     return draining;
+  }
+
+  async function flush() {
+    while (queue.length > 0 || draining !== null) await triggerDrain();
   }
 
   return {
@@ -189,20 +212,19 @@ export function createOtlpExporter(options: OtlpExporterOptions = {}): OtlpExpor
       }
     },
 
-    async flush(): Promise<void> {
-      while (queue.length > 0 || draining !== null) {
-        await triggerDrain();
-      }
-    },
+    flush,
 
-    async shutdown(): Promise<void> {
+    shutdown(): Promise<void> {
+      if (closing) return closing;
       closed = true;
-      if (timer !== undefined) {
-        clearInterval(timer);
-      }
-      while (queue.length > 0 || draining !== null) {
-        await triggerDrain();
-      }
+      clearInterval(timer);
+      const timeout = setTimeout(() => {
+        dropped += queue.length;
+        queue.length = 0;
+        deadline.abort();
+      }, shutdownTimeoutMs);
+      closing = flush().finally(() => clearTimeout(timeout));
+      return closing;
     },
 
     stats(): ExporterStats {

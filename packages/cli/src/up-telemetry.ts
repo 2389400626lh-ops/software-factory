@@ -39,26 +39,32 @@ export function runTelemetry(options: {
     ...(options.fetch ? { fetch: options.fetch } : {}),
   });
   const exported = new Set<string>();
+  let collecting = Promise.resolve();
+  async function collect(ended: readonly string[]) {
+    for (const runId of ended) {
+      if (exported.has(runId)) continue;
+      exported.add(runId);
+      try {
+        const events = await options.runEvents(runId);
+        exporter.enqueue(spansFromEvents(events as never));
+      } catch (error) {
+        options.onWarning?.(
+          `telemetry for run ${runId}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    // shutdown owns the deadline for draining HTTP requests, including a flush already in flight.
+    void exporter.flush();
+  }
   return {
     enabled: exporter.enabled,
     exporter,
-    async runsEnded(ended) {
-      if (!exporter.enabled) return;
-      for (const runId of ended) {
-        if (exported.has(runId)) continue;
-        exported.add(runId);
-        try {
-          const events = await options.runEvents(runId);
-          exporter.enqueue(spansFromEvents(events as never));
-        } catch (error) {
-          options.onWarning?.(
-            `telemetry for run ${runId}: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      }
-      await exporter.flush();
+    runsEnded(ended) {
+      if (exporter.enabled && ended.length) collecting = collecting.then(() => collect(ended));
+      return collecting;
     },
     async close() {
+      await collecting;
       await exporter.shutdown();
     },
   };
