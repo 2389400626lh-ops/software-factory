@@ -45,6 +45,9 @@ import {
   samePrincipal,
 } from "./agent-views.ts";
 
+/** The artifact type the workflow engine records an agent's resume bundle under (P1-18). */
+const RESUME_ARTIFACT_TYPE = "harness/resume";
+
 const FINAL = new Set<string>([
   "succeeded",
   "no_op",
@@ -403,6 +406,8 @@ export function createProjection(options: ProjectionOptions) {
       }
       case "artifact.recorded": {
         const m = e.payload.manifest;
+        // A harness resume bundle (P1-18) is the engine's own bookkeeping, not a run artifact.
+        if (m.type === RESUME_ARTIFACT_TYPE) break;
         run.manifests.set(m.hash, m);
         if (run.verifyOnly) {
           // The first artifact a verify-only run records is the change being verified.
@@ -692,7 +697,11 @@ export function createProjection(options: ProjectionOptions) {
         if (event.payload.class !== undefined) item.class = event.payload.class;
         if (event.payload.riskTier !== undefined) item.riskTier = event.payload.riskTier;
       }
-    } else if (event.type === "artifact.recorded") {
+    } else if (
+      event.type === "artifact.recorded" &&
+      // Resume bundles carry an agent's session state: never listed, never served as blobs.
+      event.payload.manifest.type !== RESUME_ARTIFACT_TYPE
+    ) {
       artifacts.set(event.payload.manifest.hash, event.payload.manifest);
       blobReferences.add(event.payload.manifest.hash);
     } else if (event.type === "gate.result_recorded") {

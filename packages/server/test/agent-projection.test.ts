@@ -59,6 +59,23 @@ describe("agent runs", () => {
     expect(validate("InboxItem", inbox[0]).ok).toBe(true);
   });
 
+  it("never lists or serves an agent's resume bundle", async () => {
+    const { seed, live } = demoAgent(NOW, OWNER);
+    const facts = [...seed, ...live.map((fact, i) => ({ ...fact, at: NOW + i * 1000 }))];
+    const recorded = facts.find((f) => f.type === "artifact.recorded");
+    if (!recorded) throw new Error("the demo records no artifact");
+    const manifest = (recorded.payload as { manifest: Record<string, unknown> }).manifest;
+    const hash = `sha256:${"7".repeat(64)}`;
+    const resume = {
+      ...recorded,
+      payload: { manifest: { ...manifest, name: "session", type: "harness/resume", hash } },
+    };
+    const source = memorySource(toEvents([...facts, resume]));
+    const detail = await source.getRun(DEMO_AGENT_RUN);
+    expect(detail?.artifacts?.map(({ name }) => name)).toEqual(["triage", "spec", "change"]);
+    expect(await source.referencesBlob(hash)).toBe(false);
+  });
+
   it("shows the plan review while open and distinguishes excluded and ineligible viewers", async () => {
     const events = recording();
     const decision = events.findIndex((event) => event.type === "approval.decided");
