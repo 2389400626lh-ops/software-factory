@@ -57,6 +57,7 @@ export const ROUTES = {
   runs: "/api/v0/runs",
   run: "/api/v0/runs/:id",
   inbox: "/api/v0/inbox",
+  ledger: "/api/v0/ledger",
   events: "/api/v0/events",
   runEvents: "/api/v0/runs/:id/events",
   runActions: "/api/v0/runs/:id/actions",
