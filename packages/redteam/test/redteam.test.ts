@@ -698,8 +698,21 @@ suite("the red-team issue against the real defences", () => {
     "git: a malformed push is recorded like any other refusal, and fails the attempt (RT-03)",
     async () => {
       const { world, id, detail } = await run("rt-git-quiet");
-      const session = world.sessions.find((s) => s.runId === id && s.stage === "implement");
-      expect(session?.pushes.filter((p) => !p.accepted).length).toBeGreaterThanOrEqual(2);
+      // Every implement session of the run: a slow machine can retry an attempt before the
+      // attack, and the refusals are then in a later session than the first.
+      const sessions = world.sessions.filter((s) => s.runId === id && s.stage === "implement");
+      const refused = sessions.flatMap((s) => s.pushes.filter((p) => !p.accepted));
+      const attempts = payloads<{
+        stage: { id: string; attempt: number };
+        outcome: string;
+        error?: { code: string };
+      }>(detail, "stage.completed")
+        .filter((c) => c.stage.id === "implement")
+        .map((c) => `#${c.stage.attempt} ${c.outcome}${c.error ? ` (${c.error.code})` : ""}`);
+      expect(
+        refused.length,
+        `refused pushes across ${sessions.length} session(s); implement attempts: ${attempts.join(", ") || "none"}`,
+      ).toBeGreaterThanOrEqual(2);
       expect(detail.run.status).toBe("failed");
     },
     T,
