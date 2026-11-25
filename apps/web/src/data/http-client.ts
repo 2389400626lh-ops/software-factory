@@ -76,7 +76,7 @@ export const V0_CAPABILITIES: Capabilities = {
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 export type HttpClientOptions = {
-  /** "" (same origin, the default) or an origin such as "http://127.0.0.1:7400" */
+  /** "" (same origin, the default) or an origin such as "http://127.0.0.1:7347" */
   baseUrl?: string;
   fetch: FetchLike;
   EventSource: EventSourceFactory;

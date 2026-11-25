@@ -25,7 +25,7 @@ Which data the app shows:
 | How it's opened | Data |
 |---|---|
 | Served by `factory up` | Same-origin API v0 |
-| `bun run --cwd apps/web dev` with `factory up` running | API v0 through the dev proxy: `/api` goes to `127.0.0.1:$FACTORY_PORT` (default 7400; or set `FACTORY_API` to an origin). The proxy rewrites Host, and Origin only for requests from the dev page itself, so the server's DNS-rebinding and CSRF checks still hold |
+| `bun run --cwd apps/web dev` with `factory up` running | API v0 through the dev proxy: `/api` goes to `127.0.0.1:$FACTORY_PORT` (default 7347, the `factory up` default; or set `FACTORY_API` to an origin). The proxy rewrites Host, and Origin only for requests from the dev page itself, so the server's DNS-rebinding and CSRF checks still hold |
 | Nothing answers `/api/v0/health` within 1.5 s | Demo fixtures, with a **demo data** badge in the nav (hover it for the reason) |
 | `?data=fixtures` in the URL | Demo fixtures, always |
 

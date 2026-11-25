@@ -4,12 +4,12 @@ import { defineConfig } from "vite";
 
 /**
  * `bun run --cwd apps/web dev` proxies /api to a running `factory up` on 127.0.0.1, so the dev
- * server shows real data. Set FACTORY_PORT to the port `factory up` printed (default 7400), or
+ * server shows real data. Set FACTORY_PORT to the port `factory up` printed (default 7347), or
  * FACTORY_API to a full origin. With nothing listening, the app falls back to demo data.
  */
 const DEV_PORT = 5173;
 const apiTarget =
-  process.env.FACTORY_API ?? `http://127.0.0.1:${process.env.FACTORY_PORT ?? "7400"}`;
+  process.env.FACTORY_API ?? `http://127.0.0.1:${process.env.FACTORY_PORT ?? "7347"}`;
 const devOrigins = new Set([`http://127.0.0.1:${DEV_PORT}`, `http://localhost:${DEV_PORT}`]);
 
 export default defineConfig({

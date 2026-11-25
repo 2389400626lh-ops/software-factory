@@ -474,6 +474,9 @@ export const NARRATED_EVENT_TYPES = [
   "loop.iteration_started",
   "loop.completed",
   "blackboard.note_appended",
+  "change.resolved",
+  "change.reverted",
+  "ledger.entry_imported",
 ] as const satisfies readonly EventType[];
 
 /** Fails the typecheck if the catalog gains a type the list above lacks. */
@@ -667,6 +670,24 @@ export function narrate(e: FactoryEvent): Narrative {
       };
     case "blackboard.note_appended":
       return { kind: "agent", text: `Note from ${e.payload.branch}`, detail: e.payload.text };
+    case "change.resolved":
+      return {
+        kind: "system",
+        text: `Pull request ${e.payload.resolution} at ${e.payload.headSha.slice(0, 7)}${e.payload.by ? ` by ${e.payload.by.displayName ?? e.payload.by.id}` : ""}`,
+        detail: `Seen via ${e.payload.observedVia}`,
+      };
+    case "change.reverted":
+      return {
+        kind: "system",
+        text: `Change reverted${e.payload.revertSha ? ` in ${e.payload.revertSha.slice(0, 7)}` : ""}`,
+        detail: `Detected by ${e.payload.detectedBy.replace("_", " ")}${e.payload.reason ? `: ${e.payload.reason}` : ""}`,
+      };
+    case "ledger.entry_imported":
+      return {
+        kind: "system",
+        text: "Ledger entry imported",
+        ...(e.payload.file ? { detail: `From ${e.payload.file}` } : {}),
+      };
   }
 }
 

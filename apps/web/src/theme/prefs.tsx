@@ -55,8 +55,10 @@ const PrefsContext = createContext<Prefs | null>(null);
 
 export function PrefsProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<Theme>(initialTheme);
+  // §5.10: the Inbox and the board are team-wide, with "mine" as a filter. Team is the default,
+  // so a solo user verifying other agents' pull requests sees them without changing anything.
   const [scope, setScopeState] = useState<Scope>(() =>
-    read("sf.scope") === "team" ? "team" : "mine",
+    read("sf.scope") === "mine" ? "mine" : "team",
   );
   useEffect(() => applyTheme(theme), [theme]);
   const setTheme = useCallback((t: Theme) => {
