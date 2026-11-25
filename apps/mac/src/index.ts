@@ -1,0 +1,25 @@
+// The Mac app's logic, kept free of the shell's APIs so it runs and is tested on Bun and Node.
+// The Electrobun main process (../shell/src/bun/index.ts) wires it to the window, the menu bar
+// and notifications.
+export { type DeepLink, parseDeepLink, runLink, URL_SCHEME } from "./deep-link.ts";
+export {
+  type InboxUpdate,
+  type InboxWatch,
+  inboxTracker,
+  type WatchOptions,
+  type WatchState,
+  watchInbox,
+} from "./inbox.ts";
+export { type LogFile, logFile } from "./log-file.ts";
+export { engineLine, menuTitle, type Notice, noticeFor, notificationFor } from "./present.ts";
+export { type SseMessage, sseParser } from "./sse.ts";
+export {
+  type ChildLike,
+  type EngineState,
+  type EngineStatus,
+  type EngineSupervisor,
+  nodeSpawn,
+  type Spawn,
+  type SupervisorOptions,
+  superviseEngine,
+} from "./supervisor.ts";

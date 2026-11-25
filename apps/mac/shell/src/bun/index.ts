@@ -1,0 +1,468 @@
+/**
+ * The Mac app's main process (Electrobun 2.0.7, Bun). Thin on purpose: the logic lives in
+ * apps/mac/src and is tested there; this file wires it to the window, the menu bar, notifications
+ * and deep links.
+ *
+ * - Starts `factory up` on a free 127.0.0.1 port and supervises it (../../../src/supervisor.ts).
+ * - Shows the web UI that engine serves in one window.
+ * - Keeps a "Needs you" count in the menu bar from GET inbox + the event stream.
+ * - Posts a notification for each new item; clicking it opens that run.
+ * - Opens `agentrail://runs/<id>` links.
+ * - Demo data (`factory up --demo`): the menu's "Use demo data" (saved in settings.json), or
+ *   AGENTRAIL_DEMO=1 in the environment (`bun run dev -- --demo` sets it). Electrobun's launcher
+ *   doesn't pass command-line arguments to this process, so there is no `--demo` flag.
+ */
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type { InboxItem } from "@agentrail/contracts";
+import Electrobun, { ApplicationMenu, BrowserWindow, PATHS, Tray, Utils } from "electrobun/main";
+import {
+  type EngineStatus,
+  engineLine,
+  type InboxWatch,
+  logFile,
+  menuTitle,
+  type Notice,
+  noticeFor,
+  notificationFor,
+  parseDeepLink,
+  superviseEngine,
+  URL_SCHEME,
+  watchInbox,
+} from "../../../src/index.ts";
+import { clearDeliveredNotifications, installNotificationClick } from "./notification-click.ts";
+
+// Identity from the build (electrobun.config.ts): a dev build is co.agentrail.factory.dev with
+// the agentrail-dev:// scheme, so it never shares state or links with an installed copy.
+const version = (() => {
+  try {
+    return JSON.parse(readFileSync(join(PATHS.RESOURCES_FOLDER, "version.json"), "utf8")) as {
+      identifier?: string;
+      channel?: string;
+    };
+  } catch {
+    return {};
+  }
+})();
+const DEV = version.channel === "dev";
+const APP_ID = version.identifier ?? "co.agentrail.factory";
+const APP_NAME = DEV ? "Agentrail Factory (dev)" : "Agentrail Factory";
+const SCHEME = DEV ? `${URL_SCHEME}-dev` : URL_SCHEME;
+const support = join(homedir(), "Library", "Application Support", APP_ID);
+mkdirSync(support, { recursive: true, mode: 0o700 });
+const log = logFile(join(homedir(), "Library", "Logs", APP_NAME, "factory-up.log"));
+log.write(`[app] ${APP_NAME} starting (pid ${process.pid})`);
+
+// ---- settings ---------------------------------------------------------------------------
+
+const settingsPath = join(support, "settings.json");
+type Settings = { demo?: boolean };
+function readSettings(): Settings {
+  try {
+    return JSON.parse(readFileSync(settingsPath, "utf8")) as Settings;
+  } catch {
+    return {};
+  }
+}
+const settings = readSettings();
+let demo = process.env.AGENTRAIL_DEMO === "1" || settings.demo === true;
+
+// ---- the engine -------------------------------------------------------------------------
+
+/** The engine and web app: bundled in a built app, the checkout's in a dev build. */
+function locateEngine(): { command: string[]; webDir?: string; source: string } {
+  const override = process.env.AGENTRAIL_FACTORY_CMD;
+  if (override) {
+    return {
+      command: JSON.parse(override) as string[],
+      source: "AGENTRAIL_FACTORY_CMD",
+      ...(process.env.AGENTRAIL_WEB_DIR ? { webDir: process.env.AGENTRAIL_WEB_DIR } : {}),
+    };
+  }
+  const bundled = join(PATHS.RESOURCES_FOLDER, "app", "engine", "factory");
+  if (existsSync(bundled)) {
+    const web = join(PATHS.RESOURCES_FOLDER, "app", "web");
+    return { command: [bundled], source: "bundled", ...(existsSync(web) ? { webDir: web } : {}) };
+  }
+  // A dev build sits in apps/mac/shell/build/…: find the checkout above it and run the CLI's
+  // TypeScript with the Bun this app ships.
+  let dir = PATHS.RESOURCES_FOLDER;
+  while (dir !== dirname(dir)) {
+    const bin = join(dir, "packages", "cli", "src", "bin.ts");
+    if (existsSync(bin)) {
+      const web = join(dir, "apps", "web", "dist");
+      return {
+        command: [process.execPath, bin],
+        source: `checkout ${dir}`,
+        ...(existsSync(web) ? { webDir: web } : {}),
+      };
+    }
+    dir = dirname(dir);
+  }
+  return { command: ["factory"], source: "PATH" };
+}
+
+const engine = locateEngine();
+log.write(`[app] engine: ${engine.command.join(" ")} (${engine.source})`);
+
+/** A `factory up` left behind by a crashed app holds the store's lock: stop it first. */
+const pidFile = join(support, "engine.pid");
+function stopLeftover() {
+  try {
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    if (!pid) return;
+    const command = execFileSync("ps", ["-o", "command=", "-p", String(pid)], {
+      encoding: "utf8",
+    }).trim();
+    if (command.includes(" up --port ")) {
+      log.write(`[app] stopping a leftover engine (pid ${pid})`);
+      process.kill(pid, "SIGTERM");
+    }
+  } catch {
+    // No such process: nothing to do.
+  }
+  rmSync(pidFile, { force: true });
+}
+stopLeftover();
+
+function engineArgs() {
+  const args = demo ? ["--demo"] : ["--state-dir", join(support, "state")];
+  if (engine.webDir) args.push("--web-dir", engine.webDir);
+  return args;
+}
+
+let status: EngineStatus = { state: "idle", restarts: 0 };
+let supervisor = makeSupervisor();
+function makeSupervisor() {
+  const { AGENTRAIL_DEMO: _demo, ...env } = process.env;
+  return superviseEngine({
+    command: engine.command,
+    args: engineArgs(),
+    env,
+    cwd: support,
+    log: (line) => log.write(line),
+    onStatus: onEngineStatus,
+  });
+}
+
+// ---- inbox and menu bar -----------------------------------------------------------------
+
+let count: number | undefined;
+let mine: InboxItem[] = [];
+let watch: InboxWatch | undefined;
+let watchedUrl: string | undefined;
+
+const tray = new Tray({ title: "◆ …" });
+
+function onEngineStatus(next: EngineStatus) {
+  status = next;
+  if (next.state === "running" && next.url) {
+    if (next.pid) writeFileSync(pidFile, String(next.pid));
+    if (next.url !== watchedUrl) {
+      watch?.stop();
+      watchedUrl = next.url;
+      watch = watchInbox({
+        baseUrl: next.url,
+        onUpdate: (u) => {
+          count = u.count;
+          mine = u.mine;
+          const notice = noticeFor(u.added);
+          if (notice) post(notice);
+          greetDemo(u.mine);
+          refreshTray();
+        },
+        onState: (s, detail) => log.write(`[inbox] ${s}${detail ? `: ${detail}` : ""}`),
+      });
+    }
+    showEngine(next.url);
+  } else if (next.state !== "running") {
+    if (next.state === "stopped" || next.state === "restarting") rmSync(pidFile, { force: true });
+    count = undefined;
+  }
+  refreshTray();
+}
+
+/** What the app shows, for scripts and support: ~/Library/Application Support/<id>/status.json. */
+const statusPath = join(support, "status.json");
+let lastNotification: { title: string; subtitle: string; path: string; at: string } | undefined;
+let lastOpened: string | undefined;
+function writeStatus(title: string) {
+  try {
+    writeFileSync(
+      statusPath,
+      `${JSON.stringify(
+        {
+          pid: process.pid,
+          demo,
+          engine: status,
+          menuBarTitle: title,
+          needsYou: count ?? null,
+          items: mine.map((i) => ({ id: i.id, kind: i.kind, runId: i.run.id, title: i.title })),
+          window: win ? { url: shownUrl ?? null, path: pendingPath } : null,
+          lastNotification: lastNotification ?? null,
+          lastOpened: lastOpened ?? null,
+          notificationClicks: clickable,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  } catch {}
+}
+
+function refreshTray() {
+  const title = menuTitle(status, count);
+  tray.setTitle(title);
+  writeStatus(title);
+  const items = mine.slice(0, 6).map((item) => {
+    const n = notificationFor(item);
+    return {
+      type: "normal" as const,
+      label: `${n.title}: ${item.title}`,
+      action: "open-run",
+      data: { runId: item.run.id },
+    };
+  });
+  tray.setMenu([
+    {
+      type: "normal",
+      label:
+        count === undefined
+          ? "Needs you: not connected"
+          : count === 0
+            ? "Nothing needs you"
+            : `${count} ${count === 1 ? "item needs" : "items need"} you`,
+      enabled: false,
+    },
+    ...items,
+    { type: "divider" },
+    { type: "normal", label: "Open Factory", action: "open" },
+    { type: "normal", label: engineLine(status), enabled: false },
+    { type: "normal", label: "Use demo data", action: "toggle-demo", checked: demo },
+    { type: "normal", label: "Restart engine", action: "restart" },
+    { type: "normal", label: "Show engine log", action: "logs" },
+    ...(mine.length > 0
+      ? [{ type: "normal" as const, label: "Send a test notification", action: "test-notify" }]
+      : []),
+    { type: "divider" },
+    { type: "normal", label: `Quit ${APP_NAME}`, action: "quit" },
+  ]);
+}
+
+tray.on("tray-clicked", (event: unknown) => {
+  const { action, data } = ((event as { data?: { action?: string; data?: unknown } }).data ??
+    {}) as { action?: string; data?: { runId?: string } };
+  switch (action) {
+    case "open":
+      openPath("/");
+      break;
+    case "open-run":
+      if (data?.runId) openPath(`/runs/${data.runId}`);
+      break;
+    case "toggle-demo":
+      demo = !demo;
+      demoGreeted = false;
+      writeFileSync(settingsPath, JSON.stringify({ ...readSettings(), demo }));
+      void switchEngine();
+      break;
+    case "restart":
+      void supervisor.restart();
+      break;
+    case "logs":
+      Utils.openPath(log.path);
+      break;
+    case "test-notify":
+      if (mine[0]) post(noticeFor([mine[0]]) as Notice);
+      break;
+    case "quit":
+      quit();
+      break;
+  }
+});
+
+async function switchEngine() {
+  watch?.stop();
+  watch = undefined;
+  watchedUrl = undefined;
+  mine = [];
+  count = undefined;
+  await supervisor.stop();
+  supervisor = makeSupervisor();
+  supervisor.start();
+}
+
+// ---- notifications ----------------------------------------------------------------------
+
+// One notification at a time: a click can't say which notification it was (notification-click.ts),
+// so it opens what the latest one is about.
+let clickTarget: string | undefined;
+const clickable = installNotificationClick(() => {
+  log.write(`[app] notification clicked → ${clickTarget ?? "/"}`);
+  openPath(clickTarget ?? "/");
+});
+log.write(`[app] notification clicks ${clickable ? "handled" : "not handled"}`);
+
+function post(n: Notice) {
+  clearDeliveredNotifications();
+  clickTarget = n.path;
+  Utils.showNotification({
+    title: n.title,
+    body: n.body,
+    ...(n.subtitle ? { subtitle: n.subtitle } : {}),
+  });
+  lastNotification = {
+    title: n.title,
+    subtitle: n.subtitle,
+    path: n.path,
+    at: new Date().toISOString(),
+  };
+  log.write(
+    `[app] notification: ${n.title}${n.subtitle ? `: ${n.subtitle}` : ""} (opens ${n.path})`,
+  );
+}
+
+/**
+ * Demo data never adds an inbox item while it plays, so demo mode says once what is waiting;
+ * a click opens the oldest item's run.
+ */
+let demoGreeted = false;
+function greetDemo(items: InboxItem[]) {
+  if (!demo || demoGreeted || items.length === 0) return;
+  demoGreeted = true;
+  const first = items[0] as InboxItem;
+  post({
+    title: `${items.length} ${items.length === 1 ? "item needs" : "items need"} you`,
+    subtitle: "Demo data",
+    body: first.title,
+    path: `/runs/${first.run.id}`,
+  });
+}
+
+// ---- the window -------------------------------------------------------------------------
+
+let win: BrowserWindow | undefined;
+let pendingPath = "/";
+let shownUrl: string | undefined;
+
+const LOADING = `<!doctype html><meta charset="utf-8"><title>${APP_NAME}</title>
+<style>:root{color-scheme:light dark}body{font:15px -apple-system,system-ui;display:grid;
+place-items:center;height:100vh;margin:0;color:#666}</style>
+<body><p>Starting the factory…</p></body>`;
+
+function ensureWindow(): BrowserWindow {
+  if (win) return win;
+  const w = new BrowserWindow({
+    title: APP_NAME,
+    frame: { width: 1280, height: 840 },
+    url: null,
+    html: LOADING,
+    // The web UI talks to the engine over HTTP only: no RPC bridge into this process.
+    sandbox: true,
+  });
+  w.on("close", () => {
+    if (win === w) {
+      win = undefined;
+      shownUrl = undefined;
+    }
+  });
+  // Links out of the factory (GitHub PRs, docs) open in the browser, not in this window.
+  // Electrobun emits "new-window-open" per webview but leaves it out of `on`'s type.
+  const onWebview = w.webview.on.bind(w.webview) as (n: string, h: (e: unknown) => void) => void;
+  onWebview("new-window-open", (event: unknown) => {
+    const detail = (event as { data?: { detail?: unknown } }).data?.detail;
+    const url = typeof detail === "string" ? detail : (detail as { url?: string })?.url;
+    if (url && /^https?:\/\//.test(url) && !(status.url && url.startsWith(status.url)))
+      Utils.openExternal(url);
+  });
+  win = w;
+  return w;
+}
+
+/** Points the window at the engine (on its first start, or a new port after a restart). */
+function showEngine(url: string) {
+  const w = ensureWindow();
+  if (shownUrl === url) return;
+  shownUrl = url;
+  w.webview.setNavigationRules(["^*", `${url}/*`, "about:*"]);
+  w.webview.loadURL(`${url}${pendingPath}`);
+}
+
+function openPath(path: string) {
+  pendingPath = path;
+  lastOpened = path;
+  const w = ensureWindow();
+  if (status.state === "running" && status.url) {
+    if (shownUrl !== status.url) showEngine(status.url);
+    else w.webview.loadURL(`${status.url}${path}`);
+  }
+  w.show();
+  w.focus();
+}
+
+// ---- deep links, app menu, quit ---------------------------------------------------------
+
+Electrobun.events.on("open-url", (event: { data: { url: string } }) => {
+  const link = parseDeepLink(event.data.url, SCHEME);
+  log.write(`[app] open-url ${event.data.url} → ${link?.path ?? "ignored"}`);
+  if (link) openPath(link.path);
+});
+
+Electrobun.events.on("reopen", () => openPath(pendingPath));
+
+ApplicationMenu.setApplicationMenu([
+  {
+    submenu: [
+      { label: `About ${APP_NAME}`, role: "about" },
+      { type: "divider" },
+      { label: "Hide", role: "hide" },
+      { label: "Hide Others", role: "hideOthers" },
+      { type: "divider" },
+      { label: `Quit ${APP_NAME}`, role: "quit" },
+    ],
+  },
+  {
+    label: "Edit",
+    submenu: [
+      { role: "undo" },
+      { role: "redo" },
+      { type: "divider" },
+      { role: "cut" },
+      { role: "copy" },
+      { role: "paste" },
+      { role: "selectAll" },
+    ],
+  },
+  {
+    label: "Window",
+    submenu: [{ role: "minimize" }, { role: "zoom" }, { role: "close" }],
+  },
+] as Parameters<typeof ApplicationMenu.setApplicationMenu>[0]);
+
+let engineStopped = false;
+Electrobun.events.on("before-quit", (event: { response?: { allow: boolean } }) => {
+  if (engineStopped) return;
+  event.response = { allow: false };
+  quit();
+});
+
+let quitting = false;
+function quit() {
+  if (quitting) return;
+  quitting = true;
+  watch?.stop();
+  log.write("[app] quitting: stopping the engine");
+  supervisor.stop().finally(() => {
+    engineStopped = true;
+    rmSync(pidFile, { force: true });
+    log.write("[app] engine stopped; bye");
+    Utils.quit();
+  });
+}
+
+// ---- go ---------------------------------------------------------------------------------
+
+ensureWindow();
+refreshTray();
+supervisor.start();

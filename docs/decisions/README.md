@@ -13,3 +13,4 @@ One ADR per open technical question. Copy [0000-template.md](0000-template.md).
 | 0007 | Runtime: Bun compile and Node 24 | P0-09 | accepted: go with conditions |
 | 0008 | CEL implementation | P0-10 | accepted: go with conditions |
 | 0009 | Schema versioning and compatibility | P0-01 | accepted: go (freeze at end of Phase 0) |
+| 0010 | Mac app shell: Electrobun | P1-16 | proposed: go with conditions |
