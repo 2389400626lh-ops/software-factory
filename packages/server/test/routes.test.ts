@@ -101,12 +101,18 @@ describe("GET routes", () => {
     }
   });
 
-  it("inbox: gate asks only", async () => {
+  it("inbox: gate asks and agent approvals", async () => {
     const { request } = demoApp();
     const res = await request(API_ROUTES.inbox);
     expect(res.status).toBe(200);
     const items = await json<InboxResponse>(res);
-    expect(items.map((i) => i.kind).sort()).toEqual(["blocked", "blocked", "inconclusive"]);
+    expect(items.map((i) => i.kind).sort()).toEqual([
+      "approval",
+      "approval",
+      "blocked",
+      "blocked",
+      "inconclusive",
+    ]);
     expect(items.every((i) => i.mine)).toBe(true);
   });
 

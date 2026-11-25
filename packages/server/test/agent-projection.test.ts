@@ -31,6 +31,8 @@ describe("agent runs", () => {
       ["verify", "done"],
       ["open_pr", "done"],
       ["review", "waiting"],
+      ["mark_ready", "pending"],
+      ["merge", "pending"],
     ]);
     expect(detail?.artifacts?.map(({ name }) => name)).toEqual(["triage", "spec", "change"]);
     expect(detail?.artifacts?.at(-1)).toMatchObject({
@@ -147,7 +149,12 @@ describe("agent runs", () => {
     const outsider = { kind: "user" as const, id: "outsider" };
     const viewer = async (principal: typeof outsider | typeof excluded) =>
       (await source.getRun(DEMO_AGENT_RUN, principal))?.approvals?.[0]?.viewer;
-    expect(await viewer(excluded)).toEqual({ canDecide: false, refusal: "separation_of_duties" });
+    // The requester is excluded from deciding, but may withdraw their own request.
+    expect(await viewer(excluded)).toEqual({
+      canDecide: false,
+      refusal: "separation_of_duties",
+      canWithdraw: true,
+    });
     expect(await viewer(outsider)).toEqual({ canDecide: false, refusal: "not_eligible" });
     expect((await source.inbox(outsider))[0]?.mine).toBe(false);
   });

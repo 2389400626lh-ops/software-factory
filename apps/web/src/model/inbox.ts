@@ -121,6 +121,7 @@ export function filterScope(
   if (scope === "team") return [...items];
   return items.filter(
     (i) =>
+      i.mine ||
       i.assigneeIds.includes(userId) ||
       (i.section === "questions" && ownerId !== undefined && userId === ownerId),
   );

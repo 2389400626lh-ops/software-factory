@@ -44,7 +44,7 @@ describe("the demo shows agent runs next to the older demo runs", () => {
         .filter((r) => r.id.startsWith("r_a"))
         .map((r) => r.id)
         .sort(),
-    ).toEqual(Array.from({ length: 15 }, (_, i) => `r_a${String(i + 1).padStart(2, "0")}`));
+    ).toEqual(Array.from({ length: 17 }, (_, i) => `r_a${String(i + 1).padStart(2, "0")}`));
     expect(runs.some((r) => r.id === "r_perf")).toBe(true);
     const inbox = await client.listInbox();
     expect(
@@ -56,6 +56,8 @@ describe("the demo shows agent runs next to the older demo runs", () => {
       "blocked:r_a07",
       "blocked:r_a14",
       "questions:r_a15",
+      "approvals:r_a16",
+      "approvals:r_a17",
     ]);
   });
 });

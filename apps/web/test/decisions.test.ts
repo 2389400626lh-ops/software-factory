@@ -206,6 +206,18 @@ describe("what a decision must carry", () => {
     });
   });
 
+  it("validates and sends an approval reason only after ten trimmed characters", () => {
+    const short = { decision: "approve" as const, comment: " too short " };
+    const rules = { reason: true };
+    expect(validateDecision(short, rules)).toMatchObject({ enabled: false });
+    const draft = { ...short, comment: "  Gates pass  " };
+    expect(validateDecision(draft, rules)).toEqual({ enabled: true });
+    expect(decisionInput("r_a16", approval(), draft)).toMatchObject({
+      decision: "approve",
+      reason: "Gates pass",
+    });
+  });
+
   it("line comments go with a request for changes; they don't replace its comment", () => {
     const comments = [lineComment(13, "4. Stop after 6 attempts.", "Why six?")];
     expect(validateDecision({ decision: "request_changes", comment: "", comments })).toEqual({

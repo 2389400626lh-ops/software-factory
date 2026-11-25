@@ -26,6 +26,7 @@ import {
   type DecisionDraft,
   decisionInput,
   feedbackOn,
+  mayWithdraw,
   planHistory,
   planVersions,
   putComment,
@@ -136,7 +137,9 @@ export function PlanReviewScreen() {
       draft.decision === "approve"
         ? "Plan approved"
         : draft.decision === "reject"
-          ? "Plan rejected"
+          ? approval.viewer.canWithdraw
+            ? "Request withdrawn"
+            : "Plan rejected"
           : "Sent back to the agent",
       {
         description:
@@ -239,7 +242,10 @@ export function PlanReviewScreen() {
       {approval && waiting ? (
         <Section title="Your decision">
           <DecisionControls
+            key={approval.approvalId}
             availability={availability}
+            rules={approval.rules}
+            canWithdraw={mayWithdraw(approval, client.capabilities)}
             subject={`this plan (version ${version})`}
             bindsTo={approval.bindsTo}
             comments={comments}

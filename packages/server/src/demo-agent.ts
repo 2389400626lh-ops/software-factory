@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Actor, ArtifactManifest, FactoryEvent, Principal } from "@agentrail/contracts";
 import type { CatalogFact } from "./core-source.ts";
+import { DEMO_CONFIG_BLOB, DEMO_CONFIG_DIGEST } from "./demo-config.ts";
 
 export const DEMO_AGENT_RUN = "r_demoagent";
 const MINUTE = 60_000;
@@ -15,12 +16,15 @@ export function demoAgent(
   const runId = DEMO_AGENT_RUN;
   const workItemId = "w_demoagent";
   const repo = "example/webhooks";
-  const configDigest = textHash("Demo issue-to-PR configuration");
+  // The pinned configuration: its approval policies give each approval's rules.
+  const configDigest = DEMO_CONFIG_DIGEST;
   const requester: Principal = { kind: "user", id: "demoauthor", displayName: "Demo requester" };
   const system: Actor = { kind: "system", component: "coordinator" };
   const seed: CatalogFact[] = [];
   const live: Omit<CatalogFact, "at">[] = [];
-  const blobs = new Map<string, { content: Uint8Array; mediaType: string }>();
+  const blobs = new Map<string, { content: Uint8Array; mediaType: string }>([
+    [DEMO_CONFIG_DIGEST, DEMO_CONFIG_BLOB],
+  ]);
   const created = now - 4 * 60 * MINUTE;
   const deadline = new Date(now + 24 * 60 * MINUTE).toISOString();
   const template = { name: "dev.issue-to-pr", version: 1, digest: configDigest };

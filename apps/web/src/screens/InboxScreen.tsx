@@ -33,6 +33,7 @@ import {
   rowAnswer,
   rowDecision,
   rowDecisionInput,
+  webChannelRestriction,
 } from "@/model/decisions";
 import {
   filterScope,
@@ -64,6 +65,16 @@ function keysBelongElsewhere(e: KeyboardEvent): boolean {
   )
     return true;
   return document.querySelector("dialog[open]") !== null;
+}
+
+function reviewInRun(item: InboxItem) {
+  return (
+    Boolean(
+      item.approval?.plan ||
+        item.approval?.friction?.reason ||
+        item.approval?.friction?.viewArtifact,
+    ) || !frictionFor(item.risk).oneClick
+  );
 }
 
 export function InboxScreen() {
@@ -149,7 +160,7 @@ export function InboxScreen() {
           return;
         }
         // A plan is read before it is approved, and anything above low risk is decided in the run
-        if (item.approval.plan || !frictionFor(item.risk).oneClick) {
+        if (reviewInRun(item)) {
           open(item);
           return;
         }
@@ -278,6 +289,12 @@ export function InboxScreen() {
         rowProblems: {},
       };
     }
+    if (
+      selectedItems.some(
+        (i) => i.approval && (reviewInRun(i) || !rowDecision(i, "approve", caps).enabled),
+      )
+    )
+      return { ok: false as const, reasons: ["Open each approval to decide"], rowProblems: {} };
     return checkBulkApprove(rows, me);
   }, [selectedItems, runs.data, me, caps]);
 
@@ -362,7 +379,10 @@ export function InboxScreen() {
                   onApprove={() => approve(item)}
                   onOpen={() => open(item)}
                   onAction={() => runAction(item)}
-                  onSendBack={(kind) => setPrompt({ kind, item })}
+                  onSendBack={(kind) => {
+                    if (item.approval?.friction?.reason) open(item);
+                    else setPrompt({ kind, item });
+                  }}
                   decisions={
                     item.approval
                       ? {
@@ -541,8 +561,17 @@ function InboxRow({
   ref,
 }: RowProps) {
   // On an agent run's row the server says whether the viewer may decide (and why not)
-  const mine = decisions ? decisions.approve.enabled : item.assigneeIds.includes(me.id);
-  const cant = decisions && !decisions.approve.enabled ? decisions.approve.reason : undefined;
+  const hasAction = (id: "approve" | "request_changes" | "reject") =>
+    item.actions?.some((a) => a.id === id) ?? false;
+  const available = (["approve", "request_changes", "reject"] as const)
+    .filter(hasAction)
+    .map((id) => decisions?.[id]);
+  const mine = decisions
+    ? item.mine || available.some((a) => a?.enabled)
+    : item.assigneeIds.includes(me.id);
+  const channel = webChannelRestriction(item.approval?.friction?.channels);
+  const refused = available.find((a) => a?.enabled === false);
+  const cant = channel ?? (!mine && refused?.enabled === false ? refused.reason : undefined);
   const icon =
     item.section === "blocked" && item.blocked
       ? { glyph: BLOCKED[item.blocked.reason].glyph, s: "blocked" as const }
@@ -552,7 +581,7 @@ function InboxRow({
   const others = item.assigneeIds
     .filter((id) => id !== me.id)
     .map((id) => people.get(id)?.handle ?? id);
-  const oneClick = frictionFor(item.risk).oneClick;
+  const oneClick = !reviewInRun(item);
   return (
     <li
       ref={ref}
@@ -656,41 +685,35 @@ function InboxRow({
         </div>
       </div>
       <div className="sf-row__actions">
-        {item.section === "approvals" && (
+        {item.section === "approvals" && !channel && (!decisions || hasAction("approve")) && (
           <Button
             size="sm"
             variant={oneClick && mine && canAct ? "primary" : "secondary"}
             onClick={onApprove}
-            disabled={!mine || !canAct}
+            disabled={(decisions ? !decisions.approve.enabled : !mine) || !canAct}
             title={canAct ? undefined : NOT_AVAILABLE}
           >
             {item.approval?.plan ? "Review plan" : oneClick ? "Approve" : "Decide"} <Kbd>A</Kbd>
           </Button>
         )}
-        {item.section === "approvals" && decisions && (
-          <>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => onSendBack("request_changes")}
-              disabled={!decisions.request_changes.enabled}
-              title={
-                decisions.request_changes.enabled ? undefined : decisions.request_changes.reason
-              }
-            >
-              Request changes
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => onSendBack("reject")}
-              disabled={!decisions.reject.enabled}
-              title={decisions.reject.enabled ? undefined : decisions.reject.reason}
-            >
-              Reject
-            </Button>
-          </>
-        )}
+        {item.section === "approvals" &&
+          decisions &&
+          !channel &&
+          (["request_changes", "reject"] as const).filter(hasAction).map((id) => {
+            const decision = decisions[id];
+            return (
+              <Button
+                key={id}
+                size="sm"
+                variant={id === "reject" ? "ghost" : "secondary"}
+                onClick={() => onSendBack(id)}
+                disabled={!decision.enabled}
+                title={decision.enabled ? undefined : decision.reason}
+              >
+                {id === "reject" ? "Reject" : "Request changes"}
+              </Button>
+            );
+          })}
         {item.section === "stale" && (
           <Button size="sm" variant="secondary" onClick={onAction}>
             Review interdiff
@@ -718,7 +741,11 @@ function InboxRow({
           </Button>
         )}
         <Button size="sm" variant="ghost" onClick={onOpen}>
-          Open <Kbd>O</Kbd>
+          {item.approval &&
+          item.actions?.find((action) => action.id === "open")?.label === "Withdraw request"
+            ? "Withdraw request"
+            : "Open"}{" "}
+          <Kbd>O</Kbd>
         </Button>
       </div>
     </li>

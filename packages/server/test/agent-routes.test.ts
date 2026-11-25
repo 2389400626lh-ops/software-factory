@@ -194,7 +194,8 @@ it("serves only referenced blobs and neutralizes active media", async () => {
   const referenced = detail?.evidence[0]?.approving[0]?.hash ?? "";
   const path = (value: string) => API_ROUTES.blob.replace(":hash", value);
   expect((await request(path(hash))).status).toBe(404);
-  expect(get).not.toHaveBeenCalled();
+  // The app reads pinned configurations for approval rules, never an unreferenced blob.
+  expect(get).not.toHaveBeenCalledWith(hash);
   const res = await request(path(referenced));
   expect(res.status).toBe(200);
   expect(res.headers.get("content-type")).toMatch(/^text\/plain/);
