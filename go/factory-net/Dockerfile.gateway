@@ -1,0 +1,13 @@
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+WORKDIR /src
+COPY go.mod .
+COPY internal/gateway internal/gateway
+COPY cmd/egress-image cmd/egress-image
+RUN CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o /factory-net ./cmd/egress-image && mkdir /sockets
+
+FROM scratch
+COPY --from=build /factory-net /factory-net
+COPY --from=build --chown=65532:65532 /sockets /run/factory-egress
+USER 65532:65532
+ENTRYPOINT ["/factory-net"]
+CMD ["gateway"]

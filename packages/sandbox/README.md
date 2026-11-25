@@ -7,7 +7,7 @@
 | `@agentrail/sandbox` | Provider, sandbox, process, and capability types |
 | `@agentrail/sandbox/testkit` | Shared conformance suite |
 | `@agentrail/sandbox/local` | Host subprocesses in a temporary directory, with **no isolation**. Trusted local development only |
-| `@agentrail/sandbox/docker` | A disposable container per sandbox. CPU and memory limits and deny-all networking are available |
+| `@agentrail/sandbox/docker` | A disposable container per sandbox. CPU and memory limits, network isolation and a per-run host proxy gateway |
 | `@agentrail/sandbox/ssh` | Workspaces on a pre-provisioned OpenSSH host with strict host-key checking. Use a dedicated trusted host or account. An SSH directory provides no per-run isolation |
 
 ## Contract
@@ -17,8 +17,20 @@
 - Start consuming both byte streams concurrently. Chunk boundaries carry no meaning. Await `exit` and both drains to capture all output. `kill(signal)` sends SIGINT, SIGTERM, or SIGKILL at the execution site and waits for exit. `kill()` sends SIGTERM. A caller can escalate while an earlier call waits for an unresponsive command. Repeated requests for the same signal have no additional effect. A timeout, `stop()`, or `destroy()` can force termination. Callers that leave streams unconsumed during cancellation can lose their buffered output.
 - File writes create parent directories. Listings contain immediate child names in lexical order. Stream tar contents relative to the requested directory and reject archive entries that escape the destination. Complete transfers before stopping the workspace.
 - `list` matches all supplied label pairs. `stop` ends execution and keeps the handle listed. `destroy` frees the allocation and is safe to repeat, including concurrently. TTL bounds workspace lifetime from creation. Prefer provider-enforced expiry on hosted plans so cleanup also works when a worker is lost.
-- Advertise features supported by the configured provider, such as snapshot, pause/resume, exposed ports, GPU, and persistent volumes. Document the supported egress modes. The Docker reference supports `allow-all` (Docker's default network) and `deny-all` (`--network none`). It rejects domain and CIDR allowlists. Advertise `secretInjection` only for credentials injected outside the workload at the egress boundary.
+- Advertise features supported by the configured provider, such as snapshot, pause/resume, exposed ports, GPU, and persistent volumes. Document the supported egress modes. Docker supports `allow-all` (the default bridge), `deny-all` (loopback only) and `allowlist` for exact local HTTP proxy authorities. A configured `resolveSecret` enables the Docker provider's `secretInjection` capability.
 - Before a human wait, publish the Git commit and save the harness session bundle. Destroy the sandbox. A later stage clones the recorded base SHA and applies the artifact commit. The conformance suite proves this by exporting independent Git bundles and comparing the reconstructed Git tree hash. Production workers will transfer commits through the Git proxy.
+
+## Docker egress for agent runs
+
+Build the trusted gateway image on the worker's local Docker engine. Pass `gatewayImage` to select a different local tag or image ID.
+
+```sh
+docker build -f go/factory-net/Dockerfile.gateway -t agentrail-egress-gateway:local go/factory-net
+```
+
+Set `network` to `{ mode: "allowlist", allow: [modelAuthority, gitAuthority] }`. Each authority is `host.docker.internal:<port>` or `127.0.0.1:<port>`. The host services listen on loopback. Use `reach: "loopback"` for the git proxy on both platforms. Keep the session path intact. Configure the model binding as `secretBindings: [{ name: runBindingRef, host: modelAuthority }]`. The provider's `resolveSecret({name, host})` resolves that run's reference for that specific model authority. Return `undefined` for unknown references or authorities. The harness receives its usual placeholder. The gateway supports the model and git proxies' HTTP GET and POST requests, including streaming responses.
+
+Both `deny-all` and `allowlist` use a sandbox with Docker networking disabled. A nonempty allowlist adds a private volume containing one Unix socket per allowed port. Docker mounts it read-only in the sandbox. A loopback relay lets clients use ordinary HTTP URLs. The gateway checks the destination and credentials even when a client connects directly to a socket. The provider releases the gateway with the sandbox and reaps abandoned allocations by worker scope and owner label. [ADR-0011](../../docs/decisions/0011-sandbox-egress.md)
 
 ## Run the reference suites
 

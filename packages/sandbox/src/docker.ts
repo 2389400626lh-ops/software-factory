@@ -1,10 +1,20 @@
 import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
+import {
+  emptyProxyEnvironment,
+  gatewayRelay,
+  gatewayRoutes,
+  gatewaySocketDir,
+  prepareGateway,
+  type ResolveSandboxSecret,
+  removeGatewayVolume,
+} from "./gateway.ts";
 import { noCapabilities, SandboxError, type SandboxProvider, type SandboxSpec } from "./index.ts";
 import { positiveNumber, referenceProvider, unsupported } from "./reference.ts";
 import { capture } from "./transport.ts";
 
+/** Baseline flags. A provider with a resolver also advertises secretInjection. */
 export const dockerCapabilities = Object.freeze({ ...noCapabilities, egressControl: true });
 
 const host = createHash("sha256")
@@ -39,6 +49,10 @@ export function createDockerProvider(options: {
   containerNamePrefix?: string;
   /** Apply the untrusted verifier's user and kernel restrictions. */
   untrusted?: boolean;
+  /** Locally built, trusted factory-net gateway image. Used only for non-empty allowlists. */
+  gatewayImage?: string;
+  /** Resolves a run-scoped binding outside the sandbox. */
+  resolveSecret?: ResolveSandboxSecret;
 }): SandboxProvider {
   const docker = (args: readonly string[]) => ({ command: "docker", args });
   // Docker refuses `--cpus` above the host's CPU count (a GitHub runner for a private repository
@@ -72,6 +86,20 @@ export function createDockerProvider(options: {
       const [id, owner] = line.split(" ");
       if (!id || !/^[a-f0-9]{64}$/.test(id) || !owner || !isDeadDockerOwner(owner)) continue;
       await remove(id, `id=${id}`);
+    }
+    const volumes = await capture(
+      docker([
+        "volume",
+        "ls",
+        "--filter",
+        `label=${scopeLabel}=${prefix}`,
+        "--format",
+        `{{.Name}} {{.Label "${ownerLabel}"}}`,
+      ]),
+    );
+    for (const line of volumes.toString().trim().split("\n")) {
+      const [name, owner] = line.split(" ");
+      if (name && owner && isDeadDockerOwner(owner)) await removeGatewayVolume(name);
     }
   }
 
@@ -111,9 +139,12 @@ export function createDockerProvider(options: {
   const provider = referenceProvider({
     id: "docker",
     isolation: "container",
-    capabilities: dockerCapabilities,
+    capabilities: Object.freeze({
+      ...dockerCapabilities,
+      secretInjection: !!options.resolveSecret,
+    }),
     async provision(id, spec: DockerSandboxSpec) {
-      if (spec.network?.mode === "allowlist") unsupported("domain or CIDR egress allowlists");
+      const allowlist = spec.network?.mode === "allowlist";
       if (spec.devcontainer !== undefined && spec.image === undefined) {
         throw new SandboxError("invalid", "Resolve devcontainer to an image before provisioning");
       }
@@ -123,26 +154,23 @@ export function createDockerProvider(options: {
         throw new SandboxError("invalid", "Invalid image reference");
       const name = `${prefix}-${id}`;
       const root = `/tmp/${name}`;
-      const args = ["run", "--detach", "--init", "--rm", "--name", name, "--entrypoint", "sleep"];
+      const gatewayName = `${name}-gateway`;
+      const args = ["run", "--detach", "--init", "--rm", "--name", name];
       for (const [key, value] of Object.entries({ ...spec.labels, ...dockerOwnerLabels(prefix) })) {
         args.push("--label", `${key}=${value}`);
       }
       if (options.untrusted) {
-        args.push(
-          "--user",
-          "65534:65534",
-          "--cap-drop=ALL",
-          "--security-opt=no-new-privileges",
-          "--env",
-          "HOME=/tmp",
-        );
+        args.push("--user", "65534:65534", "--env", "HOME=/tmp");
       }
+      if (options.untrusted || allowlist)
+        args.push("--cap-drop=ALL", "--security-opt=no-new-privileges");
+      if (allowlist) args.push(...emptyProxyEnvironment);
       const pids = spec.resources?.pids ?? (options.untrusted ? 512 : undefined);
       if (pids !== undefined) {
         positiveNumber(pids, "pids");
         args.push("--pids-limit", String(pids));
       }
-      if (spec.network?.mode === "deny-all") args.push("--network", "none");
+      if (allowlist || spec.network?.mode === "deny-all") args.push("--network", "none");
       if (spec.resources?.cpus !== undefined) {
         positiveNumber(spec.resources.cpus, "cpus", false);
         const available = await dockerHostCpus();
@@ -158,13 +186,67 @@ export function createDockerProvider(options: {
 
       await start();
       const invoke = (argv: readonly string[]) => docker(["exec", "-i", name, ...argv]);
-      const destroy = () => remove(name, `name=^/${name}$`);
+      const routes = await gatewayRoutes(spec, options.resolveSecret);
+      const hasGateway = routes.length > 0;
+      const seconds = Math.ceil(spec.ttlMs / 1000) + 5;
+      let released = false;
+      const destroy = async () => {
+        if (released) return;
+        await remove(name, `name=^/${name}$`);
+        if (hasGateway) {
+          await remove(gatewayName, `name=^/${gatewayName}$`);
+          await removeGatewayVolume(gatewayName);
+        }
+        released = true;
+      };
       try {
         // The reference timer starts after provision returns. Leave a grace period for provision
         // so very short leases still start, then let Docker enforce crash-time expiration.
-        await capture(docker([...args, image, String(Math.ceil(spec.ttlMs / 1000) + 5)]));
+        let activate: (() => Promise<void>) | undefined;
+        if (hasGateway) {
+          const ownerLabels = Object.entries(dockerOwnerLabels(prefix)).flatMap(([key, value]) => [
+            "--label",
+            `${key}=${value}`,
+          ]);
+          activate = await prepareGateway(
+            gatewayName,
+            options.gatewayImage ?? "agentrail-egress-gateway:local",
+            ownerLabels,
+            routes,
+            seconds,
+          );
+          const ready = `${root}-listening`;
+          args.push(
+            "--add-host",
+            "host.docker.internal:127.0.0.1",
+            "--mount",
+            `type=volume,src=${gatewayName},dst=${gatewaySocketDir},readonly,volume-nocopy`,
+            "--entrypoint",
+            "python3",
+            image,
+            "-I",
+            "-c",
+            gatewayRelay,
+            String(seconds),
+            ready,
+            ...routes.map((route) => String(route.port)),
+          );
+          await capture(docker(args));
+          await capture(
+            invoke([
+              "python3",
+              "-c",
+              "import os,sys,time\ndeadline=time.monotonic()+30\nwhile not os.path.exists(sys.argv[1]):\n if time.monotonic() >= deadline: sys.exit(1)\n time.sleep(0.05)",
+              ready,
+            ]),
+          );
+        } else {
+          await capture(docker([...args, "--entrypoint", "sleep", image, String(seconds)]));
+        }
         await capture(invoke(["python3", "-c", "import sys; assert sys.version_info >= (3, 12)"]));
         await capture(invoke(["mkdir", "-m", "700", root]));
+        // The gateway lease begins after a potentially slow sandbox image pull.
+        await activate?.();
       } catch (error) {
         await destroy();
         throw error;
@@ -174,6 +256,7 @@ export function createDockerProvider(options: {
         root,
         invoke,
         async stop() {
+          if (hasGateway) return destroy();
           await capture(docker(["stop", "--time", "0", name]));
         },
         destroy,
