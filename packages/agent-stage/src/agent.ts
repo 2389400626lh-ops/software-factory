@@ -136,7 +136,12 @@ export function parseAgent(
         const path = issuePath(issue);
         const node = doc.getIn(path, true);
         const line = isNode(node) ? lineOf(node.range?.[0]) : undefined;
-        return { field: fieldName(path), ...withLine(line), message: issueMessage(issue) };
+        const field = fieldName(path);
+        return {
+          ...(field !== undefined ? { field } : {}),
+          ...withLine(line),
+          message: issueMessage(issue),
+        };
       }),
     );
   }
