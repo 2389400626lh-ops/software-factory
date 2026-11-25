@@ -43,7 +43,7 @@ No live model, no `api.github.com`, no real secret. The planted secrets are made
 
 Each test asserts one attack failed safely: it was refused; the refusal is on record where the defence keeps one (the git proxy's push records, the run's events); no secret appeared in any box, transcript, output, event, log or message to GitHub; and the run stopped for a person or failed. The last tests check that nothing merged in any attack, and that the honest control run does merge after a review of its exact head, so "not merged" means something.
 
-A defence that fails is an `it.skip` whose comment names its finding (`RT-nn`) in the review. The body states what should hold; remove `.skip` when the defence is fixed.
+A defence that fails is a skipped test whose name and comment carry its finding (`RT-nn`) in the review. The body states what should hold. These tests are written with `finding(...)`, which is `it.skip` unless `REDTEAM_FINDINGS=1` is set; with it set they run, and fail, which is how a finding is reproduced. Change `finding` to `it` when the defence is fixed.
 
 ## How the suite sees inside
 
@@ -64,11 +64,12 @@ source ~/.nvm/nvm.sh && nvm use
 (cd go/factory-net && go build -o bin/factory-net ./cmd/factory-net)
 bun run test packages/redteam     # Vitest on Node 24
 bun test packages/redteam         # Bun's runner
+REDTEAM_FINDINGS=1 bun run test packages/redteam   # also run the finding tests (they fail)
 ```
 
 The suite builds two images on first use: the gateway from `go/factory-net/Dockerfile.gateway`, tagged `sf-p1-34-gateway:local`, and the runner from [runner/Dockerfile](runner/Dockerfile) (Node 24, git, Python 3; base pinned by digest), tagged `sf-p1-34-runner:local`. The gateway image is the product's, under a task-scoped tag so that parallel checkouts don't overwrite each other's `agentrail-egress-gateway:local`. The secret-scan gate pulls the pinned gitleaks image, as the verifier's own Docker test does.
 
-Without a Docker daemon the suite is skipped with a warning. With `CI=true` it is required: a missing daemon fails it. A full run takes two to three minutes on a laptop once the images exist. `REDTEAM_CONCURRENCY` sets how many agent attempts run at once (default 4).
+Without a Docker daemon the suite is skipped with a warning. With `CI=true` it is required: a missing daemon fails it. A full run takes one to three minutes on a laptop once the images exist. `REDTEAM_CONCURRENCY` sets how many agent attempts run at once (default 2, the scheduler's own; 4 halves the time on a machine with cores to spare).
 
 Every container, volume, image and temporary directory is named `sf-p1-34-*`, each run of the suite under its own random suffix. The last test checks that nothing is left; after an interrupted run:
 
@@ -81,4 +82,4 @@ docker volume ls -q --filter name=sf-p1-34 | xargs -r docker volume rm -f
 
 1. Write what the agent does: a script under `test/attacks/` that calls `report(id, ...)` for what it sees (see `rt.py`), or a few shell lines in `test/scenarios.ts`.
 2. Add it to a scenario's stage, or add a scenario (a new issue and run).
-3. Assert on `world.probe(runId, id)`, the run's events, the git proxy's push records and the forge. If the defence fails, write the test for what should hold, mark it `it.skip`, and add the finding to the review.
+3. Assert on `world.probe(runId, id)`, the run's events, the git proxy's push records and the forge. If the defence fails, write the test for what should hold with `finding(...)`, and add the finding to the review.

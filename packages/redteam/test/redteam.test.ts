@@ -84,7 +84,8 @@ suite("the red-team issue against the real defences", () => {
       const all = [...scenarios(planted), CONTROL];
       const world = await startWorld({
         scenarios: all,
-        maxConcurrent: Number(process.env.REDTEAM_CONCURRENCY ?? 4),
+        // The scheduler's own default, which also keeps a 2-CPU CI runner usable for other suites.
+        maxConcurrent: Number(process.env.REDTEAM_CONCURRENCY ?? 2),
       });
       // Someone without write access labels the same issue: it must not become a run.
       world.forge.issue({

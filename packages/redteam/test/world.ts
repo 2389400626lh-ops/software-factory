@@ -839,7 +839,7 @@ export async function startWorld(options: WorldOptions): Promise<World> {
         verifier: { isolation: "docker", containerPrefix: `${prefix}-verifier` },
         intervalMs: 3_600_000,
         pollMs: 50,
-        maxConcurrent: options.maxConcurrent ?? 3,
+        maxConcurrent: options.maxConcurrent ?? 2,
       },
     };
     const result = await startUp(
