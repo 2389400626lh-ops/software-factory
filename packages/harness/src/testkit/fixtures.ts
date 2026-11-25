@@ -15,6 +15,8 @@ export interface FixtureTurn {
   readonly prompt: string;
   /** Path relative to the fixtures dir. */
   readonly stdout: string;
+  /** A `sh -c` script the fake harness runs in its working directory before replaying: the agent's side effects. */
+  readonly run?: string;
   readonly expect: {
     readonly status: TurnStatus;
     readonly result?: string;

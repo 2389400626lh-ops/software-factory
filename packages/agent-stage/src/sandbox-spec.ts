@@ -1,0 +1,152 @@
+/** From a runner and a pool to a sandbox: the provider, the spec, the egress policy. */
+import type { IsolationTier, PoolSpec, RunnerSpec } from "@agentrail/contracts";
+import type {
+  EgressPolicy,
+  SandboxCapabilities,
+  SandboxProvider,
+  SandboxSpec,
+} from "@agentrail/sandbox";
+import { fail, ok, type Step } from "./errors.ts";
+
+/** One sandbox provider the executor can use, keyed by the pool's provider `type`. */
+export type SandboxEntry = {
+  provider: SandboxProvider;
+  /**
+   * The base environment of every process in the sandbox: `PATH` and `LANG`
+   * at least, as they are inside the box. Never credentials.
+   */
+  env: Readonly<Record<string, string>>;
+  /** How the box reaches the git proxy. Default: `docker` for type `docker`, else `loopback`. */
+  reach?: "loopback" | "docker";
+  /** The model proxy as this provider's boxes see it. Default: the executor's `modelProxyUrl`. */
+  modelProxyUrl?: string;
+};
+
+export type ChosenProvider = {
+  type: string;
+  isolation: IsolationTier;
+  entry: SandboxEntry;
+  reach: "loopback" | "docker";
+};
+
+/** The pool's first provider the executor has and the runner accepts. */
+export function chooseProvider(
+  poolName: string,
+  pool: PoolSpec,
+  runner: RunnerSpec,
+  sandboxes: Readonly<Record<string, SandboxEntry>>,
+): Step<ChosenProvider> {
+  const accepted = runner.isolation;
+  for (const candidate of pool.providers) {
+    const entry = sandboxes[candidate.type];
+    if (!entry) continue;
+    if (accepted && !accepted.includes(candidate.isolation)) continue;
+    return ok({
+      type: candidate.type,
+      isolation: candidate.isolation,
+      entry,
+      reach: entry.reach ?? (candidate.type === "docker" ? "docker" : "loopback"),
+    });
+  }
+  const types = pool.providers.map((p) => `${p.type} (${p.isolation})`).join(", ") || "none";
+  return fail(
+    "no_sandbox_provider",
+    `pool ${poolName} offers ${types}; none is configured on this worker${accepted ? ` with isolation ${accepted.join(" or ")}` : ""}`,
+    false,
+  );
+}
+
+const UNITS: Record<string, number> = {
+  s: 1_000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+  w: 604_800_000,
+};
+
+/** `10m`, `8h`, `7d` → milliseconds. */
+export function parseDuration(text: string): number | undefined {
+  const match = /^([1-9][0-9]*)([smhdw])$/.exec(text);
+  if (!match) return undefined;
+  return Number(match[1]) * (UNITS[match[2] as string] as number);
+}
+
+/** Time for setup and teardown on top of the attempt's own limit. */
+export const SETUP_MARGIN_MS = 15 * 60_000;
+export const DEFAULT_TTL_MS = 2 * 3_600_000;
+
+/** The sandbox lifetime: the attempt's wall-clock limit plus a margin, capped by the runner's TTL. */
+export function sandboxTtl(runner: RunnerSpec, maxMinutes: number | undefined): number {
+  const runnerTtl = runner.lifetime?.ttl ? parseDuration(runner.lifetime.ttl) : undefined;
+  const fromLimit =
+    maxMinutes !== undefined ? Math.ceil(maxMinutes * 60_000) + SETUP_MARGIN_MS : undefined;
+  const candidates = [runnerTtl, fromLimit].filter((n): n is number => n !== undefined);
+  return candidates.length > 0 ? Math.min(...candidates) : DEFAULT_TTL_MS;
+}
+
+/** `host[:port]` of a URL, for an egress allowlist. `undefined` for URLs without a host (`file:`). */
+export function hostPattern(url: string): string | undefined {
+  try {
+    const parsed = new URL(url);
+    if (!parsed.hostname) return undefined;
+    return parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The hosts the box may reach: the proxies it was given, plus what the runner allows. */
+export function egressAllowlist(urls: readonly string[], runner: RunnerSpec): string[] {
+  const hosts = urls.map(hostPattern).filter((h): h is string => h !== undefined);
+  return [...new Set([...hosts, ...(runner.egress?.allow ?? [])])];
+}
+
+export type EgressInput = {
+  allow: readonly string[];
+  providerType: string;
+  isolation: IsolationTier;
+  capabilities: SandboxCapabilities;
+};
+
+/**
+ * The default egress decision: an allowlist where the provider controls
+ * egress; no policy for a `direct` (unisolated, trusted solo) provider, which
+ * has nothing to enforce it with; refused otherwise.
+ */
+export function defaultEgress(input: EgressInput): Step<EgressPolicy | undefined> {
+  if (input.capabilities.egressControl) return ok({ mode: "allowlist", allow: [...input.allow] });
+  if (input.isolation === "direct") return ok(undefined);
+  return fail(
+    "egress_unsupported",
+    `the ${input.providerType} provider can't restrict egress to ${input.allow.join(", ") || "the proxies"}`,
+    false,
+  );
+}
+
+export function sandboxSpec(input: {
+  runner: RunnerSpec;
+  ttlMs: number;
+  network: EgressPolicy | undefined;
+  labels: Record<string, string>;
+}): SandboxSpec {
+  const { runner } = input;
+  const spec: SandboxSpec & { resources?: { pids?: number } } = {
+    ttlMs: input.ttlMs,
+    labels: input.labels,
+  };
+  if (input.network) spec.network = input.network;
+  if (runner.environment?.image) spec.image = runner.environment.image;
+  if (runner.environment?.devcontainer) spec.devcontainer = runner.environment.devcontainer;
+  const r = runner.resources;
+  if (r) {
+    spec.resources = {
+      cpus: r.cpu,
+      memoryMiB: Math.round(r.memory_gb * 1024),
+      ...(r.disk_gb !== undefined ? { diskGiB: r.disk_gb } : {}),
+      ...(r.gpu ? { gpu: { type: "any", count: r.gpu } } : {}),
+      // The Docker provider reads `pids`; others ignore it.
+      ...(r.pids !== undefined ? { pids: r.pids } : {}),
+    };
+  }
+  return spec;
+}

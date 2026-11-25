@@ -1,2 +1,28 @@
-// @agentrail/agent-stage: filled in by its Wave 6 task (docs/phase-1/plan.md).
-export {};
+export type { AgentError, AgentErrorCode, AgentProblem } from "./agent.ts";
+export { agentPath, loadAgent, parseAgent } from "./agent.ts";
+export { DEFAULT_AGENTS, defaultAgentsFactoryDir } from "./defaults.ts";
+export type { AgentStageDeps, HarnessFactory, HarnessFactoryContext } from "./executor.ts";
+export {
+  createAgentStageExecutor,
+  DEFAULT_BOT_IDENTITY,
+  harnessModel,
+  modelBaseUrl,
+} from "./executor.ts";
+export { OUTPUT_DIR } from "./git.ts";
+export type { ExecHarnessOptions } from "./harnesses.ts";
+export { defaultHarnesses, execHarness } from "./harnesses.ts";
+export { gitChangeHash } from "./hash.ts";
+export { checkTriage, NO_OP_FILE, type PlannedOutput, planOutputs } from "./outputs.ts";
+export { ASK_TOOL, permissionPolicy, READ_ONLY_TOOLS } from "./permissions.ts";
+export { commitMessage, followUpPrompt, HEADINGS, initialPrompt, resumePrompt } from "./prompt.ts";
+export { STATE_MEDIA_TYPE } from "./resume-state.ts";
+export type { ChosenProvider, EgressInput, SandboxEntry } from "./sandbox-spec.ts";
+export { defaultEgress, egressAllowlist, parseDuration, sandboxTtl } from "./sandbox-spec.ts";
+export type {
+  FetchedSkill,
+  GitSkillFetcherOptions,
+  SkillFetcher,
+  SkillFile,
+  SkillRef,
+} from "./skills.ts";
+export { createGitSkillFetcher, parseSkillRef } from "./skills.ts";
