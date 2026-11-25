@@ -16,6 +16,7 @@
  * | effectors | `createEffectors` (@agentrail/effectors), with the App's bot login and the web app's URL |
  * | intake | `createWorkIntake` (@agentrail/intake): issue and schedule sources |
  * | GitHub reviews | up-reviews.ts, into `Coordinator.act` |
+ * | after the merge | up-reviews.ts's forge observer: the merge queue, `verify_live`'s checks, the revert PR, the revert watch |
  * | telemetry | up-telemetry.ts, when an OTLP endpoint is set |
  *
  * `prepareAgents` builds everything and checks what can be checked before anything starts (the
@@ -101,7 +102,7 @@ import {
   resolverInputs,
 } from "./up-github.ts";
 import { type ModelProxy, startModelProxy } from "./up-model-proxy.ts";
-import { createReviewBridge } from "./up-reviews.ts";
+import { createForgeObserver, createReviewBridge } from "./up-reviews.ts";
 import { type AgentSandboxes, agentSandboxes, poolRefusal } from "./up-sandboxes.ts";
 import { runTelemetry } from "./up-telemetry.ts";
 import { upConnection } from "./up-verify.ts";
@@ -137,6 +138,10 @@ export interface AgentsRuntime {
   intervalMs?: number;
   /** The scheduler's idle poll and the run watcher (default 1 s). */
   pollMs?: number;
+  /** How often the forge is read after the merge, per subject (default 30 s). */
+  observeMs?: number;
+  /** How long a live gate that names no checks waits for some to appear (default 2 min). */
+  liveGraceMs?: number;
   leaseTtlMs?: number;
   heartbeatMs?: number;
   maxConcurrent?: number;
@@ -222,7 +227,9 @@ export function workflowsResponse(factory: CompiledFactory): WorkflowsResponse {
       kind: s.kind,
       ...(s.when === undefined ? {} : { when: s.when }),
       ...(s.kind === "agent" ? { agent: s.agent ?? s.id } : {}),
-      ...((s.kind === "agent" || s.kind === "gate") && s.gates ? { gates: s.gates } : {}),
+      ...((s.kind === "agent" || s.kind === "gate" || s.kind === "verify_live") && s.gates
+        ? { gates: s.gates }
+        : {}),
       ...(s.kind === "approval" ? { approval: s.policy } : {}),
       ...(s.kind === "effect" ? { effector: s.effector } : {}),
     })),
@@ -503,7 +510,8 @@ export async function prepareAgents(input: {
     modelProxyUrl: modelProxy.url,
     async runLimits(runId) {
       const view = await engine.view(runId);
-      return limitsOf(view ? engine.config(view.configDigest) : undefined);
+      // What run.created recorded; a run from before Wave 8 reads its pinned configuration.
+      return view?.limits ?? limitsOf(view ? engine.config(view.configDigest) : undefined);
     },
     deps: {
       gitProxy: gitProxy as GitProxy,
@@ -525,11 +533,22 @@ export async function prepareAgents(input: {
     },
     ...(rt.harnesses ? { harnesses: rt.harnesses } : {}),
   });
+  // One reader for everything read back from GitHub (reviews, the merge queue, checks after the
+  // merge, reverts), so they share its rate-limit backoff.
+  const intakeStop = new AbortController();
+  const readBack = reader(connection, { until: 0, failures: 0 }, now, intakeStop.signal, warn);
+  const observer = createForgeObserver({
+    get: readBack.get,
+    now,
+    ...(rt.liveGraceMs === undefined ? {} : { graceMs: rt.liveGraceMs }),
+  });
   const scheduler = createScheduler({
     engine,
     executor,
     gates,
     effectors,
+    observer,
+    ...(rt.observeMs === undefined ? {} : { observeMs: rt.observeMs }),
     resolveRepo: rt.resolveRepo ?? repoResolver(github, host),
     resolverInputs: resolverInputs(changes),
     workerId: workerId(),
@@ -550,7 +569,6 @@ export async function prepareAgents(input: {
   });
 
   // 9. Intake: issues and schedules into the coordinator; rejections as a comment.
-  const intakeStop = new AbortController();
   const comment = effectors.find((e) => e.name === "github.comment") as Effector;
   const stopProxies = async () => {
     await modelProxy.close();
@@ -609,7 +627,7 @@ export async function prepareAgents(input: {
 
   // 10. GitHub reviews into approvals.
   const reviews = createReviewBridge({
-    get: reader(connection, { until: 0, failures: 0 }, now, intakeStop.signal, warn).get,
+    get: readBack.get,
     runs: engine,
     coordinator,
     identities: { [owner.id.toLowerCase()]: owner },

@@ -294,6 +294,10 @@ export async function agentForge(options: {
       if (!pull[2] && method === "GET") return json(restPull(pr));
       return missing();
     }
+    // A commit's combined status: this forge has no CI, so no statuses.
+    const commitStatus = /^\/commits\/([a-f0-9]+)\/status$/.exec(rest);
+    if (commitStatus && method === "GET")
+      return json({ sha: commitStatus[1], state: "pending", total_count: 0, statuses: [] });
     const commitChecks = /^\/commits\/([a-f0-9]+)\/check-runs$/.exec(rest);
     if (commitChecks) {
       const list = checks.filter((c) => c.head_sha === commitChecks[1]);

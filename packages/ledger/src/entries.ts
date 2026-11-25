@@ -220,6 +220,11 @@ export function outcomeOf(run: RunFacts): LedgerOutcome {
             ...common,
           };
     default:
+      // A change the effector applied stays applied, whatever happened after (a live gate that
+      // failed and a revert that was closed, then a cancel): accepted, until a revert says not.
+      if (run.applied) {
+        return { value: acceptedAs, basis: "effect_applied", ...at(run.applied), ...common };
+      }
       // failed, expired, canceled, no_op: the run ended without a decision on its result.
       return {
         value: "abandoned",
@@ -284,6 +289,9 @@ export function entryFor(
   const byModel = Object.entries(run.byModel)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([model, cost]) => ({ model, ...cost, usd: usd(cost.usd) }));
+  const byStage = Object.entries(run.byStage ?? {})
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([stage, cost]) => ({ stage, ...cost, usd: usd(cost.usd) }));
 
   return {
     id: entryIdFor(run.runId),
@@ -317,6 +325,7 @@ export function entryFor(
       ...(run.outputTokens === undefined ? {} : { outputTokens: run.outputTokens }),
       byModel,
     },
+    ...(byStage.length === 0 ? {} : { byStage }),
     time: {
       ...(run.activeMs === undefined ? {} : { agentActiveMs: run.activeMs }),
       wallClockMs: Math.max(0, (finishedMs ?? updatedMs) - run.createdMs),

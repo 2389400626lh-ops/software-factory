@@ -361,6 +361,37 @@ describe("agent run outcomes", () => {
     const { log } = agentRun();
     expect(projectLedger(checked(log.events))).toEqual([]);
   });
+
+  it("adds spend and active time per stage, over every attempt", () => {
+    const { log, runStream, run } = agentRun();
+    agentStage(log.emit, runStream, run, { stage: "triage", usd: 0.04, activeMs: 5_000 });
+    agentStage(log.emit, runStream, run, { attempt: 2, usd: 0.25 });
+    status(log.emit, runStream, run, "running", "failed");
+    expect(only(log.events).byStage).toEqual([
+      { stage: "implement", usd: 0.75, activeMs: 60_000 },
+      { stage: "triage", usd: 0.04, activeMs: 5_000 },
+    ]);
+  });
+
+  it("a merge that only joined the merge queue isn't applied: the queue's merge decides", () => {
+    const { log, runStream, run } = agentRun();
+    approval(log.emit, runStream, run, hash(1), "approve");
+    applyEffect(log.emit, runStream, run, hash(1), { status: "queued", number: 7 });
+    // Only queued: nothing has landed yet.
+    expect(foldLedger(checked(log.events)).runs[run]?.applied).toBeUndefined();
+    status(log.emit, runStream, run, "blocked", "canceled");
+    expect(only(log.events).outcome).toMatchObject({ value: "abandoned", reason: "canceled" });
+    // The same queue merging it: accepted, from the observed merge.
+    const merged = agentRun("r_a2");
+    approval(merged.log.emit, merged.runStream, "r_a2", hash(1), "approve");
+    applyEffect(merged.log.emit, merged.runStream, "r_a2", hash(1), { status: "queued" });
+    resolve(merged.log.emit, merged.runStream, "r_a2", "merged", { artifact: hash(1) });
+    status(merged.log.emit, merged.runStream, "r_a2", "verifying_live", "succeeded");
+    expect(only(merged.log.events).outcome).toMatchObject({
+      value: "accepted_untouched",
+      basis: "change_merged",
+    });
+  });
 });
 
 describe("gates", () => {

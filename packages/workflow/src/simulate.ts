@@ -26,6 +26,7 @@ import type { ApprovalPolicies, CostEstimator, TriageResult } from "./contract.t
 import { createCoordinator } from "./coordinator.ts";
 import { workflowEngine } from "./engine.ts";
 import { memoryStore } from "./memory-store.ts";
+import { type ObserverScript, scriptedObserver } from "./observe.ts";
 import { replayStore } from "./replay.ts";
 import { createScheduler } from "./scheduler.ts";
 import {
@@ -63,6 +64,11 @@ export type Scenario = {
   change?: ChangeStats;
   /** The approval policies to use. Default: the reviewer approves; exclusions as declared. */
   policies?: ApprovalPolicies;
+  /**
+   * What the forge shows after the merge: the merge queue, `verify_live`'s checks, the revert
+   * pull request. Default: merged, checks pass, no revert.
+   */
+  observer?: ObserverScript;
 };
 
 export type SimulationStep = { stage: StageInstance; kind?: StageKind; skipped?: string };
@@ -126,6 +132,7 @@ export async function simulate(
       record: (runId, facts) => engine.recordGateEvents(runId, facts),
     }),
     effectors,
+    observer: scriptedObserver(scenario.observer),
     resolveRepo: async () => ({
       ok: true,
       value: {

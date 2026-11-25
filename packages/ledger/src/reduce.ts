@@ -224,9 +224,18 @@ function reduceRun(run: RunFacts, event: FactoryEvent, ms: number): RunFacts {
       }
       const model = info?.model ?? "unknown";
       const prevModel = own(run.byModel, model) ?? { usd: 0 };
+      const prevStage = own(run.byStage ?? {}, stage.id) ?? { usd: 0 };
+      const activeMs =
+        usage.activeMs === undefined && prevStage.activeMs === undefined
+          ? {}
+          : { activeMs: (prevStage.activeMs ?? 0) + (usage.activeMs ?? 0) };
       return {
         ...run,
         agentInstances,
+        byStage: {
+          ...run.byStage,
+          [stage.id]: { usd: prevStage.usd + usage.costUsd, ...activeMs },
+        },
         costUsd: run.costUsd + usage.costUsd,
         ...addTokens(run, usage),
         ...(usage.activeMs === undefined ? {} : { activeMs: (run.activeMs ?? 0) + usage.activeMs }),
@@ -355,7 +364,9 @@ function reduceRun(run: RunFacts, event: FactoryEvent, ms: number): RunFacts {
     }
     case "effect.succeeded": {
       const p = event.payload;
-      if (p.kind !== "effector") {
+      // A merge that only joined the merge queue hasn't landed: the queue's merge arrives later
+      // as change.resolved.
+      if (p.kind !== "effector" || p.result?.status === "queued") {
         return run;
       }
       const hash = own(run.effectHashes, p.idempotencyKey);

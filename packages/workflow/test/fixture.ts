@@ -19,12 +19,14 @@ import {
   memoryBlobStore,
   memoryStore,
   NO_CHANGE,
+  type ObserverScript,
   type RunView,
   replayStore,
   SIMULATED,
   scriptedEffectors,
   scriptedExecutor,
   scriptedGates,
+  scriptedObserver,
   simpleApprovalPolicies,
   simpleBudgetPolicy,
   type TriageResult,
@@ -107,6 +109,11 @@ export type SetupOptions = {
   costUsd?: number;
   overrideActors?: Principal[];
   recordGates?: boolean;
+  transcripts?: boolean;
+  /** What the forge shows after the merge. Default: merged, checks pass, no revert. */
+  observer?: ObserverScript;
+  /** Leave the scheduler without a forge observer. */
+  noObserver?: boolean;
 };
 
 export async function setup(options: SetupOptions = {}) {
@@ -133,6 +140,7 @@ export async function setup(options: SetupOptions = {}) {
     ...(options.agents ? { script: options.agents } : {}),
     ...(options.triage ? { triage: options.triage } : {}),
     ...(options.costUsd === undefined ? {} : { costUsd: options.costUsd }),
+    ...(options.transcripts ? { transcripts: true } : {}),
   });
   const workflow = factory.get("dev.issue-to-pr");
   const gates = scriptedGates({
@@ -143,11 +151,13 @@ export async function setup(options: SetupOptions = {}) {
       ? {}
       : { record: (runId, facts) => engine.recordGateEvents(runId, facts) }),
   });
+  const observer = scriptedObserver(options.observer);
   const scheduler = createScheduler({
     engine,
     executor,
     gates,
     effectors,
+    ...(options.noObserver ? {} : { observer }),
     resolveRepo: async (slug) => ({
       ok: true,
       value: {
@@ -201,6 +211,7 @@ export async function setup(options: SetupOptions = {}) {
     executor,
     gates,
     effectors,
+    observer,
     scheduler,
     coordinator,
     factory,

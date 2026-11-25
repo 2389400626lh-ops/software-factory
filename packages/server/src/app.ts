@@ -163,7 +163,17 @@ export function createApp(options: AppOptions) {
   app.get(API_ROUTES.health, async (c) => {
     const head = await source.head();
     if (head) c.header(HEAD_HEADER, head);
-    const body: HealthResponse = { ok: true, version: options.version, mode: "local" };
+    // What this server handles beyond reading runs, so a client needn't probe the action routes.
+    const capabilities: NonNullable<HealthResponse["capabilities"]> = [
+      ...(options.actions ? (["verify"] as const) : []),
+      ...(options.coordinator ? (["agents"] as const) : []),
+    ];
+    const body: HealthResponse = {
+      ok: true,
+      version: options.version,
+      mode: "local",
+      capabilities,
+    };
     return c.json(body);
   });
 

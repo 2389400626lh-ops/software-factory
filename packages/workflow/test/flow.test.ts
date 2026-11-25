@@ -33,6 +33,7 @@ describe("the low-risk path", () => {
       "open_pr",
       "review",
       "merge",
+      "verify_live",
     ]);
     expect(ofType(events, "run.risk_classified").map((e) => e.payload.tier)).toEqual([
       "low",
@@ -84,6 +85,7 @@ describe("the low-risk path", () => {
       ["open_pr", "done"],
       ["review", "done"],
       ["merge", "done"],
+      ["verify_live", "done"],
     ]);
     expect(detail?.run.cost.usd).toBeCloseTo(0.5);
   });
@@ -169,6 +171,7 @@ describe("medium risk", () => {
       "open_pr",
       "review",
       "merge",
+      "verify_live",
     ]);
     expect(ofType(events, "run.risk_classified").map((e) => e.payload)).toEqual([
       { runId, tier: "low", rule: "default" },
@@ -363,8 +366,25 @@ describe("questions, budgets and cancel", () => {
     ).toBe(true);
     await t.drain();
     const triage = t.executor.requests.filter((r) => r.stage.id === "triage");
-    expect(triage[1]?.answer).toEqual({ questionId, text: "The JSON one." });
+    // The answer carries the question it answers, so it reads well even without the session.
+    expect(triage[1]?.answer).toEqual({
+      questionId,
+      text: "The JSON one.",
+      question: "Which parser, the JSON one or the YAML one?",
+    });
     expect(triage[1]?.resume).toMatchObject({ version: 1, stageId: "triage", turns: 1 });
+    // The bundle rides on stage.completed and run.input_requested, not as an artifact.
+    const asked = ofType(await t.events(runId), "run.input_requested")[0]?.payload;
+    expect(asked?.resume).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(
+      ofType(await t.events(runId), "stage.completed").find((e) => e.payload.stage.attempt === 1)
+        ?.payload.resume,
+    ).toBe(asked?.resume);
+    expect(
+      ofType(await t.events(runId), "artifact.recorded").some(
+        (e) => e.payload.manifest.type === "harness/resume",
+      ),
+    ).toBe(false);
     expect((await t.view(runId)).current).toMatchObject({
       kind: "approval",
       stage: { id: "review" },

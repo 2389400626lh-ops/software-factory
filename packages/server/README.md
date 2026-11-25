@@ -53,7 +53,7 @@ All under `/api/v0` (`API_ROUTES` in the contract). JSON bodies; errors are `{ o
 
 | Route | Answer |
 | --- | --- |
-| `GET health` | `{ ok: true, version, mode: "local" }` |
+| `GET health` | `{ ok: true, version, mode: "local", capabilities }`: `verify` when a `rerun_gate` handler is installed, `agents` when a coordinator is |
 | `GET me` | The local owner (`Principal`) |
 | `GET runs` | `RunSummary[]`, newest first (by `createdAt`, then log order) |
 | `GET runs/:id` | `{ run, evidence, events }`; 404 when unknown or not a run id |
@@ -95,6 +95,9 @@ How the fold derives each read model, and its gaps:
 - **EvidenceCard**: one per artifact hash, newest first. Rows come from `gate.pass_started` (pending) and `gate.result_recorded`, then `gate.waived` and `gate.inconclusive_resolved`. A pending row's `kind` and `enforcement` come from `gate.pass_started.plan`; for a pass without a plan (events from before Wave 2), from the gate's last known result in the run, else a guess (`command`, `hard_mandatory`). When `gate.pass_completed` arrives, rows still without a result were **not run**: the engine stopped after a tier with a mandatory failure, or the judge waited for mandatory gates. They keep `state: "pending"` (the schema has no "not run" state) with `summary: "Not run"` and the engine's reason in `detail` ("Not run: the pass stopped at protected_paths."), and count toward `total` but not `pending`. A new pass on the same version clears the marks. `history` summarizes earlier versions. `evidenceHash` is the SHA-256 of the card's canonical rows (there is no evidence bundle yet). `claims`, `files` and `diffStat` stay empty: no catalog event carries them.
 - **InboxItem**: v0 only: `blocked` for a blocked run, `inconclusive` for each non-shadow inconclusive result on the current artifact. The owner is the run's `waiting.owner`, else the local owner.
 - **Ledger**: `projectionSource` also folds every event with `@agentrail/ledger`'s `reduceLedger` and serves `entriesOf` (cached until the next event). The server reimplements nothing of the ledger.
+- **Agent runs (Wave 8 fields)**: `RunDetailResponse.limits` from `run.created.limits` (`max_hours` as minutes); `transcripts` from `artifact.recorded` of type `harness/transcript` (listed per stage attempt, served from `blob`, never among `artifacts`); line comments of `approval.decided.comments` in `ApprovalView.decisions[].comments`. Resume bundles, whether `stage.completed.resume` or an old log's `harness/resume` artifact, are neither listed nor served.
+- **A run's own events** (`RunDetailResponse.events` and `GET runs/:id/events`) include the events on its stream before `run.created`: the engine writes `work_item.created` first, in the same transaction, and its payload names no run.
+- A live pass (`gate.pass_started` with trigger `post_effect`, from `verify_live`) adds its gates to the merged change's card, and its rail item keeps the kind `verify_live`.
 - A skipped stage's `kind` comes from `stage.skipped.kind`, else an earlier `stage.started`, else `agent`.
 
 ## Demo data

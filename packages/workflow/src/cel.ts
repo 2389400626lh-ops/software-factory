@@ -214,8 +214,11 @@ export function tierAbove(a: RiskTier, b: RiskTier): boolean {
 
 export type Classification = {
   tier: RiskTier;
-  /** The rule that set the tier, or `default`. */
-  rule: number | "default";
+  /**
+   * The rule that set the tier, `default`, or what set the floor when the floor won (`triage`
+   * for the triage agent's own tier).
+   */
+  rule: number | "default" | "triage";
   /** Rules that failed to evaluate. They count as matching: classification fails closed. */
   errors: { rule: number; error: string }[];
 };
@@ -228,9 +231,11 @@ export function classify(
   risk: { classify?: { when: string; tier: RiskTier }[]; default: RiskTier } | undefined,
   scope: CelScope,
   floor?: RiskTier,
+  /** What set the floor: `triage` (the agent's own tier) or the rule an earlier pass found. */
+  floorRule: Classification["rule"] = "default",
 ): Classification {
   let tier: RiskTier = risk?.default ?? "low";
-  let rule: number | "default" = "default";
+  let rule: Classification["rule"] = "default";
   const errors: Classification["errors"] = [];
   (risk?.classify ?? []).forEach((r, i) => {
     const matched = evalCondition(r.when, scope);
@@ -242,7 +247,7 @@ export function classify(
   });
   if (floor !== undefined && tierAbove(floor, tier)) {
     tier = floor;
-    rule = "default";
+    rule = floorRule;
   }
   return { tier, rule, errors };
 }

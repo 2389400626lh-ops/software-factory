@@ -3,7 +3,9 @@
 # A labelled issue (or the New work item form) becomes a run: triage, a plan the requester
 # approves for medium and high risk, an implementation in a sandbox, the Milestone 1a gates with
 # failures fed back to the agent at most twice, a draft pull request, a review approval bound to
-# the exact change, and a merge by the bot.
+# the exact change, a merge by the bot (through the merge queue when the base has one), and
+# post-merge CI watched for a short window. A failure there opens a revert pull request, which
+# goes through review like any other; the ledger then watches the change for 14 days.
 #
 # Repositories extend it (`extends: dev.issue-to-pr@1`) and override gates, approvals and stages
 # by name and id. This file is the source; templates/dev.issue-to-pr.json is generated from it
@@ -14,7 +16,7 @@ metadata:
   name: dev.issue-to-pr
   domain: software
   version: 1
-  description: An issue, triaged, planned when risky, implemented in a sandbox, gated, reviewed and merged.
+  description: An issue, triaged, planned when risky, implemented in a sandbox, gated, reviewed, merged and watched after the merge.
 spec:
   defaults:
     permissions: read_only
@@ -95,6 +97,14 @@ spec:
       kind: effect
       effector: github.merge_pull_request
       input: change
+    # The merge commit's checks on the base branch, for a short window. Advisory until the
+    # repository names its checks (an overlay sets post_merge_ci's `checks` and raises its
+    # enforcement); a mandatory failure opens a revert pull request for review.
+    - id: verify_live
+      kind: verify_live
+      gates: [post_merge_ci]
+      window: 30m
+      on_fail: rollback
 
   # The Milestone 1a gates, cheapest first (architecture plan §5.5).
   gates:
@@ -116,6 +126,9 @@ spec:
     required_checks: { kind: builtin.required_checks, timeout: 45m, enforcement: hard_mandatory }
     ai_review:
       { kind: llm_judge, rubric: rubrics/code.md, model: "openai/*", enforcement: advisory }
+    # After the merge: the merge commit's checks on the base branch (all of them, until `checks`
+    # names the required ones).
+    post_merge_ci: { kind: builtin.required_checks, timeout: 30m, enforcement: advisory }
 
   approvals:
     # The requester approves the plan for their own request; the agent never does.

@@ -36,6 +36,7 @@ describe("compileFactory", () => {
       "fail_to_pass",
       "required_checks",
       "ai_review",
+      "post_merge_ci",
     ]);
     expect(Object.keys(w?.approvals ?? {}).sort()).toEqual([
       "plan_review",

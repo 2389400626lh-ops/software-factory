@@ -1,4 +1,9 @@
 /**
+ * What `factory up --agents` reads back from GitHub about its runs, with the intake's reader
+ * (ETags where they help, and the connection's shared rate-limit backoff): reviews as approval
+ * decisions (`createReviewBridge`), and, after the merge, the forge observer the scheduler asks
+ * (`createForgeObserver`).
+ *
  * GitHub reviews as approval decisions: a PR review on the bound head reaches `Coordinator.act`
  * with channel `github_review` (architecture plan: review in the web app or as a GitHub review).
  *
@@ -21,7 +26,16 @@
 import { decisionFromGitHubReview, type GitHubReview } from "@agentrail/approvals";
 import type { ApprovalChannel, Principal, RunActionRequest } from "@agentrail/contracts";
 import type { reader as intakeReader } from "@agentrail/intake";
-import { type Coordinator, gitChangeOf, type Result, type RunView } from "@agentrail/workflow";
+import {
+  type Coordinator,
+  type ForgeObserver,
+  gitChangeOf,
+  type LiveCheckResult,
+  type PullState,
+  type Result,
+  type RevertFound,
+  type RunView,
+} from "@agentrail/workflow";
 
 /** `Coordinator.act` with the channel the decision arrived on, outside the browser's reach. */
 export type ActWithChannel = (
@@ -164,6 +178,249 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
         }
       }
       return decided;
+    },
+  };
+}
+
+// ─── After the merge: the forge observer ──────────────────────────────────────────────────────
+
+export type ForgeObserverOptions = {
+  get: ReturnType<typeof intakeReader>["get"];
+  /** Check runs the factory publishes itself, never counted as CI. Default: "Factory gates". */
+  ownChecks?: readonly string[];
+  /**
+   * A live gate that names no checks passes when none ran on the merge commit, once this long
+   * has passed since the merge (CI may not have started yet). Default 2 minutes.
+   */
+  graceMs?: number;
+  /** Pages read per list (check runs, events, commits). Default 10 of 100. */
+  maxPages?: number;
+  now?: () => number;
+};
+
+type Json = Record<string, unknown>;
+const isObject = (v: unknown): v is Json =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const text = (v: unknown) => (typeof v === "string" && v !== "" ? v : undefined);
+const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+const sha = (v: unknown) => (typeof v === "string" && SHA.test(v) ? v : undefined);
+const nextLink = (response: Response) =>
+  response.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
+const failure = (message: string): Result<never> => ({
+  ok: false,
+  error: { code: "forge_read_failed", message },
+});
+const why = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+function principal(user: unknown): Principal | undefined {
+  if (!isObject(user) || typeof user.login !== "string" || user.login === "") return undefined;
+  return { kind: user.type === "Bot" ? "bot" : "user", id: user.login };
+}
+
+/** One check's state, from a check run or a commit status. */
+type CheckState = "pass" | "fail" | "pending";
+const PASSING = new Set(["success", "neutral", "skipped"]);
+
+/**
+ * A `ForgeObserver` over GitHub's REST API:
+ *
+ * - **Pull requests** (`pulls/<n>`): merged (with the merge commit and the head it merged), closed,
+ *   or open. An open one is in the merge queue when its latest `added_to_merge_queue` /
+ *   `removed_from_merge_queue` issue event is the first (no such event: unknown).
+ * - **Live gates** on the merge commit: its check runs and commit statuses, the factory's own
+ *   check left out. `builtin.required_checks` with `checks:` (or `external_check`'s `name`) needs
+ *   each named one present and passing; without names, every check that ran must pass, and a
+ *   commit with none passes after `graceMs`. A failing conclusion fails; an unfinished one is
+ *   pending.
+ * - **Reverts**: commits on the base branch in the watch's window whose message says
+ *   `This reverts commit <merge or head>`, `Reverts <owner/name>#<n>` or `Reverts #<n>` (GitHub's
+ *   revert), or that come from a `revert-<n>-` branch.
+ */
+export function createForgeObserver(options: ForgeObserverOptions): ForgeObserver {
+  const now = options.now ?? Date.now;
+  const own = new Set(options.ownChecks ?? ["Factory gates"]);
+  const grace = options.graceMs ?? 120_000;
+  const maxPages = options.maxPages ?? 10;
+
+  async function json(path: string, allow: readonly number[] = []) {
+    const response = await options.get(path, null, allow);
+    return { response, body: response.ok ? ((await response.json()) as unknown) : undefined };
+  }
+  /** Every item of a paged list, up to `maxPages`. */
+  async function pages(path: string, items: (body: unknown) => unknown[]): Promise<unknown[]> {
+    const out: unknown[] = [];
+    let next: string | undefined = path;
+    for (let n = 0; next && n < maxPages; n++) {
+      const { response, body } = await json(next);
+      out.push(...items(body));
+      next = nextLink(response);
+    }
+    return out;
+  }
+
+  async function queued(repo: string, number: number): Promise<boolean | undefined> {
+    const events = await pages(`repos/${repo}/issues/${number}/events?per_page=100`, (b) =>
+      Array.isArray(b) ? b : [],
+    );
+    const last = events
+      .filter(
+        (e) =>
+          isObject(e) &&
+          (e.event === "added_to_merge_queue" || e.event === "removed_from_merge_queue"),
+      )
+      .at(-1) as Json | undefined;
+    return last === undefined ? undefined : last.event === "added_to_merge_queue";
+  }
+
+  async function checks(repo: string, commit: string): Promise<Map<string, CheckState>> {
+    const found = new Map<string, CheckState>();
+    const runs = await pages(`repos/${repo}/commits/${commit}/check-runs?per_page=100`, (b) =>
+      isObject(b) && Array.isArray(b.check_runs) ? b.check_runs : [],
+    );
+    for (const run of runs) {
+      if (!isObject(run) || typeof run.name !== "string" || own.has(run.name)) continue;
+      const state: CheckState =
+        run.status !== "completed"
+          ? "pending"
+          : PASSING.has(String(run.conclusion))
+            ? "pass"
+            : "fail";
+      // A check re-run under the same name: any failing run fails, a pending one waits.
+      const before = found.get(run.name);
+      if (before !== "fail" && !(before === "pending" && state === "pass"))
+        found.set(run.name, state);
+    }
+    const { body } = await json(`repos/${repo}/commits/${commit}/status`, [404]);
+    const statuses = isObject(body) && Array.isArray(body.statuses) ? body.statuses : [];
+    for (const status of statuses) {
+      if (!isObject(status) || typeof status.context !== "string" || own.has(status.context))
+        continue;
+      if (found.has(status.context)) continue;
+      found.set(
+        status.context,
+        status.state === "success" ? "pass" : status.state === "pending" ? "pending" : "fail",
+      );
+    }
+    return found;
+  }
+
+  return {
+    async pullRequest({ repo, number }) {
+      try {
+        const { body } = await json(`repos/${repo}/pulls/${number}`);
+        if (!isObject(body) || body.number !== number) return failure("unexpected pull request");
+        const head = isObject(body.head) ? sha(body.head.sha) : undefined;
+        if (!head) return failure("the pull request has no head commit");
+        const url = text(body.html_url);
+        const base = { headSha: head, ...(url ? { url } : {}) };
+        let state: PullState;
+        if (body.merged === true) {
+          const mergeSha = sha(body.merge_commit_sha);
+          const by = principal(body.merged_by);
+          state = {
+            state: "merged",
+            ...base,
+            ...(mergeSha ? { mergeSha } : {}),
+            ...(by ? { by } : {}),
+          };
+        } else if (body.state === "closed") state = { state: "closed", ...base };
+        else {
+          const inQueue = await queued(repo, number);
+          state = { state: "open", ...base, ...(inQueue === undefined ? {} : { queued: inQueue }) };
+        }
+        return { ok: true, value: state };
+      } catch (error) {
+        return failure(`could not read ${repo}#${number}: ${why(error)}`);
+      }
+    },
+
+    async liveCheck(request) {
+      const short = request.sha.slice(0, 7);
+      const spec = request.spec as { kind: string; checks?: string[]; name?: string };
+      const named =
+        spec.kind === "external_check"
+          ? [spec.name ?? request.gate]
+          : spec.kind === "builtin.required_checks"
+            ? spec.checks
+            : undefined;
+      if (spec.kind !== "external_check" && spec.kind !== "builtin.required_checks")
+        return {
+          ok: true,
+          value: { result: "error", summary: `${spec.kind} gates can't be watched after a merge.` },
+        };
+      let found: Map<string, CheckState>;
+      try {
+        found = await checks(request.repo, request.sha);
+      } catch (error) {
+        return failure(`could not read the checks on ${short}: ${why(error)}`);
+      }
+      const done = (result: LiveCheckResult): Result<LiveCheckResult> => ({
+        ok: true,
+        value: result,
+      });
+      const failed = (names: string[]) =>
+        done({ result: "fail", summary: `${names.join(", ")} failed on ${short}.` });
+      if (named && named.length > 0) {
+        const states = named.map((n) => [n, found.get(n)] as const);
+        const bad = states.filter(([, s]) => s === "fail").map(([n]) => n);
+        if (bad.length > 0) return failed(bad);
+        const waiting = states.filter(([, s]) => s !== "pass").map(([n]) => n);
+        if (waiting.length > 0)
+          return done({ result: "pending", summary: `Waiting for ${waiting.join(", ")}.` });
+        return done({ result: "pass", summary: `${named.join(", ")} passed on ${short}.` });
+      }
+      const all = [...found];
+      const bad = all.filter(([, s]) => s === "fail").map(([n]) => n);
+      if (bad.length > 0) return failed(bad);
+      if (all.some(([, s]) => s === "pending")) return done({ result: "pending" });
+      if (all.length > 0)
+        return done({
+          result: "pass",
+          summary: `${all.length} ${all.length === 1 ? "check" : "checks"} passed on ${short}.`,
+        });
+      if (now() - request.since < grace) return done({ result: "pending" });
+      return done({
+        result: "pass",
+        summary: `No checks ran on ${short}, and the gate names none to wait for.`,
+      });
+    },
+
+    async findRevert(search) {
+      const branch = search.baseRef.replace(/^refs\/heads\//, "");
+      const params = new URLSearchParams({
+        sha: branch,
+        since: new Date(search.since).toISOString(),
+        until: new Date(search.until).toISOString(),
+        per_page: "100",
+      });
+      let commits: unknown[];
+      try {
+        commits = await pages(`repos/${search.repo}/commits?${params}`, (b) =>
+          Array.isArray(b) ? b : [],
+        );
+      } catch (error) {
+        return failure(`could not read ${search.repo}'s ${branch} history: ${why(error)}`);
+      }
+      const named = [search.mergeSha, search.headSha].filter((s): s is string => !!s);
+      const pr = search.pullRequest;
+      const escaped = search.repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const reverts = (message: string) =>
+        named.some((s) => message.includes(`This reverts commit ${s}`)) ||
+        (pr !== undefined &&
+          (new RegExp(`\\bReverts (?:${escaped})?#${pr}\\b`, "i").test(message) ||
+            new RegExp(`\\brevert-${pr}-`).test(message)));
+      // Oldest first: GitHub lists newest first.
+      for (const c of [...commits].reverse()) {
+        if (!isObject(c) || !isObject(c.commit)) continue;
+        const id = sha(c.sha);
+        const message = text(c.commit.message);
+        if (!id || !message || named.includes(id) || !reverts(message)) continue;
+        const url = text(c.html_url);
+        const by = principal(c.author);
+        const found: RevertFound = { sha: id, ...(url ? { url } : {}), ...(by ? { by } : {}) };
+        return { ok: true, value: found };
+      }
+      return { ok: true, value: null };
     },
   };
 }

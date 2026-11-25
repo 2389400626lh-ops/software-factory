@@ -12,7 +12,7 @@ import { agentLoader, workerId } from "../src/up-agents.ts";
 import { parseUpArgs } from "../src/up-args.ts";
 import { laneExecutor } from "../src/up-executor.ts";
 import { startModelProxy } from "../src/up-model-proxy.ts";
-import { createReviewBridge, pullRequestOf } from "../src/up-reviews.ts";
+import { createForgeObserver, createReviewBridge, pullRequestOf } from "../src/up-reviews.ts";
 import {
   type AgentSandboxes,
   agentSandboxes,
@@ -498,6 +498,233 @@ describe("GitHub reviews into approvals", () => {
     await bridge.poll();
     expect(act).toHaveBeenCalledTimes(2);
     expect(warnings).toEqual([expect.stringMatching(/review 4 by reviewer .* not an approver/)]);
+  });
+});
+
+describe("the forge observer: GitHub after the merge", () => {
+  const head = "c".repeat(40);
+  const merge = "d".repeat(40);
+  /** A `get` over a table of paths; `null` is a 404. */
+  function forge(routes: Record<string, unknown>) {
+    const asked: string[] = [];
+    const get = async (path: string, _etag?: string | null, allow: readonly number[] = []) => {
+      asked.push(path);
+      const body = routes[path.replace(/^https:\/\/api\.github\.example\//, "")];
+      if (body === undefined || body === null) {
+        if (allow.includes(404)) return new Response("{}", { status: 404 });
+        throw new Error(`GitHub HTTP 404 for ${path}`);
+      }
+      if (isPaged(body))
+        return Response.json(body.items, {
+          headers: { link: `<https://api.github.example/${body.next}>; rel="next"` },
+        });
+      return Response.json(body);
+    };
+    return { get, asked };
+  }
+  const isPaged = (b: unknown): b is { items: unknown; next: string } =>
+    typeof b === "object" && b !== null && "next" in b;
+  const pull = (fields: Record<string, unknown>) => ({
+    number: 8,
+    html_url: "https://github.example/acme/widget/pull/8",
+    state: "open",
+    merged: false,
+    head: { sha: head },
+    ...fields,
+  });
+
+  it("reads a pull request: merged with its merge commit, closed, or open in or out of the queue", async () => {
+    const merged = forge({
+      "repos/acme/widget/pulls/8": pull({
+        state: "closed",
+        merged: true,
+        merge_commit_sha: merge,
+        merged_by: { login: "github-merge-queue[bot]", type: "Bot" },
+      }),
+    });
+    expect(
+      await createForgeObserver({ get: merged.get }).pullRequest(
+        { repo: "acme/widget", number: 8 },
+        new AbortController().signal,
+      ),
+    ).toEqual({
+      ok: true,
+      value: {
+        state: "merged",
+        headSha: head,
+        mergeSha: merge,
+        url: "https://github.example/acme/widget/pull/8",
+        by: { kind: "bot", id: "github-merge-queue[bot]" },
+      },
+    });
+    const events = (list: string[]) => list.map((event, i) => ({ id: i + 1, event }));
+    const observe = async (routes: Record<string, unknown>) =>
+      (
+        await createForgeObserver({ get: forge(routes).get }).pullRequest(
+          { repo: "acme/widget", number: 8 },
+          new AbortController().signal,
+        )
+      ).ok;
+    const open = (list: string[]) =>
+      createForgeObserver({
+        get: forge({
+          "repos/acme/widget/pulls/8": pull({}),
+          "repos/acme/widget/issues/8/events?per_page=100": events(list),
+        }).get,
+      }).pullRequest({ repo: "acme/widget", number: 8 }, new AbortController().signal);
+    expect(await open(["labeled", "added_to_merge_queue"])).toMatchObject({
+      value: { state: "open", queued: true },
+    });
+    expect(
+      await open(["added_to_merge_queue", "removed_from_merge_queue", "labeled"]),
+    ).toMatchObject({ value: { state: "open", queued: false } });
+    const unknown = await open(["labeled"]);
+    expect(unknown.ok && "queued" in unknown.value).toBe(false);
+    expect(await observe({ "repos/acme/widget/pulls/8": pull({ state: "closed" }) })).toBe(true);
+    // A read that fails is an error value, never a throw.
+    expect(await observe({})).toBe(false);
+  });
+
+  const live = (spec: Record<string, unknown>, since = 0) => ({
+    runId: "r_1",
+    stage: { id: "verify_live", attempt: 1 },
+    gate: "post_merge_ci",
+    spec: { enforcement: "advisory", ...spec } as never,
+    repo: "acme/widget",
+    baseRef: "main",
+    sha: merge,
+    since,
+    until: since + 1_800_000,
+  });
+  const runs = (list: Record<string, unknown>[]) => ({
+    total_count: list.length,
+    check_runs: list,
+  });
+  const checksAt = `repos/acme/widget/commits/${merge}/check-runs?per_page=100`;
+  const statusAt = `repos/acme/widget/commits/${merge}/status`;
+
+  it("passes named checks once each is green, fails on a red one, and waits for the rest", async () => {
+    const at = (list: Record<string, unknown>[], statuses: Record<string, unknown>[] = []) =>
+      createForgeObserver({
+        get: forge({ [checksAt]: runs(list), [statusAt]: { statuses } }).get,
+      }).liveCheck(
+        live({ kind: "builtin.required_checks", checks: ["ci", "deploy"] }),
+        new AbortController().signal,
+      );
+    const green = { status: "completed", conclusion: "success" };
+    expect(await at([{ name: "ci", ...green }], [{ context: "deploy", state: "success" }])).toEqual(
+      {
+        ok: true,
+        value: { result: "pass", summary: "ci, deploy passed on ddddddd." },
+      },
+    );
+    expect(await at([{ name: "ci", ...green }])).toEqual({
+      ok: true,
+      value: { result: "pending", summary: "Waiting for deploy." },
+    });
+    expect(
+      await at([
+        { name: "ci", status: "completed", conclusion: "failure" },
+        { name: "deploy", status: "in_progress" },
+      ]),
+    ).toEqual({ ok: true, value: { result: "fail", summary: "ci failed on ddddddd." } });
+  });
+
+  it("with no checks named, needs every check that ran to pass, and passes an empty commit after the grace", async () => {
+    const at = (list: Record<string, unknown>[], since: number) =>
+      createForgeObserver({
+        get: forge({ [checksAt]: runs(list), [statusAt]: null }).get,
+        graceMs: 60_000,
+        now: () => 100_000,
+      }).liveCheck(live({ kind: "builtin.required_checks" }, since), new AbortController().signal);
+    // The factory's own check run is never CI.
+    const own = { name: "Factory gates", status: "completed", conclusion: "failure" };
+    expect((await at([own], 90_000)).ok && (await at([own], 90_000))).toMatchObject({
+      value: { result: "pending" },
+    });
+    expect(await at([own], 0)).toMatchObject({
+      value: { result: "pass", summary: expect.stringMatching(/^No checks ran on ddddddd/) },
+    });
+    expect(
+      await at([{ name: "lint", status: "completed", conclusion: "skipped" }], 0),
+    ).toMatchObject({ value: { result: "pass", summary: "1 check passed on ddddddd." } });
+    expect(await at([{ name: "lint", status: "queued" }], 0)).toMatchObject({
+      value: { result: "pending" },
+    });
+    // A gate kind GitHub can't report is an error, and a failed read a value to retry.
+    const observer = createForgeObserver({ get: forge({}).get });
+    expect(
+      await observer.liveCheck(
+        live({ kind: "command", run: "make" }),
+        new AbortController().signal,
+      ),
+    ).toMatchObject({ ok: true, value: { result: "error" } });
+    expect(
+      (
+        await observer.liveCheck(
+          live({ kind: "external_check", name: "ci" }),
+          new AbortController().signal,
+        )
+      ).ok,
+    ).toBe(false);
+  });
+
+  it("finds the first commit on the base that reverts the change, across pages", async () => {
+    const commit = (id: string, message: string) => ({
+      sha: id.repeat(40),
+      html_url: `https://github.example/acme/widget/commit/${id}`,
+      commit: { message },
+      author: { login: "carol", type: "User" },
+    });
+    const search = {
+      repo: "acme/widget",
+      baseRef: "refs/heads/main",
+      mergeSha: merge,
+      headSha: head,
+      pullRequest: 8,
+      since: Date.parse("2026-11-25T12:00:00Z"),
+      until: Date.parse("2026-12-09T12:00:00Z"),
+    };
+    const first =
+      "repos/acme/widget/commits?sha=main&since=2026-11-25T12%3A00%3A00.000Z&until=2026-12-09T12%3A00%3A00.000Z&per_page=100";
+    // Newest first, as GitHub lists them; the revert is on the second page.
+    const found = forge({
+      [first]: { items: [commit("1", "Fix #80 (#81)"), commit("2", "Revert #18")], next: "page2" },
+      page2: [
+        commit("3", 'Revert "Fix add() (#8)" (#9)\n\nReverts acme/widget#8'),
+        commit("d", "merge"),
+      ],
+    });
+    expect(
+      await createForgeObserver({ get: found.get }).findRevert(
+        search,
+        new AbortController().signal,
+      ),
+    ).toEqual({
+      ok: true,
+      value: {
+        sha: "3".repeat(40),
+        url: "https://github.example/acme/widget/commit/3",
+        by: { kind: "user", id: "carol" },
+      },
+    });
+    const byMessage = forge({
+      [first]: [commit("4", `Revert "x"\n\nThis reverts commit ${merge}.`)],
+    });
+    expect(
+      (
+        await createForgeObserver({ get: byMessage.get }).findRevert(
+          search,
+          new AbortController().signal,
+        )
+      ).ok,
+    ).toBe(true);
+    const none = forge({
+      [first]: [commit("5", "Revert #18"), commit("6", "Reverts acme/widget#80")],
+    });
+    expect(
+      await createForgeObserver({ get: none.get }).findRevert(search, new AbortController().signal),
+    ).toEqual({ ok: true, value: null });
   });
 });
 

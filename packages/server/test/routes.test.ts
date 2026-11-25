@@ -33,8 +33,24 @@ describe("GET routes", () => {
       ok: true,
       version: "0.0.0-test",
       mode: "local",
+      capabilities: [],
     });
     expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("health: says which actions this server handles", async () => {
+    const coordinator = {
+      submitWorkItem: vi.fn(),
+      act: vi.fn(),
+      estimate: vi.fn(),
+    };
+    const actions = vi.fn();
+    const both = await demoApp({ coordinator, actions }).request(API_ROUTES.health);
+    expect((await json<HealthResponse>(both)).capabilities).toEqual(["verify", "agents"]);
+    const agents = await demoApp({ coordinator }).request(API_ROUTES.health);
+    expect((await json<HealthResponse>(agents)).capabilities).toEqual(["agents"]);
+    const verify = await demoApp({ actions }).request(API_ROUTES.health);
+    expect((await json<HealthResponse>(verify)).capabilities).toEqual(["verify"]);
   });
 
   it("me", async () => {

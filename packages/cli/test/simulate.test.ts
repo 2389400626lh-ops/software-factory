@@ -103,12 +103,18 @@ describe("factory simulate", () => {
       "open_pr#1",
       "review#1",
       "merge#1",
+      "verify_live#1",
     ]);
     expect(o.actions).toEqual([{ kind: "approve", stage: "review" }]);
     expect(o.events[0]?.type).toBe("work_item.created");
-    expect(o.events.at(-1)).toMatchObject({
+    // The run ends succeeded; the change's 14-day revert watch starts after it.
+    expect(o.events.at(-2)).toMatchObject({
       type: "run.status_changed",
       payload: { to: "succeeded" },
+    });
+    expect(o.events.at(-1)).toMatchObject({
+      type: "timer.set",
+      payload: { purpose: "revert_watch" },
     });
     expect(o.replayMatches).toBe(true);
     // The gates are this repository's: the overlay's list, with lint and typecheck.
@@ -123,6 +129,7 @@ describe("factory simulate", () => {
       "typecheck",
       "lint",
       "fail_to_pass",
+      "post_merge_ci",
     ]);
   });
 
@@ -150,6 +157,7 @@ approvals:
       "open_pr#1",
       "review#1",
       "merge#1",
+      "verify_live#1",
     ]);
     expect(o.actions.map((a) => `${a.kind}:${a.stage}`)).toEqual([
       "approve:plan_review",
@@ -192,7 +200,7 @@ approvals:
     const gates = o.events.flatMap((e) =>
       e.type === "gate.result_recorded" ? [e.payload.gate] : [],
     );
-    expect(gates).toEqual(["protected_paths", "diff_limits", "secret_scan"]);
+    expect(gates).toEqual(["protected_paths", "diff_limits", "secret_scan", "post_merge_ci"]);
   });
 
   it("simulates another workflow by name: verify.pull-request in a verify-only factory", async () => {

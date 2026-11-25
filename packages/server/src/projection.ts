@@ -21,6 +21,7 @@ import type {
   GateSummary,
   InboxAction,
   InboxItem,
+  Limits,
   Principal,
   QuestionView,
   RunDetailResponse,
@@ -45,8 +46,13 @@ import {
   samePrincipal,
 } from "./agent-views.ts";
 
-/** The artifact type the workflow engine records an agent's resume bundle under (P1-18). */
+/**
+ * The artifact type the workflow engine recorded an agent's resume bundle under before Wave 8
+ * (P1-18). Newer logs carry it as `stage.completed.resume`; old ones are still read.
+ */
 const RESUME_ARTIFACT_TYPE = "harness/resume";
+/** An agent attempt's transcript (harness events, JSON lines), recorded by the engine (P1-33). */
+const TRANSCRIPT_ARTIFACT_TYPE = "harness/transcript";
 
 const FINAL = new Set<string>([
   "succeeded",
@@ -106,6 +112,9 @@ interface RunState {
   question?: Omit<QuestionView, "owner">;
   estimate?: CostEstimate;
   limits?: RecordedLimits;
+  /** `run.created.limits`, as the API names them. */
+  budgets?: RunDetailResponse["limits"];
+  transcripts: NonNullable<RunDetailResponse["transcripts"]>;
   stageKinds: Map<string, StageKind>;
   /** The latest known kind and enforcement of each gate, for passes without a plan. */
   gateSpecs: Map<string, Pick<GateRow, "kind" | "enforcement">>;
@@ -233,6 +242,19 @@ export function notRunReason(tier: GateTier, stoppedAt: string | undefined): str
     : `Not run: the pass stopped at ${stoppedAt}.`;
 }
 
+/** `run.created.limits` in the API's words. Undefined when nothing was recorded. */
+function budgetsOf(limits: Limits | undefined): RunDetailResponse["limits"] {
+  if (!limits) return undefined;
+  const minutes =
+    limits.max_minutes ?? (limits.max_hours === undefined ? undefined : limits.max_hours * 60);
+  const out = {
+    ...(limits.max_cost_usd === undefined ? {} : { maxCostUsd: limits.max_cost_usd }),
+    ...(minutes === undefined ? {} : { maxMinutes: minutes }),
+    ...(limits.max_gate_retries === undefined ? {} : { maxGateRetries: limits.max_gate_retries }),
+  };
+  return Object.keys(out).length === 0 ? undefined : out;
+}
+
 /** An incremental fold of the event log into API v0 read models. */
 export function createProjection(options: ProjectionOptions) {
   const log: FactoryEvent[] = [];
@@ -240,6 +262,8 @@ export function createProjection(options: ProjectionOptions) {
   const runs = new Map<string, RunState>();
   const workItems = new Map<string, WorkItem>();
   const artifacts = new Map<string, ArtifactManifest>();
+  /** Log positions of events on a run's stream that came before its run.created. */
+  const early = new Map<string, number[]>();
   const blobReferences = new Set<string>();
   const tombstones = new Set<string>();
 
@@ -408,6 +432,12 @@ export function createProjection(options: ProjectionOptions) {
         const m = e.payload.manifest;
         // A harness resume bundle (P1-18) is the engine's own bookkeeping, not a run artifact.
         if (m.type === RESUME_ARTIFACT_TYPE) break;
+        // A transcript is the stage's evidence: listed with the run's transcripts, not its artifacts.
+        if (m.type === TRANSCRIPT_ARTIFACT_TYPE) {
+          if (!run.transcripts.some((t) => t.hash === m.hash))
+            run.transcripts.push({ stage: m.producedBy.stage, hash: m.hash });
+          break;
+        }
         run.manifests.set(m.hash, m);
         if (run.verifyOnly) {
           // The first artifact a verify-only run records is the change being verified.
@@ -473,6 +503,9 @@ export function createProjection(options: ProjectionOptions) {
           channel: p.channel,
           at: e.occurredAt,
           ...(p.comment === undefined ? {} : { comment: p.comment }),
+          ...(p.comments === undefined || p.comments.length === 0
+            ? {}
+            : { comments: p.comments.map((c) => ({ ...c })) }),
         });
         if (p.decision === "reject" || p.decision === "request_changes") {
           approval.view.status = p.decision === "reject" ? "rejected" : "changes_requested";
@@ -586,10 +619,12 @@ export function createProjection(options: ProjectionOptions) {
             artifactHash: p.artifactHash,
           });
         }
-        if (!run.verifyOnly) run.stageKinds.set(p.stage.id, "gate");
+        // A live pass (verify_live, trigger post_effect) belongs to its own stage kind.
+        const kind = p.trigger === "post_effect" ? "verify_live" : "gate";
+        if (!run.verifyOnly) run.stageKinds.set(p.stage.id, kind);
         const item = rail(run, p.stage.id);
         if (!run.verifyOnly) {
-          item.kind = "gate";
+          item.kind = kind;
           item.attempts = p.stage.attempt;
           item.state = "running";
           s.currentStage = p.stage.id;
@@ -699,6 +734,12 @@ export function createProjection(options: ProjectionOptions) {
       }
     } else if (
       event.type === "artifact.recorded" &&
+      event.payload.manifest.type === TRANSCRIPT_ARTIFACT_TYPE
+    ) {
+      // Served from `blob` for the Trace tab; not one of the artifacts a card binds to.
+      blobReferences.add(event.payload.manifest.hash);
+    } else if (
+      event.type === "artifact.recorded" &&
       // Resume bundles carry an agent's session state: never listed, never served as blobs.
       event.payload.manifest.type !== RESUME_ARTIFACT_TYPE
     ) {
@@ -736,7 +777,8 @@ export function createProjection(options: ProjectionOptions) {
         if (p.parentRunId !== undefined) summary.parentRunId = p.parentRunId;
         if (p.retryOf !== undefined) summary.retryOf = p.retryOf;
         const estimate = readEstimate(p.params?.estimate);
-        const limits = readLimits(p.params?.limits);
+        const limits = readLimits(p.limits ?? p.params?.limits);
+        const budgets = budgetsOf(p.limits);
         runs.set(p.runId, {
           summary,
           verifyOnly: item?.source.type === "github.pull_request",
@@ -746,6 +788,8 @@ export function createProjection(options: ProjectionOptions) {
           approvals: new Map(),
           ...(estimate ? { estimate } : {}),
           ...(limits ? { limits } : {}),
+          ...(budgets ? { budgets } : {}),
+          transcripts: [],
           workItemId: p.workItemId,
           position,
           cards: new Map(),
@@ -754,8 +798,11 @@ export function createProjection(options: ProjectionOptions) {
           gateSpecs: new Map(),
           statusSince: event.occurredAt,
           activeMs: 0,
-          events: [],
+          // The run's stream may begin before run.created: the engine writes the work item
+          // first, in the same transaction (its payload names no run).
+          events: early.get(event.stream) ?? [],
         });
+        early.delete(event.stream);
       }
     }
 
@@ -764,6 +811,8 @@ export function createProjection(options: ProjectionOptions) {
     if (run) {
       run.events.push(position);
       applyToRun(run, event);
+    } else if (event.stream.startsWith("run:") && runId === event.stream.slice(4)) {
+      early.set(event.stream, [...(early.get(event.stream) ?? []), position]);
     }
     return true;
   }
@@ -1095,6 +1144,8 @@ export function createProjection(options: ProjectionOptions) {
         const question = questionOf(run);
         if (question) detail.question = clone(question);
         if (run.estimate) detail.estimate = clone(run.estimate);
+        if (run.budgets) detail.limits = clone(run.budgets);
+        if (run.transcripts.length > 0) detail.transcripts = clone(run.transcripts);
       }
       return detail;
     },

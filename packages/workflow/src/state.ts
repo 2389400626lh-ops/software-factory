@@ -18,6 +18,7 @@ import type {
   EventEnvelope,
   FactoryEvent,
   GitPointer,
+  Limits,
   Principal,
   RiskTier,
   RunStatus,
@@ -38,8 +39,27 @@ export const TERMINAL: ReadonlySet<RunStatus> = new Set([
   "rolled_back",
 ]);
 
-/** The artifact type that holds a harness session to resume (`ResumeBundle` JSON, by hash). */
+/**
+ * The artifact type that held a harness session to resume (`ResumeBundle` JSON, by hash), before
+ * `stage.completed` and `run.input_requested` carried it as `resume`. Still read, for old logs.
+ */
 export const RESUME_TYPE = "harness/resume";
+
+/** The artifact type of an agent attempt's transcript (harness events as JSON lines). */
+export const TRANSCRIPT_TYPE = "harness/transcript";
+
+/** A line comment on the artifact an approval binds to (plan review). */
+export type LineComment = { text: string; line?: number; quote?: string };
+
+/** What an agent is shown for a decision: the comment, then each line comment. */
+export function feedbackText(comment: string | undefined, comments: readonly LineComment[] = []) {
+  const lines = comments.map((c) => {
+    const at = c.line === undefined ? "" : `Line ${c.line}`;
+    const quote = c.quote === undefined ? "" : ` ("${c.quote}")`;
+    return at === "" && quote === "" ? c.text : `${at}${quote}: ${c.text}`.trimStart();
+  });
+  return [comment?.trim(), ...lines].filter((x): x is string => !!x).join("\n");
+}
 
 export type Feedback = {
   cause: "gate_failed" | "changes_requested" | "guidance";
@@ -95,6 +115,7 @@ export type ApprovalRecord = {
     channel: ApprovalDecidedPayload["channel"];
     group?: string;
     comment?: string;
+    comments?: LineComment[];
     at: string;
   }[];
   auto?: boolean;
@@ -133,6 +154,9 @@ export type LeaseRecord = {
   expiresAt: string;
 };
 
+/** The requester's answer to an agent's question, with the question it answers. */
+export type Answer = { questionId: string; text: string; question?: string };
+
 export type Current =
   | {
       kind: "agent";
@@ -140,13 +164,23 @@ export type Current =
       phase: "ready" | "leased";
       lease?: LeaseRecord;
       feedback?: Feedback;
-      answer?: { questionId: string; text: string };
+      answer?: Answer;
       /** The resume bundle to continue from, by blob hash. */
       resume?: string;
     }
   | { kind: "gates"; stage: StageInstance; passId: string }
   | { kind: "approval"; stage: StageInstance; approvalId?: string }
-  | { kind: "effect"; stage: StageInstance; key?: string }
+  | {
+      kind: "effect";
+      stage: StageInstance;
+      key?: string;
+      /** The merge joined the merge queue: the run waits for the queue to merge it. */
+      queued?: { since: string; number?: number };
+    }
+  /** `verify_live` is watching its gates on the commit that landed (`verifying_live`). */
+  | { kind: "live"; stage: StageInstance; passId: string }
+  /** A live gate failed: the revert pull request is open for review (`rolling_back`). */
+  | { kind: "rollback"; stage: StageInstance }
   | {
       kind: "question";
       stage: StageInstance;
@@ -168,6 +202,8 @@ export type RunView = {
   params: Record<string, unknown>;
   initiator: Principal;
   createdAt: string;
+  /** The run's budgets as `run.created` recorded them. Absent in logs from before Wave 8. */
+  limits?: Limits;
   status: RunStatus;
   reason?: string;
   /** The timer that ends the current wait, if any. */
@@ -192,7 +228,7 @@ export type RunView = {
   /** The latest resume bundle per stage id, by blob hash. */
   sessions: Record<string, string>;
   /** Inputs waiting for a stage's next attempt. */
-  pending: Record<string, { feedback?: Feedback; answer?: { questionId: string; text: string } }>;
+  pending: Record<string, { feedback?: Feedback; answer?: Answer }>;
   lastComment?: string;
   lastGuidance?: string;
   passes: Record<string, PassRecord>;
@@ -205,7 +241,31 @@ export type RunView = {
   timers: Record<string, TimerRecord>;
   timerSeq: number;
   usage: Usage[];
+  /** The change landed on its base branch: by the merge effector, or by the merge queue. */
+  merged?: MergedChange;
+  /** The landed change was reverted (`change.reverted`). */
+  reverted?: { at: string; sha?: string; detectedBy: string };
+  /** The revert watch: the end of its window, and how many searches it has scheduled. */
+  revertWatch?: { until: string; tries: number };
 };
+
+export type MergedChange = {
+  /** The commit on the base branch. */
+  sha: string;
+  /** The change's head commit it merged. */
+  headSha: string;
+  at: string;
+  /** The `git/change` version the merge applied, when known. */
+  changeHash?: string;
+  /** The pull request. */
+  number?: number;
+  url?: string;
+};
+
+/** The idempotency key of a run's revert: a person's `revert` and a rollback share it. */
+export const revertKeyOf = (runId: string) => `${runId}:revert:1:github.revert`;
+/** The timer that closes a `verify_live` pass's window. */
+export const windowTimerOf = (passId: string) => `${passId}:window`;
 
 export const stageKey = (s: StageInstance) => `${s.id}#${s.attempt}`;
 const same = (a: StageInstance | undefined, b: StageInstance | undefined) =>
@@ -300,6 +360,23 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           ...(p.blocked?.gate === undefined ? {} : { gate: p.blocked.gate }),
           ...(s.lastPassId === undefined ? {} : { passId: s.lastPassId }),
         };
+      } else if (p.to === "verifying_live" && p.stage) {
+        // A live pass over the change that landed, opened with the stage (verify_live).
+        const key = stageKey(p.stage);
+        const n = (s.passCount[key] ?? 0) + 1;
+        s.passCount[key] = n;
+        const passId = passIdFor(s.runId, p.stage, n);
+        s.passes[passId] = {
+          passId,
+          stage: p.stage,
+          artifactHash: s.merged?.changeHash ?? currentChange(s)?.hash ?? "",
+          trigger: p.reason ?? "stage_started",
+          results: {},
+        };
+        s.lastPassId = passId;
+        s.current = { kind: "live", stage: p.stage, passId };
+      } else if (p.to === "rolling_back" && p.stage) {
+        s.current = { kind: "rollback", stage: p.stage };
       } else if (p.to === "awaiting_input" && p.reason === "gate_inconclusive" && p.stage) {
         s.current = { kind: "inconclusive", stage: p.stage, passId: s.lastPassId ?? "" };
       } else if (TERMINAL.has(p.to)) {
@@ -309,6 +386,25 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
     }
     case "run.risk_classified":
       s.risk = { tier: e.payload.tier, rule: e.payload.rule };
+      break;
+    case "change.resolved": {
+      const p = e.payload;
+      if (p.resolution === "merged" && p.mergeSha !== undefined)
+        s.merged = {
+          sha: p.mergeSha,
+          headSha: p.headSha,
+          at: e.occurredAt,
+          ...(p.artifactHash === undefined ? {} : { changeHash: p.artifactHash }),
+          ...(p.url === undefined ? {} : { url: p.url }),
+        };
+      break;
+    }
+    case "change.reverted":
+      s.reverted ??= {
+        at: e.occurredAt,
+        detectedBy: e.payload.detectedBy,
+        ...(e.payload.revertSha === undefined ? {} : { sha: e.payload.revertSha }),
+      };
       break;
     case "work_item.classified":
       if (e.payload.class !== undefined) s.workClass = e.payload.class;
@@ -349,6 +445,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       break;
     case "stage.completed":
       if (e.payload.usage) s.usage.push(e.payload.usage);
+      if (e.payload.resume !== undefined) s.sessions[e.payload.stage.id] = e.payload.resume;
       break;
     case "stage.retry_scheduled": {
       const p = e.payload;
@@ -400,8 +497,10 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         ...(m.git === undefined ? {} : { git: m.git }),
         ...(m.supersedes === undefined ? {} : { supersedes: m.supersedes }),
       };
+      // Old logs recorded the resume bundle as an artifact; transcripts are evidence. Neither is
+      // one of the run's named artifacts.
       if (m.type === RESUME_TYPE) s.sessions[m.producedBy.stage.id] = m.hash;
-      else {
+      else if (m.type !== TRANSCRIPT_TYPE) {
         s.artifacts[m.name] = record;
         s.versions.push(record);
       }
@@ -426,6 +525,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       }
       break;
     case "run.input_requested":
+      if (e.payload.resume !== undefined) s.sessions[e.payload.stage.id] = e.payload.resume;
       s.current = {
         kind: "question",
         stage: e.payload.stage,
@@ -438,7 +538,13 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
     case "run.input_received":
       if (s.current.kind === "question" && s.current.questionId === e.payload.questionId) {
         const id = s.current.stage.id;
-        s.pending[id] = { answer: { questionId: e.payload.questionId, text: e.payload.answer } };
+        s.pending[id] = {
+          answer: {
+            questionId: e.payload.questionId,
+            text: e.payload.answer,
+            question: s.current.question,
+          },
+        };
       }
       break;
     case "gate.pass_started": {
@@ -516,9 +622,11 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           channel: p.channel,
           ...(p.group === undefined ? {} : { group: p.group }),
           ...(p.comment === undefined ? {} : { comment: p.comment }),
+          ...(p.comments === undefined ? {} : { comments: p.comments }),
           at: e.occurredAt,
         });
-      if (p.comment !== undefined) s.lastComment = p.comment;
+      if (p.comment !== undefined || (p.comments?.length ?? 0) > 0)
+        s.lastComment = feedbackText(p.comment, p.comments);
       if (a && p.decision === "request_changes") a.status = "changes_requested";
       if (a && p.decision === "reject") a.status = "rejected";
       break;
@@ -573,6 +681,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         fx.status = "succeeded";
         if (e.payload.result !== undefined) fx.result = e.payload.result;
         if (e.payload.externalUrl !== undefined) fx.externalUrl = e.payload.externalUrl;
+        if (fx.effect === "github.merge_pull_request") merge(s, fx, e.occurredAt);
       }
       break;
     }
@@ -599,6 +708,11 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       if (p.purpose === "wait" || p.purpose === "input_expiry") {
         if (p.approvalId === undefined && !p.timerId.includes(":retry:")) s.waitTimer = p.timerId;
       }
+      if (p.purpose === "revert_watch")
+        s.revertWatch = {
+          until: s.revertWatch?.until ?? p.fireAt,
+          tries: (s.revertWatch?.tries ?? 0) + 1,
+        };
       break;
     }
     case "timer.fired":
@@ -612,6 +726,34 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       break;
   }
   return s;
+}
+
+/**
+ * A merge effect's result: queued (the run waits for the queue), or merged (the change landed).
+ * The effector reports `{ number, url, headSha, status, mergeSha }`; older or scripted ones
+ * `{ merged: true, sha }`.
+ */
+function merge(s: RunView, fx: EffectRecord, at: string) {
+  const r = fx.result ?? {};
+  const str = (v: unknown) => (typeof v === "string" && v !== "" ? v : undefined);
+  const number = typeof r.number === "number" ? r.number : undefined;
+  if (r.status === "queued") {
+    if (s.current.kind === "effect" && s.current.key === fx.key)
+      s.current.queued = { since: at, ...(number === undefined ? {} : { number }) };
+    return;
+  }
+  const sha = str(r.mergeSha) ?? str(r.sha);
+  if (sha === undefined) return;
+  const change = s.versions.find((v) => v.hash === fx.artifactHash);
+  const url = str(r.url);
+  s.merged = {
+    sha,
+    headSha: str(r.headSha) ?? change?.git?.commit ?? sha,
+    at,
+    ...(fx.artifactHash === undefined ? {} : { changeHash: fx.artifactHash }),
+    ...(number === undefined ? {} : { number }),
+    ...(url === undefined ? {} : { url }),
+  };
 }
 
 /** The first fold step: `run.created` after `work_item.created` fills in the pinned config. */
@@ -628,6 +770,7 @@ export function reduceRunCreated(view: RunView | null, envelope: EventEnvelope):
     params: (e.payload.params ?? {}) as Record<string, unknown>,
     initiator: e.payload.initiator,
     createdAt: e.occurredAt,
+    ...(e.payload.limits === undefined ? {} : { limits: e.payload.limits }),
   };
 }
 

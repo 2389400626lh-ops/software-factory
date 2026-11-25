@@ -308,6 +308,7 @@ export function applyEffect(
   runStream: string,
   run: string,
   artifact: string,
+  result?: Record<string, unknown>,
 ): EventEnvelope {
   const effector: Actor = {
     kind: "effector",
@@ -327,7 +328,13 @@ export function applyEffect(
   return emit(
     "effect.succeeded",
     runStream,
-    { runId: run, idempotencyKey: key, effect: "github.merge_pull_request", kind: "effector" },
+    {
+      runId: run,
+      idempotencyKey: key,
+      effect: "github.merge_pull_request",
+      kind: "effector",
+      ...(result === undefined ? {} : { result }),
+    },
     { actor: effector },
   );
 }
