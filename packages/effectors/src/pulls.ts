@@ -154,8 +154,12 @@ export async function comment(context: Context) {
     options: { client },
     path,
     signal,
-    marker,
   } = context;
+  const update = request.params.mode === "update_in_place";
+  const revision = request.params.revision;
+  if (update && (!positiveInt(revision) || !/^r_[A-Za-z0-9]+$/.test(request.runId)))
+    return fail("invalid_params", "Updating a status comment requires a run and positive revision");
+  const marker = update ? `<!-- factory:status ${request.runId} -->` : context.marker;
   const target =
     request.params.number ??
     sourceNumber(context, "issue") ??
@@ -174,12 +178,32 @@ export async function comment(context: Context) {
     const comment = object(value);
     return { id: number(comment.id), number: target, url: link(comment.html_url) };
   };
-  const existing = prior.value.find((item) => hasMarker(item, context, "start"));
-  if (existing) return applied(decode(existing));
+  const existing = prior.value.find((item) => hasMarker(item, { ...context, marker }, "start"));
+  const body = [
+    marker,
+    ...(update ? [`<!-- factory:revision ${revision} -->`] : []),
+    escapeMarkers(text),
+  ].join("\n\n");
+  if (existing) {
+    if (!update) return applied(decode(existing));
+    const previous = Number(
+      String(existing.body)
+        .split("\n\n")[1]
+        ?.match(/^<!-- factory:revision (\d+) -->$/)?.[1] ?? 0,
+    );
+    if (previous >= Number(revision)) return applied(decode(existing));
+    return asEffect(
+      await client.request(`${path}/issues/comments/${number(existing.id)}`, decode, {
+        method: "PATCH",
+        body: { body },
+        signal,
+      }),
+    );
+  }
   return asEffect(
     await client.request(endpoint, decode, {
       method: "POST",
-      body: { body: `${marker}\n\n${escapeMarkers(text)}` },
+      body: { body },
       signal,
     }),
   );

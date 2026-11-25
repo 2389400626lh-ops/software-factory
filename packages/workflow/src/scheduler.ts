@@ -50,6 +50,7 @@ import type { ForgeObserver } from "./observe.ts";
 import {
   type Current,
   currentChange,
+  isIssueStatus,
   type PassRecord,
   REVIEW_RESPONSE,
   type RunView,
@@ -158,7 +159,12 @@ export function createScheduler(options: SchedulerOptions) {
     if (!after || started?.status !== "started") return { skipped: true };
     // A run that ended (a cancel accepted) makes no new write, even for an effect started before;
     // only its revert runs after the end.
-    if (TERMINAL.has(after.status) && started.stage.id !== "revert") return { skipped: true };
+    if (
+      TERMINAL.has(after.status) &&
+      started.stage.id !== "revert" &&
+      !isIssueStatus(started, after.runId)
+    )
+      return { skipped: true };
     const approval = fx.approvalId === undefined ? undefined : after.approvals[fx.approvalId];
     const change = fx.artifactHash === undefined ? undefined : gitChangeOf(after, fx.artifactHash);
     const request: EffectRequest = {

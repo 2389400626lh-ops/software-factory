@@ -258,6 +258,13 @@ export async function agentForge(options: {
       const role = roles.get(login);
       return role ? json({ permission: role, role_name: role, user: user(login) }) : missing();
     }
+    const editComment = /^\/issues\/comments\/(\d+)$/.exec(rest);
+    if (editComment && method === "PATCH") {
+      const comment = [...comments.values()].flat().find((c) => c.id === Number(editComment[1]));
+      if (!comment) return missing();
+      comment.body = body.body;
+      return json(comment);
+    }
     const issueComments = /^\/issues\/(\d+)\/comments$/.exec(rest);
     if (issueComments) {
       const n = Number(issueComments[1]);

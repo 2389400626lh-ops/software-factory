@@ -33,6 +33,7 @@ import type {
   EventEnvelope,
   EvidenceRef,
   Exclusion,
+  FactoryEvent,
   GateStage,
   IntakeEventReceivedPayload,
   Limits,
@@ -72,6 +73,7 @@ import type {
   ProducedArtifact,
   TriageResult,
 } from "./contract.ts";
+import { issueStatus } from "./issue-status.ts";
 import type { PullState, RevertFound } from "./observe.ts";
 import { durationMs } from "./simple.ts";
 import {
@@ -81,6 +83,7 @@ import {
   type EffectRecord,
   feedbackText,
   foldRun,
+  isIssueStatus,
   type LineComment,
   type PassRecord,
   REVIEW_RESPONSE,
@@ -915,10 +918,15 @@ function recordArtifact(m: M, a: ProducedArtifact, stage: StageInstance, derived
     // supersedes the previous review round even when the two head hashes match.
     for (const approval of Object.values(m.s.approvals)) {
       if (approval.status !== "open" || !approval.guidance?.length) continue;
-      const stale = approval.bindsTo.find(b => b.name === a.name && b.hash === a.hash);
-      if (stale) emit(m, "approval.invalidated", {
-        runId: m.s.runId, approvalId: approval.approvalId, cause: "new_artifact_version", stale, currentHash: a.hash,
-      });
+      const stale = approval.bindsTo.find((b) => b.name === a.name && b.hash === a.hash);
+      if (stale)
+        emit(m, "approval.invalidated", {
+          runId: m.s.runId,
+          approvalId: approval.approvalId,
+          cause: "new_artifact_version",
+          stale,
+          currentHash: a.hash,
+        });
     }
     return;
   }
@@ -2045,7 +2053,7 @@ function effectStarted(m: M, key: string) {
   const fx = m.s.effects[key];
   if (fx?.status !== "requested") return;
   const revert = fx.stage.id === "revert";
-  if (TERMINAL.has(m.s.status) && !revert) return;
+  if (TERMINAL.has(m.s.status) && !revert && !isIssueStatus(fx, m.s.runId)) return;
   if (
     fx.kind === "effector" &&
     (m.actor.kind !== "effector" || m.actor.approvalId !== fx.approvalId)
@@ -2441,7 +2449,7 @@ function act(
       // An outward write that started and whose outcome isn't recorded may have happened, or may
       // still: cancel after it, so a canceled run never writes to the forge afterwards.
       const writing = Object.values(s.effects).find(
-        (fx) => fx.status === "started" && fx.stage.id !== "revert",
+        (fx) => fx.status === "started" && fx.stage.id !== "revert" && !isIssueStatus(fx, s.runId),
       );
       if (writing)
         refuse(
@@ -2765,6 +2773,21 @@ export function decideRun(
   } catch (error) {
     if (error instanceof Refused) return { refusal: error.refusal };
     throw error;
+  }
+  if (m.s && /^github\.issue(?:[._]|$)/.test(m.s.workItem.source.type)) {
+    for (const fact of [...m.facts]) {
+      const body = issueStatus(m.s, fact as unknown as FactoryEvent);
+      if (!body) continue;
+      const revision = (m.s.issueStatusRevision ?? 0) + 1;
+      emit(m, "effect.requested", {
+        runId: m.s.runId,
+        stage: { id: "issue_status", attempt: revision },
+        effect: "github.comment",
+        kind: "outbox",
+        idempotencyKey: `${m.s.runId}:issue-status:${revision}:github.comment`,
+        params: { mode: "update_in_place", revision, body },
+      });
+    }
   }
   return { facts: m.facts };
 }

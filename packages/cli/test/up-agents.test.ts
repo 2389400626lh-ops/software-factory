@@ -496,6 +496,23 @@ describe("factory up --agents: an issue to a merged pull request", () => {
     await approvePlan(s, runId);
     const done = await reviewAndMerge(s, runId);
 
+    const status = s.forge.comments.get(1) ?? [];
+    expect(status).toHaveLength(1);
+    expect(status[0]?.body).toContain("The change was merged in [pull request #");
+    const writes = s.forge.requests.filter(
+      (r) =>
+        (r.method === "POST" && r.path.endsWith("/issues/1/comments")) ||
+        (r.method === "PATCH" && r.path.endsWith(`/issues/comments/${status[0]?.id}`)),
+    );
+    expect(writes.map((r) => r.method)).toEqual(["POST", "PATCH", "PATCH", "PATCH"]);
+    const bodies = writes.map((r) => (r.body as { body: string }).body);
+    expect(bodies[0]).toContain("bugfix with medium risk");
+    expect(bodies[1]).toContain("plan is ready and waiting for approval");
+    expect(bodies[2]).toContain(
+      `[pull request #${s.forge.pulls[0]?.number}](<https://github.example/`,
+    );
+    expect(bodies.every((body) => !/localhost|127\.0\.0\.1/.test(body))).toBe(true);
+
     // The stages ran in order, each once.
     const started = done.events
       .filter((e) => e.type === "stage.started")

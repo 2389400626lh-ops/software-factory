@@ -342,6 +342,7 @@ export function scriptedEffectors(script: Record<string, EffectScript[]> = {}): 
   const tries = new Map<string, number>();
   /** The pull request each run opened, by run id. */
   const opened = new Map<string, number>();
+  let nextPullNumber = 100;
   const list = Object.entries(APPROVAL).map(
     ([name, requiresApproval]): Effector => ({
       name,
@@ -369,8 +370,9 @@ export function scriptedEffectors(script: Record<string, EffectScript[]> = {}): 
         // a new one.
         const number =
           name === "github.merge_pull_request" || name === "github.mark_ready"
-            ? (opened.get(req.runId) ?? 100 + applied.size)
-            : 100 + applied.size;
+            ? (opened.get(req.runId) ?? nextPullNumber)
+            : nextPullNumber;
+        if (name !== "github.comment") nextPullNumber++;
         if (name === "github.open_pull_request") opened.set(req.runId, number);
         const url = `https://github.example/${req.workItem.repo ?? "acme/app"}/pull/${number}`;
         const pull = { number, url, headSha: req.change?.git.headSha ?? "" };

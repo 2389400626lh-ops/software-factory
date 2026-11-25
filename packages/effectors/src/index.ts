@@ -38,7 +38,11 @@ export function createEffectors(options: EffectorsOptions): Effector[] {
             );
 
           const marker = `<!-- factory:effect ${request.idempotencyKey} -->`;
-          const key = JSON.stringify([name, slug.toLowerCase(), request.idempotencyKey]);
+          const delivery =
+            name === "github.comment" && request.params.mode === "update_in_place"
+              ? `status:${request.runId}`
+              : request.idempotencyKey;
+          const key = JSON.stringify([name, slug.toLowerCase(), delivery]);
           // Serialize overlapping deliveries. Each delivery still reconciles through GitHub.
           const previous = pending.get(key);
           const execution = (async () => {

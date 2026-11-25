@@ -145,6 +145,14 @@ export type EffectRecord = {
   retryable?: boolean;
 };
 
+export function isIssueStatus(fx: EffectRecord, runId: string) {
+  return (
+    fx.kind === "outbox" &&
+    fx.effect === "github.comment" &&
+    fx.key === `${runId}:issue-status:${fx.stage.attempt}:github.comment`
+  );
+}
+
 export type TimerRecord = {
   timerId: string;
   purpose: TimerPurpose;
@@ -203,6 +211,7 @@ export type Current =
 export type RunView = {
   runId: string;
   lastEventId: string;
+  issueStatusRevision?: number;
   workItem: WorkItem;
   template: { name: string; version: number; digest: string };
   configDigest: string;
@@ -728,7 +737,9 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         status: "requested",
         tries: (before?.tries ?? 0) + 1,
       };
-      if (s.current.kind === "effect" && same(s.current.stage, p.stage))
+      if (isIssueStatus(s.effects[p.idempotencyKey] as EffectRecord, s.runId))
+        s.issueStatusRevision = p.stage.attempt;
+      else if (s.current.kind === "effect" && same(s.current.stage, p.stage))
         s.current.key = p.idempotencyKey;
       break;
     }
