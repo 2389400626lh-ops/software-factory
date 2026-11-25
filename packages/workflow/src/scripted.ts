@@ -1,0 +1,366 @@
+/**
+ * Scripted stand-ins for the work the engine hands out: an `AgentStageExecutor`, a
+ * `GatePassRunner` and `Effector`s that follow a script instead of doing anything. `simulate`
+ * runs the real engine with them; the package's tests use them as fakes.
+ */
+import type { GateSpec, Principal, StageInstance } from "@agentrail/contracts";
+import type { ResumeBundle } from "@agentrail/harness";
+import { digestOf, gitChangeHash, sha256Hex } from "./canonical.ts";
+import type {
+  AgentStageExecutor,
+  AgentStageHooks,
+  AgentStageOutcome,
+  AgentStageRequest,
+  BlobStore,
+  Effector,
+  EffectRequest,
+  EffectResult,
+  GatePassRequest,
+  GatePassRunner,
+  ProducedArtifact,
+  TriageResult,
+} from "./contract.ts";
+
+/** One attempt of an agent stage. */
+export type AgentScript =
+  | "submit"
+  | { question: string; options?: string[] }
+  | { no_op: string }
+  | { fail: string; retryable?: boolean }
+  | "budget_exceeded"
+  /** Run until aborted (a cancel, a lost lease, shutdown), heartbeating; then `canceled`. */
+  | "hang"
+  /** Never return and never heartbeat: a crashed worker. */
+  | "crash";
+
+export type ScriptedExecutorOptions = {
+  blobs: BlobStore;
+  /** Per stage id, one entry per attempt in order. Missing entries submit. */
+  script?: Record<string, AgentScript[]>;
+  /** What a triage stage answers (merged over a low-risk bugfix). */
+  triage?: Partial<TriageResult>;
+  /** Cost of each attempt. */
+  costUsd?: number;
+  /** A run whose bundle the executor exports with every outcome. Default true. */
+  exportResume?: boolean;
+};
+
+export type ScriptedExecutor = AgentStageExecutor & {
+  requests: AgentStageRequest[];
+  /** Resolves when an attempt of `stageId` has started. */
+  started(stageId: string): Promise<AgentStageRequest>;
+};
+
+function bundle(req: AgentStageRequest, turns: number): ResumeBundle {
+  return {
+    version: 1,
+    harness: req.harness === "codex" ? "codex" : "claude-code",
+    driver: "scripted",
+    runId: req.runId,
+    stageId: req.stage.id,
+    sessionId: `session-${req.runId}-${req.stage.id}`,
+    turns,
+    cwd: "/workspace",
+    stateFiles: [],
+    usage: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+    },
+    cost: { usd: 0, source: "unknown" },
+  } as ResumeBundle;
+}
+
+export function scriptedExecutor(options: ScriptedExecutorOptions): ScriptedExecutor {
+  const requests: AgentStageRequest[] = [];
+  const counts = new Map<string, number>();
+  const waiters = new Map<string, ((r: AgentStageRequest) => void)[]>();
+  const usage = () => ({
+    costUsd: options.costUsd ?? 0.25,
+    inputTokens: 1000,
+    outputTokens: 200,
+    activeMs: 60_000,
+  });
+
+  async function produce(req: AgentStageRequest): Promise<ProducedArtifact[]> {
+    const out: ProducedArtifact[] = [];
+    for (const o of req.outputs) {
+      if (o.type === "git/change") {
+        const headSha = sha256Hex(`${req.runId}:${req.stage.id}:${req.stage.attempt}`).slice(0, 40);
+        const git = {
+          repo: req.repo.slug,
+          ref: req.pushRef ?? `refs/heads/factory/${req.runId}/${req.stage.id}`,
+          baseRef: req.repo.baseRef,
+          baseSha: req.repo.baseSha,
+          headSha,
+        };
+        out.push({ name: o.name, type: o.type, hash: gitChangeHash(git), git });
+      } else if (o.type === "factory/triage") {
+        const result: TriageResult = {
+          class: "bugfix",
+          risk: "low",
+          summary: req.workItem.title,
+          ...options.triage,
+        };
+        const text = JSON.stringify(result);
+        const hash = await options.blobs.put(text, "application/json");
+        out.push({
+          name: o.name,
+          type: o.type,
+          hash,
+          mediaType: "application/json",
+          sizeBytes: text.length,
+        });
+      } else {
+        const text = `# ${req.workItem.title}\n\nAttempt ${req.stage.attempt} of ${req.stage.id}.${req.feedback ? `\n\nAddressed: ${req.feedback.text}` : ""}\n`;
+        const hash = await options.blobs.put(text, "text/markdown");
+        out.push({
+          name: o.name,
+          type: o.type,
+          hash,
+          mediaType: "text/markdown",
+          sizeBytes: text.length,
+        });
+      }
+    }
+    return out;
+  }
+
+  return {
+    requests,
+    started(stageId) {
+      const found = requests.find(
+        (r) => r.stage.id === stageId && !(r as { claimed?: boolean }).claimed,
+      );
+      if (found) return Promise.resolve(found);
+      return new Promise((resolve) => {
+        const list = waiters.get(stageId) ?? [];
+        list.push(resolve);
+        waiters.set(stageId, list);
+      });
+    },
+    async run(req: AgentStageRequest, hooks: AgentStageHooks): Promise<AgentStageOutcome> {
+      requests.push(structuredClone(req));
+      for (const w of waiters.get(req.stage.id) ?? []) w(req);
+      waiters.delete(req.stage.id);
+      const n = counts.get(req.stage.id) ?? 0;
+      counts.set(req.stage.id, n + 1);
+      const step = options.script?.[req.stage.id]?.[n] ?? "submit";
+      const resume = options.exportResume === false ? {} : { resume: bundle(req, n + 1) };
+      if (step === "crash") return new Promise<AgentStageOutcome>(() => {});
+      if (step === "hang") {
+        while (!hooks.signal.aborted) {
+          if (!(await hooks.heartbeat())) break;
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 5);
+            hooks.signal.addEventListener("abort", () => {
+              clearTimeout(t);
+              resolve();
+            });
+          });
+        }
+        return { kind: "canceled", usage: usage() };
+      }
+      if (step === "submit")
+        return {
+          kind: "submitted",
+          artifacts: await produce(req),
+          usage: usage(),
+          summary: "Done.",
+          ...resume,
+        };
+      if (step === "budget_exceeded") return { kind: "budget_exceeded", usage: usage(), ...resume };
+      if ("question" in step)
+        return {
+          kind: "question",
+          questionId: `q-${req.stage.id}-${req.stage.attempt}`,
+          question: step.question,
+          ...(step.options ? { options: step.options } : {}),
+          usage: usage(),
+          resume: bundle(req, n + 1),
+        };
+      if ("no_op" in step) return { kind: "no_op", reason: step.no_op, usage: usage() };
+      return {
+        kind: "failed",
+        error: { code: "agent_failed", message: step.fail },
+        retryable: step.retryable ?? false,
+        usage: usage(),
+        ...resume,
+      };
+    },
+  };
+}
+
+/** One gate pass. */
+export type GateScript =
+  | "satisfied"
+  | "failed"
+  | "error"
+  | "inconclusive"
+  | {
+      outcome: "satisfied" | "failed" | "error" | "inconclusive";
+      gate?: string;
+      fingerprint?: string;
+    }
+  /** The runner itself fails (no result). */
+  | "broken";
+
+export type ScriptedGatesOptions = {
+  blobs: BlobStore;
+  script?: GateScript[];
+  /** The gate specs, for kind and enforcement. */
+  specs?: Record<string, GateSpec>;
+  /** Where the runner records its gate.* events (the engine's `recordGateEvents`). */
+  record?: (
+    runId: string,
+    facts: { key: string; type: string; payload: unknown }[],
+  ) => Promise<unknown>;
+};
+
+export function scriptedGates(
+  options: ScriptedGatesOptions,
+): GatePassRunner & { requests: GatePassRequest[] } {
+  const requests: GatePassRequest[] = [];
+  return {
+    requests,
+    async run(req) {
+      requests.push(structuredClone(req));
+      const raw = options.script?.[requests.length - 1] ?? "satisfied";
+      if (raw === "broken")
+        return {
+          ok: false,
+          error: { code: "verifier_down", message: "the verifier didn't start" },
+        };
+      const step = typeof raw === "string" ? { outcome: raw } : raw;
+      const spec = (g: string) => options.specs?.[g];
+      const base = { runId: req.runId, stage: req.stage, passId: req.passId };
+      const facts: { key: string; type: string; payload: unknown }[] = [];
+      const fact = (type: string, payload: Record<string, unknown>) =>
+        facts.push({
+          key: `${req.passId}:${facts.length + 1}`,
+          type,
+          payload: { ...base, ...payload },
+        });
+      fact("gate.pass_started", {
+        trigger: "submit",
+        artifactHash: req.change.hash,
+        baseSha: req.change.git.baseSha,
+        gates: req.gates,
+      });
+      const mandatoryGates = req.gates.filter((g) =>
+        (spec(g)?.enforcement ?? "hard_mandatory").endsWith("_mandatory"),
+      );
+      const failing =
+        step.outcome === "satisfied" ? undefined : (step.gate ?? mandatoryGates[0] ?? req.gates[0]);
+      let stoppedAt: string | undefined;
+      for (const gate of req.gates) {
+        if (stoppedAt !== undefined) break;
+        const result =
+          gate === failing ? (step.outcome === "failed" ? "fail" : step.outcome) : "pass";
+        fact("gate.result_recorded", {
+          gate,
+          kind: spec(gate)?.kind ?? "command",
+          enforcement: spec(gate)?.enforcement ?? "hard_mandatory",
+          result,
+          artifactHash: req.change.hash,
+          baseSha: req.change.git.baseSha,
+          definitionDigest: digestOf(spec(gate) ?? { gate }),
+          cached: false,
+          execution: 1,
+          evidence: [],
+          ...(result === "fail"
+            ? { fingerprint: step.fingerprint ?? `${gate}:${req.stage.attempt}` }
+            : {}),
+        });
+        if (gate === failing && (result === "fail" || result === "error")) stoppedAt = gate;
+      }
+      fact("gate.pass_completed", {
+        artifactHash: req.change.hash,
+        outcome: step.outcome,
+        ...(stoppedAt ? { stoppedAt } : {}),
+      });
+      await options.record?.(req.runId, facts);
+      if (step.outcome !== "failed") return { ok: true, value: { outcome: step.outcome } };
+      const text = `${failing} failed on ${req.change.git.headSha.slice(0, 12)}: 1 test failed (test_parse_empty).`;
+      const hash = await options.blobs.put(text, "text/markdown");
+      return { ok: true, value: { outcome: "failed", feedback: { hash, text } } };
+    },
+  };
+}
+
+export type EffectScript = "ok" | "fail" | "retryable";
+
+export type ScriptedEffectors = Effector[] & {
+  /** Every call, in order (a redelivery included). */
+  calls: EffectRequest[];
+  /** Distinct effects carried out, by idempotency key. */
+  applied: Map<string, EffectResult>;
+};
+
+const APPROVAL: Record<string, boolean> = {
+  "github.open_pull_request": false,
+  "github.comment": false,
+  "github.mark_ready": false,
+  "github.merge_pull_request": true,
+  "github.revert": false,
+};
+
+/** The built-in 1b effectors, idempotent by key: a second call returns the first call's result. */
+export function scriptedEffectors(script: Record<string, EffectScript[]> = {}): ScriptedEffectors {
+  const calls: EffectRequest[] = [];
+  const applied = new Map<string, EffectResult>();
+  const tries = new Map<string, number>();
+  const list = Object.entries(APPROVAL).map(
+    ([name, requiresApproval]): Effector => ({
+      name,
+      requiresApproval,
+      async apply(req) {
+        calls.push(structuredClone(req));
+        const earlier = applied.get(req.idempotencyKey);
+        if (earlier) return earlier;
+        const n = tries.get(req.idempotencyKey) ?? 0;
+        tries.set(req.idempotencyKey, n + 1);
+        const step = script[name]?.[n] ?? "ok";
+        if (step === "fail")
+          return {
+            ok: false,
+            error: { code: "forge_refused", message: `${name} was refused` },
+            retryable: false,
+          };
+        if (step === "retryable")
+          return {
+            ok: false,
+            error: { code: "forge_unavailable", message: "502 from the forge" },
+            retryable: true,
+          };
+        const number = 100 + applied.size;
+        const result: EffectResult = {
+          ok: true,
+          result:
+            name === "github.merge_pull_request"
+              ? { merged: true, sha: req.change?.git.headSha ?? "" }
+              : {
+                  number,
+                  url: `https://github.example/${req.workItem.repo ?? "acme/app"}/pull/${number}`,
+                  headSha: req.change?.git.headSha ?? "",
+                },
+          externalUrl: `https://github.example/${req.workItem.repo ?? "acme/app"}/pull/${number}`,
+        };
+        applied.set(req.idempotencyKey, result);
+        return result;
+      },
+    }),
+  );
+  return Object.assign(list, { calls, applied });
+}
+
+export const SIMULATED = {
+  owner: { kind: "user", id: "owner" } as Principal,
+  reviewer: { kind: "user", id: "reviewer" } as Principal,
+  requester: { kind: "user", id: "requester" } as Principal,
+  agent: { kind: "bot", id: "factory[bot]" } as Principal,
+};
+
+export type { StageInstance };

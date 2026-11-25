@@ -1,0 +1,528 @@
+/**
+ * Compile: from a `.factory/` directory's documents to the workflows a run can execute.
+ *
+ * A compiled workflow is self-contained: its effective definition (`extends:` applied), and every
+ * gate, approval policy, agent, task profile, runner and pool its stages use, plus the factory's
+ * routing and defaults. It is pinned by a `TemplatePin` (name, version and the digest of the
+ * canonical effective definition) and identified as a whole by `configDigest`, the digest of the
+ * canonical JSON of everything a run reads (`RunConfig`). `run.created` records both, and the
+ * coordinator stores the `RunConfig` in the blob store under its digest, so a run keeps the
+ * configuration it started with across restarts and config changes.
+ *
+ * Errors are values that name the file and the JSON Pointer of the offending value.
+ */
+import {
+  type AgentStage,
+  type ApprovalPolicySpec,
+  type ArtifactDecl,
+  type Defaults,
+  type Factory,
+  type GateSpec,
+  type Pool,
+  type PoolSpec,
+  type RoutingEntry,
+  type Runner,
+  type RunnerSpec,
+  type Stage,
+  type TaskProfile,
+  type TaskProfileSpec,
+  type TemplatePin,
+  validate,
+  type WorkflowDefinition,
+  type WorkItem,
+} from "@agentrail/contracts";
+import { canonical, digestOf, hashBytes } from "./canonical.ts";
+import { checkCel, isTemplate, scopeOf } from "./cel.ts";
+import type { AgentDefinition, Result } from "./contract.ts";
+import { type ExtendsEntry, isRec, type Rec, resolveExtendsIn } from "./overlay.ts";
+import { builtinTemplates } from "./templates.ts";
+
+/** One parsed YAML document of a `.factory/` directory. */
+export type FactoryDocument = { file: string; data: unknown };
+
+export type CompileError = {
+  file: string;
+  /** JSON Pointer into the document (`/spec/stages/2/when`). */
+  path: string;
+  code: string;
+  message: string;
+};
+
+export type LoadAgent = (
+  name: string,
+) => Promise<Result<AgentDefinition>> | Result<AgentDefinition>;
+
+/** Everything a run reads from its configuration. Its canonical JSON digest is `configDigest`. */
+export type RunConfig = {
+  pin: TemplatePin;
+  source: { file: string; extends?: string };
+  definition: WorkflowDefinition;
+  gates: Record<string, GateSpec>;
+  approvals: Record<string, ApprovalPolicySpec>;
+  agents: Record<string, AgentDefinition>;
+  profiles: Record<string, TaskProfileSpec>;
+  runners: Record<string, RunnerSpec>;
+  pools: Record<string, PoolSpec>;
+  routing: RoutingEntry[];
+  factoryDefaults: Defaults;
+};
+
+export type CompiledWorkflow = RunConfig & { configDigest: string };
+
+export type IntakeMapping = { type: string; workflow: string; id?: string; filter?: Rec };
+
+export type CompiledFactory = {
+  /** Every complete workflow, by `name@version`. */
+  workflows: CompiledWorkflow[];
+  /** factory.yaml's intake sources, and each workflow's own, mapped to the workflow they start. */
+  intake: IntakeMapping[];
+  /** The highest version of `name`, or that exact version. */
+  get(name: string, version?: number): CompiledWorkflow | undefined;
+};
+
+export type CompileOptions = {
+  loadAgent: LoadAgent;
+  /** Effector names the factory has. When given, an effect stage naming another is an error. */
+  effectors?: readonly string[];
+  /** Include the built-in templates (dev.issue-to-pr) as bases and as workflows. Default true. */
+  builtins?: boolean;
+};
+
+const pointer = (path: ReadonlyArray<string | number>) =>
+  path.length === 0
+    ? ""
+    : `/${path.map((s) => String(s).replaceAll("~", "~0").replaceAll("/", "~1")).join("/")}`;
+
+type WorkflowEntry = ExtendsEntry & { builtin: boolean };
+
+function kindOf(data: unknown): string | undefined {
+  return isRec(data) && typeof data.kind === "string" ? data.kind : undefined;
+}
+function nameOf(data: unknown): string | undefined {
+  return isRec(data) && isRec(data.metadata) && typeof data.metadata.name === "string"
+    ? data.metadata.name
+    : undefined;
+}
+
+/** A sample work item, for type-checking expressions at compile time. */
+const SAMPLE_WORK: WorkItem = {
+  id: "w_compile",
+  title: "compile",
+  source: { type: "web" },
+  requester: { kind: "user", id: "compile" },
+  domain: "software",
+  createdAt: "2026-01-01T00:00:00.000Z",
+};
+
+export async function compileFactory(
+  documents: readonly FactoryDocument[],
+  options: CompileOptions,
+): Promise<Result<CompiledFactory, CompileError[]>> {
+  const errors: CompileError[] = [];
+  const err = (file: string, path: ReadonlyArray<string | number>, code: string, message: string) =>
+    errors.push({ file, path: pointer(path), code, message });
+
+  // 1. Documents by kind, each checked against its schema.
+  const workflows: WorkflowEntry[] = [];
+  const gates = new Map<string, { file: string; spec: GateSpec }>();
+  const approvals = new Map<string, { file: string; spec: ApprovalPolicySpec }>();
+  const profiles = new Map<string, TaskProfileSpec>();
+  const runners = new Map<string, RunnerSpec>();
+  const pools = new Map<string, PoolSpec>();
+  let factory: { file: string; doc: Factory } | undefined;
+  const schemaKinds = {
+    WorkflowTemplate: "WorkflowTemplate",
+    Gate: "Gate",
+    ApprovalPolicy: "ApprovalPolicy",
+    TaskProfile: "TaskProfile",
+    Runner: "Runner",
+    Pool: "Pool",
+    Factory: "Factory",
+  } as const;
+  for (const { file, data } of documents) {
+    const kind = kindOf(data);
+    if (kind === undefined || !(kind in schemaKinds)) {
+      err(file, ["kind"], "unknown-kind", `unknown document kind ${JSON.stringify(kind)}`);
+      continue;
+    }
+    const checked = validate(schemaKinds[kind as keyof typeof schemaKinds], data);
+    if (!checked.ok) {
+      for (const issue of checked.errors)
+        err(file, issue.pointer.split("/").slice(1), "schema", issue.message);
+      continue;
+    }
+    const name = nameOf(data) as string;
+    const spec = (data as { spec: unknown }).spec;
+    if (kind === "WorkflowTemplate") workflows.push({ file, name, data, builtin: false });
+    else if (kind === "Gate") gates.set(name, { file, spec: spec as GateSpec });
+    else if (kind === "ApprovalPolicy")
+      approvals.set(name, { file, spec: spec as ApprovalPolicySpec });
+    else if (kind === "TaskProfile") profiles.set(name, (data as TaskProfile).spec);
+    else if (kind === "Runner") runners.set(name, (data as Runner).spec);
+    else if (kind === "Pool") pools.set(name, (data as Pool).spec);
+    else if (factory)
+      err(file, [], "duplicate-factory", `a second factory.yaml (first: ${factory.file})`);
+    else factory = { file, doc: data as Factory };
+  }
+  for (const [name, spec] of Object.entries(factory?.doc.spec.pools ?? {})) pools.set(name, spec);
+
+  // 2. Built-in templates, unless the repository defines the same name and version.
+  if (options.builtins !== false) {
+    for (const t of builtinTemplates()) {
+      const version = String(t.metadata.version);
+      const shadowed = workflows.some(
+        (w) =>
+          w.name === t.metadata.name &&
+          String((w.data as WorkflowDefinition).metadata.version) === version,
+      );
+      if (!shadowed)
+        workflows.push({
+          file: `builtin:${t.metadata.name}@${version}`,
+          name: t.metadata.name,
+          data: t,
+          builtin: true,
+        });
+    }
+  }
+
+  // 3. `extends:` resolved.
+  const effective = resolveExtendsIn(workflows, (entry, p) => {
+    if (p.severity === "error") err(entry.file, p.path, p.code, p.message);
+    else if (p.code === "extends-unresolved")
+      err(
+        entry.file,
+        p.path,
+        p.code,
+        `base template ${String((entry.data as Rec).extends)} was not found`,
+      );
+  });
+
+  const factoryDefaults: Defaults = factory?.doc.spec.defaults ?? {};
+  const routing: RoutingEntry[] = factory?.doc.spec.routing ?? [];
+  const compiled: CompiledWorkflow[] = [];
+  const intake: IntakeMapping[] = (factory?.doc.spec.intake?.sources ?? []).map((s) => ({
+    type: s.type,
+    workflow: s.workflow,
+    ...(s.id === undefined ? {} : { id: s.id }),
+    ...(s.filter === undefined ? {} : { filter: s.filter }),
+  }));
+
+  for (const entry of workflows) {
+    const eff = effective.get(entry);
+    if (!eff?.complete) continue;
+    const data = entry.data as Rec & { metadata: WorkflowDefinition["metadata"] };
+    const definition = {
+      apiVersion: "factory/v1beta1",
+      kind: "WorkflowTemplate",
+      metadata: data.metadata,
+      spec: eff.spec,
+    } as WorkflowDefinition;
+    const before = errors.length;
+    const checked = validate("WorkflowTemplate", definition);
+    if (!checked.ok) {
+      for (const issue of checked.errors)
+        err(
+          entry.file,
+          issue.pointer.split("/").slice(1),
+          "schema",
+          `after extends: ${issue.message}`,
+        );
+      continue;
+    }
+    const result = await compileOne(entry, definition, {
+      gates,
+      approvals,
+      profiles,
+      runners,
+      pools,
+      routing,
+      factoryDefaults,
+      options,
+      err: (path, code, message) => err(entry.file, path, code, message),
+    });
+    if (result && errors.length === before) compiled.push(result);
+    for (const source of definition.spec.intake?.sources ?? [])
+      intake.push({ type: source.type, workflow: definition.metadata.name });
+  }
+
+  if (errors.length > 0) return { ok: false, error: errors };
+  return {
+    ok: true,
+    value: {
+      workflows: compiled,
+      intake,
+      get(name, version) {
+        const matches = compiled.filter(
+          (w) => w.pin.name === name && (version === undefined || w.pin.version === version),
+        );
+        return matches.sort((a, b) => b.pin.version - a.pin.version)[0];
+      },
+    },
+  };
+}
+
+type Context = {
+  gates: Map<string, { file: string; spec: GateSpec }>;
+  approvals: Map<string, { file: string; spec: ApprovalPolicySpec }>;
+  profiles: Map<string, TaskProfileSpec>;
+  runners: Map<string, RunnerSpec>;
+  pools: Map<string, PoolSpec>;
+  routing: RoutingEntry[];
+  factoryDefaults: Defaults;
+  options: CompileOptions;
+  err: (path: ReadonlyArray<string | number>, code: string, message: string) => void;
+};
+
+/** An agent stage's inline `approval:` becomes an approval stage right after it. */
+function expandStages(stages: Stage[]): Stage[] {
+  const out: Stage[] = [];
+  for (const stage of stages) {
+    if (stage.kind === "agent" && stage.approval !== undefined) {
+      const { approval, ...agent } = stage;
+      out.push(agent as Stage, {
+        id: `${stage.id}_approval`,
+        kind: "approval",
+        policy: approval,
+        ...(stage.when === undefined ? {} : { when: stage.when }),
+      });
+    } else out.push(stage);
+  }
+  return out;
+}
+
+async function compileOne(
+  entry: WorkflowEntry,
+  raw: WorkflowDefinition,
+  ctx: Context,
+): Promise<CompiledWorkflow | undefined> {
+  const spec = raw.spec;
+  const stages = expandStages(spec.stages);
+  const definition: WorkflowDefinition = { ...raw, spec: { ...spec, stages } };
+  const artifacts: Record<string, ArtifactDecl> = spec.artifacts ?? {};
+  const gates: Record<string, GateSpec> = {};
+  const approvals: Record<string, ApprovalPolicySpec> = {};
+  const agents: Record<string, AgentDefinition> = {};
+  const profiles: Record<string, TaskProfileSpec> = {};
+  const runners: Record<string, RunnerSpec> = {};
+  const pools: Record<string, PoolSpec> = Object.fromEntries(ctx.pools);
+  const at = (i: number, ...rest: Array<string | number>) => ["spec", "stages", i, ...rest];
+
+  // Stage ids are unique (expanded approval stages included).
+  const seen = new Set<string>();
+  stages.forEach((s, i) => {
+    if (s.kind === "fanout" || s.kind === "loop" || s.kind === "spawn" || s.kind === "wait")
+      ctx.err(
+        at(i, "kind"),
+        "unsupported-stage",
+        `stage kind ${s.kind} isn't supported by the 1b engine yet`,
+      );
+    if (seen.has(s.id)) ctx.err(at(i, "id"), "duplicate-stage", `stage id ${s.id} is used twice`);
+    seen.add(s.id);
+  });
+
+  const gate = (name: string, path: Array<string | number>) => {
+    const own = spec.gates?.[name];
+    const found = own ?? ctx.gates.get(name)?.spec;
+    if (found === undefined)
+      ctx.err(path, "unknown-gate", `gate ${name} is not defined in spec.gates or .factory/gates/`);
+    else gates[name] = found;
+  };
+  const approval = (name: string, path: Array<string | number>) => {
+    const found = spec.approvals?.[name] ?? ctx.approvals.get(name)?.spec;
+    if (found === undefined)
+      ctx.err(
+        path,
+        "unknown-approval",
+        `approval policy ${name} is not defined in spec.approvals or .factory/approvals/`,
+      );
+    else {
+      approvals[name] = found;
+      const binds = Array.isArray(found.binds_to) ? found.binds_to : [found.binds_to];
+      for (const b of binds)
+        if (!(b in artifacts))
+          ctx.err(
+            path,
+            "unknown-artifact",
+            `approval policy ${name} binds to ${b}, which spec.artifacts doesn't declare`,
+          );
+    }
+  };
+  const runner = (name: string | undefined, path: Array<string | number>) => {
+    if (name === undefined) {
+      ctx.err(
+        path,
+        "no-runner",
+        "no runner: set the stage's runner, the workflow's defaults.runner or factory.yaml's defaults.runner",
+      );
+      return;
+    }
+    const found = ctx.runners.get(name);
+    if (found === undefined)
+      ctx.err(path, "unknown-runner", `runner ${name} is not defined in .factory/runners/`);
+    else {
+      runners[name] = found;
+      if (found.pool !== undefined && !(found.pool in pools))
+        ctx.err(
+          path,
+          "unknown-pool",
+          `runner ${name} is pinned to pool ${found.pool}, which isn't defined`,
+        );
+    }
+  };
+
+  for (const [i, stage] of stages.entries()) {
+    if (stage.kind === "agent") {
+      for (const [j, out] of stage.outputs.entries())
+        if (!(out in artifacts))
+          ctx.err(
+            at(i, "outputs", j),
+            "unknown-artifact",
+            `output ${out} isn't declared in spec.artifacts`,
+          );
+      for (const [j, input] of (stage.inputs ?? []).entries())
+        if (!((input.split(".").pop() as string) in artifacts))
+          ctx.err(
+            at(i, "inputs", j),
+            "unknown-artifact",
+            `input ${input} isn't declared in spec.artifacts`,
+          );
+      for (const [j, g] of (stage.gates ?? []).entries()) gate(g, at(i, "gates", j));
+      const name = stage.agent ?? stage.id;
+      const loaded = await ctx.options.loadAgent(name);
+      if (!loaded.ok)
+        ctx.err(
+          at(i, stage.agent === undefined ? "id" : "agent"),
+          "unknown-agent",
+          `agent ${name}: ${loaded.error.message}`,
+        );
+      else agents[name] = loaded.value;
+      const runnerName = stage.runner ?? spec.defaults?.runner ?? ctx.factoryDefaults.runner;
+      runner(runnerName, at(i, stage.runner === undefined ? "id" : "runner"));
+      const profile = stage.profile ?? (loaded.ok ? loaded.value.meta.profile : undefined);
+      if (profile !== undefined && !isTemplate(profile)) {
+        const found = ctx.profiles.get(profile);
+        if (found === undefined)
+          ctx.err(
+            at(i, "profile"),
+            "unknown-profile",
+            `task profile ${profile} is not defined in .factory/profiles/`,
+          );
+        else profiles[profile] = found;
+      }
+      if (
+        stage.on_gate_fail &&
+        !stages.some((s) => s.id === stage.on_gate_fail?.feedback_to && s.kind === "agent")
+      )
+        ctx.err(
+          at(i, "on_gate_fail", "feedback_to"),
+          "unknown-stage",
+          `feedback_to names ${stage.on_gate_fail.feedback_to}, which isn't an agent stage`,
+        );
+    } else if (stage.kind === "gate") {
+      for (const [j, g] of stage.gates.entries()) gate(g, at(i, "gates", j));
+    } else if (stage.kind === "approval") {
+      if (isTemplate(stage.policy)) {
+        // Any policy the template can name: every policy the workflow and .factory/ define.
+        for (const name of Object.keys(spec.approvals ?? {})) approval(name, at(i, "policy"));
+        for (const [name, { spec: p }] of ctx.approvals) approvals[name] ??= p;
+      } else approval(stage.policy, at(i, "policy"));
+    } else if (stage.kind === "effect") {
+      if (ctx.options.effectors && !ctx.options.effectors.includes(stage.effector))
+        ctx.err(
+          at(i, "effector"),
+          "unknown-effector",
+          `effector ${stage.effector} isn't installed`,
+        );
+      if (stage.input !== undefined && !(stage.input in artifacts))
+        ctx.err(
+          at(i, "input"),
+          "unknown-artifact",
+          `input ${stage.input} isn't declared in spec.artifacts`,
+        );
+      for (const [j, g] of (stage.preconditions ?? []).entries())
+        gate(g, at(i, "preconditions", j));
+    } else if (stage.kind === "verify_live") {
+      for (const [j, g] of stage.gates.entries()) gate(g, at(i, "gates", j));
+    }
+  }
+  // Every task profile is a candidate for a stage that names none (its `match` picks it).
+  for (const [name, p] of ctx.profiles) profiles[name] ??= p;
+  if (stages.some((s) => s.kind === "agent") && Object.keys(pools).length === 0)
+    ctx.err(
+      ["spec", "stages"],
+      "no-pool",
+      "no pool: factory.yaml defines none, so agent stages have nowhere to run",
+    );
+
+  // Expressions type-check against the run-time declarations.
+  const allArtifacts = Object.fromEntries(
+    Object.entries(artifacts).map(([n, d]) => [
+      n,
+      d.schema === undefined ? {} : { schema: d.schema },
+    ]),
+  );
+  const scope = scopeOf({
+    workItem: SAMPLE_WORK,
+    params: spec.params ?? {},
+    artifacts: allArtifacts,
+  });
+  for (const [i, rule] of (spec.risk?.classify ?? []).entries()) {
+    const c = checkCel(rule.when, scope);
+    if (!c.ok) ctx.err(["spec", "risk", "classify", i, "when"], "cel", c.error);
+  }
+  for (const [i, stage] of stages.entries()) {
+    if (stage.when !== undefined) {
+      const c = checkCel(stage.when, scope);
+      if (!c.ok) ctx.err(at(i, "when"), "cel", c.error);
+    }
+  }
+
+  const pin: TemplatePin = {
+    name: raw.metadata.name,
+    version: raw.metadata.version,
+    digest: digestOf(definition),
+  };
+  const config: RunConfig = {
+    pin,
+    source: {
+      file: entry.file,
+      ...(typeof (entry.data as Rec).extends === "string"
+        ? { extends: (entry.data as Rec).extends as string }
+        : {}),
+    },
+    definition,
+    gates,
+    approvals,
+    agents,
+    profiles,
+    runners,
+    pools,
+    routing: ctx.routing,
+    factoryDefaults: ctx.factoryDefaults,
+  };
+  return { ...config, configDigest: configDigestOf(config) };
+}
+
+/** The digest of a run configuration: SHA-256 of its canonical JSON, as the blob store hashes it. */
+export function configDigestOf(config: RunConfig): string {
+  return hashBytes(canonical(config));
+}
+
+/** The canonical bytes to store a run configuration under its digest. */
+export function configBytes(config: RunConfig): string {
+  return canonical(config);
+}
+
+/** Parses stored configuration bytes back, checking they match `digest`. */
+export function parseConfig(
+  bytes: Uint8Array | string,
+  digest: string,
+): CompiledWorkflow | undefined {
+  const text = typeof bytes === "string" ? bytes : new TextDecoder().decode(bytes);
+  if (hashBytes(text) !== digest) return undefined;
+  const config = JSON.parse(text) as RunConfig;
+  return { ...config, configDigest: digest };
+}
+
+/** An agent stage in a compiled workflow. */
+export type AgentStageDef = AgentStage;

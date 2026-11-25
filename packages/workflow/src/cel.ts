@@ -1,0 +1,248 @@
+/**
+ * CEL at run time: the variables an expression sees, and evaluation of conditions (`when`, risk
+ * rules) and `{{ }}` templates (a stage's `profile`, an approval stage's `policy`, an effect's
+ * `with`). The declarations follow the CLI's scopes (packages/cli/src/checks/cel-scope.ts), so an
+ * expression `factory validate` accepted type-checks the same way here:
+ *
+ * - `work`: the WorkItem, typed from work-item.schema.json (`work.params` is a dynamic map);
+ * - `change`: `{ paths, lines_changed, files_changed }` of the run's current change, or empty;
+ * - `risk`: `{ tier }`; `run`: `{ id, status, reason, in_change_window }`;
+ * - `params`: the workflow's params merged with the run's, typed from their values;
+ * - each artifact declared with a `schema`, by name, once a stage has produced it and its JSON
+ *   content is at hand.
+ *
+ * Evaluation is pure (cel-go in WASM, no clock, no I/O), so the run domain calls it while
+ * deciding. Compiled programs are cached by expression and declarations.
+ */
+import {
+  builtinVariables,
+  type CelShape,
+  type CheckedProgram,
+  compile,
+  evaluate,
+  fromJsonSchema,
+  fromValue,
+  type JsonSchemaNode,
+  type SchemaDocument,
+  toVariables,
+} from "@agentrail/cel";
+import {
+  type ArtifactSchema,
+  loadSchemas,
+  type RiskTier,
+  type WorkItem,
+} from "@agentrail/contracts";
+
+/** What a change looks like to CEL. */
+export type ChangeStats = { paths: string[]; linesChanged: number; filesChanged: number };
+
+export const NO_CHANGE: ChangeStats = { paths: [], linesChanged: 0, filesChanged: 0 };
+
+export type CelScope = {
+  shapes: Record<string, CelShape>;
+  bindings: Record<string, unknown>;
+};
+
+export type ScopeInput = {
+  workItem: WorkItem;
+  params?: Record<string, unknown>;
+  risk?: RiskTier;
+  run?: { id: string; status: string; reason?: string };
+  change?: ChangeStats;
+  /** Artifacts CEL may read: their declared schema and, when known, their JSON content. */
+  artifacts?: Record<string, { schema?: ArtifactSchema; content?: unknown }>;
+};
+
+let work: CelShape | undefined;
+function workShape(): CelShape {
+  if (work === undefined) {
+    const docs: SchemaDocument[] = loadSchemas().map((s) => ({ id: s.id, schema: s.schema }));
+    const entry = docs.find((d) => d.id.endsWith("/work-item.schema.json"));
+    work = entry ? fromJsonSchema(entry.schema, { base: entry.id, schemas: docs }) : "dyn";
+  }
+  return work;
+}
+
+/** Names the factory binds itself; an artifact with one of these names isn't readable. */
+const RESERVED = new Set(["work", "change", "risk", "run", "params", "runner", "event"]);
+
+export function scopeOf(input: ScopeInput): CelScope {
+  const change = input.change ?? NO_CHANGE;
+  const params = input.params ?? {};
+  const shapes: Record<string, CelShape> = {
+    work: workShape(),
+    change: builtinVariables.change,
+    risk: builtinVariables.risk,
+    run: builtinVariables.run,
+    params: fromValue(params),
+  };
+  const bindings: Record<string, unknown> = {
+    work: input.workItem,
+    change: {
+      paths: change.paths,
+      lines_changed: change.linesChanged,
+      files_changed: change.filesChanged,
+    },
+    risk: { tier: input.risk ?? "low" },
+    run: {
+      id: input.run?.id ?? "",
+      status: input.run?.status ?? "queued",
+      reason: input.run?.reason ?? "",
+      in_change_window: false,
+    },
+    params,
+  };
+  for (const [name, artifact] of Object.entries(input.artifacts ?? {})) {
+    if (RESERVED.has(name) || artifact.schema === undefined) continue;
+    shapes[name] = fromJsonSchema(artifact.schema as JsonSchemaNode);
+    if (artifact.content !== undefined) bindings[name] = artifact.content;
+  }
+  return { shapes, bindings };
+}
+
+const programs = new Map<string, CheckedProgram | { error: string }>();
+
+function program(expression: string, scope: CelScope, expect: "bool" | "any") {
+  const { variables } = toVariables(scope.shapes);
+  const key = `${expect}\u0000${expression}\u0000${JSON.stringify(variables)}`;
+  let cached = programs.get(key);
+  if (cached === undefined) {
+    const checked = compile(expression, { variables, expect });
+    cached = checked.ok
+      ? checked.program
+      : { error: checked.errors.map((e) => `${e.line}:${e.column}: ${e.message}`).join("; ") };
+    if (programs.size > 2048) programs.clear();
+    programs.set(key, cached);
+  }
+  return cached;
+}
+
+export type CelResult<T> = { ok: true; value: T } | { ok: false; error: string };
+
+/** Type-checks an expression in a scope without evaluating it (compile uses this). */
+export function checkCel(expression: string, scope: CelScope, expect: "bool" | "any" = "bool") {
+  const p = program(expression, scope, expect);
+  return "error" in p ? ({ ok: false, error: p.error } as const) : ({ ok: true } as const);
+}
+
+function toJson(value: unknown): unknown {
+  if (typeof value === "bigint") return Number(value);
+  if (Array.isArray(value)) return value.map(toJson);
+  if (value instanceof Map) return Object.fromEntries([...value].map(([k, v]) => [k, toJson(v)]));
+  return value;
+}
+
+export function evalCel(
+  expression: string,
+  scope: CelScope,
+  expect: "bool" | "any" = "bool",
+): CelResult<unknown> {
+  const p = program(expression, scope, expect);
+  if ("error" in p) return { ok: false, error: p.error };
+  const result = evaluate(p, scope.bindings);
+  return result.ok
+    ? { ok: true, value: toJson(result.value) }
+    : { ok: false, error: result.error.message };
+}
+
+export function evalCondition(expression: string, scope: CelScope): CelResult<boolean> {
+  const result = evalCel(expression, scope, "bool");
+  if (!result.ok) return result;
+  return typeof result.value === "boolean"
+    ? { ok: true, value: result.value }
+    : { ok: false, error: `expected a bool, got ${typeof result.value}` };
+}
+
+const TEMPLATE = /\{\{([\s\S]*?)\}\}/g;
+
+export function isTemplate(text: string): boolean {
+  return /\{\{[\s\S]*?\}\}/.test(text);
+}
+
+/**
+ * Renders a `{{ <CEL> }}` template. A string that is one template gives the expression's value;
+ * text around templates makes the result a string.
+ */
+export function renderTemplate(text: string, scope: CelScope): CelResult<unknown> {
+  const whole = /^\s*\{\{([\s\S]*?)\}\}\s*$/.exec(text);
+  if (whole) return evalCel((whole[1] ?? "").trim(), scope, "any");
+  let out = "";
+  let last = 0;
+  for (const m of text.matchAll(TEMPLATE)) {
+    const value = evalCel((m[1] ?? "").trim(), scope, "any");
+    if (!value.ok) return value;
+    out += text.slice(last, m.index) + String(value.value);
+    last = (m.index ?? 0) + m[0].length;
+  }
+  return { ok: true, value: out + text.slice(last) };
+}
+
+/** Renders every string in a JSON value. */
+export function renderValue(value: unknown, scope: CelScope): CelResult<unknown> {
+  if (typeof value === "string")
+    return isTemplate(value) ? renderTemplate(value, scope) : { ok: true, value };
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value) {
+      const r = renderValue(item, scope);
+      if (!r.ok) return r;
+      out.push(r.value);
+    }
+    return { ok: true, value: out };
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      const r = renderValue(v, scope);
+      if (!r.ok) return r;
+      out[k] = r.value;
+    }
+    return { ok: true, value: out };
+  }
+  return { ok: true, value };
+}
+
+const ORDER: Record<RiskTier, number> = { low: 0, medium: 1, high: 2 };
+
+export function maxTier(a: RiskTier, b: RiskTier): RiskTier {
+  return ORDER[b] > ORDER[a] ? b : a;
+}
+
+export function tierAbove(a: RiskTier, b: RiskTier): boolean {
+  return ORDER[a] > ORDER[b];
+}
+
+export type Classification = {
+  tier: RiskTier;
+  /** The rule that set the tier, or `default`. */
+  rule: number | "default";
+  /** Rules that failed to evaluate. They count as matching: classification fails closed. */
+  errors: { rule: number; error: string }[];
+};
+
+/**
+ * Every rule is evaluated and the highest matching tier wins (risk.schema). `floor` is a tier the
+ * result can't go below: the triage agent's suggestion, or the run's tier before.
+ */
+export function classify(
+  risk: { classify?: { when: string; tier: RiskTier }[]; default: RiskTier } | undefined,
+  scope: CelScope,
+  floor?: RiskTier,
+): Classification {
+  let tier: RiskTier = risk?.default ?? "low";
+  let rule: number | "default" = "default";
+  const errors: Classification["errors"] = [];
+  (risk?.classify ?? []).forEach((r, i) => {
+    const matched = evalCondition(r.when, scope);
+    if (!matched.ok) errors.push({ rule: i, error: matched.error });
+    if ((!matched.ok || matched.value) && tierAbove(r.tier, tier)) {
+      tier = r.tier;
+      rule = i;
+    }
+  });
+  if (floor !== undefined && tierAbove(floor, tier)) {
+    tier = floor;
+    rule = "default";
+  }
+  return { tier, rule, errors };
+}

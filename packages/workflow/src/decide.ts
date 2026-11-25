@@ -1,0 +1,1894 @@
+/**
+ * The run decider: `(command, run, now) → catalog facts`, or a refusal with an `ActionRefusal`
+ * code. Pure: no I/O and no clock (`now` comes from the core engine, which stamps the facts with
+ * it). It decides through the fold: each fact is folded into a working copy of the run before the
+ * next is chosen, so a decision can never disagree with its replay.
+ *
+ * Guards ported from packages/runs (Phase 0's provisional machine):
+ * - separation of duties: the requester, the initiator, the agent and the last pusher never
+ *   approve a change, waive a gate or settle an inconclusive one, whatever the policy says;
+ * - a decision, waiver or resolution names the artifact hash the person saw; a stale one is refused;
+ * - a gate failure goes back to the agent at most `max_gate_retries` times, and the same failure
+ *   fingerprint twice in a row blocks at once; guidance reopens the stage without replenishing
+ *   the automatic retries;
+ * - a gate `error` (after the verifier's own retry) blocks as `gate_error`, owned by the workflow
+ *   maintainer, and `retry` re-runs the pass without using an agent retry;
+ * - only `soft_mandatory` gates can be waived, with a written reason of at least 10 characters;
+ * - an effector that requires approval runs only with a satisfied approval bound to the current
+ *   hash of the artifact it applies, and only the effector presenting that approval starts it;
+ * - `applying` can't be canceled, and nothing changes a final run except recording effects.
+ */
+import type {
+  Actor,
+  AgentStage,
+  ApprovalChannel,
+  ApprovalStage,
+  Binding,
+  BlockedDetail,
+  EffectStage,
+  ErrorInfo,
+  EventEnvelope,
+  EvidenceRef,
+  GateStage,
+  IntakeEventReceivedPayload,
+  Limits,
+  Principal,
+  RiskTier,
+  RunActionRequest,
+  RunStatus,
+  Stage,
+  StageInstance,
+  TemplatePin,
+  TimerPurpose,
+  Usage,
+  WorkItem,
+} from "@agentrail/contracts";
+import type { Fact, Json } from "@agentrail/core";
+import { gitChangeHash } from "./canonical.ts";
+import {
+  type ChangeStats,
+  classify,
+  evalCondition,
+  isTemplate,
+  NO_CHANGE,
+  renderTemplate,
+  renderValue,
+  scopeOf,
+} from "./cel.ts";
+import type { CompiledWorkflow } from "./compile.ts";
+import type {
+  ApprovalParties,
+  ApprovalPolicies,
+  ApprovalState,
+  BudgetPolicy,
+  ProducedArtifact,
+  TriageResult,
+} from "./contract.ts";
+import {
+  type ApprovalRecord,
+  type Current,
+  currentChange,
+  type EffectRecord,
+  foldRun,
+  type PassRecord,
+  RESUME_TYPE,
+  type RunView,
+  TERMINAL,
+} from "./state.ts";
+
+// ─── Commands ─────────────────────────────────────────────────────────────────────────────────
+
+/** An agent stage outcome as the worker reports it: the resume bundle is stored, by hash. */
+export type OutcomeBody =
+  | {
+      kind: "submitted";
+      artifacts: ProducedArtifact[];
+      usage: Usage;
+      summary?: string;
+      transcript?: EvidenceRef;
+      resume?: string;
+    }
+  | {
+      kind: "question";
+      questionId: string;
+      question: string;
+      options?: string[];
+      usage: Usage;
+      resume?: string;
+      transcript?: EvidenceRef;
+    }
+  | { kind: "no_op"; reason: string; usage: Usage; transcript?: EvidenceRef }
+  | { kind: "budget_exceeded"; usage: Usage; resume?: string; transcript?: EvidenceRef }
+  | {
+      kind: "failed";
+      error: ErrorInfo;
+      retryable: boolean;
+      usage: Usage;
+      resume?: string;
+      transcript?: EvidenceRef;
+    }
+  | { kind: "canceled"; usage: Usage };
+
+export type EffectResultBody =
+  | { ok: true; result: Record<string, unknown>; externalUrl?: string }
+  | { ok: false; error: ErrorInfo; retryable: boolean };
+
+export type RunCommand =
+  | {
+      type: "submit";
+      runId: string;
+      /** The work item without `createdAt`: the decision stamps it, so a retried delivery is the same command. */
+      workItem: Omit<WorkItem, "createdAt">;
+      template: TemplatePin;
+      configDigest: string;
+      params?: Record<string, unknown>;
+      initiator: Principal;
+    }
+  | { type: "intake"; payload: IntakeEventReceivedPayload }
+  | {
+      type: "lease_granted";
+      stage: StageInstance;
+      leaseId: string;
+      epoch: number;
+      worker: string;
+      expiresAt: number;
+      heartbeatSeconds: number;
+      /** The lease this one replaces, when the scheduler reclaimed an expired attempt. */
+      replaces?: string;
+    }
+  | { type: "lease_released"; stage: StageInstance; leaseId: string }
+  | {
+      type: "agent_outcome";
+      stage: StageInstance;
+      leaseId: string;
+      outcome: OutcomeBody;
+      /** What the submitted change touches, for the risk rules. */
+      change?: ChangeStats;
+    }
+  | { type: "gate_events"; passId: string; events: { type: string; payload: Json }[] }
+  | {
+      type: "gate_pass_finished";
+      passId: string;
+      outcome: "satisfied" | "failed" | "error" | "inconclusive";
+      feedback?: { hash: string };
+    }
+  | {
+      type: "open_approval";
+      stage: StageInstance;
+      resolver: {
+        codeowners?: string;
+        changedPaths?: string[];
+        teams?: Record<string, Principal[]>;
+      };
+    }
+  | { type: "effect_started"; key: string }
+  | { type: "effect_result"; key: string; result: EffectResultBody | { skipped: true } | null }
+  | { type: "timer_fired"; timerId: string; purpose: TimerPurpose }
+  | { type: "action"; action: RunActionRequest; actor: Principal };
+
+export type DomainDeps = {
+  /** Run configurations by `configDigest`. The engine loads a run's before deciding for it. */
+  configs: { get(digest: string): CompiledWorkflow | undefined };
+  /** JSON content of artifacts by hash (triage results), and change stats by change hash. */
+  contents: { get(hash: string): unknown; stats(hash: string): ChangeStats | undefined };
+  approvals: ApprovalPolicies;
+  budget: BudgetPolicy;
+  /** Whether an effector needs a satisfied approval; undefined for an unknown effector. */
+  effectors: { requiresApproval(name: string): boolean | undefined };
+  identity: {
+    /** The factory's owner: the last-resort approver, and the workflow maintainer in solo mode. */
+    owner: Principal;
+    /** The bot identity agents act as. */
+    agent: Principal;
+    /** Who may waive gates and settle inconclusive ones. Default: the owner. */
+    overrideActors?: Principal[];
+  };
+  /** The longest a wait without its own deadline lasts. Default 7 days. */
+  waitMs?: number;
+  /** Retryable effect failures: how many tries in all, and the first backoff. */
+  effectRetries?: { max: number; backoffMs: number };
+};
+
+export type Refusal = { code: string; message: string };
+export type Decision = { facts: Fact[] } | { refusal: Refusal };
+
+// ─── The working copy ─────────────────────────────────────────────────────────────────────────
+
+type M = {
+  s: RunView;
+  now: number;
+  iso: string;
+  stream: string;
+  actor: Actor;
+  config: CompiledWorkflow;
+  deps: DomainDeps;
+  facts: Fact[];
+};
+
+const DAY = 86_400_000;
+const WAITING: ReadonlySet<RunStatus> = new Set([
+  "awaiting_input",
+  "awaiting_approval",
+  "paused",
+  "stalled",
+  "blocked",
+]);
+
+class Refused extends Error {
+  readonly refusal: Refusal;
+  constructor(code: string, message: string) {
+    super(message);
+    this.refusal = { code, message };
+  }
+}
+const refuse = (code: string, message: string): never => {
+  throw new Refused(code, message);
+};
+
+function synthetic(m: M, type: string, payload: unknown): EventEnvelope {
+  const seq = m.facts.length;
+  return {
+    id: `pending:${seq}`,
+    node: "pending",
+    seq,
+    hlc: "",
+    type,
+    typeVersion: 1,
+    stream: m.stream,
+    actor: m.actor,
+    occurredAt: m.iso,
+    payload,
+  };
+}
+
+function emit(m: M, type: string, payload: Record<string, unknown>) {
+  const clean = JSON.parse(JSON.stringify(payload)) as Json;
+  const first =
+    m.facts.length === 0 &&
+    /^[^:]+:\d+$/.test(m.s.lastEventId) &&
+    !m.s.lastEventId.startsWith("pending:");
+  m.facts.push({
+    type,
+    typeVersion: 1,
+    payload: clean,
+    ...(first ? { causationId: m.s.lastEventId as `${string}:${number}` } : {}),
+  });
+  m.s = foldRun(m.s, synthetic(m, type, clean)) as RunView;
+}
+
+const iso = (ms: number) => new Date(ms).toISOString();
+const samePrincipal = (a: Principal | undefined, b: Principal | undefined) =>
+  a !== undefined && b !== undefined && a.kind === b.kind && a.id === b.id;
+const sameStage = (a: StageInstance, b: StageInstance) => a.id === b.id && a.attempt === b.attempt;
+
+function stages(m: M): Stage[] {
+  return m.config.definition.spec.stages;
+}
+function stageDef(m: M, id: string): Stage | undefined {
+  return stages(m).find((s) => s.id === id);
+}
+function waitMs(m: M) {
+  return m.deps.waitMs ?? 7 * DAY;
+}
+
+function runLimits(m: M): Limits {
+  return {
+    ...(m.config.factoryDefaults.limits ?? {}),
+    ...(m.config.definition.spec.defaults?.limits ?? {}),
+  };
+}
+function maxGateRetries(m: M, stage: Stage | undefined): number {
+  const own = stage && "limits" in stage ? stage.limits?.max_gate_retries : undefined;
+  return own ?? runLimits(m).max_gate_retries ?? 2;
+}
+
+function lastPusher(m: M): Principal | undefined {
+  return currentChange(m.s) ? m.deps.identity.agent : undefined;
+}
+function parties(m: M): ApprovalParties {
+  const pusher = lastPusher(m);
+  return {
+    requester: m.s.workItem.requester,
+    initiator: m.s.initiator,
+    agent: m.deps.identity.agent,
+    ...(pusher ? { lastPusher: pusher } : {}),
+  };
+}
+
+/** The CEL scope of the run as it stands. */
+export function runScope(
+  view: RunView,
+  config: CompiledWorkflow,
+  deps: DomainDeps,
+  change?: ChangeStats,
+) {
+  const decls = config.definition.spec.artifacts ?? {};
+  const artifacts: Record<
+    string,
+    { schema?: NonNullable<(typeof decls)[string]["schema"]>; content?: unknown }
+  > = {};
+  for (const [name, a] of Object.entries(view.artifacts)) {
+    const schema = decls[name]?.schema;
+    if (schema === undefined) continue;
+    const content = deps.contents.get(a.hash);
+    artifacts[name] = { schema, ...(content === undefined ? {} : { content }) };
+  }
+  const head = currentChange(view);
+  return scopeOf({
+    workItem: view.workItem,
+    params: { ...(config.definition.spec.params ?? {}), ...view.params },
+    ...(view.risk ? { risk: view.risk.tier } : {}),
+    run: { id: view.runId, status: view.status, ...(view.reason ? { reason: view.reason } : {}) },
+    change: change ?? (head ? deps.contents.stats(head.hash) : undefined) ?? NO_CHANGE,
+    artifacts,
+  });
+}
+const scope = (m: M, change?: ChangeStats) => runScope(m.s, m.config, m.deps, change);
+
+// ─── Status, waits and blocks ─────────────────────────────────────────────────────────────────
+
+type StatusExtra = {
+  reason?: string;
+  detail?: string;
+  stage?: StageInstance;
+  waiting?: { owner: Principal; deadline: string };
+  blocked?: BlockedDetail;
+};
+
+function status(m: M, to: RunStatus, extra: StatusExtra = {}) {
+  const from = m.s.status;
+  if (TERMINAL.has(from)) return;
+  if (from === to && to !== "verifying" && !WAITING.has(to)) return;
+  if (m.s.waitTimer !== undefined && WAITING.has(from))
+    emit(m, "timer.canceled", { timerId: m.s.waitTimer, reason: "wait_ended" });
+  emit(m, "run.status_changed", { runId: m.s.runId, from, to, ...extra });
+  if (TERMINAL.has(to)) {
+    for (const t of Object.values(m.s.timers))
+      if (t.open) emit(m, "timer.canceled", { timerId: t.timerId, reason: "run_ended" });
+  }
+}
+
+function setTimer(
+  m: M,
+  timerId: string,
+  purpose: TimerPurpose,
+  fireAt: number,
+  extra: { approvalId?: string; stage?: StageInstance } = {},
+) {
+  emit(m, "timer.set", { timerId, purpose, fireAt: iso(fireAt), runId: m.s.runId, ...extra });
+}
+
+/** Enters a waiting status, with its owner, deadline and the timer that ends the wait. */
+function wait(
+  m: M,
+  to: RunStatus,
+  owner: Principal,
+  extra: StatusExtra & { reason: string },
+  timer = true,
+  deadline = m.now + waitMs(m),
+) {
+  status(m, to, { ...extra, waiting: { owner, deadline: iso(deadline) } });
+  if (timer)
+    setTimer(
+      m,
+      `${m.s.runId}:t${m.s.timerSeq + 1}`,
+      to === "awaiting_input" ? "input_expiry" : "wait",
+      deadline,
+    );
+}
+
+const OWNER_OF: Record<string, "requester" | "owner"> = {
+  gate_failed: "requester",
+  gate_error: "owner",
+  budget_exceeded: "requester",
+  policy_denied: "owner",
+  needs_connection: "owner",
+  no_capacity: "owner",
+  waiting_on_dependency: "requester",
+  conflict: "requester",
+};
+
+function block(
+  m: M,
+  reason: string,
+  detail: string,
+  extra: { stage?: StageInstance; blocked?: BlockedDetail } = {},
+) {
+  const owner = OWNER_OF[reason] === "requester" ? m.s.workItem.requester : m.deps.identity.owner;
+  wait(m, "blocked", owner, {
+    reason,
+    detail,
+    ...(extra.stage ? { stage: extra.stage } : {}),
+    blocked: extra.blocked ?? {},
+  });
+}
+
+// ─── Advancing through the stage graph ────────────────────────────────────────────────────────
+
+/** Stages before `before` (exclusive) that were skipped and whose `when` holds now. */
+function owed(
+  m: M,
+  after: number,
+  before: number,
+  alsoRerun: readonly string[] = [],
+): Stage | undefined {
+  const list = stages(m);
+  for (let i = after + 1; i < before; i++) {
+    const st = list[i] as Stage;
+    if (alsoRerun.includes(st.id)) return st;
+    if (!m.s.skipped.includes(st.id)) continue;
+    if (st.when === undefined) return st;
+    const holds = evalCondition(st.when, scope(m));
+    if (holds.ok && holds.value) return st;
+  }
+  return undefined;
+}
+
+/** Continues after `from` completed: owed stages first, then the next in order, skipping `when`s. */
+function advance(m: M, from: string) {
+  const list = stages(m);
+  const index = (id: string | undefined) =>
+    id === undefined ? -1 : list.findIndex((s) => s.id === id);
+  let at = from;
+  for (let guard = 0; guard <= list.length * 3; guard++) {
+    const fromIdx = index(at);
+    const inDetour = m.s.detour.includes(at);
+    let next: Stage | undefined;
+    if (inDetour) {
+      next = owed(
+        m,
+        fromIdx,
+        index(m.s.cursor),
+        m.s.detour.filter((id) => index(id) > fromIdx),
+      );
+      next ??= list[index(m.s.cursor) + 1];
+    } else {
+      next = owed(m, -1, fromIdx) ?? list[fromIdx + 1];
+    }
+    if (next === undefined) {
+      finish(m);
+      return;
+    }
+    const entered = enter(m, next);
+    if (entered !== "skipped") return;
+    at = next.id;
+  }
+  block(m, "policy_denied", "The workflow's stage graph did not settle.");
+}
+
+function finish(m: M) {
+  status(m, "succeeded", { reason: "completed", detail: "Every stage of the workflow completed." });
+}
+
+/** Starts a stage, or records it skipped when its `when` is false. */
+function enter(
+  m: M,
+  stage: Stage,
+  attempt = (m.s.attempts[stage.id] ?? 0) + 1,
+): "started" | "skipped" | "blocked" {
+  const instance = { id: stage.id, attempt };
+  if (stage.when !== undefined && !m.s.skipped.includes(stage.id)) {
+    const holds = evalCondition(stage.when, scope(m));
+    if (!holds.ok) {
+      block(m, "policy_denied", `Stage ${stage.id}'s when could not be evaluated: ${holds.error}`, {
+        stage: instance,
+      });
+      return "blocked";
+    }
+    if (!holds.value) {
+      emit(m, "stage.skipped", {
+        runId: m.s.runId,
+        stage: { id: stage.id, attempt: Math.max(1, m.s.attempts[stage.id] ?? 1) },
+        reason: "when_false",
+        kind: stage.kind,
+      });
+      return "skipped";
+    }
+  }
+  switch (stage.kind) {
+    case "agent":
+      return startAgent(m, stage, attempt);
+    case "approval":
+      status(m, "running", { reason: "stage_started", stage: instance });
+      emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "approval" });
+      return "started";
+    case "effect":
+      return startEffect(m, stage, attempt);
+    case "gate":
+      status(m, "running", { reason: "stage_started", stage: instance });
+      emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "gate" });
+      if (!currentChange(m.s)) {
+        block(m, "policy_denied", `Gate stage ${stage.id} has no change to check.`, {
+          stage: instance,
+        });
+        return "blocked";
+      }
+      status(m, "verifying", { reason: "submitted", stage: instance });
+      return "started";
+    default:
+      block(m, "policy_denied", `Stage kind ${stage.kind} isn't supported yet.`, {
+        stage: instance,
+      });
+      return "blocked";
+  }
+}
+
+/** What an agent stage runs with, resolved by precedence: stage → agent → workflow → factory. */
+export function resolveAgent(
+  view: RunView,
+  config: CompiledWorkflow,
+  deps: DomainDeps,
+  stage: AgentStage,
+) {
+  const agentName = stage.agent ?? stage.id;
+  const agent = config.agents[agentName];
+  const wf = config.definition.spec.defaults ?? {};
+  const fd = config.factoryDefaults;
+  const harness = stage.harness ?? agent?.meta.harness ?? wf.harness ?? fd.harness ?? "claude-code";
+  const model = stage.model ?? agent?.meta.model ?? wf.model ?? fd.model;
+  const permissions =
+    stage.permissions ?? agent?.meta.permissions ?? wf.permissions ?? fd.permissions ?? "read_only";
+  const sc = runScope(view, config, deps);
+  let profile: string | undefined;
+  const named = stage.profile ?? agent?.meta.profile;
+  if (named !== undefined) {
+    if (isTemplate(named)) {
+      const r = renderTemplate(named, sc);
+      if (r.ok && typeof r.value === "string" && r.value !== "") profile = r.value;
+    } else profile = named;
+  } else {
+    for (const [name, p] of Object.entries(config.profiles)) {
+      if (p.match === undefined) continue;
+      const r = evalCondition(p.match, sc);
+      if (r.ok && r.value) {
+        profile = name;
+        break;
+      }
+    }
+  }
+  if (profile !== undefined && !(profile in config.profiles)) profile = undefined;
+  const runner =
+    stage.runner ?? wf.runner ?? fd.runner ?? Object.keys(config.runners)[0] ?? "default";
+  let pool = config.runners[runner]?.pool;
+  if (pool === undefined) {
+    for (const route of config.routing) {
+      if ("default" in route) {
+        pool ??= route.default;
+        continue;
+      }
+      const r = evalCondition(route.when, sc);
+      if (r.ok && r.value) {
+        pool = route.pool;
+        break;
+      }
+    }
+  }
+  pool ??= Object.keys(config.pools)[0] ?? "local";
+  const isolation = config.pools[pool]?.providers[0]?.isolation;
+  return { agentName, harness, model, permissions, profile, runner, pool, isolation };
+}
+
+function startAgent(m: M, stage: AgentStage, attempt: number): "started" | "blocked" {
+  const instance = { id: stage.id, attempt };
+  const spent = m.deps.budget.status(runLimits(m), m.s.usage, Date.parse(m.s.createdAt), m.now);
+  if (spent.exceeded) {
+    block(
+      m,
+      "budget_exceeded",
+      `The run reached its ${spent.exceeded} budget before ${stage.id} could start.`,
+      { stage: instance },
+    );
+    return "blocked";
+  }
+  const r = resolveAgent(m.s, m.config, m.deps, stage);
+  status(m, "running", { reason: "stage_started", stage: instance });
+  emit(m, "stage.started", {
+    runId: m.s.runId,
+    stage: instance,
+    kind: "agent",
+    ...(r.profile === undefined ? {} : { profile: r.profile }),
+    harness: r.harness,
+    ...(r.model === undefined ? {} : { model: r.model }),
+    pool: r.pool,
+    runner: r.runner,
+    ...(r.isolation === undefined ? {} : { isolation: r.isolation }),
+  });
+  return "started";
+}
+
+function retryAgent(
+  m: M,
+  target: AgentStage,
+  cause: "gate_failed" | "changes_requested" | "guidance" | "error",
+  extra: { gate?: string; fingerprint?: string; feedback?: string; retriesUsed?: number } = {},
+) {
+  const attempt = (m.s.attempts[target.id] ?? 0) + 1;
+  emit(m, "stage.retry_scheduled", {
+    runId: m.s.runId,
+    stage: { id: target.id, attempt },
+    cause,
+    ...(extra.gate === undefined ? {} : { gate: extra.gate }),
+    ...(extra.fingerprint === undefined ? {} : { fingerprint: extra.fingerprint }),
+    ...(extra.feedback === undefined ? {} : { feedback: extra.feedback }),
+    retriesUsed: extra.retriesUsed ?? m.s.gateRetries[target.id]?.used ?? 0,
+    retriesMax: maxGateRetries(m, target),
+  });
+  startAgent(m, target, attempt);
+}
+
+/** The latest satisfied approval bound to `name` at `hash`. */
+function satisfiedFor(m: M, name: string, hash: string): ApprovalRecord | undefined {
+  return Object.values(m.s.approvals)
+    .filter(
+      (a) => a.status === "satisfied" && a.bindsTo.some((b) => b.name === name && b.hash === hash),
+    )
+    .at(-1);
+}
+
+function startEffect(m: M, stage: EffectStage, attempt: number): "started" | "blocked" {
+  const instance = { id: stage.id, attempt };
+  const requires = m.deps.effectors.requiresApproval(stage.effector);
+  if (requires === undefined) {
+    block(m, "policy_denied", `The effector ${stage.effector} isn't installed.`, {
+      stage: instance,
+    });
+    return "blocked";
+  }
+  const lastApproval = Object.values(m.s.approvals)
+    .filter((a) => a.status === "satisfied")
+    .at(-1);
+  const inputName = stage.input ?? lastApproval?.bindsTo[0]?.name ?? "change";
+  const artifact = m.s.artifacts[inputName];
+  let approval: ApprovalRecord | undefined;
+  if (requires) {
+    approval = artifact ? satisfiedFor(m, inputName, artifact.hash) : undefined;
+    if (!approval || !artifact) {
+      block(
+        m,
+        "policy_denied",
+        `${stage.effector} needs a satisfied approval bound to the current ${inputName}${artifact ? ` (${artifact.hash.slice(0, 19)})` : ""}.`,
+        { stage: instance },
+      );
+      return "blocked";
+    }
+  }
+  const params = renderValue(stage.with ?? {}, scope(m));
+  if (!params.ok) {
+    block(m, "policy_denied", `Stage ${stage.id}'s with could not be rendered: ${params.error}`, {
+      stage: instance,
+    });
+    return "blocked";
+  }
+  if (requires) status(m, "approved", { reason: "approved", stage: instance });
+  else status(m, "running", { reason: "stage_started", stage: instance });
+  emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "effect" });
+  emit(m, "effect.requested", {
+    runId: m.s.runId,
+    stage: instance,
+    idempotencyKey: `${m.s.runId}:${stage.id}:${attempt}:${stage.effector}`,
+    effect: stage.effector,
+    kind: requires ? "effector" : "outbox",
+    ...(approval ? { approvalId: approval.approvalId } : {}),
+    ...(artifact ? { artifactHash: artifact.hash } : {}),
+    params: params.value as Record<string, unknown>,
+  });
+  return "started";
+}
+
+// ─── Agent outcomes ───────────────────────────────────────────────────────────────────────────
+
+function recordResume(m: M, stage: StageInstance, hash: string | undefined) {
+  if (hash === undefined) return;
+  emit(m, "artifact.recorded", {
+    manifest: {
+      hash,
+      name: "session",
+      type: RESUME_TYPE,
+      schemaVersion: 1,
+      producedBy: { runId: m.s.runId, stage },
+      derivedFrom: [],
+      sizeBytes: 0,
+      sensitivity: "restricted",
+      mediaType: "application/json",
+      createdAt: m.iso,
+    },
+  });
+}
+
+function stageCompleted(
+  m: M,
+  stage: StageInstance,
+  outcome: "succeeded" | "failed" | "canceled",
+  usage?: Usage,
+  error?: ErrorInfo,
+) {
+  emit(m, "stage.completed", {
+    runId: m.s.runId,
+    stage,
+    outcome,
+    ...(usage === undefined ? {} : { usage }),
+    ...(error === undefined ? {} : { error }),
+  });
+}
+
+const RISK = new Set(["low", "medium", "high"]);
+function triageOf(content: unknown): TriageResult | undefined {
+  if (typeof content !== "object" || content === null) return undefined;
+  const t = content as Record<string, unknown>;
+  if (typeof t.class !== "string" || typeof t.summary !== "string" || !RISK.has(String(t.risk)))
+    return undefined;
+  return t as unknown as TriageResult;
+}
+
+function pushRefFor(runId: string, stageId: string) {
+  return `refs/heads/factory/${runId}/${stageId}`;
+}
+
+/** Checks a submission against the stage's declared outputs. Returns why it is invalid, if it is. */
+function invalidOutputs(
+  m: M,
+  stage: AgentStage,
+  artifacts: ProducedArtifact[],
+): string | undefined {
+  const decls = m.config.definition.spec.artifacts ?? {};
+  const names = artifacts.map((a) => a.name);
+  for (const out of stage.outputs) if (!names.includes(out)) return `the stage must submit ${out}`;
+  for (const a of artifacts) {
+    if (!stage.outputs.includes(a.name)) return `${a.name} isn't one of the stage's outputs`;
+    if (names.filter((n) => n === a.name).length > 1) return `${a.name} was submitted twice`;
+    const decl = decls[a.name];
+    if (decl && decl.type !== a.type) return `${a.name} must be ${decl.type}, not ${a.type}`;
+    if (a.type === "git/change") {
+      if (!a.git) return `${a.name} has no git pointer`;
+      if (gitChangeHash(a.git) !== a.hash) return `${a.name}'s hash doesn't match its commits`;
+      if (a.git.ref !== pushRefFor(m.s.runId, stage.id))
+        return `${a.name} was pushed to ${a.git.ref}, not the stage's own branch`;
+      if (m.s.workItem.repo !== undefined && a.git.repo !== m.s.workItem.repo)
+        return `${a.name} is in ${a.git.repo}, not ${m.s.workItem.repo}`;
+    }
+    if (a.type === "factory/triage" && !triageOf(m.deps.contents.get(a.hash)))
+      return `${a.name} isn't a readable triage result`;
+  }
+  return undefined;
+}
+
+function recordArtifact(m: M, a: ProducedArtifact, stage: StageInstance, derivedFrom: string[]) {
+  const prev = m.s.artifacts[a.name];
+  if (prev?.hash === a.hash) return;
+  const decl = m.config.definition.spec.artifacts?.[a.name];
+  emit(m, "artifact.recorded", {
+    manifest: {
+      hash: a.hash,
+      name: a.name,
+      type: a.type,
+      schemaVersion: 1,
+      producedBy: { runId: m.s.runId, stage },
+      derivedFrom,
+      ...(prev ? { supersedes: prev.hash } : {}),
+      sizeBytes: a.sizeBytes ?? 0,
+      sensitivity: decl?.sensitivity ?? "normal",
+      ...(a.mediaType === undefined ? {} : { mediaType: a.mediaType }),
+      ...(a.git
+        ? {
+            git: {
+              repo: a.git.repo,
+              commit: a.git.headSha,
+              branch: a.git.ref.replace(/^refs\/heads\//, ""),
+              baseRef: a.git.baseRef,
+              baseCommit: a.git.baseSha,
+            },
+          }
+        : {}),
+      createdAt: m.iso,
+    },
+  });
+  if (!prev) return;
+  // A new version strikes out the decisions made on the old one.
+  for (const approval of Object.values(m.s.approvals)) {
+    if (approval.status !== "open" && approval.status !== "satisfied") continue;
+    const stale = approval.bindsTo.find((b) => b.name === a.name && b.hash === prev.hash);
+    if (!stale) continue;
+    emit(m, "approval.invalidated", {
+      runId: m.s.runId,
+      approvalId: approval.approvalId,
+      cause: "new_artifact_version",
+      stale,
+      currentHash: a.hash,
+    });
+  }
+}
+
+function inputHashes(m: M, stage: AgentStage): string[] {
+  const out: string[] = [];
+  for (const ref of stage.inputs ?? []) {
+    const name = ref.split(".").pop() as string;
+    const a = m.s.artifacts[name];
+    if (a) out.push(a.hash);
+  }
+  return out;
+}
+
+function ask(m: M, stage: StageInstance, questionId: string, question: string, options?: string[]) {
+  emit(m, "run.input_requested", {
+    runId: m.s.runId,
+    stage,
+    questionId,
+    question,
+    ...(options === undefined || options.length === 0 ? {} : { options }),
+  });
+  wait(m, "awaiting_input", m.s.workItem.requester, {
+    reason: "question",
+    detail: question.slice(0, 500),
+    stage,
+  });
+}
+
+function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
+  const cur = m.s.current;
+  if (
+    cur.kind !== "agent" ||
+    !sameStage(cur.stage, cmd.stage) ||
+    cur.lease?.leaseId !== cmd.leaseId
+  )
+    return;
+  const stage = stageDef(m, cmd.stage.id);
+  if (stage?.kind !== "agent") return;
+  const o = cmd.outcome;
+  emit(m, "lease.released", {
+    leaseId: cmd.leaseId,
+    runId: m.s.runId,
+    epoch: cur.lease.epoch,
+    reason: o.kind === "question" ? "waiting" : o.kind === "canceled" ? "canceled" : "completed",
+  });
+  if ("resume" in o) recordResume(m, cmd.stage, o.resume);
+  switch (o.kind) {
+    case "submitted": {
+      const invalid = invalidOutputs(m, stage, o.artifacts);
+      if (invalid)
+        return failStage(
+          m,
+          stage,
+          cmd.stage,
+          o.usage,
+          { code: "invalid_output", message: `The agent's submission was refused: ${invalid}.` },
+          true,
+        );
+      const derivedFrom = inputHashes(m, stage);
+      for (const a of o.artifacts) recordArtifact(m, a, cmd.stage, derivedFrom);
+      emit(m, "stage.submitted", {
+        runId: m.s.runId,
+        stage: cmd.stage,
+        artifacts: o.artifacts.map((a): Binding => ({ name: a.name, hash: a.hash })),
+      });
+      stageCompleted(m, cmd.stage, "succeeded", o.usage);
+      const triage = o.artifacts.find((a) => a.type === "factory/triage");
+      if (triage) {
+        const result = triageOf(m.deps.contents.get(triage.hash)) as TriageResult;
+        const c = classify(m.config.definition.spec.risk, scope(m), result.risk);
+        const dup =
+          result.duplicateOf !== undefined && /^w_[A-Za-z0-9]{1,40}$/.test(result.duplicateOf)
+            ? result.duplicateOf
+            : undefined;
+        emit(m, "work_item.classified", {
+          workItemId: m.s.workItem.id,
+          class: result.class,
+          riskTier: c.tier,
+          ...(dup ? { duplicateOf: dup } : {}),
+        });
+        emit(m, "run.risk_classified", {
+          runId: m.s.runId,
+          tier: c.tier,
+          ...(m.s.risk ? { previousTier: m.s.risk.tier } : {}),
+          rule: c.rule,
+        });
+        if (result.duplicateOf !== undefined) {
+          status(m, "no_op", {
+            reason: "duplicate",
+            detail: `Triage found a duplicate: ${result.duplicateOf}.`,
+            stage: cmd.stage,
+          });
+          return;
+        }
+        if (result.question !== undefined && result.question.trim() !== "") {
+          ask(m, cmd.stage, `${cmd.stage.id}:${cmd.stage.attempt}:triage`, result.question);
+          return;
+        }
+      }
+      const change = o.artifacts.find((a) => a.type === "git/change");
+      if (change) {
+        const floor = m.s.risk?.tier;
+        const c = classify(m.config.definition.spec.risk, scope(m, cmd.change ?? NO_CHANGE), floor);
+        emit(m, "run.risk_classified", {
+          runId: m.s.runId,
+          tier: c.tier,
+          ...(floor ? { previousTier: floor } : {}),
+          rule: c.rule,
+        });
+      }
+      if (change && (stage.gates?.length ?? 0) > 0) {
+        status(m, "verifying", { reason: "submitted", stage: cmd.stage });
+        return;
+      }
+      advance(m, stage.id);
+      return;
+    }
+    case "question":
+      stageCompleted(m, cmd.stage, "succeeded", o.usage);
+      ask(m, cmd.stage, o.questionId, o.question, o.options);
+      return;
+    case "no_op":
+      stageCompleted(m, cmd.stage, "succeeded", o.usage);
+      status(m, "no_op", {
+        reason: "no_op",
+        detail: o.reason.slice(0, 500) || "The agent found nothing to do.",
+        stage: cmd.stage,
+      });
+      return;
+    case "budget_exceeded":
+      stageCompleted(m, cmd.stage, "failed", o.usage, {
+        code: "budget_exceeded",
+        message: "The attempt reached its budget.",
+      });
+      block(m, "budget_exceeded", `${stage.id} stopped at its budget.`, { stage: cmd.stage });
+      return;
+    case "failed":
+      return failStage(m, stage, cmd.stage, o.usage, o.error, o.retryable);
+    case "canceled":
+      return failStage(
+        m,
+        stage,
+        cmd.stage,
+        o.usage,
+        { code: "canceled", message: "The attempt stopped before it finished." },
+        true,
+      );
+  }
+}
+
+/** An attempt failed: one more attempt when the failure is worth it, else the run fails. */
+function failStage(
+  m: M,
+  stage: AgentStage,
+  instance: StageInstance,
+  usage: Usage,
+  error: ErrorInfo,
+  retryable: boolean,
+) {
+  stageCompleted(m, instance, "failed", usage, error);
+  if (retryable && (m.s.errorRetries[stage.id] ?? 0) < 1) {
+    retryAgent(m, stage, "error");
+    return;
+  }
+  status(m, "failed", {
+    reason: "stage_failed",
+    detail: error.message.slice(0, 500),
+    stage: instance,
+  });
+}
+
+// ─── Gate passes ──────────────────────────────────────────────────────────────────────────────
+
+const mandatory = (enforcement: string) =>
+  enforcement === "soft_mandatory" || enforcement === "hard_mandatory";
+
+function gatesOf(m: M, stageId: string): string[] {
+  const st = stageDef(m, stageId);
+  return st && (st.kind === "agent" || st.kind === "gate") ? (st.gates ?? []) : [];
+}
+function enforcementOf(m: M, pass: PassRecord, gate: string): string {
+  return pass.results[gate]?.enforcement ?? m.config.gates[gate]?.enforcement ?? "hard_mandatory";
+}
+/** The first mandatory gate of a pass with one of `results`, in the stage's order. */
+function firstGate(m: M, pass: PassRecord, results: readonly string[]): string | undefined {
+  const order = pass.gates ?? gatesOf(m, pass.stage.id);
+  if (pass.stoppedAt && results.includes(pass.results[pass.stoppedAt]?.result ?? ""))
+    return pass.stoppedAt;
+  return order.find(
+    (g) => mandatory(enforcementOf(m, pass, g)) && results.includes(pass.results[g]?.result ?? ""),
+  );
+}
+
+function passSatisfied(m: M, pass: PassRecord) {
+  const st = stageDef(m, pass.stage.id);
+  if (st?.kind === "gate") stageCompleted(m, pass.stage, "succeeded");
+  advance(m, pass.stage.id);
+}
+
+function passFailed(m: M, pass: PassRecord, gate: string, fingerprint: string, feedback?: string) {
+  const st = stageDef(m, pass.stage.id);
+  if (st?.kind === "gate") {
+    stageCompleted(m, pass.stage, "failed", undefined, {
+      code: "gate_failed",
+      message: `${gate} failed.`,
+    });
+    if (st.on_fail === "no_op")
+      return status(m, "no_op", {
+        reason: "gate_failed",
+        detail: `${gate} failed.`,
+        stage: pass.stage,
+      });
+    if (st.on_fail === "fail")
+      return status(m, "failed", {
+        reason: "gate_failed",
+        detail: `${gate} failed.`,
+        stage: pass.stage,
+      });
+    return block(m, "gate_failed", `${gate} failed.`, {
+      stage: pass.stage,
+      blocked: { gate, retriesUsed: 0 },
+    });
+  }
+  const targetId = st?.kind === "agent" ? st.on_gate_fail?.feedback_to : undefined;
+  const target = targetId === undefined ? undefined : stageDef(m, targetId);
+  const used = target ? (m.s.gateRetries[target.id]?.used ?? 0) : 0;
+  if (target?.kind !== "agent") {
+    return block(m, "gate_failed", `${gate} failed and the stage feeds failures back nowhere.`, {
+      stage: pass.stage,
+      blocked: { gate, retriesUsed: 0 },
+    });
+  }
+  const max = maxGateRetries(m, target);
+  const repeated = m.s.gateRetries[target.id]?.last === fingerprint;
+  if (repeated || used >= max) {
+    return block(
+      m,
+      "gate_failed",
+      repeated
+        ? `${gate} failed the same way twice in a row.`
+        : `${gate} still fails after ${used} ${used === 1 ? "retry" : "retries"}.`,
+      { stage: pass.stage, blocked: { gate, retriesUsed: used } },
+    );
+  }
+  retryAgent(m, target, "gate_failed", {
+    gate,
+    fingerprint,
+    ...(feedback === undefined ? {} : { feedback }),
+    retriesUsed: used + 1,
+  });
+}
+
+function onPassFinished(m: M, cmd: Extract<RunCommand, { type: "gate_pass_finished" }>) {
+  const cur = m.s.current;
+  if (cur.kind !== "gates" || cur.passId !== cmd.passId) return;
+  const pass = m.s.passes[cmd.passId] as PassRecord;
+  const order = pass.gates ?? gatesOf(m, pass.stage.id);
+  switch (cmd.outcome) {
+    case "satisfied":
+      return passSatisfied(m, pass);
+    case "failed": {
+      const gate =
+        firstGate(m, pass, ["fail"]) ?? firstGate(m, pass, ["error"]) ?? order[0] ?? "gates";
+      const fingerprint =
+        pass.results[gate]?.fingerprint ?? `${gate}:${cmd.feedback?.hash ?? "fail"}`;
+      return passFailed(m, pass, gate, fingerprint, cmd.feedback?.hash);
+    }
+    case "error": {
+      const gate = firstGate(m, pass, ["error"]) ?? order[0] ?? "gates";
+      return block(m, "gate_error", `${gate} could not run: the gate itself kept failing.`, {
+        stage: pass.stage,
+        blocked: { gate },
+      });
+    }
+    case "inconclusive": {
+      const gate = firstGate(m, pass, ["inconclusive"]);
+      return wait(m, "awaiting_input", m.deps.identity.owner, {
+        reason: "gate_inconclusive",
+        detail: `${gate ?? "A gate"} could not decide; a person settles it.`,
+        stage: pass.stage,
+      });
+    }
+  }
+}
+
+/** After a waiver or a resolution: continue, start a new pass, or stay put. */
+function reconsider(m: M, pass: PassRecord) {
+  const order = pass.gates ?? gatesOf(m, pass.stage.id);
+  const blocking = order.filter((g) => mandatory(enforcementOf(m, pass, g)));
+  const results = blocking.map((g) => pass.results[g]?.result);
+  if (results.some((r) => r === undefined)) {
+    // The pass stopped before some gates ran; a new pass runs them (cached results stay).
+    return status(m, "verifying", { reason: "waived", stage: pass.stage });
+  }
+  if (results.every((r) => r === "pass" || r === "waived")) return passSatisfied(m, pass);
+  if (results.some((r) => r === "inconclusive")) return;
+  const gate = firstGate(m, pass, ["fail", "error"]) ?? order[0] ?? "gates";
+  if (m.s.status !== "blocked") passFailed(m, pass, gate, `resolved:${gate}`);
+}
+
+// ─── Approvals ────────────────────────────────────────────────────────────────────────────────
+
+function policyName(m: M, stage: ApprovalStage): string | undefined {
+  if (!isTemplate(stage.policy)) return stage.policy;
+  const r = renderTemplate(stage.policy, scope(m));
+  return r.ok && typeof r.value === "string" ? r.value : undefined;
+}
+
+function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>) {
+  const cur = m.s.current;
+  if (cur.kind !== "approval" || cur.approvalId !== undefined || !sameStage(cur.stage, cmd.stage))
+    return;
+  const stage = stageDef(m, cmd.stage.id);
+  if (stage?.kind !== "approval") return;
+  const name = policyName(m, stage);
+  const policy = name === undefined ? undefined : m.config.approvals[name];
+  if (name === undefined || policy === undefined)
+    return block(
+      m,
+      "policy_denied",
+      `Stage ${stage.id}'s approval policy ${stage.policy} didn't resolve.`,
+      { stage: cmd.stage },
+    );
+  const bindsTo: Binding[] = [];
+  for (const b of Array.isArray(policy.binds_to) ? policy.binds_to : [policy.binds_to]) {
+    const a = m.s.artifacts[b];
+    if (!a)
+      return block(
+        m,
+        "policy_denied",
+        `Approval ${name} binds to ${b}, which no stage has produced.`,
+        { stage: cmd.stage },
+      );
+    bindsTo.push({ name: b, hash: a.hash });
+  }
+  const approvalId = `${m.s.runId}:${stage.id}:${cmd.stage.attempt}:approval`;
+  const opened = m.deps.approvals.open({
+    runId: m.s.runId,
+    stage: cmd.stage,
+    approvalId,
+    policyName: name,
+    policy,
+    bindsTo,
+    parties: parties(m),
+    resolverInputs: { ...cmd.resolver, owner: m.deps.identity.owner },
+    now: m.now,
+  });
+  if (!opened.ok)
+    return block(m, "policy_denied", `Approval ${name}: ${opened.error.message}`, {
+      stage: cmd.stage,
+    });
+  const o = opened.value;
+  const quorum = o.quorum.filter((q) => q.required >= 1);
+  if (quorum.length === 0)
+    return block(m, "policy_denied", `Approval ${name} has no quorum.`, { stage: cmd.stage });
+  const mode = m.config.definition.spec.autonomy?.mode;
+  emit(m, "approval.requested", {
+    runId: m.s.runId,
+    stage: cmd.stage,
+    approvalId,
+    policy: name,
+    bindsTo,
+    quorum: quorum.map((q) => ({ group: q.group, required: q.required, eligible: q.eligible })),
+    excluded: o.excluded,
+    ...(o.expiresAt === undefined ? {} : { expiresAt: iso(o.expiresAt) }),
+    ...(mode === undefined ? {} : { autonomyMode: mode }),
+  });
+  o.timers.forEach((t, i) => {
+    setTimer(m, `${approvalId}:${t.purpose}:${i + 1}`, t.purpose, t.due, {
+      approvalId,
+      stage: cmd.stage,
+    });
+  });
+  const approval = m.s.approvals[approvalId] as ApprovalRecord;
+  if (o.autoApprove && advisoryClean(m)) {
+    emit(m, "approval.auto_approved", {
+      runId: m.s.runId,
+      stage: cmd.stage,
+      approvalId,
+      policy: name,
+      bindsTo,
+      sampledForAudit: false,
+    });
+    return closeApproval(m, approval, "satisfied");
+  }
+  const owner = quorum[0]?.eligible[0] ?? m.deps.identity.owner;
+  const hasExpiry = o.timers.some((t) => t.purpose === "approval_expiry");
+  wait(
+    m,
+    "awaiting_approval",
+    owner,
+    {
+      reason: "approval_requested",
+      detail: `Waiting for ${name} on ${bindsTo.map((b) => b.name).join(", ")}.`,
+      stage: cmd.stage,
+    },
+    !hasExpiry,
+    o.expiresAt ?? m.now + waitMs(m),
+  );
+}
+
+/** An advisory finding on the current change sends an auto-approval to a person (§2.2). */
+function advisoryClean(m: M) {
+  const change = currentChange(m.s);
+  if (!change) return true;
+  const pass = Object.values(m.s.passes)
+    .filter((p) => p.artifactHash === change.hash)
+    .at(-1);
+  return (
+    !pass ||
+    Object.values(pass.results).every((r) => r.enforcement !== "advisory" || r.result === "pass")
+  );
+}
+
+function closeApproval(
+  m: M,
+  a: ApprovalRecord,
+  closed: "satisfied" | "changes_requested" | "rejected",
+  comment?: string,
+) {
+  for (const t of Object.values(m.s.timers))
+    if (t.open && t.approvalId === a.approvalId)
+      emit(m, "timer.canceled", { timerId: t.timerId, reason: "approval_closed" });
+  if (closed === "satisfied") {
+    emit(m, "approval.satisfied", {
+      runId: m.s.runId,
+      approvalId: a.approvalId,
+      bindsTo: a.bindsTo,
+    });
+    stageCompleted(m, a.stage, "succeeded");
+    status(m, "approved", { reason: "approved", stage: a.stage });
+    advance(m, a.stage.id);
+    return;
+  }
+  stageCompleted(m, a.stage, "failed");
+  if (closed === "rejected") {
+    status(m, "rejected", {
+      reason: "rejected",
+      detail: (comment ?? "Rejected.").slice(0, 500),
+      stage: a.stage,
+    });
+    return;
+  }
+  const producer = m.s.artifacts[a.bindsTo[0]?.name ?? ""]?.stage.id;
+  const target = producer === undefined ? undefined : stageDef(m, producer);
+  if (target?.kind !== "agent")
+    return block(
+      m,
+      "policy_denied",
+      "Changes were requested, but no agent stage produced what the approval binds to.",
+      { stage: a.stage },
+    );
+  retryAgent(m, target, "changes_requested");
+}
+
+const REFUSAL: Record<string, string> = {
+  not_eligible: "not_eligible",
+  excluded: "separation_of_duties",
+  stale_binding: "stale_binding",
+  already_decided: "already_decided",
+  not_open: "already_decided",
+  comment_required: "reason_required",
+};
+
+function sameBindings(a: readonly Binding[], b: readonly Binding[]) {
+  return (
+    a.length === b.length && a.every((x) => b.some((y) => y.name === x.name && y.hash === x.hash))
+  );
+}
+
+function decideApproval(
+  m: M,
+  action: Extract<RunActionRequest, { kind: "decide" }>,
+  actor: Principal,
+) {
+  const a = m.s.approvals[action.approvalId];
+  if (!a) refuse("not_applicable", `This run has no approval ${action.approvalId}.`);
+  const approval = a as ApprovalRecord;
+  if (approval.status !== "open")
+    refuse("already_decided", `Approval ${approval.approvalId} is ${approval.status}.`);
+  const current = approval.bindsTo.every((b) => m.s.artifacts[b.name]?.hash === b.hash);
+  if (!sameBindings(action.bindsTo, approval.bindsTo) || !current)
+    refuse(
+      "stale_binding",
+      "What you reviewed is no longer the current version: reload and look again.",
+    );
+  const comment = [
+    action.comment?.trim(),
+    ...(action.comments ?? []).map((c) =>
+      c.line === undefined ? c.text : `Line ${c.line}: ${c.text}`,
+    ),
+  ]
+    .filter((x): x is string => !!x)
+    .join("\n");
+  if ((action.decision === "request_changes" || action.decision === "reject") && comment === "")
+    refuse("reason_required", "Requesting changes or rejecting needs a comment.");
+  const p = parties(m);
+  if (
+    approval.excluded.some((x) => samePrincipal(x, actor)) ||
+    samePrincipal(actor, p.agent) ||
+    (approval.bindsTo.some((b) => m.s.artifacts[b.name]?.type === "git/change") &&
+      samePrincipal(actor, p.lastPusher))
+  )
+    refuse("separation_of_duties", "Separation of duties: you can't decide this approval.");
+  const state: ApprovalState = {
+    approvalId: approval.approvalId,
+    bindsTo: approval.bindsTo,
+    opened: {
+      quorum: approval.quorum.map((q) => ({
+        group: q.group,
+        required: q.required,
+        eligible: q.eligible ?? [],
+      })),
+      excluded: approval.excluded,
+      ...(approval.expiresAt === undefined ? {} : { expiresAt: Date.parse(approval.expiresAt) }),
+      timers: [],
+    },
+    decisions: approval.decisions.map((d) => ({
+      actor: d.actor,
+      decision: d.decision,
+      channel: d.channel,
+      ...(d.group === undefined ? {} : { group: d.group }),
+      ...(d.comment === undefined ? {} : { comment: d.comment }),
+      at: Date.parse(d.at),
+    })),
+    status: "open",
+  };
+  const channel: ApprovalChannel = "web";
+  const verdict = m.deps.approvals.decide(
+    state,
+    {
+      approvalId: approval.approvalId,
+      actor,
+      decision: action.decision,
+      channel,
+      bindsTo: action.bindsTo,
+      ...(comment === "" ? {} : { comment }),
+      at: m.now,
+    },
+    p,
+  );
+  if (!verdict.accepted) refuse(REFUSAL[verdict.code] ?? "not_eligible", verdict.message);
+  const accepted = verdict as Extract<typeof verdict, { accepted: true }>;
+  const group = accepted.state.decisions.at(-1)?.group;
+  emit(m, "approval.decided", {
+    runId: m.s.runId,
+    approvalId: approval.approvalId,
+    decision: action.decision,
+    bindsTo: approval.bindsTo,
+    ...(group === undefined ? {} : { group }),
+    channel,
+    ...(comment === "" ? {} : { comment }),
+  });
+  if (accepted.closed)
+    closeApproval(
+      m,
+      m.s.approvals[approval.approvalId] as ApprovalRecord,
+      accepted.closed,
+      comment,
+    );
+}
+
+// ─── Effects ──────────────────────────────────────────────────────────────────────────────────
+
+function effectStarted(m: M, key: string) {
+  const fx = m.s.effects[key];
+  if (fx?.status !== "requested") return;
+  const revert = fx.stage.id === "revert";
+  if (TERMINAL.has(m.s.status) && !revert) return;
+  if (
+    fx.kind === "effector" &&
+    (m.actor.kind !== "effector" || m.actor.approvalId !== fx.approvalId)
+  )
+    return;
+  emit(m, "effect.started", {
+    runId: m.s.runId,
+    idempotencyKey: key,
+    effect: fx.effect,
+    kind: fx.kind,
+  });
+  const cur = m.s.current;
+  if (fx.kind === "effector" && cur.kind === "effect" && cur.key === key)
+    status(m, "applying", { reason: "effect_started", stage: fx.stage });
+}
+
+function effectResult(m: M, cmd: Extract<RunCommand, { type: "effect_result" }>) {
+  const fx = m.s.effects[cmd.key];
+  if (!fx || (fx.status !== "started" && fx.status !== "requested")) return;
+  const r = cmd.result;
+  if (r !== null && "skipped" in r) return;
+  const current = m.s.current.kind === "effect" && m.s.current.key === cmd.key;
+  if (r?.ok) {
+    emit(m, "effect.succeeded", {
+      runId: m.s.runId,
+      idempotencyKey: cmd.key,
+      effect: fx.effect,
+      kind: fx.kind,
+      result: r.result,
+      ...(r.externalUrl === undefined ? {} : { externalUrl: r.externalUrl }),
+    });
+    if (current) {
+      stageCompleted(m, fx.stage, "succeeded");
+      advance(m, fx.stage.id);
+    }
+    return;
+  }
+  const error: ErrorInfo =
+    r === null
+      ? { code: "invalid_result", message: "The effector returned a result JSON can't carry." }
+      : r.error;
+  const retryable = r?.retryable;
+  const policy = m.deps.effectRetries ?? { max: 3, backoffMs: 30_000 };
+  const again = retryable && fx.tries < policy.max && (current || fx.stage.id === "revert");
+  emit(m, "effect.failed", {
+    runId: m.s.runId,
+    idempotencyKey: cmd.key,
+    effect: fx.effect,
+    kind: fx.kind,
+    error,
+    retryable: again,
+  });
+  if (again) {
+    setTimer(
+      m,
+      `${cmd.key}:retry:${fx.tries}`,
+      "wait",
+      m.now + policy.backoffMs * 2 ** (fx.tries - 1),
+      { stage: fx.stage },
+    );
+    return;
+  }
+  if (current) {
+    stageCompleted(m, fx.stage, "failed", undefined, error);
+    status(m, "failed", {
+      reason: "effect_failed",
+      detail: `${fx.effect}: ${error.message}`.slice(0, 500),
+      stage: fx.stage,
+    });
+  }
+}
+
+function requestAgain(m: M, fx: EffectRecord) {
+  emit(m, "effect.requested", {
+    runId: m.s.runId,
+    stage: fx.stage,
+    idempotencyKey: fx.key,
+    effect: fx.effect,
+    kind: fx.kind,
+    ...(fx.approvalId === undefined ? {} : { approvalId: fx.approvalId }),
+    ...(fx.artifactHash === undefined ? {} : { artifactHash: fx.artifactHash }),
+    ...(fx.params === undefined ? {} : { params: fx.params }),
+  });
+}
+
+// ─── Timers ───────────────────────────────────────────────────────────────────────────────────
+
+function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
+  const t = m.s.timers[cmd.timerId];
+  if (!t) return;
+  const retry = /^(.*):retry:\d+$/.exec(cmd.timerId);
+  if (retry) {
+    const fx = m.s.effects[retry[1] as string];
+    const current = m.s.current.kind === "effect" && m.s.current.key === fx?.key;
+    if (fx && fx.status === "failed" && fx.retryable && (current || fx.stage.id === "revert"))
+      requestAgain(m, fx);
+    return;
+  }
+  if (t.approvalId !== undefined) {
+    const a = m.s.approvals[t.approvalId];
+    if (a?.status !== "open") return;
+    const eligible = a.quorum.flatMap((q) => q.eligible ?? []);
+    const to = eligible.length > 0 ? eligible : [m.deps.identity.owner];
+    if (t.purpose === "approval_reminder")
+      emit(m, "approval.reminder_sent", { runId: m.s.runId, approvalId: a.approvalId, to });
+    else if (t.purpose === "approval_escalation")
+      emit(m, "approval.escalated", { runId: m.s.runId, approvalId: a.approvalId, to });
+    else if (t.purpose === "approval_expiry") {
+      const policy = m.config.approvals[a.policy];
+      const outcome = policy?.timeout?.on_expire === "reject" ? "rejected" : "expired";
+      emit(m, "approval.expired", { runId: m.s.runId, approvalId: a.approvalId, outcome });
+      for (const other of Object.values(m.s.timers))
+        if (other.open && other.approvalId === a.approvalId)
+          emit(m, "timer.canceled", { timerId: other.timerId, reason: "approval_closed" });
+      stageCompleted(m, a.stage, "failed");
+      status(m, outcome, {
+        reason: "approval_expired",
+        detail: `Approval ${a.policy} ran out of time.`,
+        stage: a.stage,
+      });
+    }
+    return;
+  }
+  // A wait's timer is canceled when the wait ends, so one that fires ends the run.
+  if (WAITING.has(m.s.status))
+    status(m, "expired", {
+      reason: "wait_expired",
+      detail: "Nobody acted before the wait's deadline.",
+    });
+}
+
+// ─── Actions ──────────────────────────────────────────────────────────────────────────────────
+
+function isSteerer(m: M, actor: Principal) {
+  return [m.s.workItem.requester, m.s.initiator, m.deps.identity.owner].some((p) =>
+    samePrincipal(p, actor),
+  );
+}
+function requireSteerer(m: M, actor: Principal) {
+  if (!isSteerer(m, actor))
+    refuse(
+      "not_eligible",
+      "Only the requester, whoever started the run, or the factory's owner can do this.",
+    );
+}
+/** Waivers and resolutions: an override actor independent of the work. */
+function requireOverride(m: M, actor: Principal) {
+  const p = parties(m);
+  if ([p.requester, p.initiator, p.agent, p.lastPusher].some((x) => samePrincipal(x, actor)))
+    refuse(
+      "separation_of_duties",
+      "Separation of duties: the requester, the initiator, the agent and the last pusher can't override a gate.",
+    );
+  const overriders = m.deps.identity.overrideActors ?? [m.deps.identity.owner];
+  if (!overriders.some((x) => samePrincipal(x, actor)))
+    refuse("not_eligible", "You don't have override rights.");
+}
+
+function startPassAgain(m: M, reason: string) {
+  const pass = m.s.lastPassId === undefined ? undefined : m.s.passes[m.s.lastPassId];
+  if (!pass) refuse("not_applicable", "There is no gate pass to run again.");
+  status(m, "verifying", { reason, stage: (pass as PassRecord).stage });
+}
+
+function act(m: M, action: RunActionRequest, actor: Principal) {
+  const s = m.s;
+  if (TERMINAL.has(s.status) && action.kind !== "revert")
+    refuse("not_applicable", `The run has ended (${s.status}).`);
+  switch (action.kind) {
+    case "decide":
+      return decideApproval(m, action, actor);
+    case "answer": {
+      requireSteerer(m, actor);
+      const cur = s.current;
+      if (cur.kind !== "question") refuse("not_applicable", "The run isn't waiting for an answer.");
+      const q = cur as Extract<Current, { kind: "question" }>;
+      if (q.questionId !== action.questionId)
+        refuse("stale_binding", "That question is no longer the open one.");
+      if (action.text.trim() === "") refuse("reason_required", "An answer needs text.");
+      emit(m, "run.input_received", {
+        runId: s.runId,
+        questionId: q.questionId,
+        answer: action.text,
+      });
+      const stage = stageDef(m, q.stage.id);
+      if (stage?.kind !== "agent") return;
+      startAgent(m, stage, (m.s.attempts[stage.id] ?? 0) + 1);
+      return;
+    }
+    case "guide": {
+      requireSteerer(m, actor);
+      const cur = s.current;
+      if (cur.kind !== "blocked" || cur.reason !== "gate_failed" || cur.stage === undefined)
+        refuse("not_applicable", "Guidance applies to a run blocked on a failed gate.");
+      if (action.message.trim() === "") refuse("reason_required", "Guidance needs a message.");
+      const blockedStage = stageDef(m, (cur as { stage: StageInstance }).stage.id);
+      const targetId =
+        blockedStage?.kind === "agent"
+          ? (blockedStage.on_gate_fail?.feedback_to ?? blockedStage.id)
+          : undefined;
+      const target = targetId === undefined ? undefined : stageDef(m, targetId);
+      if (target?.kind !== "agent") refuse("not_applicable", "No agent stage takes guidance here.");
+      const next = {
+        id: (target as AgentStage).id,
+        attempt: (m.s.attempts[(target as AgentStage).id] ?? 0) + 1,
+      };
+      status(m, "running", { reason: "guide", detail: action.message.slice(0, 2000), stage: next });
+      retryAgent(m, target as AgentStage, "guidance");
+      return;
+    }
+    case "retry": {
+      requireSteerer(m, actor);
+      const cur = s.current;
+      if (cur.kind !== "blocked") refuse("not_applicable", "Retry applies to a blocked run.");
+      const b = cur as Extract<Current, { kind: "blocked" }>;
+      if (b.reason === "gate_failed")
+        refuse(
+          "not_applicable",
+          "Gate failures need guidance, a waiver or a rejection, not a retry.",
+        );
+      if (b.reason === "gate_error") return startPassAgain(m, "retry");
+      const stage = b.stage === undefined ? undefined : stageDef(m, b.stage.id);
+      if (!stage) refuse("not_applicable", "There is nothing to retry.");
+      if (stage?.kind === "agent" && b.reason === "budget_exceeded") {
+        const spent = m.deps.budget.status(
+          runLimits(m),
+          m.s.usage,
+          Date.parse(m.s.createdAt),
+          m.now,
+        );
+        if (spent.exceeded)
+          refuse("not_applicable", `The run is still over its ${spent.exceeded} budget.`);
+        retryAgent(m, stage, "error");
+        return;
+      }
+      enter(m, stage as Stage, (m.s.attempts[(stage as Stage).id] ?? 0) + 1);
+      return;
+    }
+    case "rerun_gate": {
+      requireSteerer(m, actor);
+      const cur = s.current;
+      if (cur.kind !== "blocked" && cur.kind !== "inconclusive")
+        refuse("not_applicable", "Gates are re-run on a blocked run or an inconclusive result.");
+      return startPassAgain(m, "rerun_gate");
+    }
+    case "cancel": {
+      requireSteerer(m, actor);
+      if (s.status === "applying")
+        refuse("not_applicable", "An effect is being applied; it can't be canceled.");
+      const cur = s.current;
+      if (cur.kind === "agent") {
+        if (cur.lease)
+          emit(m, "lease.released", {
+            leaseId: cur.lease.leaseId,
+            runId: s.runId,
+            epoch: cur.lease.epoch,
+            reason: "canceled",
+          });
+        stageCompleted(m, cur.stage, "canceled");
+      }
+      status(m, "canceled", {
+        reason: "canceled",
+        ...(action.reason?.trim() ? { detail: action.reason.trim().slice(0, 500) } : {}),
+      });
+      return;
+    }
+    case "waive_gate": {
+      const cur = s.current;
+      if (
+        cur.kind !== "blocked" ||
+        (cur.reason !== "gate_failed" && cur.reason !== "gate_error") ||
+        cur.passId === undefined
+      )
+        refuse("not_applicable", "Waivers apply to a run blocked on a gate.");
+      const pass = m.s.passes[(cur as { passId: string }).passId] as PassRecord;
+      if (
+        pass.artifactHash !== action.artifactHash ||
+        currentChange(m.s)?.hash !== action.artifactHash
+      )
+        refuse("stale_binding", "That version is no longer the current one.");
+      const enforcement = enforcementOf(m, pass, action.gate);
+      if (enforcement !== "soft_mandatory")
+        refuse(
+          "not_applicable",
+          `${action.gate} is ${enforcement}; only soft_mandatory gates can be waived.`,
+        );
+      const before =
+        pass.results[action.gate]?.result ?? (pass.stoppedAt === action.gate ? "fail" : undefined);
+      if (before !== "fail" && before !== "error" && before !== "inconclusive")
+        refuse("not_applicable", `${action.gate} didn't fail on this version.`);
+      if (action.reason.trim().length < 10)
+        refuse("reason_required", "A waiver needs a written reason of at least 10 characters.");
+      requireOverride(m, actor);
+      emit(m, "gate.waived", {
+        runId: s.runId,
+        stage: pass.stage,
+        gate: action.gate,
+        artifactHash: action.artifactHash,
+        enforcement: "soft_mandatory",
+        previousResult: before,
+        reason: action.reason.trim(),
+      });
+      return reconsider(m, m.s.passes[pass.passId] as PassRecord);
+    }
+    case "resolve_gate": {
+      const cur = s.current;
+      if (cur.kind !== "inconclusive")
+        refuse("not_applicable", "The run isn't waiting on an inconclusive gate.");
+      const pass = m.s.passes[(cur as { passId: string }).passId] as PassRecord | undefined;
+      if (
+        !pass ||
+        pass.artifactHash !== action.artifactHash ||
+        currentChange(m.s)?.hash !== action.artifactHash
+      )
+        refuse("stale_binding", "That version is no longer the current one.");
+      const p = pass as PassRecord;
+      if (p.results[action.gate] !== undefined && p.results[action.gate]?.result !== "inconclusive")
+        refuse("not_applicable", `${action.gate} wasn't inconclusive on this version.`);
+      if (action.reason.trim().length < 10)
+        refuse("reason_required", "A resolution needs a written reason of at least 10 characters.");
+      requireOverride(m, actor);
+      emit(m, "gate.inconclusive_resolved", {
+        runId: s.runId,
+        stage: p.stage,
+        gate: action.gate,
+        artifactHash: action.artifactHash,
+        resolution: action.pass ? "pass" : "fail",
+        reason: action.reason.trim(),
+      });
+      const after = m.s.passes[p.passId] as PassRecord;
+      if (!action.pass) return passFailed(m, after, action.gate, `inconclusive:${action.gate}`);
+      return reconsider(m, after);
+    }
+    case "revert": {
+      requireSteerer(m, actor);
+      if (action.reason.trim().length < 10)
+        refuse("reason_required", "A revert needs a reason of at least 10 characters.");
+      const merged = Object.values(s.effects).find(
+        (fx) => fx.effect === "github.merge_pull_request" && fx.status === "succeeded",
+      );
+      if (!merged) refuse("not_applicable", "Nothing this run merged can be reverted.");
+      const fx = merged as EffectRecord;
+      const key = `${s.runId}:revert:1:github.revert`;
+      if (s.effects[key]) refuse("already_decided", "A revert was already requested.");
+      const requires = m.deps.effectors.requiresApproval("github.revert");
+      if (requires === undefined)
+        refuse("not_applicable", "The github.revert effector isn't installed.");
+      emit(m, "effect.requested", {
+        runId: s.runId,
+        stage: { id: "revert", attempt: 1 },
+        idempotencyKey: key,
+        effect: "github.revert",
+        kind: requires && fx.approvalId ? "effector" : "outbox",
+        ...(requires && fx.approvalId ? { approvalId: fx.approvalId } : {}),
+        ...(fx.artifactHash === undefined ? {} : { artifactHash: fx.artifactHash }),
+        params: { reason: action.reason.trim(), ...(fx.result ? { pullRequest: fx.result } : {}) },
+      });
+      return;
+    }
+  }
+}
+
+const ENDED: CompiledWorkflow = {
+  pin: { name: "ended", version: 1, digest: "" },
+  source: { file: "" },
+  definition: {
+    apiVersion: "factory/v1beta1",
+    kind: "WorkflowTemplate",
+    metadata: { name: "ended", version: 1 },
+    spec: { stages: [] },
+  },
+  gates: {},
+  approvals: {},
+  agents: {},
+  profiles: {},
+  runners: {},
+  pools: {},
+  routing: [],
+  factoryDefaults: {},
+  configDigest: "",
+};
+
+// ─── Entry point ──────────────────────────────────────────────────────────────────────────────
+
+export function decideRun(
+  body: RunCommand,
+  view: RunView | null,
+  stream: string,
+  actor: Actor,
+  now: number,
+  deps: DomainDeps,
+): Decision {
+  if (body.type === "intake")
+    return {
+      facts: [
+        { type: "intake.event_received", typeVersion: 1, payload: body.payload as unknown as Json },
+      ],
+    };
+  const digest = body.type === "submit" ? body.configDigest : view?.configDigest;
+  // A run that ended only records effects (a revert and its retries): it needs no stage graph.
+  const config =
+    (digest === undefined ? undefined : deps.configs.get(digest)) ??
+    (view !== null && TERMINAL.has(view.status) ? ENDED : undefined);
+  if (!config)
+    return {
+      refusal: { code: "not_applicable", message: "The run's configuration isn't loaded." },
+    };
+  const m: M = {
+    s: view as RunView,
+    now,
+    iso: iso(now),
+    stream,
+    actor,
+    config,
+    deps,
+    facts: [],
+  };
+  try {
+    switch (body.type) {
+      case "submit": {
+        if (view !== null) return { facts: [] };
+        const workItem: WorkItem = { ...body.workItem, createdAt: m.iso };
+        m.facts.push({
+          type: "work_item.created",
+          typeVersion: 1,
+          payload: { workItem } as unknown as Json,
+        });
+        m.s = foldRun(null, synthetic(m, "work_item.created", { workItem })) as RunView;
+        emit(m, "run.created", {
+          runId: body.runId,
+          workItemId: body.workItem.id,
+          template: body.template,
+          configDigest: body.configDigest,
+          ...(body.params && Object.keys(body.params).length > 0 ? { params: body.params } : {}),
+          initiator: body.initiator,
+        });
+        advance(m, "");
+        break;
+      }
+      case "lease_granted": {
+        const cur = m.s?.current;
+        if (cur?.kind !== "agent" || !sameStage(cur.stage, body.stage) || TERMINAL.has(m.s.status))
+          break;
+        if (cur.phase === "leased") {
+          const old = cur.lease;
+          if (!old || old.leaseId !== body.replaces) break;
+          emit(m, "lease.expired", { leaseId: old.leaseId, runId: m.s.runId, epoch: old.epoch });
+        }
+        const pool = resolveAgent(
+          m.s,
+          m.config,
+          m.deps,
+          stageDef(m, body.stage.id) as AgentStage,
+        ).pool;
+        emit(m, "lease.granted", {
+          leaseId: body.leaseId,
+          runId: m.s.runId,
+          stage: body.stage,
+          worker: body.worker,
+          pool,
+          epoch: body.epoch,
+          expiresAt: iso(body.expiresAt),
+          heartbeatSeconds: body.heartbeatSeconds,
+        });
+        break;
+      }
+      case "lease_released": {
+        const cur = m.s?.current;
+        if (cur?.kind === "agent" && cur.lease?.leaseId === body.leaseId)
+          emit(m, "lease.released", {
+            leaseId: body.leaseId,
+            runId: m.s.runId,
+            epoch: cur.lease.epoch,
+            reason: "handed_over",
+          });
+        break;
+      }
+      case "agent_outcome":
+        if (m.s && !TERMINAL.has(m.s.status)) onOutcome(m, body);
+        break;
+      case "gate_events": {
+        if (!m.s?.passes[body.passId]) break;
+        const allowed = new Set([
+          "gate.pass_started",
+          "gate.result_recorded",
+          "gate.pass_completed",
+        ]);
+        if (
+          !body.events.every(
+            (e) =>
+              allowed.has(e.type) &&
+              (e.payload as { runId?: unknown; passId?: unknown }).runId === m.s.runId &&
+              (e.payload as { passId?: unknown }).passId === body.passId,
+          )
+        )
+          break;
+        for (const e of body.events) emit(m, e.type, e.payload as Record<string, unknown>);
+        break;
+      }
+      case "gate_pass_finished":
+        if (m.s && !TERMINAL.has(m.s.status)) onPassFinished(m, body);
+        break;
+      case "open_approval":
+        if (m.s && !TERMINAL.has(m.s.status)) openApproval(m, body);
+        break;
+      case "effect_started":
+        if (m.s) effectStarted(m, body.key);
+        break;
+      case "effect_result":
+        if (m.s) effectResult(m, body);
+        break;
+      case "timer_fired":
+        if (m.s) timerFired(m, body);
+        break;
+      case "action":
+        if (!m.s) return { refusal: { code: "not_applicable", message: "There is no such run." } };
+        act(m, body.action, body.actor);
+        break;
+    }
+  } catch (error) {
+    if (error instanceof Refused) return { refusal: error.refusal };
+    throw error;
+  }
+  return { facts: m.facts };
+}
+
+export type RunTier = RiskTier;
+export type { GateStage };
