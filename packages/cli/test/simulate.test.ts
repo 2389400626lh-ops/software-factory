@@ -180,8 +180,9 @@ approvals:
     const repo = await initialized();
     const o = await simulateJson(repo, "--title", "Rotate keys", "--labels", "factory:high-risk");
     expect(path(o).slice(0, 3)).toEqual(["triage#1", "plan#1", "plan_review#1"]);
-    // High risk needs two reviewers.
-    expect(o.actions.filter((a) => a.stage === "review")).toHaveLength(2);
+    // init's overlay is for one person: high risk needs one reviewer (the template's two, on a team).
+    expect(o.actions.filter((a) => a.stage === "review")).toHaveLength(1);
+    expect(o.status).toBe("succeeded");
   });
 
   it("works on an empty repository's factory, with only the static gates", async () => {

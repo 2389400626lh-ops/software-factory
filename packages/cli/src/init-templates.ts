@@ -207,6 +207,15 @@ ${gateList(gates, "        ")}
   # the globs in ../policy/protected-paths.txt, which the verify.pull-request workflow uses too.
   gates:
     protected_paths: { paths_file: policy/protected-paths.txt }
+
+  # Solo mode. You label the issue and you review the agent's change, so the reviews can't
+  # exclude the requester or the run's initiator: that would be you. The agent, and the bot that
+  # pushed for it, still never approve. High risk needs one approver here instead of two. On a
+  # team, delete this block: the template's reviews then exclude the requester and the initiator,
+  # and high risk needs two approvers.
+  approvals:
+    review: { exclude: [agent, last_pusher] }
+    review_high: { count: 1, exclude: [agent, last_pusher] }
 `;
 }
 

@@ -241,6 +241,7 @@ export type SelectPolicy = {
 export type StagePatch = {
   id: StageRef;
   when?: Cel;
+  agent?: Name;
   description?: string;
   profile?: ProfileRef;
   outputs?: ArtifactRef[] | ListPatch;
