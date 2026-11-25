@@ -1,4 +1,5 @@
 /** Errors are values at module boundaries (AGENTS.md, code style). */
+import { scrubSecrets } from "./http.ts";
 export type Result<T, E = GitHubAppError> = Success<T> | Failure<E>;
 
 export interface Success<T> {
@@ -62,10 +63,12 @@ export interface GitHubAppError {
   readonly status?: number;
 }
 
+/** Builds an error; credential-shaped text in `message` is redacted as a last line of defence. */
 export function appError(
   code: GitHubAppErrorCode,
   message: string,
   status?: number,
 ): GitHubAppError {
-  return status === undefined ? { code, message } : { code, message, status };
+  const safe = scrubSecrets(message);
+  return status === undefined ? { code, message: safe } : { code, message: safe, status };
 }

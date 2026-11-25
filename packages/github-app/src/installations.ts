@@ -3,7 +3,7 @@ import {
   describeFetchError,
   type FetchLike,
   GITHUB_HEADERS,
-  githubMessage,
+  refusal,
   withTimeout,
 } from "./http.ts";
 import { signAppJwt } from "./jwt.ts";
@@ -71,10 +71,15 @@ export async function listInstallations(
       );
     }
     if (response.status !== 200) {
+      await response.body?.cancel().catch(() => {});
+      // Only the status: the request carries the App's JWT, which an error page could quote.
       return fail(
         appError(
           "github_error",
-          `GitHub refused to list the app's installations (HTTP ${response.status}: ${await githubMessage(response)})`,
+          refusal("to list the app's installations", response.status, {
+            401: "GitHub did not accept the app's JWT: check the stored private key and this machine's clock.",
+            404: "The app may have been deleted.",
+          }),
           response.status,
         ),
       );

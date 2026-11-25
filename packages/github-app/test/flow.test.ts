@@ -110,7 +110,9 @@ describe("createAppFromManifest", () => {
       const error = errorOf(run);
       expect(error.code).toBe("github_error");
       expect(error.status).toBe(status);
-      expect(error.message).toContain(`HTTP ${status}: fake ${status}`);
+      expect(error.message).toContain(`HTTP ${status}`);
+      // The forge's own text stays out: it can quote the code back (P1-R1a APP-01).
+      expect(error.message).not.toContain(`fake ${status}`);
       if (status === 404) expect(error.message).toContain("expired");
       expect(run.visit?.ok && run.visit.value.callback.status).toBe(502);
       expect(await isClosed(run.startUrl ?? "")).toBe(true);
