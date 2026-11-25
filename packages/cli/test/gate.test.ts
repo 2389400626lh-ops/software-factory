@@ -23,6 +23,7 @@ import {
   timelineFetch,
 } from "../../verify/test/support.ts";
 import { parseArgs } from "../src/args.ts";
+import { explain } from "../src/explain.ts";
 import { type GateRuntime, gateRun, repoFromRemote } from "../src/gate.ts";
 import { GATE_EXIT, type GateRunArgs, parseGateArgs } from "../src/gate-args.ts";
 import { allEvents, ledgerImport, openLog } from "../src/ledger.ts";
@@ -205,6 +206,52 @@ spec:
         GATE_EXIT.failed,
       );
       expect(gh.seed.checks).toHaveLength(2);
+    } finally {
+      await gh.close();
+    }
+  });
+
+  it("explains a stored verification from its original base after the workflow is removed", async () => {
+    const head = await repo.commit({ ".factory/workflows/verify.pull-request.yaml": null });
+    const gh = await fakeGitHub(repo, [
+      await fakePull(repo, { number: 10, base, head, labels: LABEL }),
+    ]);
+    try {
+      const stateDir = join(scratch, "state");
+      const io = runtime(gh.fake.baseUrl);
+      expect(await gateRun(args(10, { stateDir, ledgerOut: "ledger.jsonl" }), io.rt)).toBe(
+        GATE_EXIT.failed,
+      );
+      const [entry] = parseJsonl(readFileSync(join(scratch, "ledger.jsonl"), "utf8")).entries;
+      if (!entry) throw new Error("Missing verification ledger entry");
+      const explained = runtime(gh.fake.baseUrl, { cwd: repo.dir });
+      expect(
+        await explain({ subject: entry.runId, dir: undefined, stateDir, json: true }, explained.rt),
+      ).toBe(0);
+      const report = JSON.parse(explained.text());
+      expect(report.run).toMatchObject({
+        revision: base,
+        workflowUnchanged: true,
+        configUnchanged: true,
+      });
+      expect(report.values).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            section: "stages",
+            path: "verify.runner",
+            value: "fixture",
+            origin: expect.objectContaining({ file: ".factory/factory.yaml", role: "factory" }),
+          }),
+          expect.objectContaining({
+            section: "gates",
+            path: "diff_limits.max_files",
+            value: 20,
+            origin: expect.objectContaining({
+              file: ".factory/workflows/verify.pull-request.yaml",
+            }),
+          }),
+        ]),
+      );
     } finally {
       await gh.close();
     }

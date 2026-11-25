@@ -68,7 +68,7 @@ export const EXPLAIN_USAGE = `explain   Print every effective value of a workflo
           workflow itself, the templates it extends, factory.yaml's defaults and intake
           sources, the gate, approval, runner and profile files it names, and the engine's
           defaults. Given a run id, explain the workflow that run is pinned to, and say
-          whether the configuration has changed since the run started.
+          whether the digests match. Uses the recorded base commit when available locally.
 
 explain options:
   --state-dir <dir>  For a run id: the event store to read (default: the \`factory up\` state
