@@ -190,7 +190,12 @@ describe("factory up: in process", () => {
       const inbox = (await (
         await fetch(`${r.started.url}${API_ROUTES.inbox}`)
       ).json()) as InboxResponse;
-      expect(inbox.every((i) => i.owner.id === "tester" && i.mine)).toBe(true);
+      // Everything in the demo inbox is the viewer's to act on. One row is the viewer's own
+      // request: another reviewer decides it, and the viewer may withdraw it (P1-F10b).
+      expect(inbox.every((i) => i.mine)).toBe(true);
+      expect(inbox.filter((i) => i.owner.id !== "tester").map((i) => i.run.id)).toEqual([
+        "r_demomine",
+      ]);
       await r.started.demoDone;
       const detail = (await (
         await fetch(`${r.started.url}${API_ROUTES.run.replace(":id", "r_demo925")}`)
