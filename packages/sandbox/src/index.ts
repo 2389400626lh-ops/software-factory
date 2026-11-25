@@ -41,8 +41,12 @@ export type SandboxSpec = {
   snapshot?: SnapshotRef;
   resources?: {
     cpus?: number;
+    pids?: number;
     memoryMiB?: number;
+    /** Required quota. Fail provisioning if the driver cannot enforce it. */
     diskGiB?: number;
+    /** Used when diskGiB is absent and the storage driver supports a writable-layer quota. */
+    defaultDiskGiB?: number;
     gpu?: { type: string; count: number };
   };
   volumes?: readonly { id: string; mountPath: string }[];

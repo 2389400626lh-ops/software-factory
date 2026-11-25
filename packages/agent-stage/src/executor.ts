@@ -420,7 +420,7 @@ class Attempt {
       providerType: provider.type,
     });
     if (!bindings.ok) return this.failed(bindings.error);
-    const created = await this.createSandbox(provider.entry, ttlMs, egress.value, bindings.value);
+    const created = await this.createSandbox(provider, ttlMs, egress.value, bindings.value);
     if (this.reason) return this.stopped();
     if (!created.ok) return this.failed(created.error);
     const sandbox = created.value;
@@ -602,13 +602,15 @@ class Attempt {
   }
 
   async createSandbox(
-    entry: SandboxEntry,
+    provider: ChosenProvider,
     ttlMs: number,
     network: EgressPolicy | undefined,
     secretBindings?: SandboxSpec["secretBindings"],
   ): Promise<Step<Sandbox>> {
     const { request } = this;
+    const entry = provider.entry;
     const spec = sandboxSpec({
+      providerType: provider.type,
       runner: request.runner.spec,
       ttlMs,
       network,

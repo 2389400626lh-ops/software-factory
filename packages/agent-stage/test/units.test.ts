@@ -308,6 +308,22 @@ describe("sandbox spec", () => {
     expect(sandboxTtl({ lifetime: { ttl: "8h" } }, undefined)).toBe(8 * 3_600_000);
   });
 
+  it("gives Docker agents default resource limits and honors explicit runner quotas", () => {
+    const base = { providerType: "docker", ttlMs: 1000, network: undefined, labels: {} };
+    expect(sandboxSpec({ ...base, runner: {} }).resources).toEqual({
+      cpus: 2,
+      memoryMiB: 2048,
+      pids: 512,
+      defaultDiskGiB: 10,
+    });
+    expect(
+      sandboxSpec({
+        ...base,
+        runner: { resources: { cpu: 1, memory_gb: 0.5, pids: 32, disk_gb: 3 } },
+      }).resources,
+    ).toEqual({ cpus: 1, memoryMiB: 512, pids: 32, diskGiB: 3 });
+  });
+
   it("maps the runner's environment and resources", () => {
     expect(
       sandboxSpec({
