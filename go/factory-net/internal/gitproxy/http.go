@@ -140,6 +140,12 @@ func (p *Proxy) forward(r *http.Request, s *session, svc service, body io.Reader
 }
 
 func (p *Proxy) receive(w http.ResponseWriter, r *http.Request, s *session, svc service, secret string) {
+	s.receiveMu.Lock()
+	defer s.receiveMu.Unlock()
+	if s.ctx.Err() != nil {
+		http.NotFound(w, r)
+		return
+	}
 	if r.Header.Get("Content-Encoding") != "" {
 		http.Error(w, "factory: unsupported push encoding", 415)
 		return
@@ -149,7 +155,7 @@ func (p *Proxy) receive(w http.ResponseWriter, r *http.Request, s *session, svc 
 	w.Header().Set("Content-Type", svc.contentType)
 	if len(u.updates) == 0 && u.reason == "" {
 		// remote-curl probes with a flush-only POST before a chunked upload.
-		w.Write([]byte("0000"))
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 
@@ -190,6 +196,10 @@ func (p *Proxy) receive(w http.ResponseWriter, r *http.Request, s *session, svc 
 	p.mu.Lock()
 	s.pushes = append(s.pushes, u.updates...)
 	p.mu.Unlock()
+	// A chunked Git client may still be sending its pack. Finish reading
+	// before returning status so libcurl can deliver the Git refusal. The
+	// server read deadline bounds this discard; none of it goes upstream.
+	io.Copy(io.Discard, reader)
 	w.Write(u.report())
 }
 

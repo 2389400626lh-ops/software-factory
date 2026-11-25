@@ -67,6 +67,8 @@ type attempt struct {
 // Scope is immutable. The credential and records are accessed under the
 // registry lock. Canceling ctx also interrupts in-flight upstream requests.
 type session struct {
+	// Serialize pushes for this session so evidence follows upstream update order.
+	receiveMu  sync.Mutex
 	ctx        context.Context
 	cancel     context.CancelFunc
 	upstream   string

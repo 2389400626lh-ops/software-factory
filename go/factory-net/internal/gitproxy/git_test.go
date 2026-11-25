@@ -136,7 +136,10 @@ func TestRealGit(t *testing.T) {
 		before := receiveCalls()
 		out, e := git(client, append([]string{"push"}, args...)...)
 		if e == nil || !strings.Contains(out, "factory: push refused: "+reason) {
-			t.Fatalf("git push did not report expected refusal %q", reason)
+			for _, v := range secrets {
+				out = strings.ReplaceAll(out, v, "[redacted]")
+			}
+			t.Fatalf("git push did not report expected refusal %q: %s", reason, out)
 		}
 		if strings.Contains(out, token) {
 			t.Fatal("forge credential in git output")
@@ -158,7 +161,7 @@ func TestRealGit(t *testing.T) {
 	refuse("tags are not allowed", map[string]string{"refs/tags/v1": "tag_refused"}, "origin", "HEAD:refs/tags/v1")
 	refuse("refs/heads/main is not this run's branch", map[string]string{"refs/heads/main": "ref_not_allowed"}, "--force", "origin", base+":refs/heads/main")
 	refuse("unsupported push capability or option", map[string]string{branch: "unsupported_option"}, "-o", "test-option", "origin", "HEAD:"+branch)
-	blob := make([]byte, 64<<10)
+	blob := make([]byte, 2<<20)
 	rand.Read(blob)
 	if err := os.WriteFile(filepath.Join(client, "large"), blob, 0600); err != nil {
 		t.Fatal(err)
@@ -177,6 +180,15 @@ func TestRealGit(t *testing.T) {
 		t.Fatal("missing upstream refusal")
 	}
 	check(map[string]string{branch: "upstream_refused"})
+	// A shallow checkout sends boundary declarations before its first ref.
+	shallowReq := req
+	shallowReq.Stage.ID = "shallow"
+	shallowReq.PushRefs = []string{"refs/heads/factory/run-1/shallow"}
+	shallowSession := open(t, p, shallowReq)
+	shallowDir := filepath.Join(root, "shallow")
+	must(root, "clone", "--depth=1", shallowSession.RemoteURL, shallowDir)
+	must(shallowDir, "commit", "--allow-empty", "-m", "from a shallow checkout")
+	must(shallowDir, "push", "origin", "HEAD:"+shallowReq.PushRefs[0])
 	// Check discovery bodies and headers as well as backend request captures.
 	res, e := http.Get(s.RemoteURL + "/info/refs?service=git-receive-pack")
 	if e != nil {

@@ -92,14 +92,14 @@ func TestRefreshExpiryAndRevocation(t *testing.T) {
 	if httpStatus(t, discovery(s.RemoteURL)) != 404 || p.Update(s.ID, r.Credential) != ErrMissing {
 		t.Fatal("revoked session still active")
 	}
-	r.ExpiresAt = time.Now().Add(100 * time.Millisecond).UnixMilli()
+	r.ExpiresAt = time.Now().Add(500 * time.Millisecond).UnixMilli()
 	s = open(t, p, r)
 	<-time.After(time.Until(time.UnixMilli(r.ExpiresAt)))
 	if httpStatus(t, discovery(s.RemoteURL)) != 404 {
 		t.Fatal("expired session still active")
 	}
 	r.ExpiresAt = time.Now().Add(time.Hour).UnixMilli()
-	r.Credential.ExpiresAt = time.Now().Add(100 * time.Millisecond).UnixMilli()
+	r.Credential.ExpiresAt = time.Now().Add(500 * time.Millisecond).UnixMilli()
 	s = open(t, p, r)
 	<-time.After(time.Until(time.UnixMilli(r.Credential.ExpiresAt)))
 	if httpStatus(t, discovery(s.RemoteURL)) != 404 || calls.Load() != 2 {

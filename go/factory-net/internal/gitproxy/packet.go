@@ -54,6 +54,7 @@ func oid(s string) bool {
 }
 
 type updateList struct {
+	shallow  []string
 	updates  []Push
 	caps     []string
 	sideband bool
@@ -73,6 +74,10 @@ func readUpdates(r *bufio.Reader, refs []string) (u updateList) {
 		}
 		n += len(b) + 4
 		line := strings.TrimSuffix(string(b), "\n")
+		if boundary, ok := strings.CutPrefix(line, "shallow "); ok && oid(boundary) && len(u.updates) == 0 {
+			u.shallow = append(u.shallow, boundary)
+			continue
+		}
 		cmd, caps, hasCaps := strings.Cut(line, "\x00")
 		parts := strings.Split(cmd, " ")
 		if len(parts) != 3 || !oid(parts[0]) || !oid(parts[1]) || len(parts[0]) != len(parts[1]) || !validRef(parts[2]) {
@@ -121,6 +126,9 @@ func readUpdates(r *bufio.Reader, refs []string) (u updateList) {
 // our own flush, so the upstream and the policy always see the same ref list.
 func (u *updateList) commands() []byte {
 	var b bytes.Buffer
+	for _, boundary := range u.shallow {
+		writePacket(&b, "shallow "+boundary+"\n")
+	}
 	for i, p := range u.updates {
 		line := p.OldSHA + " " + p.NewSHA + " " + p.Ref
 		if i == 0 {
@@ -159,8 +167,8 @@ func (u *updateList) readStatus(r io.Reader) bool {
 			break
 		}
 		verb, rest, _ := strings.Cut(strings.TrimSuffix(string(b), "\n"), " ")
-		ref, _, _ := strings.Cut(rest, " ")
-		if verb != "ok" && verb != "ng" {
+		ref, detail, hasDetail := strings.Cut(rest, " ")
+		if (verb != "ok" && verb != "ng") || (verb == "ok" && hasDetail) || (verb == "ng" && detail == "") {
 			return false
 		}
 		if _, dup := status[ref]; dup {

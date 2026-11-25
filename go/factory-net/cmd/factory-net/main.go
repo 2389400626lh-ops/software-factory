@@ -1,7 +1,4 @@
-// Command factory-net is the software factory's network sidecar. Phase 0
-// ships one subcommand, `node`: an embedded Tailscale node (tsnet) that
-// joins a tailnet, possibly through a self-hosted Headscale, and serves a
-// local HTTP API on a Unix socket for the TypeScript side.
+// Command factory-net runs the tailnet sidecar and the scoped Git proxy.
 package main
 
 import (

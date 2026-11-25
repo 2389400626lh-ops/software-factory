@@ -79,13 +79,15 @@ Responses relayed through `/proxy` have `Factory-Net-*` headers removed, so only
 
 Pass `createGitProxyClient({socketPath})` to the workflow. The client obtains and refreshes credentials outside the sandbox. Read the push records before closing. An expired session's records are available for one hour or until deletion. Sessions and records live in memory. Restarting the proxy revokes all grants. Reopening the same live attempt with the same scope and expiry returns its existing remote.
 
-The owner-only socket supplies the trusted upstream origin and repository. The proxy requires HTTPS except for a numeric loopback test origin. The upstream path must match the repository slug. Only the sandbox receives the capability URL. Treat the entire URL as a secret, including in Git diagnostics and command transcripts.
+The owner-only socket supplies the trusted upstream origin and repository. The proxy requires HTTPS except for a numeric loopback test origin. The upstream path must match the repository slug. The returned capability URL is the sandbox's Git remote. Treat the entire URL as a secret, including in Git diagnostics and command transcripts.
 
 - **Loopback and SSH.** Git listens on `127.0.0.1`. For a remote sandbox, reverse-forward its loopback port to the returned host loopback port. Forwarding the same port lets the sandbox use the returned URL verbatim.
 - **Docker Desktop on macOS.** Docker sessions use `host.docker.internal` and the host loopback listener.
 - **Native Docker on Linux.** On the first Docker session the proxy opens a second listener on the private IPv4 address of `docker0`. For a custom bridge, pass that bridge's host gateway address with `--git-docker-gateway`. The returned URL uses that address and the actual listening port. Only Docker sessions work on the bridge listener. Configure the host firewall to permit the sandbox network to reach that port. Both listeners bind a specific address.
 
-Fetches support Git protocol v2. Before forwarding a push, the proxy parses the command list, checks every ref and buffers the bounded pack. Four packs can be buffered concurrently. Pushing requires report-status support. The proxy declines push options, signed push commands and other unknown command forms. It builds a Git status report from confirmed upstream per-ref outcomes, and suppresses forge diagnostics and headers. An `upstream_error` records an unconfirmed outcome, including a connection lost after forwarding. Reconcile the upstream ref before retrying an ambiguous push.
+Fetches support Git protocol v2. Pushes from shallow clones carry their validated shallow boundary declarations to the forge. Before forwarding a push, the proxy parses the command list, checks every ref and buffers the bounded pack. Four packs can be buffered concurrently. The command list is limited to 1 MiB and fewer than 1024 updates. Pushing requires report-status support. The proxy declines push options, signed push commands and other unknown command forms. It builds a Git status report from confirmed upstream per-ref outcomes, and suppresses forge diagnostics and headers. An `upstream_error` records an unconfirmed outcome, including a connection lost after forwarding. Reconcile the upstream ref before retrying an ambiguous push.
+
+To exercise container reachability, set `FACTORY_NET_TEST_DOCKER_IMAGE` to an existing local image with `sh` and `git`, then run `go test -count=1 -run TestDockerReach ./internal/gitproxy` in this module. The test starts and removes `sf-p1-20-git-reach`.
 
 ## Layout
 
