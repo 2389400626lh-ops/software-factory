@@ -7,6 +7,8 @@
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { approvalPolicies } from "@agentrail/approvals";
+import { budgetPolicy } from "@agentrail/budgets";
 import type { FactoryEvent } from "@agentrail/contracts";
 import {
   type AgentScript,
@@ -300,7 +302,8 @@ export async function simulateCommand(args: SimulateArgs, rt: SimulateRuntime): 
       repo,
       ...(args.labels.length > 0 ? { labels: args.labels } : {}),
     },
-    scenario,
+    // What the live engine enforces (R2c SYS-16): the real approval and budget policies.
+    { policies: approvalPolicies(), budget: budgetPolicy(), ...scenario },
   );
 
   const output: SimulateOutput = {

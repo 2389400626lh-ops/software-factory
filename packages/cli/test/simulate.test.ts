@@ -67,7 +67,8 @@ describe("factory simulate", () => {
     expect(out.stdout).toMatch(/ 2\. \(plan\) +skipped: when_false\n/);
     expect(out.stdout).toContain("Result: succeeded");
     expect(out.stdout).toMatch(/gate\.result_recorded +lint: pass/);
-    expect(out.stdout).toMatch(/approval\.decided +approve by reviewer/);
+    // The real approval policy (R2c SYS-16): with no CODEOWNERS, review falls back to the owner.
+    expect(out.stdout).toMatch(/approval\.decided +approve by owner/);
     expect(out.stdout).toContain("replay: folding the log again gives the same run.");
   });
 
