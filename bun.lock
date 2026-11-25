@@ -100,6 +100,7 @@
         "factory": "./src/bin.ts",
       },
       "dependencies": {
+        "@agentrail/agent-stage": "workspace:*",
         "@agentrail/cel": "workspace:*",
         "@agentrail/contracts": "workspace:*",
         "@agentrail/gates": "workspace:*",
