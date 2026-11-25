@@ -992,8 +992,7 @@ export function liveWatchOf(
   const pass = events.findLast(
     (e) => e.type === "gate.pass_started" && e.payload.trigger === "post_effect",
   );
-  if (pass?.type !== "gate.pass_started")
-    return detail ? { since: 0, gates: [], detail } : undefined;
+  if (pass?.type !== "gate.pass_started") return undefined;
   const window = events.findLast(
     (e) => e.type === "timer.set" && e.payload.purpose === "verify_live_window",
   );

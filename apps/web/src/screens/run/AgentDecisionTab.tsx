@@ -13,7 +13,6 @@ import { DecisionControls } from "@/components/agent/DecisionControls";
 import { EstimateView } from "@/components/agent/EstimateView";
 import { ReadinessHeadline } from "@/components/agent/Readiness";
 import { ReasonInput } from "@/components/agent/ReasonInput";
-import { RunPhaseNote } from "@/components/agent/RunPhase";
 import { Hash, Section } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
@@ -230,7 +229,6 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
 
       {merged && (
         <Section title={reverted ? "Merged, then reverted" : "Merged"}>
-          {phase && <RunPhaseNote phase={phase} now={now} />}
           <p data-merge-state={reverted ? "reverted" : "merged"}>
             {run.artifact?.pr ? `PR #${run.artifact.pr.number}` : "The change"} was merged
             {run.resolution?.by ? ` by ${run.resolution.by}` : ""}{" "}
@@ -282,11 +280,10 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
 
       {!approval && !run.question && run.state !== "blocked" && !merged && (
         <Section title={isFinal(run.state) ? "This run has ended" : "Nothing needs you right now"}>
-          {phase ? (
-            <RunPhaseNote phase={phase} now={now} />
-          ) : (
-            <p className="sf-muted">{run.statusDetail ?? "The run is moving on its own."}</p>
-          )}
+          <p className="sf-muted">
+            {/* The header says what the Wave 8 states mean; here, only what comes next */}
+            {phase?.headline ?? run.statusDetail ?? "The run is moving on its own."}
+          </p>
         </Section>
       )}
 

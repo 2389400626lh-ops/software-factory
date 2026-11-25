@@ -1,7 +1,9 @@
 /**
  * A browser check of the agent-run screens on the demo data: drives a headless Chrome over the
  * DevTools protocol (no dependencies) through plan review, approvals, a refusal, a question, a
- * revert, the New work item form and every run tab, and fails on any console error.
+ * revert, the New work item form, every run tab and the Wave 8 states (stalled, merge queued,
+ * verifying live, rolling back, a gate failure without retry, the owner's answer, per-attempt
+ * transcripts, limits), and fails on any console error.
  *
  * Not part of `bun run check` (it needs Chrome and a running dev server):
  *
@@ -286,6 +288,72 @@ await step("new work item: estimate first, then start; lands on the new run", as
   await js(`__click('Start the run')`);
   await until("on the new run", "location.pathname === '/runs/r_n01'");
   await until("run shown", "document.querySelector('h1')?.innerText === 'Add SSO login'");
+});
+
+await step("Wave 8 states: stalled, merge queued, verifying live, rolling back", async () => {
+  for (const [run, phase, needle] of [
+    ["r_a10", "stalled", "runs the attempt again"],
+    ["r_a11", "merge_queued", "in the merge queue"],
+    ["r_a12", "verifying_live", "post_merge_ci"],
+    ["r_a13", "rolling_back", "revert pull request is open"],
+  ]) {
+    await go(`/runs/${run}?data=fixtures`);
+    await until(
+      `${run} ${phase}`,
+      `document.querySelector('.sf-run__head [data-phase=${phase}]')?.innerText.includes(${JSON.stringify(needle)})`,
+    );
+  }
+  await go("/?data=fixtures");
+  await until(
+    "Inbox lists them",
+    "['stalled', 'merge_queued', 'verifying_live', 'rolling_back'].every((k) => !!document.querySelector('[data-phase-row=' + k + ']')) && document.body.innerText.toLowerCase().includes('moving on its own')",
+  );
+});
+
+await step("a gate failure offers guide, waive and cancel, never Try again", async () => {
+  await go("/runs/r_a14?data=fixtures");
+  await until("blocked", "!!document.querySelector('[data-blocked-reason=gate_failed]')");
+  await js(HELPERS);
+  if (await js("!!__btn('Try again')")) throw new Error("Try again offered on gate_failed");
+  for (const a of ["guide", "waive", "cancel"])
+    if (!(await js(`!!document.querySelector('[data-action=${a}]')`))) throw new Error(`no ${a}`);
+  await js("document.querySelector('[data-action=waive]').click(); true");
+  await until("on gates", "new URLSearchParams(location.search).get('tab') === 'gates'");
+  await js(HELPERS);
+  await js("__click('Waive')");
+  await until("waive dialog", "!!document.querySelector('dialog[open] [data-reason-ok=false]')");
+  if (!(await js("__btn('Waive gate', document.querySelector('dialog[open]')).disabled")))
+    throw new Error("waive enabled with no reason");
+  await js(`__type(document.querySelector('dialog[open] textarea'), 'Known: base has it')`);
+  await until("reason ok", "!!document.querySelector('dialog[open] [data-reason-ok=true]')");
+});
+
+await step("the factory's owner answers a question asked of the requester", async () => {
+  await go("/runs/r_a15?data=fixtures");
+  await until("form", "!!document.querySelector('[data-can-answer=true] textarea')");
+  await js(HELPERS);
+  await js("__click('Keep the account')");
+  await js("__click('Send answer')");
+  await until("answered", "!document.querySelector('[data-can-answer]')");
+});
+
+await step("trace: one transcript per stage attempt; limits in the sandbox tab", async () => {
+  await go("/runs/r_a04?tab=trace&data=fixtures");
+  await until("attempts", "document.querySelectorAll('[data-transcript]').length === 3");
+  await until(
+    "newest open",
+    "document.querySelector('[data-transcript=\"implement#1\"]')?.open && document.querySelector('.sf-run__panel').innerText.toLowerCase().includes('turn 1')",
+  );
+  await js("document.querySelector('[data-transcript=\"triage#1\"] summary').click(); true");
+  await until(
+    "triage loaded",
+    "document.querySelector('[data-transcript=\"triage#1\"]')?.innerText.toLowerCase().includes('turn 1')",
+  );
+  await go("/runs/r_a07?tab=sandbox&data=fixtures");
+  await until(
+    "limits",
+    "document.querySelector('[data-limit=cost]')?.innerText.includes('$6.02 of $6.00')",
+  );
 });
 
 await step(
