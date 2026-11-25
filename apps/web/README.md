@@ -7,7 +7,8 @@ The web app `factory up` serves on localhost, composed from the vendored
 (`src/data/client.ts`), with two implementations:
 
 - **HTTP API v0** (`src/data/http-client.ts`, P1-06): runs, run detail, the Inbox's gate asks, the
-  two SSE streams and the `rerun_gate` action, as `packages/contracts/src/api.ts` defines them.
+  run ledger (P1-14), the two SSE streams and the `rerun_gate` action, as
+  `packages/contracts/src/api.ts` defines them.
 - **Demo fixtures** (`src/data/fixture-client.ts`, P0-16b): a seeded in-memory factory with a live
   script, for every screen including the ones API v0 doesn't serve yet.
 
@@ -32,8 +33,8 @@ Which data the app shows:
 Over the API, the nav shows `local · v<version> · live` (or `reconnecting…`, `offline, retrying`).
 Controls API v0 can't carry out (approve, request changes, reject, bulk approve, retry, cancel,
 waive, answer, guide, take over, pause) are disabled with "Not available yet", and the screens with
-no read model yet (Work items, Workflows, Review queue, Insights, Runners, Connections) are hidden
-from the nav and say so if opened by URL. `client.capabilities` is the switch.
+no read model yet (Work items, Workflows, Review queue, Runners, Connections) are hidden from the
+nav and say so if opened by URL. `client.capabilities` is the switch. Insights reads `GET ledger`.
 
 Tests live in `test/` and run under both runners from the repo root: `bun run test` (Vitest on
 Node) and `bun run test:bun`. `bun run check` runs lint, typecheck, the affectUI license check and
@@ -63,6 +64,26 @@ both test runs.
   applied cleanly" (the approval carries over; gates re-run) or "… with conflicts" (struck out,
   even though the patch-id is the same).
 
+### Insights and verify-only runs on real data (P1-14)
+
+- **Insights** is computed from `GET /api/v0/ledger` with `@agentrail/ledger`'s pure functions, in
+  the ledger's names and units (P1-04's mapping): `accepted_untouched` (the prototype's
+  `merged_untouched`), `accepted_after_edits`, `rejected` (was `closed`), `abandoned` (was
+  `no_op`), `reverted`, the new `pending`; milliseconds (were minutes). `model/insights.ts` imports
+  the ledger's `insights.ts` file directly, not the package index: the index also exports JSONL
+  import, which pulls Ajv and every schema (~300 kB) into the bundle. The fixture client serves
+  eight weeks of valid `LedgerEntry` documents, so both sources render the same screen.
+- **Gates the pass did not run** (it stopped after a tier with a mandatory failure, §5.5) show as
+  "not run" with the engine's reason, found from the run's `gate.pass_started`/`gate.pass_completed`
+  events (`notRunGates` in `data/contract-map.ts`): the contract's `GateRow` has no such state.
+- **Verify-only runs** say where the PR stands on GitHub: a passing run in `awaiting_approval` is
+  "waiting for someone to merge it on GitHub" (that merge is the approval); a resolved one says
+  it was merged or closed, by whom and when, and whether it was reverted later (`change.resolved`,
+  `change.reverted`). Re-run is hidden once the run has ended.
+- Checked in headless Chrome against `factory up --demo` (no console errors):
+  `docs/ui/screens/factory-up-insights-{light,dark}.png`, `factory-up-verify-merged.png`,
+  `factory-up-verify-not-run.png`, `factory-up-verify-awaiting-merge.png`.
+
 ## Screen map
 
 | Route | Screen | affectUI items | Our pieces |
@@ -79,7 +100,7 @@ both test runs.
 | `…?tab=timeline` | Narrative / compact / raw | agent-trail, code-block, segmented-control | `screens/run/TimelineTab.tsx` |
 | `…?tab=trace` | Time and cost per step | trace-waterfall, cost-waterfall | `screens/run/TraceTab.tsx` |
 | `…?tab=sandbox` | Lease, take control, release (thin) | button | `screens/run/SandboxTab.tsx` |
-| `/insights` | Cost per accepted outcome, autonomy %, approval latency, acceptance; recent effects | stat-card, trend-chart, change-summary, agent-ledger | `screens/InsightsScreen.tsx` over `model/insights.ts` |
+| `/insights` | Cost per accepted outcome, autonomy %, approval latency, acceptance per week; per kind of task; failures that keep coming back; flaky tests; recent merges | stat-card, trend-chart, change-summary, agent-ledger | `screens/InsightsScreen.tsx` over `model/insights.ts` (`@agentrail/ledger`'s functions) |
 | `/workflows` | Templates, gate pass rates, autonomy panel with kill switch (thin) | autonomy-dial, switch, card | `screens/WorkflowsScreen.tsx` |
 | `/review` | Spot audits of auto-approved runs, judge calibration (thin) | review-center | `screens/ReviewQueueScreen.tsx` |
 | `/work-items` | Work items with their runs (thin) | card | `screens/WorkItemsScreen.tsx` |
@@ -99,14 +120,14 @@ src/
     inbox.ts      Inbox derivation from runs (fixtures), Team/Mine, sections, J/K/A/O/X triage helpers
     events.ts     RunEvent union and the reducer that folds events into a RunDetail
     states.ts     run/gate/stage states → semantic states; blocked reasons with owner and action
-    insights.ts   cost per accepted outcome, autonomy %, latency percentiles, acceptance
+    insights.ts   weekly windows over @agentrail/ledger's insights(): the server's numbers, exactly
   data/
     client.ts        the FactoryClient interface (the seam), capabilities, data source, connection state
     http-client.ts   FactoryClient over HTTP API v0; connectHttpClient() asks /health and /me first
     sse.ts           SSE with backoff, Last-Event-ID resume and per-node de-duplication
     contract-map.ts  contract read models (RunSummary, EvidenceCard, InboxItem, FactoryEvent) → view types
     select.ts        which client: ?data=fixtures, API v0, or fixtures as a fallback
-    fixtures.ts      seeded generator: named scenarios + seeded filler runs + an 8-week ledger
+    fixtures.ts      seeded generator: named scenarios + seeded filler runs + 8 weeks of LedgerEntry
     fixture-client.ts  in-memory client; re-checks every decision with model/; plays a live script
     react.tsx        provider and hooks (load a snapshot, reload on events, coalesced)
   styles/tokens.css  semantic states → affectUI colors, light and dark

@@ -65,7 +65,11 @@ export type Principal = {
 export type GateKind = ContractGateKind;
 export type Enforcement = ContractEnforcement;
 /** §2.2 results plus the two live states a gate has before it has a result. */
-export type GateResult = ContractGateResult | "pending" | "running";
+/**
+ * A gate's result as the UI shows it: the contract's results, plus "pending" and "running" for a
+ * gate still to finish and "not_run" for one the pass never ran because it stopped first (§5.5).
+ */
+export type GateResult = ContractGateResult | "pending" | "running" | "not_run";
 export type GateFinding = ContractGateFinding;
 export type EvidenceLink = ContractEvidenceLink;
 
@@ -293,6 +297,11 @@ export type RunSummary = {
    * don't (§9 Milestone 1a).
    */
   verifyOnly?: boolean;
+  /**
+   * For a verify-only run, where it stands with the forge, in a few words: "waiting for a merge
+   * on GitHub", "merged on GitHub", "closed on GitHub without merging".
+   */
+  forgeStatus?: string;
   /** Current artifact hash, so list views can check approval freshness without the detail */
   artifactHash?: string;
   /** Who may approve (from the policy), so list views can check bulk approval without the detail */
@@ -307,6 +316,17 @@ export type InterdiffSummary = {
   files: number;
   why: string;
   diff?: string;
+};
+
+/** How a verified pull request ended on the forge. */
+export type ChangeResolution = {
+  kind: "merged" | "closed";
+  at: number;
+  /** Who merged or closed it, by name */
+  by?: string;
+  url?: string;
+  /** Set when a revert of the merged change was found later */
+  reverted?: { at: number; by?: string; url?: string };
 };
 
 /** Everything the run detail screen shows. */
@@ -325,6 +345,8 @@ export type RunDetail = RunSummary & {
   question?: Question;
   /** Set when the artifact changed after someone approved an earlier version */
   interdiff?: InterdiffSummary;
+  /** A verify-only run's pull request was merged or closed on the forge (`change.resolved`) */
+  resolution?: ChangeResolution;
   /** Artifact-type specific payloads, rendered by the Artifact tab */
   plan?: { resource: string; action: "create" | "update" | "replace" | "delete"; detail: string }[];
   hypotheses?: {

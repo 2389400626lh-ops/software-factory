@@ -1,97 +1,135 @@
 /**
- * Insights (docs/architecture-plan.md §5.10 item 7) over ledger outcomes. Pure, so the Phase 1
- * server can compute the same numbers and the UI can show them without disagreeing.
+ * Insights (docs/architecture-plan.md §5.10 item 7) over the run ledger. Every number comes from
+ * `@agentrail/ledger`'s pure functions, so the server, the CLI and this screen never disagree;
+ * this module only cuts the ledger into weeks and words the results for people.
+ *
+ * Names and units are the ledger's (P1-04's mapping from the web prototype): `accepted_untouched`
+ * (was merged_untouched), `accepted_after_edits`, `rejected` (was closed), `abandoned` (was
+ * no_op), `reverted`, the new `pending`; times in milliseconds (were minutes).
+ *
+ * The import is the ledger's `insights.ts` file itself, not the package index: the index also
+ * exports JSONL import, which validates with Ajv and every v1beta1 schema (about 300 kB in the
+ * bundle). insights.ts imports types only.
  */
+import type { LedgerEntry, LedgerOutcomeValue } from "@agentrail/contracts";
+import {
+  type Insights,
+  insights,
+  type KindInsights,
+  summarize,
+} from "../../../../packages/ledger/src/insights.ts";
 
-export type Outcome = "merged_untouched" | "merged_after_edits" | "closed" | "reverted" | "no_op";
+export type {
+  FingerprintInsight,
+  FlakyInsight,
+  Insights,
+  KindInsights,
+} from "../../../../packages/ledger/src/insights.ts";
+export {
+  entryTime,
+  insights,
+  inWindow,
+  percentile,
+} from "../../../../packages/ledger/src/insights.ts";
 
-export type LedgerOutcome = {
-  runId: string;
-  template: string;
-  /** The kind of task, e.g. "bugfix", "deps", "docs", "perf" */
-  taskKind: string;
-  week: number;
-  costUsd: number;
-  outcome: Outcome;
-  /** Who approved: a person, or auto mode (§5.5 earned autonomy) */
-  approvedBy: "human" | "auto" | "none";
-  /** Minutes from awaiting_approval to the decision; undefined when nobody had to decide */
-  approvalLatencyMin?: number;
-  reviewMinutes: number;
-};
+const DAY = 24 * 3600_000;
+const WEEK = 7 * DAY;
 
-export const isAccepted = (o: Outcome): boolean =>
-  o === "merged_untouched" || o === "merged_after_edits";
+/** One week of the ledger: [from, to), RFC 3339. */
+export type WeekWindow = { label: string; from: string; to: string };
 
 /**
- * Cost per accepted outcome: all spend (including runs that didn't land) divided by the runs
- * that were accepted. Failed work is part of the price of the accepted work.
+ * The last `count` seven-day windows ending at `now` (exclusive), oldest first. Labels count
+ * back from this week ("this week", "1 wk ago", …), so they read the same on any day.
  */
-export function costPerAccepted(rows: readonly LedgerOutcome[]): number | null {
-  const accepted = rows.filter((r) => isAccepted(r.outcome)).length;
-  if (accepted === 0) return null;
-  const spend = rows.reduce((s, r) => s + r.costUsd, 0);
-  return spend / accepted;
-}
-
-export function costPerAcceptedByKind(
-  rows: readonly LedgerOutcome[],
-): { kind: string; value: number | null; runs: number }[] {
-  const kinds = [...new Set(rows.map((r) => r.taskKind))].sort();
-  return kinds.map((kind) => {
-    const of = rows.filter((r) => r.taskKind === kind);
-    return { kind, value: costPerAccepted(of), runs: of.length };
+export function weekWindows(now: number, count: number): WeekWindow[] {
+  return Array.from({ length: count }, (_, i) => {
+    const back = count - 1 - i;
+    return {
+      label: back === 0 ? "this week" : `${back} wk ago`,
+      from: new Date(now - (back + 1) * WEEK).toISOString(),
+      to: new Date(now - back * WEEK).toISOString(),
+    };
   });
 }
 
-/** Share of decided approvals that auto mode made, in percent. */
-export function autonomyPercent(rows: readonly LedgerOutcome[]): number | null {
-  const decided = rows.filter((r) => r.approvedBy !== "none");
-  if (decided.length === 0) return null;
-  return (100 * decided.filter((r) => r.approvedBy === "auto").length) / decided.length;
+/**
+ * The end of the newest window: the clock, or just after the newest entry if the clock is behind
+ * it (a laptop clock that lags the server's, or fixtures generated a moment ahead).
+ */
+export function ledgerNow(entries: readonly LedgerEntry[], clock: number): number {
+  const newest = Math.max(...entries.map((e) => Date.parse(e.finishedAt ?? e.updatedAt)));
+  return Number.isFinite(newest) ? Math.max(clock, newest + 1) : clock;
 }
 
-/** Nearest-rank percentile; p in 0–100. */
-export function percentile(values: readonly number[], p: number): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const rank = Math.ceil((p / 100) * sorted.length);
-  return sorted[Math.min(sorted.length - 1, Math.max(0, rank - 1))] ?? null;
+/** Weeks back to the oldest entry, at least 1 and at most `max`. */
+export function weeksCovered(entries: readonly LedgerEntry[], now: number, max = 8): number {
+  const oldest = Math.min(...entries.map((e) => Date.parse(e.finishedAt ?? e.updatedAt)));
+  if (!Number.isFinite(oldest)) return 1;
+  return Math.min(max, Math.max(1, Math.ceil((now - oldest) / WEEK)));
 }
 
-export function approvalLatency(rows: readonly LedgerOutcome[]): {
-  p50: number | null;
-  p90: number | null;
-} {
-  const v = rows
-    .filter((r) => r.approvedBy === "human" && r.approvalLatencyMin !== undefined)
-    .map((r) => r.approvalLatencyMin as number);
-  return { p50: percentile(v, 50), p90: percentile(v, 90) };
-}
-
-export function acceptance(rows: readonly LedgerOutcome[]): {
-  untouched: number;
-  afterEdits: number;
-  reverted: number;
-} | null {
-  const landed = rows.filter((r) => isAccepted(r.outcome) || r.outcome === "reverted");
-  if (landed.length === 0) return null;
-  const pct = (o: Outcome) => (100 * landed.filter((r) => r.outcome === o).length) / landed.length;
-  return {
-    untouched: pct("merged_untouched"),
-    afterEdits: pct("merged_after_edits"),
-    reverted: pct("reverted"),
-  };
-}
-
-/** One value per week, for the sparklines: weeks with no data are null, not zero. */
-export function weekly<T>(
-  rows: readonly LedgerOutcome[],
-  weeks: readonly number[],
-  f: (rows: LedgerOutcome[]) => T | null,
-): (T | null)[] {
-  return weeks.map((w) => {
-    const of = rows.filter((r) => r.week === w);
-    return of.length === 0 ? null : f(of);
+/** The ledger's totals per week; a week with no entries is null (a gap, not a zero). */
+export function weeklyTotals(
+  entries: readonly LedgerEntry[],
+  windows: readonly WeekWindow[],
+): (KindInsights | null)[] {
+  return windows.map((w) => {
+    const of = insights(entries, { from: w.from, to: w.to });
+    return of.totals.runs === 0 ? null : of.totals;
   });
+}
+
+/** One number per week from the weekly totals, null where the week or the number is missing. */
+export function series(
+  weeks: readonly (KindInsights | null)[],
+  pick: (k: KindInsights) => number | null,
+): (number | null)[] {
+  return weeks.map((k) => (k === null ? null : pick(k)));
+}
+
+/** Everything the Insights screen shows, over the last `weeks` weeks. */
+export type InsightsView = {
+  windows: WeekWindow[];
+  weekly: (KindInsights | null)[];
+  /** The whole span: totals, per kind, fingerprints, flaky tests. */
+  span: Insights;
+  /** This week only. */
+  current: KindInsights;
+};
+
+export function insightsView(
+  entries: readonly LedgerEntry[],
+  now: number,
+  weeks = weeksCovered(entries, now),
+): InsightsView {
+  const windows = weekWindows(now, weeks);
+  const first = windows[0] as WeekWindow;
+  const last = windows.at(-1) as WeekWindow;
+  const span = insights(entries, { from: first.from, to: last.to });
+  const current = insights(entries, { from: last.from, to: last.to }).totals;
+  return { windows, weekly: weeklyTotals(entries, windows), span, current };
+}
+
+/** Totals for an empty window, for screens that need a value. */
+export const emptyTotals = (): KindInsights => summarize("*", []);
+
+export const OUTCOME_LABEL: Record<LedgerOutcomeValue, string> = {
+  accepted_untouched: "accepted untouched",
+  accepted_after_edits: "accepted after edits",
+  rejected: "rejected",
+  abandoned: "abandoned",
+  reverted: "reverted",
+  pending: "pending",
+};
+
+/** Milliseconds as minutes, for `minutes()` in lib/format. */
+export const toMinutes = (ms: number | null): number | null =>
+  ms === null ? null : Math.round(ms / 60_000);
+
+/** Percent change from the second-to-last to the last value, for the stat cards. */
+export function pctChange(values: readonly (number | null)[]): number | undefined {
+  const [prev, last] = values.slice(-2);
+  if (prev == null || last == null || prev === 0) return undefined;
+  return +((100 * (last - prev)) / prev).toFixed(1);
 }

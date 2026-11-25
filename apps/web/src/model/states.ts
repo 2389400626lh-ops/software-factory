@@ -51,6 +51,8 @@ export function semanticOfGate(result: GateResult, enforcement: Enforcement): Se
     case "running":
     case "pending":
       return "running";
+    case "not_run":
+      return "neutral";
     case "inconclusive":
       return "waiting";
     case "fail":

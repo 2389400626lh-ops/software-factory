@@ -7,12 +7,14 @@ import {
   type EventId,
   type FactoryEvent,
   type InboxItem,
+  type LedgerEntry,
   type Principal,
   parseEventId,
   type RunDetailResponse,
   type RunSummary,
   validate,
 } from "@agentrail/contracts";
+import { entriesOf, initialLedgerState, inWindow, reduceLedger } from "@agentrail/ledger";
 import { createProjection, type Projection } from "./projection.ts";
 
 export type EventsResult =
@@ -27,11 +29,22 @@ export interface EventsQuery {
   limit: number;
 }
 
+/** A ledger time window (RFC 3339): `from` inclusive, `to` exclusive, on when a run finished. */
+export interface LedgerQuery {
+  from?: string;
+  to?: string;
+}
+
 export interface ReadModelSource {
   listRuns(): Promise<RunSummary[]>;
   /** Undefined when the run is unknown. */
   getRun(id: string): Promise<RunDetailResponse | undefined>;
   inbox(): Promise<InboxItem[]>;
+  /**
+   * The run ledger (`@agentrail/ledger`'s projection over the same events), sorted by id, kept to
+   * entries whose run finished in the window (`inWindow`: `finishedAt`, else `updatedAt`).
+   */
+  ledger(query?: LedgerQuery): Promise<LedgerEntry[]>;
   hasRun(id: string): Promise<boolean>;
   /** Events after a cursor. `unknown_event_id` when `after` is not in the log. */
   events(query: EventsQuery): Promise<EventsResult>;
@@ -57,6 +70,10 @@ export const LOCAL_OWNER: Principal = { kind: "user", id: "owner", displayName: 
 /** A read-model source over a projection, fed by `append`. Shared by both implementations. */
 export function projectionSource(options: MemorySourceOptions = {}) {
   const projection: Projection = createProjection({ owner: options.owner ?? LOCAL_OWNER });
+  // The ledger folds the same events with @agentrail/ledger's reducer; entries are derived on
+  // read and cached until the next event.
+  let ledgerState = initialLedgerState();
+  let entries: LedgerEntry[] | undefined;
   const listeners = new Set<() => void>();
   const check = options.validateEvents ?? true;
 
@@ -84,7 +101,14 @@ export function projectionSource(options: MemorySourceOptions = {}) {
               .join("; ")}`,
           );
       }
-      if (projection.apply(event)) added++;
+      if (projection.apply(event)) {
+        added++;
+        const next = reduceLedger(ledgerState, event);
+        if (next !== ledgerState) {
+          ledgerState = next;
+          entries = undefined;
+        }
+      }
     }
     if (added > 0) notify();
     return added;
@@ -94,6 +118,15 @@ export function projectionSource(options: MemorySourceOptions = {}) {
     listRuns: async () => projection.listRuns(),
     getRun: async (id) => projection.getRun(id),
     inbox: async () => projection.inbox(),
+    async ledger(query = {}) {
+      entries ??= entriesOf(ledgerState);
+      const all = entries;
+      const kept =
+        query.from === undefined && query.to === undefined
+          ? all
+          : all.filter((entry) => inWindow(entry, query));
+      return structuredClone(kept);
+    },
     hasRun: async (id) => projection.hasRun(id),
     head: async () => projection.head(),
     async events({ after, runId, limit }) {

@@ -156,7 +156,13 @@ describe("factory up: in process", () => {
       const runs = (await (
         await fetch(`${r.started.url}${API_ROUTES.runs}`)
       ).json()) as RunsResponse;
-      expect(runs).toHaveLength(5);
+      expect(runs.slice(0, 5).map((r) => r.id)).toEqual([
+        "r_demo925",
+        "r_demo902",
+        "r_demo921",
+        "r_demo917",
+        "r_demo913",
+      ]);
       const inbox = (await (
         await fetch(`${r.started.url}${API_ROUTES.inbox}`)
       ).json()) as InboxResponse;

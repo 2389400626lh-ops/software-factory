@@ -118,6 +118,11 @@ function Board({ runs, now }: { runs: RunSummary[]; now: number }) {
                         <RunStateBadge state={r.state} />
                         <RiskBadge risk={r.risk} />
                         {r.verifyOnly && <Badge tone="info">verify-only</Badge>}
+                        {r.forgeStatus && (
+                          <span className="sf-muted" data-forge-status>
+                            {r.forgeStatus}
+                          </span>
+                        )}
                         {r.blocked && (
                           <code className="sf-s" data-s="blocked">
                             {r.blocked.reason}

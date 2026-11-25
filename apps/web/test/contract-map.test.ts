@@ -6,11 +6,16 @@ import { describe, expect, it } from "vitest";
 import {
   carriedFromOf,
   flattenEvidence,
+  forgeStatusOf,
   isVerifyOnly,
   NARRATED_EVENT_TYPES,
   narrate,
+  notRunGates,
+  notRunText,
+  resolutionOf,
   runIdOf,
   toFanout,
+  toGateEvidence,
   toInboxItem,
   toPrincipal,
   toRunDetail,
@@ -373,5 +378,142 @@ describe("inbox items", () => {
     const blocked = byKind("blocked");
     expect(blocked.blocked?.ownerId).toBe(blocked.assigneeIds[0] ?? blocked.blocked?.ownerId);
     expect(byKind("returned").section).toBe("approvals");
+  });
+});
+
+describe("verify-only runs on real data (P1-14)", () => {
+  const hash = `sha256:${"b".repeat(64)}`;
+  const base = (seq: number, type: string, payload: Record<string, unknown>): FactoryEvent =>
+    ({
+      id: `n:${seq}`,
+      node: "n",
+      seq,
+      hlc: `00179540000000${String(seq).padStart(2, "0")}:0000:n`,
+      type,
+      typeVersion: 1,
+      stream: "run:r_v1",
+      actor: { kind: "system", component: "verifier" },
+      occurredAt: new Date(Date.UTC(2026, 10, 20, 10, seq)).toISOString(),
+      payload: { runId: "r_v1", ...payload },
+    }) as FactoryEvent;
+  const stage = { id: "verify", attempt: 1 };
+  const plan = [
+    {
+      gate: "protected_paths",
+      kind: "builtin.protected_paths",
+      enforcement: "hard_mandatory",
+      tier: "static",
+    },
+    { gate: "tests", kind: "command", enforcement: "hard_mandatory", tier: "execution" },
+    { gate: "ai_review", kind: "llm_judge", enforcement: "advisory", tier: "judge" },
+  ];
+  const started = (seq: number, withPlan = true) =>
+    base(seq, "gate.pass_started", {
+      stage,
+      passId: `p${seq}`,
+      trigger: "verify_only",
+      artifactHash: hash,
+      gates: plan.map((g) => g.gate),
+      ...(withPlan ? { plan } : {}),
+    });
+  const failed = base(2, "gate.result_recorded", {
+    stage,
+    passId: "p1",
+    gate: "protected_paths",
+    kind: "builtin.protected_paths",
+    enforcement: "hard_mandatory",
+    result: "fail",
+    artifactHash: hash,
+    definitionDigest: hash,
+    cached: false,
+    evidence: [],
+    fingerprint: "protected_paths:ci",
+  });
+  const completed = base(3, "gate.pass_completed", {
+    stage,
+    passId: "p1",
+    artifactHash: hash,
+    outcome: "failed",
+    stoppedAt: "protected_paths",
+  });
+
+  it("finds the gates a completed pass did not run, with their tier", () => {
+    const notRun = notRunGates([started(1), failed, completed]);
+    expect([...notRun.entries()]).toEqual([
+      [`tests@${hash}`, { stoppedAt: "protected_paths", tier: "execution" }],
+      [`ai_review@${hash}`, { stoppedAt: "protected_paths", tier: "judge" }],
+    ]);
+    // Still running: nothing is "not run" yet. A new pass on the same version clears the marks.
+    expect(notRunGates([started(1), failed]).size).toBe(0);
+    expect(notRunGates([started(1), failed, completed, started(4)]).size).toBe(0);
+  });
+
+  it("maps a pending row the pass skipped to 'not_run' with the engine's words", () => {
+    const row = {
+      name: "ai_review",
+      kind: "llm_judge",
+      enforcement: "advisory",
+      state: "pending",
+      artifactHash: hash,
+    } as const;
+    expect(toGateEvidence(row, { stoppedAt: "protected_paths" })).toMatchObject({
+      result: "not_run",
+      summary: "Not run",
+      detail:
+        "Not run: the judge runs only once every mandatory gate has passed, and protected_paths did not.",
+    });
+    expect(
+      toGateEvidence(
+        { ...row, name: "tests", kind: "command" },
+        { stoppedAt: "x", tier: "execution" },
+      ).detail,
+    ).toBe("Not run: the pass stopped at x.");
+    // The server's own reason wins; a done row is never "not run"; without the mark it's pending.
+    expect(toGateEvidence({ ...row, detail: "Not run: server says so." }, {}).detail).toBe(
+      "Not run: server says so.",
+    );
+    expect(
+      toGateEvidence({ ...row, state: "done", result: "pass" }, { stoppedAt: "x" }).result,
+    ).toBe("pass");
+    expect(toGateEvidence(row).result).toBe("pending");
+    expect(notRunText({}, "command")).toMatch(/without a result/);
+  });
+
+  it("says where a verify-only run stands with GitHub", () => {
+    expect(forgeStatusOf("awaiting_approval", "gates_satisfied")).toBe(
+      "waiting for someone to merge it on GitHub",
+    );
+    expect(forgeStatusOf("succeeded", "change_merged")).toBe("merged on GitHub");
+    expect(forgeStatusOf("rejected", "change_closed")).toBe("closed on GitHub without merging");
+    expect(forgeStatusOf("blocked", "gate_failed")).toBeUndefined();
+  });
+
+  it("reads change.resolved and change.reverted into the run's resolution", () => {
+    const resolved = {
+      ...base(5, "change.resolved", {
+        resolution: "merged",
+        headSha: "a".repeat(40),
+        by: { kind: "user", id: "dana", displayName: "Dana" },
+        url: "https://github.example/acme/billing/pull/1",
+        observedVia: "poll",
+      }),
+      actor: { kind: "system", component: "pr-poller" },
+    } as FactoryEvent;
+    const reverted = {
+      ...base(6, "change.reverted", { detectedBy: "observer", by: { kind: "user", id: "jun" } }),
+      actor: { kind: "system", component: "pr-poller" },
+    } as FactoryEvent;
+    for (const e of [resolved, reverted]) expect(validate("Event", e).ok, e.type).toBe(true);
+    expect(resolutionOf([started(1), resolved])).toEqual({
+      kind: "merged",
+      at: Date.parse(resolved.occurredAt),
+      by: "Dana",
+      url: "https://github.example/acme/billing/pull/1",
+    });
+    expect(resolutionOf([resolved, reverted])?.reverted).toEqual({
+      at: Date.parse(reverted.occurredAt),
+      by: "jun",
+    });
+    expect(resolutionOf([started(1)])).toBeUndefined();
   });
 });
