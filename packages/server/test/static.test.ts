@@ -1,8 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resolveInside } from "../src/index.ts";
+import { readInside } from "../src/static.ts";
 import { demoApp } from "./helpers.ts";
 
 let dir: string;
@@ -87,6 +88,68 @@ describe("static web app", () => {
     expect(resolveInside(dir, "/../secret.txt")).toBeUndefined();
     expect(resolveInside(dir, "/%2e%2e/secret.txt")).toBeUndefined();
     expect(resolveInside(dir, "/assets/x.js")).toBe(join(dir, "assets", "x.js"));
+  });
+
+  it("refuses symbolic links that lead outside the directory, for files, folders and the fallback", async () => {
+    const leak = join(outside, "leak");
+    mkdirSync(leak);
+    writeFileSync(join(leak, "app-AAAAAAAA.js"), "test-token-not-a-secret");
+    symlinkSync(leak, join(dir, "linked"), "dir");
+    symlinkSync(join(outside, "secret.txt"), join(dir, "secret.txt"));
+    symlinkSync(leak, join(dir, "assets", "nested"), "dir");
+    const { request } = demoApp({ webDir: dir });
+    for (const path of [
+      "/linked/app-AAAAAAAA.js",
+      "/secret.txt",
+      "/assets/nested/app-AAAAAAAA.js",
+    ]) {
+      const res = await request(path);
+      expect(res.status, path).toBe(404);
+      expect(await res.text(), path).not.toContain("test-token-not-a-secret");
+    }
+    expect(resolveInside(dir, "/linked")).toBeUndefined();
+    expect(resolveInside(dir, "/linked/missing.js")).toBeUndefined();
+    expect(resolveInside(dir, "/secret.txt")).toBeUndefined();
+
+    // The SPA fallback reads index.html through the same check.
+    rmSync(join(dir, "index.html"));
+    writeFileSync(join(leak, "index.html"), "<title>test-token-not-a-secret</title>");
+    symlinkSync(join(leak, "index.html"), join(dir, "index.html"));
+    for (const path of ["/", "/runs"]) {
+      const res = await request(path);
+      expect(res.status, path).toBe(404);
+      expect(await res.text(), path).not.toContain("test-token-not-a-secret");
+    }
+  });
+
+  it("follows symbolic links that stay inside the directory, and a linked root", async () => {
+    symlinkSync(join(dir, "favicon.svg"), join(dir, "icon.svg"));
+    const linkedRoot = join(outside, "current");
+    symlinkSync(dir, linkedRoot, "dir");
+    for (const webDir of [dir, linkedRoot]) {
+      const { request } = demoApp({ webDir });
+      const res = await request("/icon.svg");
+      expect(res.status, webDir).toBe(200);
+      expect(await res.text()).toBe("<svg/>");
+      expect((await request("/runs")).status, webDir).toBe(200);
+    }
+    expect(resolveInside(dir, "/icon.svg")).toBe(join(dir, "icon.svg"));
+    expect(resolveInside(linkedRoot, "/assets/missing.js")).toBe(
+      join(linkedRoot, "assets", "missing.js"),
+    );
+  });
+
+  it("refuses a file swapped between opening it and checking where it is", async () => {
+    // The name is a link to the outside file when opened; then a regular file inside the root
+    // takes its place, so the name's real path looks contained while the open handle is not.
+    symlinkSync(join(outside, "secret.txt"), join(dir, "swap.txt"));
+    const swapped = await readInside(dir, join(dir, "swap.txt"), async () => {
+      writeFileSync(join(dir, "swap.tmp"), "inside");
+      renameSync(join(dir, "swap.tmp"), join(dir, "swap.txt"));
+    });
+    expect(swapped).toBeUndefined();
+    const plain = await readInside(dir, join(dir, "favicon.svg"));
+    expect(new TextDecoder().decode(plain)).toBe("<svg/>");
   });
 
   it("explains when the web app is not built", async () => {
