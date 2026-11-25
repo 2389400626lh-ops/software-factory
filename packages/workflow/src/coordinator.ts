@@ -17,6 +17,7 @@ import {
   type Principal,
   type RunActionRequest,
   validate,
+  validateRef,
   type WorkItem,
 } from "@agentrail/contracts";
 import type { Json } from "@agentrail/core";
@@ -158,6 +159,12 @@ export function createCoordinator(options: CoordinatorOptions): Coordinator {
     },
 
     async recordIntake(payload: IntakeEventReceivedPayload): Promise<Result<void>> {
+      const checked = validateRef("events.schema.json#/$defs/IntakeEventReceivedPayload", payload);
+      if (!checked.ok)
+        return fail(
+          "invalid_intake",
+          `${checked.errors[0]?.pointer || "/"} ${checked.errors[0]?.message ?? ""}`,
+        );
       try {
         const result = await engine.handle({
           key: `intake:${payload.deliveryId}`,

@@ -400,8 +400,7 @@ export function createScheduler(options: SchedulerOptions) {
       return;
     }
     const { body, change } = await toBody(outcome);
-    await engine.prepare(v.runId);
-    const reported = await core.handleWorker(
+    const reported = await engine.handle(
       {
         key: `outcome:${leaseId}`,
         stream,

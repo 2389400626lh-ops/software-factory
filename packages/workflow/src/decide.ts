@@ -1229,7 +1229,10 @@ function closeApproval(
     advance(m, a.stage.id);
     return;
   }
-  stageCompleted(m, a.stage, "failed");
+  stageCompleted(m, a.stage, "failed", undefined, {
+    code: closed,
+    message: closed === "rejected" ? "The approval was rejected." : "Changes were requested.",
+  });
   if (closed === "rejected") {
     status(m, "rejected", {
       reason: "rejected",
@@ -1292,8 +1295,21 @@ function decideApproval(
   if ((action.decision === "request_changes" || action.decision === "reject") && comment === "")
     refuse("reason_required", "Requesting changes or rejecting needs a comment.");
   const p = parties(m);
+  // The workflow's own exclusions are a floor, whatever the policy implementation returned.
+  const declared = m.config.approvals[approval.policy]?.exclude ?? [
+    "requester",
+    "run_initiator",
+    "agent",
+    "last_pusher",
+  ];
+  const floor = [
+    declared.includes("requester") ? p.requester : undefined,
+    declared.includes("run_initiator") ? p.initiator : undefined,
+    declared.includes("last_pusher") ? p.lastPusher : undefined,
+  ];
   if (
     approval.excluded.some((x) => samePrincipal(x, actor)) ||
+    floor.some((x) => samePrincipal(x, actor)) ||
     samePrincipal(actor, p.agent) ||
     (approval.bindsTo.some((b) => m.s.artifacts[b.name]?.type === "git/change") &&
       samePrincipal(actor, p.lastPusher))
@@ -1478,7 +1494,10 @@ function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
       for (const other of Object.values(m.s.timers))
         if (other.open && other.approvalId === a.approvalId)
           emit(m, "timer.canceled", { timerId: other.timerId, reason: "approval_closed" });
-      stageCompleted(m, a.stage, "failed");
+      stageCompleted(m, a.stage, "failed", undefined, {
+        code: "approval_expired",
+        message: `Approval ${a.policy} ran out of time.`,
+      });
       status(m, outcome, {
         reason: "approval_expired",
         detail: `Approval ${a.policy} ran out of time.`,

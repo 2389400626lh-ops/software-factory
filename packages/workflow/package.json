@@ -17,5 +17,8 @@
   "scripts": {
     "templates": "bun scripts/templates.ts",
     "templates:check": "bun scripts/templates.ts --check"
+  },
+  "devDependencies": {
+    "fast-check": "^4.11.0"
   }
 }

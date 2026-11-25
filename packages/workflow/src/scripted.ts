@@ -203,6 +203,8 @@ export type GateScript =
       outcome: "satisfied" | "failed" | "error" | "inconclusive";
       gate?: string;
       fingerprint?: string;
+      /** A non-mandatory gate that fails without failing the pass. */
+      advisoryFail?: string;
     }
   /** The runner itself fails (no result). */
   | "broken";
@@ -255,10 +257,18 @@ export function scriptedGates(
       const failing =
         step.outcome === "satisfied" ? undefined : (step.gate ?? mandatoryGates[0] ?? req.gates[0]);
       let stoppedAt: string | undefined;
+      let inconclusive: string | undefined;
       for (const gate of req.gates) {
         if (stoppedAt !== undefined) break;
+        const advisory = "advisoryFail" in step ? step.advisoryFail : undefined;
         const result =
-          gate === failing ? (step.outcome === "failed" ? "fail" : step.outcome) : "pass";
+          gate === failing
+            ? step.outcome === "failed"
+              ? "fail"
+              : step.outcome
+            : gate === advisory
+              ? "fail"
+              : "pass";
         fact("gate.result_recorded", {
           gate,
           kind: spec(gate)?.kind ?? "command",
@@ -275,11 +285,12 @@ export function scriptedGates(
             : {}),
         });
         if (gate === failing && (result === "fail" || result === "error")) stoppedAt = gate;
+        if (gate === failing && result === "inconclusive") inconclusive = gate;
       }
       fact("gate.pass_completed", {
         artifactHash: req.change.hash,
         outcome: step.outcome,
-        ...(stoppedAt ? { stoppedAt } : {}),
+        ...((stoppedAt ?? inconclusive) ? { stoppedAt: stoppedAt ?? inconclusive } : {}),
       });
       await options.record?.(req.runId, facts);
       if (step.outcome !== "failed") return { ok: true, value: { outcome: step.outcome } };

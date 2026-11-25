@@ -162,6 +162,9 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   }
 
   async function handle(command: Command<Json>, fence?: Fence) {
+    // An agent stage's outcome comes only from the worker holding the attempt's lease.
+    if (fence === undefined && (command.body as { type?: unknown }).type === "agent_outcome")
+      return { ok: false, error: "stale-fence" } as const;
     const runId = runIdOfStream(command.stream);
     if (runId !== undefined) await prepare(runId);
     return fence ? core.handleWorker(command, fence) : core.handle(command);
