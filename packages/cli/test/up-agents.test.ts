@@ -6,10 +6,10 @@
  *
  * Stand-ins, and only these: GitHub is `agent-forge.ts` (recorded REST and GraphQL shapes over a
  * real bare repository); the git proxy is the agent stage's fake (`git http-backend` behind
- * per-session URLs, pushes limited to the session's refs); Claude Code is the harness test kit's
- * fake replaying recorded stream-json, with scripts as the agent's edits; the verifier sandbox is
- * a fake whose `tests` command passes when the head's add() adds. Agents run on the local
- * sandbox provider (`--dev-unsafe-local-sandbox`).
+ * per-session URLs, pushes limited to the session's refs); Claude Code and Codex replay recorded
+ * JSONL using the harness test kit, with scripts as the agent's edits. The verifier sandbox is a
+ * fake whose `tests` command passes when the head's add() adds. Agents run on the local provider
+ * or the SSH provider with the sandbox suite's sshd fixture.
  */
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,9 +29,16 @@ import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type FakeGitProxy, startFakeGitProxy } from "../../agent-stage/test/fake-git-proxy.ts";
-import { CLAUDE_DOCS, CLAUDE_SIMPLE, fakeHarness, git } from "../../agent-stage/test/support.ts";
+import {
+  CLAUDE_DOCS,
+  CLAUDE_SIMPLE,
+  CODEX_SESSION,
+  fakeHarness,
+  git,
+} from "../../agent-stage/test/support.ts";
 import { startUp, type UpRuntime, type UpStarted } from "../src/up.ts";
 import { type AgentForge, agentForge } from "./agent-forge.ts";
+import { sshFakeHarness, sshFixtureConfig, useSshFixture } from "./up-ssh-fixture.ts";
 
 const sqliteOpen = (
   process.versions.bun
@@ -123,12 +130,19 @@ type Setup = {
   harness: Record<"triage" | "plan" | "implement", Awaited<ReturnType<typeof fakeHarness>>>;
   started: UpStarted;
   warnings: string[];
+  modelCalls: string[];
 };
 
 async function setup(
   dir: string,
   implement: string,
-  options: { slowTriage?: boolean; forge?: AgentForge; proxy?: FakeGitProxy } = {},
+  options: {
+    slowTriage?: boolean;
+    forge?: AgentForge;
+    proxy?: FakeGitProxy;
+    harness?: "claude-code" | "codex";
+    ssh?: boolean;
+  } = {},
 ): Promise<Setup> {
   const forge =
     options.forge ??
@@ -146,44 +160,59 @@ async function setup(
   forge.grant(OWNER, "write");
   const proxy = options.proxy ?? (await startFakeGitProxy(forge.bare));
   const verifier = fakeVerifier(forge.bare);
-  const harness = {
-    triage: await fakeHarness({
-      dir,
-      sessionId: CLAUDE_SIMPLE,
+  const kind = options.harness ?? "claude-code";
+  const simple = kind === "codex" ? "codex/simple.jsonl" : "claude/simple.jsonl";
+  const edit = kind === "codex" ? "codex/tools.jsonl" : "claude/edit_files.jsonl";
+  const session = kind === "codex" ? CODEX_SESSION : CLAUDE_SIMPLE;
+  const plans = {
+    triage: {
+      harness: kind,
+      sessionId: session,
       // Slow enough to stop the factory in the middle of the attempt.
       ...(options.slowTriage ? { knobs: { FAKE_HARNESS_DELAY_MS: "2000" } } : {}),
       turns: [
         {
           prompt: HEADINGS.workItem,
-          stdout: "claude/simple.jsonl",
+          stdout: simple,
           run: write("triage.json", TRIAGE),
         },
       ],
-    }),
-    plan: await fakeHarness({
-      dir,
-      sessionId: CLAUDE_SIMPLE,
+    },
+    plan: {
+      harness: kind,
+      sessionId: session,
       turns: [
         {
           prompt: HEADINGS.workItem,
-          stdout: "claude/simple.jsonl",
+          stdout: simple,
           run: write("spec.md", "# Plan\n\nMake add() in src/math.js add its arguments.\n"),
         },
       ],
-    }),
-    implement: await fakeHarness({
-      dir,
-      sessionId: CLAUDE_DOCS,
+    },
+    implement: {
+      harness: kind,
+      sessionId: kind === "codex" ? CODEX_SESSION : CLAUDE_DOCS,
       turns: [
-        { prompt: HEADINGS.workItem, stdout: "claude/edit_files.jsonl", run: implement },
-        { prompt: HEADINGS.feedback, stdout: "claude/edit_files.jsonl", run: implement },
+        { prompt: HEADINGS.workItem, stdout: edit, run: implement },
+        { prompt: HEADINGS.feedback, stdout: edit, run: implement },
       ],
-    }),
+    },
+  };
+  const harness = {
+    triage: await fakeHarness({ dir, ...plans.triage }),
+    plan: await fakeHarness({ dir, ...plans.plan }),
+    implement: await fakeHarness({ dir, ...plans.implement }),
   };
   const checkout = join(dir, "checkout");
+  const pool = options.ssh
+    ? `{ type: ssh, isolation: vm, config: ${JSON.stringify(sshFixtureConfig())} }`
+    : "{ type: local, isolation: direct }";
   if (!options.forge)
     for (const [path, text] of Object.entries({
-      "factory.yaml": FACTORY_YAML,
+      "factory.yaml": FACTORY_YAML.replace("harness: claude-code", `harness: ${kind}`).replace(
+        "{ type: local, isolation: direct }",
+        () => pool,
+      ),
       "runners/default.yaml": RUNNER_YAML,
       "workflows/acme.yaml": WORKFLOW_YAML,
     })) {
@@ -191,6 +220,7 @@ async function setup(
       await writeFile(join(checkout, ".factory", path), text);
     }
   const warnings: string[] = [];
+  const modelCalls: string[] = [];
   const rt: UpRuntime = {
     serve: serveNode,
     openStore: (path) => openSqlite(sqliteOpen, path),
@@ -205,15 +235,35 @@ async function setup(
         principal: { kind: "bot", id: BOT, displayName: BOT },
         git: { name: BOT, email: "4242+acme-factory[bot]@users.noreply.github.com" },
       },
-      env: { PATH: process.env.PATH, LANG: "C.UTF-8", ANTHROPIC_API_KEY: "test-token-anthropic" },
+      env: {
+        PATH: process.env.PATH,
+        LANG: "C.UTF-8",
+        ANTHROPIC_API_KEY: "test-token-anthropic",
+        ANTHROPIC_UPSTREAM_URL: "https://anthropic.example.test",
+        OPENAI_API_KEY: "test-token-openai",
+      },
       gitProxy: proxy,
       gitCredential: async () => ({
         ok: true,
         value: { token: "test-token-upstream", expiresAt: Date.now() + 3_600_000 },
       }),
+      modelFetch: Object.assign(
+        async (input: string | Request | URL, init?: RequestInit) => {
+          const url = new URL(String(input));
+          if (
+            url.href !== "https://anthropic.example.test/v1/models" ||
+            new Headers(init?.headers).get("x-api-key") !== "test-token-anthropic"
+          )
+            return new Response(null, { status: 400 });
+          modelCalls.push(url.pathname);
+          return Response.json({ fixture: "ssh-model" });
+        },
+        { preconnect: () => {} },
+      ),
       harnesses: (request) => {
-        const scripted = harness[request.stage.id as keyof typeof harness];
-        return scripted ? { "claude-code": scripted.factory } : {};
+        const stage = request.stage.id as keyof typeof plans;
+        if (!plans[stage]) return {};
+        return { [kind]: options.ssh ? sshFakeHarness(plans[stage]) : harness[stage].factory };
       },
       cloneUrl: () => forge.bare,
       verifier: { provider: verifier, isolation: "local" },
@@ -228,13 +278,16 @@ async function setup(
       webDir: undefined,
       demo: false,
       agents: true,
-      devUnsafeLocalSandbox: true,
+      devUnsafeLocalSandbox: !options.ssh,
       owner: OWNER,
     },
     rt,
   );
-  if (!result.ok) throw new Error(result.message);
-  return { dir, forge, proxy, verifier, harness, started: result.started, warnings };
+  if (!result.ok) {
+    if (!options.proxy) await proxy.stop();
+    throw new Error(result.message);
+  }
+  return { dir, forge, proxy, verifier, harness, started: result.started, warnings, modelCalls };
 }
 
 async function api<T>(s: Setup, path: string, init?: RequestInit): Promise<T> {
@@ -487,6 +540,44 @@ describe("factory up --agents: an issue to a merged pull request", () => {
     );
     expect(await blob.text()).toContain("Make add() in src/math.js add its arguments.");
   }, 180_000);
+
+  it("runs Codex triage, plan and implementation through a merged pull request", async () => {
+    s = await setup(dir, FIX, { harness: "codex" });
+    const runId = await labelAndStart(s);
+    await approvePlan(s, runId);
+    const done = await reviewAndMerge(s, runId);
+    expect(done.run.status).toBe("succeeded");
+    expect(s.forge.pulls[0]?.merged).toBe(true);
+    expect(await git(s.forge.bare, ["show", "main:src/math.js"])).toContain("a + b");
+    for (const harness of Object.values(s.harness)) {
+      const turns = await harness.recorded();
+      expect(turns).toHaveLength(1);
+      expect(turns[0]?.args).toContain("--json");
+      expect(turns[0]?.env.OPENAI_API_KEY).toBe(MODEL_PROXY_PLACEHOLDER_KEY);
+      expect(
+        turns[0]?.args.find((arg) => arg.startsWith("model_providers.factory.base_url=")),
+      ).toMatch(/^model_providers\.factory\.base_url="http:\/\/127\.0\.0\.1:\d+\/openai\/v1"$/);
+    }
+  }, 180_000);
+
+  const sshTest = useSshFixture ? it : it.skip;
+  sshTest(
+    "runs the issue through a merged pull request on the SSH provider",
+    async () => {
+      s = await setup(dir, FIX, { ssh: true });
+      const runId = await labelAndStart(s);
+      await approvePlan(s, runId);
+      const done = await reviewAndMerge(s, runId);
+      expect(done.run.status).toBe("succeeded");
+      expect(s.forge.pulls[0]?.merged).toBe(true);
+      expect(await git(s.forge.bare, ["show", "main:src/math.js"])).toContain("a + b");
+      expect(s.modelCalls).toEqual(["/v1/models", "/v1/models", "/v1/models"]);
+      expect(s.proxy.opened).toHaveLength(3);
+      expect(s.proxy.opened.every((session) => session.reach === "loopback")).toBe(true);
+      expect(s.proxy.closed.size).toBe(3);
+    },
+    180_000,
+  );
 
   it("feeds a failed gate pass back to the next attempt, which fixes it", async () => {
     s = await setup(dir, FIX_SECOND_TIME);

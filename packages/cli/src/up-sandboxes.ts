@@ -13,6 +13,7 @@
  *
  * - **Docker is refused** until a gateway is installed: the Docker provider can't enforce an
  *   allowlist, and the factory doesn't start agents in a box with open egress.
+ * - **SSH** requires an operator-attested restricted VM (ADR-0012) and loopback reverse tunnels.
  * - **The local provider** (no isolation: the agent runs as you, on this machine) only behind
  *   `--dev-unsafe-local-sandbox`. Its lane is a loopback forwarder that swaps the key.
  */
@@ -24,6 +25,7 @@ import { serveProxy } from "@agentrail/model-proxy";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import type { Result } from "@agentrail/workflow";
+import { sshPool, sshSandboxes } from "./up-ssh.ts";
 
 export type AttemptContext = {
   runId: string;
@@ -66,6 +68,8 @@ export function poolRefusal(
   sandboxes: AgentSandboxes,
   options: { devLocal: boolean },
 ): string | undefined {
+  const ssh = sshPool(pool);
+  if (!ssh.ok) return `pool ${name} ${ssh.error.message}`;
   if (pool.providers.some((p) => sandboxes.types.includes(p.type))) return undefined;
   const types = pool.providers.map((p) => p.type);
   if (types.includes("docker")) return `pool ${name} ${DOCKER_REFUSAL}`;
@@ -153,18 +157,22 @@ export type AgentSandboxOptions = {
   localProvider?: SandboxProvider;
 };
 
-/** The sandboxes this factory offers agents: the gateway's, plus local ones in dev mode. */
+/** The sandboxes this factory offers agents: gateway, SSH, and local in dev mode. */
 export function agentSandboxes(options: AgentSandboxOptions): AgentSandboxes {
   const gateway = options.gateway;
   const local = options.devLocal ? (options.localProvider ?? createLocalProvider()) : undefined;
-  const types = [...(gateway?.types ?? []), ...(local ? ["local"] : [])];
+  const ssh = sshSandboxes(keySwapForwarder);
+  const types = [...(gateway?.types ?? []), ...ssh.types, ...(local ? ["local"] : [])];
   const env = localSandboxEnv(options.env ?? process.env);
   const sandboxes: AgentSandboxes = {
     types,
     async open(context, signal) {
+      const selectedSsh = sshPool(context.pool.spec);
+      if (!selectedSsh.ok) return selectedSsh;
       const wantsGateway =
         gateway && context.pool.spec.providers.some((p) => gateway.types.includes(p.type));
       if (wantsGateway) return gateway.open(context, signal);
+      if (selectedSsh.value) return ssh.open(context, signal);
       if (!local)
         return {
           ok: false,
@@ -194,7 +202,7 @@ export function agentSandboxes(options: AgentSandboxOptions): AgentSandboxes {
       };
     },
     async close() {
-      await gateway?.close?.();
+      await Promise.all([gateway?.close?.(), ssh.close?.()]);
     },
   };
   return sandboxes;

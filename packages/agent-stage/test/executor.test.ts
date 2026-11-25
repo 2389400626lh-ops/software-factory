@@ -363,7 +363,16 @@ describe("triage", () => {
         },
       ],
     });
-    const request = { ...triageRequest(), harness: "codex", model: "openai/gpt-test-model" };
+    const triageStage = triageRequest();
+    const request = {
+      ...triageStage,
+      agent: {
+        ...triageStage.agent,
+        meta: { ...triageStage.agent.meta, tools: { allow: ["Read"], deny: ["Bash(git push *)"] } },
+      },
+      harness: "codex",
+      model: "openai/gpt-test-model",
+    };
     const outcome = kind(
       await createAgentStageExecutor(
         deps(fake.factory, {
@@ -373,6 +382,10 @@ describe("triage", () => {
       "submitted",
     );
     expect(JSON.parse(text(blobs, outcome.artifacts[0]?.hash ?? ""))).toEqual(TRIAGE);
+    expect(outcome.notes).toEqual([
+      "Codex has no per-tool rules. The agent's tools.allow was not enforced.",
+      "Codex has no per-tool rules. The agent's tools.deny was not enforced.",
+    ]);
     const [turn] = await fake.recorded();
     expect(turn?.env.CODEX_HOME).toMatch(/\/run\/codex$/);
     expect(turn?.env.OPENAI_API_KEY).toBe(MODEL_PROXY_PLACEHOLDER_KEY);

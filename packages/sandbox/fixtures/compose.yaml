@@ -1,13 +1,13 @@
-name: sf-p0-17-fixture
+name: sf-p1-29-fixture
 services:
   sshd:
-    container_name: sf-p0-17-sshd
+    container_name: sf-p1-29-sshd
     image: sf-p0-17-reference:local
     build: .
     user: root
     init: true
     ports:
-      - "127.0.0.1:57122:22"
+      - "127.0.0.1::22"
     volumes:
       - type: bind
         source: ${SANDBOX_SSH_PUBLIC_KEY:?Run fixtures/check.sh to generate a fixture key}
@@ -22,4 +22,4 @@ services:
           -h /etc/ssh/ssh_host_ed25519_key \
           -o AuthorizedKeysFile=/etc/ssh/fixture_authorized_keys \
           -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
-          -o PermitRootLogin=no -o DisableForwarding=yes -o AllowUsers=sandbox
+          -o PermitRootLogin=no -o AllowTcpForwarding=remote -o AllowStreamLocalForwarding=no -o GatewayPorts=no -o AllowUsers=sandbox

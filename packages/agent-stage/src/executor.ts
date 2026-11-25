@@ -175,10 +175,11 @@ export function createAgentStageExecutor(deps: AgentStageDeps): AgentStageExecut
   return {
     async run(request, hooks) {
       const attempt = new Attempt(deps, request, hooks);
+      let outcome: AgentStageOutcome;
       try {
-        return await attempt.run();
+        outcome = await attempt.run();
       } catch (error) {
-        return attempt.failed({
+        outcome = attempt.failed({
           code: "internal_error",
           message: messageOf(error),
           retryable: false,
@@ -186,6 +187,7 @@ export function createAgentStageExecutor(deps: AgentStageDeps): AgentStageExecut
       } finally {
         await attempt.dispose();
       }
+      return attempt.notes.length ? { ...outcome, notes: attempt.notes } : outcome;
     },
   };
 }
@@ -201,6 +203,7 @@ class Attempt {
   readonly halt = new AbortController();
   reason: StopReason | undefined;
   readonly events: HarnessEvent[] = [];
+  readonly notes: string[] = [];
   readonly cleanups: (() => Promise<void>)[] = [];
   readonly timers: ReturnType<typeof setTimeout>[] = [];
   heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -425,6 +428,13 @@ class Attempt {
     if (this.reason) return this.stopped();
     if (!driver.ok) return this.failed(driver.error);
     const kind = driver.value.harness;
+    if (kind === "codex" && !driver.value.capabilities().approvals.toolAllowlist) {
+      const tools = request.agent.meta.tools;
+      if (tools?.allow !== undefined)
+        this.notes.push("Codex has no per-tool rules. The agent's tools.allow was not enforced.");
+      if (tools?.deny?.length)
+        this.notes.push("Codex has no per-tool rules. The agent's tools.deny was not enforced.");
+    }
     const configured = await this.configureHarness(sandbox, kind, skills.value);
     if (!configured.ok) return this.failed(configured.error);
     const spec = this.sessionSpec(prepared.value, configured.value, kind, modelProxyUrl);
