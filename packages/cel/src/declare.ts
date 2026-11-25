@@ -18,6 +18,14 @@ export interface SchemaDocument {
 }
 
 const MAX_DEPTH = 16;
+/**
+ * How many times one `$ref` may expand inside itself before the inner copy is `dyn`. A schema
+ * that refers to itself k times would otherwise grow as k^(MAX_DEPTH / 2) (P1-R1b CEL-02).
+ * With 2, `node.parent.parent` is still typed and `node.parent.parent.parent` is `dyn`.
+ */
+const MAX_RECURSION = 2;
+/** Shapes one schema may expand into; past this, objects and arrays are `dyn`. */
+const MAX_SHAPES = 2048;
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -51,7 +59,7 @@ function resolveRef(
   ref: string,
   base: string,
   docs: readonly SchemaDocument[],
-): { node: unknown; base: string } | undefined {
+): { node: unknown; base: string; key: string } | undefined {
   let url: URL;
   try {
     url = new URL(ref, base);
@@ -62,7 +70,9 @@ function resolveRef(
   const doc = docs.find((d) => d.id === id);
   if (!doc) return undefined;
   const node = pointerGet(doc.schema, url.hash.replace(/^#/, ""));
-  return node === undefined ? undefined : { node, base: id };
+  return node === undefined
+    ? undefined
+    : { node, base: id, key: `${id}#${url.hash.replace(/^#\/?/, "")}` };
 }
 
 function scalarOf(value: unknown): CelShape {
@@ -95,11 +105,22 @@ export function fromJsonSchema(
   options: { base?: string; schemas?: readonly SchemaDocument[] } = {},
 ): CelShape {
   const docs = options.schemas ?? [];
-  const visit = (node: unknown, base: string, depth: number): CelShape => {
+  let shapes = 0;
+  /** `path` holds the `$ref` targets being expanded around this node, outermost first. */
+  const visit = (
+    node: unknown,
+    base: string,
+    depth: number,
+    path: readonly string[] = [],
+  ): CelShape => {
     if (depth > MAX_DEPTH || !isObject(node)) return "dyn";
+    shapes++;
     if (typeof node.$ref === "string") {
       const target = resolveRef(node.$ref, base, docs);
-      return target ? visit(target.node, target.base, depth + 1) : "dyn";
+      if (!target) return "dyn";
+      const expanding = path.filter((key) => key === target.key).length;
+      if (expanding >= MAX_RECURSION) return "dyn";
+      return visit(target.node, target.base, depth + 1, [...path, target.key]);
     }
     if ("const" in node) return scalarOf(node.const);
     if (Array.isArray(node.enum)) {
@@ -109,9 +130,9 @@ export function fromJsonSchema(
     for (const key of ["oneOf", "anyOf"] as const) {
       const branches = node[key];
       if (Array.isArray(branches) && node.type === undefined && node.properties === undefined) {
-        const shapes = branches.map((b) => visit(b, base, depth + 1));
-        const first = shapes[0];
-        return first !== undefined && shapes.every((s) => same(s, first)) ? first : "dyn";
+        const branchShapes = branches.map((b) => visit(b, base, depth + 1, path));
+        const first = branchShapes[0];
+        return first !== undefined && branchShapes.every((s) => same(s, first)) ? first : "dyn";
       }
     }
     let type = node.type;
@@ -130,7 +151,8 @@ export function fromJsonSchema(
     ) {
       type = "object";
     }
-    if (depth === MAX_DEPTH && (type === "array" || type === "object")) return "dyn";
+    if ((depth === MAX_DEPTH || shapes > MAX_SHAPES) && (type === "array" || type === "object"))
+      return "dyn";
     switch (type) {
       case "string":
         return "string";
@@ -141,12 +163,12 @@ export function fromJsonSchema(
       case "boolean":
         return "bool";
       case "array":
-        return [node.items === undefined ? "dyn" : visit(node.items, base, depth + 1)];
+        return [node.items === undefined ? "dyn" : visit(node.items, base, depth + 1, path)];
       case "object": {
         const fields: Record<string, CelShape> = Object.create(null);
         let additional: CelShape | undefined;
         for (const part of Array.isArray(node.allOf) ? node.allOf : []) {
-          const shape = visit(part, base, depth + 1);
+          const shape = visit(part, base, depth + 1, path);
           if (isRecordShape(shape)) {
             Object.assign(fields, shape);
           } else if (isOpenRecordShape(shape)) {
@@ -158,12 +180,12 @@ export function fromJsonSchema(
         }
         if (isObject(node.properties)) {
           for (const [name, sub] of Object.entries(node.properties)) {
-            fields[name] = visit(sub, base, depth + 1);
+            fields[name] = visit(sub, base, depth + 1, path);
           }
         }
         if (node.additionalProperties === false) return fields;
         if (node.additionalProperties !== undefined) {
-          additional = visit(node.additionalProperties, base, depth + 1);
+          additional = visit(node.additionalProperties, base, depth + 1, path);
         }
         if (Object.keys(fields).length === 0) return ["map", additional ?? "dyn"];
         return additional === undefined ? fields : ["record", fields, additional];

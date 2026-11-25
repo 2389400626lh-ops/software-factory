@@ -4,7 +4,7 @@ import {
   describeFetchError,
   type FetchLike,
   GITHUB_HEADERS,
-  githubMessage,
+  refusal,
   withTimeout,
 } from "./http.ts";
 import { appError, fail, type GitHubAppError, ok, type Result } from "./result.ts";
@@ -57,20 +57,13 @@ export async function exchangeManifestCode(
   }
 
   if (response.status !== 201 && response.status !== 200) {
-    const message = await githubMessage(response);
-    const hint =
-      response.status === 404
-        ? " The code may have expired (codes last one hour) or been used already."
-        : response.status === 422
-          ? " GitHub rejected the code or rate-limited the exchange."
-          : "";
-    return fail(
-      appError(
-        "github_error",
-        `GitHub refused the code exchange (HTTP ${response.status}: ${message}).${hint}`,
-        response.status,
-      ),
-    );
+    await response.body?.cancel().catch(() => {});
+    // Only the status: the forge's message can quote the code back (P1-R1a APP-01).
+    const message = refusal("the code exchange", response.status, {
+      404: "The code may have expired (codes last one hour) or been used already.",
+      422: "GitHub rejected the code or rate-limited the exchange.",
+    });
+    return fail(appError("github_error", message.split(raw).join("[redacted]"), response.status));
   }
 
   let body: unknown;

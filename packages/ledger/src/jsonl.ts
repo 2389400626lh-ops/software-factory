@@ -5,7 +5,16 @@
  */
 
 import { type LedgerEntry, type ValidationIssue, validate } from "@agentrail/contracts";
+import { entryIdFor } from "./entries.ts";
 import { canonicalJson, compareEntries, conflicts, mergeEntries, sortById } from "./merge.ts";
+
+/**
+ * True when an entry's id is the one derived from its run id. Import merges by entry id, so an
+ * entry carrying another run's id (a stale exporter, a hand edit) would replace an unrelated
+ * entry or duplicate its own run (P1-R1a LED-01).
+ */
+export const hasDerivedId = (entry: Pick<LedgerEntry, "id" | "runId">): boolean =>
+  entry.id === entryIdFor(entry.runId);
 
 /** Serializes entries. Entries sharing an id are merged first, so the file has one line per id. */
 export function exportJsonl(entries: readonly LedgerEntry[]): string {
@@ -46,6 +55,13 @@ export function parseJsonl(text: string): ParseResult {
       problems.push({ line, message: "not a valid LedgerEntry", issues: result.errors });
       return;
     }
+    if (!hasDerivedId(result.value)) {
+      problems.push({
+        line,
+        message: `entry id ${result.value.id} does not belong to run ${result.value.runId} (expected ${entryIdFor(result.value.runId)})`,
+      });
+      return;
+    }
     entries.push(result.value);
   });
   return { entries, problems };
@@ -70,6 +86,8 @@ export type ImportReport = {
    * listed here so a person can look. Includes conflicts inside the incoming set itself.
    */
   readonly conflicts: ImportConflict[];
+  /** Incoming entries whose id is not the one derived from their run id; never imported. */
+  readonly rejected: { id: string; runId: string }[];
 };
 
 export type ImportPlan = {
@@ -92,8 +110,13 @@ export function planImport(
   incoming: readonly LedgerEntry[],
 ): ImportPlan {
   const conflictList: ImportConflict[] = [];
+  const rejected: { id: string; runId: string }[] = [];
   const winners = new Map<string, LedgerEntry>();
   for (const entry of incoming) {
+    if (!hasDerivedId(entry)) {
+      rejected.push({ id: entry.id, runId: entry.runId });
+      continue;
+    }
     const seen = winners.get(entry.id);
     if (!seen) {
       winners.set(entry.id, entry);
@@ -138,7 +161,7 @@ export function planImport(
   return {
     entries: sortById([...byId.values()]),
     changed,
-    report: { added, replaced, unchanged, conflicts: conflictList },
+    report: { added, replaced, unchanged, conflicts: conflictList, rejected },
   };
 }
 

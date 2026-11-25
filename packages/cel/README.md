@@ -36,7 +36,11 @@ if (checked.ok) {
   Engine time and randomness are unavailable to expressions. Pass an explicit time binding
   when a policy needs one.
 - Source is bounded to 4,096 code points with AST limits, each JSON request and encoded result
-  to 256 KiB, binding depth to 64, and evaluation to 10,000 cel-go cost units. The synchronous
+  to 256 KiB, binding depth to 64, and evaluation to 10,000 cel-go cost units. Calls on `dyn`
+  operands cost what the overload their values select costs when typed (concatenating strings
+  or bytes, ordering them, `in` over a list, conversions, `startsWith`, `contains`,
+  `matches`): cel-go dispatches those at run time and would otherwise charge 1 per call
+  (`go/cel-wasm/budget`). The synchronous
   API budgets CEL operations. A caller that needs a wall-clock timeout must run the evaluation
   in an interruptible worker or process.
 
@@ -51,7 +55,10 @@ data. It produces a `CelShape`, which can say `dyn` where the source leaves a ty
 `toDeclaration` / `toVariables` turn shapes into engine declarations.
 
 **From a JSON Schema** (`fromJsonSchema`), for artifacts (their `schema`) and the work item
-(`work-item.schema.json`). `$ref`s resolve across the schema files passed in.
+(`work-item.schema.json`). `$ref`s resolve across the schema files passed in. A `$ref` expands
+inside itself at most twice (`node.parent.parent` is typed, `node.parent.parent.parent` is
+`dyn`), and one schema expands into at most 2,048 shapes before further objects and arrays are
+`dyn`, so a recursive or heavily shared schema stays a declaration a request can carry.
 
 | JSON Schema | CEL |
 | --- | --- |

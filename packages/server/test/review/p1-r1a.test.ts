@@ -4,7 +4,7 @@ import { join, relative, sep } from "node:path";
 import { expect, it } from "vitest";
 import { resolveInside } from "../../src/static.ts";
 
-it.skip("SRV-01: a static path accepted by the resolver stays within the physical web root", async () => {
+it("SRV-01: a static path accepted by the resolver stays within the physical web root", async () => {
   const fixture = await mkdtemp(join(tmpdir(), "sf-p1-r1a-path-"));
   try {
     const root = join(fixture, "site");
