@@ -97,3 +97,7 @@ internal/api/        the socket API: handlers, expose (reverse proxy in), proxy 
 internal/gitproxy/   scoped Git sessions, pkt-line validation and smart HTTP traffic
 internal/node/       tsnet wiring and the owner-only Unix socket
 ```
+
+## Sandbox egress gateway
+
+`factory-net gateway` accepts a single run configuration on stdin and serves HTTP on a private Unix socket per allowed authority. Docker starts it through the sandbox provider. The image includes just this subcommand and uses the same Go handler as the full sidecar. The provider supplies its configuration and secrets after creating the containers. See the [Docker provider setup](../../packages/sandbox/README.md#docker-egress-for-agent-runs) and [ADR-0011](../../docs/decisions/0011-sandbox-egress.md).
