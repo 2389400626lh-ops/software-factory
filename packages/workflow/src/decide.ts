@@ -2014,11 +2014,19 @@ function decideApproval(
   // agent (the factory's own forge account, under any kind) is always excluded.
   if (!withdrawing && excludedReviewer(m, approval, actor))
     refuse("separation_of_duties", "Separation of duties: you can't decide this approval.");
+  // While a quorum is still open, a reviewer can replace their GitHub vote on the same
+  // head. Keep both events in the audit log and evaluate their new request against the
+  // other votes. A repeated approval must still go through the normal duplicate guard.
+  const prior = collect
+    ? approval.decisions.filter(
+        (d) => d.channel !== "github_review" || !sameAccount(d.actor, actor),
+      )
+    : approval.decisions;
   const state: ApprovalState = {
     approvalId: approval.approvalId,
     bindsTo: approval.bindsTo,
     opened: openedOf(approval, policy),
-    decisions: approval.decisions.map((d) => ({
+    decisions: prior.map((d) => ({
       actor: d.actor,
       decision: d.decision,
       channel: d.channel,

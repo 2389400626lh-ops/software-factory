@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { setup } from "../../../workflow/test/fixture.ts";
+import { reviewer, second, setup } from "../../../workflow/test/fixture.ts";
 import { createReviewBridge } from "../../src/up-reviews.ts";
 
 async function waitingReview() {
@@ -87,4 +87,55 @@ it("keeps a position through a later comment, and forwards changes requests firs
   });
   await bridge.poll();
   expect(decisions).toEqual(["request_changes", "approve"]);
+});
+
+it("delivers a later changes request from a reviewer whose GitHub vote was already counted", async () => {
+  const t = await setup({
+    approvers: [reviewer, second],
+    docs: [
+      {
+        file: ".factory/workflows/two.yaml",
+        data: {
+          apiVersion: "factory/v1beta1",
+          kind: "WorkflowTemplate",
+          metadata: { name: "two", version: 1 },
+          extends: "dev.issue-to-pr@1",
+          spec: { approvals: { review: { count: 2 } } },
+        },
+      },
+    ],
+  });
+  const id = await t.submit({ workflow: "two" });
+  await t.drain();
+  const head = (await t.view(id)).artifacts.change?.git?.commit;
+  const first = {
+    id: 1,
+    commit_id: head,
+    user: { login: reviewer.id, type: "User" },
+    state: "APPROVED",
+    body: "Looks good.",
+  };
+  const reviews = [first];
+  const bridge = createReviewBridge({
+    runs: t.engine,
+    coordinator: t.coordinator,
+    onWarning: (msg) => {
+      throw Error(msg);
+    },
+    get: async (path) => Response.json(path.includes("/comments?") ? [] : reviews),
+  });
+  expect(await bridge.poll()).toBe(1);
+  expect((await t.view(id)).status).toBe("awaiting_approval");
+  reviews.push({
+    ...first,
+    id: 2,
+    state: "CHANGES_REQUESTED",
+    body: "Please cover the null case.",
+  });
+  expect(await bridge.poll()).toBe(1);
+  await t.drain();
+  expect(t.executor.requests.at(-1)?.feedback).toMatchObject({
+    cause: "changes_requested",
+    text: "Please cover the null case.",
+  });
 });
