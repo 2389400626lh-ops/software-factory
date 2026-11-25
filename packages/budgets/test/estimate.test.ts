@@ -134,7 +134,7 @@ describe("costEstimator", () => {
 
     it("matches task class inferred from work item labels", () => {
       const history = Array.from({ length: 5 }, (_, i) =>
-        makeEntry(i + 1, { taskKind: "bugfix", usd: i + 1, wallClockMs: (i + 1) * 60_000 }),
+        makeEntry(i + 1, { taskKind: "bugfix", usd: i + 1, agentActiveMs: (i + 1) * 60_000 }),
       );
 
       const est = estimator.estimate({
@@ -185,11 +185,11 @@ describe("costEstimator", () => {
   describe("widening across task classes", () => {
     it("widens to all classes in the workflow when class has fewer than 5 runs", () => {
       const history: LedgerEntry[] = [
-        makeEntry(1, { taskKind: "docs", usd: 0.5, wallClockMs: 2 * 60_000 }),
-        makeEntry(2, { taskKind: "docs", usd: 0.7, wallClockMs: 3 * 60_000 }),
-        makeEntry(3, { taskKind: "bugfix", usd: 2.0, wallClockMs: 10 * 60_000 }),
-        makeEntry(4, { taskKind: "bugfix", usd: 3.0, wallClockMs: 12 * 60_000 }),
-        makeEntry(5, { taskKind: "feature", usd: 5.0, wallClockMs: 20 * 60_000 }),
+        makeEntry(1, { taskKind: "docs", usd: 0.5, agentActiveMs: 2 * 60_000 }),
+        makeEntry(2, { taskKind: "docs", usd: 0.7, agentActiveMs: 3 * 60_000 }),
+        makeEntry(3, { taskKind: "bugfix", usd: 2.0, agentActiveMs: 10 * 60_000 }),
+        makeEntry(4, { taskKind: "bugfix", usd: 3.0, agentActiveMs: 12 * 60_000 }),
+        makeEntry(5, { taskKind: "feature", usd: 5.0, agentActiveMs: 20 * 60_000 }),
       ];
 
       const est = estimator.estimate({
@@ -203,6 +203,30 @@ describe("costEstimator", () => {
       expect("class" in est.basis && est.basis.class).toBe(false);
       expect(est.usd).toEqual({ low: 0.5, expected: 2, high: 5 });
       expect(est.minutes).toEqual({ low: 2, expected: 10, high: 20 });
+    });
+
+    it("estimates minutes in the budget's unit: active time, never a wall clock full of waits", () => {
+      // BUD-02: five runs that recorded only their wall clock (hours of review in it), and none
+      // of their active time. The minutes come from the stages' assumptions, as with no history.
+      const history = [1, 2, 3, 4, 5].map((n) =>
+        makeEntry(n, { taskKind: "bugfix", usd: n, wallClockMs: n * 180 * 60_000 }),
+      );
+      const withHistory = estimator.estimate({
+        workflow: WORKFLOW,
+        stages: STANDARD_STAGES,
+        workItem: { class: "bugfix" },
+        history,
+      });
+      const assumed = estimator.estimate({
+        workflow: WORKFLOW,
+        stages: STANDARD_STAGES,
+        workItem: { class: "bugfix" },
+        history: [],
+      });
+      expect(withHistory.basis).toEqual({ kind: "history", runs: 5, class: "bugfix" });
+      expect(withHistory.usd).toEqual({ low: 1, expected: 3, high: 5 });
+      expect(withHistory.minutes).toEqual(assumed.minutes);
+      expect(withHistory.minutes.high).toBeLessThan(180);
     });
 
     it("widens directly when work item has no class or recognized labels", () => {
