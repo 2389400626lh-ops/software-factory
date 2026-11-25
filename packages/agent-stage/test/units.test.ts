@@ -205,6 +205,14 @@ describe("resume state", () => {
         "run/codex/projects/-old-repo/abc.jsonl",
         new TextEncoder().encode("claude"),
       );
+      const readState = one.files.read.bind(one.files);
+      let remaining = 64 * 1024 * 1024;
+      one.files.read = async (path, cap) => {
+        expect(cap).toBe(remaining + 1);
+        const content = await readState(path, cap);
+        remaining -= content.byteLength;
+        return content;
+      };
       const archived = await archiveState(
         one,
         "run/codex",
