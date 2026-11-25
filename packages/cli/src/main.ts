@@ -27,6 +27,12 @@ export function run(argv: readonly string[], io: Io): Outcome {
       return { code: 0, stdout: `${VERSION}\n`, stderr: "" };
     case "error":
       return { code: 2, stdout: "", stderr: `factory: ${parsed.message}\n\n${USAGE}` };
+    case "github-app":
+      return {
+        code: 2,
+        stdout: "",
+        stderr: "factory: github-app runs only from the factory binary\n",
+      };
     case "up":
       // Long-running and asynchronous: bin.ts starts it with up() from up.ts.
       return { code: 2, stdout: "", stderr: "factory: `up` runs only from the factory binary\n" };

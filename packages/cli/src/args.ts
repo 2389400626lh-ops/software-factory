@@ -1,7 +1,9 @@
+import { APP_USAGE } from "./github-app.ts";
 import { isRecordKind, KINDS, type Kind, RECORD_KINDS } from "./seams.ts";
 import { parseUpArgs, UP_USAGE, UP_USAGE_LINE, type UpArgs } from "./up-args.ts";
 
 export type Parsed =
+  | { command: "github-app"; argv: string[] }
   | { command: "validate"; dir: string | undefined; json: boolean; kind: Kind | undefined }
   | { command: "up"; args: UpArgs }
   | { command: "help" }
@@ -19,6 +21,8 @@ export function parseArgs(argv: readonly string[]): Parsed {
     return { command: "version" };
   }
   const command = args.shift();
+  if (command === "github-app")
+    return args.includes("--help") ? { command: "help" } : { command, argv: args };
   if (command === "up") {
     const up = parseUpArgs(args);
     if (up === "help") return { command: "help" };
@@ -56,6 +60,7 @@ Usage:
   factory validate [dir] [--json]
   factory validate <file.yaml> [--kind <Kind>] [--json]
   ${UP_USAGE_LINE}
+  ${APP_USAGE}
 
 validate  Check .factory/ offline: schemas, references, extends chains and CEL expressions.
           dir is a project directory or a .factory directory; without it, the nearest

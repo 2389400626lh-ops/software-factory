@@ -3,6 +3,7 @@ import { serveBun } from "@agentrail/server/serve-bun";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
 import { parseArgs } from "./args.ts";
+import { githubApp } from "./github-app.ts";
 import { run } from "./main.ts";
 import { checkoutWebDir, up } from "./up.ts";
 
@@ -37,6 +38,8 @@ if (parsed.command === "up") {
     stop,
     defaultWebDir: checkoutWebDir(),
   });
+} else if (parsed.command === "github-app") {
+  process.exitCode = await githubApp(parsed.argv, { out: console.log, err: console.error });
 } else {
   const outcome = run(argv, { cwd: process.cwd() });
   if (outcome.stdout) process.stdout.write(outcome.stdout);
