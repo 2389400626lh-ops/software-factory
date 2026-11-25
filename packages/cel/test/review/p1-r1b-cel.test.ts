@@ -7,7 +7,7 @@
 import { expect, it } from "vitest";
 import { compile, evaluate, fromJsonSchema } from "../../src/index.ts";
 
-it.skip("CEL-01: the cost limit also counts `+` on dynamic operands", () => {
+it("CEL-01: the cost limit also counts `+` on dynamic operands", () => {
   const s = "x".repeat(200_000);
   const run = (expression: string, variables: Parameters<typeof compile>[1], bindings: object) => {
     const compiled = compile(expression, { ...variables, expect: "int" });
@@ -23,7 +23,7 @@ it.skip("CEL-01: the cost limit also counts `+` on dynamic operands", () => {
   ).toBe("cost_limit");
 });
 
-it.skip("CEL-02: a schema that refers to itself gives a declaration the engine accepts", () => {
+it("CEL-02: a schema that refers to itself gives a declaration the engine accepts", () => {
   // A tree node with four links to its own type.
   const id = "https://schemas.example/node.schema.json";
   const schema = {

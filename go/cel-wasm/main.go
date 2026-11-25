@@ -8,6 +8,7 @@ import (
 	_ "time/tzdata"
 
 	"agentrail.dev/cel-wasm/bridge"
+	"agentrail.dev/cel-wasm/budget"
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/common/ast"
 	"cel.dev/cel-go/common/types"
@@ -149,7 +150,8 @@ func compile(req request) reply {
 	if req.Op == "check" {
 		return reply{OutputType: output}
 	}
-	program, err := env.Program(checked, cel.CostLimit(maxCost))
+	// budget.Estimator charges calls on dyn operands like their typed overloads (CEL-01).
+	program, err := env.Program(checked, cel.CostLimit(maxCost), cel.CostTracking(budget.Estimator{}))
 	if err != nil {
 		return compilerError(err)
 	}
