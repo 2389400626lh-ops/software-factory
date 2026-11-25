@@ -1,5 +1,114 @@
 # @agentrail/workflow
 
-The workflow engine: compiles `.factory/` workflows and runs them on the durable core engine (Milestone 1b, P1-18).
+The workflow engine of Milestone 1b (P1-18): it compiles `.factory/` workflows, decides what happens next in a run, and records it as catalog events (`schemas/v1beta1/events.schema.json`) through the durable core engine (`@agentrail/core`). It never does the work itself: agent stages, gate passes, approvals, effects and budgets go through the interfaces in [src/contract.ts](src/contract.ts), each implemented by its own task. The task board is [docs/phase-1/plan.md](../../docs/phase-1/plan.md).
 
-The task board is [docs/phase-1/plan.md](../../docs/phase-1/plan.md). The interfaces it implements or uses are in [packages/workflow/src/contract.ts](../workflow/src/contract.ts).
+## Compile
+
+`compileFactory(documents, { loadAgent, effectors? })` turns a `.factory/` directory's parsed documents (`readFactoryDir(path)` reads them) into `CompiledWorkflow`s:
+
+- `extends:` is resolved with the shared merge in [src/overlay.ts](src/overlay.ts) (moved here from `packages/cli`, which imports it back): maps merge by key, `spec.stages` by stage `id`, a stage's list fields take `{ add, remove }`.
+- Each workflow is self-contained: its effective definition plus every gate (`spec.gates`, then `.factory/gates/`), approval policy (`spec.approvals`, then `.factory/approvals/`), agent (`loadAgent(stage.agent ?? stage.id)`; P1-19 writes the loader), task profile, runner and pool its stages use, and the factory's routing and defaults. An agent stage's inline `approval:` becomes an approval stage `<id>_approval` right after it.
+- `pin` is the `TemplatePin`: name, version and the digest of the canonical JSON of the effective definition. `configDigest` is the SHA-256 of the canonical JSON of everything a run reads (`RunConfig`); `run.created` records both. The coordinator stores those bytes in the `BlobStore`, so the blob's hash *is* the digest, and a run reloads its own configuration after a restart or a config change.
+- Errors are values that name the file and the JSON Pointer: schema errors, unknown gates, approvals, agents, runners, profiles, pools, artifacts and effectors, CEL that doesn't type-check, unresolved `extends:`, and stage kinds 1b doesn't run (`fanout`, `loop`, `spawn`, `wait`, `verify_live`).
+- The built-in templates are bases (and workflows) unless the repository defines the same name and version.
+
+## The built-in `dev.issue-to-pr@1`
+
+[templates/dev.issue-to-pr.yaml](templates/dev.issue-to-pr.yaml) is the source; `templates/dev.issue-to-pr.json` is generated from it (`bun packages/workflow/scripts/templates.ts`, `--check` in a test) and embedded as a JSON module, so a compiled binary needs no YAML parser or file read.
+
+`triage` (agent, `factory/triage`) → `plan` (agent, `text/spec`, when risk isn't low) → `plan_review` (approval bound to `spec`, the requester approves) → `implement` (agent, `git/change`, the 1a gates, failures fed back at most twice) → `open_pr` (`github.open_pull_request`, draft) → `review` (approval bound to `change`; `review_high` with two approvers for high risk) → `merge` (`github.merge_pull_request`).
+
+## Risk
+
+`risk.classify` rules are CEL over the run (`cel.ts` builds the same declarations as the CLI's scopes: `work` from the WorkItem schema, `change`, `risk`, `run`, `params`, and each artifact that declares a `schema`). Every rule is evaluated and the highest matching tier wins; a rule that fails to evaluate counts as matching (classification fails closed).
+
+- After triage: the rules see the work item and the triage result; the triage agent's own tier is a floor (it can only raise). `work_item.classified` and `run.risk_classified` are recorded.
+- After a stage submits a `git/change`: the rules see the change's paths and size (`describeChange`), with the earlier tier as a floor; `run.risk_classified` carries `previousTier`.
+- A tier that rises adds what the higher tier needs before the run goes on: stages skipped earlier whose `when` now holds run first (the template's `plan` and `plan_review`), and templates evaluated later (the review policy) see the new tier.
+
+`rule` is the index of the rule that set the tier, or `default` (also when the triage floor set it: the catalog has no value for that).
+
+## The run domain
+
+One stream per run, `run:<runId>`. Ids are derived, so retries land on the same records:
+
+| Id | Value |
+|---|---|
+| work item, run | `w_`/`r_` + 32 hex of SHA-256 of the dedupe key (`work_item:<key>`, `run:<key>`) |
+| gate pass | `<run>:<stage>:<attempt>:pass<n>` |
+| approval | `<run>:<stage>:<attempt>:approval` |
+| effect (idempotency key) | `<run>:<stage>:<attempt>:<effector>`; a revert is `<run>:revert:1:github.revert` |
+| lease | `<run>:<stage>:<attempt>:lease<epoch>` |
+| timer | `<run>:t<n>` for waits, `<approval>:<purpose>:<n>`, `<effect key>:retry:<n>` |
+
+**State.** [src/state.ts](src/state.ts) folds a run's catalog events into one row (`RunView`) and nothing else, so `replay` rebuilds it exactly. **Decisions.** [src/decide.ts](src/decide.ts) is pure: `(command, run, now) → facts | refusal`, deciding *through* the fold (each fact is folded into a working copy before the next is chosen). **Domain.** [src/domain.ts](src/domain.ts) wires it into core: `timer.set`/`timer.canceled` enqueue and cancel core timers; `effect.requested` enqueues an outbox row; an effect's result and a fired timer come back as commands decided in the transaction that records them.
+
+Commands: `submit` (intake), `lease_granted`/`lease_released`/`agent_outcome` (scheduler; the outcome only through the fenced worker path), `gate_events` and `gate_pass_finished` (the gate pass runner), `open_approval`, `effect_started`/`effect_result`, `timer_fired`, and `action` (every `RunActionRequest` kind).
+
+Events written: `work_item.created`, `work_item.classified`, `run.created`, `run.status_changed`, `run.risk_classified`, `run.input_requested`/`received`, `stage.started`/`skipped`/`submitted`/`completed`/`retry_scheduled`, `artifact.recorded`, `gate.waived`, `gate.inconclusive_resolved` (and the runner's `gate.*`), `approval.requested`/`decided`/`auto_approved`/`satisfied`/`invalidated`/`reminder_sent`/`escalated`/`expired`, `effect.requested`/`started`/`succeeded`/`failed`, `lease.granted`/`released`/`expired`, `timer.set`/`fired`/`canceled`, `intake.event_received`. Every one validates against the catalog (the domain's `accepts`), and they fold into the server's read models as 1a's do (`test/flow.test.ts`).
+
+Choices the catalog left open:
+
+- The work item's `work_item.created` is in the run's stream, in the same transaction as `run.created`, so dedupe and creation are atomic and the run's decisions see the work item.
+- A question ends the attempt (`stage.completed` succeeded); the answer starts the next attempt with `answer` and `resume`.
+- An agent stage's `stage.completed` is recorded when it submits (its usage is known then); the gate pass's outcome follows, then a retry or the next stage.
+- A harness session to resume is stored in the blob store and recorded as an `artifact.recorded` of type `harness/resume` named `session` (the catalog has no resume field). It isn't one of the run's named artifacts.
+- Guidance text rides in the `run.status_changed` detail (reason `guide`); a change request's comment is the approval decision's `comment`.
+- Effect outcomes for effector-kind effects carry the effector's actor, as the catalog requires; outbox effects the system's.
+
+### Guards
+
+Ported from `packages/runs` (Phase 0's machine) onto catalog events, with the tests that apply (`test/guards.test.ts`, `test/flow.test.ts`):
+
+- Separation of duties: the requester, the initiator, the agent and the last pusher never approve a change bound to them (the workflow's own `exclude` list is a floor, whatever the approval implementation returns), waive a gate or settle an inconclusive one. Waivers and resolutions need an override actor (default: the owner).
+- Bindings: a decision names the hashes the person saw; a waiver or resolution the artifact hash. Anything stale is refused (`stale_binding`). A new artifact version invalidates open and satisfied approvals bound to the old one (`approval.invalidated`).
+- Gate failures go back to `on_gate_fail.feedback_to` at most `max_gate_retries` times (default 2) with the structured feedback; the same fingerprint twice in a row blocks at once (`gate_failed`, owned by the requester). Guidance reopens the stage without replenishing the automatic retries.
+- A gate `error` blocks as `gate_error` (owned by the workflow maintainer, the owner in solo mode); `retry` re-runs the pass without an agent retry. A verifier that doesn't start counts as an error.
+- Only `soft_mandatory` gates can be waived, with a reason of at least 10 characters. After a waiver the run goes on, or a new pass runs the gates the stopped pass never reached.
+- An effector that requires approval runs only with a satisfied approval bound to the current hash of the artifact it applies; only the effector presenting that approval starts it (`approved → applying`). `applying` can't be canceled, and a final run changes only by recording effects (a revert).
+- Every waiting status names an owner and a deadline, and a timer ends it (`expired`) unless the wait ends first (the timer is canceled, so it never fires).
+- Budgets: a stage doesn't start once the run reached a limit (`budget_exceeded`, owned by the requester), and an attempt that stops at its budget blocks the same way; `retry` resumes once the budget allows.
+
+Not ported, because 1b has no such stages or they moved elsewhere: fanout, loops, live verification and rollback, take-over, pause/resume, gate tier ordering (the 1a gate engine orders tiers) and the v1 replay compatibility.
+
+## The scheduler
+
+`createScheduler(...)` runs everything in one process. Each `tick()`: fire due timers; dispatch outbox effects (`effect_started` under the effector's actor, then `Effector.apply`, the result decided as it is recorded; retryable failures retry with a backoff, three tries in all); then walk the active runs. An agent attempt without a worker gets core's worker lease on the run stream and runs through the `AgentStageExecutor` with `hooks.heartbeat` renewing the lease; the outcome is reported with the fence. An attempt whose lease expired (a crashed worker) is claimed again and re-run, with the last exported resume bundle (`lease.expired`, `lease.granted`); a report from the old worker fails the fence. Gate passes run through the `GatePassRunner`; approval stages open with `resolverInputs` (and the change's paths). Work for an attempt or a pass the run moved past is aborted. `run(signal)` loops until the signal aborts, then stops every attempt and hands its lease back (`lease.released`, `handed_over`) so the next start runs it at once.
+
+## The coordinator
+
+`createCoordinator(...)` implements `Coordinator`: `submitWorkItem` (the request's workflow, else the intake mapping for the source type, else `dev.issue-to-pr`; params checked against the workflow's; dedupe by key; a retried delivery is the same command), `recordIntake`, `act` (refusals come back as errors whose `code` is an `ActionRefusal`; a retried key lands once) and `estimate` (the workflow's stages and the ledger history to the `CostEstimator`).
+
+## simulate and replay
+
+`simulate(workflow, workItem, scenario)` runs the real engine, scheduler and coordinator over an in-memory store with a fake clock and scripted stand-ins ([src/scripted.ts](src/scripted.ts)): what triage says, how each gate pass ends, each reviewer's decision, each effect. It returns the stage path, the events and whether the log replays. `replayStore(engine)` refolds the store's whole history and compares it with the stored projections; `foldLog(events)` folds an exported log with no store.
+
+## Wiring it up (Wave 7)
+
+```ts
+const engine = workflowEngine({ store, node, blobs, approvals, budget, effectors, identity: { owner, agent }, describeChange });
+const scheduler = createScheduler({ engine, executor, gates, effectors, resolveRepo, resolverInputs, workerId });
+const coordinator = createCoordinator({ engine, factory, estimator, history, scheduler });
+scheduler.run(signal);
+```
+
+- The `GatePassRunner` records its `gate.*` events through `engine.recordGateEvents(runId, facts)` (each fact `{ key, type, payload }`), so the engine sees each gate's result, enforcement and fingerprint. Without it the engine still works from the pass outcome, with coarser fingerprints. The runner should honour `gate.waived` and `gate.inconclusive_resolved` from the run's log, as 1a's pipeline does.
+- The blob store holds pinned configurations (by `configDigest`), resume bundles, gate feedback text and the triage JSON (the executor stores content artifacts before it returns).
+- `simple.ts` has stand-ins for the approval and budget policies, and `memoryStore()` an in-memory `EventStore`; production passes P1-22's and P1-24's.
+
+## Known limits
+
+- Lease renewals aren't recorded (`lease.renewed` would be one event per heartbeat), and a run whose worker died stays `running` until a scheduler reclaims it; no `stalled` status yet.
+- Pools' `max_concurrent_runs` isn't enforced; the scheduler has one `maxConcurrent`.
+- Decisions arrive through `act` with the `web` channel; GitHub reviews need a channel on the action (see the report).
+- A `rerun_gate` list lives in the scheduler's memory until the pass runs.
+- A revert's retry timer on a run that already ended needs no configuration, so it works after a restart; a final run's other timers are canceled when it ends.
+
+## Verification
+
+```sh
+source ~/.nvm/nvm.sh && nvm use
+bun run test packages/workflow packages/core packages/cli
+bun test packages/workflow packages/core packages/cli
+bun packages/workflow/scripts/templates.ts --check
+```

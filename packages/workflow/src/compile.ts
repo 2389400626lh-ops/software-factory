@@ -310,7 +310,7 @@ async function compileOne(
   // Stage ids are unique (expanded approval stages included).
   const seen = new Set<string>();
   stages.forEach((s, i) => {
-    if (s.kind === "fanout" || s.kind === "loop" || s.kind === "spawn" || s.kind === "wait")
+    if (["fanout", "loop", "spawn", "wait", "verify_live"].includes(s.kind))
       ctx.err(
         at(i, "kind"),
         "unsupported-stage",
