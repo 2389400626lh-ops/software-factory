@@ -89,7 +89,8 @@ source ~/.nvm/nvm.sh && nvm use
 bun run check
 CI=true bun run test packages/verifier/test/docker.test.ts
 CI=true bun test packages/verifier/test/docker.test.ts
-docker ps -a --filter 'name=sf-p1-15-' --filter 'name=sf-p1-02-' --format '{{.Names}}'
+docker ps -a --filter 'name=sf-p1-15-' --format '{{.Names}}'   # the Docker test's prefix
+docker ps -a --filter 'name=agentrail-verifier' --format '{{.Names}}'   # the product default (`namePrefix`)
 ```
 
 The Docker test builds a fixture image and runs Vitest, pytest, command, and

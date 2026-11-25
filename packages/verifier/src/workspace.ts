@@ -33,6 +33,11 @@ export type VerifierOptions = {
   outputLimitBytes?: number;
   /** Optional host file containing an executable that matches a pinned checksum. Required for local scanning. */
   gitleaksPath?: string;
+  /**
+   * Prefix for the containers and temporary directories the verifier creates. Default
+   * "agentrail-verifier". Tests pass their task prefix (AGENTS.md: `sf-p<phase>-<task>-*`).
+   */
+  namePrefix?: string;
 };
 
 /** Additional file operations used by the built-in gates and their in-process fakes. */
@@ -186,7 +191,7 @@ export function createVerifierProvider(options: VerifierOptions): VerifierProvid
       ? createLocalProvider()
       : createDockerProvider({
           image: DEFAULT_VERIFIER_IMAGE,
-          containerNamePrefix: "sf-p1-15-verifier",
+          containerNamePrefix: options.namePrefix ?? "agentrail-verifier",
         }));
   const limit = options.outputLimitBytes ?? 64 * 1024;
   if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid verifier output limit");
@@ -290,7 +295,12 @@ export function createVerifierProvider(options: VerifierOptions): VerifierProvid
         async installScanner() {
           if (!config.scanOnly)
             throw new VerifierError("Scanner tooling requires a dedicated workspace");
-          const binary = await scannerBinary(kind, signal, options.gitleaksPath);
+          const binary = await scannerBinary(
+            kind,
+            signal,
+            options.gitleaksPath,
+            options.namePrefix ?? "agentrail-verifier",
+          );
           const box = await forRev("head");
           await box.files.write("checkout/control/gitleaks", binary);
         },

@@ -109,6 +109,7 @@ runSuite(
       const signal = new AbortController().signal;
       const provider = createVerifierProvider({
         evidence,
+        namePrefix: "sf-p1-15-verifier",
         outputLimitBytes: 8,
         resolveRunner: (runner) => ({
           environment: { image },

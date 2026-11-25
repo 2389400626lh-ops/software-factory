@@ -15,12 +15,17 @@ const executableDigests = new Set([
 
 const exec = promisify(execFile);
 
-export async function scannerBinary(kind: "docker" | "local", signal: AbortSignal, path?: string) {
+export async function scannerBinary(
+  kind: "docker" | "local",
+  signal: AbortSignal,
+  path?: string,
+  namePrefix = "agentrail-verifier",
+) {
   let binary: Buffer;
   if (path) {
     binary = await readFile(path, { signal });
   } else if (kind === "docker") {
-    const name = `sf-p1-15-gitleaks-${randomUUID()}`;
+    const name = `${namePrefix}-gitleaks-${randomUUID()}`;
     const env = { PATH: process.env.PATH, HOME: process.env.HOME };
     try {
       const { stdout } = await exec(

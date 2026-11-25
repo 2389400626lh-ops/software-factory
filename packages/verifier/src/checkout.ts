@@ -40,7 +40,7 @@ export async function stageCheckouts(change: Change, signal: AbortSignal, auth?:
   if (change.base.sha.length !== change.head.sha.length) {
     throw new VerifierError("Base and head must use the same Git object format");
   }
-  const root = await mkdtemp(join(tmpdir(), "sf-p1-02-checkouts-"));
+  const root = await mkdtemp(join(tmpdir(), "agentrail-verifier-checkouts-"));
   const dispose = () => rm(root, { recursive: true, force: true });
   const env = {
     PATH: process.env.PATH,
