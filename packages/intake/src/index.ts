@@ -47,6 +47,12 @@ export interface PollOptions extends Connection {
    * the poller appends `change.resolved` alone and the run keeps its status.
    */
   resolveRun?: (runId: string, payload: Record<string, unknown>) => Promise<void>;
+  /**
+   * The verifier publishes a "Factory gates" check run. When set, a verification that returns
+   * no check run (a forge outage while publishing) counts as a failed attempt: it is retried
+   * with backoff, up to the per-head limit, and the next attempt finishes the owed check run.
+   */
+  expectCheckRuns?: boolean;
   concurrency?: number;
   now?: () => number;
   onError: (message: string) => void;
@@ -117,6 +123,8 @@ export function createPoller(options: PollOptions) {
           pr.verifiedSha = head.sha;
           pr.runId = result.value.runId;
           pr.artifact = { sha: result.value.headSha, hash: result.value.artifactHash };
+          if (options.expectCheckRuns && result.value.checkRunId === undefined)
+            throw Error("verified, but the Factory gates check run was not published; retrying");
         }
         if (head === pr.head) {
           delete pr.lastError;

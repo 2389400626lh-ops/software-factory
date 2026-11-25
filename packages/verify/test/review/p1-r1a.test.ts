@@ -167,6 +167,9 @@ it("VER-05: an open PR with a new head can be verified after a recorded close", 
       observedVia: "poll",
     }),
   ).toMatchObject({ value: { to: "rejected" } });
+  // GitHub records the close and the reopen on the PR's timeline, which the pipeline reads to
+  // find the new open period (the fake implements the timeline since P1-F3).
+  pr.timeline = [{ event: "closed" }, { event: "reopened" }];
   pr.head = { ...pr.head, sha: "d".repeat(40) };
   expect(await run()).toMatchObject({
     ok: true,
@@ -207,7 +210,7 @@ it("VER-07: overlapping requests get distinct attempts, a coalesced result, or a
   expect(seed.checks?.length).toBe(new Set(verified).size);
 });
 
-it.skip("LED-02: a merge at a different SHA counts the unseen edit when only headSha is reported", async () => {
+it("LED-02: a merge at a different SHA counts the unseen edit when only headSha is reported", async () => {
   expect(await verifier()()).toMatchObject({ value: { outcome: "satisfied" } });
   const merge = await resolveRun(log, runId, {
     resolution: "merged",

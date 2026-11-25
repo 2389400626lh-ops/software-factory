@@ -138,6 +138,9 @@ export async function prepareVerify(
     cursorPath: join(stateDir, `intake-${encodeURIComponent(connection.host)}.json`),
     verify,
     source,
+    // A verified head without a published check run is retried (P1-F1/VER-01: the next
+    // attempt finishes the owed check run).
+    expectCheckRuns: true,
     // A merge or close ends the run (merged → succeeded, closed → rejected), recorded once.
     resolveRun: async (runId, payload) => {
       const result = await resolveRun(sourceVerifyLog(source), runId, payload as RunResolution);

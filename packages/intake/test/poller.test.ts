@@ -279,3 +279,45 @@ it("stops automatic retries after three failures across restarts, until the vers
     await p.close();
   }
 });
+
+it("retries a head whose check run wasn't published, then stops once it is", async () => {
+  fake.pulls.push(pull(1));
+  const runId = await verifyRunIdFor("github.com", repo, 1);
+  const published: (number | undefined)[] = [undefined, 42];
+  const p = createPoller({
+    ...fake.connection,
+    repos: [repo],
+    cursorPath: join(dir, "cursor.json"),
+    now: () => now,
+    source: { hasRun: async () => false, append: async () => [] },
+    expectCheckRuns: true,
+    verify: async (target) => {
+      calls.push(`${target.number}/${target.headSha?.[0]}`);
+      const checkRunId = published.shift();
+      return {
+        ok: true,
+        value: {
+          status: "verified",
+          runId,
+          workItemId: "w_1",
+          passId: `${runId}.p1`,
+          artifactHash: `sha256:${"a".repeat(64)}`,
+          headSha: target.headSha ?? sha("a"),
+          outcome: "satisfied",
+          workflow: "verify.pull-request",
+          ...(checkRunId === undefined ? {} : { checkRunId }),
+        },
+      };
+    },
+    onError: () => {},
+  });
+  await cycle(p);
+  expect(calls).toEqual(["1/a"]);
+  now += 60_000; // past the retry backoff
+  await cycle(p);
+  expect(calls).toEqual(["1/a", "1/a"]);
+  now += 60_000;
+  await cycle(p);
+  expect(calls).toEqual(["1/a", "1/a"]);
+  await p.close();
+});
