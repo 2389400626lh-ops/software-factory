@@ -6,6 +6,7 @@ export type {
   WaitOptions,
 } from "./client.ts";
 export { callerAddress, createNetClient, isStatus, isWhoIs } from "./client.ts";
+export { createGitProxyClient } from "./git-proxy.ts";
 export type {
   ApiErrorCode,
   BackendState,

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createNetClient } from "../src/index.ts";
+import { createGitProxyClient, createNetClient } from "../src/index.ts";
 
 // Runs the real factory-net binary with an unreachable control server (no
 // Docker, no tailnet), so it exercises the socket API while the node waits
@@ -97,6 +97,25 @@ if (!built) {
     const r = await c.expose({ port: 80, target: "http://example.com" });
     expect(!r.ok && r.error).toMatchObject({ code: "bad_request", status: 400 });
     expect(await c.listExposed()).toEqual({ ok: true, value: [] });
+  });
+
+  it("serves Git sessions on the node socket before joining the tailnet", async () => {
+    await client();
+    const git = createGitProxyClient({ socketPath: join(dir, "state", "factory-net.sock") });
+    const expiresAt = Date.now() + 60_000;
+    const opened = await git.open({
+      runId: "test-run",
+      stage: { id: "triage", attempt: 1 },
+      repo: "owner/project",
+      upstream: "https://example.invalid/owner/project.git",
+      pushRefs: [],
+      reach: "loopback",
+      expiresAt,
+      credential: async () => ({ ok: true, value: { token: "test-token-node", expiresAt } }),
+    });
+    if (!opened.ok) throw new Error(opened.error.message);
+    expect(await git.pushes(opened.value.id)).toEqual({ ok: true, value: [] });
+    await git.close(opened.value.id);
   });
 
   it("removes its socket on SIGTERM", async () => {

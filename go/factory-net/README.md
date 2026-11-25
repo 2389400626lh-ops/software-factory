@@ -77,7 +77,7 @@ Responses relayed through `/proxy` have `Factory-Net-*` headers removed, so only
 | `GET /git/sessions/{id}/pushes` | The session's ref updates and outcomes in completion order. |
 | `DELETE /git/sessions/{id}` | Cancel in-flight upstream requests, revoke the grant and release its audit records. Repeating the request succeeds. |
 
-Pass `createGitProxyClient({socketPath})` to the workflow. The client obtains and refreshes credentials outside the sandbox. Read the push records before closing. An expired session's records are available for one hour or until deletion. Sessions and records live in memory. Restarting the proxy revokes all grants. Reopening the same live attempt with the same scope and expiry returns its existing remote.
+Pass `createGitProxyClient({socketPath})` to the workflow. The client obtains and refreshes credentials outside the sandbox. Read the push records before closing. The client retries a failed revocation until the socket confirms deletion or the locally known session lifetime ends. An expired session's records are available for one hour or until deletion. Sessions and records live in memory. Restarting the proxy revokes all grants. Reopening the same live attempt with the same scope and expiry returns its existing remote.
 
 The owner-only socket supplies the trusted upstream origin and repository. The proxy requires HTTPS except for a numeric loopback test origin. The upstream path must match the repository slug. The returned capability URL is the sandbox's Git remote. Treat the entire URL as a secret, including in Git diagnostics and command transcripts.
 
