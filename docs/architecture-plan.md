@@ -1658,7 +1658,7 @@ The durations assume about three engineers through Phase 2 and four to five afte
 
 **Milestone 1c, the Mac app** (Revision 4; runs alongside 1b)
 
-- A native macOS shell around the same web UI, chosen by a spike (ADR-0010): Electrobun (Bun main process, the system WebKit, small) or Electron (proven, bundles Chromium). Tauri is out because it means writing Rust; a Swift shell is the fallback if neither meets the bar.
+- A native macOS shell around the same web UI. **ADR-0010 chose Electrobun 2.0.7** (Bun main process, the system WebKit; 92 MB installed against Electron's 252 MB), with conditions: notification clicks through a small FFI delegate until Electrobun reports them, launch at login through SMAppService, signing and notarization tested with the owner's Developer ID, every screen checked in WebKit, and the shipped binaries' licenses confirmed. Electron is the fallback, then Swift. The engine runs as a supervised `factory up` sidecar.
 - Menu-bar icon with the "Needs you" count; native notifications for approvals, questions and blocked runs; a window hosting the web UI; deep links to a run.
 - Runs and supervises `factory up` (start at login, restart on crash, logs); GitHub App credentials in the Keychain.
 - Signed with a Developer ID, notarized, auto-updating; a DMG download.
