@@ -10,6 +10,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { Kbd } from "@/components/ui/kbd";
 import { TextArea } from "@/components/ui/text-area";
 import { toast } from "@/components/ui/toaster";
+import { NOT_AVAILABLE } from "@/data/client";
 import { useDiffViewed, useFactory, useMe, usePeople } from "@/data/react";
 import { plural } from "@/lib/format";
 import {
@@ -17,6 +18,7 @@ import {
   checkApproval,
   currentEvidence,
   describeFriction,
+  explainBinding,
   frictionFor,
   hardBlockers,
   latestDecisions,
@@ -58,7 +60,10 @@ export function DecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: RunTab)
     : check.blockers.filter((b) => b.code !== "reason_required");
   const hard = hardBlockers(check);
   const diffMissing = blockersBeforeReason.some((b) => b.code === "diff_not_opened");
-  const canStart = hard.length === 0 && !diffMissing;
+  // API v0 has no decisions yet: the buttons stay visible but disabled, with the reason
+  const canDecide = client.capabilities.decide;
+  const canStart = canDecide && hard.length === 0 && !diffMissing;
+  const canSendBack = canDecide && (run.policy?.eligible.includes(me.id) ?? false);
   const waiting = run.state === "awaiting_approval";
   const myLatest = latestDecisions(run.approvals).find((a) => a.approverId === me.id);
   const myStale =
@@ -120,8 +125,11 @@ export function DecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: RunTab)
       if (k === "a" && waiting) {
         e.preventDefault();
         if (canStart) startApprove();
-        else toast.info("Can't approve yet", { description: blockersBeforeReason[0]?.message });
-      } else if (k === "r" && waiting && run.policy?.eligible.includes(me.id)) {
+        else
+          toast.info("Can't approve yet", {
+            description: canDecide ? blockersBeforeReason[0]?.message : NOT_AVAILABLE,
+          });
+      } else if (k === "r" && waiting && canSendBack) {
         e.preventDefault();
         setModal("request_changes");
       } else if (k === "d" && run.files.length > 0) {
@@ -131,7 +139,7 @@ export function DecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: RunTab)
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [canStart, waiting, run, me.id, friction, artifact]);
+  }, [canStart, canDecide, canSendBack, waiting, run, me.id, friction, artifact]);
 
   const evidence = artifact ? currentEvidence(run.evidence, artifact.hash) : [];
   const added = run.files.reduce((s, f) => s + f.added, 0);
@@ -186,7 +194,12 @@ export function DecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: RunTab)
           )}
 
           {run.interdiff &&
-            (myStale || run.approvals.some((a) => a.artifactHash === run.interdiff?.fromHash)) && (
+            artifact &&
+            (myStale ||
+              run.approvals.some(
+                (a) =>
+                  a.artifactHash === run.interdiff?.fromHash && bindingOf(a, artifact) === "stale",
+              )) && (
               <Section title={myStale ? "Changed since you approved" : "Changed since an approval"}>
                 <div className="sf-interdiff">
                   <p>
@@ -306,17 +319,14 @@ export function DecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: RunTab)
                         {people.get(a.approverId)?.name ?? a.approverId} {DECIDED[a.decision]}{" "}
                         <code>{short(a.artifactHash)}</code>
                       </span>
-                      {b === "stale" && (
-                        <span className="sf-s" data-s="stale">
+                      {b === "stale" && artifact && (
+                        <span className="sf-s" data-s="stale" title={explainBinding(a, artifact)}>
                           {" "}
-                          stale
+                          {explainBinding(a, artifact)}
                         </span>
                       )}
-                      {b === "carried_over" && (
-                        <span className="sf-muted">
-                          {" "}
-                          carried over (clean rebase, same patch-id)
-                        </span>
+                      {b === "carried_over" && artifact && (
+                        <span className="sf-muted"> {explainBinding(a, artifact)}</span>
                       )}
                     </li>
                   );
@@ -336,7 +346,7 @@ export function DecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: RunTab)
           <Button
             variant="secondary"
             onClick={() => setModal("request_changes")}
-            disabled={!run.policy?.eligible.includes(me.id)}
+            disabled={!canSendBack}
           >
             Request changes <Kbd>R</Kbd>
           </Button>
@@ -345,15 +355,15 @@ export function DecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: RunTab)
               View diff <Kbd>D</Kbd>
             </Button>
           )}
-          <Button
-            variant="ghost"
-            onClick={() => setModal("reject")}
-            disabled={!run.policy?.eligible.includes(me.id)}
-          >
+          <Button variant="ghost" onClick={() => setModal("reject")} disabled={!canSendBack}>
             Reject
           </Button>
           <div className="sf-acts__why" aria-live="polite">
-            {hard[0]?.code === "already_approved" && q && !q.complete ? (
+            {!canDecide ? (
+              <span className="sf-s" data-s="neutral">
+                {NOT_AVAILABLE}
+              </span>
+            ) : hard[0]?.code === "already_approved" && q && !q.complete ? (
               <span className="sf-s" data-s="pass">
                 You approved this version · waiting for {q.need - q.have} more of{" "}
                 {run.policy?.groupLabel}
@@ -393,7 +403,7 @@ export function DecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: RunTab)
               <DiffView key={f.path} path={f.path} diff={f.diff} />
             ) : (
               <p key={f.path} className="sf-muted">
-                <code>{f.path}</code>: +{f.added} −{f.removed} (no excerpt in fixtures)
+                <code>{f.path}</code>: +{f.added} −{f.removed} (no diff body; see the Artifact tab)
               </p>
             ),
           )}

@@ -11,10 +11,13 @@ import {
 } from "./approval.ts";
 import type { InboxItem, InboxSection, Principal, RunDetail } from "./types.ts";
 
+/** §5.10's saved queries, in order. "Returned to you" rows land in Approvals. */
 export const SECTIONS: { id: InboxSection; label: string }[] = [
   { id: "approvals", label: "Approvals for you" },
   { id: "stale", label: "Changed since you approved" },
   { id: "questions", label: "Questions" },
+  { id: "overrides", label: "Override requests" },
+  { id: "inconclusive", label: "Inconclusive" },
   { id: "blocked", label: "Blocked" },
 ];
 
@@ -120,12 +123,13 @@ export type InboxGroup = { section: InboxSection; items: InboxItem[] };
 
 /** Sections in their fixed order, empty ones left out; high risk first, then oldest first. */
 export function groupInbox(items: readonly InboxItem[]): InboxGroup[] {
-  const rank = { high: 0, medium: 1, low: 2 } as const;
+  // Unclassified sorts with high: it gets high's friction too
+  const rank = (r: InboxItem["risk"]) => (r === undefined ? 0 : { high: 0, medium: 1, low: 2 }[r]);
   return SECTIONS.map(({ id }) => ({
     section: id,
     items: items
       .filter((i) => i.section === id)
-      .sort((a, b) => rank[a.risk] - rank[b.risk] || a.since - b.since || a.id.localeCompare(b.id)),
+      .sort((a, b) => rank(a.risk) - rank(b.risk) || a.since - b.since || a.id.localeCompare(b.id)),
   })).filter((g) => g.items.length > 0);
 }
 

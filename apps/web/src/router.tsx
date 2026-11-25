@@ -1,4 +1,5 @@
 import { createRootRoute, createRoute, createRouter } from "@tanstack/react-router";
+import { gated } from "@/screens/Gated";
 import { InboxScreen } from "@/screens/InboxScreen";
 import { InsightsScreen } from "@/screens/InsightsScreen";
 import { ReviewQueueScreen } from "@/screens/ReviewQueueScreen";
@@ -42,12 +43,12 @@ const routeTree = rootRoute.addChildren([
   inboxRoute,
   runsRoute,
   runRoute,
-  page("/work-items", WorkItemsScreen),
-  page("/workflows", WorkflowsScreen),
-  page("/review", ReviewQueueScreen),
-  page("/insights", InsightsScreen),
-  page("/runners", RunnersScreen),
-  page("/connections", ConnectionsScreen),
+  page("/work-items", gated(WorkItemsScreen, "catalog", "Work items")),
+  page("/workflows", gated(WorkflowsScreen, "catalog", "Workflows")),
+  page("/review", gated(ReviewQueueScreen, "catalog", "Review queue")),
+  page("/insights", gated(InsightsScreen, "ledger", "Insights")),
+  page("/runners", gated(RunnersScreen, "catalog", "Runners")),
+  page("/connections", gated(ConnectionsScreen, "catalog", "Connections")),
 ]);
 
 export const router = createRouter({ routeTree, defaultPreload: false });

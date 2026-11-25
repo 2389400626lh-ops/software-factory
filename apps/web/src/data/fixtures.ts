@@ -13,9 +13,9 @@ import type {
   BlackboardNote,
   Candidate,
   Domain,
-  EvidenceCard,
   ExclusionRule,
   FileChange,
+  GateEvidence,
   Principal,
   RiskTier,
   RunDetail,
@@ -59,17 +59,17 @@ type Ctx = { rng: Rng; now: number };
 function card(
   hash: string,
   gate: string,
-  kind: EvidenceCard["kind"],
-  enforcement: EvidenceCard["enforcement"],
-  result: EvidenceCard["result"],
+  kind: GateEvidence["kind"],
+  enforcement: GateEvidence["enforcement"],
+  result: GateEvidence["result"],
   summary: string,
-  extra: Partial<EvidenceCard> = {},
-): EvidenceCard {
+  extra: Partial<GateEvidence> = {},
+): GateEvidence {
   return { gate, kind, enforcement, result, summary, artifactHash: hash, ...extra };
 }
 
 /** The dev.issue-to-pr gate set (§3), all passing, for a given artifact. */
-function devGates(hash: string, headSha: string, rng: Rng, f: FileChange[]): EvidenceCard[] {
+function devGates(hash: string, headSha: string, rng: Rng, f: FileChange[]): GateEvidence[] {
   const added = f.reduce((s, x) => s + x.added, 0);
   const removed = f.reduce((s, x) => s + x.removed, 0);
   const tests = rng.int(180, 640);
@@ -92,7 +92,7 @@ function devGates(hash: string, headSha: string, rng: Rng, f: FileChange[]): Evi
     card(
       hash,
       "fail_to_pass",
-      "builtin",
+      "builtin.fail_to_pass",
       "soft_mandatory",
       "pass",
       "1 new test fails on base, passes on head",
@@ -103,7 +103,7 @@ function devGates(hash: string, headSha: string, rng: Rng, f: FileChange[]): Evi
     card(
       hash,
       "diff_limits",
-      "builtin",
+      "builtin.diff_limits",
       "hard_mandatory",
       "pass",
       `+${added} −${removed} in ${f.length} file${f.length === 1 ? "" : "s"}`,
@@ -111,12 +111,12 @@ function devGates(hash: string, headSha: string, rng: Rng, f: FileChange[]): Evi
     card(
       hash,
       "protected_paths",
-      "builtin",
+      "builtin.protected_paths",
       "hard_mandatory",
       "pass",
       "no protected files touched",
     ),
-    card(hash, "secret_scan", "builtin", "hard_mandatory", "pass", "clean"),
+    card(hash, "secret_scan", "builtin.secret_scan", "hard_mandatory", "pass", "clean"),
     card(
       hash,
       "ai_review",
@@ -457,7 +457,14 @@ function invoiceExport(ctx: Ctx): RunDetail {
       return {
         ...e,
         summary: "advisory · reviewer from another vendor · 1 finding",
-        findings: ["Log when customer is null, so deleted-account exports can be traced"],
+        findings: [
+          {
+            severity: "low" as const,
+            message: "Log when customer is null, so deleted-account exports can be traced",
+            path: "billing/export.ts",
+            line: 41,
+          },
+        ],
       };
     return e;
   });
@@ -580,7 +587,7 @@ function rdsBump(ctx: Ctx): RunDetail {
       card(
         hash,
         "base_unchanged_since_plan",
-        "builtin",
+        "builtin.base_unchanged_since_plan",
         "soft_mandatory",
         "pass",
         "main unchanged since plan (e4a1b07)",
@@ -593,7 +600,7 @@ function rdsBump(ctx: Ctx): RunDetail {
         "fail",
         "+$412/month, above the $300 advisory line",
         {
-          findings: ["Monthly cost rises from $690 to $1,102"],
+          findings: [{ severity: "medium", message: "Monthly cost rises from $690 to $1,102" }],
         },
       ),
     ],
@@ -699,6 +706,7 @@ function webhookRetry(ctx: Ctx): RunDetail {
       pr: { number: 902, headSha: head },
       base: { ref: "main", sha: gitSha(rng, "77c1e9a") },
       version: 2,
+      rebase: { fromHash: oldHash, clean: false },
     },
     evidence: [
       ...devGates(oldHash, gitSha(rng, "a0b1c2d"), rng, files),
@@ -717,7 +725,6 @@ function webhookRetry(ctx: Ctx): RunDetail {
         approverId: "u_avery",
         decision: "approve",
         artifactHash: oldHash,
-        patchId: rng.hex(40),
         at: now - 5 * HOUR,
         channel: "web",
       },
@@ -752,11 +759,180 @@ function webhookRetry(ctx: Ctx): RunDetail {
         "agent",
         "implement",
         "New artifact version 2: +4 −1 in 1 file",
-        "patch-id changed, so the approval was struck out",
+        "the rebase needed conflict resolution, so the approval was struck out",
       ],
       [now - 100 * MIN, "gate", "verifier", "7 gates pass on version 2"],
     ]),
     sandbox: { runner: "default", pool: "laptop", lease: "released (paused)", heldBy: "none" },
+  });
+}
+
+/**
+ * A verify-only run (Milestone 1a): a PR opened by another coding agent, matched by its label.
+ * No agent stage and no approval: the factory runs its gates in a verifier sandbox and posts the
+ * evidence card as a check run.
+ */
+export const VERIFY_RUN_ID = "r_v913";
+
+function verifyOnlyPr(ctx: Ctx): RunDetail {
+  const { rng, now } = ctx;
+  const head = gitSha(rng, "4be81a0");
+  const baseSha = gitSha(rng, "c03f9d2");
+  const hash = sha(rng, "9d41", "77a0");
+  const files: FileChange[] = [
+    { path: "src/cache/lru.ts", added: 64, removed: 18, status: "modified" },
+    { path: "src/cache/lru.test.ts", added: 41, removed: 0, status: "added" },
+    { path: "docs/cache.md", added: 6, removed: 2, status: "modified" },
+  ];
+  const link = (kind: "log" | "junit" | "check_run" | "findings", label: string) => ({
+    hash: sha(rng),
+    kind,
+    label,
+  });
+  const run = base({
+    id: VERIFY_RUN_ID,
+    template: { name: "verify.pull_request", version: 1 },
+    domain: "software",
+    title: "PR #934 Evict LRU entries by byte size",
+    ref: "acme/api#934",
+    source: "github.pull_request_labeled",
+    state: "succeeded",
+    risk: "low",
+    requesterId: "a_factory",
+    stages: [{ id: "verify", kind: "gate", state: "done" }],
+    costUsd: 0.18,
+    agentMinutes: 0,
+    wallMinutes: 7,
+    ctx,
+  });
+  const reproduce = (cmd: string) => `factory gate run --pr 934 --gate ${cmd}`;
+  const evidence: GateEvidence[] = [
+    card(hash, "required_checks", "external_check", "hard_mandatory", "pass", "CI 4/4 green", {
+      durationMs: 2_000,
+      cached: true,
+      evidence: [link("check_run", "GitHub checks on 4be81a0")],
+    }),
+    card(
+      hash,
+      "diff_limits",
+      "builtin.diff_limits",
+      "hard_mandatory",
+      "pass",
+      "+111 −20 in 3 files",
+      {
+        durationMs: 300,
+        cached: true,
+      },
+    ),
+    card(
+      hash,
+      "protected_paths",
+      "builtin.protected_paths",
+      "hard_mandatory",
+      "pass",
+      "no protected files touched",
+      {
+        durationMs: 200,
+        cached: true,
+      },
+    ),
+    card(hash, "secret_scan", "builtin.secret_scan", "hard_mandatory", "pass", "clean", {
+      durationMs: 4_100,
+      reproduce: reproduce("secret_scan"),
+      evidence: [link("findings", "Scanner report")],
+    }),
+    card(hash, "tests", "command", "hard_mandatory", "pass", "538 passed · 1 flaky", {
+      durationMs: 148_000,
+      flaky: true,
+      detail:
+        "$ bun run test\n✓ 538 tests passed\n↻ cache > evicts under memory pressure: failed, then passed on rerun",
+      reproduce: "bun run test src/cache",
+      findings: [
+        {
+          severity: "info",
+          message: "Failed once, passed on the automatic rerun",
+          test: "cache > evicts under memory pressure",
+          path: "src/cache/lru.test.ts",
+        },
+      ],
+      evidence: [link("junit", "JUnit report"), link("log", "Test log")],
+    }),
+    card(
+      hash,
+      "fail_to_pass",
+      "builtin.fail_to_pass",
+      "soft_mandatory",
+      "pass",
+      "3 new tests fail on base, pass on head",
+      {
+        durationMs: 96_000,
+        reproduce: reproduce("fail_to_pass"),
+        evidence: [link("junit", "Base and head JUnit")],
+      },
+    ),
+    card(hash, "ai_review", "llm_judge", "advisory", "fail", "advisory · 2 findings", {
+      durationMs: 41_000,
+      judge: { model: "openai/gpt-6.2-sol", confidence: 0.71 },
+      findings: [
+        {
+          severity: "medium",
+          message: "Byte size ignores the key's own length, so the cap can be exceeded",
+          path: "src/cache/lru.ts",
+          line: 57,
+        },
+        { severity: "low", message: "docs/cache.md still says entries are counted, not sized" },
+      ],
+    }),
+  ];
+  // Verify-only runs aren't risk-classified: nobody approves them here
+  delete run.risk;
+  return finish({
+    ...run,
+    artifact: {
+      type: "git/pull_request",
+      hash,
+      patchId: rng.hex(40),
+      pr: { number: 934, headSha: head },
+      base: { ref: "main", sha: baseSha },
+      repo: "acme/api",
+      label: "PR #934",
+      version: 1,
+    },
+    verifyOnly: true,
+    evidence,
+    files,
+    diffStat: { files: 3, added: 111, removed: 20 },
+    verifier: { isolation: "container", pool: "laptop" },
+    evidenceHash: sha(rng, "e5c0"),
+    verifiedAt: now - 2 * MIN,
+    attachments: [link("check_run", "Evidence card on GitHub")],
+    timeline: tl(VERIFY_RUN_ID, [
+      [
+        now - 9 * MIN,
+        "system",
+        "intake",
+        "PR acme/api#934 labeled factory:verify (author: a coding agent)",
+      ],
+      [now - 9 * MIN, "system", "coordinator", "Verify-only run: no agent stage, no approval"],
+      [
+        now - 8 * MIN,
+        "gate",
+        "verifier",
+        "Gate pass started on 4be81a0 (base c03f9d2) in a container",
+      ],
+      [now - 8 * MIN, "gate", "verifier", "required_checks, diff_limits, protected_paths: cached"],
+      [now - 6 * MIN, "gate", "verifier", "tests: pass", "538 passed · 1 flaky"],
+      [
+        now - 4 * MIN,
+        "gate",
+        "verifier",
+        "fail_to_pass: pass",
+        "3 new tests fail on base, pass on head",
+      ],
+      [now - 3 * MIN, "gate", "verifier", "ai_review: fail (advisory)", "2 findings"],
+      [now - 2 * MIN, "effect", "github", "Evidence card posted as check run factory/verify"],
+      [now - 2 * MIN, "system", "coordinator", "Run is succeeded"],
+    ]),
   });
 }
 
@@ -1443,7 +1619,7 @@ function metaImprove(ctx: Ctx): RunDetail {
       card(
         hash,
         "protected_paths",
-        "builtin",
+        "builtin.protected_paths",
         "hard_mandatory",
         "pass",
         ".factory/ change: needs CODEOWNERS of .factory/ (never auto-approved)",
@@ -1744,6 +1920,7 @@ export function generateFixtures(opts: FixtureOptions = {}): Fixtures {
     csvExportGateError(ctx),
     perfFanout(ctx),
     metaImprove(ctx),
+    verifyOnlyPr(ctx),
   ];
   const fillers = opts.fillers ?? 14;
   for (let i = 0; i < fillers; i++) runs.push(filler(ctx, i));

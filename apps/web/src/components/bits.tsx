@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { toast } from "@/components/ui/toaster";
 import { short } from "@/model/events";
 import { RUN_STATE_LABEL, semanticOfGate, semanticOfRun, semanticOfStage } from "@/model/states";
-import type { EvidenceCard, RiskTier, RunState, SemanticState, StageSummary } from "@/model/types";
+import type { GateEvidence, RiskTier, RunState, SemanticState, StageSummary } from "@/model/types";
 import { GLYPH, TONE } from "@/theme/semantic";
 
 export function StateBadge({
@@ -44,7 +44,9 @@ export function RunStateBadge({ state, size }: { state: RunState; size?: "sm" | 
 
 const RISK_TONE = { low: "neutral", medium: "warning", high: "danger" } as const;
 
-export function RiskBadge({ risk, long }: { risk: RiskTier; long?: boolean }) {
+/** Nothing for a run whose risk isn't classified (verify-only runs often aren't). */
+export function RiskBadge({ risk, long }: { risk: RiskTier | undefined; long?: boolean }) {
+  if (risk === undefined) return null;
   return (
     <Badge tone={RISK_TONE[risk]} className="sf-risk" data-risk={risk}>
       {long ? `${risk} risk` : risk}
@@ -135,7 +137,7 @@ export function GateSummary({
   );
 }
 
-const ENFORCEMENT_LABEL: Record<EvidenceCard["enforcement"], string> = {
+const ENFORCEMENT_LABEL: Record<GateEvidence["enforcement"], string> = {
   shadow: "shadow",
   advisory: "advisory",
   soft_mandatory: "soft",
@@ -146,7 +148,7 @@ export function GateRow({
   card,
   showEnforcement,
 }: {
-  card: EvidenceCard;
+  card: GateEvidence;
   showEnforcement?: boolean;
 }) {
   const s = semanticOfGate(card.result, card.enforcement);
@@ -164,13 +166,14 @@ export function GateRow({
       <code className="sf-gate__name">{card.gate}</code>
       <span className="sf-gate__summary">
         {card.summary}
-        {findings > 0 && <span className="sf-gate__finding">“{card.findings?.[0]}”</span>}
+        {findings > 0 && <span className="sf-gate__finding">“{card.findings?.[0]?.message}”</span>}
         {card.flaky && (
           <span className="sf-s" data-s="waiting">
             {" "}
             · flaky
           </span>
         )}
+        {card.cached && <span className="sf-muted"> · cached</span>}
         {card.waiver && <span className="sf-muted"> · waived: {card.waiver.reason}</span>}
       </span>
       {showEnforcement && (

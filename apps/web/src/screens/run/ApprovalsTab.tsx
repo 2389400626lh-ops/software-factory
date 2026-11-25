@@ -2,7 +2,7 @@
 import { Section } from "@/components/bits";
 import { useNow, usePeople } from "@/data/react";
 import { clock, relative } from "@/lib/format";
-import { bindingOf, exclusionFor, quorumStatus } from "@/model/approval";
+import { bindingOf, exclusionFor, explainBinding, quorumStatus } from "@/model/approval";
 import { short } from "@/model/events";
 import type { RunDetail } from "@/model/types";
 
@@ -73,7 +73,11 @@ export function ApprovalsTab({ run }: { run: RunDetail }) {
                   {a.reason && <span className="sf-muted"> · “{a.reason}”</span>}
                 </span>
                 {b !== "current" && (
-                  <span className="sf-s" data-s={b === "stale" ? "stale" : "pass"}>
+                  <span
+                    className="sf-s"
+                    data-s={b === "stale" ? "stale" : "pass"}
+                    title={explainBinding(a, artifact)}
+                  >
                     {b === "stale" ? "stale" : "carried over"}
                   </span>
                 )}

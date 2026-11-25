@@ -5,15 +5,15 @@
  * The reducer is deliberately the same in both: status is derived from events (§2.4), so the UI
  * never trusts an agent's own report of where it is.
  */
-import { currentEvidence, quorumStatus } from "./approval.ts";
+import { currentEvidence, nextArtifact, quorumStatus } from "./approval.ts";
 import type {
   ApprovalRecord,
   ArtifactRef,
   BlackboardNote,
   BlockedInfo,
   Candidate,
-  EvidenceCard,
   FileChange,
+  GateEvidence,
   InterdiffSummary,
   Principal,
   RunDetail,
@@ -33,7 +33,7 @@ export type RunEvent =
       interdiff?: InterdiffSummary;
       by: string;
     }
-  | { type: "gate.result"; runId: string; at: number; card: EvidenceCard }
+  | { type: "gate.result"; runId: string; at: number; card: GateEvidence }
   | { type: "approval.recorded"; runId: string; at: number; approval: ApprovalRecord }
   | { type: "question.answered"; runId: string; at: number; by: string; answer: string }
   | { type: "fanout.candidate_updated"; runId: string; at: number; candidate: Candidate }
@@ -41,7 +41,9 @@ export type RunEvent =
   | { type: "cost.updated"; runId: string; at: number; costUsd: number; agentMinutes: number }
   /** A person opened the diff of one artifact version; medium and high friction depend on it */
   | { type: "artifact.viewed"; runId: string; at: number; by: string; artifactHash: string }
-  | { type: "timeline.appended"; runId: string; at: number; entry: TimelineEntry };
+  | { type: "timeline.appended"; runId: string; at: number; entry: TimelineEntry }
+  /** The live stream reconnected; events may have been missed, so subscribers refetch */
+  | { type: "stream.resynced"; runId: string; at: number };
 
 export type ReduceContext = {
   people: ReadonlyMap<string, Pick<Principal, "id" | "kind" | "name">>;
@@ -49,7 +51,7 @@ export type ReduceContext = {
 
 /** Gate counts for the current artifact version, as list rows show them ("gates 6/7 · 1 advisory"). */
 export function summarizeGates(
-  evidence: readonly EvidenceCard[],
+  evidence: readonly GateEvidence[],
   hash: string | undefined,
 ): RunSummary["gates"] {
   if (hash === undefined) return { passed: 0, total: 0, advisoryFindings: 0, failing: 0 };
@@ -75,7 +77,7 @@ function entry(run: RunDetail, at: number, e: Omit<TimelineEntry, "id" | "at">):
 }
 
 export function applyRunEvent(run: RunDetail, event: RunEvent, ctx: ReduceContext): RunDetail {
-  if (event.runId !== run.id) return run;
+  if (event.runId !== run.id || event.type === "stream.resynced") return run;
   const at = event.at;
   switch (event.type) {
     case "run.state_changed": {
@@ -96,7 +98,7 @@ export function applyRunEvent(run: RunDetail, event: RunEvent, ctx: ReduceContex
     case "artifact.version_created": {
       const previous = run.artifact;
       // Every gate runs again on the new version; earlier results stop counting (§5.5)
-      const gatesForNew: EvidenceCard[] = previous
+      const gatesForNew: GateEvidence[] = previous
         ? currentEvidence(run.evidence, previous.hash).map((e) => ({
             gate: e.gate,
             kind: e.kind,
@@ -113,16 +115,15 @@ export function applyRunEvent(run: RunDetail, event: RunEvent, ctx: ReduceContex
           kind: "agent",
           actor: nameOf(ctx, event.by),
           text: `New artifact version ${event.artifact.version} (${short(event.artifact.hash)})`,
-          detail: event.interdiff
-            ? `+${event.interdiff.added} −${event.interdiff.removed} in ${event.interdiff.files} file(s): ${event.interdiff.why}`
-            : undefined,
+          detail: versionDetail(previous, event.artifact, event.interdiff),
           event: event.type,
         }),
       ];
+      const artifact = nextArtifact(previous, event.artifact);
       return {
         ...run,
-        artifact: event.artifact,
-        artifactHash: event.artifact.hash,
+        artifact,
+        artifactHash: artifact.hash,
         files: event.files ?? run.files,
         interdiff: event.interdiff ?? run.interdiff,
         lastPusherId: event.by,
@@ -148,9 +149,13 @@ export function applyRunEvent(run: RunDetail, event: RunEvent, ctx: ReduceContex
         : false;
       const state: RunState =
         run.state === "verifying" && allDone
-          ? gates.failing > 0
-            ? "running"
-            : "awaiting_approval"
+          ? run.verifyOnly
+            ? gates.failing > 0
+              ? "failed"
+              : "succeeded"
+            : gates.failing > 0
+              ? "running"
+              : "awaiting_approval"
           : run.state;
       return {
         ...run,
@@ -257,6 +262,28 @@ export function applyRunEvent(run: RunDetail, event: RunEvent, ctx: ReduceContex
     case "timeline.appended":
       return { ...run, timeline: [...run.timeline, event.entry], updatedAt: at };
   }
+}
+
+function versionDetail(
+  previous: ArtifactRef | undefined,
+  next: ArtifactRef,
+  interdiff: InterdiffSummary | undefined,
+): string | undefined {
+  const parts: string[] = [];
+  if (interdiff)
+    parts.push(
+      `+${interdiff.added} −${interdiff.removed} in ${interdiff.files} file(s): ${interdiff.why}`,
+    );
+  if (next.rebase && previous) {
+    parts.push(
+      nextArtifact(previous, next).carriedFrom
+        ? "rebase applied cleanly, patch-id unchanged: approvals carry over, gates re-run"
+        : next.rebase.clean
+          ? "rebase applied cleanly but the patch-id changed: approvals are struck out"
+          : "rebase didn't apply cleanly: approvals are struck out",
+    );
+  }
+  return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 
 /** sha256:a3f9…0e1c */

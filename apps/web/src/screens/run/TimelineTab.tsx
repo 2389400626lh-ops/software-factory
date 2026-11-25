@@ -52,7 +52,8 @@ export function toTrail(run: RunDetail): TrailStep[] {
 }
 
 export function TimelineTab({ run }: { run: RunDetail }) {
-  const [view, setView] = useState<View>("narrative");
+  // A verify-only run has one stage; its events read better one per line
+  const [view, setView] = useState<View>(run.verifyOnly ? "compact" : "narrative");
   return (
     <div className="sf-timeline">
       <SegmentedControl<View>

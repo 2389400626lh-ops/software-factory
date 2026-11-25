@@ -2,7 +2,10 @@
  * Approval safety rules (docs/architecture-plan.md §2.3, §5.5), as pure functions.
  *
  * - An approval binds to an artifact hash. A new version strikes it out, unless the new version is
- *   a clean rebase with the same `git patch-id`, in which case it carries over.
+ *   a rebase that applied cleanly and kept the change's `git patch-id`; then it carries over, and
+ *   the gates still re-run on the new base. Both conditions, as the server's run machine checks
+ *   them (§5.5 "Rebases and approvals"): a rebase that needed conflict resolution clears the
+ *   approval even when the patch-id happens to match.
  * - Separation of duties: the requester, the person who started the run, the agent and the last
  *   pusher can't approve.
  * - Friction scales with risk: low is one click; medium requires the diff to have been opened;
@@ -15,8 +18,8 @@ import type {
   ApprovalPolicy,
   ApprovalRecord,
   ArtifactRef,
-  EvidenceCard,
   ExclusionRule,
+  GateEvidence,
   Principal,
   RiskTier,
   RunDetail,
@@ -25,15 +28,59 @@ import type {
 
 export type Binding = "current" | "carried_over" | "stale";
 
+type Bound = Pick<ArtifactRef, "hash" | "carriedFrom">;
+
 /** Is this approval still about the artifact as it is now? */
 export function bindingOf(
-  approval: Pick<ApprovalRecord, "artifactHash" | "patchId">,
-  artifact: Pick<ArtifactRef, "hash" | "patchId">,
+  approval: Pick<ApprovalRecord, "artifactHash">,
+  artifact: Bound,
 ): Binding {
   if (approval.artifactHash === artifact.hash) return "current";
-  if (approval.patchId !== undefined && approval.patchId === artifact.patchId)
-    return "carried_over";
+  if (artifact.carriedFrom?.includes(approval.artifactHash)) return "carried_over";
   return "stale";
+}
+
+/**
+ * Do approvals of `prev` carry over to `next`? Only when `next` is a rebase of `prev` that applied
+ * cleanly and kept the patch-id. Mirrors the server's rule in packages/runs (the `rebase` action).
+ */
+export function carriesOver(
+  prev: Pick<ArtifactRef, "hash" | "patchId">,
+  next: Pick<ArtifactRef, "hash" | "patchId" | "rebase">,
+): boolean {
+  return (
+    next.hash !== prev.hash &&
+    next.rebase !== undefined &&
+    next.rebase.clean &&
+    next.rebase.fromHash === prev.hash &&
+    prev.patchId !== undefined &&
+    prev.patchId === next.patchId
+  );
+}
+
+/** The next artifact version, with the hashes whose approvals still count for it. */
+export function nextArtifact(prev: ArtifactRef | undefined, next: ArtifactRef): ArtifactRef {
+  const { carriedFrom: _ignored, ...rest } = next;
+  if (prev === undefined || !carriesOver(prev, next)) return rest;
+  return { ...rest, carriedFrom: [...(prev.carriedFrom ?? []), prev.hash] };
+}
+
+/** Why an approval still counts or no longer does, in one line for the decision view. */
+export function explainBinding(
+  approval: Pick<ApprovalRecord, "artifactHash">,
+  artifact: Pick<ArtifactRef, "hash" | "carriedFrom" | "rebase" | "patchId">,
+): string {
+  switch (bindingOf(approval, artifact)) {
+    case "current":
+      return "on this version";
+    case "carried_over":
+      return "carried over: the rebase applied cleanly and the patch-id is unchanged; gates re-ran on the new base";
+    case "stale":
+      if (artifact.rebase && !artifact.rebase.clean)
+        return "stale: the rebase didn't apply cleanly, so the approval doesn't carry over";
+      if (artifact.rebase) return "stale: the patch-id changed in the rebase";
+      return "stale: made on an earlier version";
+  }
 }
 
 export const countsTowardQuorum = (b: Binding): boolean => b !== "stale";
@@ -84,11 +131,14 @@ const FRICTION: Record<RiskTier, Friction> = {
   },
 };
 
-export const frictionFor = (tier: RiskTier): Friction => FRICTION[tier];
+/** An unclassified run gets the strictest friction: nothing is approved on a guess. */
+export const frictionFor = (tier: RiskTier | undefined): Friction => FRICTION[tier ?? "high"];
 
 /** A one-line description of the friction for a tier, for the decision view footer. */
-export function describeFriction(tier: RiskTier): string {
+export function describeFriction(tier: RiskTier | undefined): string {
   switch (tier) {
+    case undefined:
+      return "Risk not classified: treated as high. Open the diff, type a reason, and a second person must approve (web only)";
     case "low":
       return "Low risk: one click";
     case "medium":
@@ -138,7 +188,7 @@ export function quorumStatus(
   run: Parties & Pick<RunSummary, "risk">,
   policy: ApprovalPolicy,
   approvals: readonly ApprovalRecord[],
-  artifact: Pick<ArtifactRef, "hash" | "patchId">,
+  artifact: Bound,
   people: ReadonlyMap<string, Pick<Principal, "id" | "kind">>,
 ): QuorumStatus {
   const need = Math.max(policy.required, frictionFor(run.risk).minApprovers);
@@ -168,11 +218,11 @@ export function latestDecisions(approvals: readonly ApprovalRecord[]): ApprovalR
 const MANDATORY = new Set(["soft_mandatory", "hard_mandatory"]);
 
 /** Gate results for this artifact version only; older results stop counting (§5.5). */
-export const currentEvidence = (evidence: readonly EvidenceCard[], hash: string): EvidenceCard[] =>
+export const currentEvidence = (evidence: readonly GateEvidence[], hash: string): GateEvidence[] =>
   evidence.filter((e) => e.artifactHash === hash);
 
 /** Every mandatory gate passed (or was waived) on this exact version. */
-export function mandatoryGatesPass(evidence: readonly EvidenceCard[], hash: string): boolean {
+export function mandatoryGatesPass(evidence: readonly GateEvidence[], hash: string): boolean {
   const current = currentEvidence(evidence, hash);
   const mandatory = current.filter((e) => MANDATORY.has(e.enforcement));
   return (
@@ -261,7 +311,7 @@ export function checkApproval(input: ApprovalInput): ApprovalCheck {
   if (friction.requireDiffOpened && !diffOpenedHashes.includes(artifact.hash)) {
     blockers.push({
       code: "diff_not_opened",
-      message: `${capital(run.risk)} risk: open the diff of this version first`,
+      message: `${capital(friction.tier)} risk: open the diff of this version first`,
     });
   }
   if (friction.requireReason && (input.reason ?? "").trim().length < friction.minReasonLength) {
@@ -273,7 +323,7 @@ export function checkApproval(input: ApprovalInput): ApprovalCheck {
   if (!friction.channels.includes(channel)) {
     blockers.push({
       code: "channel_not_allowed",
-      message: `${capital(run.risk)}-risk approvals can't be given from ${channel}`,
+      message: `${capital(friction.tier)}-risk approvals can't be given from ${channel}`,
     });
   }
   return blockers.length === 0 ? { ok: true } : { ok: false, blockers };
@@ -294,10 +344,7 @@ export function hardBlockers(check: ApprovalCheck): ApprovalBlocker[] {
 }
 
 /** People whose own approval of an earlier version no longer counts: the "Changed since you approved" list. */
-export function staleApprovers(
-  approvals: readonly ApprovalRecord[],
-  artifact: Pick<ArtifactRef, "hash" | "patchId">,
-): string[] {
+export function staleApprovers(approvals: readonly ApprovalRecord[], artifact: Bound): string[] {
   return latestDecisions(approvals)
     .filter((a) => a.decision === "approve" && bindingOf(a, artifact) === "stale")
     .map((a) => a.approverId);

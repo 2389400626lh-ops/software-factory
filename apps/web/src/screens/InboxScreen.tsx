@@ -13,7 +13,16 @@ import { Kbd } from "@/components/ui/kbd";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TextArea } from "@/components/ui/text-area";
 import { toast } from "@/components/ui/toaster";
-import { useFactory, useInbox, useMe, useNow, usePeople, useRuns } from "@/data/react";
+import { type ConnectionState, NOT_AVAILABLE, type RunAction } from "@/data/client";
+import {
+  useConnection,
+  useFactory,
+  useInbox,
+  useMe,
+  useNow,
+  usePeople,
+  useRuns,
+} from "@/data/react";
 import { minutes, money, plural, relative } from "@/lib/format";
 import { frictionFor } from "@/model/approval";
 import { checkBulkApprove } from "@/model/bulk";
@@ -54,6 +63,7 @@ export function InboxScreen() {
   const { scope } = usePrefs();
   const navigate = useNavigate();
   const now = useNow(1000);
+  const connection = useConnection();
 
   const items = useMemo(
     () => filterScope(inbox.data ?? [], scope, me.id),
@@ -80,9 +90,14 @@ export function InboxScreen() {
 
   const byId = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
 
+  const caps = client.capabilities;
   const open = useCallback(
     (item: InboxItem) =>
-      navigate({ to: "/runs/$runId", params: { runId: item.runId }, search: { tab: "decision" } }),
+      navigate({
+        to: "/runs/$runId",
+        params: { runId: item.runId },
+        search: { tab: tabFor(item) },
+      }),
     [navigate],
   );
 
@@ -90,6 +105,10 @@ export function InboxScreen() {
     async (item: InboxItem) => {
       if (item.section !== "approvals") {
         open(item);
+        return;
+      }
+      if (!caps.decide) {
+        toast.info("Approving isn't available yet", { description: NOT_AVAILABLE });
         return;
       }
       const friction = frictionFor(item.risk);
@@ -115,11 +134,20 @@ export function InboxScreen() {
         });
       else toast.error("Can't approve", { description: r.error });
     },
-    [client, open],
+    [client, open, caps],
   );
 
   const runAction = useCallback(
     async (item: InboxItem) => {
+      if (item.section === "inconclusive" || item.section === "overrides") {
+        const r = await client.act(
+          item.runId,
+          item.gate ? { kind: "rerun_gate", gate: item.gate.name } : { kind: "rerun_gate" },
+        );
+        if (r.ok) toast.success(`Re-running ${item.gate?.name ?? "the gates"}`);
+        else toast.error(r.error);
+        return;
+      }
       if (item.section === "questions") return setPrompt({ kind: "answer", item });
       if (item.section === "stale") return open(item);
       if (item.section !== "blocked" || !item.blocked) return open(item);
@@ -186,6 +214,7 @@ export function InboxScreen() {
     .map((id) => byId.get(id))
     .filter((i): i is InboxItem => i !== undefined);
   const bulk = useMemo(() => {
+    if (!caps.bulkApprove) return { ok: false as const, reasons: [NOT_AVAILABLE], rowProblems: {} };
     const rows = selectedItems
       .filter((i) => i.section === "approvals")
       .map((i) => runs.data?.find((r) => r.id === i.runId))
@@ -198,7 +227,7 @@ export function InboxScreen() {
       };
     }
     return checkBulkApprove(rows, me);
-  }, [selectedItems, runs.data, me]);
+  }, [selectedItems, runs.data, me, caps]);
 
   const bulkApprove = async () => {
     const r = await client.bulkApprove(
@@ -234,7 +263,9 @@ export function InboxScreen() {
         </section>
       )}
 
-      {inbox.loading ? (
+      {inbox.error && !inbox.data ? (
+        <EmptyState title="Couldn't load the Inbox" text={inbox.error} tall />
+      ) : inbox.loading ? (
         <div className="sf-stack">
           <Skeleton height={44} />
           <Skeleton height={44} />
@@ -279,6 +310,7 @@ export function InboxScreen() {
                   onApprove={() => approve(item)}
                   onOpen={() => open(item)}
                   onAction={() => runAction(item)}
+                  canAct={actionAllowed(item, caps.actions, caps.decide)}
                 />
               ))}
             </ul>
@@ -303,7 +335,7 @@ export function InboxScreen() {
           <Kbd keys={["mod", "K"]} /> commands
         </span>
         <span className="sf-keys__live">
-          live · synced{" "}
+          {CONNECTION[connection]} · synced{" "}
           {inbox.syncedAt ? `${Math.max(0, Math.round((now - inbox.syncedAt) / 1000))}s ago` : "…"}
         </span>
       </footer>
@@ -341,6 +373,8 @@ type RowProps = {
   onApprove: () => void;
   onOpen: () => void;
   onAction: () => void;
+  /** The client can carry out the row's main action */
+  canAct: boolean;
   ref: (el: HTMLLIElement | null) => void;
 };
 
@@ -348,8 +382,51 @@ const ICON: Record<InboxItem["section"], { glyph: string; s: SemanticState }> = 
   approvals: { glyph: "●", s: "waiting" },
   stale: { glyph: "↻", s: "stale" },
   questions: { glyph: "?", s: "running" },
+  overrides: { glyph: "⚑", s: "waiting" },
+  inconclusive: { glyph: "?", s: "waiting" },
   blocked: { glyph: "✕", s: "blocked" },
 };
+
+const CONNECTION: Record<ConnectionState, string> = {
+  live: "live",
+  connecting: "connecting",
+  reconnecting: "reconnecting",
+  offline: "offline",
+};
+
+const RUN_HERE: ReadonlySet<string> = new Set(["guide", "connect", "rerun_gate", "reroute"]);
+
+/** Gate asks open on the Gates tab; everything else on the decision view. */
+function tabFor(item: InboxItem): "gates" | "decision" {
+  return item.section === "inconclusive" || item.section === "overrides" || item.gate
+    ? "gates"
+    : "decision";
+}
+
+/** Can this client carry out the row's main action? Rows whose action it can't do are disabled. */
+function actionAllowed(
+  item: InboxItem,
+  actions: ReadonlySet<RunAction["kind"]>,
+  decide: boolean,
+): boolean {
+  switch (item.section) {
+    case "approvals":
+      return decide;
+    case "stale":
+      return true;
+    case "questions":
+      return actions.has("answer");
+    case "overrides":
+    case "inconclusive":
+      return actions.has("rerun_gate");
+    case "blocked": {
+      if (!item.blocked) return false;
+      // guide, connect, rerun_gate and reroute run here; any other action opens the run
+      const id = BLOCKED[item.blocked.reason].action.id;
+      return !RUN_HERE.has(id) || actions.has(id as RunAction["kind"]);
+    }
+  }
+}
 
 function InboxRow({
   item,
@@ -363,6 +440,7 @@ function InboxRow({
   onApprove,
   onOpen,
   onAction,
+  canAct,
   ref,
 }: RowProps) {
   const mine = item.assigneeIds.includes(me.id);
@@ -401,7 +479,7 @@ function InboxRow({
         <Link
           to="/runs/$runId"
           params={{ runId: item.runId }}
-          search={{ tab: "decision" }}
+          search={{ tab: tabFor(item) }}
           className="sf-row__title"
         >
           {item.section === "questions" && item.question ? `“${item.question.text}”` : item.title}
@@ -443,6 +521,15 @@ function InboxRow({
               </span>
             </>
           )}
+          {(item.section === "inconclusive" || item.section === "overrides") && item.gate && (
+            <>
+              <code className="sf-s" data-s="waiting">
+                {item.gate.name}: {item.gate.result}
+              </code>
+              <span>{item.gate.summary}</span>
+              {item.why && <span className="sf-muted">{item.why}</span>}
+            </>
+          )}
           {item.section === "questions" && item.question && (
             <span>
               {item.title} · asked {relative(item.question.askedAt, now)} · run is waiting
@@ -466,9 +553,10 @@ function InboxRow({
         {item.section === "approvals" && (
           <Button
             size="sm"
-            variant={oneClick && mine ? "primary" : "secondary"}
+            variant={oneClick && mine && canAct ? "primary" : "secondary"}
             onClick={onApprove}
-            disabled={!mine}
+            disabled={!mine || !canAct}
+            title={canAct ? undefined : NOT_AVAILABLE}
           >
             {oneClick ? "Approve" : "Decide"} <Kbd>A</Kbd>
           </Button>
@@ -479,12 +567,17 @@ function InboxRow({
           </Button>
         )}
         {item.section === "questions" && (
-          <Button size="sm" variant="secondary" onClick={onAction} disabled={!mine}>
+          <Button size="sm" variant="secondary" onClick={onAction} disabled={!mine || !canAct}>
             Answer
           </Button>
         )}
+        {(item.section === "inconclusive" || item.section === "overrides") && (
+          <Button size="sm" variant="secondary" onClick={onAction} disabled={!canAct}>
+            Re-run gate
+          </Button>
+        )}
         {item.section === "blocked" && item.blocked && (
-          <Button size="sm" variant="secondary" onClick={onAction} disabled={!mine}>
+          <Button size="sm" variant="secondary" onClick={onAction} disabled={!mine || !canAct}>
             {BLOCKED[item.blocked.reason].action.label}
           </Button>
         )}

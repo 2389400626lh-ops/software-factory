@@ -45,6 +45,7 @@ export function RunningPill() {
   const me = useMe();
   const navigate = useNavigate();
   const { client } = useFactory();
+  const can = client.capabilities.actions;
   const tasks = (runs.data ?? [])
     .map((r) => taskOf(r, me.id))
     .filter((t): t is RunningTask => t !== null)
@@ -55,10 +56,12 @@ export function RunningPill() {
       onOpen={(id) => navigate({ to: "/runs/$runId", params: { runId: id } })}
       onOpenAll={() => navigate({ to: "/runs" })}
       onPause={async (id) => {
+        if (!can.has("pause")) return toast.info("Pausing a run isn't available yet in API v0");
         const r = await client.act(id, { kind: "pause" });
         if (!r.ok) toast.error(r.error);
       }}
       onResume={async (id) => {
+        if (!can.has("resume")) return toast.info("Resuming a run isn't available yet in API v0");
         const r = await client.act(id, { kind: "resume" });
         if (!r.ok) toast.error(r.error);
       }}
