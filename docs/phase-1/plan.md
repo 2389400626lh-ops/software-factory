@@ -53,7 +53,7 @@ Models are chosen per task, as in Phase 0. Every task runs in its own worktree, 
 | P1-04 | Run ledger and Insights v0 | `packages/ledger`, `schemas/v1beta1/ledger-entry.schema.json` (+ generated types, the schema registry) | Sonnet 5.5 | Ledger entry schema; projection from catalog events; JSONL export and idempotent import; Insights v0 (acceptance and cost per kind of task, failure fingerprints, flaky tests) |
 | P1-05 | Coordinator HTTP API and `factory up` | `packages/server`, `packages/cli/src/up*.ts` plus the `up` case in the CLI's arg parsing | Opus 5.5 | Hono server implementing API v0 over an injected read-model source; SSE with resume; Host/Origin checks; serves the built web app; `factory up` starts store + server on 127.0.0.1 |
 | P1-06 | Web app over the real API | `apps/web` | Opus 5.5 | HTTP `FactoryClient` over API v0 with SSE reconnect; mapping from contract read models; verify-only run view; approval carry-over aligned with the server rule; fixtures still selectable |
-| P1-07 | Run events onto the named catalog | `packages/runs` | GPT-6.2 Sol | The run machine consumes and produces catalog `FactoryEvent`s; every event it emits validates against `events.schema.json` |
+| P1-07 | Run events onto the named catalog | `packages/runs` *(retired in P1-35; replaced by `packages/workflow`)* | GPT-6.2 Sol | The run machine consumes and produces catalog `FactoryEvent`s; every event it emits validates against `events.schema.json` |
 | P1-08 | LLM judge (advisory) | `packages/judge` | Sonnet 5.5 | `llm_judge` evaluator: rubric, work item + artifact only, a different vendor's model, strict structured output, injection hardening, cost; model client interface with a fake and a model-proxy adapter |
 | P1-09 | CEL `dyn` | `packages/cel`, `go/cel-wasm` | GPT-6.2 Sol | Declarable `dyn` (and lists/maps of it); open schema fields readable in expressions; rebuilt Wasm; conformance rerun |
 | P1-10 | Infra follow-ups | `packages/store`, `.github/workflows`, `scripts/ci`, `docs/ci.md` | Haiku 5.5 | SQLite adapter injected by the entry point (ADR-0007); CI jobs for the Docker/SSH sandbox suite and the gateway stack, inside `CI passed` |
@@ -380,7 +380,7 @@ All ten tasks ran in parallel from the Wave 5 commit, each in its own worktree, 
   - per-stage cost on `LedgerEntry`;
   - `notes` on `AgentStageOutcome`;
   - an optional `question` on `AgentStageRequest.answer`.
-- **Cleanup:** retire `packages/runs`.
+- ~~**Cleanup:** retire `packages/runs`.~~ Done in P1-35 (`packages/runs` deleted; replaced by `packages/workflow`).
 
 **The first live run needs from the owner:**
 - [ ] Approval for live Claude Code runs on the owner's account.

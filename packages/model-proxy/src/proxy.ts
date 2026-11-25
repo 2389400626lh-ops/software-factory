@@ -1,3 +1,4 @@
+import { usageCostUsd } from "./prices.ts";
 import { modelMatches, type Reservation, type RunRegistry } from "./registry.ts";
 import type { Outcome, Provider, Usage, UsageBasis, UsageRecord } from "./types.ts";
 import { extractUsage, SseUsageTracker, totalTokens, ZERO_USAGE } from "./usage.ts";
@@ -295,6 +296,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
           model,
           Math.ceil(raw.byteLength / bytesPerToken),
           requestedOutput(parsed, defaultOut),
+          provider,
         );
         if (!reserved.ok) {
           if (reserved.code !== "budget") {
@@ -339,7 +341,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
       const charge = reservation
         ? chargeFor(reservation, answered && route.billable, reported, final)
         : { usage: reported ?? ZERO_USAGE, usageBasis: "reported" as const };
-      if (reservation) opts.registry.settle(reservation, model, charge.usage);
+      if (reservation) opts.registry.settle(reservation, model, charge.usage, provider);
       record({ ...base, model, status, outcome, streamed, ...charge });
     };
 
@@ -389,6 +391,9 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     const reader = res.body.getReader();
     const settledBefore = opts.registry.settledTokens(runId);
     const limit = opts.registry.maxTokens(runId);
+    const settledUsdBefore = opts.registry.settledUsd(runId);
+    const usdLimit = opts.registry.maxUsd(runId);
+    const streamPrice = model ? opts.registry.priceOf(model, provider) : undefined;
     const stream = new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
@@ -400,7 +405,12 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
           }
           tracker.push(value);
           controller.enqueue(value);
-          if (settledBefore + totalTokens(tracker.usage) > limit) {
+          const overTokens = settledBefore + totalTokens(tracker.usage) > limit;
+          const overUsd =
+            usdLimit !== undefined &&
+            streamPrice !== undefined &&
+            settledUsdBefore + usageCostUsd(streamPrice, tracker.usage) > usdLimit;
+          if (overTokens || overUsd) {
             const msg = `event: error\ndata: ${JSON.stringify({
               type: "error",
               error: { type: "budget_exceeded", message: "run budget used up" },

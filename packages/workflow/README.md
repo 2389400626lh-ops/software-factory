@@ -58,7 +58,7 @@ Choices the catalog left open:
 
 ### Guards
 
-Ported from `packages/runs` (Phase 0's machine) onto catalog events, with the tests that apply (`test/guards.test.ts`, `test/flow.test.ts`):
+Ported from the retired `packages/runs` (Phase 0's machine) onto catalog events, with the tests that apply (`test/guards.test.ts`, `test/flow.test.ts`):
 
 - Separation of duties: the requester, the initiator, the agent and the last pusher never approve a change bound to them (the workflow's own `exclude` list is a floor, whatever the approval implementation returns), waive a gate or settle an inconclusive one. Waivers and resolutions need an override actor (default: the owner).
 - Bindings: a decision names the hashes the person saw; a waiver or resolution the artifact hash. Anything stale is refused (`stale_binding`). A new artifact version invalidates open and satisfied approvals bound to the old one (`approval.invalidated`).

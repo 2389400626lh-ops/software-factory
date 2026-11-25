@@ -1,6 +1,6 @@
 # P1-R1b: review of the Milestone 1a code written by Codex models
 
-- **Scope:** `packages/verifier` (P1-02, P1-15), `packages/github` (P1-03), `packages/intake` and `packages/cli/src/github-app.ts` + `up-verify.ts` (P1-13), `packages/runs/src/catalog-boundary.ts` (P1-07), `packages/cel` and `go/cel-wasm` (P1-09), as merged on `main` at `0b67cc3`. Read against `packages/gates/src/contract.ts`, `packages/verify/src/contract.ts` and the Wave 2 schema additions.
+- **Scope:** `packages/verifier` (P1-02, P1-15), `packages/github` (P1-03), `packages/intake` and `packages/cli/src/github-app.ts` + `up-verify.ts` (P1-13), `packages/runs/src/catalog-boundary.ts` (P1-07; `packages/runs` has since been retired and replaced by `packages/workflow`), `packages/cel` and `go/cel-wasm` (P1-09), as merged on `main` at `0b67cc3`. Read against `packages/gates/src/contract.ts`, `packages/verify/src/contract.ts` and the Wave 2 schema additions.
 - **Reviewer:** Claude Fable 5.2, for the lead to triage. No code under review was changed.
 - **Date:** 2026-11-24.
 

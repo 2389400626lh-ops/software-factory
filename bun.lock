@@ -244,17 +244,6 @@
       "name": "@agentrail/net",
       "version": "0.0.0",
     },
-    "packages/runs": {
-      "name": "@agentrail/runs",
-      "version": "0.0.0",
-      "dependencies": {
-        "@agentrail/contracts": "workspace:*",
-        "zod": "4.6.7",
-      },
-      "devDependencies": {
-        "fast-check": "^4.3.0",
-      },
-    },
     "packages/sandbox": {
       "name": "@agentrail/sandbox",
       "version": "0.0.0",
@@ -420,8 +409,6 @@
     "@agentrail/model-proxy": ["@agentrail/model-proxy@workspace:packages/model-proxy"],
 
     "@agentrail/net": ["@agentrail/net@workspace:packages/net"],
-
-    "@agentrail/runs": ["@agentrail/runs@workspace:packages/runs"],
 
     "@agentrail/sandbox": ["@agentrail/sandbox@workspace:packages/sandbox"],
 

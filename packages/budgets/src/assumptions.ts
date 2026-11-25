@@ -101,11 +101,12 @@ function medianPrice(prices: PriceTable): PriceEntry | undefined {
 }
 
 function matchWildcard(prices: PriceTable, candidate: string): PriceEntry | undefined {
-  let bestPrefixLen = -1;
+  let bestPrefixLen = 0;
   let best: PriceEntry | undefined;
   for (const [pattern, entry] of Object.entries(prices)) {
     if (!pattern.endsWith("*")) continue;
     const prefix = pattern.slice(0, -1);
+    if (prefix.length === 0) continue;
     if (candidate.startsWith(prefix) && prefix.length > bestPrefixLen) {
       bestPrefixLen = prefix.length;
       best = entry;
@@ -114,16 +115,38 @@ function matchWildcard(prices: PriceTable, candidate: string): PriceEntry | unde
   return sanitizePrice(best);
 }
 
+function matchVendorWildcard(prices: PriceTable, bareModel: string): PriceEntry | undefined {
+  let bestPrefixLen = -1;
+  let matches: PriceEntry[] = [];
+  for (const [pattern, entry] of Object.entries(prices)) {
+    if (!pattern.endsWith("*")) continue;
+    const slash = pattern.indexOf("/");
+    if (slash < 0) continue;
+    const modelPrefix = pattern.slice(slash + 1, -1);
+    if (modelPrefix.length === 0) continue;
+    if (!bareModel.startsWith(modelPrefix)) continue;
+    if (modelPrefix.length > bestPrefixLen) {
+      bestPrefixLen = modelPrefix.length;
+      matches = [entry];
+    } else if (modelPrefix.length === bestPrefixLen) {
+      matches.push(entry);
+    }
+  }
+  return matches.length === 1 ? sanitizePrice(matches[0]) : undefined;
+}
+
 /**
  * Looks up list prices for a model in a `PriceTable`.
  *
  * Resolution order:
  * 1. Exact key match on `model` (e.g. `"anthropic/claude-opus-5-5"`).
  * 2. Exact key match on the bare model name after `/` (e.g. `"claude-opus-5-5"`).
- * 3. Longest prefix wildcard (`"anthropic/*"`, `"claude-*"`, `"*"`) against full or bare model.
- * 4. When `model` is omitted, the median price across `prices` (so stages without an explicit
+ * 3. When `model` has no `/`, a unique `vendor/${model}` exact match.
+ * 4. Longest prefix wildcard (`"anthropic/claude-*"`, `"anthropic/*"`, `"claude-*"`, `"*"`)
+ *    against full or bare model, or a unique `vendor/prefix*` match for a bare model.
+ * 5. When `model` is omitted, the median price across `prices` (so stages without an explicit
  *    model still reflect the configured table).
- * 5. Otherwise `source: "none"`.
+ * 6. Otherwise `source: "none"`.
  */
 export function lookupPrice(prices: PriceTable, model: string | undefined): PriceLookupResult {
   if (model !== undefined && model.trim() !== "") {
@@ -151,6 +174,12 @@ export function lookupPrice(prices: PriceTable, model: string | undefined): Pric
       const wildBare = matchWildcard(prices, bare);
       if (wildBare) return { price: wildBare, source: "wildcard" };
     }
+    if (slash < 0) {
+      const wildVendor = matchVendorWildcard(prices, model);
+      if (wildVendor) return { price: wildVendor, source: "wildcard" };
+    }
+    const catchAll = Object.hasOwn(prices, "*") ? sanitizePrice(prices["*"]) : undefined;
+    if (catchAll) return { price: catchAll, source: "wildcard" };
     return { source: "none" };
   }
 
