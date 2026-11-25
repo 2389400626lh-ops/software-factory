@@ -91,7 +91,8 @@ describe("factory replay", () => {
     });
     expect(result.events).toBeGreaterThan(50);
     expect(sha(file)).toBe(before);
-    expect([merged, waiting].every((r) => r.startsWith("r_"))).toBe(true);
+    expect(merged).toMatch(/^r_/);
+    expect(waiting).toMatch(/^r_/);
   });
 
   it("fails a tampered SQLite store and names the run and the first difference", async () => {
