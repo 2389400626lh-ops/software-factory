@@ -12,25 +12,20 @@
  * bundle). insights.ts imports types only.
  */
 import type { LedgerEntry, LedgerOutcomeValue } from "@agentrail/contracts";
-import {
-  type Insights,
-  insights,
-  type KindInsights,
-  summarize,
-} from "../../../../packages/ledger/src/insights.ts";
+import { type Insights, insights, type KindInsights, summarize } from "@agentrail/ledger/insights";
 
 export type {
   FingerprintInsight,
   FlakyInsight,
   Insights,
   KindInsights,
-} from "../../../../packages/ledger/src/insights.ts";
+} from "@agentrail/ledger/insights";
 export {
   entryTime,
   insights,
   inWindow,
   percentile,
-} from "../../../../packages/ledger/src/insights.ts";
+} from "@agentrail/ledger/insights";
 
 const DAY = 24 * 3600_000;
 const WEEK = 7 * DAY;

@@ -81,9 +81,7 @@ describe("routes", () => {
       if (path === API_ROUTES.events) used.add("events");
       if (path === API_ROUTES.runEvents.replace(":id", VERIFY_ID)) used.add("runEvents");
     }
-    // `ledger` joined the contract in Wave 2-0; P1-14 wires the client to it and drops this filter.
-    const expected = Object.keys(API_ROUTES).filter((route) => route !== "ledger");
-    expect([...used].sort()).toEqual(expected.sort());
+    expect([...used].sort()).toEqual(Object.keys(API_ROUTES).sort());
     off1();
     off2();
   });
