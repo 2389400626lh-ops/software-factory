@@ -547,12 +547,17 @@ export interface Coordinator {
   /**
    * A person's action on a run. `key` makes a retried submission land once. Refusals come back
    * as errors with the codes the API documents (`not_eligible`, `stale_binding`, …).
+   *
+   * `via` names where a decision was made when it wasn't the web app, such as a GitHub review
+   * (`github_review`). Only trusted server-side code passes it (the review bridge); the HTTP API
+   * never does, so a browser can't claim another channel. Default: `web`.
    */
   act(
     runId: string,
     action: RunActionRequest,
     actor: Principal,
     key: string,
+    via?: { channel: ApprovalChannel },
   ): Promise<Result<void>>;
   /** The cost estimate shown before a run starts. */
   estimate(request: WorkItemRequest): Promise<Result<CostEstimate>>;

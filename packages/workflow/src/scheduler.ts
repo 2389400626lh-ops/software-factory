@@ -333,7 +333,8 @@ export function createScheduler(options: SchedulerOptions) {
         epoch: lease.epoch,
         worker: options.workerId,
         expiresAt: lease.expires,
-        heartbeatSeconds: Math.round(heartbeatMs / 1000),
+        // lease.granted requires at least one second.
+        heartbeatSeconds: Math.max(1, Math.round(heartbeatMs / 1000)),
         ...(cur.phase === "leased" && cur.lease ? { replaces: cur.lease.leaseId } : {}),
       },
     });

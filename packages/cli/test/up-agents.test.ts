@@ -414,7 +414,9 @@ describe("factory up --agents: an issue to a merged pull request", () => {
     });
     const decided = done.events.filter((e) => e.type === "approval.decided").map((e) => e.payload);
     expect(decided).toHaveLength(2);
-    expect(decided[1]).toMatchObject({ decision: "approve" });
+    // The plan was approved in the web app; the change, as a GitHub review on the bound head.
+    expect(decided[0]).toMatchObject({ decision: "approve", channel: "web" });
+    expect(decided[1]).toMatchObject({ decision: "approve", channel: "github_review" });
     expect(
       done.events.find(
         (e) => e.type === "approval.decided" && e.actor.kind === "user" && e.actor.id === REVIEWER,

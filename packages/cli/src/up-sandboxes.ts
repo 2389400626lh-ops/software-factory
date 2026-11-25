@@ -55,7 +55,7 @@ export interface AgentSandboxes {
 }
 
 export const DOCKER_REFUSAL =
-  "runs agents in Docker, and a Docker sandbox needs the egress gateway that limits the box to the model proxy and the git proxy (P1-30). This build has none, and the factory won't start an agent in a box with open network access. On a machine you trust, for development only, pass --dev-unsafe-local-sandbox to run agents unsandboxed, as you.";
+  "runs agents in Docker, and a Docker sandbox needs the egress gateway that limits the box to the model proxy and the git proxy (ADR-0011). This factory was started without it, and it won't start an agent in a box with open network access. On a machine you trust, for development only, pass --dev-unsafe-local-sandbox to run agents unsandboxed, as you.";
 export const LOCAL_REFUSAL =
   "runs agents with the local provider, which has no isolation: the agent runs as you, with your files and network. Pass --dev-unsafe-local-sandbox to allow it on a development machine.";
 

@@ -1,0 +1,123 @@
+/**
+ * `factory up --agents` on Docker: P1-30's egress gateway (ADR-0011) behind P1-32's sandbox seam.
+ *
+ * A Docker sandbox has no network. Its only way out is the gateway, which reaches exactly the
+ * model proxy and the git proxy on this host's loopback and, for the model proxy, puts the run's
+ * token in place of the harness's placeholder key. The agent stage asks for that token by name
+ * (`modelBindingName(runId)`) on the model proxy's authority; this module keeps each open run's
+ * token in memory and hands it to the gateway only for that exact authority. Nothing is written.
+ *
+ * The gateway image is built from this repository, once per machine:
+ *
+ *   docker build -f go/factory-net/Dockerfile.gateway -t agentrail-egress-gateway:local go/factory-net
+ *
+ * Without it, an attempt is refused with that command instead of starting a box with open egress.
+ */
+import { spawnSync } from "node:child_process";
+import { modelBindingName } from "@agentrail/agent-stage";
+import type { SandboxProvider } from "@agentrail/sandbox";
+import { createDockerProvider } from "@agentrail/sandbox/docker";
+import type { AgentSandboxes } from "./up-sandboxes.ts";
+
+export const GATEWAY_IMAGE = "agentrail-egress-gateway:local";
+export const GATEWAY_BUILD =
+  "docker build -f go/factory-net/Dockerfile.gateway -t agentrail-egress-gateway:local go/factory-net";
+/** Used only when a runner names no image: a runner for agents should always name one. */
+export const DEFAULT_AGENT_IMAGE = "agentrail-agent-runner:local";
+
+type Resolve = NonNullable<Parameters<typeof createDockerProvider>[0]["resolveSecret"]>;
+
+export type DockerGatewayOptions = {
+  gatewayImage?: string;
+  /** Whether a local image exists (tests inject). */
+  hasImage?: (image: string) => boolean;
+  /** Builds the provider with the resolver (tests inject). */
+  provider?: (resolveSecret: Resolve) => SandboxProvider;
+};
+
+function dockerImageExists(image: string): boolean {
+  const result = spawnSync("docker", ["image", "inspect", "--format", "{{.Id}}", image], {
+    stdio: "ignore",
+  });
+  return result.status === 0;
+}
+
+const SANDBOX_ENV = {
+  PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+  LANG: "C.UTF-8",
+};
+
+export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): AgentSandboxes {
+  const gatewayImage = options.gatewayImage ?? GATEWAY_IMAGE;
+  // Binding name → the run's token, for one authority, with a count of open lanes.
+  const bindings = new Map<string, { token: string; authority: string; lanes: number }>();
+  const resolveSecret: Resolve = async ({ name, host }) => {
+    const binding = bindings.get(name);
+    return binding && binding.authority === host ? binding.token : undefined;
+  };
+  let provider: SandboxProvider | undefined;
+  return {
+    types: ["docker"],
+    async open(context) {
+      if (!(options.hasImage ?? dockerImageExists)(gatewayImage))
+        return {
+          ok: false,
+          error: {
+            code: "gateway_missing",
+            message: `the Docker egress gateway image ${gatewayImage} isn't built on this machine. From the repository's root, run: ${GATEWAY_BUILD}`,
+          },
+        };
+      provider ??= (
+        options.provider ??
+        ((resolve) =>
+          createDockerProvider({
+            image: DEFAULT_AGENT_IMAGE,
+            containerNamePrefix: "agentrail-agent",
+            gatewayImage,
+            resolveSecret: resolve,
+          }))
+      )(resolveSecret);
+      const port = new URL(context.modelProxyUrl).port;
+      if (!port)
+        return {
+          ok: false,
+          error: { code: "gateway_config", message: "the model proxy has no explicit port" },
+        };
+      const authority = `127.0.0.1:${port}`;
+      const name = modelBindingName(context.runId);
+      const existing = bindings.get(name);
+      bindings.set(name, {
+        token: context.runToken,
+        authority,
+        lanes: (existing?.lanes ?? 0) + 1,
+      });
+      let closed = false;
+      const box = provider;
+      return {
+        ok: true,
+        value: {
+          sandboxes: {
+            docker: {
+              provider: box,
+              env: SANDBOX_ENV,
+              reach: "loopback",
+              modelProxyUrl: `http://${authority}`,
+            },
+          },
+          modelProxyUrl: `http://${authority}`,
+          async close() {
+            if (closed) return;
+            closed = true;
+            const current = bindings.get(name);
+            if (!current) return;
+            if (current.lanes <= 1) bindings.delete(name);
+            else bindings.set(name, { ...current, lanes: current.lanes - 1 });
+          },
+        },
+      };
+    },
+    async close() {
+      bindings.clear();
+    },
+  };
+}

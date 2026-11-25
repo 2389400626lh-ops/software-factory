@@ -164,7 +164,13 @@ export type RunCommand =
   | { type: "effect_started"; key: string }
   | { type: "effect_result"; key: string; result: EffectResultBody | { skipped: true } | null }
   | { type: "timer_fired"; timerId: string; purpose: TimerPurpose }
-  | { type: "action"; action: RunActionRequest; actor: Principal };
+  | {
+      type: "action";
+      action: RunActionRequest;
+      actor: Principal;
+      /** Where a decision was made, when not the web app (a GitHub review). Set only by trusted code. */
+      channel?: ApprovalChannel;
+    };
 
 export type DomainDeps = {
   /** Run configurations by `configDigest`. The engine loads a run's before deciding for it. */
@@ -1272,6 +1278,7 @@ function decideApproval(
   m: M,
   action: Extract<RunActionRequest, { kind: "decide" }>,
   actor: Principal,
+  via: ApprovalChannel = "web",
 ) {
   const a = m.s.approvals[action.approvalId];
   if (!a) refuse("not_applicable", `This run has no approval ${action.approvalId}.`);
@@ -1338,7 +1345,7 @@ function decideApproval(
     })),
     status: "open",
   };
-  const channel: ApprovalChannel = "web";
+  const channel: ApprovalChannel = via;
   const verdict = m.deps.approvals.decide(
     state,
     {
@@ -1547,13 +1554,13 @@ function startPassAgain(m: M, reason: string) {
   status(m, "verifying", { reason, stage: (pass as PassRecord).stage });
 }
 
-function act(m: M, action: RunActionRequest, actor: Principal) {
+function act(m: M, action: RunActionRequest, actor: Principal, channel?: ApprovalChannel) {
   const s = m.s;
   if (TERMINAL.has(s.status) && action.kind !== "revert")
     refuse("not_applicable", `The run has ended (${s.status}).`);
   switch (action.kind) {
     case "decide":
-      return decideApproval(m, action, actor);
+      return decideApproval(m, action, actor, channel);
     case "answer": {
       requireSteerer(m, actor);
       const cur = s.current;
@@ -1899,7 +1906,7 @@ export function decideRun(
         break;
       case "action":
         if (!m.s) return { refusal: { code: "not_applicable", message: "There is no such run." } };
-        act(m, body.action, body.actor);
+        act(m, body.action, body.actor, body.channel);
         break;
     }
   } catch (error) {

@@ -11,6 +11,7 @@ import { ledgerImport } from "./ledger.ts";
 import { run, runAsync } from "./main.ts";
 import { plan } from "./plan.ts";
 import { checkoutWebDir, up } from "./up.ts";
+import { dockerGatewaySandboxes } from "./up-docker-gateway.ts";
 
 const argv = process.argv.slice(2);
 const parsed = parseArgs(argv);
@@ -82,6 +83,8 @@ if (parsed.command === "gate" || parsed.command === "ledger") {
     err: (text) => process.stderr.write(text),
     stop,
     defaultWebDir: checkoutWebDir(),
+    // Docker agent sandboxes go through the egress gateway (ADR-0011).
+    agents: { gateway: dockerGatewaySandboxes() },
   });
 } else if (
   parsed.command === "validate" ||

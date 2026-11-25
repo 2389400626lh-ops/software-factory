@@ -136,7 +136,10 @@ describe("factory init", () => {
         // only the agent and its pusher, and high risk needs one approver.
         const approvals = dev?.definition.spec.approvals ?? {};
         expect(approvals.review?.exclude).toEqual(["agent", "last_pusher"]);
-        expect(approvals.review_high).toMatchObject({ count: 1, exclude: ["agent", "last_pusher"] });
+        expect(approvals.review_high).toMatchObject({
+          count: 1,
+          exclude: ["agent", "last_pusher"],
+        });
         expect(approvals.plan_review?.exclude).toEqual(["agent"]);
         // Issues labelled `factory` start it.
         expect(compiled.value.intake).toContainEqual(

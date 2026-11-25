@@ -12,6 +12,7 @@
  * - `estimate` hands the workflow's shape and the ledger's history to the `CostEstimator`.
  */
 import {
+  type ApprovalChannel,
   type IntakeEventReceivedPayload,
   type LedgerEntry,
   type Principal,
@@ -191,11 +192,17 @@ export function createCoordinator(options: CoordinatorOptions): Coordinator {
       action: RunActionRequest,
       actor: Principal,
       key: string,
+      via?: { channel: ApprovalChannel },
     ): Promise<Result<void>> {
       try {
         if (actor.kind !== "user") return fail("not_eligible", "Only a person can act on a run.");
         const envelope = userActor(actor);
-        const body: RunCommand = { type: "action", action, actor };
+        const body: RunCommand = {
+          type: "action",
+          action,
+          actor,
+          ...(via ? { channel: via.channel } : {}),
+        };
         const before = await engine.view(runId);
         if (!before) return fail("not_applicable", `There is no run ${runId}.`);
         const command = {

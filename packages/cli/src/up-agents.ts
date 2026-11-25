@@ -28,10 +28,11 @@ import { join } from "node:path";
 import {
   type AgentStageDeps,
   createGitSkillFetcher,
+  DEFAULT_AGENT_FILES,
   DEFAULT_AGENTS,
-  defaultAgentsFactoryDir,
   type HarnessFactory,
   loadAgent,
+  parseAgent,
   type SkillFetcher,
 } from "@agentrail/agent-stage";
 import { approvalPolicies } from "@agentrail/approvals";
@@ -167,6 +168,14 @@ const fail = (message: string): never => {
   throw new Error(message);
 };
 
+/** A default agent from the copy built into `factory` (no files on disk needed). */
+async function embeddedAgent(name: keyof typeof DEFAULT_AGENT_FILES) {
+  return parseAgent(new TextEncoder().encode(DEFAULT_AGENT_FILES[name]), {
+    file: `builtin:agents/${name}.md`,
+    name,
+  });
+}
+
 /** Agents from `.factory/agents/`, else the defaults the factory ships. */
 export function agentLoader(factoryDir: string): LoadAgent {
   return async (name) => {
@@ -176,7 +185,7 @@ export function agentLoader(factoryDir: string): LoadAgent {
       own.error.code === "agent_not_found" &&
       (DEFAULT_AGENTS as readonly string[]).includes(name)
     )
-      return loadAgent(defaultAgentsFactoryDir(), name);
+      return embeddedAgent(name as keyof typeof DEFAULT_AGENT_FILES);
     return {
       ok: false,
       error: {
