@@ -479,3 +479,11 @@ Everything below was merged into `phase-1/wave-8-contracts`. Every review and re
 
 **Next:** the first live agent run, which needs the owner: approval to run Claude Code, `ANTHROPIC_API_KEY`, the GitHub App, and Docker for the gateway and runner images. Then two weeks of dogfooding.
 
+- **P1-37 (GPT-6.2 Sol, after PR #16).**
+  - **The stall.** Its first CI run had a one-off stall: the `rt-model` triage attempt stayed `running` for over 20 minutes on a 2-CPU runner, while still renewing its lease. In real use, a hang like that holds an agent slot.
+  - **Time limits.** Every await in an attempt now has a timeout and its own code: `sandbox_timeout`, `git_proxy_timeout`, `blob_store_timeout`, `skill_fetch_timeout`, `harness_timeout`, `turn_timeout` and `cleanup_timeout`.
+  - **The watchdog.** It runs in the executor. Its bound is the stage's wall-clock limit plus the 15-minute margin, or 2 hours by default. When it fires, the attempt ends as a retryable `attempt_timeout` that names the current step, and its slot is freed.
+  - **Red-team diagnostics.** When a run times out, the suite prints the attempt state, the current step, the Docker containers and the last factory log lines, with credentials redacted.
+  - **Lead fix.** `factory up`'s synchronous Docker image check is bounded to 15 s.
+  - **Not verified.** The cause of the original stall wasn't reproduced.
+
