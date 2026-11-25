@@ -1,0 +1,162 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { detectStack } from "../src/detect.ts";
+import {
+  BUN_REPO,
+  DEVCONTAINER,
+  EMPTY_REPO,
+  type Files,
+  GO_REPO,
+  NPM_REPO,
+  PIP_REPO,
+  PYTHON_REPO,
+  type TempRepo,
+  tempRepo,
+} from "./repos.ts";
+
+const repos: TempRepo[] = [];
+const detect = (files: Files) => {
+  const repo = tempRepo(files);
+  repos.push(repo);
+  return detectStack(repo.dir);
+};
+afterEach(() => {
+  for (const repo of repos.splice(0)) repo.dispose();
+});
+
+describe("detectStack", () => {
+  it("reads a Bun repository's package manager and scripts", () => {
+    const stack = detect(BUN_REPO);
+    expect(stack.kind).toBe("node");
+    expect(stack.packageManager).toBe("bun");
+    expect(stack.commands).toEqual({
+      test: "bun run test",
+      lint: "bun run lint",
+      typecheck: "bun run typecheck",
+      build: "bun run build",
+      install: "bun install --frozen-lockfile",
+    });
+    expect(stack.failToPass).toBe(true);
+    expect(stack.devcontainer).toBeUndefined();
+    expect(stack.alsoFound).toEqual([]);
+    expect(stack.evidence).toContain("package.json packageManager: bun@1.4.5");
+    expect(stack.evidence).toContain("package.json scripts.test: vitest run");
+  });
+
+  it("falls back to the lockfile, and to tsc when there is no typecheck script", () => {
+    const stack = detect(NPM_REPO);
+    expect(stack.packageManager).toBe("npm");
+    expect(stack.commands).toEqual({
+      test: "npm run test",
+      typecheck: "npx tsc --noEmit",
+      install: "npm ci",
+    });
+    expect(stack.failToPass).toBe(true);
+    expect(stack.evidence).toContain("package-lock.json (npm)");
+  });
+
+  it("picks pnpm and yarn from their lockfiles", () => {
+    const pkg = JSON.stringify({ scripts: { test: "mocha" } });
+    const pnpm = detect({ "package.json": pkg, "pnpm-lock.yaml": "" });
+    expect(pnpm.packageManager).toBe("pnpm");
+    expect(pnpm.commands.test).toBe("pnpm run test");
+    expect(pnpm.commands.install).toBe("pnpm install --frozen-lockfile");
+    // Mocha isn't a runner the fail_to_pass gate knows.
+    expect(pnpm.failToPass).toBe(false);
+
+    const yarn1 = detect({ "package.json": pkg, "yarn.lock": "" });
+    expect(yarn1.commands.install).toBe("yarn install --frozen-lockfile");
+    const yarn4 = detect({ "package.json": pkg, "yarn.lock": "", ".yarnrc.yml": "" });
+    expect(yarn4.commands.install).toBe("yarn install --immutable");
+    const declared = detect({
+      "package.json": JSON.stringify({ packageManager: "yarn@4.5.0", scripts: { test: "jest" } }),
+    });
+    expect(declared.commands.install).toBe("yarn install --immutable");
+  });
+
+  it("ignores npm's placeholder test script and survives a broken package.json", () => {
+    const placeholder = detect({
+      "package.json": JSON.stringify({
+        scripts: { test: 'echo "Error: no test specified" && exit 1' },
+      }),
+    });
+    expect(placeholder.commands.test).toBeUndefined();
+    const broken = detect({ "package.json": "{ not json" });
+    expect(broken.kind).toBe("node");
+    expect(broken.commands.test).toBeUndefined();
+    expect(broken.evidence).toContain("package.json is not valid JSON; no scripts were read");
+  });
+
+  it("reads a uv project's tools from pyproject.toml", () => {
+    const stack = detect(PYTHON_REPO);
+    expect(stack.kind).toBe("python");
+    expect(stack.packageManager).toBe("uv");
+    expect(stack.commands).toEqual({
+      test: "uv run pytest",
+      lint: "uv run ruff check .",
+      typecheck: "uv run mypy .",
+      install: "uv sync --frozen",
+    });
+    expect(stack.failToPass).toBe(true);
+  });
+
+  it("uses unittest discovery for plain pip with a tests directory", () => {
+    const stack = detect(PIP_REPO);
+    expect(stack.packageManager).toBe("pip");
+    expect(stack.commands).toEqual({
+      test: "python -m unittest discover",
+      install: "pip install -r requirements.txt",
+    });
+    expect(stack.failToPass).toBe(false);
+  });
+
+  it("reads poetry, flake8 and pyright", () => {
+    const stack = detect({
+      "pyproject.toml": '[tool.poetry]\nname = "x"\n\n[tool.pyright]\n',
+      "poetry.lock": "",
+      ".flake8": "[flake8]\n",
+      "conftest.py": "",
+    });
+    expect(stack.packageManager).toBe("poetry");
+    expect(stack.commands).toEqual({
+      test: "poetry run pytest",
+      lint: "poetry run flake8",
+      typecheck: "poetry run pyright",
+      install: "poetry install --no-interaction",
+    });
+  });
+
+  it("reads a Go module, with golangci-lint when it is configured", () => {
+    const stack = detect(GO_REPO);
+    expect(stack.kind).toBe("go");
+    expect(stack.commands).toEqual({
+      install: "go mod download",
+      build: "go build ./...",
+      test: "go test ./...",
+      lint: "golangci-lint run",
+      typecheck: "go build ./...",
+    });
+    expect(stack.failToPass).toBe(true);
+    expect(detect({ "go.mod": "module x\n" }).commands.lint).toBe("go vet ./...");
+  });
+
+  it("says so when nothing is recognized", () => {
+    const stack = detect(EMPTY_REPO);
+    expect(stack.kind).toBe("unknown");
+    expect(stack.packageManager).toBeUndefined();
+    expect(stack.commands).toEqual({});
+    expect(stack.failToPass).toBe(false);
+    expect(stack.evidence.join("\n")).toContain("no package.json");
+  });
+
+  it("finds a devcontainer and lists the stacks it didn't use", () => {
+    const stack = detect({ ...BUN_REPO, ...GO_REPO, ...PYTHON_REPO, ...DEVCONTAINER });
+    expect(stack.kind).toBe("node");
+    expect(stack.alsoFound).toEqual(["python", "go"]);
+    expect(stack.devcontainer).toBe(".devcontainer/devcontainer.json");
+    expect(detect({ ".devcontainer.json": "{}" }).devcontainer).toBe(".devcontainer.json");
+  });
+
+  it("runs nothing and never throws on a directory that doesn't exist", () => {
+    expect(detectStack("/nonexistent/sf-p1-17").kind).toBe("unknown");
+  });
+});

@@ -58,9 +58,10 @@ function gitRemote(dir: string): string | undefined {
 
 /** "owner/name" when the URL is a github.com remote. */
 export function githubSlug(url: string | undefined): string | undefined {
-  const m = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(
-    (url ?? "").trim(),
-  );
+  const m =
+    /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(
+      (url ?? "").trim(),
+    );
   return m ? `${m[1]}/${m[2]}` : undefined;
 }
 
@@ -76,7 +77,11 @@ export interface InitResult {
   next: string[];
 }
 
-function nextSteps(stack: Stack, image: { image: string; placeholder: boolean }, verifyOnly: boolean) {
+function nextSteps(
+  stack: Stack,
+  image: { image: string; placeholder: boolean },
+  verifyOnly: boolean,
+) {
   const steps: string[] = [];
   if (stack.devcontainer)
     steps.push(

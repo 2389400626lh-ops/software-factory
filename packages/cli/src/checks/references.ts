@@ -180,7 +180,8 @@ const TARGET_WORDS: Record<Target, string> = {
 /** What to change: the name that was probably meant, or the names that exist. */
 function referenceHint(target: Target, value: string, known: ReadonlySet<string>): string {
   const close = suggest(value, [...known], value.length < 6 ? 1 : 2);
-  if (close !== undefined) return `Change it to ${JSON.stringify(close)}, the closest name that exists.`;
+  if (close !== undefined)
+    return `Change it to ${JSON.stringify(close)}, the closest name that exists.`;
   return nameHint(TARGET_WORDS[target], value, known);
 }
 

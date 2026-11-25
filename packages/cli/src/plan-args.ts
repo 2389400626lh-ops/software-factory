@@ -56,8 +56,7 @@ export function parsePlanArgs(argv: readonly string[]): PlanParsed {
       case "--base":
       case "--head": {
         const v = value();
-        if (!v || v.startsWith("-"))
-          return { ok: false, message: `${flag} needs a git revision` };
+        if (!v || v.startsWith("-")) return { ok: false, message: `${flag} needs a git revision` };
         if (flag === "--base") args.base = v;
         else args.head = v;
         break;

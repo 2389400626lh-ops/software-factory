@@ -1,0 +1,334 @@
+/**
+ * `factory init` on fixture repositories (Bun, npm, Python, Go, nothing recognizable): what it
+ * writes, that it never overwrites without `--force`, and that the result validates and is a
+ * configuration the verify pipeline can run.
+ */
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import { resolveVerifyPlan } from "@agentrail/verify";
+import { afterEach, describe, expect, it } from "vitest";
+import { parseArgs } from "../src/args.ts";
+import { loadFactoryConfig } from "../src/gate-config.ts";
+import { factoryName, githubSlug } from "../src/init.ts";
+import { run } from "../src/main.ts";
+import {
+  BUN_REPO,
+  DEVCONTAINER,
+  EMPTY_REPO,
+  type Files,
+  GO_REPO,
+  NPM_REPO,
+  PIP_REPO,
+  PYTHON_REPO,
+  type TempRepo,
+  tempRepo,
+} from "./repos.ts";
+
+const repos: TempRepo[] = [];
+const repoOf = (files: Files) => {
+  const repo = tempRepo(files);
+  repos.push(repo);
+  return repo;
+};
+afterEach(() => {
+  for (const repo of repos.splice(0)) repo.dispose();
+});
+
+const NO_REMOTE = () => undefined;
+const init = (repo: TempRepo, ...flags: string[]) =>
+  run(["init", ...flags], { cwd: repo.dir, remoteUrl: NO_REMOTE });
+
+function tree(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (d: string) => {
+    for (const name of readdirSync(d).sort()) {
+      const abs = join(d, name);
+      if (statSync(abs).isDirectory()) walk(abs);
+      else out.push(relative(dir, abs).split("\\").join("/"));
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+const read = (repo: TempRepo, path: string) => readFileSync(join(repo.dir, path), "utf8");
+
+const STACKS: Array<[string, Files]> = [
+  ["bun", BUN_REPO],
+  ["npm", NPM_REPO],
+  ["python (uv)", PYTHON_REPO],
+  ["python (pip)", PIP_REPO],
+  ["go", GO_REPO],
+  ["unknown", EMPTY_REPO],
+  ["bun with a devcontainer", { ...BUN_REPO, ...DEVCONTAINER }],
+];
+
+describe("factory init", () => {
+  for (const [name, files] of STACKS) {
+    for (const mode of ["--verify-only", "full"] as const) {
+      it(`${name}, ${mode}: writes a configuration that validates with no warnings`, async () => {
+        const repo = repoOf(files);
+        const flags = mode === "full" ? [] : [mode];
+        const out = init(repo, ...flags);
+        expect(out.stderr).toBe("");
+        expect(out.code).toBe(0);
+        expect(out.stdout).toContain("factory validate: ok. 0 errors, 0 warnings");
+
+        // What it says it wrote is what `validate` then reads, on its own.
+        const checked = run(["validate", "--json"], { cwd: repo.dir });
+        const report = JSON.parse(checked.stdout);
+        expect(report.problems).toEqual([]);
+        expect(report.ok).toBe(true);
+
+        // The verify pipeline can run it: the workflow is one gate stage, every gate and the
+        // runner resolve.
+        const loaded = loadFactoryConfig(join(repo.dir, ".factory"));
+        if (!loaded.ok || !loaded.config) throw new Error("the configuration did not load");
+        const plan = await resolveVerifyPlan(loaded.config, "verify.pull-request");
+        if (!plan.ok) throw new Error(plan.error);
+        expect(plan.plan.gates.map((g) => g.name).slice(0, 3)).toEqual([
+          "protected_paths",
+          "diff_limits",
+          "secret_scan",
+        ]);
+
+        const has = (path: string) => existsSync(join(repo.dir, ".factory", path));
+        expect(has("workflows/dev.issue-to-pr.yaml")).toBe(mode === "full");
+        expect(has("profiles/implement.yaml")).toBe(mode === "full");
+      });
+    }
+  }
+
+  it("writes verify-only mode for a Bun repository, and prints what it wrote", () => {
+    const repo = repoOf(BUN_REPO);
+    const out = run(["init", "--verify-only"], {
+      cwd: repo.dir,
+      remoteUrl: () => "git@github.com:acme/web.git",
+    });
+    expect(out.code).toBe(0);
+    expect(tree(join(repo.dir, ".factory")).filter((f) => !f.startsWith(".schemas/"))).toEqual([
+      "factory.yaml",
+      "gates/diff_limits.yaml",
+      "gates/fail_to_pass.yaml",
+      "gates/lint.yaml",
+      "gates/protected_paths.yaml",
+      "gates/secret_scan.yaml",
+      "gates/tests.yaml",
+      "gates/typecheck.yaml",
+      "policy/protected-paths.txt",
+      "runners/default.yaml",
+      "workflows/verify.pull-request.yaml",
+    ]);
+    for (const path of [
+      ".factory/factory.yaml",
+      ".factory/workflows/verify.pull-request.yaml",
+      ".factory/gates/tests.yaml",
+      ".factory/runners/default.yaml",
+      ".factory/policy/protected-paths.txt",
+      ".vscode/settings.json",
+    ])
+      expect(out.stdout).toContain(`  created   ${path}\n`);
+    expect(out.stdout).toMatch(/created {3}\.factory\/\.schemas\/ \(\d+ files\)/);
+    expect(out.stdout).toContain("detected: node (bun)");
+    expect(out.stdout).toContain(
+      "commands: test: bun run test; lint: bun run lint; typecheck: bun run typecheck; build: bun run build",
+    );
+
+    const factory = read(repo, ".factory/factory.yaml");
+    expect(factory).toContain("type: github.pull_request");
+    expect(factory).toContain('labels: ["factory:verify"]');
+    expect(factory).toContain(
+      'authors: ["claude[bot]", "copilot-swe-agent[bot]", "chatgpt-codex-connector[bot]"]',
+    );
+    expect(factory).toContain("admission: { ignore_bots: false }");
+    expect(factory).toContain('repos: ["acme/web"]');
+    expect(factory).toContain("workflow: verify.pull-request");
+    // Verify-only: no issue intake, no agent defaults.
+    expect(factory).not.toContain("github.issue_labeled");
+    expect(factory).not.toContain("harness");
+
+    const runner = read(repo, ".factory/runners/default.yaml");
+    expect(runner).toContain('test: "bun run test"');
+    expect(runner).toContain('lint: "bun run lint"');
+    expect(runner).toContain('typecheck: "bun run typecheck"');
+    expect(runner).toContain("bun install --frozen-lockfile");
+    expect(read(repo, ".factory/gates/tests.yaml")).toContain(
+      'run: "{{ runner.verify_commands.test }}"',
+    );
+  });
+
+  it("writes the full mode's issue intake, workflow and profile", () => {
+    const repo = repoOf(GO_REPO);
+    expect(init(repo).code).toBe(0);
+    const factory = read(repo, ".factory/factory.yaml");
+    expect(factory).toContain("type: github.issue_labeled");
+    expect(factory).toContain("workflow: dev.issue-to-pr");
+    expect(factory).toContain("type: github.pull_request");
+    expect(read(repo, ".factory/workflows/dev.issue-to-pr.yaml")).toContain("profile: implement");
+    expect(read(repo, ".factory/runners/default.yaml")).toContain('test: "go test ./..."');
+  });
+
+  it("writes only the static gates when it finds no commands, and says what to add", () => {
+    const repo = repoOf(EMPTY_REPO);
+    const out = init(repo, "--verify-only");
+    expect(out.code).toBe(0);
+    expect(tree(join(repo.dir, ".factory", "gates"))).toEqual([
+      "diff_limits.yaml",
+      "protected_paths.yaml",
+      "secret_scan.yaml",
+    ]);
+    expect(out.stdout).toContain("commands: none found");
+    expect(out.stdout).toContain("No test command was found");
+  });
+
+  it("names a devcontainer in the runner and says the verifier needs an image", () => {
+    const repo = repoOf({ ...PYTHON_REPO, ...DEVCONTAINER });
+    const out = init(repo, "--verify-only");
+    expect(out.code).toBe(0);
+    expect(read(repo, ".factory/runners/default.yaml")).toContain(
+      'environment: { devcontainer: ".devcontainer/devcontainer.json" }',
+    );
+    expect(out.stdout).toContain("Build an image from .devcontainer/devcontainer.json");
+  });
+
+  it("never overwrites a file without --force", () => {
+    const repo = repoOf(BUN_REPO);
+    expect(init(repo, "--verify-only").code).toBe(0);
+    const gate = join(repo.dir, ".factory/gates/diff_limits.yaml");
+    const edited = readFileSync(gate, "utf8").replace("max_files: 40", "max_files: 12");
+    writeFileSync(gate, edited);
+    const settings = join(repo.dir, ".vscode/settings.json");
+    writeFileSync(settings, '{ "editor.tabSize": 2 }\n');
+    repo.remove(".factory/gates/tests.yaml");
+
+    const again = init(repo, "--verify-only");
+    expect(again.code).toBe(0);
+    expect(readFileSync(gate, "utf8")).toBe(edited);
+    expect(again.stdout).toContain(
+      "  skipped   .factory/gates/diff_limits.yaml (exists; --force overwrites it)",
+    );
+    // Only the file that was missing is written.
+    expect(again.stdout).toContain("  created   .factory/gates/tests.yaml");
+    expect(again.stdout).toContain("  unchanged .factory/factory.yaml");
+    expect(again.stdout).toMatch(/skipped {3}\.vscode\/settings\.json/);
+    expect(readFileSync(settings, "utf8")).toBe('{ "editor.tabSize": 2 }\n');
+
+    const forced = init(repo, "--verify-only", "--force");
+    expect(forced.code).toBe(0);
+    expect(forced.stdout).toContain("  updated   .factory/gates/diff_limits.yaml");
+    expect(readFileSync(gate, "utf8")).toContain("max_files: 40");
+    // --force merges the mapping into the settings and keeps what was there.
+    const merged = JSON.parse(readFileSync(settings, "utf8"));
+    expect(merged["editor.tabSize"]).toBe(2);
+    expect(Object.keys(merged["yaml.schemas"])).toContain(
+      "./.factory/.schemas/factory.schema.json",
+    );
+  });
+
+  it("says so when there is nothing to write", () => {
+    const repo = repoOf(GO_REPO);
+    init(repo);
+    const again = init(repo);
+    expect(again.code).toBe(0);
+    expect(again.stdout).toContain("Nothing was written");
+    expect(again.stdout).not.toContain("created");
+  });
+
+  it("--dry-run writes nothing and reports what it would write", () => {
+    const repo = repoOf(BUN_REPO);
+    const before = tree(repo.dir);
+    const out = init(repo, "--verify-only", "--dry-run");
+    expect(out.code).toBe(0);
+    expect(tree(repo.dir)).toEqual(before);
+    expect(out.stdout).toContain("dry run: nothing is written");
+    expect(out.stdout).toContain("  created   .factory/factory.yaml");
+    expect(out.stdout).not.toContain("factory validate:");
+  });
+
+  it("--no-editor leaves .vscode alone; --json reports files, stack and validation", () => {
+    const repo = repoOf(PYTHON_REPO);
+    const out = init(repo, "--verify-only", "--no-editor", "--json");
+    expect(out.code).toBe(0);
+    expect(existsSync(join(repo.dir, ".vscode"))).toBe(false);
+    const result = JSON.parse(out.stdout);
+    expect(result).toMatchObject({
+      ok: true,
+      mode: "verify-only",
+      dryRun: false,
+      stack: { kind: "python", packageManager: "uv" },
+      validation: { ok: true, problems: [] },
+    });
+    expect(result.files).toContainEqual({ path: ".factory/factory.yaml", action: "created" });
+    expect(result.files.some((f: { path: string }) => f.path.startsWith(".vscode"))).toBe(false);
+    expect(result.next.length).toBeGreaterThan(0);
+  });
+
+  it("exits 1 when the directory's own files make the result invalid", () => {
+    const repo = repoOf({
+      ...BUN_REPO,
+      ".factory/gates/broken.yaml": "apiVersion: factory/v1beta1\nkind: Gate\n",
+    });
+    const out = init(repo, "--verify-only");
+    expect(out.code).toBe(1);
+    expect(out.stdout).toContain("factory validate: failed");
+    expect(out.stdout).toContain(".factory/gates/broken.yaml");
+  });
+
+  it("starts every YAML file with its schema modeline", () => {
+    const repo = repoOf(BUN_REPO);
+    init(repo);
+    const firstLine = (path: string) => read(repo, path).split("\n")[0];
+    expect(firstLine(".factory/factory.yaml")).toBe(
+      "# yaml-language-server: $schema=.schemas/factory.schema.json",
+    );
+    expect(firstLine(".factory/gates/tests.yaml")).toBe(
+      "# yaml-language-server: $schema=../.schemas/gate.schema.json",
+    );
+    expect(firstLine(".factory/workflows/dev.issue-to-pr.yaml")).toBe(
+      "# yaml-language-server: $schema=../.schemas/workflow-template.schema.json",
+    );
+    expect(firstLine(".factory/profiles/implement.yaml")).toBe(
+      "# yaml-language-server: $schema=../.schemas/task-profile.schema.json",
+    );
+    expect(firstLine(".factory/runners/default.yaml")).toBe(
+      "# yaml-language-server: $schema=../.schemas/runner.schema.json",
+    );
+  });
+
+  it("takes a directory argument and rejects a bad command line", () => {
+    const repo = repoOf(GO_REPO);
+    const out = run(["init", repo.dir, "--verify-only"], { cwd: "/", remoteUrl: NO_REMOTE });
+    expect(out.code).toBe(0);
+    expect(existsSync(join(repo.dir, ".factory/factory.yaml"))).toBe(true);
+
+    expect(run(["init", "no/such/dir"], { cwd: repo.dir }).code).toBe(2);
+    expect(parseArgs(["init", "--nope"])).toEqual({
+      command: "error",
+      message: "unknown option: --nope",
+    });
+    expect(parseArgs(["init", "a", "b"])).toMatchObject({ command: "error" });
+    expect(parseArgs(["init", "--help"])).toEqual({ command: "help" });
+    expect(parseArgs(["init", "--verify-only", "--force", "--dry-run"])).toMatchObject({
+      command: "init",
+      args: { verifyOnly: true, force: true, dryRun: true, editor: true, json: false },
+    });
+  });
+});
+
+describe("init helpers", () => {
+  it("makes a schema-valid name from a directory name", () => {
+    expect(factoryName("/tmp/Acme Web_App")).toBe("acme-web_app");
+    expect(factoryName("/tmp/.hidden.")).toBe("hidden");
+    expect(factoryName("/tmp/___")).toBe("factory");
+    expect(factoryName(`/tmp/${"a".repeat(80)}`)).toHaveLength(63);
+  });
+
+  it("reads owner/name from GitHub remotes only", () => {
+    expect(githubSlug("https://github.com/acme/web.git")).toBe("acme/web");
+    expect(githubSlug("git@github.com:acme/web")).toBe("acme/web");
+    expect(githubSlug("ssh://git@github.com/acme/web.git")).toBe("acme/web");
+    expect(githubSlug("https://gitlab.com/acme/web.git")).toBeUndefined();
+    expect(githubSlug("https://github.com/acme")).toBeUndefined();
+    expect(githubSlug(undefined)).toBeUndefined();
+  });
+});

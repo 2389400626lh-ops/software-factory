@@ -18,42 +18,51 @@
       "severity": "warning",
       "code": "name-filename-mismatch",
       "message": "metadata.name \"same\" doesn't match the file name \"dup-a\"",
+      "hint": "Rename the file to `<metadata.name>.yaml`, or change metadata.name.",
       "file": ".factory/gates/dup-a.yaml",
       "line": 3,
       "column": 19,
-      "pointer": "/metadata/name"
+      "pointer": "/metadata/name",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "duplicate-name",
       "message": "Gate \"same\" is already defined in .factory/gates/dup-a.yaml",
+      "hint": "Rename one of the two (its metadata.name and its file), or delete the duplicate.",
       "file": ".factory/gates/dup-b.yaml",
       "line": 3,
       "column": 19,
-      "pointer": "/metadata/name"
+      "pointer": "/metadata/name",
+      "keyword": null
     },
     {
       "severity": "warning",
       "code": "name-filename-mismatch",
       "message": "metadata.name \"same\" doesn't match the file name \"dup-b\"",
+      "hint": "Rename the file to `<metadata.name>.yaml`, or change metadata.name.",
       "file": ".factory/gates/dup-b.yaml",
       "line": 3,
       "column": 19,
-      "pointer": "/metadata/name"
+      "pointer": "/metadata/name",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "schema",
       "message": "missing required property \"kind\" (expected Gate)",
+      "hint": "Add `kind: Gate` at the top level of the file.",
       "file": ".factory/gates/no-kind.yaml",
       "line": 1,
       "column": 1,
-      "pointer": ""
+      "pointer": "",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "schema",
       "message": "missing required property \"metadata\"",
+      "hint": "Add `metadata:` to this mapping.",
       "file": ".factory/gates/no-metadata.yaml",
       "line": 1,
       "column": 1,
@@ -67,15 +76,18 @@
       "severity": "error",
       "code": "kind-mismatch",
       "message": "kind Runner doesn't belong here; files in this location must be kind Gate",
+      "hint": "Move the file to the directory for its kind, or change `kind:` to match.",
       "file": ".factory/gates/wrong-dir.yaml",
       "line": 2,
       "column": 7,
-      "pointer": "/kind"
+      "pointer": "/kind",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "schema",
       "message": "must be \"factory/v1beta1\", not \"factory/v2\"",
+      "hint": "Set the value to \"factory/v1beta1\".",
       "file": ".factory/gates/wrong_version.yaml",
       "line": 1,
       "column": 13,
@@ -89,23 +101,29 @@
       "severity": "warning",
       "code": "unrecognized-file",
       "message": "YAML file is not in a directory `factory validate` reads (workflows, gates, approvals, profiles, runners, pools), so it was skipped",
+      "hint": "Move the file into a directory `factory validate` reads (workflows, gates, approvals, profiles, runners, pools), or delete it.",
       "file": ".factory/notes/ignored.yaml",
       "line": null,
-      "column": null
+      "column": null,
+      "pointer": null,
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "unknown-kind",
       "message": "unknown kind \"Profile\"; expected one of: Factory, WorkflowTemplate, Gate, ApprovalPolicy, TaskProfile, Runner, Pool",
+      "hint": "Set `kind:` to the kind this location holds (factory.yaml: Factory, workflows/: WorkflowTemplate, gates/: Gate, approvals/: ApprovalPolicy, profiles/: TaskProfile, runners/: Runner, pools/: Pool).",
       "file": ".factory/profiles/unknown-kind.yaml",
       "line": 2,
       "column": 7,
-      "pointer": "/kind"
+      "pointer": "/kind",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "schema",
       "message": "must be one of \"agent\", \"gate\", \"approval\", \"effect\", \"verify_live\", \"spawn\", \"wait\", \"fanout\", \"loop\", not \"teleport\"",
+      "hint": "Replace the value with one of: \"agent\", \"gate\", \"approval\", \"effect\", \"verify_live\", \"spawn\", \"wait\", \"fanout\", \"loop\".",
       "file": ".factory/workflows/bad-stages.yaml",
       "line": 6,
       "column": 24,
@@ -129,6 +147,7 @@
       "severity": "error",
       "code": "schema",
       "message": "missing required property \"id\"",
+      "hint": "Add `id:` to this mapping.",
       "file": ".factory/workflows/bad-stages.yaml",
       "line": 7,
       "column": 7,
@@ -142,6 +161,7 @@
       "severity": "error",
       "code": "schema",
       "message": "must be a mapping, not a string",
+      "hint": "Change the value to a mapping.",
       "file": ".factory/workflows/bad-stages.yaml",
       "line": 8,
       "column": 7,
@@ -155,10 +175,12 @@
       "severity": "error",
       "code": "schema",
       "message": "the document must be a mapping",
+      "hint": "Rewrite the file as a mapping with `apiVersion: factory/v1beta1`, `kind:`, `metadata:` and `spec:`.",
       "file": ".factory/workflows/list-doc.yaml",
       "line": 1,
       "column": 1,
-      "pointer": ""
+      "pointer": "",
+      "keyword": null
     }
   ],
   "summary": {

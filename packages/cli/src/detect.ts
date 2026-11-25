@@ -184,7 +184,8 @@ function detectPython(dir: string, evidence: string[]): Omit<Stack, "devcontaine
     commands.test = tool("pytest");
     evidence.push("pytest is configured or listed as a dependency");
   } else if (isDir(join(dir, "tests")) || isDir(join(dir, "test"))) {
-    commands.test = prefix === undefined ? "python -m unittest discover" : `${prefix}python -m unittest discover`;
+    commands.test =
+      prefix === undefined ? "python -m unittest discover" : `${prefix}python -m unittest discover`;
     evidence.push("a tests directory and no pytest: unittest discovery");
   }
   if (/^\[tool\.ruff/m.test(pyproject) || has("ruff.toml") || has(".ruff.toml")) {
@@ -201,13 +202,14 @@ function detectPython(dir: string, evidence: string[]): Omit<Stack, "devcontaine
     commands.typecheck = tool("pyright");
     evidence.push("pyright is configured");
   }
-  commands.install = {
+  const installs: Record<string, string> = {
     uv: "uv sync --frozen",
     poetry: "poetry install --no-interaction",
     pdm: "pdm install --frozen-lockfile",
     pipenv: "pipenv install --dev --deploy",
     pip: has("requirements.txt") ? "pip install -r requirements.txt" : "pip install -e .",
-  }[pm];
+  };
+  commands.install = installs[pm] as string;
   return { kind: "python", packageManager: pm, commands, failToPass: pytest, evidence };
 }
 

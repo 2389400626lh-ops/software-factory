@@ -15,24 +15,29 @@
       "severity": "error",
       "code": "extends-cycle",
       "message": "`extends` forms a cycle: a.flow@1 → b.flow@1 → a.flow@1",
+      "hint": "Remove one `extends:` in the chain, so it ends at a template that extends nothing.",
       "file": ".factory/workflows/a.flow.yaml",
       "line": 4,
       "column": 10,
-      "pointer": "/extends"
+      "pointer": "/extends",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "extends-invalid",
       "message": "`extends` must look like name@version, such as dev.issue-to-pr@7",
+      "hint": "Write `extends:` as name@version, for example dev.issue-to-pr@7.",
       "file": ".factory/workflows/bad-ref.yaml",
       "line": 4,
       "column": 10,
-      "pointer": "/extends"
+      "pointer": "/extends",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "schema",
       "message": "\"not valid!\" doesn't match \"^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?@[1-9][0-9]*$\" (A workflow template pinned to a version: '<name>@<version>')",
+      "hint": "Rewrite the value so it matches the pattern in the message.",
       "file": ".factory/workflows/bad-ref.yaml",
       "line": 4,
       "column": 10,
@@ -46,55 +51,67 @@
       "severity": "warning",
       "code": "extends-unresolved",
       "message": "base template some.pack.template@4 isn't in .factory/workflows. Pack templates aren't available offline yet, so references that could come from it aren't checked",
+      "hint": "Add the base template to .factory/workflows/, or correct its name and version. Until it resolves, the gates, stages and approvals it would provide aren't checked.",
       "file": ".factory/workflows/from-pack.yaml",
       "line": 4,
       "column": 10,
-      "pointer": "/extends"
+      "pointer": "/extends",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "overlay-incomplete",
       "message": "gate \"visual\" is new in this overlay, so it needs a `kind`",
+      "hint": "Add `kind:` (it is new in this overlay), or correct the name so it matches the one in the base template.",
       "file": ".factory/workflows/overlay.yaml",
       "line": 7,
       "column": 5,
-      "pointer": "/spec/gates/visual"
+      "pointer": "/spec/gates/visual",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "overlay-add-duplicate",
       "message": "can't add \"tests\" to stage \"implement\" `gates`: it is already there",
+      "hint": "Delete the entry from `add`; the base already has it.",
       "file": ".factory/workflows/overlay.yaml",
       "line": 9,
       "column": 39,
-      "pointer": "/spec/stages/0/gates/add/0"
+      "pointer": "/spec/stages/0/gates/add/0",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "overlay-remove-missing",
       "message": "can't remove \"lint\" from stage \"implement\" `gates`: the base doesn't have it",
+      "hint": "Delete the entry from `remove`, or correct its name.",
       "file": ".factory/workflows/overlay.yaml",
       "line": 9,
       "column": 64,
-      "pointer": "/spec/stages/0/gates/remove/0"
+      "pointer": "/spec/stages/0/gates/remove/0",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "overlay-incomplete",
       "message": "stage \"extra\" is new in this overlay, so it needs a `kind`",
+      "hint": "Add `kind:` (it is new in this overlay), or correct the name so it matches the one in the base template.",
       "file": ".factory/workflows/overlay.yaml",
       "line": 10,
       "column": 7,
-      "pointer": "/spec/stages/1"
+      "pointer": "/spec/stages/1",
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "unknown-gate",
       "message": "unknown gate \"missing\": not defined in this workflow's `gates` or in .factory/gates/",
+      "hint": "Use one of the gates that exist: \"tests\", \"visual\"; or define \"missing\".",
       "file": ".factory/workflows/overlay.yaml",
       "line": 11,
       "column": 59,
-      "pointer": "/spec/stages/2/gates/0"
+      "pointer": "/spec/stages/2/gates/0",
+      "keyword": null
     }
   ],
   "summary": {

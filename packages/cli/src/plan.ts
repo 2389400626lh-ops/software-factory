@@ -17,15 +17,10 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { createGitHubClient } from "@agentrail/github";
 import { defaultSeams } from "./defaults.ts";
 import { type EffectiveConfig, effectiveConfig } from "./effective.ts";
-import {
-  defaultBase,
-  gitTop,
-  readTreeAt,
-  resolveCommit,
-  type TreeCopy,
-} from "./git-config.ts";
+import { defaultBase, gitTop, readTreeAt, resolveCommit, type TreeCopy } from "./git-config.ts";
 import { PLAN_EXIT, type PlanArgs } from "./plan-args.ts";
 import { diffConfigs } from "./plan-diff.ts";
+import { diffOtherFiles } from "./plan-files.ts";
 import {
   CHECK_TITLE,
   checkTitle,
@@ -38,7 +33,7 @@ import {
 import type { Problem } from "./problems.ts";
 import type { Seams } from "./seams.ts";
 import { validateFactory } from "./validate.ts";
-import { findFactoryDir, loadWorkspace } from "./workspace.ts";
+import { findFactoryDir, loadWorkspace, type Workspace } from "./workspace.ts";
 
 export interface PlanRuntime {
   cwd: string;
@@ -86,8 +81,10 @@ async function locate(
   return { ok: true, top, dir, rel };
 }
 
-function load(dir: string | undefined): EffectiveConfig | undefined {
-  return dir === undefined ? undefined : effectiveConfig(loadWorkspace(dir));
+function load(dir: string | undefined): { ws: Workspace; config: EffectiveConfig } | undefined {
+  if (dir === undefined) return undefined;
+  const ws = loadWorkspace(dir);
+  return { ws, config: effectiveConfig(ws) };
 }
 
 /** Computes the plan. No output, no network. */
@@ -137,7 +134,8 @@ export async function computePlan(
       headDir === undefined
         ? undefined
         : validateFactory({ dir: headDir, cwd: headDir, seams: rt.seams ?? defaultSeams() });
-    const diff = diffConfigs(before, after);
+    const diff = diffConfigs(before?.config, after?.config);
+    const files = diffOtherFiles(before?.ws, after?.ws);
     const report: PlanReport = {
       ok: validation?.ok ?? true,
       factoryDir: rel,
@@ -150,7 +148,8 @@ export async function computePlan(
         problems: validation?.problems ?? [],
       },
       ...diff,
-      skipped: { base: before?.skipped ?? [], head: after?.skipped ?? [] },
+      files,
+      skipped: { base: before?.config.skipped ?? [], head: after?.config.skipped ?? [] },
     };
     return { ok: true, report, top };
   } finally {
@@ -220,7 +219,9 @@ async function publish(
     repo = repoFromRemote(url);
   }
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo))
-    return usage("--publish needs --repo owner/name (no GITHUB_REPOSITORY, no GitHub origin remote)");
+    return usage(
+      "--publish needs --repo owner/name (no GITHUB_REPOSITORY, no GitHub origin remote)",
+    );
   const apiUrl = rt.env.GITHUB_API_URL ?? "https://api.github.com";
   try {
     new URL(apiUrl);
