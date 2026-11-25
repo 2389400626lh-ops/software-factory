@@ -190,7 +190,13 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
     const reviews = await reviewsOf(slug, pull.number);
     const positions = currentPositions(reviews);
     const requests = positions.filter((r) => r.state.toUpperCase() === "CHANGES_REQUESTED");
-    const comments = reviews.filter((r) => r.state.toUpperCase() === "COMMENTED");
+    const requestIds = new Set(requests.map((r) => r.id));
+    // A later vote replaces this reviewer's position, but its earlier remarks still need answers.
+    const comments = reviews.filter((r) => {
+      const state = r.state.toUpperCase();
+      return state === "COMMENTED" || (state === "CHANGES_REQUESTED" && !requestIds.has(r.id));
+    });
+    const approvingReviews = reviews.filter((r) => r.state.toUpperCase() === "APPROVED");
     const approvals = positions.filter((r) => r.state.toUpperCase() === "APPROVED");
     let decided = 0;
     let needsRetry = approval.status === "changes_requested" || !!approval.guidance?.length;
@@ -199,7 +205,7 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
     const contributions = [
       ...requests.map((review) => ({ review, kind: "changes" as const })),
       ...comments.map((review) => ({ review, kind: "guidance" as const })),
-      ...approvals.map((review) => ({ review, kind: "inline" as const })),
+      ...approvingReviews.map((review) => ({ review, kind: "inline" as const })),
       ...approvals.map((review) => ({ review, kind: "vote" as const })),
     ];
     for (const { review, kind } of contributions) {

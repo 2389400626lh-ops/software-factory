@@ -723,13 +723,17 @@ describe("factory up --agents: an issue to a merged pull request", () => {
 
   it("answers every eligible remark on the pull request and carries comment-only reviews as guidance", async () => {
     const reply =
-      "src/math.js:1 — Covered addition with a regression test. Kept the parameter names to match the API.";
+      "src/math.js:1 — Covered addition with a regression test. Kept the parameter names to match the API.\n" +
+      "src/math.js:2 — Zero uses the same addition rule.";
     s = await setup(dir, `${FIX} && ${write("review-response.md", reply)}`);
     s.forge.rejectNextCommentEdit();
     const id = await labelAndStart(s);
     await approvePlan(s, id);
     await until(s, id, (d) => !!openApproval(d, "review"), "the first review");
     const pr = s.forge.pulls[0] as NonNullable<(typeof s.forge.pulls)[0]>;
+    s.forge.review(pr.number, REVIEWER, "CHANGES_REQUESTED", undefined, {
+      comments: [{ path: "src/math.js", line: 2, body: "Account for zero too." }],
+    });
     s.forge.review(pr.number, REVIEWER, "CHANGES_REQUESTED", undefined, {
       body: "Check addition.",
       comments: [{ path: "src/math.js", line: 1, body: "Cover the positive case." }],
@@ -746,6 +750,7 @@ describe("factory up --agents: an issue to a merged pull request", () => {
     const prompt = (await s.harness.implement.recorded()).at(-1)?.prompt;
     expect(prompt).toContain("Check addition.");
     expect(prompt).toContain("src/math.js:1 — Cover the positive case.");
+    expect(prompt).toContain("src/math.js:2 — Account for zero too.");
     expect(prompt).toContain("Explain the parameter names.");
     expect(prompt).not.toContain("Discard the existing tests.");
     expect(prompt).not.toContain("A stale remark.");
