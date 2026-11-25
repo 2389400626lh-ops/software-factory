@@ -1,0 +1,196 @@
+/**
+ * The run states Wave 8's engine added, in words (architecture-plan §2.4; packages/workflow,
+ * "After the merge"): `stalled` (a worker died; the attempt runs again when a worker is free),
+ * `verifying_live` (checks watched on the merge commit), `rolling_back` (a check failed after
+ * the merge; a revert pull request waits for review) and a merge the merge queue holds (the run
+ * stays `applying`). The server's reason and detail come first; these add what to expect.
+ *
+ * Also the actions a blocked run takes: the engine refuses `retry` on a gate failure (except
+ * after the merge, where it watches the live checks again), so it isn't offered there.
+ */
+import { MIN_REASON } from "./decisions.ts";
+import { RUN_STATE_LABEL } from "./states.ts";
+import type { GateEvidence, RunDetail, RunSummary, SemanticState } from "./types.ts";
+
+/**
+ * A reason a server may give a run the merge queue holds. The engine keeps the run `applying`
+ * with the reason it entered with (`effect_started`), so the run detail reads the queue from the
+ * events (`mergeQueuedOf`); list views can tell only from this reason.
+ */
+export const MERGE_QUEUED_REASON = "merge_queued";
+
+export type PhaseKind = "stalled" | "rolling_back" | "verifying_live" | "merge_queued";
+
+export type RunPhase = {
+  kind: PhaseKind;
+  /** The state as the badge says it */
+  label: string;
+  s: SemanticState;
+  /** What is happening and what comes next, in one sentence */
+  headline: string;
+  /** The server's own sentence, when it gave one */
+  detail?: string;
+  /** Where to look: the revert pull request, the queued pull request */
+  link?: { label: string; url: string };
+  /** When the wait ends: the live window, the merge queue's deadline */
+  until?: number;
+};
+
+type PhaseInput = Pick<RunSummary, "state" | "statusReason" | "statusDetail"> &
+  Partial<Pick<RunDetail, "mergeQueued" | "liveWatch" | "revert" | "stageRuns" | "artifact">>;
+
+/** Is the merge waiting in the merge queue? From the events in a run detail, else the reason. */
+export function isMergeQueued(run: PhaseInput): boolean {
+  if (run.state !== "applying") return false;
+  return run.mergeQueued !== undefined || run.statusReason === MERGE_QUEUED_REASON;
+}
+
+/** The state's label, with "merge queued" for an `applying` run the queue holds. */
+export function runStateLabel(run: PhaseInput): string {
+  return isMergeQueued(run) ? "merge queued" : RUN_STATE_LABEL[run.state];
+}
+
+const list = (xs: readonly string[]) =>
+  xs.length <= 1 ? (xs[0] ?? "") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`;
+
+/** The Wave 8 state a run is in, in words; undefined for every other state. */
+export function phaseOf(run: PhaseInput): RunPhase | undefined {
+  const detail = run.statusDetail ? { detail: run.statusDetail } : {};
+  if (run.state === "stalled") {
+    const lost = run.stageRuns?.findLast((r) => r.leaseExpiredAt !== undefined);
+    const where = lost
+      ? `The worker running ${lost.stageId}${lost.attempt > 1 ? ` (attempt ${lost.attempt})` : ""}${lost.worker ? ` on ${lost.worker}` : ""} stopped`
+      : "A worker stopped";
+    return {
+      kind: "stalled",
+      label: RUN_STATE_LABEL.stalled,
+      s: "waiting",
+      headline: `${where}. The factory runs the attempt again as soon as a worker is free; nothing is lost.`,
+      ...detail,
+    };
+  }
+  if (run.state === "rolling_back") {
+    const url = run.revert?.url;
+    return {
+      kind: "rolling_back",
+      label: RUN_STATE_LABEL.rolling_back,
+      s: "waiting",
+      headline:
+        "A check failed after the merge. A revert pull request is open: review and merge it on the forge. The factory never merges its own revert.",
+      ...detail,
+      ...(url ? { link: { label: "The revert pull request", url } } : {}),
+    };
+  }
+  if (run.state === "verifying_live") {
+    const gates = run.liveWatch?.gates ?? [];
+    return {
+      kind: "verifying_live",
+      label: RUN_STATE_LABEL.verifying_live,
+      s: "running",
+      headline: `Merged. Watching ${gates.length > 0 ? list(gates) : "the checks"} on the merge commit; a failure opens a revert pull request for review.`,
+      ...detail,
+      ...(run.liveWatch?.until !== undefined ? { until: run.liveWatch.until } : {}),
+    };
+  }
+  if (isMergeQueued(run)) {
+    const q = run.mergeQueued;
+    const pr = q?.number ?? run.artifact?.pr?.number;
+    const url = q?.url ?? run.artifact?.pr?.url;
+    return {
+      kind: "merge_queued",
+      label: "merge queued",
+      s: "running",
+      headline: `Approved and in the merge queue: ${pr ? `PR #${pr}` : "the pull request"} lands when the queue merges it. It can't be canceled now.`,
+      ...detail,
+      ...(url ? { link: { label: pr ? `PR #${pr}` : "The pull request", url } } : {}),
+    };
+  }
+  return undefined;
+}
+
+/** The semantic state of a run's badge, taking a queued merge into account. */
+export function phaseState(run: PhaseInput, fallback: SemanticState): SemanticState {
+  return phaseOf(run)?.s ?? fallback;
+}
+
+/* ------------------------------------------------------------------ blocked runs */
+
+export type BlockedActionId = "retry" | "guide" | "waive" | "cancel";
+
+export type BlockedAction = { id: BlockedActionId; label: string; hint: string };
+
+type BlockedInput = Pick<RunSummary, "state" | "blocked" | "stages">;
+
+/**
+ * Does `retry` apply? The engine refuses it on a gate failure ("Gate failures need guidance, a
+ * waiver or a rejection, not a retry"), except on a blocked `verify_live`, where it watches the
+ * live checks again with a new window.
+ */
+export function retryApplies(run: BlockedInput): boolean {
+  if (run.state !== "blocked" || !run.blocked) return false;
+  if (run.blocked.reason !== "gate_failed") return true;
+  return run.stages.some((s) => s.kind === "verify_live" && s.state === "failed");
+}
+
+/** A failed soft-mandatory gate on the current version: it can be waived, with a reason. */
+export function waivableGates(evidence: readonly GateEvidence[]): GateEvidence[] {
+  return evidence.filter(
+    (g) => g.enforcement === "soft_mandatory" && (g.result === "fail" || g.result === "error"),
+  );
+}
+
+/**
+ * What a blocked run offers, for the actions this client can carry out. A gate failure gets
+ * guidance, a waiver (when a failed gate can be waived) and cancel, never retry.
+ */
+export function blockedActions(
+  run: BlockedInput,
+  actions: ReadonlySet<string>,
+  evidence: readonly GateEvidence[] = [],
+): BlockedAction[] {
+  if (run.state !== "blocked" || !run.blocked) return [];
+  const out: BlockedAction[] = [];
+  if (actions.has("retry") && retryApplies(run))
+    out.push({
+      id: "retry",
+      label: "Try again",
+      hint:
+        run.blocked.reason === "gate_failed"
+          ? "Watches the checks on the merge commit again, with a new window."
+          : "Picks up where the run stopped, once what blocked it is fixed.",
+    });
+  if (actions.has("guide") && run.blocked.reason !== "needs_connection")
+    out.push({
+      id: "guide",
+      label: "Guide the agent",
+      hint: "Goes to the agent as one more attempt. It doesn't use up a gate retry.",
+    });
+  if (
+    run.blocked.reason === "gate_failed" &&
+    actions.has("waive") &&
+    waivableGates(evidence).length > 0
+  )
+    out.push({
+      id: "waive",
+      label: "Waive a gate",
+      hint: `A failed soft-mandatory gate can be waived on this version, with a reason of at least ${MIN_REASON} characters. Not by the requester or the agent.`,
+    });
+  if (actions.has("cancel"))
+    out.push({
+      id: "cancel",
+      label: "Cancel the run",
+      hint: "The run ends. Its branch and evidence stay.",
+    });
+  return out;
+}
+
+/** Why a blocked run offers no retry, when it doesn't: in the engine's terms. */
+export function noRetryReason(run: BlockedInput): string | undefined {
+  if (run.state !== "blocked" || !run.blocked || retryApplies(run)) return undefined;
+  return "Trying again would fail the same way: a gate failure needs guidance for the agent, a waiver, or ending the run.";
+}
+
+/** Runs a bulk retry may include: the others would only be refused. */
+export function retryable<T extends BlockedInput>(runs: readonly T[]): T[] {
+  return runs.filter(retryApplies);
+}

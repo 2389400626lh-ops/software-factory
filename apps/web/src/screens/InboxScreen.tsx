@@ -4,7 +4,8 @@
  */
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { GateSummary, RiskBadge, StageRail } from "@/components/bits";
+import { ReasonInput } from "@/components/agent/ReasonInput";
+import { GateSummary, RiskBadge, RunStateBadge, StageRail } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog } from "@/components/ui/dialog";
@@ -43,8 +44,9 @@ import {
   toggleSelected,
   triageOrder,
 } from "@/model/inbox";
+import { phaseOf } from "@/model/phase";
 import { BLOCKED } from "@/model/states";
-import type { InboxItem, Principal, SemanticState } from "@/model/types";
+import type { InboxItem, Principal, RunSummary, SemanticState } from "@/model/types";
 import { usePrefs } from "@/theme/prefs";
 
 type Prompt =
@@ -69,15 +71,30 @@ export function InboxScreen() {
   const runs = useRuns();
   const me = useMe();
   const people = usePeople();
-  const { client } = useFactory();
   const { scope } = usePrefs();
   const navigate = useNavigate();
   const now = useNow(1000);
   const connection = useConnection();
 
+  const { client } = useFactory();
   const items = useMemo(
-    () => filterScope(inbox.data ?? [], scope, me.id),
-    [inbox.data, scope, me.id],
+    () => filterScope(inbox.data ?? [], scope, me.id, client.ownerId),
+    [inbox.data, scope, me.id, client.ownerId],
+  );
+  // Runs in the states Wave 8 added: nothing to decide here, but worth knowing about
+  const watching = useMemo(
+    () =>
+      (runs.data ?? [])
+        .filter((r) => phaseOf(r) !== undefined)
+        .filter(
+          (r) =>
+            scope === "team" ||
+            me.id === client.ownerId ||
+            r.requesterId === me.id ||
+            r.waitingOnId === me.id,
+        )
+        .sort((a, b) => b.updatedAt - a.updatedAt),
+    [runs.data, scope, me.id, client.ownerId],
   );
   const groups = useMemo(() => groupInbox(items), [items]);
   const order = useMemo(() => triageOrder(groups), [groups]);
@@ -314,7 +331,7 @@ export function InboxScreen() {
               ? "Switch to Team to see what others are deciding."
               : "Every run is moving on its own."
           }
-          tall
+          tall={watching.length === 0}
         />
       ) : (
         groups.map((g) => (
@@ -356,7 +373,9 @@ export function InboxScreen() {
                       : undefined
                   }
                   answer={
-                    item.section === "questions" && item.actions ? rowAnswer(item, caps) : undefined
+                    item.section === "questions" && item.actions
+                      ? rowAnswer(item, caps, { id: me.id, ownerId: client.ownerId })
+                      : undefined
                   }
                   canAct={actionAllowed(item, caps.actions, caps.decide)}
                 />
@@ -365,6 +384,8 @@ export function InboxScreen() {
           </section>
         ))
       )}
+
+      {watching.length > 0 && <Watching runs={watching} now={now} />}
 
       <footer className="sf-keys">
         <span>
@@ -732,7 +753,7 @@ const PROMPT: Record<
   reject: {
     title: "Reject",
     label: "Why are you rejecting it?",
-    hint: `At least ${MIN_REASON} characters. Ends the run; nothing is merged.`,
+    hint: "Ends the run; nothing is merged.",
     send: "Reject and end the run",
     min: MIN_REASON,
   },
@@ -788,15 +809,68 @@ function PromptDialog({
           ))}
         </fieldset>
       )}
-      <TextArea
-        label={p.label}
-        hint={p.hint}
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        onSubmitShortcut={(v) => v.trim().length >= p.min && onSend(v.trim())}
-        minRows={3}
-        data-autofocus
-      />
+      {prompt.kind === "reject" ? (
+        <ReasonInput
+          label={p.label}
+          hint={p.hint}
+          value={text}
+          onChange={setText}
+          min={p.min}
+          onSubmitShortcut={onSend}
+        />
+      ) : (
+        <TextArea
+          label={p.label}
+          hint={p.hint}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onSubmitShortcut={(v) => v.trim().length >= p.min && onSend(v.trim())}
+          minRows={3}
+          data-autofocus
+        />
+      )}
     </Dialog>
+  );
+}
+
+/**
+ * Runs in the states Wave 8 added, which need no decision here: a stalled run (the factory runs
+ * it again when a worker is free), a merge in the merge queue, post-merge CI being watched, and a
+ * rollback whose revert pull request waits for review on the forge.
+ */
+function Watching({ runs, now }: { runs: RunSummary[]; now: number }) {
+  return (
+    <section className="sf-inbox__section sf-inbox__watching" aria-labelledby="sec-watching">
+      <h2 id="sec-watching" className="sf-h sf-inbox__sechead">
+        Moving on its own · {runs.length}
+      </h2>
+      <ul className="sf-inbox__list">
+        {runs.map((r) => {
+          const phase = phaseOf(r);
+          if (!phase) return null;
+          return (
+            <li key={r.id} className="sf-row" data-phase-row={phase.kind}>
+              <span className="sf-row__icon sf-s" data-s={phase.s} aria-hidden="true">
+                {phase.kind === "rolling_back" ? "↶" : phase.kind === "stalled" ? "⏸" : "●"}
+              </span>
+              <div className="sf-row__body">
+                <Link to="/runs/$runId" params={{ runId: r.id }} className="sf-row__title">
+                  {r.title}
+                </Link>
+                <div className="sf-row__meta">
+                  <code>
+                    {r.template.name} v{r.template.version}
+                  </code>
+                  <RunStateBadge state={r.state} phase={phase} />
+                  <span>{phase.headline}</span>
+                  {phase.detail && <span className="sf-muted">{phase.detail}</span>}
+                  <span className="sf-muted">{relative(r.updatedAt, now)}</span>
+                </div>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }

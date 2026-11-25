@@ -44,12 +44,19 @@ describe("the demo shows agent runs next to the older demo runs", () => {
         .filter((r) => r.id.startsWith("r_a"))
         .map((r) => r.id)
         .sort(),
-    ).toEqual(["r_a01", "r_a02", "r_a03", "r_a04", "r_a05", "r_a06", "r_a07", "r_a08", "r_a09"]);
+    ).toEqual(Array.from({ length: 15 }, (_, i) => `r_a${String(i + 1).padStart(2, "0")}`));
     expect(runs.some((r) => r.id === "r_perf")).toBe(true);
     const inbox = await client.listInbox();
     expect(
       inbox.filter((i) => i.runId.startsWith("r_a")).map((i) => `${i.section}:${i.runId}`),
-    ).toEqual(["approvals:r_a02", "approvals:r_a05", "questions:r_a06", "blocked:r_a07"]);
+    ).toEqual([
+      "approvals:r_a02",
+      "approvals:r_a05",
+      "questions:r_a06",
+      "blocked:r_a07",
+      "blocked:r_a14",
+      "questions:r_a15",
+    ]);
   });
 });
 

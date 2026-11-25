@@ -102,9 +102,10 @@ describe("the demo agent runs", () => {
       const content = (d?.artifacts ?? [])
         .filter((a) => a.type !== "git/change")
         .map((a) => a.hash);
-      const transcripts = (d?.evidence ?? []).flatMap((c) =>
-        c.transcript ? [c.transcript.hash] : [],
-      );
+      const transcripts = [
+        ...(d?.evidence ?? []).flatMap((c) => (c.transcript ? [c.transcript.hash] : [])),
+        ...(d?.transcripts ?? []).map((t) => t.hash),
+      ];
       for (const hash of [...content, ...transcripts]) expect(b.blob(hash)).not.toBeNull();
     }
     expect(b.blob(`sha256:${"0".repeat(64)}`)).toBeNull();
@@ -120,7 +121,13 @@ describe("the demo agent runs", () => {
     expect(plan.verifyOnly).toBeUndefined();
     const review = toRunDetail(b.detail("r_a05", OWNER) as never);
     expect(review.readiness?.state).toBe("ready");
-    expect(review.transcripts?.[0]?.hash).toBe(BLOB_HASH.transcriptInvite);
+    // One transcript per agent stage attempt (Wave 8), not the evidence card's link
+    expect(review.stageTranscripts).toEqual([
+      { stageId: "triage", attempt: 1, hash: BLOB_HASH.transcriptTriage },
+      { stageId: "implement", attempt: 1, hash: BLOB_HASH.transcriptInvite },
+    ]);
+    expect(review.transcripts).toBeUndefined();
+    expect(review.limits).toEqual({ maxCostUsd: 6, maxMinutes: 120, maxGateRetries: 2 });
     expect(review.sandbox).toMatchObject({
       runner: "docker-local",
       pool: "laptop",
@@ -198,7 +205,7 @@ describe("the viewer's rights", () => {
         .inbox(OWNER)
         .map((i) => i.kind)
         .sort(),
-    ).toEqual(["approval", "approval", "blocked", "question"]);
+    ).toEqual(["approval", "approval", "blocked", "blocked", "question", "question"]);
   });
 });
 
@@ -469,7 +476,7 @@ describe("every other action kind", () => {
 describe("work items, the estimate and workflows", () => {
   it("lists every work item with its run, newest first", () => {
     const rows = backend().workItems();
-    expect(rows.length).toBe(9);
+    expect(rows.length).toBe(15);
     expect(rows[0]?.runIds).toEqual(["r_a01"]);
     for (const row of rows) expectValid("WorkItem", row.workItem);
   });

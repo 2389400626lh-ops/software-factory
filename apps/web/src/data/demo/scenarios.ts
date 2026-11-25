@@ -2,7 +2,10 @@
  * Demo agent runs of `dev.issue-to-pr`, one for every state a person meets (Milestone 1b): triage
  * running, a plan waiting for approval (a revision, with the plan it replaces), implementing,
  * gates failed and sent back, waiting for review with the readiness headline, waiting for an
- * answer, blocked on budget, merged, and reverted.
+ * answer, blocked on budget, merged, and reverted. Wave 8 adds a run in each state the engine
+ * gained: stalled (its worker died), a merge in the merge queue, verifying live (post-merge CI),
+ * rolling back (a revert pull request waits for review), blocked on a failed gate with its
+ * retries used up, and a question asked of the requester that the factory's owner may answer.
  *
  * Written in the API's own shapes (`RunDetailResponse`, `ApprovalView`, catalog events), not the
  * UI's view types: the demo backend serves them through the same mapping as a real server, and
@@ -22,6 +25,7 @@ import type {
   Principal,
   QuestionView,
   RiskTier,
+  RunDetailResponse,
   RunStatus,
   RunSummary,
   StageRailItem,
@@ -42,6 +46,10 @@ export type AgentRun = {
   approvals: StoredApproval[];
   question?: QuestionView;
   estimate?: CostEstimate;
+  /** The run's budgets, as `RunDetailResponse.limits` names them */
+  limits?: RunDetailResponse["limits"];
+  /** One transcript per agent stage attempt that recorded one */
+  transcripts?: NonNullable<RunDetailResponse["transcripts"]>;
 };
 
 export const OWNER: Principal = { kind: "user", id: "u_avery", displayName: "Avery Lin" };
@@ -112,7 +120,11 @@ const STAGES: { id: string; kind: StageRailItem["kind"] }[] = [
   { id: "open_pr", kind: "effect" },
   { id: "review", kind: "approval" },
   { id: "merge", kind: "effect" },
+  { id: "verify_live", kind: "verify_live" },
 ];
+
+/** The demo factory's budgets: the workflow's defaults over the factory's. */
+export const DEMO_LIMITS = { maxCostUsd: 6, maxMinutes: 120, maxGateRetries: 2 } as const;
 
 type RailState = StageRailItem["state"];
 
@@ -315,6 +327,8 @@ function draft(log: Log, now: number, spec: Spec): Draft {
     artifacts: [],
     approvals: [],
     estimate: estimateFor(spec.risk, spec.cls),
+    limits: { ...DEMO_LIMITS },
+    transcripts: [],
     t0,
     spec,
     emit(type, min, actor, payload) {
@@ -371,6 +385,11 @@ function draft(log: Log, now: number, spec: Spec): Draft {
     template: { ...WORKFLOW, digest: WORKFLOW_DIGEST },
     configDigest: fakeSha("config"),
     initiator: BOT,
+    limits: {
+      max_cost_usd: DEMO_LIMITS.maxCostUsd,
+      max_minutes: DEMO_LIMITS.maxMinutes,
+      max_gate_retries: DEMO_LIMITS.maxGateRetries,
+    },
   });
   d.emit("timer.set", 0, COORDINATOR, {
     timerId: `timer_${spec.n}_budget`,
@@ -387,6 +406,7 @@ function draft(log: Log, now: number, spec: Spec): Draft {
 function triaged(d: Draft): void {
   const id = d.run.id;
   d.done("triage", 1, 1, 0.09);
+  d.transcripts?.push({ stage: { id: "triage", attempt: 1 }, hash: BLOB_HASH.transcriptTriage });
   d.emit("work_item.classified", 1, agentActor(id), {
     workItemId: d.workItem.id,
     class: d.spec.cls,
@@ -545,6 +565,11 @@ function change(d: Draft, o: ChangeOpts): BoundArtifact {
     time: d.run.time,
   };
   d.evidence.unshift(card);
+  if (o.transcript)
+    d.transcripts?.push({
+      stage: { id: "implement", attempt: o.attempt },
+      hash: BLOB_HASH[o.transcript],
+    });
   d.run.artifact = bound;
   d.run.gates = card.gateSummary;
   d.emit("stage.submitted", o.min, agentActor(id), {
@@ -574,7 +599,142 @@ const spend = (d: Draft, usd: number, activeMin: number) => {
 const finish = ({ t0: _t0, spec: _s, emit: _e, start: _st, done: _d, status: _x, ...run }: Draft) =>
   run as AgentRun;
 
-/** The nine demo runs. `now` anchors every timestamp; the same `now` gives the same runs. */
+/** A reviewed change, approved by the owner at `min`; the merge effector holds the approval. */
+function approveForMerge(d: Draft, bound: BoundArtifact, at: number, min: number): Actor {
+  const id = d.run.id;
+  const a = approval(d, "review", 1, "code_review", { name: "change", hash: bound.hash }, at);
+  a.status = "satisfied";
+  a.quorum[0] = { ...a.quorum[0], approvals: 1 } as StoredApproval["quorum"][number];
+  a.decisions.push({
+    actor: OWNER,
+    decision: "approve",
+    channel: "web",
+    at: iso(d.t0 + min * MIN),
+  });
+  d.status("running", "awaiting_approval", at, {
+    reason: "approval_requested",
+    detail: "Waiting for an approval",
+    waiting: { owner: OWNER, deadline: a.expiresAt },
+  });
+  d.emit("approval.decided", min, userActor(OWNER), {
+    runId: id,
+    approvalId: a.approvalId,
+    decision: "approve",
+    bindsTo: a.bindsTo,
+    channel: "web",
+  });
+  d.emit("approval.satisfied", min, COORDINATOR, {
+    runId: id,
+    approvalId: a.approvalId,
+    bindsTo: a.bindsTo,
+  });
+  d.status("awaiting_approval", "approved", min);
+  const merger: Actor = {
+    kind: "effector",
+    name: "github.merge_pull_request",
+    approvalId: a.approvalId,
+  };
+  // Only an effector moves a run to "applying": it holds the approval it applies
+  d.status("approved", "applying", min, { reason: "effect_started" }, merger);
+  d.run.approvals = { required: 1, received: 1, eligible: [OWNER, SECOND] };
+  d.run.lastPusher = BOT;
+  const card = d.evidence[0] as EvidenceCard;
+  card.quorum = d.run.approvals;
+  card.approvals = [
+    {
+      by: OWNER,
+      decision: "approve",
+      at: iso(d.t0 + min * MIN),
+      hash: bound.hash,
+      stale: false,
+      channel: "web",
+    },
+  ];
+  return merger;
+}
+
+/** The merge landed (`effect.succeeded`, then `change.resolved`); returns the merge commit. */
+function merged(d: Draft, bound: BoundArtifact, merger: Actor, min: number): string {
+  const id = d.run.id;
+  const mergeSha = fakeGit(`${id}:merge`);
+  d.emit("effect.succeeded", min, merger, {
+    runId: id,
+    idempotencyKey: `${id}:merge:1:github.merge_pull_request`,
+    effect: "github.merge_pull_request",
+    kind: "effector",
+    result: { status: "merged", mergeSha },
+    externalUrl: bound.url,
+  });
+  d.emit("change.resolved", min, COORDINATOR, {
+    runId: id,
+    resolution: "merged",
+    headSha: bound.git?.commit,
+    artifactHash: bound.hash,
+    mergeSha,
+    by: BOT,
+    url: bound.url,
+    observedVia: "webhook",
+  });
+  return mergeSha;
+}
+
+const LIVE_GATE = "post_merge_ci";
+
+/** `verify_live` starts: a post-merge pass over the merged change and its window's timer. */
+function watchLive(d: Draft, bound: BoundArtifact, mergeSha: string, min: number, window = 30) {
+  const id = d.run.id;
+  const stage = { id: "verify_live", attempt: 1 };
+  d.status("applying", "verifying_live", min, {
+    reason: "stage_started",
+    detail: `Watching ${LIVE_GATE} on ${mergeSha.slice(0, 12)}.`,
+    stage,
+  });
+  d.emit("stage.started", min, COORDINATOR, { runId: id, stage, kind: "verify_live" });
+  d.emit("gate.pass_started", min, COORDINATOR, {
+    runId: id,
+    stage,
+    passId: `pass_${d.spec.n}_live_1`,
+    trigger: "post_effect",
+    artifactHash: bound.hash,
+    gates: [LIVE_GATE],
+    plan: [
+      {
+        gate: LIVE_GATE,
+        kind: "builtin.required_checks",
+        enforcement: "hard_mandatory",
+        tier: "external",
+      },
+    ],
+  });
+  d.emit("timer.set", min, COORDINATOR, {
+    timerId: `pass_${d.spec.n}_live_1:window`,
+    purpose: "verify_live_window",
+    fireAt: iso(d.t0 + (min + window) * MIN),
+    runId: id,
+    stage,
+  });
+  d.run.reason = "stage_started";
+  d.run.detail = `Watching ${LIVE_GATE} on ${mergeSha.slice(0, 12)}.`;
+  d.run.currentStage = "verify_live";
+}
+
+/** The live gate's row on the merged change's card. */
+function liveRow(d: Draft, bound: BoundArtifact, row: Partial<GateRow>) {
+  const card = d.evidence[0] as EvidenceCard;
+  card.gates.push({
+    name: LIVE_GATE,
+    kind: "builtin.required_checks",
+    enforcement: "hard_mandatory",
+    state: "running",
+    artifactHash: bound.hash,
+    summary: "required checks on the merge commit",
+    ...row,
+  });
+  card.gateSummary = summarize(card.gates);
+  d.run.gates = card.gateSummary;
+}
+
+/** The demo runs (fifteen). `now` anchors every timestamp; the same `now` gives the same runs. */
 export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
   const out: AgentRun[] = [];
 
@@ -1066,7 +1226,7 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
     d.run.detail = reverted
       ? "Merged, then reverted nine hours later"
       : "Merged by the factory bot";
-    d.run.stages = rail("merge", "done", { skipPlan: true });
+    d.run.stages = rail("verify_live", "done", { skipPlan: true });
     d.run.approvals = { required: 1, received: 1, eligible: [OWNER, SECOND] };
     d.run.lastPusher = BOT;
     d.run.completedAt = iso(d.t0 + 32 * MIN);
@@ -1083,6 +1243,362 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
         channel: "web",
       },
     ];
+    out.push(finish(d));
+  }
+
+  // 10. Stalled: the worker running the implement stage stopped renewing its lease
+  {
+    const d = draft(log, now, {
+      n: "a10",
+      title: "Keep sessions in Redis",
+      body: "Sessions are lost on every deploy. Store them in Redis behind the session interface.",
+      issue: 1063,
+      cls: "refactor",
+      risk: "low",
+      age: 34,
+      triage: "triageSessions",
+    });
+    const id = d.run.id;
+    triaged(d);
+    d.start("implement", 1, 2);
+    d.emit("lease.expired", 20, COORDINATOR, {
+      leaseId: `lease_${d.spec.n}_implement_1`,
+      runId: id,
+      epoch: 1,
+      lastHeartbeatAt: iso(d.t0 + 19 * MIN),
+    });
+    const detail =
+      "The worker running implement (laptop-avery) stopped renewing its lease; the attempt runs again when a worker is free.";
+    d.status("running", "stalled", 20, {
+      reason: "lease_expired",
+      detail,
+      stage: { id: "implement", attempt: 1 },
+      waiting: { owner: OWNER, deadline: iso(d.t0 + (20 + 7 * 24 * 60) * MIN) },
+    });
+    d.run.status = "stalled";
+    d.run.reason = "lease_expired";
+    d.run.detail = detail;
+    d.run.waiting = waiting(OWNER, d.t0 + 20 * MIN);
+    d.run.stages = rail("implement", "running", { skipPlan: true });
+    d.run.currentStage = "implement";
+    spend(d, 0.64, 17);
+    out.push(finish(d));
+  }
+
+  // 11. Merge queued: approved, and the base branch has a merge queue
+  {
+    const d = draft(log, now, {
+      n: "a11",
+      title: "Run scheduled reports on the calendar day",
+      body: "Reports scheduled for 9:00 run at 10:00 after the clocks change.",
+      issue: 1059,
+      cls: "bugfix",
+      risk: "low",
+      age: 48,
+      triage: "triageTimezone",
+    });
+    const id = d.run.id;
+    triaged(d);
+    d.start("implement", 1, 2);
+    const bound = change(d, {
+      attempt: 1,
+      min: 10,
+      pr: 1077,
+      readiness: { state: "ready", headline: "Approved: 7 of 7 required checks passed" },
+      history: [{ attempt: 1, outcome: "passed", summary: "every mandatory gate passed" }],
+      claim: "A daily schedule adds one calendar day in the report's time zone.",
+      files: [
+        { path: "src/reports/schedule.ts", added: 6, removed: 2, status: "modified" },
+        { path: "test/reports/schedule.test.ts", added: 24, removed: 0, status: "modified" },
+      ],
+    });
+    d.done("implement", 1, 10, 0.57);
+    const merger = approveForMerge(d, bound, 14, 40);
+    d.emit("effect.succeeded", 41, merger, {
+      runId: id,
+      idempotencyKey: `${id}:merge:1:github.merge_pull_request`,
+      effect: "github.merge_pull_request",
+      kind: "effector",
+      result: { status: "queued", number: 1077, url: bound.url, queueEntryId: "MQE_1077" },
+      externalUrl: bound.url,
+    });
+    d.emit("timer.set", 41, COORDINATOR, {
+      timerId: `${id}:queue:1`,
+      purpose: "wait",
+      fireAt: iso(d.t0 + (41 + 24 * 60) * MIN),
+      runId: id,
+      stage: { id: "merge", attempt: 1 },
+    });
+    d.run.status = "applying";
+    // The engine keeps the run `applying` with its entry reason; the queue shows in the events.
+    // A server that names it gives this reason, so list views can say so too.
+    d.run.reason = "merge_queued";
+    d.run.detail = "PR #1077 is in the merge queue; it lands when the queue merges it";
+    d.run.stages = rail("merge", "running", { skipPlan: true });
+    d.run.currentStage = "merge";
+    spend(d, 0.66, 8);
+    out.push(finish(d));
+  }
+
+  // 12. Verifying live: merged; post-merge CI is watched on the merge commit
+  {
+    const d = draft(log, now, {
+      n: "a12",
+      title: "Label the audit log's time zone",
+      body: "The audit log shows UTC times without saying so.",
+      issue: 1065,
+      cls: "bugfix",
+      risk: "low",
+      age: 45,
+      triage: "triageAudit",
+    });
+    triaged(d);
+    d.start("implement", 1, 2);
+    const bound = change(d, {
+      attempt: 1,
+      min: 9,
+      pr: 1079,
+      readiness: { state: "ready", headline: "Merged: 7 of 7 required checks passed" },
+      history: [{ attempt: 1, outcome: "passed", summary: "every mandatory gate passed" }],
+      claim: "Every audit time now ends in UTC.",
+      files: [
+        { path: "src/audit/format.ts", added: 2, removed: 1, status: "modified" },
+        { path: "test/audit/__snapshots__/format.snap", added: 6, removed: 6, status: "modified" },
+      ],
+    });
+    d.done("implement", 1, 9, 0.41);
+    const merger = approveForMerge(d, bound, 13, 30);
+    const mergeSha = merged(d, bound, merger, 31);
+    watchLive(d, bound, mergeSha, 31);
+    liveRow(d, bound, { state: "running" });
+    d.run.status = "verifying_live";
+    d.run.stages = rail("verify_live", "running", { skipPlan: true });
+    spend(d, 0.5, 7);
+    out.push(finish(d));
+  }
+
+  // 13. Rolling back: post-merge CI failed; the revert pull request waits for review
+  {
+    const d = draft(log, now, {
+      n: "a13",
+      title: "Find accented words without the accent",
+      body: "Searching 'cafe' doesn't find 'café'.",
+      issue: 1054,
+      cls: "bugfix",
+      risk: "low",
+      age: 70,
+      triage: "triageSearch",
+    });
+    const id = d.run.id;
+    triaged(d);
+    d.start("implement", 1, 2);
+    const bound = change(d, {
+      attempt: 1,
+      min: 12,
+      pr: 1073,
+      readiness: {
+        state: "not_ready",
+        headline: "Merged, then post_merge_ci failed on the merge commit",
+      },
+      history: [{ attempt: 1, outcome: "passed", summary: "every mandatory gate passed" }],
+      claim: "The query and the index are both normalized without diacritics.",
+      files: [
+        { path: "src/search/normalize.ts", added: 11, removed: 2, status: "modified" },
+        { path: "test/search/normalize.test.ts", added: 19, removed: 0, status: "modified" },
+      ],
+    });
+    d.done("implement", 1, 12, 0.79);
+    const merger = approveForMerge(d, bound, 16, 25);
+    const mergeSha = merged(d, bound, merger, 26);
+    watchLive(d, bound, mergeSha, 26);
+    const stage = { id: "verify_live", attempt: 1 };
+    const passId = `pass_${d.spec.n}_live_1`;
+    d.emit("gate.result_recorded", 39, COORDINATOR, {
+      runId: id,
+      stage,
+      passId,
+      gate: LIVE_GATE,
+      kind: "builtin.required_checks",
+      enforcement: "hard_mandatory",
+      result: "fail",
+      artifactHash: bound.hash,
+      baseSha: mergeSha,
+      definitionDigest: fakeSha("gate:post_merge_ci"),
+      cached: false,
+      summary: "search-index rebuild failed on main",
+      evidence: [],
+    });
+    d.emit("gate.pass_completed", 39, COORDINATOR, {
+      runId: id,
+      stage,
+      passId,
+      artifactHash: bound.hash,
+      outcome: "failed",
+      stoppedAt: LIVE_GATE,
+    });
+    d.emit("stage.completed", 39, COORDINATOR, {
+      runId: id,
+      stage,
+      outcome: "failed",
+      error: { code: "verify_live_failed", message: `${LIVE_GATE} failed after the merge.` },
+    });
+    const detail = `${LIVE_GATE} failed after the merge: a revert pull request is opened for review.`;
+    d.status("verifying_live", "rolling_back", 39, { reason: "verify_live_failed", detail, stage });
+    const key = `${id}:revert:1:github.revert`;
+    d.emit("effect.requested", 39, COORDINATOR, {
+      runId: id,
+      stage: { id: "revert", attempt: 1 },
+      idempotencyKey: key,
+      effect: "github.revert",
+      kind: "outbox",
+      params: { reason: `${LIVE_GATE} failed after the merge.` },
+    });
+    d.emit(
+      "effect.succeeded",
+      40,
+      { kind: "system", component: "outbox" },
+      {
+        runId: id,
+        idempotencyKey: key,
+        effect: "github.revert",
+        kind: "outbox",
+        externalUrl: `https://github.com/${REPO}/pull/1081`,
+      },
+    );
+    liveRow(d, bound, {
+      state: "done",
+      result: "fail",
+      summary: "search-index rebuild failed on main",
+    });
+    d.run.status = "rolling_back";
+    d.run.reason = "verify_live_failed";
+    d.run.detail = detail;
+    d.run.stages = rail("verify_live", "failed", { skipPlan: true });
+    d.run.currentStage = "verify_live";
+    spend(d, 0.88, 11);
+    out.push(finish(d));
+  }
+
+  // 14. Blocked on a failed gate: fail_to_pass failed three times, the retries are used up
+  {
+    const d = draft(log, now, {
+      n: "a14",
+      title: "Compare webhook signatures in constant time",
+      body: "Webhook signatures are compared with ===. Use a constant-time comparison.",
+      issue: 1046,
+      cls: "bugfix",
+      risk: "low",
+      age: 63,
+      triage: "triageSignature",
+    });
+    const id = d.run.id;
+    triaged(d);
+    const failing = {
+      fail_to_pass: {
+        result: "fail" as const,
+        summary: "the new test passes on base too",
+        detail:
+          "verify › rejects a forged signature: passes before the change, so it doesn't show the fix",
+      },
+    };
+    for (const attempt of [1, 2, 3]) {
+      d.start("implement", attempt, 2 + (attempt - 1) * 14);
+      change(d, {
+        attempt,
+        min: 10 + (attempt - 1) * 14,
+        rows: failing,
+        readiness: {
+          state: "not_ready",
+          headline: "Not ready: fail_to_pass failed on every attempt (retries used up)",
+        },
+        history: [1, 2, 3]
+          .filter((n) => n <= attempt)
+          .map((n) => ({
+            attempt: n,
+            outcome: "gate_failed" as const,
+            summary: "fail_to_pass: the new test passes on base too",
+            failedGates: ["fail_to_pass"],
+            feedbackSent: n < 3,
+          })),
+        claim: "Signatures are compared with timingSafeEqual.",
+        files: [
+          { path: "src/webhooks/verify.ts", added: 5, removed: 2, status: "modified" },
+          { path: "test/webhooks/verify.test.ts", added: 21, removed: 0, status: "modified" },
+        ],
+      });
+      d.done("implement", attempt, 10 + (attempt - 1) * 14, 0.42);
+      if (attempt < 3)
+        d.emit("stage.retry_scheduled", 13 + (attempt - 1) * 14, COORDINATOR, {
+          runId: id,
+          stage: { id: "implement", attempt: attempt + 1 },
+          cause: "gate_failed",
+          gate: "fail_to_pass",
+          retriesUsed: attempt,
+          retriesMax: 2,
+        });
+    }
+    const detail =
+      "fail_to_pass failed on all three attempts: the new test passes on base too. Guide the agent, waive the gate, or end the run.";
+    d.status("running", "blocked", 41, {
+      reason: "gate_failed",
+      detail,
+      waiting: { owner: REQUESTER, deadline: iso(d.t0 + (41 + 7 * 24 * 60) * MIN) },
+      blocked: { gate: "fail_to_pass", retriesUsed: 2 },
+    });
+    d.run.status = "blocked";
+    d.run.reason = "gate_failed";
+    d.run.detail = detail;
+    d.run.blocked = { reason: "gate_failed", gate: "fail_to_pass", retries: { used: 2, max: 2 } };
+    d.run.waiting = waiting(REQUESTER, d.t0 + 41 * MIN);
+    d.run.stages = rail("implement", "failed", { skipPlan: true, attempts: { implement: 3 } });
+    d.run.currentStage = "implement";
+    spend(d, 1.35, 22);
+    out.push(finish(d));
+  }
+
+  // 15. A question asked of the requester; the factory's owner may answer it too
+  {
+    const d = draft(log, now, {
+      n: "a15",
+      title: "Format invoices in the customer's locale",
+      body: "Invoices always use en-US number and date formats.",
+      issue: 1067,
+      cls: "feature",
+      risk: "low",
+      age: 12,
+      triage: "triageLocale",
+    });
+    triaged(d);
+    d.start("implement", 1, 2);
+    const q: QuestionView = {
+      questionId: "q_a15_1",
+      stage: { id: "implement", attempt: 1 },
+      question:
+        "Should the currency follow the customer's locale too, or stay the account's currency?",
+      options: ["Follow the locale", "Keep the account's currency"],
+      askedAt: iso(d.t0 + 5 * MIN),
+      owner: REQUESTER,
+    };
+    d.question = q;
+    d.emit("run.input_requested", 5, agentActor(d.run.id), {
+      runId: d.run.id,
+      stage: q.stage,
+      questionId: q.questionId,
+      question: q.question,
+      options: q.options,
+    });
+    d.status("running", "awaiting_input", 5, {
+      reason: "input_requested",
+      detail: "The agent asked a question",
+      waiting: { owner: REQUESTER, deadline: iso(d.t0 + (5 + 3 * 24 * 60) * MIN) },
+    });
+    d.run.status = "awaiting_input";
+    d.run.reason = "input_requested";
+    d.run.detail = "The agent asked the requester a question and waits for the answer";
+    d.run.waiting = waiting(REQUESTER, d.t0 + 5 * MIN, 3);
+    d.run.stages = rail("implement", "waiting", { skipPlan: true });
+    d.run.currentStage = "implement";
+    spend(d, 0.22, 4);
     out.push(finish(d));
   }
 
@@ -1119,6 +1635,7 @@ export const DEMO_WORKFLOWS: WorkflowsResponse = [
       { id: "open_pr", kind: "effect", effector: "github.open_pull_request" },
       { id: "review", kind: "approval", approval: "code_review" },
       { id: "merge", kind: "effect", effector: "github.merge_pull_request" },
+      { id: "verify_live", kind: "verify_live", gates: ["post_merge_ci"] },
     ],
     intake: [
       { source: "github.issue_labeled", filter: "label = factory" },

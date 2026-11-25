@@ -10,7 +10,7 @@
 import type { ApprovalView, ArtifactView, PlanComment } from "@agentrail/contracts";
 import { REFUSAL_TEXT } from "../data/actions.ts";
 import { type DecideInput, NOT_AVAILABLE } from "../data/client.ts";
-import type { Decision, InboxItem, RunDetail } from "./types.ts";
+import type { Decision, InboxItem, Question, RunDetail } from "./types.ts";
 
 export type Availability = { enabled: true } | { enabled: false; reason: string };
 
@@ -79,15 +79,57 @@ export function rowDecision(
   return button.disabledReason ? no(button.disabledReason) : YES;
 }
 
-/** May the viewer answer the question on this row? */
+/** Who is looking: the viewer, and the factory's owner (`FactoryClient.ownerId`). */
+export type Viewer = { id: string; ownerId: string };
+
+/**
+ * May the viewer answer the agent's question? The person it asks may, and so may the factory's
+ * owner on anyone's run (the engine's rule: a question on an issue someone else filed would
+ * otherwise wait for a requester who isn't a user of this factory).
+ */
+export function mayAnswer(
+  question: Pick<Question, "ownerId"> | undefined,
+  viewer: Viewer,
+  caps: { actions: ReadonlySet<string> },
+): Availability {
+  if (!question) return no("Nothing is asked right now");
+  if (!caps.actions.has("answer")) return no(NOT_AVAILABLE);
+  if (viewer.id === viewer.ownerId) return YES;
+  if (question.ownerId === undefined || question.ownerId === viewer.id) return YES;
+  return no("The person asked, or the factory's owner, answers this");
+}
+
+/**
+ * May the viewer answer the question on this row? The factory's owner always may; anyone else
+ * follows the server's button (a `disabledReason` says why not).
+ */
 export function rowAnswer(
   item: Pick<InboxItem, "question" | "actions">,
   caps: { actions: ReadonlySet<string> },
+  viewer?: Viewer,
 ): Availability {
   if (!caps.actions.has("answer")) return no(NOT_AVAILABLE);
+  if (viewer && viewer.id === viewer.ownerId) return YES;
+  if (viewer && item.question?.ownerId === viewer.id) return YES;
   const button = item.actions?.find((a) => a.id === "answer");
   if (button?.disabledReason) return no(button.disabledReason);
   return YES;
+}
+
+/**
+ * A written reason the contract requires (a rejection, a waiver, a revert: at least
+ * `MIN_REASON` characters), checked before anything is sent, with what is still missing.
+ */
+export function reasonCheck(text: string, min = MIN_REASON): Availability & { count: string } {
+  const length = text.trim().length;
+  const count = `${Math.min(length, min)} of ${min} characters`;
+  if (length >= min) return { enabled: true, count };
+  const left = min - length;
+  return {
+    enabled: false,
+    count,
+    reason: `Write at least ${min} characters (${left} more)`,
+  };
 }
 
 export type DecisionDraft = { decision: Decision; comment: string; comments?: PlanComment[] };
@@ -106,7 +148,9 @@ export function validateDecision(d: DecisionDraft): Availability {
         );
   return length >= MIN_REASON
     ? YES
-    : no(`Say why you reject it (at least ${MIN_REASON} characters)`);
+    : no(
+        `Say why you reject it: at least ${MIN_REASON} characters${length > 0 ? ` (${MIN_REASON - length} more)` : ""}`,
+      );
 }
 
 /** The decision as the client sends it: the approval's id and the bindings that were on screen. */
@@ -241,4 +285,51 @@ export function exclusionReason(
   if (person.id === run.lastPusherId) return "pushed the last change";
   if (person.id === run.startedById) return "started the run";
   return "separation of duties";
+}
+
+/* ------------------------------------------------------------------ plan review history */
+
+export type PlanDecisionView = {
+  by: string;
+  at: string;
+  decision: ApprovalView["decisions"][number]["decision"];
+  channel: string;
+  comment?: string;
+  comments: PlanComment[];
+};
+
+export type PlanVersionHistory = {
+  /** 1-based */
+  version: number;
+  plan: ArtifactView;
+  status?: ApprovalView["status"];
+  decisions: PlanDecisionView[];
+};
+
+/**
+ * Every plan version, newest first, with the decisions taken on it and their line comments
+ * (`ApprovalView.decisions[].comments`): the plan review's history.
+ */
+export function planHistory(
+  run: Pick<RunDetail, "artifactViews" | "approvalViews">,
+): PlanVersionHistory[] {
+  const { all } = planVersions(run);
+  return all
+    .map((plan, i) => {
+      const approval = approvalOfPlan(run, plan);
+      return {
+        version: i + 1,
+        plan,
+        ...(approval ? { status: approval.status } : {}),
+        decisions: (approval?.decisions ?? []).map((d) => ({
+          by: d.actor.displayName ?? d.actor.id,
+          at: d.at,
+          decision: d.decision,
+          channel: d.channel,
+          ...(d.comment ? { comment: d.comment } : {}),
+          comments: [...(d.comments ?? [])].sort((a, b) => (a.line ?? 0) - (b.line ?? 0)),
+        })),
+      };
+    })
+    .reverse();
 }

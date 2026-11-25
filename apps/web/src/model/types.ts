@@ -302,7 +302,32 @@ export type StageRun = {
   inputTokens?: number;
   outputTokens?: number;
   error?: string;
+  /**
+   * The worker stopped renewing its lease (`lease.expired`): the run is `stalled` until a worker
+   * runs this attempt again. Cleared when a new lease is granted for it.
+   */
+  leaseExpiredAt?: number;
 };
+
+/** One agent stage attempt's transcript (`RunDetailResponse.transcripts`), fetched by hash. */
+export type StageTranscript = {
+  stageId: string;
+  attempt: number;
+  /** `sha256:<hex>` of the JSON lines of harness events, in the blob store */
+  hash: string;
+};
+
+/** The run's budgets (`RunDetailResponse.limits`, from `run.created.limits`). */
+export type RunLimits = { maxCostUsd?: number; maxMinutes?: number; maxGateRetries?: number };
+
+/**
+ * A merge the merge queue holds: the merge effect answered `queued`, and the run stays
+ * `applying` until the queue merges the pull request (`change.resolved`) or the run blocks.
+ */
+export type MergeQueued = { since: number; number?: number; url?: string };
+
+/** `verify_live`: the checks watched on the merge commit, until the window closes. */
+export type LiveWatch = { since: number; until?: number; gates: string[]; detail?: string };
 
 /** A revert of the merged change, asked for from the run (`revert` action, `github.revert`). */
 export type RevertRequest = {
@@ -357,6 +382,10 @@ export type RunSummary = {
   forgeStatus?: string;
   /** Where the run stands, in one plain sentence from the server */
   statusDetail?: string;
+  /** The machine-readable reason for the status (`RunSummary.reason`), such as `lease_expired` */
+  statusReason?: string;
+  /** Who a waiting status waits on (`RunSummary.waiting.owner`) */
+  waitingOnId?: string;
   /** Current artifact hash, so list views can check approval freshness without the detail */
   artifactHash?: string;
   /** Who may approve (from the policy), so list views can check bulk approval without the detail */
@@ -427,8 +456,21 @@ export type RunDetail = RunSummary & {
   estimate?: CostEstimate;
   /** The readiness headline of the current evidence card */
   readiness?: Readiness;
-  /** Agent transcripts in the blob store, newest card first */
+  /**
+   * Agent transcripts linked from evidence cards, newest card first. Only for a server that
+   * doesn't send `stageTranscripts` (from before Wave 8).
+   */
   transcripts?: EvidenceLink[];
+  /** One transcript per agent stage attempt, in the order the server lists them */
+  stageTranscripts?: StageTranscript[];
+  /** The run's budgets, to show spend against them */
+  limits?: RunLimits;
+  /** Gate retries used so far (the latest `stage.retry_scheduled` after a gate failure) */
+  gateRetriesUsed?: number;
+  /** The merge waits in the merge queue */
+  mergeQueued?: MergeQueued;
+  /** Post-merge checks being watched (`verifying_live`) */
+  liveWatch?: LiveWatch;
   /** Stage attempts with where they ran and what they spent, oldest first */
   stageRuns?: StageRun[];
   /** When the run's wall-clock budget runs out (`timer.set`, budget_wall_clock) */

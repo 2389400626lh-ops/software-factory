@@ -75,7 +75,8 @@ function DataSourceBadge() {
   const s = connection === "live" ? "pass" : connection === "offline" ? "fail" : "running";
   return (
     <span className="sf-nav__env sf-muted" data-source="api">
-      local{serverVersion ? ` · v${serverVersion}` : ""} ·{" "}
+      local{serverVersion ? ` · v${serverVersion}` : ""}
+      {client.capabilities.agents ? "" : " · verify-only"} ·{" "}
       <span className="sf-s" data-s={s}>
         {CONNECTION_LABEL[connection]}
       </span>

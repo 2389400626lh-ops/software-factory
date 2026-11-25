@@ -1,9 +1,13 @@
 /**
  * Trace: what the agent did and what it cost. Agent runs show each stage attempt (from the run's
- * events) and the agent's transcript by turn (harness events from the blob store); the older demo
- * runs show a span waterfall (affectUI TraceWaterfall and CostWaterfall).
+ * events) and, per attempt, the agent's transcript by turn: `RunDetailResponse.transcripts` names
+ * one blob of harness events (JSON lines) per stage attempt, fetched from the blob route when it
+ * is opened. A server from before Wave 8 links transcripts from evidence cards only; those show
+ * as before. The older demo runs show a span waterfall (affectUI TraceWaterfall and
+ * CostWaterfall).
  */
 import { useMemo } from "react";
+import { StageTranscripts } from "@/components/agent/StageTranscripts";
 import { TranscriptView } from "@/components/agent/TranscriptView";
 import { Hash, Section } from "@/components/bits";
 import { type CostStep, CostWaterfall } from "@/components/ui/cost-waterfall";
@@ -11,7 +15,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { TraceWaterfall } from "@/components/ui/trace-waterfall";
 import { useBlob } from "@/data/react";
 import { minutes, money } from "@/lib/format";
-import { parseTranscript } from "@/model/transcript";
+import { attemptTranscripts, parseTranscript } from "@/model/transcript";
 import type { EvidenceLink, RunDetail, TraceNode } from "@/model/types";
 
 export function toCostSteps(node: TraceNode): CostStep {
@@ -33,17 +37,26 @@ export function toCostSteps(node: TraceNode): CostStep {
 }
 
 /** One transcript from the blob store, read by turn. */
-function TranscriptPanel({ link }: { link: EvidenceLink }) {
-  const blob = useBlob(link.hash);
+function TranscriptBlob({ hash }: { hash: string }) {
+  const blob = useBlob(hash);
   const transcript = useMemo(
     () => (blob.status === "ready" ? parseTranscript(blob.blob.text) : undefined),
     [blob],
   );
   return (
-    <Section title={link.label ?? "Agent transcript"} aside={<Hash value={link.hash} />}>
+    <>
       {blob.status === "loading" && <Skeleton height={160} />}
       {blob.status === "failed" && <p className="sf-muted">Couldn't load it: {blob.error}</p>}
       {transcript && <TranscriptView transcript={transcript} />}
+    </>
+  );
+}
+
+/** A transcript an older server linked from an evidence card. */
+function TranscriptPanel({ link }: { link: EvidenceLink }) {
+  return (
+    <Section title={link.label ?? "Agent transcript"} aside={<Hash value={link.hash} />}>
+      <TranscriptBlob hash={link.hash} />
     </Section>
   );
 }
@@ -106,21 +119,38 @@ function StageAttempts({ run }: { run: RunDetail }) {
 }
 
 export function TraceTab({ run }: { run: RunDetail }) {
-  const transcripts = run.transcripts ?? [];
-  if (!run.trace && transcripts.length === 0 && (run.stageRuns?.length ?? 0) === 0)
+  const linked = run.transcripts ?? [];
+  const perAttempt = run.stageTranscripts;
+  if (
+    !run.trace &&
+    linked.length === 0 &&
+    (perAttempt?.length ?? 0) === 0 &&
+    (run.stageRuns?.length ?? 0) === 0
+  )
     return <p className="sf-muted">No trace recorded for this run yet.</p>;
   const steps = run.trace?.children?.map(toCostSteps) ?? [];
   return (
     <div className="sf-stack">
       <StageAttempts run={run} />
-      {transcripts.map((t) => (
-        <TranscriptPanel key={t.hash} link={t} />
-      ))}
-      {run.stageRuns && transcripts.length === 0 && (
-        <p className="sf-muted">
-          No transcript is linked to this run: the run detail carries one only on the evidence card
-          of a submitted change.
-        </p>
+      {perAttempt ? (
+        <Section title="Transcripts, one per stage attempt">
+          <StageTranscripts
+            rows={attemptTranscripts(perAttempt, run.stageRuns)}
+            renderTranscript={(hash) => <TranscriptBlob hash={hash} />}
+          />
+        </Section>
+      ) : (
+        <>
+          {linked.map((t) => (
+            <TranscriptPanel key={t.hash} link={t} />
+          ))}
+          {run.stageRuns && linked.length === 0 && (
+            <p className="sf-muted">
+              No transcript is linked to this run. This server sends no per-attempt transcripts (it
+              is older than Wave 8), so only an evidence card's link would show here.
+            </p>
+          )}
+        </>
       )}
       {run.trace && (
         <>

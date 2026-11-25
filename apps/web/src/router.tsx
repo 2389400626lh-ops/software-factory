@@ -42,7 +42,8 @@ const runRoute = createRoute({
 const planRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/runs/$runId/plan",
-  component: PlanReviewScreen,
+  // A verify-only server runs no agents: no plan to review
+  component: gated(PlanReviewScreen, "agents", "Plan review"),
 });
 
 const page = <P extends string>(path: P, component: () => React.ReactNode) =>

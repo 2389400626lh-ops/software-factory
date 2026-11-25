@@ -33,13 +33,16 @@ Which data the app shows:
 | Nothing answers `/api/v0/health` within 1.5 s | Demo fixtures, with a **demo data** badge in the nav (hover it for the reason) |
 | `?data=fixtures` in the URL | Demo fixtures, always |
 
-Over the API, the nav shows `local · v<version> · live` (or `reconnecting…`, `offline, retrying`).
-`client.capabilities` is the switch for everything a server may not have, and
-`connectHttpClient` sets it by asking: after `/health` and `/me` it reads `GET work-items` and
-`GET workflows`. A server that lists work items runs agents, so decisions, every action kind the
-API has, work items, the estimate and blobs are on; one that answers 404 or 501 is verify-only,
-and those controls are disabled with the reason, with Work items and Workflows hidden from the
-nav. Bulk approve has no route (every decision carries its own bindings), take over, re-route,
+Over the API, the nav shows `local · v<version> · live` (or `reconnecting…`, `offline, retrying`;
+a verify-only server adds `· verify-only`). `client.capabilities` is the switch for everything a
+server may not have, and `connectHttpClient` sets it from `/health`'s `capabilities` (Wave 8):
+`agents` turns on decisions, every action kind the API has, work items, the estimate, workflows,
+blobs and the plan review screen; `verify` alone is a verify-only server, which shows no agent
+screen or action (Work items and Workflows leave the nav, plan review says it doesn't apply); an
+empty list only reads. A server that sends no list (from before Wave 8) is probed as before:
+`GET work-items` and `GET workflows`, where a list means agents and a 404 or 501 means
+verify-only. `client.ownerId` is the factory's owner: over the API that is `GET me` (solo mode),
+in the demo Avery Lin. Bulk approve has no route (every decision carries its own bindings), take over, re-route,
 connect and pause have no action yet, and the Review queue, Runners and Connections have no read
 model, on any server. Insights reads `GET ledger`.
 
@@ -75,9 +78,30 @@ Agent runs (Milestone 1b), all in the demo data (`?data=fixtures`):
 - **A question** (`/runs/r_a06`): answer it from the run or the Inbox; the suggested answers fill
   the box.
 - **Gates failed and sent back** (`/runs/r_a04`), **blocked on budget** (`/runs/r_a07`: try again,
-  guide, cancel; the Sandbox tab shows spend over the estimate), **merged** (`/runs/r_a08`:
-  Revert), **reverted** (`/runs/r_a09`), **triage running** (`/runs/r_a01`), **implementing**
-  (`/runs/r_a03`).
+  guide, cancel; the Sandbox tab shows spend over the estimate and over the $6.00 cost limit),
+  **merged** (`/runs/r_a08`: Revert), **reverted** (`/runs/r_a09`), **triage running**
+  (`/runs/r_a01`), **implementing** (`/runs/r_a03`).
+
+The states Wave 8's engine added (the Inbox lists them under "Moving on its own"):
+
+- **Stalled** (`/runs/r_a10`): the worker running `implement` stopped renewing its lease. The run
+  header says the attempt runs again when a worker is free; the Sandbox tab marks the attempt, and
+  the Trace tab says why it has no transcript.
+- **Merge queued** (`/runs/r_a11`): approved, and the merge effect answered `queued`. The run stays
+  `applying` (it can't be canceled) until the queue merges PR #1077.
+- **Verifying live** (`/runs/r_a12`): merged; `post_merge_ci` is watched on the merge commit until
+  the window closes.
+- **Rolling back** (`/runs/r_a13`): `post_merge_ci` failed after the merge; a revert pull request
+  is open for review on the forge (the factory never merges its own revert).
+- **Blocked on a failed gate** (`/runs/r_a14`): `fail_to_pass` failed three times, the retries are
+  used up. No "Try again" (the engine refuses it): guide the agent, waive the soft-mandatory gate
+  (not as the requester), or cancel. The Sandbox tab shows 2 of 2 gate retries used.
+- **A question for the requester** (`/runs/r_a15`): asked of Marco Rossi, who filed the issue. As
+  Avery Lin, the factory's owner, you may answer it too, from the run or the Inbox.
+- **Transcripts** (Trace tab of any agent run): one per stage attempt, opened and fetched one at a
+  time; an attempt still running or stalled says why it has none.
+- **Limits** (Sandbox tab, and the run header's `limits:` line): cost, wall-clock time and gate
+  retries against the run's budgets.
 - **New work item** (Work items → New work item): the estimate, with its range and where the
   numbers come from, comes before "Start the run"; change the request and it must be asked again.
 - **Workflows**: the effective workflows, read-only: intake, stages in order, and what each runs.
@@ -131,7 +155,7 @@ The older demo runs:
 | Route | Screen | affectUI items | Our pieces |
 |---|---|---|---|
 | (shell) | Nav, Team/Mine, running-now pill, ⌘K, theme toggle, toasts | segmented-control, running-now, command-menu, icon-button, kbd, tooltip, toaster | `shell/Shell.tsx`, `shell/RunningPill.tsx`, `shell/CommandPalette.tsx` (CommandMenu in a native modal `<dialog>`) |
-| `/` | Needs you (Inbox): Approvals, Changed since you approved, Questions, Blocked | button, checkbox, kbd, dialog, text-area, empty-state, skeleton, toaster | `screens/InboxScreen.tsx`: rows, keyboard triage, bulk bar, answer/guide dialogs |
+| `/` | Needs you (Inbox): Approvals, Changed since you approved, Questions, Blocked; then "Moving on its own" (stalled, merge queued, verifying live, rolling back) | button, checkbox, kbd, dialog, text-area, empty-state, skeleton, toaster | `screens/InboxScreen.tsx`: rows, keyboard triage, bulk bar, answer/guide dialogs; `components/agent/RunPhase.tsx` |
 | `/runs` | Runs board grouped by state | card, segmented-control, skeleton | `screens/RunsScreen.tsx`, `components/bits.tsx` (StageRail, RunStateBadge, GateSummary) |
 | `/runs?view=table` | Runs table with guarded bulk approve, retry, cancel | data-table (read only), button | bulk bar over `model/bulk.ts` |
 | `/runs/$runId?tab=decision` | Decision view: binding (PR, commit, artifact hash, base), evidence above unverified claims, files, attempts, approvals, risk-tier friction | button, kbd, dialog, text-area, toaster | `screens/run/DecisionTab.tsx`, `DiffView` |
@@ -139,11 +163,11 @@ The older demo runs:
 | `…?tab=artifact` | Artifact by type: diff, IaC plan, hypothesis board, yardstick, question (thin) | diff-timeline, badge | `screens/run/ArtifactTab.tsx` |
 | `…?tab=gates` | Evidence blocks, re-run, waive (soft gates only, with a reason) | card, code-block, dialog, text-area | `screens/run/GatesTab.tsx` |
 | `…?tab=decision` (agent runs) | Readiness headline, the open approval with the viewer's rights, the question, a block's actions, revert on a merged run, the request, artifacts, estimate against spend | button, dialog, text-area, toaster | `screens/run/AgentDecisionTab.tsx`, `components/agent/DecisionControls.tsx` |
-| `/runs/$runId/plan` | Plan review: Markdown by line, line comments, approve or request changes bound to the plan's hash, the diff against the version it replaced | button, text-area, segmented-control, skeleton | `screens/PlanReviewScreen.tsx`, `components/agent/PlanDocument.tsx`, `PlanDiff.tsx` |
-| `…?tab=approvals` | Quorum per group, who is excluded and why, every decision with its comments, whether the viewer may decide (agent runs); policy, timeout ladder and audit trail (older demo runs) | — | `screens/run/ApprovalsTab.tsx` |
+| `/runs/$runId/plan` | Plan review: Markdown by line, line comments, approve or request changes bound to the plan's hash, the diff against the version it replaced, the review history (every version's decisions and line comments) | button, text-area, segmented-control, skeleton | `screens/PlanReviewScreen.tsx`, `components/agent/PlanDocument.tsx`, `PlanDiff.tsx`, `PlanHistory.tsx` |
+| `…?tab=approvals` | Quorum per group, who is excluded and why, every decision with its comment and line comments (with the quoted line), whether the viewer may decide (agent runs); policy, timeout ladder and audit trail (older demo runs) | — | `screens/run/ApprovalsTab.tsx`, `components/agent/LineComments.tsx` |
 | `…?tab=timeline` | Narrative / compact / raw | agent-trail, code-block, segmented-control | `screens/run/TimelineTab.tsx` |
-| `…?tab=trace` | Agent stage attempts (harness, model, tokens, cost) and the transcript by turn, from the blob store (agent runs); time and cost per step (older demo runs) | trace-waterfall, cost-waterfall, skeleton | `screens/run/TraceTab.tsx`, `components/agent/TranscriptView.tsx` |
-| `…?tab=sandbox` | Runner, isolation, pool, lease and worker; spend against the estimate and the wall-clock limit; every attempt (agent runs). Take control and release (older demo runs, thin) | button | `screens/run/SandboxTab.tsx` |
+| `…?tab=trace` | Agent stage attempts (harness, model, tokens, cost) and one transcript per stage attempt by turn (`RunDetailResponse.transcripts`, fetched from the blob store when opened; agent runs); time and cost per step (older demo runs) | trace-waterfall, cost-waterfall, skeleton | `screens/run/TraceTab.tsx`, `components/agent/StageTranscripts.tsx`, `TranscriptView.tsx` |
+| `…?tab=sandbox` | Runner, isolation, pool, lease and worker (a stalled attempt marked); spend against the run's limits (cost, time, gate retries), the estimate and the wall-clock deadline; every attempt (agent runs). Take control and release (older demo runs, thin) | button | `screens/run/SandboxTab.tsx`, `components/agent/LimitsView.tsx` |
 | `/insights` | Cost per accepted outcome, autonomy %, approval latency, acceptance per week; per kind of task; failures that keep coming back; flaky tests; recent merges | stat-card, trend-chart, change-summary, agent-ledger | `screens/InsightsScreen.tsx` over `model/insights.ts` (`@agentrail/ledger`'s functions) |
 | `/workflows` | The effective workflows, read-only: where each is defined, intake, stages in order with agent, gates, approval, effector and `when` | empty-state, skeleton | `screens/WorkflowsScreen.tsx`, `components/agent/WorkflowView.tsx` |
 | `/review` | Spot audits of auto-approved runs, judge calibration (thin) | review-center | `screens/ReviewQueueScreen.tsx` |
@@ -167,9 +191,15 @@ src/
     states.ts     run/gate/stage states → semantic states; blocked reasons with owner and action
     insights.ts   weekly windows over @agentrail/ledger's insights(): the server's numbers, exactly
     decisions.ts  agent-run approvals: may the viewer decide (the server's answer), what a decision
-                  must carry, plan comments and versions, the request bound to what was on screen
+                  must carry (the 10-character reason), plan comments, versions and history, the
+                  request bound to what was on screen; who may answer a question (the person asked
+                  or the factory's owner)
+    phase.ts      the run states Wave 8 added in words (stalled, verifying live, rolling back, a
+                  queued merge); what a blocked run offers (no retry on a gate failure)
+    limits.ts     spend against the run's limits
     markdown.ts   a plan's Markdown, one row per source line; line-diff.ts: two versions compared
-    transcript.ts an agent's transcript (harness events as JSON lines) by turn, read defensively
+    transcript.ts an agent's transcript (harness events as JSON lines) by turn, read defensively;
+                  each stage attempt paired with its transcript
     estimate.ts   the cost estimate in words; work-item.ts: the New work item form's state
   data/
     client.ts        the FactoryClient interface (the seam), capabilities, data source, connection state

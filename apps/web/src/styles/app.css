@@ -1540,6 +1540,70 @@ h3 {
   white-space: nowrap;
 }
 
+/* Wave 8: the run states the engine added (stalled, verifying live, rolling back, merge queued) */
+.sf-phase {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: var(--sf-radius);
+  background: var(--sf-tray);
+  color: var(--sf-ink);
+  border: 1px solid var(--sf-border);
+}
+.sf-phase p {
+  margin: 0;
+}
+.sf-phase p + p {
+  margin-top: 4px;
+}
+.sf-phase--compact {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.92em;
+}
+
+/* Spend against the run's limits: each row a dt/dd pair in the parent grid */
+.sf-limit {
+  display: contents;
+}
+.sf-limit__meter {
+  width: 120px;
+  height: 0.7em;
+  vertical-align: middle;
+}
+
+.sf-blocked__line {
+  margin: 0 0 8px;
+}
+.sf-blocked__hints {
+  margin-top: 8px;
+  font-size: 0.92em;
+}
+
+.sf-transcript {
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius);
+  padding: 6px 10px;
+}
+.sf-transcript > summary {
+  cursor: pointer;
+}
+.sf-transcript[open] > summary {
+  margin-bottom: 8px;
+}
+
+.sf-planhistory {
+  display: grid;
+  gap: 10px;
+}
+.sf-planhistory__head {
+  margin: 0;
+}
+.sf-linecomments {
+  margin: 4px 0 0 12px;
+}
+
 /*
  * A page rendered while hidden shows where every animation ends (src/lib/still.ts). Last in the
  * file, and !important, because it must win over the affectUI items' own animation rules.
