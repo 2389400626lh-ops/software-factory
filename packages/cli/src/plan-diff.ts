@@ -91,7 +91,8 @@ function diffDocument(
 ): LayerChanges[] {
   const doc = (after ?? before) as EffectiveDoc;
   const layers = new Map<string, LayerChanges>();
-  const own = () => layerOf(layers, "own", doc.file, doc.chain[doc.chain.length - 1]?.source ?? null);
+  const own = () =>
+    layerOf(layers, "own", doc.file, doc.chain[doc.chain.length - 1]?.source ?? null);
   const forLeaf = (leaf: Leaf) =>
     leaf.origin.role === "base" && leaf.origin.file !== null
       ? layerOf(layers, "base", leaf.origin.file, leaf.origin.source)
@@ -122,7 +123,9 @@ function diffDocument(
     let layer = own();
     if (after !== undefined && leaf.origin.role === "base" && leaf.origin.source !== null) {
       const template = afterConfig?.docs.find(
-        (d) => d.kind === "WorkflowTemplate" && d.chain[d.chain.length - 1]?.source === leaf.origin.source,
+        (d) =>
+          d.kind === "WorkflowTemplate" &&
+          d.chain[d.chain.length - 1]?.source === leaf.origin.source,
       );
       const stillSet = template?.leaves.some(
         (l) => identityOf(l) === id && sameValue(l.value, leaf.value),
@@ -169,7 +172,12 @@ function diffDocument(
     });
 }
 
-const REUSABLE: ReadonlySet<DocumentKind> = new Set(["Gate", "ApprovalPolicy", "TaskProfile", "Runner"]);
+const REUSABLE: ReadonlySet<DocumentKind> = new Set([
+  "Gate",
+  "ApprovalPolicy",
+  "TaskProfile",
+  "Runner",
+]);
 
 /** What changes between two effective configurations. Either may be undefined: no `.factory/`. */
 export function diffConfigs(

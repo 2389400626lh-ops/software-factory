@@ -51,7 +51,11 @@ export function writeSchemas(
     } else if (!options.write) {
       out.push({ path, action: current === undefined ? "missing" : "stale" });
     } else if (current !== undefined && !options.overwrite) {
-      out.push({ path, action: "skipped", why: "exists and differs; `factory schemas` refreshes it" });
+      out.push({
+        path,
+        action: "skipped",
+        why: "exists and differs; `factory schemas` refreshes it",
+      });
     } else {
       mkdirSync(dirname(abs), { recursive: true });
       writeFileSync(abs, file.content);

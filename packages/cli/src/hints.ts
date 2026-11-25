@@ -108,7 +108,7 @@ const BY_CODE: Record<string, string> = {
   "missing-rubric":
     "Create the rubric file, or correct the path (it is relative to .factory/, such as rubrics/code.md).",
   "cel-error":
-    "Fix the expression. Only the variables in scope at this position can be read, and CEL doesn't mix int and double (see the note in the message, and \"CEL scopes\" in packages/cli/README.md).",
+    'Fix the expression. Only the variables in scope at this position can be read, and CEL doesn\'t mix int and double (see the note in the message, and "CEL scopes" in packages/cli/README.md).',
   "cel-not-type-checked": "Nothing to change: the CEL checker in use is a stub.",
   "unrecognized-file":
     "Move the file into a directory `factory validate` reads (workflows, gates, approvals, profiles, runners, pools), or delete it.",

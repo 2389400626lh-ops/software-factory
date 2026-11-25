@@ -103,13 +103,16 @@ const ENGINE_DEFAULT: Origin = {
 const stripPrefix = (key: string, prefix: string) =>
   key === prefix ? "" : key.startsWith(`${prefix}.`) ? key.slice(prefix.length + 1) : key;
 
-const join2 = (a: string, b: string) => (b === "" ? a : b.startsWith("[") ? `${a}${b}` : `${a}.${b}`);
+const join2 = (a: string, b: string) =>
+  b === "" ? a : b.startsWith("[") ? `${a}${b}` : `${a}.${b}`;
 
 /** A leaf's key under `spec.<section>`, or undefined when it sits elsewhere. */
 function under(leaf: Leaf, ...path: string[]): string | undefined {
   if (path.some((seg, i) => leaf.path[i] !== seg)) return undefined;
   const prefix = path.join(".");
-  return leaf.key === prefix || leaf.key.startsWith(`${prefix}.`) || leaf.key.startsWith(`${prefix}[`)
+  return leaf.key === prefix ||
+    leaf.key.startsWith(`${prefix}.`) ||
+    leaf.key.startsWith(`${prefix}[`)
     ? leaf.key.slice(prefix.length).replace(/^\./, "")
     : undefined;
 }
@@ -217,14 +220,16 @@ export function explainWorkflow(config: EffectiveConfig, wf: EffectiveDoc): Expl
       });
     }
   }
-  for (const [key, d] of defaults) add("defaults", d.item ? key.replace(/=.*$/s, "") : key, d.value, d.origin);
+  for (const [key, d] of defaults)
+    add("defaults", d.item ? key.replace(/=.*$/s, "") : key, d.value, d.origin);
   const defaultRunner = defaults.get("runner");
 
   // stages: every field, and the runner a stage inherits when it names none.
   const stages = Array.isArray(spec.stages) ? spec.stages.filter(isRec) : [];
   for (const leaf of wf.leaves) {
     const rest = under(leaf, "spec", "stages");
-    if (rest !== undefined) add("stages", rest.replace(/^\[([^\]]+)\]/, "$1"), leaf.value, leaf.origin);
+    if (rest !== undefined)
+      add("stages", rest.replace(/^\[([^\]]+)\]/, "$1"), leaf.value, leaf.origin);
   }
   const RUNS_IN_A_SANDBOX = new Set(["agent", "gate", "verify_live"]);
   for (const stage of stages) {
@@ -364,7 +369,8 @@ const SECTIONS: Section[] = [
 
 export function formatExplanation(e: Explanation): string {
   const lines: string[] = [];
-  const label = e.workflow.version === null ? e.workflow.name : `${e.workflow.name}@${e.workflow.version}`;
+  const label =
+    e.workflow.version === null ? e.workflow.name : `${e.workflow.name}@${e.workflow.version}`;
   lines.push(`factory explain: workflow ${label}  ${e.workflow.file}`);
   if (e.chain.length > 1)
     lines.push(`extends: ${e.chain.map((c) => `${c.source} (${c.file})`).join(" → ")}`);
@@ -478,14 +484,18 @@ export async function explain(args: ExplainArgs, rt: ExplainRuntime): Promise<nu
     );
     if (resolved.ok) explanation.digests.config = resolved.plan.configDigest;
   } else if (!loaded.ok)
-    explanation.notes.push(`${config.ws.rootDisplay}/ does not validate: run \`factory validate\`.`);
+    explanation.notes.push(
+      `${config.ws.rootDisplay}/ does not validate: run \`factory validate\`.`,
+    );
 
   if (pin) {
     explanation.run = {
       ...pin,
       workflowUnchanged: explanation.digests.workflow === pin.template.digest,
       configUnchanged:
-        explanation.digests.config === null ? null : explanation.digests.config === pin.configDigest,
+        explanation.digests.config === null
+          ? null
+          : explanation.digests.config === pin.configDigest,
     };
     const runOrigin: Origin = {
       layer: "run",

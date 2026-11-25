@@ -182,11 +182,20 @@ export function flatten(
     if (Array.isArray(v)) {
       if (v.length === 0) return leaf(path, key, [], false);
       const mode = listMode(v);
-      if (mode === "id") orders.set(key, v.map((x) => String((x as Rec).id)));
-      if (mode === "value") orders.set(key, v.map((x) => JSON.stringify(x)));
+      if (mode === "id")
+        orders.set(
+          key,
+          v.map((x) => String((x as Rec).id)),
+        );
+      if (mode === "value")
+        orders.set(
+          key,
+          v.map((x) => JSON.stringify(x)),
+        );
       v.forEach((x, i) => {
         if (mode === "value") leaf([...path, i], `${key}[]`, x as LeafValue, true);
-        else go(x, [...path, i], mode === "id" ? `${key}[${String((x as Rec).id)}]` : `${key}[${i}]`);
+        else
+          go(x, [...path, i], mode === "id" ? `${key}[${String((x as Rec).id)}]` : `${key}[${i}]`);
       });
       return;
     }

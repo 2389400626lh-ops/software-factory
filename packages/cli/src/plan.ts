@@ -17,13 +17,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { createGitHubClient } from "@agentrail/github";
 import { defaultSeams } from "./defaults.ts";
 import { type EffectiveConfig, effectiveConfig } from "./effective.ts";
-import {
-  defaultBase,
-  gitTop,
-  readTreeAt,
-  resolveCommit,
-  type TreeCopy,
-} from "./git-config.ts";
+import { defaultBase, gitTop, readTreeAt, resolveCommit, type TreeCopy } from "./git-config.ts";
 import { PLAN_EXIT, type PlanArgs } from "./plan-args.ts";
 import { diffConfigs } from "./plan-diff.ts";
 import {
@@ -220,7 +214,9 @@ async function publish(
     repo = repoFromRemote(url);
   }
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo))
-    return usage("--publish needs --repo owner/name (no GITHUB_REPOSITORY, no GitHub origin remote)");
+    return usage(
+      "--publish needs --repo owner/name (no GITHUB_REPOSITORY, no GitHub origin remote)",
+    );
   const apiUrl = rt.env.GITHUB_API_URL ?? "https://api.github.com";
   try {
     new URL(apiUrl);
