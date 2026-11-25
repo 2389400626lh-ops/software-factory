@@ -8,6 +8,8 @@ export interface UpArgs {
   agents?: boolean;
   /** Allow the local sandbox provider: agents run on this machine without isolation. */
   devUnsafeLocalSandbox?: boolean;
+  /** Path to a JSON price table (USD per million tokens by model id or vendor/prefix*). */
+  prices?: string;
   /** The owner's GitHub login: their web-app actions, labels and reviews are one person. */
   owner?: string;
   repos?: string[];
@@ -48,6 +50,13 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
           return { ok: false, message: "--dev-unsafe-local-sandbox takes no value" };
         args.devUnsafeLocalSandbox = true;
         break;
+      case "--prices": {
+        const v = value();
+        if (!v || v.startsWith("-"))
+          return { ok: false, message: "--prices needs a JSON file path" };
+        args.prices = v;
+        break;
+      }
       case "--owner": {
         const v = value();
         if (!v || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(v))
@@ -122,13 +131,14 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
     return { ok: false, message: "--repo, --app and --github-token require --verify or --agents" };
   if (args.devUnsafeLocalSandbox && !args.agents)
     return { ok: false, message: "--dev-unsafe-local-sandbox requires --agents" };
+  if (args.prices && !args.agents) return { ok: false, message: "--prices requires --agents" };
   if (args.demo && args.verify) return { ok: false, message: "Choose --demo or --verify" };
   if (args.demo && args.agents) return { ok: false, message: "Choose --demo or --agents" };
   return { ok: true, args };
 }
 
 export const UP_USAGE_LINE =
-  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--owner <login>] [--dev-unsafe-local-sandbox]] [--repo owner/name]... [--app slug | --github-token]]";
+  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--owner <login>] [--prices <file>] [--dev-unsafe-local-sandbox]] [--repo owner/name]... [--app slug | --github-token]]";
 
 export const UP_USAGE = `up        Start the local factory: the coordinator's HTTP API and the web app on
           http://127.0.0.1:<port>, over the event store in the state directory.
@@ -144,6 +154,9 @@ up options:
                      runs of the factory's workflows (dev.issue-to-pr). Starts the workflow engine,
                      the model proxy (keys from ANTHROPIC_API_KEY / OPENAI_API_KEY) and the git
                      proxy (factory-net). Combines with --verify.
+  --prices <file>    JSON price table mapping model ids or vendor/prefix* to USD per million
+                     tokens (enables max_cost_usd caps in the model proxy and list-price
+                     estimates). Without a price for a model, runs keep the token cap.
   --owner <login>    Your GitHub login, so your labels, reviews and web-app actions are one person.
   --dev-unsafe-local-sandbox
                      Development only: run agents on this machine WITHOUT a sandbox, as you, with

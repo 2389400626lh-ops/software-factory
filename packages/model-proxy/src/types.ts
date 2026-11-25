@@ -4,7 +4,11 @@ export type Provider = "anthropic" | "openai";
 export interface Budget {
   maxTokens: number;
   maxRequests?: number;
-  /** Needs a price for every model the run may use; a model without a price is refused. */
+  /**
+   * Dollar budget for the run. Enforced for every model present in the registry's price table;
+   * behavior for unpriced models depends on `RegistryOptions.unpricedModel` (`"refuse"` by
+   * default, or `"allow"` to fail open on dollars while keeping `maxTokens`).
+   */
   maxUsd?: number;
 }
 
@@ -19,9 +23,12 @@ export interface RunGrant {
   expiresAt: number;
 }
 
+/** Legacy price shape (`inputUsdPerMTok` / `outputUsdPerMTok`). Prefer `ModelPrice` / `PriceTable`. */
 export interface Price {
   inputUsdPerMTok: number;
   outputUsdPerMTok: number;
+  cacheReadUsdPerMTok?: number;
+  cacheWriteUsdPerMTok?: number;
 }
 
 export interface Usage {
@@ -29,6 +36,10 @@ export interface Usage {
   outputTokens: number;
   /** Cache creation and cache read tokens (Anthropic). OpenAI includes these in input. */
   cacheTokens: number;
+  /** Cache read tokens when reported separately (Anthropic `cache_read_input_tokens`). */
+  cacheReadTokens?: number;
+  /** Cache write tokens when reported separately (Anthropic `cache_creation_input_tokens`). */
+  cacheWriteTokens?: number;
 }
 
 export type Outcome =

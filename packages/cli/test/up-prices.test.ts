@@ -1,0 +1,323 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { costEstimator } from "@agentrail/budgets";
+import type { CompiledFactory, CompiledWorkflow } from "@agentrail/workflow";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { parseUpArgs, UP_USAGE, UP_USAGE_LINE } from "../src/up-args.ts";
+import {
+  DEFAULT_RUN_MAX_TOKENS,
+  findUnpricedModels,
+  loadPricesFile,
+  startModelProxy,
+  warnUnpricedModels,
+} from "../src/up-model-proxy.ts";
+
+let dir: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "sf-p1-35-cli-prices-"));
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function fakeFactory(
+  workflows: Array<{
+    name: string;
+    version?: number;
+    factoryMaxCostUsd?: number;
+    workflowMaxCostUsd?: number;
+    factoryModel?: string;
+    workflowModel?: string;
+    stages: Array<{ id: string; model?: string; agentModel?: string; maxCostUsd?: number }>;
+  }>,
+): CompiledFactory {
+  const compiled: CompiledWorkflow[] = workflows.map((w) => ({
+    pin: { name: w.name, version: w.version ?? 1, digest: `sha256:${"0".repeat(64)}` },
+    configDigest: `sha256:${"1".repeat(64)}`,
+    source: { file: `.factory/workflows/${w.name}.yaml` },
+    definition: {
+      apiVersion: "factory/v1beta1",
+      kind: "WorkflowTemplate",
+      metadata: { name: w.name, version: w.version ?? 1 },
+      spec: {
+        defaults: {
+          ...(w.workflowModel === undefined ? {} : { model: w.workflowModel }),
+          ...(w.workflowMaxCostUsd === undefined
+            ? {}
+            : { limits: { max_cost_usd: w.workflowMaxCostUsd } }),
+        },
+        stages: w.stages.map((s) => ({
+          id: s.id,
+          kind: "agent" as const,
+          permissions: "read_only" as const,
+          outputs: [],
+          ...(s.model === undefined ? {} : { model: s.model }),
+          ...(s.maxCostUsd === undefined ? {} : { limits: { max_cost_usd: s.maxCostUsd } }),
+        })),
+      },
+    },
+    gates: {},
+    approvals: {},
+    agents: Object.fromEntries(
+      w.stages.map((s) => [
+        s.id,
+        {
+          meta: {
+            name: s.id,
+            description: `${s.id} agent`,
+            ...(s.agentModel === undefined ? {} : { model: s.agentModel }),
+          },
+          instructions: "Do work.",
+          digest: `sha256:${"2".repeat(64)}`,
+          source: `agents/${s.id}.md`,
+        },
+      ]),
+    ),
+    profiles: {},
+    runners: {},
+    pools: {},
+    routing: [],
+    factoryDefaults: {
+      ...(w.factoryModel === undefined ? {} : { model: w.factoryModel }),
+      ...(w.factoryMaxCostUsd === undefined
+        ? {}
+        : { limits: { max_cost_usd: w.factoryMaxCostUsd } }),
+    },
+  }));
+  return {
+    workflows: compiled,
+    intake: [],
+    get: (name, version) =>
+      compiled.find(
+        (c) => c.pin.name === name && (version === undefined || c.pin.version === version),
+      ),
+  };
+}
+
+describe("factory up --prices argument parsing", () => {
+  it("parses --prices with --agents (space and equals forms)", () => {
+    expect(parseUpArgs(["--agents", "--prices", "prices.json"])).toMatchObject({
+      ok: true,
+      args: { agents: true, prices: "prices.json" },
+    });
+    expect(parseUpArgs(["--agents", "--prices=/etc/factory/prices.json"])).toMatchObject({
+      ok: true,
+      args: { agents: true, prices: "/etc/factory/prices.json" },
+    });
+    expect(UP_USAGE_LINE).toContain("--prices <file>");
+    expect(UP_USAGE).toContain("--prices <file>");
+  });
+
+  it("rejects --prices without a value, without --agents, or with --demo", () => {
+    for (const bad of [
+      ["--agents", "--prices"],
+      ["--agents", "--prices", "--owner", "octocat"],
+      ["--prices", "prices.json"],
+      ["--demo", "--prices", "prices.json"],
+      ["--verify", "--prices", "prices.json"],
+    ]) {
+      expect(parseUpArgs(bad), bad.join(" ")).toMatchObject({ ok: false });
+    }
+  });
+});
+
+describe("loading and validating --prices <file>", () => {
+  it("loads a valid relative price file and rejects invalid files with clear errors", () => {
+    writeFileSync(
+      join(dir, "prices.json"),
+      JSON.stringify({
+        "anthropic/claude-sonnet-*": {
+          inputPerMTok: 1,
+          outputPerMTok: 5,
+          cacheReadPerMTok: 0.1,
+          cacheWritePerMTok: 1.25,
+        },
+        "openai/gpt-example": { inputPerMTok: 2, outputPerMTok: 8 },
+      }),
+    );
+    const loaded = loadPricesFile("prices.json", dir);
+    expect(loaded.ok).toBe(true);
+    if (!loaded.ok) return;
+    expect(loaded.value["anthropic/claude-sonnet-*"]).toEqual({
+      inputPerMTok: 1,
+      outputPerMTok: 5,
+      cacheReadPerMTok: 0.1,
+      cacheWritePerMTok: 1.25,
+    });
+
+    writeFileSync(
+      join(dir, "bad.json"),
+      JSON.stringify({ "anthropic/*/bad": { inputPerMTok: -3 } }),
+    );
+    const invalid = loadPricesFile("bad.json", dir);
+    expect(invalid.ok).toBe(false);
+    if (!invalid.ok) {
+      expect(invalid.error.message).toContain("bad.json");
+      expect(invalid.error.problems.length).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("startup warnings for unpriced models with max_cost_usd", () => {
+  it("warns once at startup naming the unpriced models when max_cost_usd is set", () => {
+    const factory = fakeFactory([
+      {
+        name: "dev.issue-to-pr",
+        workflowMaxCostUsd: 15,
+        stages: [
+          { id: "triage", model: "anthropic/claude-haiku-5-5" },
+          { id: "plan", agentModel: "anthropic/claude-sonnet-5-5" },
+          { id: "implement", model: "openai/gpt-6.2-sol" },
+        ],
+      },
+    ]);
+    const warnings: string[] = [];
+    const prices = { "anthropic/claude-sonnet-*": { inputPerMTok: 1, outputPerMTok: 5 } };
+
+    const msg = warnUnpricedModels(factory, prices, (m) => warnings.push(m));
+    expect(warnings).toHaveLength(1);
+    expect(msg).toBe(warnings[0]);
+    expect(msg).toContain("dev.issue-to-pr@1");
+    expect(msg).toContain("anthropic/claude-haiku-5-5");
+    expect(msg).toContain("openai/gpt-6.2-sol");
+    expect(msg).not.toContain("claude-sonnet-5-5");
+    expect(msg).toContain(DEFAULT_RUN_MAX_TOKENS.toLocaleString("en-US"));
+    expect(msg).toContain("--prices");
+  });
+
+  it("warns when max_cost_usd is set and no price file was passed", () => {
+    const factory = fakeFactory([
+      {
+        name: "dev.issue-to-pr",
+        factoryMaxCostUsd: 10,
+        stages: [{ id: "implement" }],
+      },
+    ]);
+    const warnings: string[] = [];
+    const msg = warnUnpricedModels(factory, undefined, (m) => warnings.push(m));
+    expect(warnings).toHaveLength(1);
+    expect(msg).toContain("no --prices file was supplied");
+    expect(msg).toContain("dev.issue-to-pr@1");
+  });
+
+  it("stays silent when every declared model is priced or no workflow sets max_cost_usd", () => {
+    const pricedFactory = fakeFactory([
+      {
+        name: "dev.issue-to-pr",
+        workflowMaxCostUsd: 15,
+        stages: [
+          { id: "triage", model: "anthropic/claude-haiku-5-5" },
+          { id: "implement", model: "anthropic/claude-sonnet-5-5" },
+        ],
+      },
+    ]);
+    const prices = { "anthropic/claude-*": { inputPerMTok: 1, outputPerMTok: 5 } };
+    const warnings: string[] = [];
+    expect(warnUnpricedModels(pricedFactory, prices, (m) => warnings.push(m))).toBeUndefined();
+    expect(warnings).toEqual([]);
+
+    const uncappedFactory = fakeFactory([
+      {
+        name: "dev.issue-to-pr",
+        stages: [{ id: "implement", model: "anthropic/claude-opus-5-5" }],
+      },
+    ]);
+    expect(findUnpricedModels(uncappedFactory, undefined).workflows).toEqual([]);
+    expect(warnUnpricedModels(uncappedFactory, undefined, (m) => warnings.push(m))).toBeUndefined();
+    expect(warnings).toEqual([]);
+  });
+});
+
+describe("one price table wired to both model proxy and cost estimator", () => {
+  it("enforces dollar budgets on priced models, keeps token cap on unpriced models, and feeds costEstimator", async () => {
+    writeFileSync(
+      join(dir, "prices.json"),
+      JSON.stringify({
+        "anthropic/claude-sonnet-*": {
+          inputPerMTok: 10,
+          outputPerMTok: 50,
+          cacheReadPerMTok: 1,
+          cacheWritePerMTok: 12.5,
+        },
+      }),
+    );
+    const loaded = loadPricesFile("prices.json", dir);
+    if (!loaded.ok) throw new Error(loaded.error.message);
+    const prices = loaded.value;
+
+    // 1. Model proxy enforces dollar cap on priced model, fails open on dollars (keeps token cap) on unpriced model.
+    const warnings: string[] = [];
+    const proxy = await startModelProxy({
+      env: { ANTHROPIC_API_KEY: "test-token-real-key" },
+      prices,
+      maxTokensPerRun: 500,
+      onWarn: (m) => warnings.push(m),
+      fetch: (async () =>
+        Response.json({
+          usage: { input_tokens: 100, output_tokens: 100 },
+        })) as unknown as typeof fetch,
+    });
+    try {
+      const token = await proxy.tokens.tokenFor("r_budget", { max_cost_usd: 0.005 });
+      const post = (model: string, maxTokens: number) =>
+        fetch(`${proxy.url}/anthropic/v1/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-api-key": token },
+          body: JSON.stringify({ model, max_tokens: maxTokens, messages: [] }),
+        });
+
+      // Priced model: reserving 200 output tokens at $50/MTok = $0.01 > $0.005 -> 402.
+      expect((await post("claude-sonnet-5-5", 200)).status).toBe(402);
+
+      // Unpriced model: fails open on dollars, warns once, still bounded by 500-token cap.
+      expect((await post("claude-haiku-5-5", 100)).status).toBe(200);
+      expect((await post("claude-haiku-5-5", 100)).status).toBe(200);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("anthropic/claude-haiku-5-5");
+      // 400 tokens settled -> next call reserving 200 exceeds 500-token cap -> 402.
+      expect((await post("claude-haiku-5-5", 200)).status).toBe(402);
+    } finally {
+      await proxy.close();
+    }
+
+    // 2. Without prices, startModelProxy keeps the token cap and does not refuse on dollars.
+    const noPricesProxy = await startModelProxy({
+      env: { ANTHROPIC_API_KEY: "test-token-real-key" },
+      maxTokensPerRun: 300,
+      fetch: (async () =>
+        Response.json({
+          usage: { input_tokens: 100, output_tokens: 100 },
+        })) as unknown as typeof fetch,
+    });
+    try {
+      const token = await noPricesProxy.tokens.tokenFor("r_tokens_only", { max_cost_usd: 0.0001 });
+      const post = (maxTokens: number) =>
+        fetch(`${noPricesProxy.url}/anthropic/v1/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-api-key": token },
+          body: JSON.stringify({ model: "claude-sonnet-5-5", max_tokens: maxTokens, messages: [] }),
+        });
+      expect((await post(100)).status).toBe(200);
+      expect((await post(200)).status).toBe(402);
+    } finally {
+      await noPricesProxy.close();
+    }
+
+    // 3. The exact same PriceTable feeds costEstimator's price fallback.
+    const estimator = costEstimator({ prices });
+    const estimate = estimator.estimate({
+      workflow: { name: "dev.issue-to-pr", version: 1, digest: `sha256:${"0".repeat(64)}` },
+      stages: [
+        { id: "implement", kind: "agent", model: "anthropic/claude-sonnet-5-5" },
+        { id: "verify", kind: "gate" },
+      ],
+      workItem: { class: "bugfix" },
+      history: [],
+    });
+    expect(estimate.basis.kind).toBe("prices");
+    // 150k * $10/MTok + 6k * $50/MTok = $1.50 + $0.30 = $1.80
+    expect(estimate.usd.expected).toBeCloseTo(1.8, 6);
+    expect(estimate.byStage[0]?.usd).toBeCloseTo(1.8, 6);
+  });
+});

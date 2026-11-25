@@ -26,11 +26,14 @@ export function extractUsage(_provider: Provider, value: unknown): Usage | undef
     pickObject((obj.message as Record<string, unknown> | undefined)?.usage) ??
     pickObject((obj.response as Record<string, unknown> | undefined)?.usage);
   if (!candidate) return undefined;
+  const cacheReadTokens = num(candidate.cache_read_input_tokens);
+  const cacheWriteTokens = num(candidate.cache_creation_input_tokens);
   return {
     inputTokens: num(candidate.input_tokens) || num(candidate.prompt_tokens),
     outputTokens: num(candidate.output_tokens) || num(candidate.completion_tokens),
-    cacheTokens:
-      num(candidate.cache_creation_input_tokens) + num(candidate.cache_read_input_tokens),
+    cacheTokens: cacheWriteTokens + cacheReadTokens,
+    ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
   };
 }
 
@@ -40,10 +43,14 @@ function pickObject(v: unknown): Record<string, unknown> | undefined {
 
 /** Vendors report cumulative counts, so the largest value seen for each field is the total. */
 export function mergeUsage(a: Usage, b: Usage): Usage {
+  const cacheReadTokens = Math.max(a.cacheReadTokens ?? 0, b.cacheReadTokens ?? 0);
+  const cacheWriteTokens = Math.max(a.cacheWriteTokens ?? 0, b.cacheWriteTokens ?? 0);
   return {
     inputTokens: Math.max(a.inputTokens, b.inputTokens),
     outputTokens: Math.max(a.outputTokens, b.outputTokens),
     cacheTokens: Math.max(a.cacheTokens, b.cacheTokens),
+    ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
   };
 }
 

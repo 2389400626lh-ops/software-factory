@@ -302,6 +302,51 @@ describe("costEstimator", () => {
         expect(emptyEst.basis.note).toContain("No list prices configured");
       }
     });
+
+    it("matches vendor/prefix* patterns for both qualified and bare stage models", () => {
+      const table: PriceTable = {
+        "anthropic/claude-sonnet-*": {
+          inputPerMTok: 3,
+          outputPerMTok: 15,
+          cacheReadPerMTok: 0.3,
+          cacheWritePerMTok: 3.75,
+        },
+        "anthropic/claude-*": { inputPerMTok: 1, outputPerMTok: 5 },
+        "openai/gpt-*": { inputPerMTok: 2, outputPerMTok: 8 },
+      };
+      const est = costEstimator({ prices: table }).estimate({
+        workflow: WORKFLOW,
+        stages: [
+          { id: "triage", kind: "agent", model: "claude-haiku-5-5" },
+          { id: "implement", kind: "agent", model: "claude-sonnet-5-5" },
+          { id: "review_helper", kind: "agent", model: "openai/gpt-6.2-sol" },
+        ],
+        workItem: {},
+        history: [],
+      });
+      expect(est.basis.kind).toBe("prices");
+      // triage (bare) -> anthropic/claude-* ($1/$5): 0.15*1 + 0.006*5 = 0.18
+      expect(est.byStage[0]?.usd).toBeCloseTo(0.18, 6);
+      // implement (bare) -> longest match anthropic/claude-sonnet-* ($3/$15): 0.15*3 + 0.006*15 = 0.54
+      expect(est.byStage[1]?.usd).toBeCloseTo(0.54, 6);
+      // review_helper (qualified) -> openai/gpt-* ($2/$8): 0.15*2 + 0.006*8 = 0.348
+      expect(est.byStage[2]?.usd).toBeCloseTo(0.348, 6);
+      expect(est.usd.expected).toBeCloseTo(0.18 + 0.54 + 0.348, 6);
+
+      // Specific bare wildcard beats catch-all "*" on qualified stage models
+      const withCatchAll = costEstimator({
+        prices: {
+          "*": { inputPerMTok: 99, outputPerMTok: 99 },
+          "claude-sonnet-*": { inputPerMTok: 3, outputPerMTok: 15 },
+        },
+      }).estimate({
+        workflow: WORKFLOW,
+        stages: [{ id: "implement", kind: "agent", model: "anthropic/claude-sonnet-5-5" }],
+        workItem: {},
+        history: [],
+      });
+      expect(withCatchAll.byStage[0]?.usd).toBeCloseTo(0.54, 6);
+    });
   });
 
   describe("property tests", () => {

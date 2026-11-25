@@ -1,32 +1,39 @@
 /**
- * The model proxy for `factory up --agents` (packages/model-proxy), and the run tokens it
- * accepts.
+ * The model proxy for `factory up --agents` (packages/model-proxy), its price table loader,
+ * startup price warnings, and the run tokens it accepts.
  *
  * - The upstream keys come from this process's environment (`ANTHROPIC_API_KEY`,
  *   `OPENAI_API_KEY`, and the optional `*_UPSTREAM_URL`s), are held in memory by the proxy and
  *   are never written anywhere, logged or handed to a sandbox.
  * - Each run gets one `sfrun_` token, issued the first time one of its agent attempts needs it,
  *   with the run's budget: a token cap always, and the run's `max_cost_usd` as a dollar cap when
- *   a price table covers its models. The token lives only in this process (the registry keeps its
- *   hash) and in the egress lane that presents it for the sandbox.
+ *   a price table is supplied. If a model has no price in the table, dollar enforcement fails open
+ *   for that model while the token cap stays in force, and a clear warning is printed.
  * - The token is revoked when the run ends (`revokeEnded`, called with the runs still active),
  *   and every token is revoked at shutdown.
  *
  * The proxy listens on 127.0.0.1 only. Boxes never reach it directly with a token: the egress
  * lane (up-sandboxes.ts) swaps the placeholder key the harness sends for the run's token.
  */
+import { resolve } from "node:path";
 import type { Limits } from "@agentrail/contracts";
 import {
   type Budget,
   createModelProxy,
-  type Price,
+  loadPriceTableFile,
+  normalizePriceTable,
+  type PriceInput,
+  type PriceTable,
+  type PriceTableResult,
   type Provider,
+  priceFor,
   type RunningProxy,
   RunRegistry,
   serveProxy,
   type UsageRecord,
   upstreamsFromEnv,
 } from "@agentrail/model-proxy";
+import type { CompiledFactory, CompiledWorkflow } from "@agentrail/workflow";
 
 /** A run's token cap when nothing else is configured: generous, but a hard stop. */
 export const DEFAULT_RUN_MAX_TOKENS = 50_000_000;
@@ -34,11 +41,13 @@ const DAY = 86_400_000;
 
 export type ModelProxyOptions = {
   env: Record<string, string | undefined>;
-  /** USD per million tokens by model id or `prefix*`; enables dollar caps. */
-  prices?: Record<string, Price>;
+  /** USD per million tokens by model id or `vendor/prefix*`; enables dollar caps. */
+  prices?: PriceInput;
   maxTokensPerRun?: number;
   port?: number;
   now?: () => number;
+  /** Called once per distinct unpriced model when a run with `max_cost_usd` hits one. */
+  onWarn?: (message: string) => void;
   /** One line per request, without tokens or keys (packages/model-proxy's usage record). */
   onUsage?: (record: UsageRecord) => void;
   /** Replaces the upstream fetch (tests). */
@@ -58,16 +67,135 @@ export type RunTokens = {
 export type ModelProxy = {
   url: string;
   providers: Provider[];
+  prices: PriceTable;
   tokens: RunTokens;
   registry: RunRegistry;
   close(): Promise<void>;
 };
 
+export type UnpricedModelsReport = {
+  /** Workflows that set `max_cost_usd` and have at least one unpriced (or unspecified) model. */
+  readonly workflows: readonly string[];
+  /** Distinct explicitly declared models missing from the price table. */
+  readonly missingModels: readonly string[];
+  /** True when at least one `max_cost_usd` workflow has an agent stage with no explicit model. */
+  readonly hasUnspecifiedModels: boolean;
+};
+
+/** Loads and validates a `--prices <file>` JSON price table relative to `cwd`. */
+export function loadPricesFile(filePath: string, cwd: string): PriceTableResult {
+  return loadPriceTableFile(resolve(cwd, filePath));
+}
+
+function isTemplateValue(value: string): boolean {
+  return value.includes("{{");
+}
+
+function workflowSetsMaxCost(workflow: CompiledWorkflow): boolean {
+  if (workflow.definition.spec.defaults?.limits?.max_cost_usd !== undefined) return true;
+  if (workflow.factoryDefaults.limits?.max_cost_usd !== undefined) return true;
+  return workflow.definition.spec.stages.some(
+    (s) => s.kind === "agent" && s.limits?.max_cost_usd !== undefined,
+  );
+}
+
+/**
+ * Finds workflows that set `max_cost_usd` while using models with no price in `prices`.
+ * Uses the same stage -> agent -> workflow -> factory model precedence as the workflow engine.
+ */
+export function findUnpricedModels(
+  factory: CompiledFactory,
+  prices: PriceInput | undefined,
+): UnpricedModelsReport {
+  const table = normalizePriceTable(prices);
+  const workflows = new Set<string>();
+  const missingModels = new Set<string>();
+  let hasUnspecifiedModels = false;
+
+  for (const w of factory.workflows) {
+    if (!workflowSetsMaxCost(w)) continue;
+    const wfDefaults = w.definition.spec.defaults ?? {};
+    const fd = w.factoryDefaults;
+    const wfName = `${w.pin.name}@${w.pin.version}`;
+
+    for (const stage of w.definition.spec.stages) {
+      if (stage.kind !== "agent") continue;
+      const agentName = stage.agent ?? stage.id;
+      const agent = w.agents[agentName];
+      const model = stage.model ?? agent?.meta.model ?? wfDefaults.model ?? fd.model;
+      if (model === undefined) {
+        if (!Object.hasOwn(table, "*")) {
+          hasUnspecifiedModels = true;
+          workflows.add(wfName);
+        }
+        continue;
+      }
+      if (isTemplateValue(model)) continue;
+      if (!priceFor(table, model)) {
+        missingModels.add(model);
+        workflows.add(wfName);
+      }
+    }
+  }
+
+  return {
+    workflows: [...workflows],
+    missingModels: [...missingModels],
+    hasUnspecifiedModels,
+  };
+}
+
+/**
+ * Formats and emits one startup warning when any workflow sets `max_cost_usd` and uses models
+ * without a price. Returns the emitted warning text, or `undefined` if every model is priced.
+ */
+export function warnUnpricedModels(
+  factory: CompiledFactory,
+  prices: PriceInput | undefined,
+  warn: (message: string) => void,
+  maxTokensPerRun: number = DEFAULT_RUN_MAX_TOKENS,
+): string | undefined {
+  const report = findUnpricedModels(factory, prices);
+  if (report.workflows.length === 0) return undefined;
+
+  const cap = maxTokensPerRun.toLocaleString("en-US");
+  const wfList = report.workflows.join(", ");
+  let message: string;
+  if (report.missingModels.length > 0) {
+    const extra = report.hasUnspecifiedModels ? " (and stages without an explicit model)" : "";
+    message = `max_cost_usd is set on ${wfList}, but no price is configured for model(s): ${report.missingModels.join(", ")}${extra}. Dollar budgets cannot be enforced for unpriced models; runs keep the token cap (${cap} tokens). Pass --prices <file> with prices for these models.`;
+  } else {
+    const empty = !prices || Object.keys(prices).length === 0;
+    message = empty
+      ? `max_cost_usd is set on ${wfList}, but no --prices file was supplied. Dollar budgets cannot be enforced; runs keep the token cap (${cap} tokens). Pass --prices <file> to enforce dollar caps.`
+      : `max_cost_usd is set on ${wfList}, which has agent stage(s) without an explicit model and no "*" fallback price. Dollar budgets cannot be enforced for unpriced models; runs keep the token cap (${cap} tokens).`;
+  }
+  warn(message);
+  return message;
+}
+
 export async function startModelProxy(options: ModelProxyOptions): Promise<ModelProxy> {
   const now = options.now ?? Date.now;
+  const maxTokens = options.maxTokensPerRun ?? DEFAULT_RUN_MAX_TOKENS;
   const upstreams = upstreamsFromEnv(options.env);
   const providers = Object.keys(upstreams) as Provider[];
-  const registry = new RunRegistry({ now, ...(options.prices ? { prices: options.prices } : {}) });
+  const prices = normalizePriceTable(options.prices);
+  const hasPrices = Object.keys(prices).length > 0;
+  const registry = new RunRegistry({
+    now,
+    ...(hasPrices ? { prices } : {}),
+    unpricedModel: "allow",
+    ...(options.onWarn
+      ? {
+          onUnpricedModel: (model, provider) => {
+            const name = provider && !model.includes("/") ? `${provider}/${model}` : model;
+            options.onWarn?.(
+              `model "${name}" has no price in the price table; dollar budget not enforced for this model (token cap of ${maxTokens.toLocaleString("en-US")} tokens still applies)`,
+            );
+          },
+        }
+      : {}),
+  });
   const handler = createModelProxy({
     upstreams,
     registry,
@@ -83,8 +211,8 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
   const revoked = new Set<string>();
 
   function budget(limits: Limits): Budget {
-    const out: Budget = { maxTokens: options.maxTokensPerRun ?? DEFAULT_RUN_MAX_TOKENS };
-    if (options.prices && limits.max_cost_usd !== undefined) out.maxUsd = limits.max_cost_usd;
+    const out: Budget = { maxTokens };
+    if (hasPrices && limits.max_cost_usd !== undefined) out.maxUsd = limits.max_cost_usd;
     return out;
   }
 
@@ -141,6 +269,7 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
   return {
     url: running.url,
     providers,
+    prices,
     tokens,
     registry,
     async close() {
