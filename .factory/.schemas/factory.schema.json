@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Factory",
+  "description": "factory.yaml: intake, pools, routing, defaults and budgets for one repository.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": {
+      "$ref": "common.schema.json#/$defs/ApiVersion"
+    },
+    "kind": {
+      "const": "Factory"
+    },
+    "metadata": {
+      "$ref": "common.schema.json#/$defs/Metadata"
+    },
+    "spec": {
+      "$ref": "#/$defs/FactorySpec"
+    }
+  },
+  "$defs": {
+    "Pack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+(?:\\.[0-9]+)?$"
+        }
+      }
+    },
+    "FactoryIntakeSource": {
+      "description": "An inbound event source and the workflow that handles it.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "common.schema.json#/$defs/IntakeSourceFields"
+        }
+      ],
+      "required": ["type", "workflow"],
+      "properties": {
+        "workflow": {
+          "$ref": "common.schema.json#/$defs/WorkflowRef"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "RoutingRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["when", "pool"],
+      "properties": {
+        "when": {
+          "$ref": "common.schema.json#/$defs/Cel"
+        },
+        "pool": {
+          "$ref": "common.schema.json#/$defs/PoolRef"
+        }
+      }
+    },
+    "RoutingDefault": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["default"],
+      "properties": {
+        "default": {
+          "$ref": "common.schema.json#/$defs/PoolRef"
+        }
+      }
+    },
+    "RoutingEntry": {
+      "type": "object",
+      "if": {
+        "type": "object",
+        "required": ["default"]
+      },
+      "then": {
+        "$ref": "#/$defs/RoutingDefault"
+      },
+      "else": {
+        "$ref": "#/$defs/RoutingRule"
+      }
+    },
+    "Budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "daily": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_cost_usd"],
+          "properties": {
+            "max_cost_usd": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
+        },
+        "monthly": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_cost_usd"],
+          "properties": {
+            "max_cost_usd": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
+        },
+        "max_concurrent_runs": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "FactorySpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pools", "routing"],
+      "properties": {
+        "packs": {
+          "description": "Domain packs this factory uses. Their digests are pinned in factory.lock.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Pack"
+          },
+          "minItems": 1
+        },
+        "intake": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "sources": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FactoryIntakeSource"
+              },
+              "minItems": 1
+            },
+            "admission": {
+              "description": "Admission defaults for every source.",
+              "$ref": "common.schema.json#/$defs/Admission"
+            }
+          }
+        },
+        "pools": {
+          "description": "The pools runs can be routed to, by name.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+          },
+          "additionalProperties": {
+            "$ref": "pool.schema.json#/$defs/PoolSpec"
+          },
+          "minProperties": 1
+        },
+        "routing": {
+          "description": "Rules are tried in order and the first match wins. Exactly one entry is the default, so no run is left without a pool.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoutingEntry"
+          },
+          "minItems": 1,
+          "contains": {
+            "type": "object",
+            "required": ["default"]
+          },
+          "minContains": 1,
+          "maxContains": 1
+        },
+        "defaults": {
+          "$ref": "common.schema.json#/$defs/Defaults"
+        },
+        "budgets": {
+          "$ref": "#/$defs/Budgets"
+        },
+        "retention": {
+          "description": "How long artifact bytes are kept, by artifact type or '<pack>/*'. Deleting bytes leaves a tombstone.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]*/(?:\\*|[a-z][a-z0-9_]*)$"
+          },
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "$ref": "common.schema.json#/$defs/Duration"
+              },
+              {
+                "const": "forever"
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

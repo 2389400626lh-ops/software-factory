@@ -83,7 +83,7 @@ function detectNode(dir: string, evidence: string[]): Omit<Stack, "devcontainer"
   if (declared) {
     pm = declared[1] as string;
     if (pm === "yarn") yarnMajor = Number(declared[2]);
-    evidence.push(`package.json packageManager: ${String(pkg.packageManager)}`);
+    evidence.push(`package.json packageManager: ${String(pkg.packageManager).split(/\s/)[0]}`);
   } else {
     const locks: Array<[string, string]> = [
       ["bun.lock", "bun"],
@@ -108,17 +108,17 @@ function detectNode(dir: string, evidence: string[]): Omit<Stack, "devcontainer"
   const test = script(["test"]);
   if (test && !/no test specified/.test(String(scripts.test))) {
     commands.test = run(test);
-    evidence.push(`package.json scripts.test: ${String(scripts.test)}`);
+    evidence.push("package.json scripts.test");
   }
   const lint = script(["lint"]);
   if (lint) {
     commands.lint = run(lint);
-    evidence.push(`package.json scripts.lint: ${String(scripts.lint)}`);
+    evidence.push("package.json scripts.lint");
   }
   const typecheck = script(["typecheck", "type-check", "check-types", "tsc", "types"]);
   if (typecheck) {
     commands.typecheck = run(typecheck);
-    evidence.push(`package.json scripts.${typecheck}: ${String(scripts[typecheck])}`);
+    evidence.push(`package.json scripts.${typecheck}`);
   } else if (existsSync(join(dir, "tsconfig.json")) && "typescript" in deps) {
     commands.typecheck = `${exec} tsc --noEmit`;
     evidence.push("tsconfig.json and a typescript dependency, no typecheck script");

@@ -46,10 +46,7 @@ function revisionLabel(r: PlanRevision): string {
   return r.rev !== null && r.rev !== r.commit ? `${r.rev} (${short(r.commit)})` : short(r.commit);
 }
 
-const show = (v: unknown): string => {
-  const text = JSON.stringify(v);
-  return text.length > 160 ? `${text.slice(0, 157)}…` : text;
-};
+const show = JSON.stringify;
 
 function changeLine(c: Change, marks: { add: string; remove: string; change: string }): string {
   switch (c.op) {
@@ -118,14 +115,6 @@ function notes(doc: DocumentPlan): string[] {
   return out;
 }
 
-/** A whole added or removed document is summed up; its file is the thing to read. */
-function wholeDocument(doc: DocumentPlan): string | undefined {
-  if (doc.status === "changed") return undefined;
-  const count = doc.layers.reduce((n, l) => n + l.changes.length, 0);
-  const from = doc.layers.filter((l) => l.role === "base").map((l) => l.source);
-  return `${plural(count, "value")}${from.length ? `, some inherited from ${from.join(", ")}` : ""}`;
-}
-
 /** A changed file's lines, as `+ line` and `- line`. */
 function fileLines(file: FileChange): string[] {
   const out = [...file.removed.map((l) => `- ${l}`), ...file.added.map((l) => `+ ${l}`)];
@@ -142,14 +131,12 @@ export function formatPlanText(report: PlanReport): string {
   lines.push(headline(report));
   for (const doc of report.documents) {
     lines.push("");
-    const whole = wholeDocument(doc);
-    lines.push(`${doc.id}  ${doc.status}  ${doc.file}${whole ? `  (${whole})` : ""}`);
-    if (!whole)
-      for (const layer of doc.layers) {
-        lines.push(`  ${layerLabel(layer)}`);
-        for (const c of layer.changes)
-          lines.push(`    ${changeLine(c, { add: "+", remove: "-", change: "~" })}`);
-      }
+    lines.push(`${doc.id}  ${doc.status}  ${doc.file}`);
+    for (const layer of doc.layers) {
+      lines.push(`  ${layerLabel(layer)}`);
+      for (const c of layer.changes)
+        lines.push(`    ${changeLine(c, { add: "+", remove: "-", change: "~" })}`);
+    }
     for (const note of notes(doc)) lines.push(`  ${note}`);
   }
   for (const file of report.files) {
@@ -170,67 +157,20 @@ export const CHECK_TITLE = "Factory config";
 /** GitHub renders a check run's summary up to 65,535 characters. */
 const SUMMARY_LIMIT = 60_000;
 
-const code = (s: string) => `\`${s.replaceAll("`", "'")}\``;
-
 export function formatPlanMarkdown(report: PlanReport): string {
-  const lines: string[] = [];
-  lines.push(`${code(revisionLabel(report.base))} → ${code(revisionLabel(report.head))}`);
-  lines.push("");
-  lines.push(`**${validity(report)}**`);
-  if (report.validation.problems.length > 0) {
-    lines.push("");
-    lines.push("```");
-    for (const p of report.validation.problems.slice(0, 100)) lines.push(problemLine(p));
-    if (report.validation.problems.length > 100)
-      lines.push(`… and ${report.validation.problems.length - 100} more`);
-    lines.push("```");
-  }
-  lines.push("");
-  lines.push(headline(report));
-  for (const doc of report.documents) {
-    lines.push("");
-    const whole = wholeDocument(doc);
-    lines.push(`### ${doc.id}: ${doc.status}`);
-    lines.push("");
-    lines.push(`${code(doc.file)}${whole ? ` · ${whole}` : ""}`);
-    if (!whole)
-      for (const layer of doc.layers) {
-        lines.push("");
-        lines.push(
-          layer.role === "own"
-            ? `*This file*`
-            : `*Inherited from ${code(layer.source ?? "a base template")} (${code(layer.file)})*`,
-        );
-        lines.push("");
-        lines.push("```diff");
-        for (const c of layer.changes)
-          lines.push(changeLine(c, { add: "+", remove: "-", change: "!" }));
-        lines.push("```");
-      }
-    for (const note of notes(doc)) {
-      lines.push("");
-      lines.push(`_${note[0]?.toUpperCase()}${note.slice(1)}._`);
-    }
-  }
-  for (const file of report.files) {
-    lines.push("");
-    lines.push(`### File ${file.path}: ${file.status}`);
-    const body = fileLines(file);
-    if (body.length > 0) {
-      lines.push("");
-      lines.push("```diff");
-      lines.push(...body);
-      lines.push("```");
-    }
-  }
-  if (report.skipped.head.length > 0) {
-    lines.push("");
-    lines.push(`Not in the plan (no usable document): ${report.skipped.head.map(code).join(", ")}`);
-  }
-  const text = lines.join("\n");
-  return text.length > SUMMARY_LIMIT
-    ? `${text.slice(0, SUMMARY_LIMIT)}\n\n… truncated. Run \`factory plan\` for the whole plan.\n`
-    : `${text}\n`;
+  // Render PR-authored paths, messages and values as literal text in the trusted check.
+  const plan = formatPlanText(report)
+    .trimEnd()
+    .split("\n")
+    .map((line) => `    ${line}`)
+    .join("\n");
+  const bytes = Buffer.from(plan);
+  const body =
+    bytes.length > SUMMARY_LIMIT
+      ? bytes.subarray(0, SUMMARY_LIMIT).toString("utf8") +
+        "\n… truncated. Run factory plan for the whole plan."
+      : plan.trimEnd();
+  return `${body}\n`;
 }
 
 export function formatPlanJson(report: PlanReport): string {

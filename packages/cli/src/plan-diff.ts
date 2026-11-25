@@ -84,9 +84,14 @@ function layerOf(
   return layer;
 }
 
+function sameOrder(order: string[] | undefined, target: string[]): boolean {
+  return order?.length === target.length && order.every((v, i) => v === target[i]);
+}
+
 function diffDocument(
   before: EffectiveDoc | undefined,
   after: EffectiveDoc | undefined,
+  beforeConfig: EffectiveConfig | undefined,
   afterConfig: EffectiveConfig | undefined,
 ): LayerChanges[] {
   const doc = (after ?? before) as EffectiveDoc;
@@ -97,6 +102,24 @@ function diffDocument(
     leaf.origin.role === "base" && leaf.origin.file !== null
       ? layerOf(layers, "base", leaf.origin.file, leaf.origin.source)
       : own();
+
+  // Walk back while the same change is already present in the immediate base.
+  // This also attributes edits made by an intermediate overlay in a longer chain.
+  const inheritedChange = (changed: (oldBase: EffectiveDoc, newBase: EffectiveDoc) => boolean) => {
+    let layer = own();
+    let i = 2;
+    while (before && after) {
+      const base = after.chain.at(-i);
+      if (!base || base.source !== before.chain.at(-i)?.source) break;
+      const id = `WorkflowTemplate ${base.source}`;
+      const oldBase = beforeConfig?.docs.find((d) => d.id === id);
+      const newBase = afterConfig?.docs.find((d) => d.id === id);
+      if (!oldBase || !newBase || !changed(oldBase, newBase)) break;
+      layer = layerOf(layers, "base", base.file, base.source);
+      i++;
+    }
+    return layer;
+  };
 
   const old = new Map((before?.leaves ?? []).map((l) => [identityOf(l), l] as const));
   const seen = new Set<string>();
@@ -117,23 +140,8 @@ function diffDocument(
   }
   for (const [id, leaf] of old) {
     if (seen.has(id)) continue;
-    // A value a base template set is gone. If that template still sets it, a later layer took
-    // it away (an overlay's `remove`, or the workflow no longer extends it): the change is the
-    // document's own. Otherwise the template itself dropped it.
-    let layer = own();
-    if (after !== undefined && leaf.origin.role === "base" && leaf.origin.source !== null) {
-      const template = afterConfig?.docs.find(
-        (d) =>
-          d.kind === "WorkflowTemplate" &&
-          d.chain[d.chain.length - 1]?.source === leaf.origin.source,
-      );
-      const stillSet = template?.leaves.some(
-        (l) => identityOf(l) === id && sameValue(l.value, leaf.value),
-      );
-      const stillExtended = after.chain.some((c) => c.source === leaf.origin.source);
-      if (template && stillExtended && !stillSet)
-        layer = layerOf(layers, "base", template.file, leaf.origin.source);
-    }
+    const contains = (d: EffectiveDoc) => d.leaves.some((l) => identityOf(l) === id);
+    const layer = inheritedChange((a, b) => contains(a) && !contains(b));
     layer.changes.push({
       op: "remove",
       path: leaf.key,
@@ -148,10 +156,19 @@ function diffDocument(
   if (before !== undefined && after !== undefined) {
     for (const [key, order] of after.orders) {
       const was = before.orders.get(key);
-      if (was === undefined || was.length !== order.length) continue;
-      if (was.every((v, i) => v === order[i])) continue;
-      if (new Set(was).size !== new Set([...was, ...order]).size) continue;
-      own().changes.push({
+      if (!was) continue;
+      const oldSet = new Set(was);
+      const newSet = new Set(order);
+      const kept = was.filter((v) => newSet.has(v));
+      const now = order.filter((v) => oldSet.has(v));
+      if (kept.every((v, i) => v === now[i])) continue;
+      const common = new Set(kept);
+      const matches = (d: EffectiveDoc, target: string[]) =>
+        sameOrder(
+          d.orders.get(key)?.filter((v) => common.has(v)),
+          target,
+        );
+      inheritedChange((a, b) => matches(a, kept) && matches(b, now)).changes.push({
         op: "reorder",
         path: key,
         pointer: null,
@@ -195,7 +212,7 @@ export function diffConfigs(
   for (const id of ids) {
     const a = old.get(id);
     const b = now.get(id);
-    const layers = diffDocument(a, b, after);
+    const layers = diffDocument(a, b, before, after);
     if (layers.length === 0 && a !== undefined && b !== undefined) {
       summary.documents.unchanged++;
       continue;

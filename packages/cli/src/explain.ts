@@ -19,8 +19,7 @@
  * output says so rather than guessing.
  *
  * Given a run id, the run's `run.created` event names the workflow version and the digests it was
- * pinned to. The values printed are the working tree's, so the explanation says whether they are
- * still the ones the run started with.
+ * pinned to. Use the first verification pass's base commit when available in local Git history.
  */
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -30,6 +29,7 @@ import {
   type EffectiveConfig,
   type EffectiveDoc,
   effectiveConfig,
+  flatten,
   type Leaf,
   type LeafValue,
   type Origin,
@@ -37,6 +37,7 @@ import {
 } from "./effective.ts";
 import { EXPLAIN_EXIT, type ExplainArgs, RUN_ID } from "./explain-args.ts";
 import { loadFactoryConfig } from "./gate-config.ts";
+import { gitTop, readTreeAt, type TreeCopy } from "./git-config.ts";
 import { allEvents, openLog, type StoreRuntime } from "./ledger.ts";
 import type { DocumentKind, Seams } from "./seams.ts";
 import { defaultStateDir } from "./up.ts";
@@ -45,6 +46,7 @@ import { findFactoryDir, loadWorkspace } from "./workspace.ts";
 
 export type Section =
   | "workflow"
+  | "factory"
   | "intake"
   | "defaults"
   | "stages"
@@ -52,6 +54,7 @@ export type Section =
   | "approvals"
   | "runners"
   | "profiles"
+  | "pools"
   | "run";
 
 export interface ExplainedValue {
@@ -68,7 +71,9 @@ export interface RunPin {
   id: string;
   template: { name: string; version: number; digest: string };
   configDigest: string;
-  /** Whether the working tree's workflow still has the digest the run is pinned to. */
+  /** Git revision used for the explanation, or null for the working tree. */
+  revision: string | null;
+  /** Whether this workflow still has the digest the run is pinned to. */
   workflowUnchanged: boolean;
   /** The same for the whole configuration digest; null when it can't be computed offline. */
   configUnchanged: boolean | null;
@@ -117,8 +122,6 @@ function under(leaf: Leaf, ...path: string[]): string | undefined {
     : undefined;
 }
 
-const itemPath = (leaf: Leaf, path: string) => (leaf.item ? path : path);
-
 function findWorkflow(config: EffectiveConfig, ref: string): EffectiveDoc | undefined {
   const [name, version] = ref.split("@");
   return config.docs
@@ -166,7 +169,7 @@ export function explainWorkflow(config: EffectiveConfig, wf: EffectiveDoc): Expl
   const elsewhere = ["stages", "gates", "approvals", "defaults"];
   for (const leaf of wf.leaves) {
     if (leaf.path[0] === "spec" && elsewhere.includes(String(leaf.path[1]))) continue;
-    add("workflow", itemPath(leaf, leaf.key), leaf.value, leaf.origin);
+    add("workflow", leaf.key, leaf.value, leaf.origin);
   }
 
   // intake: the factory.yaml sources that start this workflow.
@@ -178,12 +181,19 @@ export function explainWorkflow(config: EffectiveConfig, wf: EffectiveDoc): Expl
   sources.forEach((source, i) => {
     const ref = isRec(source) ? str(source.workflow) : undefined;
     if (ref === undefined) return;
-    const [name, version] = ref.split("@");
-    if (name === wf.name && (version === undefined || version === wf.version)) mine.add(i);
+    if (findWorkflow(config, ref) === wf) mine.add(i);
   });
   for (const leaf of factory?.leaves ?? []) {
     const p = leaf.path;
-    if (p[0] !== "spec" || p[1] !== "intake") continue;
+    if (p[0] !== "spec") continue;
+    if (p[1] !== "intake") {
+      if (p[1] !== "defaults")
+        add("factory", stripPrefix(leaf.key, "spec"), leaf.value, {
+          ...leaf.origin,
+          role: "factory",
+        });
+      continue;
+    }
     if (p[2] === "sources" && !mine.has(p[3] as number)) continue;
     if (p[2] === "admission" && mine.size === 0) continue;
     add("intake", stripPrefix(leaf.key, "spec.intake"), leaf.value, {
@@ -195,33 +205,18 @@ export function explainWorkflow(config: EffectiveConfig, wf: EffectiveDoc): Expl
     notes.push(`No intake source in ${factory.file} starts ${wf.name}.`);
 
   // defaults: factory.yaml's, overridden field by field by the workflow's.
-  const defaults = new Map<string, { value: LeafValue; origin: Origin; item: boolean }>();
-  const defaultLists = new Set<string>();
-  for (const [source, role] of [
-    [factory, "factory"],
-    [wf, undefined],
-  ] as const) {
-    const fresh = new Set<string>();
+  const defaults = new Map<string, { value: LeafValue; origin: Origin }>();
+  for (const source of [factory, wf]) {
     for (const leaf of source?.leaves ?? []) {
-      const rest = under(leaf, "spec", "defaults");
-      if (rest === undefined) continue;
-      // A list is replaced whole, not merged item by item.
-      if (leaf.item && defaultLists.has(rest) && !fresh.has(rest))
-        for (const key of [...defaults.keys()])
-          if (key.startsWith(`${rest}=`)) defaults.delete(key);
-      if (leaf.item) {
-        defaultLists.add(rest);
-        fresh.add(rest);
-      }
-      defaults.set(leaf.item ? `${rest}=${JSON.stringify(leaf.value)}` : rest, {
-        value: leaf.value,
-        origin: role === undefined ? leaf.origin : { ...leaf.origin, role },
-        item: leaf.item,
-      });
+      const path = under(leaf, "spec", "defaults");
+      if (path !== undefined)
+        defaults.set(path, {
+          value: leaf.value,
+          origin: source === factory ? { ...leaf.origin, role: "factory" } : leaf.origin,
+        });
     }
   }
-  for (const [key, d] of defaults)
-    add("defaults", d.item ? key.replace(/=.*$/s, "") : key, d.value, d.origin);
+  for (const [path, d] of defaults) add("defaults", path, d.value, d.origin);
   const defaultRunner = defaults.get("runner");
 
   // stages: every field, and the runner a stage inherits when it names none.
@@ -323,6 +318,22 @@ export function explainWorkflow(config: EffectiveConfig, wf: EffectiveDoc): Expl
     if (file) addFile("runners", "runner", file);
     else notes.push(`Runner ${name} is named but .factory/runners/ has no such runner.`);
   }
+  // Routing and runner pins can name a standalone pool document.
+  const poolNames = new Set<string>();
+  for (const rule of Array.isArray(factorySpec.routing) ? factorySpec.routing : []) {
+    if (isRec(rule)) {
+      const pool = str(rule.pool) ?? str(rule.default);
+      if (pool) poolNames.add(pool);
+    }
+  }
+  for (const name of runnerNames) {
+    const runner = doc("Runner", name)?.value.spec;
+    if (isRec(runner) && typeof runner.pool === "string") poolNames.add(runner.pool);
+  }
+  for (const name of poolNames) {
+    const file = doc("Pool", name);
+    if (file) addFile("pools", "pool", file);
+  }
   const profileNames = new Set<string>();
   const defaultProfile = isRec(spec.defaults) ? spec.defaults.profile : undefined;
   for (const v of [defaultProfile, ...stages.map((s) => s.profile)]) {
@@ -357,6 +368,7 @@ const ROLE_WORDS: Record<Role, string> = {
   approval: "approval file",
   runner: "runner file",
   profile: "profile file",
+  pool: "pool file",
   default: "engine default",
   params: "run parameters",
 };
@@ -371,6 +383,7 @@ function originLabel(o: Origin): string {
 const SECTIONS: Section[] = [
   "run",
   "workflow",
+  "factory",
   "intake",
   "defaults",
   "stages",
@@ -378,6 +391,7 @@ const SECTIONS: Section[] = [
   "approvals",
   "runners",
   "profiles",
+  "pools",
 ];
 
 export function formatExplanation(e: Explanation): string {
@@ -395,12 +409,18 @@ export function formatExplanation(e: Explanation): string {
     lines.push(
       `run ${r.id}: pinned to ${r.template.name}@${r.template.version} (${r.template.digest})`,
     );
+    lines.push(`  Values from ${r.revision ?? "the working tree"}.`);
     lines.push(
       r.workflowUnchanged
-        ? r.configUnchanged === false
-          ? "  The workflow is unchanged since the run started, but a gate or runner it uses has changed: the values below are not all the run's."
-          : "  The configuration is unchanged since the run started: the values below are the run's."
-        : "  The workflow has changed since the run started. The run keeps the version it started with; the values below are the working tree's, not the run's.",
+        ? "  Workflow digest matches the run."
+        : "  Workflow digest differs from the run.",
+    );
+    lines.push(
+      r.configUnchanged === null
+        ? "  Configuration digest unavailable."
+        : r.configUnchanged
+          ? "  Verification configuration digest matches the run."
+          : "  Verification configuration digest differs from the run.",
     );
   }
   const width = Math.min(
@@ -426,18 +446,15 @@ export function formatExplanation(e: Explanation): string {
 }
 
 export async function explain(args: ExplainArgs, rt: ExplainRuntime): Promise<number> {
-  const found = findFactoryDir(args.dir, rt.cwd);
-  if (!found.ok) {
-    rt.err(`factory: ${found.error}\n`);
-    return EXPLAIN_EXIT.notFound;
-  }
-  const config = effectiveConfig(loadWorkspace(found.root));
   let ref = args.subject;
-  let pin: Omit<RunPin, "workflowUnchanged" | "configUnchanged"> | undefined;
+  let baseSha: string | undefined;
+  let pin: Omit<RunPin, "workflowUnchanged" | "configUnchanged" | "revision"> | undefined;
   let params: Rec | undefined;
 
   if (RUN_ID.test(args.subject)) {
-    const dir = args.stateDir ? resolve(rt.cwd, args.stateDir) : defaultStateDir(rt.cwd);
+    const dir = args.stateDir
+      ? resolve(rt.cwd, args.stateDir)
+      : defaultStateDir(resolve(rt.cwd, args.dir ?? "."));
     // Opening a store creates it; a run can only be in one that already exists.
     if (!existsSync(join(dir, "factory.sqlite"))) {
       rt.err(
@@ -454,6 +471,13 @@ export async function explain(args: ExplainArgs, rt: ExplainRuntime): Promise<nu
     }
     try {
       for (const event of await allEvents(log.source)) {
+        if (
+          event.type === "gate.pass_started" &&
+          event.payload.runId === args.subject &&
+          baseSha === undefined
+        ) {
+          baseSha = event.payload.baseSha;
+        }
         if (event.type !== "run.created" || event.payload.runId !== args.subject) continue;
         pin = {
           id: event.payload.runId,
@@ -472,65 +496,95 @@ export async function explain(args: ExplainArgs, rt: ExplainRuntime): Promise<nu
     ref = `${pin.template.name}@${pin.template.version}`;
   }
 
-  const wf = findWorkflow(config, ref);
-  if (!wf) {
-    const names = config.docs
-      .filter((d) => d.kind === "WorkflowTemplate")
-      .map((d) => (d.version === null ? d.name : `${d.name}@${d.version}`));
-    rt.err(
-      `factory: no workflow ${ref} in ${config.ws.rootDisplay}/workflows${
-        pin ? ` (run ${pin.id} is pinned to it; it has been removed or renamed since)` : ""
-      }. Workflows: ${names.join(", ") || "none"}\n`,
+  const found = findFactoryDir(args.dir, rt.cwd);
+  let root = found.ok ? found.root : undefined;
+  let revision: string | null = null;
+  let tree: TreeCopy | undefined;
+  try {
+    if (baseSha && /^[a-f0-9]{40,64}$/.test(baseSha)) {
+      const top = await gitTop(resolve(rt.cwd, args.dir ?? "."));
+      if (top) {
+        const copy = await readTreeAt(top, baseSha, ".factory");
+        if (copy.ok) {
+          tree = copy.value;
+          if (tree.dir) {
+            root = tree.dir;
+            revision = baseSha;
+          }
+        }
+      }
+    }
+    if (!root) {
+      rt.err("factory: no local configuration available to explain\n");
+      return EXPLAIN_EXIT.notFound;
+    }
+    const config = effectiveConfig(loadWorkspace(root));
+    const wf = findWorkflow(config, ref);
+    if (!wf) {
+      const names = config.docs
+        .filter((d) => d.kind === "WorkflowTemplate")
+        .map((d) => (d.version === null ? d.name : `${d.name}@${d.version}`));
+      rt.err(
+        `factory: no workflow ${ref} in ${config.ws.rootDisplay}/workflows${
+          pin ? ` (run ${pin.id} is pinned to it; it has been removed or renamed since)` : ""
+        }. Workflows: ${names.join(", ") || "none"}\n`,
+      );
+      return EXPLAIN_EXIT.notFound;
+    }
+
+    const explanation = explainWorkflow(config, wf);
+    explanation.digests.workflow = await digestOf(wf.value.spec);
+    // The configuration digest covers the workflow, its gates and its runners. It is defined for
+    // workflows the verify pipeline runs: one gate stage, in a directory that validates.
+    const loaded = loadFactoryConfig(root, rt.seams);
+    if (loaded.ok && loaded.config) {
+      const resolved = await resolveVerifyPlan(
+        loaded.config,
+        wf.version === null ? wf.name : `${wf.name}@${wf.version}`,
+      );
+      if (resolved.ok) explanation.digests.config = resolved.plan.configDigest;
+    } else if (!loaded.ok)
+      explanation.notes.push(
+        `${config.ws.rootDisplay}/ does not validate: run \`factory validate\`.`,
+      );
+
+    if (pin) {
+      explanation.run = {
+        ...pin,
+        revision,
+        workflowUnchanged: explanation.digests.workflow === pin.template.digest,
+        configUnchanged:
+          explanation.digests.config === null
+            ? null
+            : explanation.digests.config === pin.configDigest,
+      };
+      const runOrigin: Origin = {
+        layer: "run",
+        role: "params",
+        file: null,
+        line: null,
+        column: null,
+        source: pin.id,
+      };
+      if (params) {
+        const { leaves } = flatten({ params }, () => runOrigin);
+        explanation.values.unshift(
+          ...leaves.map((leaf) => ({
+            section: "run" as const,
+            path: leaf.key,
+            value: leaf.value,
+            origin: runOrigin,
+            inheritedFrom: null,
+          })),
+        );
+      }
+    }
+
+    rt.out(
+      args.json ? `${JSON.stringify(explanation, null, 2)}\n` : formatExplanation(explanation),
     );
-    return EXPLAIN_EXIT.notFound;
+    return EXPLAIN_EXIT.ok;
+  } finally {
+    await tree?.dispose();
   }
-
-  const explanation = explainWorkflow(config, wf);
-  explanation.digests.workflow = await digestOf(wf.value.spec);
-  // The configuration digest covers the workflow, its gates and its runners. It is defined for
-  // workflows the verify pipeline runs: one gate stage, in a directory that validates.
-  const loaded = loadFactoryConfig(found.root, rt.seams);
-  if (loaded.ok && loaded.config) {
-    const resolved = await resolveVerifyPlan(
-      loaded.config,
-      wf.version === null ? wf.name : `${wf.name}@${wf.version}`,
-    );
-    if (resolved.ok) explanation.digests.config = resolved.plan.configDigest;
-  } else if (!loaded.ok)
-    explanation.notes.push(
-      `${config.ws.rootDisplay}/ does not validate: run \`factory validate\`.`,
-    );
-
-  if (pin) {
-    explanation.run = {
-      ...pin,
-      workflowUnchanged: explanation.digests.workflow === pin.template.digest,
-      configUnchanged:
-        explanation.digests.config === null
-          ? null
-          : explanation.digests.config === pin.configDigest,
-    };
-    const runOrigin: Origin = {
-      layer: "run",
-      role: "params",
-      file: null,
-      line: null,
-      column: null,
-      source: pin.id,
-    };
-    for (const [key, value] of Object.entries(params ?? {}))
-      explanation.values.unshift({
-        section: "run",
-        path: `params.${key}`,
-        value:
-          value === null || ["string", "number", "boolean"].includes(typeof value)
-            ? (value as LeafValue)
-            : JSON.stringify(value),
-        origin: runOrigin,
-        inheritedFrom: null,
-      });
-  }
-
-  rt.out(args.json ? `${JSON.stringify(explanation, null, 2)}\n` : formatExplanation(explanation));
-  return EXPLAIN_EXIT.ok;
 }

@@ -114,14 +114,21 @@ export async function computePlan(
 
     let head: PlanRevision;
     let headDir: string | undefined;
-    if (args.head !== undefined) {
-      const commit = await resolveCommit(top, args.head);
+    const headRev = args.head ?? args.sha;
+    if (headRev !== undefined) {
+      const commit = await resolveCommit(top, headRev);
       if (!commit.ok) return { ok: false, code: PLAN_EXIT.error, error: `--head: ${commit.error}` };
+      if (args.sha && args.sha !== commit.value)
+        return {
+          ok: false,
+          code: PLAN_EXIT.usage,
+          error: "--sha must match the planned head revision",
+        };
       const tree = await readTreeAt(top, commit.value, rel);
       if (!tree.ok) return { ok: false, code: PLAN_EXIT.error, error: tree.error };
       copies.push(tree.value);
       headDir = tree.value.dir;
-      head = { rev: args.head, commit: commit.value, how: "given", exists: headDir !== undefined };
+      head = { rev: headRev, commit: commit.value, how: "given", exists: headDir !== undefined };
     } else {
       headDir = existsSync(dir) ? dir : undefined;
       head = { rev: null, commit: null, how: "working-tree", exists: headDir !== undefined };
@@ -132,20 +139,34 @@ export async function computePlan(
     // Validation is of the planned configuration only: the base is whatever is in force.
     const validation =
       headDir === undefined
-        ? undefined
+        ? {
+            ok: false,
+            summary: { errors: 1, warnings: 0 },
+            problems: [
+              {
+                severity: "error" as const,
+                code: "no-factory-dir",
+                file: rel,
+                line: null,
+                column: null,
+                message: "The proposed revision has no factory configuration.",
+                hint: "Restore .factory/factory.yaml or run factory init.",
+              },
+            ],
+          }
         : validateFactory({ dir: headDir, cwd: headDir, seams: rt.seams ?? defaultSeams() });
     const diff = diffConfigs(before?.config, after?.config);
     const files = diffOtherFiles(before?.ws, after?.ws);
     const report: PlanReport = {
-      ok: validation?.ok ?? true,
+      ok: validation.ok,
       factoryDir: rel,
       base,
       head,
       validation: {
-        ok: validation?.ok ?? true,
-        errors: validation?.summary.errors ?? 0,
-        warnings: validation?.summary.warnings ?? 0,
-        problems: validation?.problems ?? [],
+        ok: validation.ok,
+        errors: validation.summary.errors,
+        warnings: validation.summary.warnings,
+        problems: validation.problems,
       },
       ...diff,
       files,

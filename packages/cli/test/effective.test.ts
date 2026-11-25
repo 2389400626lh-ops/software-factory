@@ -170,9 +170,7 @@ const CHAIN: Files = {
 
 const leafOf = (config: EffectiveConfig, id: string, key: string, value?: unknown): Leaf => {
   const doc = config.docs.find((d) => d.id === id);
-  const leaf = doc?.leaves.find(
-    (l) => l.key === key && (value === undefined || l.value === value),
-  );
+  const leaf = doc?.leaves.find((l) => l.key === key && (value === undefined || l.value === value));
   if (!leaf) throw new Error(`no leaf ${key} in ${id}`);
   return leaf;
 };
@@ -208,17 +206,11 @@ describe("effectiveConfig", () => {
     expect(leafOf(config, app, "spec.gates.tests.run").value).toBe("make test-all");
     expect(from(leafOf(config, app, "spec.gates.tests.kind").origin)).toBe("base base.flow@2");
     expect(from(leafOf(config, app, "spec.gates.smoke.kind").origin)).toBe("base team.flow@1");
-    expect(from(leafOf(config, app, "spec.gates.smoke.enforcement").origin)).toBe(
-      "own app.flow@5",
-    );
+    expect(from(leafOf(config, app, "spec.gates.smoke.enforcement").origin)).toBe("own app.flow@5");
     // A stage's id: the file that introduced the stage, even when later files patch it.
-    expect(from(leafOf(config, app, "spec.stages[implement].id").origin)).toBe(
-      "base base.flow@2",
-    );
+    expect(from(leafOf(config, app, "spec.stages[implement].id").origin)).toBe("base base.flow@2");
     expect(from(leafOf(config, app, "spec.stages[canary].id").origin)).toBe("base team.flow@1");
-    expect(from(leafOf(config, app, "spec.stages[canary].runner").origin)).toBe(
-      "base team.flow@1",
-    );
+    expect(from(leafOf(config, app, "spec.stages[canary].runner").origin)).toBe("base team.flow@1");
     // List items: `tests` from the root's plain list, `smoke` from the middle's `add`; `review`
     // and `lint` were removed on the way and are gone.
     const gates = doc?.leaves.filter((l) => l.key === "spec.stages[implement].gates[]") ?? [];
@@ -324,7 +316,10 @@ describe("effectiveConfig", () => {
       "team.flow@1 (stage approve)",
     ]);
     expect(users("TaskProfile small")).toHaveLength(3);
-    expect(users("Runner big")).toEqual(["app.flow@5 (stage canary)", "team.flow@1 (stage canary)"]);
+    expect(users("Runner big")).toEqual([
+      "app.flow@5 (stage canary)",
+      "team.flow@1 (stage canary)",
+    ]);
     // The default runner reaches stages through factory.yaml's defaults.
     expect(users("Runner default")).toContain("app.flow@5 (stage implement)");
     expect(users("Runner default")).not.toContain("app.flow@5 (stage canary)");

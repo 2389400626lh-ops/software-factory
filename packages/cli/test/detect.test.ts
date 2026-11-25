@@ -39,7 +39,7 @@ describe("detectStack", () => {
     expect(stack.devcontainer).toBeUndefined();
     expect(stack.alsoFound).toEqual([]);
     expect(stack.evidence).toContain("package.json packageManager: bun@1.4.5");
-    expect(stack.evidence).toContain("package.json scripts.test: vitest run");
+    expect(stack.evidence).toContain("package.json scripts.test");
   });
 
   it("falls back to the lockfile, and to tsc when there is no typecheck script", () => {

@@ -35,14 +35,11 @@ function read(ws: Workspace | undefined, rel: string): Buffer | undefined {
 
 const isText = (b: Buffer) => b.length <= MAX_TEXT_BYTES && !b.includes(0);
 
-/** The lines of a text file that carry content, without trailing whitespace. */
+/** Preserve order, repeated lines and whitespace in policy and rubric edits. */
 function lines(b: Buffer | undefined): string[] {
   if (b === undefined) return [];
-  return b
-    .toString("utf8")
-    .split(/\r?\n/)
-    .map((l) => l.trimEnd())
-    .filter((l) => l !== "");
+  const text = b.toString("utf8");
+  return text === "" ? [] : text.split("\n");
 }
 
 /** The non-YAML files that differ between two loaded `.factory/` directories. */
@@ -65,10 +62,17 @@ export function diffOtherFiles(
     const text = (a === undefined || isText(a)) && (b === undefined || isText(b));
     const old = text ? lines(a) : [];
     const now = text ? lines(b) : [];
-    const oldSet = new Set(old);
-    const nowSet = new Set(now);
-    const added = now.filter((l) => !oldSet.has(l));
-    const removed = old.filter((l) => !nowSet.has(l));
+    let start = 0;
+    while (start < old.length && start < now.length && old[start] === now[start]) start++;
+    let end = 0;
+    while (
+      end < old.length - start &&
+      end < now.length - start &&
+      old[old.length - 1 - end] === now[now.length - 1 - end]
+    )
+      end++;
+    const added = now.slice(start, now.length - end);
+    const removed = old.slice(start, old.length - end);
     out.push({
       path: `${display}/${rel}`,
       status,

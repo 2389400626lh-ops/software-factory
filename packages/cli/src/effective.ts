@@ -52,6 +52,7 @@ export type Role =
   | "approval"
   | "runner"
   | "profile"
+  | "pool"
   /** A built-in default. */
   | "default"
   /** A run's parameters. */
@@ -164,9 +165,9 @@ export function listMode(list: readonly unknown[]): ListMode {
   return "index";
 }
 
-const KEY_SAFE = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+const KEY_SAFE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 const keySegment = (key: string, name: string) =>
-  key === "" ? name : KEY_SAFE.test(name) ? `${key}.${name}` : `${key}[${JSON.stringify(name)}]`;
+  KEY_SAFE.test(name) ? (key ? `${key}.${name}` : name) : `${key}[${JSON.stringify(name)}]`;
 
 /**
  * Every leaf of `value`, depth first, in document order. `originOf` says where the value at a
@@ -425,7 +426,9 @@ export function usersOf(config: EffectiveConfig, doc: EffectiveDoc): string[] {
         const stageRunner = stage.runner ?? defaults.runner ?? factoryDefaults.runner;
         const gateRunners = gates.map((g) => {
           const gate = isRec(spec.gates) ? spec.gates[String(g)] : undefined;
-          return isRec(gate) ? gate.runner : undefined;
+          if (isRec(gate)) return gate.runner;
+          const file = config.docs.find((d) => d.kind === "Gate" && d.name === g);
+          return file && isRec(file.value.spec) ? file.value.spec.runner : undefined;
         });
         if (stageRunner === doc.name || gateRunners.includes(doc.name)) users.add(where);
       }

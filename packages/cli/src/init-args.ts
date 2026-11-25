@@ -81,7 +81,7 @@ export function parseSchemasArgs(argv: readonly string[]): SchemasParsed {
   const args: SchemasArgs = {
     dir: undefined,
     check: false,
-    modelines: false,
+    modelines: true,
     editor: true,
     json: false,
   };
@@ -108,7 +108,7 @@ export const SCHEMAS_USAGE = `schemas   Write the v1beta1 JSON Schemas into .fac
 schemas options:
   --check        Write nothing; exit 1 when the schemas in the repository are missing or differ
                  from this CLI's.
-  --modelines    Also add or update the \`# yaml-language-server: $schema=…\` first line of
+  --modelines    Add or update (default) the \`# yaml-language-server: $schema=…\` first line of
                  every YAML file in .factory/.
   --no-editor    Don't touch .vscode/settings.json.
   --json         Print the result as JSON.

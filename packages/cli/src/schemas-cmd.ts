@@ -2,8 +2,9 @@
  * `factory schemas`: the JSON Schemas and the editor mapping in the repository (editor.ts), kept
  * in step with the CLI. `factory init` writes the same files once; this command refreshes them.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   type EditorOutcome,
   modelineFor,
@@ -31,6 +32,17 @@ export interface CommandRuntime {
 
 const toPosix = (p: string) => (sep === "/" ? p : p.split(sep).join("/"));
 
+/** Formatters may reflow generated JSON without changing the local schema. */
+function matches(name: string, current: string | undefined, generated: string): boolean {
+  if (current === generated) return true;
+  if (current === undefined || !name.endsWith(".json")) return false;
+  try {
+    return isDeepStrictEqual(JSON.parse(current), JSON.parse(generated));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Writes `.factory/.schemas/`. With `overwrite` off, a copy that differs is left alone and
  * reported as skipped; with `write` off nothing is written and the outcome says what is out of
@@ -46,7 +58,7 @@ export function writeSchemas(
     const abs = join(factoryDir, SCHEMA_DIR, file.name);
     const path = `${display}/${SCHEMA_DIR}/${file.name}`;
     const current = existsSync(abs) ? readFileSync(abs, "utf8") : undefined;
-    if (current === file.content) {
+    if (matches(file.name, current, file.content)) {
       out.push({ path, action: "unchanged" });
     } else if (!options.write) {
       out.push({ path, action: current === undefined ? "missing" : "stale" });
@@ -67,26 +79,30 @@ export function writeSchemas(
 
 function yamlFiles(dir: string): string[] {
   const out: string[] = [];
-  for (const name of readdirSync(dir).sort()) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const name = entry.name;
     const abs = join(dir, name);
-    if (statSync(abs).isDirectory()) {
+    if (entry.isDirectory()) {
       // A nested .factory/ is an overlay with its own schemas path; dot directories hold no config.
       if (!name.startsWith(".")) out.push(...yamlFiles(abs));
-    } else if (/\.ya?ml$/i.test(name)) out.push(abs);
+    } else if (entry.isFile() && /\.ya?ml$/i.test(name)) out.push(abs);
   }
-  return out;
+  return out.sort();
 }
 
 /** Adds or updates the schema modeline of every YAML file that has a schema. */
-function writeModelines(factoryDir: string, display: string): FileOutcome[] {
+function writeModelines(factoryDir: string, display: string, write: boolean): FileOutcome[] {
   const out: FileOutcome[] = [];
   for (const abs of yamlFiles(factoryDir)) {
     const rel = toPosix(relative(factoryDir, abs));
     if (modelineFor(rel) === undefined) continue;
     const text = readFileSync(abs, "utf8");
     const next = withModeline(text, rel);
-    if (next !== text) writeFileSync(abs, next);
-    out.push({ path: `${display}/${rel}`, action: next === text ? "unchanged" : "updated" });
+    if (write && next !== text) writeFileSync(abs, next);
+    out.push({
+      path: `${display}/${rel}`,
+      action: next === text ? "unchanged" : write ? "updated" : "stale",
+    });
   }
   return out;
 }
@@ -110,7 +126,7 @@ export function schemas(args: SchemasArgs, rt: CommandRuntime): number {
   const projectDir = dirname(found.root);
   const display = toPosix(relative(projectDir, found.root));
   const files = writeSchemas(found.root, display, { overwrite: true, write: !args.check });
-  if (args.modelines && !args.check) files.push(...writeModelines(found.root, display));
+  if (args.modelines) files.push(...writeModelines(found.root, display, !args.check));
   let editor: EditorOutcome | undefined;
   if (args.editor) {
     editor = vscodeSettings(projectDir, found.root, { merge: true, write: !args.check });
@@ -121,7 +137,9 @@ export function schemas(args: SchemasArgs, rt: CommandRuntime): number {
         : editorOutcome(editor),
     );
   }
-  const outdated = files.filter((f) => f.action === "missing" || f.action === "stale");
+  const outdated = files.filter(
+    (f) => f.action === "missing" || f.action === "stale" || f.action === "skipped",
+  );
   const ok = !args.check || outdated.length === 0;
   if (args.json) {
     rt.out(`${JSON.stringify({ ok, root: display, files }, null, 2)}\n`);
