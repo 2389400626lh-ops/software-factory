@@ -1,6 +1,7 @@
 /** `factory plan`'s report as text, Markdown and JSON. */
 import { problemJson } from "./format.ts";
 import type { Change, DocumentPlan, LayerChanges, PlanDiff } from "./plan-diff.ts";
+import type { FileChange } from "./plan-files.ts";
 import type { Problem } from "./problems.ts";
 
 export interface PlanRevision {
@@ -27,6 +28,11 @@ export interface PlanReport extends PlanDiff {
     warnings: number;
     problems: Problem[];
   };
+  /**
+   * Files in `.factory/` that aren't YAML documents (a protected-paths list, a rubric) and
+   * differ between the two sides.
+   */
+  files: FileChange[];
   /** Files left out of the plan because they hold no usable document. */
   skipped: { base: string[]; head: string[] };
 }
@@ -67,7 +73,11 @@ function layerLabel(layer: LayerChanges): string {
 function headline(report: PlanReport): string {
   const { documents: d, values: v } = report.summary;
   const total = d.added + d.removed + d.changed;
-  if (total === 0) return "No change to the effective configuration.";
+  const other = report.files.length;
+  if (total === 0)
+    return other === 0
+      ? "No change to the effective configuration."
+      : `No document changes; ${plural(other, "other file")} changed.`;
   const docs = [
     d.changed ? `${d.changed} changed` : "",
     d.added ? `${d.added} added` : "",
@@ -79,7 +89,9 @@ function headline(report: PlanReport): string {
     v.removed ? `${v.removed} removed` : "",
     v.reordered ? `${v.reordered} reordered` : "",
   ].filter(Boolean);
-  return `${plural(total, "document")} (${docs.join(", ")}); values: ${values.join(", ")}.`;
+  return `${plural(total, "document")} (${docs.join(", ")}); values: ${values.join(", ")}${
+    other ? `; ${plural(other, "other file")} changed` : ""
+  }.`;
 }
 
 function validity(report: PlanReport): string {
@@ -114,6 +126,14 @@ function wholeDocument(doc: DocumentPlan): string | undefined {
   return `${plural(count, "value")}${from.length ? `, some inherited from ${from.join(", ")}` : ""}`;
 }
 
+/** A changed file's lines, as `+ line` and `- line`. */
+function fileLines(file: FileChange): string[] {
+  const out = [...file.removed.map((l) => `- ${l}`), ...file.added.map((l) => `+ ${l}`)];
+  if (file.truncated)
+    out.push(out.length === 0 ? "(not text; compare the files)" : "… more lines differ");
+  return out;
+}
+
 export function formatPlanText(report: PlanReport): string {
   const lines: string[] = [];
   lines.push(`factory plan: ${revisionLabel(report.base)} → ${revisionLabel(report.head)}`);
@@ -131,6 +151,11 @@ export function formatPlanText(report: PlanReport): string {
           lines.push(`    ${changeLine(c, { add: "+", remove: "-", change: "~" })}`);
       }
     for (const note of notes(doc)) lines.push(`  ${note}`);
+  }
+  for (const file of report.files) {
+    lines.push("");
+    lines.push(`File ${file.path}  ${file.status}`);
+    for (const line of fileLines(file)) lines.push(`    ${line}`);
   }
   const skipped = report.skipped.head;
   if (skipped.length > 0) {
@@ -187,6 +212,17 @@ export function formatPlanMarkdown(report: PlanReport): string {
       lines.push(`_${note[0]?.toUpperCase()}${note.slice(1)}._`);
     }
   }
+  for (const file of report.files) {
+    lines.push("");
+    lines.push(`### File ${file.path}: ${file.status}`);
+    const body = fileLines(file);
+    if (body.length > 0) {
+      lines.push("");
+      lines.push("```diff");
+      lines.push(...body);
+      lines.push("```");
+    }
+  }
   if (report.skipped.head.length > 0) {
     lines.push("");
     lines.push(`Not in the plan (no usable document): ${report.skipped.head.map(code).join(", ")}`);
@@ -213,7 +249,9 @@ export function checkTitle(report: PlanReport): string {
   if (!report.ok) return `${CHECK_TITLE}: ${plural(report.validation.errors, "error")}`;
   const d = report.summary.documents;
   const total = d.added + d.removed + d.changed;
-  return total === 0
-    ? `${CHECK_TITLE}: no effective change`
-    : `${CHECK_TITLE}: ${plural(total, "document")} changed`;
+  if (total === 0)
+    return report.files.length === 0
+      ? `${CHECK_TITLE}: no effective change`
+      : `${CHECK_TITLE}: ${plural(report.files.length, "file")} changed`;
+  return `${CHECK_TITLE}: ${plural(total, "document")} changed`;
 }

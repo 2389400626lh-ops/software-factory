@@ -99,7 +99,10 @@ export interface EffectiveDoc {
   chain: Array<{ file: string; source: string; role: "own" | "base" }>;
   /** False when a base template isn't available, so the values it would set are missing. */
   complete: boolean;
-  /** `{ metadata, spec }` with `extends:` applied. `metadata` has no name or version. */
+  /**
+   * `{ metadata, spec }` with `extends:` applied. `metadata` has no name or version, and is left
+   * out when nothing else is in it.
+   */
   value: Rec;
   leaves: Leaf[];
   /** For each list compared by id or by value: its key and the ids or values, in order. */
@@ -296,7 +299,9 @@ function documentOf(
   // An incomplete chain was not merged, so only the workflow's own file is in play.
   const chain = eff?.complete ? chainOf(ws, entry) : [entry];
   const spec = eff?.spec ?? (isRec(specOf(entry)) ? (specOf(entry) as Rec) : {});
-  const value: Rec = { metadata: describingMetadata(entry), spec };
+  // A document whose metadata only names it has nothing there to report.
+  const described = describingMetadata(entry);
+  const value: Rec = Object.keys(described).length === 0 ? { spec } : { metadata: described, spec };
 
   const originOf = (path: DocPath, leafValue: unknown): Origin => {
     if (path[0] !== "spec" || chain.length === 1) return originAt(entry, "own", path);

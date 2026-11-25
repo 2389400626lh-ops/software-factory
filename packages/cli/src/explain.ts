@@ -234,8 +234,20 @@ export function explainWorkflow(config: EffectiveConfig, wf: EffectiveDoc): Expl
   const RUNS_IN_A_SANDBOX = new Set(["agent", "gate", "verify_live"]);
   for (const stage of stages) {
     const id = String(stage.id ?? "?");
-    if (stage.runner === undefined && defaultRunner && RUNS_IN_A_SANDBOX.has(String(stage.kind)))
-      add("stages", `${id}.runner`, defaultRunner.value, defaultRunner.origin, "defaults.runner");
+    if (stage.runner !== undefined || !defaultRunner || !RUNS_IN_A_SANDBOX.has(String(stage.kind)))
+      continue;
+    // After the stage's own values, so each stage reads as one block.
+    let last = -1;
+    values.forEach((v, i) => {
+      if (v.section === "stages" && (v.path === id || v.path.startsWith(`${id}.`))) last = i;
+    });
+    values.splice(last === -1 ? values.length : last + 1, 0, {
+      section: "stages",
+      path: `${id}.runner`,
+      value: defaultRunner.value,
+      origin: defaultRunner.origin,
+      inheritedFrom: "defaults.runner",
+    });
   }
 
   // gates: the workflow's own first, then .factory/gates/<name>.yaml.
@@ -349,10 +361,11 @@ const ROLE_WORDS: Record<Role, string> = {
   params: "run parameters",
 };
 
+/** The layer and what in it set the value: `repo: gate file  .factory/gates/tests.yaml:9:8`. */
 function originLabel(o: Origin): string {
   const what = o.role === "base" && o.source ? `base ${o.source}` : ROLE_WORDS[o.role];
-  if (o.file === null) return what;
-  return `${what}  ${o.file}${o.line === null ? "" : `:${o.line}:${o.column ?? 1}`}`;
+  if (o.file === null) return o.layer === "run" && o.source ? `${what} of ${o.source}` : what;
+  return `${o.layer}: ${what}  ${o.file}${o.line === null ? "" : `:${o.line}:${o.column ?? 1}`}`;
 }
 
 const SECTIONS: Section[] = [
