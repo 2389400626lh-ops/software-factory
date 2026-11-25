@@ -73,7 +73,17 @@ export type VerifyPullRequest = (
  *
  * - The work item is the pull request: `w_` + the first 32 hex digits of
  *   sha256("<host>/<owner>/<name>#<number>"), lowercased, host such as "github.com".
- * - A verify-only run is one per pull request: `r_` + the same 32 hex digits.
- * - Each head SHA is a new artifact version of that run, and each verification a new gate pass.
+ * - A verify-only run is one per *open period* of a pull request. The first period's run is
+ *   `r_` + the same 32 hex digits. A close ends that run (`rejected`); when the PR is reopened, a
+ *   new run starts, with `r_` + the first 32 hex digits of
+ *   sha256("<host>/<owner>/<name>#<number>@<k>"), where k ≥ 1 is the number of `reopened`
+ *   events on the PR's GitHub timeline when the run starts. Every observer can count those, so a
+ *   laptop and an Action still agree. (Wave 3 decision, for the R1 findings VER-05 and INR-03.)
+ * - Each artifact version of a run is a (head SHA, base SHA) pair: a new head *or* a new base
+ *   (a retargeted or rebased base branch) is a new version, verified again (R1 finding INR-01).
+ *   Each verification is a new gate pass.
+ * - Two PRs that share a head commit both publish a "Factory gates" check run on that commit;
+ *   the check run's `external_id` names the run, and the most recent verification wins the
+ *   commit's display. A known limitation.
  */
 export const IDENTITY_RULES = "see the comment above" as const;
