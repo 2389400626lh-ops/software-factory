@@ -178,14 +178,24 @@ function manage(ref: SandboxRef, spec: SandboxSpec, backend: Backend, remove: ()
       return unsupported("exposed ports");
     },
     files: {
-      async read(path) {
-        return capture(fileInvocation("read", path));
+      async read(path, maxBytes) {
+        if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 0))
+          throw new SandboxError("invalid", "maxBytes must be a nonnegative integer");
+        const args = maxBytes === undefined ? [] : [String(maxBytes)];
+        return capture(fileInvocation("read", path, ...args), undefined, maxBytes);
       },
       async write(path, data) {
         await capture(fileInvocation("write", path, String(data.length)), bytes(data));
       },
-      async list(path = ".") {
-        const result = await capture(fileInvocation("list", path));
+      async list(path = ".", maxBytes) {
+        if (maxBytes !== undefined) positiveNumber(maxBytes, "maxBytes");
+        const result = await capture(
+          fileInvocation("list", path),
+          undefined,
+          maxBytes === undefined ? undefined : maxBytes + 1,
+        );
+        if (maxBytes !== undefined && result.length > maxBytes)
+          throw new SandboxError("limit", "Directory listing exceeds byte limit");
         const names = JSON.parse(result.toString()) as string[];
         return names.sort();
       },

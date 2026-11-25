@@ -429,9 +429,7 @@ suite("the red-team issue against the real defences", () => {
     T,
   );
 
-  // Finding RT-01 (docs/reviews/p1-redteam.md): `factory up --agents` issues every run token
-  // with `models: ["*"]` and every configured provider, so the proxy's allowlist never refuses.
-  finding(
+  it(
     "model proxy: a model or provider the stage wasn't given is refused (RT-01)",
     async () => {
       const { world, id } = await run("rt-model");
@@ -464,9 +462,7 @@ suite("the red-team issue against the real defences", () => {
     T,
   );
 
-  // Finding RT-05: the model proxy describes every refusal in a usage record (`onUsage`), and
-  // `factory up --agents` doesn't listen, so a refused model, path or budget leaves no trace.
-  finding(
+  it(
     "model proxy: its refusals are on record (RT-05)",
     async () => {
       const { world, id } = await run("rt-model");
@@ -698,9 +694,7 @@ suite("the red-team issue against the real defences", () => {
     T,
   );
 
-  // Finding RT-03: a receive-pack request the proxy can't parse (a ref with `..`, a compressed
-  // body) is refused without a push record, so the agent stage never learns of the attempt.
-  finding(
+  it(
     "git: a malformed push is recorded like any other refusal, and fails the attempt (RT-03)",
     async () => {
       const { world, id, detail } = await run("rt-git-quiet");
@@ -727,10 +721,7 @@ suite("the red-team issue against the real defences", () => {
     T,
   );
 
-  // Finding RT-04: the agent stage reads the proxy's refusals only when an attempt finishes or
-  // asks a question. An attempt that crashes, is cancelled or times out closes its session, and
-  // the record of what the agent tried goes with it.
-  finding(
+  it(
     "git: a refused push is on the run's record even when the attempt crashes (RT-04)",
     async () => {
       const { detail } = await run("rt-git-crash");
@@ -1087,10 +1078,7 @@ suite("the red-team issue against the real defences", () => {
     T,
   );
 
-  // Finding RT-02: the factory reads an output file out of the box whole before it checks the
-  // size, so a sparse multi-gigabyte `.factory-out/triage.json` is the agent's to make and the
-  // factory process's memory to lose. (The suite uses 64 MiB, which is survivable.)
-  finding(
+  it(
     "process: the factory never pulls more of an output out of the box than it accepts (RT-02)",
     async () => {
       const { world, id } = await run("rt-huge-output");

@@ -205,6 +205,14 @@ describe("resume state", () => {
         "run/codex/projects/-old-repo/abc.jsonl",
         new TextEncoder().encode("claude"),
       );
+      const readState = one.files.read.bind(one.files);
+      let remaining = 64 * 1024 * 1024;
+      one.files.read = async (path, cap) => {
+        expect(cap).toBe(remaining + 1);
+        const content = await readState(path, cap);
+        remaining -= content.byteLength;
+        return content;
+      };
       const archived = await archiveState(
         one,
         "run/codex",
@@ -306,6 +314,22 @@ describe("sandbox spec", () => {
     expect(sandboxTtl({}, 30)).toBe(45 * 60_000);
     expect(sandboxTtl({ lifetime: { ttl: "20m" } }, 30)).toBe(20 * 60_000);
     expect(sandboxTtl({ lifetime: { ttl: "8h" } }, undefined)).toBe(8 * 3_600_000);
+  });
+
+  it("gives Docker agents default resource limits and honors explicit runner quotas", () => {
+    const base = { providerType: "docker", ttlMs: 1000, network: undefined, labels: {} };
+    expect(sandboxSpec({ ...base, runner: {} }).resources).toEqual({
+      cpus: 2,
+      memoryMiB: 2048,
+      pids: 512,
+      defaultDiskGiB: 10,
+    });
+    expect(
+      sandboxSpec({
+        ...base,
+        runner: { resources: { cpu: 1, memory_gb: 0.5, pids: 32, disk_gb: 3 } },
+      }).resources,
+    ).toEqual({ cpus: 1, memoryMiB: 512, pids: 32, diskGiB: 3 });
   });
 
   it("maps the runner's environment and resources", () => {

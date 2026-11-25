@@ -138,6 +138,7 @@ async function setup(
   implement: string,
   options: {
     slowTriage?: boolean;
+    workflowYaml?: string;
     forge?: AgentForge;
     proxy?: FakeGitProxy;
     harness?: "claude-code" | "codex";
@@ -214,7 +215,7 @@ async function setup(
         () => pool,
       ),
       "runners/default.yaml": RUNNER_YAML,
-      "workflows/acme.yaml": WORKFLOW_YAML,
+      "workflows/acme.yaml": options.workflowYaml ?? WORKFLOW_YAML,
     })) {
       await mkdir(dirname(join(checkout, ".factory", path)), { recursive: true });
       await writeFile(join(checkout, ".factory", path), text);
@@ -430,6 +431,50 @@ describe("factory up --agents: an issue to a merged pull request", () => {
     s = undefined;
     await rm(dir, { recursive: true, force: true });
   });
+
+  it("issues the pinned workflow's model grant and writes proxy decisions to the factory log", async () => {
+    const workflowYaml = `${WORKFLOW_YAML}    - { id: plan, model: anthropic/plan-model }\n`;
+    s = await setup(dir, FIX, { workflowYaml });
+    const runId = await labelAndStart(s);
+    await until(s, runId, (d) => !!openApproval(d, "plan_review"), "the plan review");
+    const proxy = s.started.agents?.modelProxy;
+    if (!proxy) throw new Error("Missing model proxy");
+    const token = await proxy.tokens.tokenFor(runId, {});
+    expect(await proxy.registry.lookup(token)).toMatchObject({
+      ok: true,
+      grant: {
+        providers: ["anthropic"],
+        models: ["anthropic/claude-sonnet-5-5", "anthropic/plan-model"],
+      },
+    });
+    const control = await fetch(`${proxy.url}/anthropic/v1/models`, {
+      headers: { "x-api-key": token },
+    });
+    expect(control.status).toBe(200);
+    await control.json();
+    expect(
+      s.warnings.some(
+        (line) =>
+          line.includes(runId) && line.includes('"reason":"ok"') && line.includes('"usage":'),
+      ),
+    ).toBe(true);
+    const res = await fetch(`${proxy.url}/anthropic/v1/messages`, {
+      method: "POST",
+      headers: { "x-api-key": token },
+      body: JSON.stringify({ model: "fixture-unlisted" }),
+    });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toBeDefined();
+    expect(proxy.registry.summary(runId)).toMatchObject({ requests: 0, refusals: 1 });
+    expect(
+      s.warnings.some(
+        (line) =>
+          line.includes(runId) &&
+          line.includes("fixture-unlisted") &&
+          line.includes("refused_model"),
+      ),
+    ).toBe(true);
+  }, 120_000);
 
   it("triage, plan approved over HTTP, implement, gates, draft PR, GitHub review, merge", async () => {
     s = await setup(dir, FIX);

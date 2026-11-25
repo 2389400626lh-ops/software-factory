@@ -996,6 +996,49 @@ describe("failures", () => {
     expect(provider.boxes).toHaveLength(0);
   });
 
+  test("audits a crashed attempt after sandbox cleanup and before closing its git session", async () => {
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_DOCS,
+      turns: [{ prompt: HEADINGS.workItem, stdout: "claude/edit_files.jsonl" }],
+      knobs: { FAKE_HARNESS_CRASH_AFTER: "5" },
+    });
+    let audited = false;
+    const gitProxy = {
+      ...proxy,
+      async pushes(id: string) {
+        expect(provider.boxes[0]?.destroyed).toBe(true);
+        expect(proxy.closed.has(id)).toBe(false);
+        audited = true;
+        return {
+          ok: true as const,
+          value: [
+            {
+              ref: "refs/heads/main",
+              oldSha: "",
+              newSha: "",
+              at: 1,
+              accepted: false,
+              reason: "ref_not_allowed",
+            },
+          ],
+        };
+      },
+    };
+    const result = await createAgentStageExecutor(deps(fake.factory, { gitProxy })).run(
+      triageRequest(),
+      hooks(),
+    );
+    expect(audited).toBe(true);
+    expect(result).toMatchObject({
+      kind: "failed",
+      error: { code: "push_refused", message: expect.stringContaining("refs/heads/main") },
+      retryable: false,
+      transcript: expect.anything(),
+    });
+    expectCleanedUp();
+  });
+
   test("reports a harness crash as retryable, with the transcript", async () => {
     const fake = await fakeHarness({
       dir,

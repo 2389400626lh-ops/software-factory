@@ -82,7 +82,7 @@ finally:
 `;
 
 export const fileTool = `
-import json, os, pathlib, shutil, sys, tarfile, tempfile
+import json, os, pathlib, shutil, stat, sys, tarfile, tempfile
 
 root, op, name, *args = sys.argv[1:]
 root = pathlib.Path(root).resolve(strict=True)
@@ -91,8 +91,19 @@ if not target.is_relative_to(root):
     sys.exit("File path escapes sandbox workspace")
 
 if op == "read":
-    with target.open("rb") as src:
-        shutil.copyfileobj(src, sys.stdout.buffer)
+    with open(target, "rb", opener=lambda p, f: os.open(p, f | os.O_NONBLOCK)) as src:
+        if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+            sys.exit("Expected a regular file")
+        if not args:
+            shutil.copyfileobj(src, sys.stdout.buffer)
+        else:
+            remaining = int(args[0])
+            while remaining:
+                chunk = src.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                sys.stdout.buffer.write(chunk)
+                remaining -= len(chunk)
 elif op == "write":
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as dest:
@@ -106,7 +117,11 @@ elif op == "write":
         finally:
             draft.unlink(missing_ok=True)
 elif op == "list":
-    print(json.dumps([p.name for p in target.iterdir()]))
+    with os.scandir(target) as entries:
+        sys.stdout.write("[")
+        for i, entry in enumerate(entries):
+            sys.stdout.write(("," if i else "") + json.dumps(entry.name))
+        sys.stdout.write("]")
 elif op == "put-tar":
     target.mkdir(parents=True, exist_ok=True)
     with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as archive:

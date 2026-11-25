@@ -163,6 +163,7 @@ export function modelBindings(input: {
 }
 
 export function sandboxSpec(input: {
+  providerType?: string;
   runner: RunnerSpec;
   ttlMs: number;
   network: EgressPolicy | undefined;
@@ -170,7 +171,7 @@ export function sandboxSpec(input: {
   secretBindings?: SandboxSpec["secretBindings"];
 }): SandboxSpec {
   const { runner } = input;
-  const spec: SandboxSpec & { resources?: { pids?: number } } = {
+  const spec: SandboxSpec = {
     ttlMs: input.ttlMs,
     labels: input.labels,
   };
@@ -179,13 +180,21 @@ export function sandboxSpec(input: {
   if (runner.environment?.image) spec.image = runner.environment.image;
   if (runner.environment?.devcontainer) spec.devcontainer = runner.environment.devcontainer;
   const r = runner.resources;
+  if (input.providerType === "docker") {
+    spec.resources = {
+      cpus: 2,
+      memoryMiB: 2048,
+      pids: 512,
+      ...(r?.disk_gb === undefined ? { defaultDiskGiB: 10 } : {}),
+    };
+  }
   if (r) {
     spec.resources = {
+      ...spec.resources,
       cpus: r.cpu,
-      memoryMiB: Math.round(r.memory_gb * 1024),
+      memoryMiB: Math.max(1, Math.ceil(r.memory_gb * 1024)),
       ...(r.disk_gb !== undefined ? { diskGiB: r.disk_gb } : {}),
       ...(r.gpu ? { gpu: { type: "any", count: r.gpu } } : {}),
-      // The Docker provider reads `pids`; others ignore it.
       ...(r.pids !== undefined ? { pids: r.pids } : {}),
     };
   }

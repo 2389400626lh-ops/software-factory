@@ -16,7 +16,7 @@ export interface Budget {
 export interface RunGrant {
   runId: string;
   providers: Provider[];
-  /** Exact model ids, or a prefix ending in `*` (for example `claude-haiku-*`). */
+  /** Vendor-qualified selectors such as `openai/*`, or legacy bare IDs and prefix patterns. */
   models: string[];
   budget: Budget;
   /** Epoch milliseconds. */
@@ -82,6 +82,7 @@ export interface UsageRecord {
 export interface RunUsageSummary {
   runId: string;
   requests: number;
+  refusals: number;
   tokens: number;
   usd: number;
   revoked: boolean;

@@ -15,8 +15,11 @@
  * The proxy listens on 127.0.0.1 only. Boxes never reach it directly with a token: the egress
  * lane (up-sandboxes.ts) swaps the placeholder key the harness sends for the run's token.
  */
+
 import { resolve } from "node:path";
+import { createSecretGuard, defaultHarnessModel } from "@agentrail/agent-stage";
 import type { Limits } from "@agentrail/contracts";
+import { type CatalogEntry, KNOWN_AGENT_LOGINS, selectModel } from "@agentrail/judge";
 import {
   type Budget,
   createModelProxy,
@@ -50,13 +53,14 @@ export type ModelProxyOptions = {
   onWarn?: (message: string) => void;
   /** One line per request, without tokens or keys (packages/model-proxy's usage record). */
   onUsage?: (record: UsageRecord) => void;
+  log?: (line: string) => void;
   /** Replaces the upstream fetch (tests). */
   fetch?: typeof fetch;
 };
 
 export type RunTokens = {
   /** The run's token, issued on first use. */
-  tokenFor(runId: string, limits: Limits): Promise<string>;
+  tokenFor(runId: string, limits: Limits, models?: readonly string[]): Promise<string>;
   /** Revokes the tokens of runs not in `active`. Returns the runs revoked. */
   revokeEnded(active: ReadonlySet<string>): string[];
   /** Runs holding a live token. */
@@ -174,6 +178,42 @@ export function warnUnpricedModels(
   return message;
 }
 
+/** Only the models used by this pinned workflow, grouped by the proxy route they can use. */
+export function workflowModels(
+  workflow: CompiledWorkflow,
+  judgeCatalog?: readonly CatalogEntry[],
+  authorLogin = "",
+): string[] {
+  const models = new Set<string>();
+  const defaults = workflow.definition.spec.defaults;
+  for (const stage of workflow.definition.spec.stages) {
+    if (stage.kind !== "agent") continue;
+    const agent = workflow.agents[stage.agent ?? stage.id]?.meta;
+    const harness =
+      stage.harness ??
+      agent?.harness ??
+      defaults?.harness ??
+      workflow.factoryDefaults.harness ??
+      "claude-code";
+    const fallback = defaultHarnessModel(harness);
+    if (!fallback) continue;
+    const model =
+      stage.model ?? agent?.model ?? defaults?.model ?? workflow.factoryDefaults.model ?? fallback;
+    if (model.split("/")[0] === fallback.split("/")[0]) models.add(model);
+  }
+  // compile includes only gates referenced by the effective stages and their preconditions.
+  for (const gate of Object.values(workflow.gates)) {
+    if (gate.kind !== "llm_judge") continue;
+    if (judgeCatalog) {
+      const judge = selectModel(judgeCatalog, gate.model, KNOWN_AGENT_LOGINS[authorLogin] ?? {});
+      if (judge.ok) models.add(`${judge.entry.vendor}/${judge.entry.model}`);
+    } else if (gate.model) {
+      models.add(gate.model);
+    }
+  }
+  return [...models];
+}
+
 export async function startModelProxy(options: ModelProxyOptions): Promise<ModelProxy> {
   const now = options.now ?? Date.now;
   const maxTokens = options.maxTokensPerRun ?? DEFAULT_RUN_MAX_TOKENS;
@@ -196,11 +236,35 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
         }
       : {}),
   });
+  const guard = createSecretGuard();
+  for (const upstream of Object.values(upstreams)) guard.addCredential(upstream.apiKey);
   const handler = createModelProxy({
     upstreams,
     registry,
     now,
-    ...(options.onUsage ? { onUsage: options.onUsage } : {}),
+    onUsage(record) {
+      options.onUsage?.(record);
+      if (!options.log) return;
+      // Never log arbitrary paths, request bodies, or credentials disguised as model names.
+      const model =
+        record.model === null
+          ? null
+          : /^[A-Za-z0-9._:-]{1,200}$/.test(record.model)
+            ? guard.redact(record.model)
+            : "[invalid]";
+      options.log(
+        `model proxy ${JSON.stringify({
+          runId: record.runId,
+          provider: record.provider,
+          model,
+          reason: record.outcome,
+          status: record.status,
+          usage: record.usage,
+          usageBasis: record.usageBasis,
+          refusals: record.runId ? registry.summary(record.runId)?.refusals : undefined,
+        })}`,
+      );
+    },
     ...(options.fetch ? { fetch: options.fetch } : {}),
   });
   const running: RunningProxy = await serveProxy(handler, {
@@ -229,14 +293,15 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
   }
 
   const tokens: RunTokens = {
-    tokenFor(runId, limits) {
+    tokenFor(runId, limits, models = []) {
       if (revoked.has(runId)) return Promise.reject(new Error(`run ${runId} has ended`));
       let token = issued.get(runId);
       if (!token) {
+        const scoped = models.filter((model) => providers.some((p) => model.startsWith(`${p}/`)));
         token = registry.issue({
           runId,
-          providers,
-          models: ["*"],
+          providers: providers.filter((p) => scoped.some((model) => model.startsWith(`${p}/`))),
+          models: scoped,
           budget: budget(limits),
           expiresAt: expiry(limits),
         });

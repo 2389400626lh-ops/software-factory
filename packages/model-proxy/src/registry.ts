@@ -37,6 +37,7 @@ interface RunState {
   requests: number;
   tokens: number;
   usd: number;
+  refusals: number;
   reservedTokens: number;
   reservedUsd: number;
   revoked: boolean;
@@ -44,7 +45,8 @@ interface RunState {
 
 export type LookupResult =
   | { ok: true; runId: string; grant: RunGrant }
-  | { ok: false; reason: "unknown" | "expired" | "revoked" };
+  | { ok: false; reason: "unknown"; runId?: undefined }
+  | { ok: false; reason: "expired" | "revoked"; runId: string };
 
 export interface RegistryOptions {
   now?: () => number;
@@ -68,8 +70,28 @@ async function sha256Hex(text: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export function modelMatches(patterns: string[], model: string): boolean {
-  return patterns.some((p) => (p.endsWith("*") ? model.startsWith(p.slice(0, -1)) : p === model));
+export function modelMatches(patterns: string[], model: string, provider?: Provider): boolean {
+  return patterns.some((pattern) => {
+    const slash = pattern.indexOf("/");
+    if (slash === -1 || provider === undefined) {
+      // Original proxy grants use bare IDs or trailing prefix wildcards.
+      return pattern.endsWith("*") ? model.startsWith(pattern.slice(0, -1)) : pattern === model;
+    }
+    if (pattern.slice(0, slash) !== provider || !/^[A-Za-z0-9][A-Za-z0-9.:_-]*$/.test(model))
+      return false;
+    // ModelSelector permits '*' anywhere in the model segment. Match literal pieces in order.
+    const [first, ...parts] = pattern.slice(slash + 1).split("*");
+    if (!parts.length) return model === first;
+    const last = parts.pop() ?? "";
+    if (!model.startsWith(first ?? "") || !model.endsWith(last)) return false;
+    let pos = first?.length ?? 0;
+    for (const piece of parts) {
+      const at = model.indexOf(piece, pos);
+      if (at < 0) return false;
+      pos = at + piece.length;
+    }
+    return pos <= model.length - last.length;
+  });
 }
 
 /**
@@ -106,6 +128,7 @@ export class RunRegistry {
       requests: 0,
       tokens: 0,
       usd: 0,
+      refusals: 0,
       reservedTokens: 0,
       reservedUsd: 0,
       revoked: false,
@@ -129,8 +152,9 @@ export class RunRegistry {
   async lookup(token: string): Promise<LookupResult> {
     const state = this.#byHash.get(await sha256Hex(token));
     if (!state) return { ok: false, reason: "unknown" };
-    if (state.revoked) return { ok: false, reason: "revoked" };
-    if (this.#now() >= state.grant.expiresAt) return { ok: false, reason: "expired" };
+    if (state.revoked) return { ok: false, reason: "revoked", runId: state.grant.runId };
+    if (this.#now() >= state.grant.expiresAt)
+      return { ok: false, reason: "expired", runId: state.grant.runId };
     return { ok: true, runId: state.grant.runId, grant: state.grant };
   }
 
@@ -141,6 +165,11 @@ export class RunRegistry {
     return true;
   }
 
+  countRefusal(runId: string): void {
+    const state = this.#byRun.get(runId)?.state;
+    if (state) state.refusals += 1;
+  }
+
   summary(runId: string): RunUsageSummary | undefined {
     const entry = this.#byRun.get(runId);
     if (!entry) return undefined;
@@ -148,6 +177,7 @@ export class RunRegistry {
     return {
       runId,
       requests: s.requests,
+      refusals: s.refusals,
       tokens: s.tokens,
       usd: s.usd,
       revoked: s.revoked,

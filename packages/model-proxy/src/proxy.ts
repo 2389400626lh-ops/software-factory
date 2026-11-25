@@ -210,6 +210,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     const started = now();
     const url = new URL(req.url);
     const record = (r: Partial<UsageRecord> & { status: number; outcome: Outcome }): void => {
+      if (r.runId && r.outcome.startsWith("refused_")) opts.registry.countRefusal(r.runId);
       opts.onUsage?.({
         ts: started,
         runId: null,
@@ -226,7 +227,9 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
 
     const seg = /^\/(anthropic|openai)(\/.*)?$/.exec(url.pathname);
     if (!seg) {
-      record({ status: 404, outcome: "refused_path" });
+      const key = clientToken(req.headers, "anthropic");
+      const owner = key ? await opts.registry.lookup(key) : undefined;
+      record({ runId: owner?.runId ?? null, status: 404, outcome: "refused_path" });
       return jsonError(404, "not_found", "unknown route");
     }
     const provider = seg[1] as Provider;
@@ -239,7 +242,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     }
     const found = await opts.registry.lookup(token);
     if (!found.ok) {
-      record({ status: 401, outcome: "refused_auth", provider });
+      record({ runId: found.runId ?? null, status: 401, outcome: "refused_auth", provider });
       return jsonError(401, "authentication_error", "invalid or expired run token");
     }
     const { runId, grant } = found;
@@ -287,7 +290,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
       }
       if (route.needsModel) {
         model = typeof parsed.model === "string" ? parsed.model : null;
-        if (!model || !modelMatches(grant.models, model)) {
+        if (!model || !modelMatches(grant.models, model, provider)) {
           record({ ...base, model, status: 403, outcome: "refused_model" });
           return jsonError(403, "permission_error", "model not allowed for this run");
         }

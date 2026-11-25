@@ -1,6 +1,8 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import {
   emptyProxyEnvironment,
   gatewayRelay,
@@ -40,9 +42,12 @@ export function dockerOwnerLabels(scope: string): Record<string, string> {
   return { [scopeLabel]: scope, [ownerLabel]: dockerProcessOwner };
 }
 
-export type DockerSandboxSpec = SandboxSpec & {
-  resources?: NonNullable<SandboxSpec["resources"]> & { pids?: number };
-};
+export type DockerSandboxSpec = SandboxSpec;
+
+const execDocker = promisify(execFile);
+// Docker reports these at container creation, before the workload starts.
+const unsupportedQuota =
+  /storage.opt.*(?:supported only|not supported|unsupported)|(?:does not support|unsupported).*storage.opt|unknown (?:storage )?option.*size|quota.*not supported/i;
 
 export function createDockerProvider(options: {
   image: string;
@@ -67,6 +72,37 @@ export function createDockerProvider(options: {
       },
       () => undefined,
     ));
+  let quotaUnsupported = false;
+  async function startContainer(args: string[], resources: SandboxSpec["resources"]) {
+    const quota = resources?.diskGiB ?? resources?.defaultDiskGiB;
+    if (quota !== undefined) {
+      positiveNumber(quota, "diskGiB", false);
+      if (!quotaUnsupported) {
+        try {
+          await execDocker(
+            "docker",
+            ["run", "--storage-opt", `size=${Math.ceil(quota * 1024)}M`, ...args.slice(1)],
+            {
+              env: { PATH: process.env.PATH, HOME: process.env.HOME },
+            },
+          );
+          return;
+        } catch (error) {
+          const { code, stderr } = error as { code?: number; stderr?: string };
+          if (code !== 125 || !unsupportedQuota.test(stderr ?? "")) {
+            throw new SandboxError(
+              "unavailable",
+              "Could not start sandbox container with a disk quota",
+            );
+          }
+          quotaUnsupported = true;
+        }
+      }
+      if (resources?.diskGiB !== undefined)
+        unsupported("disk size limits on this Docker storage driver");
+    }
+    await capture(docker(args));
+  }
   const prefix = options.containerNamePrefix ?? "sf-p0-06";
   let startup: Promise<void> | undefined;
 
@@ -182,7 +218,6 @@ export function createDockerProvider(options: {
         positiveNumber(spec.resources.memoryMiB, "memoryMiB");
         args.push("--memory", `${spec.resources.memoryMiB}m`);
       }
-      if (spec.resources?.diskGiB !== undefined) unsupported("disk size limits");
 
       await start();
       const invoke = (argv: readonly string[]) => docker(["exec", "-i", name, ...argv]);
@@ -231,7 +266,7 @@ export function createDockerProvider(options: {
             ready,
             ...routes.map((route) => String(route.port)),
           );
-          await capture(docker(args));
+          await startContainer(args, spec.resources);
           await capture(
             invoke([
               "python3",
@@ -241,7 +276,10 @@ export function createDockerProvider(options: {
             ]),
           );
         } else {
-          await capture(docker([...args, "--entrypoint", "sleep", image, String(seconds)]));
+          await startContainer(
+            [...args, "--entrypoint", "sleep", image, String(seconds)],
+            spec.resources,
+          );
         }
         await capture(invoke(["python3", "-c", "import sys; assert sys.version_info >= (3, 12)"]));
         await capture(invoke(["mkdir", "-m", "700", root]));

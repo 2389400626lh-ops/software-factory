@@ -122,10 +122,17 @@ export async function* exchange(
 export async function capture(
   invocation: Invocation,
   input?: AsyncIterable<Uint8Array>,
+  maxBytes = Infinity,
 ): Promise<Buffer> {
+  let size = 0;
   const chunks: Uint8Array[] = [];
-  for await (const chunk of exchange(invocation, input)) chunks.push(chunk);
-  return Buffer.concat(chunks);
+  for await (const chunk of exchange(invocation, input)) {
+    const prefix = chunk.subarray(0, maxBytes - size);
+    chunks.push(prefix);
+    size += prefix.length;
+    if (size >= maxBytes) break;
+  }
+  return Buffer.concat(chunks, size);
 }
 
 export function shellQuote(arg: string): string {

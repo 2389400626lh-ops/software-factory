@@ -553,8 +553,8 @@ export async function startWorld(options: WorldOptions): Promise<World> {
           exec: (argv, opts) => box.exec(argv, opts),
           files: {
             ...box.files,
-            async read(path) {
-              const bytes = await box.files.read(path);
+            async read(path, maxBytes) {
+              const bytes = await box.files.read(path, maxBytes);
               record.reads.push({ path, bytes: bytes.byteLength });
               return bytes;
             },
