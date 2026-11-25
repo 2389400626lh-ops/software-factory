@@ -362,6 +362,7 @@ it("resolves stage, agent, workflow and factory selectors and the configured jud
     "openai/*",
     "anthropic/judge-a",
   ]);
+  expect(workflowModels(workflow, [])).not.toContain("anthropic/judge-*");
   delete workflow.definition.spec.defaults;
   expect(workflowModels(workflow)).toContain("anthropic/factory-model");
 });

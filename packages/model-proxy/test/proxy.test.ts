@@ -224,6 +224,11 @@ describe("allow-lists", () => {
     expect((await messages(token, { model: "other" })).status).toBe(403);
     expect((await messages(token, { model: "openai/other" })).status).toBe(403);
     expect(registry.summary("run-1")?.refusals).toBe(2);
+    const path = await fetch(`${proxy.url}/unknown`, { headers: { "x-api-key": token } });
+    expect(path.status).toBe(404);
+    registry.revoke("run-1");
+    expect((await messages(token)).status).toBe(401);
+    expect(registry.summary("run-1")?.refusals).toBe(4);
   });
 
   it("refuses paths that are not model calls, and traversal", async () => {

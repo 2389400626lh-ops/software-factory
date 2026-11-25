@@ -19,7 +19,7 @@
 import { resolve } from "node:path";
 import { createSecretGuard, defaultHarnessModel } from "@agentrail/agent-stage";
 import type { Limits } from "@agentrail/contracts";
-import { type CatalogEntry, selectModel } from "@agentrail/judge";
+import { type CatalogEntry, KNOWN_AGENT_LOGINS, selectModel } from "@agentrail/judge";
 import {
   type Budget,
   createModelProxy,
@@ -182,6 +182,7 @@ export function warnUnpricedModels(
 export function workflowModels(
   workflow: CompiledWorkflow,
   judgeCatalog?: readonly CatalogEntry[],
+  authorLogin = "",
 ): string[] {
   const models = new Set<string>();
   const defaults = workflow.definition.spec.defaults;
@@ -204,7 +205,7 @@ export function workflowModels(
   for (const gate of Object.values(workflow.gates)) {
     if (gate.kind !== "llm_judge") continue;
     if (judgeCatalog) {
-      const judge = selectModel(judgeCatalog, gate.model, {});
+      const judge = selectModel(judgeCatalog, gate.model, KNOWN_AGENT_LOGINS[authorLogin] ?? {});
       if (judge.ok) models.add(`${judge.entry.vendor}/${judge.entry.model}`);
     } else if (gate.model) {
       models.add(gate.model);
@@ -296,10 +297,11 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
       if (revoked.has(runId)) return Promise.reject(new Error(`run ${runId} has ended`));
       let token = issued.get(runId);
       if (!token) {
+        const scoped = models.filter((model) => providers.some((p) => model.startsWith(`${p}/`)));
         token = registry.issue({
           runId,
-          providers: providers.filter((p) => models.some((model) => model.startsWith(`${p}/`))),
-          models: [...models],
+          providers: providers.filter((p) => scoped.some((model) => model.startsWith(`${p}/`))),
+          models: scoped,
           budget: budget(limits),
           expiresAt: expiry(limits),
         });

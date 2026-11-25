@@ -45,7 +45,8 @@ interface RunState {
 
 export type LookupResult =
   | { ok: true; runId: string; grant: RunGrant }
-  | { ok: false; reason: "unknown" | "expired" | "revoked" };
+  | { ok: false; reason: "unknown"; runId?: undefined }
+  | { ok: false; reason: "expired" | "revoked"; runId: string };
 
 export interface RegistryOptions {
   now?: () => number;
@@ -72,7 +73,7 @@ async function sha256Hex(text: string): Promise<string> {
 export function modelMatches(patterns: string[], model: string, provider?: Provider): boolean {
   return patterns.some((pattern) => {
     const slash = pattern.indexOf("/");
-    if (slash === -1) {
+    if (slash === -1 || provider === undefined) {
       // Original proxy grants use bare IDs or trailing prefix wildcards.
       return pattern.endsWith("*") ? model.startsWith(pattern.slice(0, -1)) : pattern === model;
     }
@@ -151,8 +152,9 @@ export class RunRegistry {
   async lookup(token: string): Promise<LookupResult> {
     const state = this.#byHash.get(await sha256Hex(token));
     if (!state) return { ok: false, reason: "unknown" };
-    if (state.revoked) return { ok: false, reason: "revoked" };
-    if (this.#now() >= state.grant.expiresAt) return { ok: false, reason: "expired" };
+    if (state.revoked) return { ok: false, reason: "revoked", runId: state.grant.runId };
+    if (this.#now() >= state.grant.expiresAt)
+      return { ok: false, reason: "expired", runId: state.grant.runId };
     return { ok: true, runId: state.grant.runId, grant: state.grant };
   }
 

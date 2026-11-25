@@ -33,6 +33,7 @@ export type LaneExecutorOptions = {
   /** The run's own limits (the workflow's and the factory's defaults), for its token's budget. */
   runConfig(runId: string): Promise<{ limits: Limits; workflow: CompiledWorkflow }>;
   judgeCatalog?: readonly CatalogEntry[];
+  authorLogin?: string;
   /** Everything the executor needs that doesn't depend on the lane. */
   deps: Omit<AgentStageDeps, "sandboxes" | "modelProxyUrl" | "egress" | "harnesses">;
   /** Harness drivers for an attempt. Default: Claude Code and Codex (`defaultHarnesses`). */
@@ -55,7 +56,7 @@ export function laneExecutor(options: LaneExecutorOptions): AgentStageExecutor {
       token = await options.tokens.tokenFor(
         request.runId,
         limits,
-        workflowModels(workflow, options.judgeCatalog),
+        workflowModels(workflow, options.judgeCatalog, options.authorLogin),
       );
     } catch (error) {
       return failed(

@@ -509,7 +509,8 @@ export async function prepareAgents(input: {
     sandboxes,
     tokens: modelProxy.tokens,
     modelProxyUrl: modelProxy.url,
-    ...(judge && typeof judge !== "string" ? { judgeCatalog: judge.catalog } : {}),
+    judgeCatalog: judge && typeof judge !== "string" ? judge.catalog : [],
+    authorLogin: bot.login,
     async runConfig(runId) {
       const view = await engine.view(runId);
       // What run.created recorded; a run from before Wave 8 reads its pinned configuration.

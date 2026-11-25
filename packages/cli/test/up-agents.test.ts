@@ -433,7 +433,7 @@ describe("factory up --agents: an issue to a merged pull request", () => {
   });
 
   it("issues the pinned workflow's model grant and writes proxy decisions to the factory log", async () => {
-    const workflowYaml = WORKFLOW_YAML + "    - { id: plan, model: anthropic/plan-model }\n";
+    const workflowYaml = `${WORKFLOW_YAML}    - { id: plan, model: anthropic/plan-model }\n`;
     s = await setup(dir, FIX, { workflowYaml });
     const runId = await labelAndStart(s);
     await until(s, runId, (d) => !!openApproval(d, "plan_review"), "the plan review");
@@ -447,6 +447,17 @@ describe("factory up --agents: an issue to a merged pull request", () => {
         models: ["anthropic/claude-sonnet-5-5", "anthropic/plan-model"],
       },
     });
+    const control = await fetch(`${proxy.url}/anthropic/v1/models`, {
+      headers: { "x-api-key": token },
+    });
+    expect(control.status).toBe(200);
+    await control.json();
+    expect(
+      s.warnings.some(
+        (line) =>
+          line.includes(runId) && line.includes('"reason":"ok"') && line.includes('"usage":'),
+      ),
+    ).toBe(true);
     const res = await fetch(`${proxy.url}/anthropic/v1/messages`, {
       method: "POST",
       headers: { "x-api-key": token },
