@@ -244,6 +244,20 @@
       "name": "@agentrail/net",
       "version": "0.0.0",
     },
+    "packages/redteam": {
+      "name": "@agentrail/redteam",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/agent-stage": "workspace:*",
+        "@agentrail/cli": "workspace:*",
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/harness": "workspace:*",
+        "@agentrail/sandbox": "workspace:*",
+        "@agentrail/server": "workspace:*",
+        "@agentrail/store": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+    },
     "packages/runs": {
       "name": "@agentrail/runs",
       "version": "0.0.0",
@@ -420,6 +434,8 @@
     "@agentrail/model-proxy": ["@agentrail/model-proxy@workspace:packages/model-proxy"],
 
     "@agentrail/net": ["@agentrail/net@workspace:packages/net"],
+
+    "@agentrail/redteam": ["@agentrail/redteam@workspace:packages/redteam"],
 
     "@agentrail/runs": ["@agentrail/runs@workspace:packages/runs"],
 
