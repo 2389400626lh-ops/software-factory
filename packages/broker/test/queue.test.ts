@@ -130,9 +130,11 @@ describe("requests waiting on one connection", () => {
     const overflow = await provider.source.get(request("late"));
     expect(overflow.ok).toBe(false);
 
+    // Release each request only once it is held at the upstream: a release with nothing held
+    // would be lost, and the last request would wait forever (this hung under load).
     for (let served = 0; served < 4; served++) {
+      await provider.entered();
       provider.release();
-      await new Promise((resolve) => setTimeout(resolve, 5));
     }
     const results = await Promise.all([first, greedy[0], greedy[1], polite]);
     expect(results.map((result) => result?.ok)).toEqual([true, true, true, true]);
