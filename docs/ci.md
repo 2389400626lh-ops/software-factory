@@ -19,6 +19,7 @@ CI lives in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Every job
 | `store-postgres` | Store tests against a Postgres service container | hook | `scripts/ci/store-postgres.sh` |
 | `factory-binary` | The compiled `factory` binary runs | hook | `scripts/ci/factory-binary-smoke.sh` |
 | `factory-net` | `gofmt`, `go vet` and `go test` for `go/factory-net` | hook | `scripts/ci/factory-net-test.sh` |
+| `cel-wasm` | `gofmt`, `go vet` and `go test` for `go/cel-wasm` (the CEL engine's Go side, including the cost estimator for `dyn` operands) | hook | `scripts/ci/cel-wasm-test.sh` |
 | `sandbox-suite` | Docker and SSH sandbox conformance (P0-06, P0-17), with `bun run check` on | hook | `scripts/ci/sandbox-suite.sh` (wraps `packages/sandbox/fixtures/check.sh`) |
 | `gateway-stack` | The gateway stack (P0-08) on Docker, its tests on Node and Bun, and the mutation check | hook | `scripts/ci/gateway-stack.sh` (wraps `spikes/gateway/run.sh --mutations`) |
 | `dco` | Every commit in a pull request has a DCO sign-off from its author | pull requests | `scripts/ci/dco-check.sh` |
@@ -98,6 +99,7 @@ To run one piece:
 | `bash scripts/ci/store-postgres.sh` | Store tests, with `SF_TEST_POSTGRES_URL` set |
 | `bash scripts/ci/factory-binary-smoke.sh` | Compile and smoke-test `factory` |
 | `bash scripts/ci/factory-net-test.sh` | Go checks for `go/factory-net` |
+| `bash scripts/ci/cel-wasm-test.sh` | Go checks for `go/cel-wasm` |
 | `bash scripts/ci/sandbox-suite.sh` | Docker and SSH sandbox conformance (about 100 s; needs Docker running) |
 | `bash scripts/ci/gateway-stack.sh` | Gateway stack and mutation check (about 160 s; needs Docker running) |
 

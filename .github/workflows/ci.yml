@@ -30,6 +30,7 @@ jobs:
       store_postgres: ${{ steps.detect.outputs.store_postgres }}
       factory_binary: ${{ steps.detect.outputs.factory_binary }}
       factory_net: ${{ steps.detect.outputs.factory_net }}
+      cel_wasm: ${{ steps.detect.outputs.cel_wasm }}
       sandbox_suite: ${{ steps.detect.outputs.sandbox_suite }}
       gateway_stack: ${{ steps.detect.outputs.gateway_stack }}
     steps:
@@ -292,6 +293,29 @@ jobs:
         shell: bash
         run: bash scripts/ci/factory-net-test.sh
 
+  # Hook: the Go module behind packages/cel's Wasm (P0-10, P1-09, P1-F4).
+  cel-wasm:
+    name: Go tests (cel-wasm)
+    needs: detect
+    if: needs.detect.outputs.cel_wasm == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/cel-wasm/go.mod
+          cache-dependency-path: go/cel-wasm/go.sum
+
+      - name: Vet, format-check and test
+        shell: bash
+        run: bash scripts/ci/cel-wasm-test.sh
+
   # Hook: runs once packages/sandbox/fixtures/check.sh exists (P0-06, P0-17). Needs Docker and
   # OpenSSH, both on ubuntu-latest. Runs on every pull request and every push to main (docs/ci.md).
   sandbox-suite:
@@ -376,6 +400,7 @@ jobs:
       - store-postgres
       - factory-binary
       - factory-net
+      - cel-wasm
       - sandbox-suite
       - gateway-stack
       - dco
