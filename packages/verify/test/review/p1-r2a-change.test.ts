@@ -6,7 +6,7 @@ import { gitChangeSource, parseDiff } from "../../src/git-change.ts";
 import { fixtureRepo } from "../support.ts";
 
 // RISK-01: this is the cold-cache stats call made by the production scheduler. No upstream is needed.
-it.skip("requests authentication for private change statistics even without a caller signal", async () => {
+it("requests authentication for private change statistics even without a caller signal", async () => {
   const cacheDir = await mkdtemp(join(tmpdir(), "sf-p1-r2a-auth-"));
   let lookups = 0;
   try {
@@ -32,7 +32,7 @@ it.skip("requests authentication for private change statistics even without a ca
 });
 
 // PATH-01: a rename changes both tree paths, even with identical file bytes.
-it.skip("supplies both paths of a rename to risk and CODEOWNERS consumers", async () => {
+it("supplies both paths of a rename to risk and CODEOWNERS consumers", async () => {
   const repo = await fixtureRepo("sf-p1-r2a-rename-");
   const cacheDir = await mkdtemp(join(tmpdir(), "sf-p1-r2a-cache-"));
   try {
@@ -55,7 +55,7 @@ it.skip("supplies both paths of a rename to risk and CODEOWNERS consumers", asyn
 });
 
 // DIFF-01: in -z output a tab after the first two numstat columns belongs to the filename.
-it.skip("retains the line count of a file with a tab in its name", () => {
+it("retains the line count of a file with a tab in its name", () => {
   const path = "notes\t2026.txt";
   const raw = [":100644 100644 aaa bbb M", path, `12\t3\t${path}`, ""].join("\0");
   expect(parseDiff(raw)).toMatchObject([{ path, added: 12, removed: 3 }]);

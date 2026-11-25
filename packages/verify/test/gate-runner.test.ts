@@ -138,7 +138,10 @@ describe("gitChangeSource", () => {
     expect(await reader.readFile("head", "src")).toBeNull();
     await expect(reader.readFile("head", "../x")).rejects.toThrow(/path/);
     expect(await source.stats(f.git)).toEqual({
-      paths: change.files.map((file) => file.path),
+      // A rename names both its paths, for the risk rules and CODEOWNERS (PATH-01).
+      paths: change.files.flatMap((file) =>
+        file.previousPath === undefined ? [file.path] : [file.previousPath, file.path],
+      ),
       linesChanged: change.files.reduce((n, file) => n + file.added + file.removed, 0),
       filesChanged: change.files.length,
     });
