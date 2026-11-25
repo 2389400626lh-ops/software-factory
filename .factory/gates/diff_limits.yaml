@@ -1,0 +1,10 @@
+# yaml-language-server: $schema=../.schemas/gate.schema.json
+# Caps the size of a change, so a person can still review it. Waivable with a written reason.
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: diff_limits }
+spec:
+  kind: builtin.diff_limits
+  max_files: 40
+  max_lines: 1500
+  enforcement: soft_mandatory

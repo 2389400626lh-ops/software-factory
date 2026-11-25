@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TaskProfile",
+  "description": "Maps a classified work item to the resources an agent gets: a pinned resource bundle, a tool allowlist and a context budget.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": {
+      "$ref": "common.schema.json#/$defs/ApiVersion"
+    },
+    "kind": {
+      "const": "TaskProfile"
+    },
+    "metadata": {
+      "$ref": "common.schema.json#/$defs/Metadata"
+    },
+    "spec": {
+      "$ref": "#/$defs/TaskProfileSpec"
+    }
+  },
+  "$defs": {
+    "ArrBundle": {
+      "description": "A pinned AgenticResourceRegistry agent. The run fails closed if the registry's lock does not match the digest.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent", "version", "digest"],
+      "properties": {
+        "agent": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*$"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"
+        },
+        "digest": {
+          "$ref": "common.schema.json#/$defs/Sha256"
+        }
+      }
+    },
+    "ExtraSkills": {
+      "description": "Whether the run may search the registry for extra approved text skills. Never extra MCP servers.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["search"],
+      "properties": {
+        "search": {
+          "type": "boolean"
+        },
+        "namespaces": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "max": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "search": {
+                "const": true
+              }
+            },
+            "required": ["search"]
+          },
+          "then": {
+            "required": ["namespaces", "max"]
+          }
+        }
+      ]
+    },
+    "McpGrant": {
+      "description": "One MCP server and the tools the agent may see. Tools are listed one by one; there is no wildcard.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["server", "tools"],
+      "properties": {
+        "server": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        }
+      }
+    },
+    "ContextBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["budget_tokens"],
+      "properties": {
+        "budget_tokens": {
+          "description": "The token budget for the context pack.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "include": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["decisions", "specs", "conventions", "runbooks", "notes", "related_runs"]
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        }
+      }
+    },
+    "TaskProfileSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["context"],
+      "properties": {
+        "match": {
+          "description": "Selects this profile for a work item when no stage names one. CEL over 'work'.",
+          "$ref": "common.schema.json#/$defs/Cel"
+        },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "arr": {
+              "$ref": "#/$defs/ArrBundle"
+            },
+            "extra_skills": {
+              "$ref": "#/$defs/ExtraSkills"
+            }
+          },
+          "minProperties": 1
+        },
+        "mcp": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/McpGrant"
+          },
+          "minItems": 1
+        },
+        "context": {
+          "$ref": "#/$defs/ContextBudget"
+        }
+      }
+    }
+  }
+}

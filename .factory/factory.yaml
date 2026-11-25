@@ -1,0 +1,34 @@
+# yaml-language-server: $schema=.schemas/factory.schema.json
+# The factory for software-factory: which events start work, where it runs, and the defaults.
+# Written by `factory init --verify-only`. Edit it, then run `factory validate` and `factory plan`.
+apiVersion: factory/v1beta1
+kind: Factory
+metadata:
+  name: software-factory
+spec:
+  intake:
+    sources:
+      # Verify-only mode: the factory's gates on pull requests that an agent or a person opened.
+      # A pull request matches on any listed label or any author; bot pull requests are the
+      # point, so this source admits bots.
+      - id: verify_prs
+        type: github.pull_request
+        filter:
+          repos: ["agentrail-co/software-factory"]
+          labels: ["factory:verify"]
+          authors: ["claude[bot]", "copilot-swe-agent[bot]", "chatgpt-codex-connector[bot]"]
+        admission: { ignore_bots: false }
+        workflow: verify.pull-request
+
+  # Where sandboxes run: Docker on the machine that runs the factory.
+  pools:
+    local:
+      providers: [{ type: docker, isolation: container }]
+      max_concurrent_runs: 2
+
+  # First match wins. Exactly one entry is the default.
+  routing:
+    - { default: local }
+
+  defaults:
+    runner: factory-ci

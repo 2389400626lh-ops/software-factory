@@ -1,0 +1,9 @@
+# yaml-language-server: $schema=../.schemas/gate.schema.json
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: required_checks }
+spec:
+  kind: builtin.required_checks
+  checks: ["CI passed"]
+  timeout: 45m
+  enforcement: hard_mandatory

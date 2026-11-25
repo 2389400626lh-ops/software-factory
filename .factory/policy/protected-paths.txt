@@ -1,0 +1,4 @@
+# One glob per line, relative to the repository root. The protected_paths gate fails any
+# change that touches one of these, so a person has to make it.
+.factory/**
+.github/workflows/**

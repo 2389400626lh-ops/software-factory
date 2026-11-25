@@ -1,0 +1,604 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gate",
+  "description": "A reusable gate definition, stored in .factory/gates/. Stages refer to it by metadata.name.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": {
+      "$ref": "common.schema.json#/$defs/ApiVersion"
+    },
+    "kind": {
+      "const": "Gate"
+    },
+    "metadata": {
+      "$ref": "common.schema.json#/$defs/IdentifierMetadata"
+    },
+    "spec": {
+      "$ref": "#/$defs/GateSpec"
+    }
+  },
+  "$defs": {
+    "GateKind": {
+      "description": "'command', 'policy', 'external_check', 'llm_judge', or 'builtin.<name>' for a built-in check.",
+      "type": "string",
+      "pattern": "^(?:command|policy|external_check|llm_judge|builtin\\.[a-z][a-z0-9_]*)$",
+      "x-ts-type": "\"command\" | \"policy\" | \"external_check\" | \"llm_judge\" | `builtin.${string}`"
+    },
+    "Enforcement": {
+      "description": "'shadow' records the result only. 'advisory' shows it and stops auto-approval. 'soft_mandatory' blocks but can be waived with a written reason. 'hard_mandatory' blocks with no waiver.",
+      "type": "string",
+      "enum": ["shadow", "advisory", "soft_mandatory", "hard_mandatory"]
+    },
+    "GateResult": {
+      "description": "'error' means the gate itself broke and counts as 'fail' when the gate is mandatory. 'inconclusive' goes to a person. 'waived' is a recorded override. A timeout is a 'fail'.",
+      "type": "string",
+      "enum": ["pass", "fail", "inconclusive", "error", "waived"]
+    },
+    "GateCommon": {
+      "description": "Fields every gate kind has.",
+      "type": "object",
+      "required": ["kind", "enforcement"],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/GateKind"
+        },
+        "enforcement": {
+          "$ref": "#/$defs/Enforcement"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timeout": {
+          "description": "How long the gate may run. A timeout counts as a fail.",
+          "$ref": "common.schema.json#/$defs/Duration"
+        },
+        "runner": {
+          "description": "The runner the verifier sandbox uses, when not the stage's.",
+          "$ref": "common.schema.json#/$defs/RunnerRef"
+        }
+      }
+    },
+    "CommandGate": {
+      "description": "A deterministic command, run in a fresh verifier sandbox built from the artifact. Exit code 0 passes.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/GateCommon"
+        }
+      ],
+      "required": ["run"],
+      "properties": {
+        "kind": {
+          "const": "command"
+        },
+        "run": {
+          "$ref": "common.schema.json#/$defs/Template"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "PolicyGate": {
+      "description": "A CEL expression over the work item, the change and the run. Rego policies run as a command gate through conftest.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/GateCommon"
+        }
+      ],
+      "required": ["pass_when"],
+      "properties": {
+        "kind": {
+          "const": "policy"
+        },
+        "pass_when": {
+          "$ref": "common.schema.json#/$defs/Cel"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "ExternalCheckGate": {
+      "description": "A check reported by another system, such as a GitHub check run. Waits up to 'timeout'; a check that never arrives fails.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/GateCommon"
+        }
+      ],
+      "required": ["name"],
+      "properties": {
+        "kind": {
+          "const": "external_check"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "LlmJudgeGate": {
+      "description": "A rubric scored in a fresh context by a model from a different vendor than the author's. Advisory until calibrated.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/GateCommon"
+        }
+      ],
+      "required": ["rubric"],
+      "properties": {
+        "kind": {
+          "const": "llm_judge"
+        },
+        "rubric": {
+          "description": "Path to the rubric file, relative to .factory/.",
+          "type": "string",
+          "minLength": 1,
+          "x-ref": "rubric"
+        },
+        "model": {
+          "$ref": "common.schema.json#/$defs/ModelSelector"
+        },
+        "pass_when": {
+          "description": "CEL over the judge's output: verdict, findings and confidence.",
+          "$ref": "common.schema.json#/$defs/Cel"
+        },
+        "enforcement": {
+          "description": "A judge is advisory until calibrated, and can be promoted to soft_mandatory at most (architecture plan §5.5).",
+          "enum": ["shadow", "advisory", "soft_mandatory"]
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "RequiredChecksGate": {
+      "description": "The required CI checks are present and green. Fails closed when one is missing.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/GateCommon"
+        }
+      ],
+      "properties": {
+        "kind": {
+          "const": "builtin.required_checks"
+        },
+        "checks": {
+          "description": "Check names. Defaults to the branch protection's required checks.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "FailToPassGate": {
+      "description": "New or changed tests fail on the base and pass on the head.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/GateCommon"
+        }
+      ],
+      "properties": {
+        "kind": {
+          "const": "builtin.fail_to_pass"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "ProtectedPathsGate": {
+      "description": "The change touches no protected path. Paths come from 'paths', 'paths_file', or both.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/GateCommon"
+        }
+      ],
+      "properties": {
+        "kind": {
+          "const": "builtin.protected_paths"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Glob"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "paths_file": {
+          "description": "A file with one glob per line, relative to .factory/.",
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "DiffLimitsGate": {
+      "description": "Caps the size of the change.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/GateCommon"
+        }
+      ],
+      "properties": {
+        "kind": {
+          "const": "builtin.diff_limits"
+        },
+        "max_files": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_lines": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "anyOf": [
+        {
+          "required": ["max_files"]
+        },
+        {
+          "required": ["max_lines"]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "DedupeGate": {
+      "description": "No other open run or pull request exists for the same work item.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/GateCommon"
+        }
+      ],
+      "properties": {
+        "kind": {
+          "const": "builtin.dedupe"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "SecretScanGate": {
+      "description": "The artifact contains no secrets.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/GateCommon"
+        }
+      ],
+      "properties": {
+        "kind": {
+          "const": "builtin.secret_scan"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "ChangedFilesMatchIntentGate": {
+      "description": "The files changed match the scope the work item declared.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/GateCommon"
+        }
+      ],
+      "properties": {
+        "kind": {
+          "const": "builtin.changed_files_match_intent"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "BenchCompareGate": {
+      "description": "A statistical benchmark comparison, measured outside the agent's sandbox.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/GateCommon"
+        }
+      ],
+      "properties": {
+        "kind": {
+          "const": "builtin.bench_compare"
+        },
+        "compare": {
+          "type": "string",
+          "enum": ["baseline_vs_candidate", "baseline_vs_baseline"]
+        },
+        "reps": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "order": {
+          "type": "string",
+          "enum": ["sequential", "interleaved", "random_interleaved", "duet"]
+        },
+        "inputs": {
+          "type": "string",
+          "enum": ["public", "holdout"]
+        },
+        "fresh_measurements": {
+          "description": "Never reuse measurements that were used to select the candidate.",
+          "type": "boolean"
+        },
+        "pass_when": {
+          "description": "CEL over the comparison's statistics, such as 'ci95.lower >= 1.03'.",
+          "$ref": "common.schema.json#/$defs/Cel"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "CustomBuiltinGate": {
+      "description": "A built-in gate kind contributed by a domain pack. Its parameters go under 'with' and are checked by the pack.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/GateCommon"
+        }
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "pattern": "^builtin\\.[a-z][a-z0-9_]*$",
+          "not": {
+            "enum": [
+              "builtin.required_checks",
+              "builtin.fail_to_pass",
+              "builtin.protected_paths",
+              "builtin.diff_limits",
+              "builtin.dedupe",
+              "builtin.secret_scan",
+              "builtin.changed_files_match_intent",
+              "builtin.bench_compare"
+            ]
+          },
+          "x-ts-type": "`builtin.${string}`"
+        },
+        "with": {
+          "type": "object"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "GateSpec": {
+      "description": "A check on an artifact. 'kind' selects the remaining fields.",
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/GateKind"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "command"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/CommandGate"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "policy"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/PolicyGate"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "external_check"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/ExternalCheckGate"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "llm_judge"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/LlmJudgeGate"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "builtin.required_checks"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/RequiredChecksGate"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "builtin.fail_to_pass"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/FailToPassGate"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "builtin.protected_paths"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/ProtectedPathsGate"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "builtin.diff_limits"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/DiffLimitsGate"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "builtin.dedupe"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/DedupeGate"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "builtin.secret_scan"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/SecretScanGate"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "builtin.changed_files_match_intent"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/ChangedFilesMatchIntentGate"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "builtin.bench_compare"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/BenchCompareGate"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "pattern": "^builtin\\.",
+                "not": {
+                  "enum": [
+                    "builtin.required_checks",
+                    "builtin.fail_to_pass",
+                    "builtin.protected_paths",
+                    "builtin.diff_limits",
+                    "builtin.dedupe",
+                    "builtin.secret_scan",
+                    "builtin.changed_files_match_intent",
+                    "builtin.bench_compare"
+                  ]
+                }
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/CustomBuiltinGate"
+          }
+        }
+      ]
+    },
+    "GatePatch": {
+      "description": "Overrides fields of an inherited gate. It has no 'kind'; an entry with 'kind' replaces the gate. Kind-specific fields are checked after the merge, against GateSpec.",
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": true,
+      "properties": {
+        "kind": false,
+        "enforcement": {
+          "$ref": "#/$defs/Enforcement"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timeout": {
+          "$ref": "common.schema.json#/$defs/Duration"
+        },
+        "runner": {
+          "$ref": "common.schema.json#/$defs/RunnerRef"
+        }
+      }
+    }
+  }
+}
