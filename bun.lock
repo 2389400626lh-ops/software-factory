@@ -204,6 +204,14 @@
         "saxes": "6.0.0",
       },
     },
+    "packages/verify": {
+      "name": "@agentrail/verify",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/gates": "workspace:*",
+      },
+    },
     "spikes/gateway": {
       "name": "@agentrail/spike-gateway",
       "version": "0.0.0",
@@ -285,6 +293,8 @@
     "@agentrail/store": ["@agentrail/store@workspace:packages/store"],
 
     "@agentrail/verifier": ["@agentrail/verifier@workspace:packages/verifier"],
+
+    "@agentrail/verify": ["@agentrail/verify@workspace:packages/verify"],
 
     "@agentrail/web": ["@agentrail/web@workspace:apps/web"],
 

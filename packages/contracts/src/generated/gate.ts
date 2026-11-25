@@ -84,6 +84,11 @@ export type LlmJudgeGate = GateCommon & {
   model?: ModelSelector;
   /** CEL over the judge's output: verdict, findings and confidence. */
   pass_when?: Cel;
+  /**
+   * A judge is advisory until calibrated, and can be promoted to soft_mandatory at most
+   * (architecture plan §5.5).
+   */
+  enforcement?: "shadow" | "advisory" | "soft_mandatory";
 };
 
 /** The required CI checks are present and green. Fails closed when one is missing. */

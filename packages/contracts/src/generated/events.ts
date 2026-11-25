@@ -427,6 +427,8 @@ export type StageSkippedPayload = {
   runId: RunId;
   stage: StageInstance;
   reason: Code;
+  /** The skipped stage's kind. */
+  kind?: StageKind;
 };
 
 /** A stage did not run, usually because its 'when' was false. */
@@ -499,6 +501,16 @@ export type GatePassStartedPayload = {
   artifactHash: Sha256;
   baseSha?: GitSha;
   gates: Identifier[];
+  /**
+   * Each gate in the pass, in the order the engine will consider them: its kind, enforcement level
+   * and tier. Lets a reader show gates that have no result yet without guessing.
+   */
+  plan?: Array<{
+    gate: Identifier;
+    kind: GateKind;
+    enforcement: Enforcement;
+    tier: "static" | "execution" | "external" | "judge";
+  }>;
 };
 
 /** One pass of gates over one artifact version began. */

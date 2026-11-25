@@ -1,0 +1,8 @@
+{
+  "kind": "Gate",
+  "why": "An LLM judge made hard_mandatory. A judge is advisory until calibrated and can be promoted to soft_mandatory at most.",
+  "error": {
+    "pointer": "/spec/enforcement",
+    "keyword": "enum"
+  }
+}

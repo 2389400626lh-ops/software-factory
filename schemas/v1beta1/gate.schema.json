@@ -149,6 +149,10 @@
         "pass_when": {
           "description": "CEL over the judge's output: verdict, findings and confidence.",
           "$ref": "common.schema.json#/$defs/Cel"
+        },
+        "enforcement": {
+          "description": "A judge is advisory until calibrated, and can be promoted to soft_mandatory at most (architecture plan §5.5).",
+          "enum": ["shadow", "advisory", "soft_mandatory"]
         }
       },
       "unevaluatedProperties": false

@@ -1728,6 +1728,10 @@
         },
         "reason": {
           "$ref": "common.schema.json#/$defs/Code"
+        },
+        "kind": {
+          "description": "The skipped stage's kind.",
+          "$ref": "stage.schema.json#/$defs/StageKind"
         }
       }
     },
@@ -1950,6 +1954,30 @@
           },
           "uniqueItems": true,
           "minItems": 1
+        },
+        "plan": {
+          "description": "Each gate in the pass, in the order the engine will consider them: its kind, enforcement level and tier. Lets a reader show gates that have no result yet without guessing.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["gate", "kind", "enforcement", "tier"],
+            "properties": {
+              "gate": {
+                "$ref": "common.schema.json#/$defs/Identifier"
+              },
+              "kind": {
+                "$ref": "gate.schema.json#/$defs/GateKind"
+              },
+              "enforcement": {
+                "$ref": "gate.schema.json#/$defs/Enforcement"
+              },
+              "tier": {
+                "type": "string",
+                "enum": ["static", "execution", "external", "judge"]
+              }
+            }
+          }
         }
       }
     },
