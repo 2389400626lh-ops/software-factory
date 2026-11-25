@@ -35,6 +35,15 @@ spec:
         type: github.issue_labeled
         filter: { label: infra }
         workflow: devops.plan-apply
+      # Verify-only mode (§5.5): pull requests from any agent or person, matched on any listed
+      # label or any author glob. Bot PRs are the point, so this source admits bots.
+      - id: verify_prs
+        type: github.pull_request
+        filter:
+          labels: ["factory:verify"]
+          authors: ["claude[bot]", "copilot-swe-agent[bot]", "chatgpt-codex-connector[bot]"]
+        admission: { ignore_bots: false }
+        workflow: verify.pull-request
 
   pools:
     laptop:

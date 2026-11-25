@@ -1,0 +1,96 @@
+# The factory's gates on one pull request, as a GitHub Action (architecture plan §5.5, verify-only
+# mode; docs/phase-1/plan.md Milestone 1a). It runs `factory gate run --pr N` from this checkout of
+# the software factory: .factory/ is read at the PR's base revision, the gates run in a Docker
+# verifier sandbox with no network and no credentials, the evidence card is published as the
+# "Factory gates" check run, and the run's ledger entry is uploaded as a workflow artifact for
+# `factory ledger import`.
+#
+# Pinned action SHAs: update them together, and record the tag in the comment.
+name: Factory gates
+description: Verify a pull request with the software factory's gates and publish the evidence card as a check run.
+
+inputs:
+  pr:
+    description: The pull request number. Default, the triggering pull request.
+    required: false
+    default: ${{ github.event.pull_request.number }}
+  token:
+    description: A token that can read the PR and its contents and write check runs (checks write).
+    required: false
+    default: ${{ github.token }}
+  isolation:
+    description: docker (default), or local for trusted code on a throwaway runner only.
+    required: false
+    default: docker
+  runner-dockerfile:
+    description: >-
+      Optional Dockerfile, relative to the workspace, to build the verifier runner image from
+      before verifying (packages are fetched here, outside the sandbox). Build only from the base
+      revision, as pull_request_target checks out by default.
+    required: false
+    default: ""
+  runner-image:
+    description: The tag to build runner-dockerfile as; must match the runner's environment.image.
+    required: false
+    default: agentrail-factory-ci:bun1.4.5-node24
+  ledger-artifact:
+    description: Prefix of the workflow artifact that holds the ledger JSONL.
+    required: false
+    default: factory-ledger
+
+outputs:
+  exit-code:
+    description: 0 satisfied or skipped, 1 a mandatory gate failed, 2 usage or credentials, 3 a gate error, an inconclusive gate, or a verification error.
+    value: ${{ steps.verify.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.5
+
+    - name: Install the factory CLI
+      shell: bash
+      working-directory: ${{ github.action_path }}/..
+      run: bun install --frozen-lockfile --ignore-scripts
+
+    - name: Build the verifier runner image
+      if: inputs.runner-dockerfile != ''
+      shell: bash
+      env:
+        DOCKERFILE: ${{ inputs.runner-dockerfile }}
+        IMAGE: ${{ inputs.runner-image }}
+      run: docker build --file "$DOCKERFILE" --tag "$IMAGE" .
+
+    - name: Verify the pull request
+      id: verify
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        PR: ${{ inputs.pr }}
+        ISOLATION: ${{ inputs.isolation }}
+        LEDGER: ${{ runner.temp }}/factory-ledger.jsonl
+      run: |
+        if ! [[ "$PR" =~ ^[1-9][0-9]*$ ]]; then
+          echo "factory gates: no pull request number (set the pr input)" >&2
+          echo "exit-code=2" >> "$GITHUB_OUTPUT"
+          exit 2
+        fi
+        set +e
+        bun "$GITHUB_ACTION_PATH/../packages/cli/src/bin.ts" gate run \
+          --pr "$PR" --repo "$GITHUB_REPOSITORY" --isolation "$ISOLATION" --ledger-out "$LEDGER"
+        code=$?
+        set -e
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        exit "$code"
+
+    - name: Upload the ledger entry
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.ledger-artifact }}-${{ inputs.pr }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/factory-ledger.jsonl
+        if-no-files-found: ignore
+        retention-days: 90
