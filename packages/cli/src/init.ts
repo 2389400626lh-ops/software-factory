@@ -25,7 +25,7 @@ import {
   writeSchemas,
 } from "./schemas-cmd.ts";
 import type { Seams } from "./seams.ts";
-import { type ValidationReport, validateFactory } from "./validate.ts";
+import { type ValidationReport, validateAndCompile, validateFactory } from "./validate.ts";
 
 export interface InitRuntime extends CommandRuntime {
   seams?: Seams;
@@ -100,17 +100,30 @@ function nextSteps(
       "No test command was found. Add `verify_commands.test` to .factory/runners/default.yaml and a `tests` gate in .factory/gates/ (kind: command), then list it in the workflow.",
     );
   steps.push("Review .factory/, then commit it. `factory plan` shows what a later change changes.");
-  steps.push(
-    "Run the gates on pull requests: `factory github-app create`, then `factory up --verify`; or copy action/examples/factory-gates.yml into .github/workflows/.",
-  );
-  steps.push("Label a pull request `factory:verify` (agent bot authors match without a label).");
-  if (!verifyOnly)
+  if (verifyOnly) {
     steps.push(
-      "dev.issue-to-pr is validated but not run yet: agent stages arrive with Milestone 1b.",
+      "Run the gates on pull requests: `factory github-app create`, then `factory up --verify`; or copy action/examples/factory-gates.yml into .github/workflows/.",
     );
+    steps.push("Label a pull request `factory:verify` (agent bot authors match without a label).");
+    return steps;
+  }
+  steps.push(
+    '`factory simulate --title "Fix the typo in the README"` walks dev.issue-to-pr without running anything; add `--scenario` to try a gate failure or a plan approval.',
+  );
+  steps.push(
+    "Create the factory's GitHub App and install it on this repository: `factory github-app create`.",
+  );
+  steps.push("Start the factory: `factory up`. It prints the web app's address.");
+  steps.push(
+    "Label an issue `factory`. Approve the plan (medium and high risk) and the change in the web app; the factory opens the pull request and merges it.",
+  );
   return steps;
 }
 
+/**
+ * `factory init`. The result is validated with `validateFactory`; `initAsync` (what the binary
+ * runs) also compiles the agent workflow, as `factory validate` does.
+ */
 export function runInit(args: InitArgs, rt: InitRuntime): InitResult | string {
   const root = resolve(rt.cwd, args.dir ?? ".");
   if (!existsSync(root) || !statSync(root).isDirectory())
@@ -202,8 +215,29 @@ function formatInit(result: InitResult): string {
   return text;
 }
 
-export function init(args: InitArgs, rt: InitRuntime): number {
+/** `runInit`, then the compile pass of `validateAndCompile` on what was written. */
+export async function runInitAsync(args: InitArgs, rt: InitRuntime): Promise<InitResult | string> {
   const result = runInit(args, rt);
+  if (typeof result === "string" || result.validation === null || !result.validation.ok)
+    return result;
+  const factoryDir = join(result.root, ".factory");
+  const validation = await validateAndCompile({
+    dir: factoryDir,
+    cwd: result.root,
+    seams: rt.seams ?? defaultSeams(),
+  });
+  return { ...result, ok: validation.ok, validation };
+}
+
+export function init(args: InitArgs, rt: InitRuntime): number {
+  return print(args, rt, runInit(args, rt));
+}
+
+export async function initAsync(args: InitArgs, rt: InitRuntime): Promise<number> {
+  return print(args, rt, await runInitAsync(args, rt));
+}
+
+function print(args: InitArgs, rt: InitRuntime, result: InitResult | string): number {
   if (typeof result === "string") {
     rt.err(`factory: ${result}\n`);
     return 2;

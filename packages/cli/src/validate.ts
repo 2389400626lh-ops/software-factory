@@ -1,7 +1,15 @@
 import { existsSync, statSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
+import { loadAgent } from "@agentrail/agent-stage";
+import { type CompileError, compileFactory, type FactoryDocument } from "@agentrail/workflow";
+import { agentFiles, agentsApply, checkAgentFiles, checkAgentReferences } from "./checks/agents.ts";
 import { checkCel } from "./checks/cel.ts";
-import { resolveExtends } from "./checks/extends.ts";
+import {
+  builtinEntries,
+  type Effective,
+  extendsBuiltin,
+  resolveExtends,
+} from "./checks/extends.ts";
 import { checkNames } from "./checks/names.ts";
 import { checkReferences } from "./checks/references.ts";
 import { checkSchema } from "./checks/schema.ts";
@@ -9,10 +17,12 @@ import { checkStageIds } from "./checks/stages.ts";
 import { hintFor } from "./hints.ts";
 import { finalizeProblems, type Problem } from "./problems.ts";
 import { Reporter } from "./report.ts";
-import type { Kind, Seams } from "./seams.ts";
-import { isRec } from "./util.ts";
+import { KINDS, type Kind, type Seams } from "./seams.ts";
+import { isRec, type Rec } from "./util.ts";
 import {
+  at,
   type DocEntry,
+  entriesOf,
   FACTORY_FILE,
   findFactoryDir,
   loadSingleFile,
@@ -118,6 +128,7 @@ function check(ws: Workspace, seams: Seams): ValidationReport {
 
   // 3. Per-document checks.
   const world = { ws: scoped, effective };
+  const agents = agentsApply(ws);
   for (const e of scoped.entries) {
     const kind = kinds.get(e);
     if (kind === undefined) continue;
@@ -125,17 +136,168 @@ function check(ws: Workspace, seams: Seams): ValidationReport {
     if (kind === "WorkflowTemplate") checkStageIds(e, r);
     checkReferences(scoped, e, kind, effective.get(e), r);
     checkCel(e, kind, seams.cel, world, r);
+    if (agents && kind === "WorkflowTemplate") checkAgentReferences(scoped, e, effective.get(e), r);
   }
 
+  // 4. Agent files (.factory/agents/*.md), with the loader a run uses.
+  if (agents) checkAgentFiles(ws, problems);
+
+  return report(ws, problems, seams, agents ? [...agentFiles(ws).values()] : []);
+}
+
+function report(
+  ws: Workspace,
+  problems: Problem[],
+  seams: Seams,
+  extraFiles: string[],
+): ValidationReport {
   const final = finalizeProblems(problems).map(withHint);
   const errors = final.filter((p) => p.severity === "error").length;
   const warnings = final.length - errors;
+  const files = [...new Set([...ws.entries.map((e) => e.file), ...extraFiles])].sort();
   return {
     ok: errors === 0,
     root: ws.rootDisplay,
-    files: [...new Set(ws.entries.map((e) => e.file))].sort(),
+    files,
     problems: final,
-    summary: { errors, warnings, files: new Set(ws.entries.map((e) => e.file)).size },
+    summary: { errors, warnings, files: files.length },
     seams: describeSeams(seams),
   };
+}
+
+/** Whether compiling needs the built-in templates: a workflow extends one, or intake names one. */
+function needsBuiltins(ws: Workspace): boolean {
+  const own = new Set(entriesOf(ws, "WorkflowTemplate").flatMap((e) => (e.name ? [e.name] : [])));
+  if (entriesOf(ws, "WorkflowTemplate").some((e) => extendsBuiltin(ws, e))) return true;
+  const factory = entriesOf(ws, "Factory")[0]?.data;
+  const intake = isRec(factory) && isRec(factory.spec) ? factory.spec.intake : undefined;
+  const sources = isRec(intake) && Array.isArray(intake.sources) ? intake.sources : [];
+  const builtinNames = new Set(builtinEntries().flatMap((b) => (b.name ? [b.name] : [])));
+  return sources.some((s) => {
+    const name = isRec(s) && typeof s.workflow === "string" ? s.workflow.split("@")[0] : "";
+    return name !== undefined && builtinNames.has(name) && !own.has(name);
+  });
+}
+
+/** The configuration documents of a workspace, for `compileFactory`, named by display path. */
+export function factoryDocuments(ws: Workspace): FactoryDocument[] {
+  return ws.entries
+    .filter((e) => e.parsed && e.kind !== undefined && e.kind === e.dirKind && isRec(e.data))
+    .filter((e) => KINDS.some((k) => k === e.kind))
+    .map((e) => ({ file: e.file, data: e.data }));
+}
+
+/** Compiles a workspace's workflows the way the engine does, reading agents from its agents/. */
+export function compileWorkspace(ws: Workspace, options: { builtins?: boolean } = {}) {
+  return compileFactory(factoryDocuments(ws), {
+    loadAgent: (name) => loadAgent(ws.root, name),
+    builtins: options.builtins ?? needsBuiltins(ws),
+  });
+}
+
+const COMPILE_HINT =
+  "Fix what the message names. This is what the workflow engine reports when it loads the workflow, as `factory up` does.";
+
+function decodePointer(pointer: string): Array<string | number> {
+  if (pointer === "") return [];
+  return pointer
+    .slice(1)
+    .split("/")
+    .map((s) => s.replaceAll("~1", "/").replaceAll("~0", "~"))
+    .map((s) => (/^\d+$/.test(s) ? Number(s) : s));
+}
+
+/**
+ * The stage ids of a workflow as `compile` numbers them: after `extends:`, with an agent stage's
+ * inline `approval:` expanded into a stage right after it.
+ */
+function compiledStageIds(effective: Effective | undefined): string[] {
+  const stages = Array.isArray(effective?.spec.stages) ? effective.spec.stages : [];
+  return stages.flatMap((s) => {
+    const id = isRec(s) && typeof s.id === "string" ? s.id : "";
+    return isRec(s) && s.kind === "agent" && s.approval !== undefined
+      ? [id, `${id}_approval`]
+      : [id];
+  });
+}
+
+/**
+ * A compile pointer in the document's own terms. `compile` points into the merged workflow; an
+ * overlay's own `spec.stages` hold only the stages it patches, so `/spec/stages/<i>/…` is mapped
+ * to that stage in the overlay, or to `extends` when the stage comes from the base.
+ */
+function ownPath(
+  entry: DocEntry,
+  path: Array<string | number>,
+  effective: Effective | undefined,
+): Array<string | number> {
+  const data = isRec(entry.data) ? entry.data : {};
+  if (data.extends === undefined || path[0] !== "spec" || path[1] !== "stages") return path;
+  if (typeof path[2] !== "number") return path;
+  const id = compiledStageIds(effective)[path[2]];
+  const own = isRec(data.spec) && Array.isArray(data.spec.stages) ? data.spec.stages : [];
+  const i = own.findIndex((s) => isRec(s) && s.id === id);
+  if (i === -1) return ["extends"];
+  const rest = path.slice(3);
+  // A field the overlay doesn't set comes from the base: point at the stage's id.
+  const field = rest[0];
+  const declared = isRec(own[i]) && typeof field === "string" && field in (own[i] as Rec);
+  return ["spec", "stages", i, ...(declared ? rest : ["id"])];
+}
+
+/** A compile error as a problem, with the line and column when the file is the workspace's. */
+export function compileProblem(
+  ws: Workspace,
+  error: CompileError,
+  effective?: Map<DocEntry, Effective>,
+): Problem {
+  const entry = ws.entries.find((e) => e.file === error.file);
+  const path = decodePointer(error.path);
+  const pos = entry ? at(entry, ownPath(entry, path, effective?.get(entry))) : undefined;
+  return {
+    severity: "error",
+    code: `compile-${error.code}`,
+    message: error.message,
+    file: error.file,
+    line: pos?.line ?? null,
+    column: pos?.column ?? null,
+    ...(error.path === "" ? {} : { pointer: error.path }),
+    hint: COMPILE_HINT,
+  };
+}
+
+/**
+ * Compile errors as problems. The built-in template is compiled as a workflow of its own, so a
+ * problem it shares with a repository workflow (an agent's missing profile, say) is reported once,
+ * on the repository's file.
+ */
+export function compileProblems(ws: Workspace, errors: CompileError[]): Problem[] {
+  const quiet = new Map(ws.entries.map((e) => [e, new Reporter([])] as const));
+  const effective = resolveExtends(ws, quiet);
+  const problems = errors.map((e) => compileProblem(ws, e, effective));
+  const repo = new Set(
+    problems.filter((p) => !p.file.startsWith("builtin:")).map((p) => `${p.code}\n${p.message}`),
+  );
+  return problems.filter(
+    (p) => !p.file.startsWith("builtin:") || !repo.has(`${p.code}\n${p.message}`),
+  );
+}
+
+/**
+ * `validateFactory`, then, for a factory that runs agent work and has no errors, compiles its
+ * workflows with `compileFactory` from @agentrail/workflow, so what the engine would refuse
+ * (an `extends:` chain, a reference, a CEL expression, an agent) is reported here too.
+ */
+export async function validateAndCompile(options: ValidateOptions): Promise<ValidationReport> {
+  const checked = validateFactory(options);
+  if (!checked.ok) return checked;
+  if (options.dir !== undefined && isFile(resolve(options.cwd, options.dir))) return checked;
+  const found = findFactoryDir(options.dir, options.cwd);
+  if (!found.ok) return checked;
+  const ws = loadWorkspace(found.root);
+  if (!agentsApply(ws)) return checked;
+  const compiled = await compileWorkspace(ws);
+  if (compiled.ok) return checked;
+  const problems = [...checked.problems, ...compileProblems(ws, compiled.error)];
+  return report(ws, problems, options.seams, checked.files);
 }

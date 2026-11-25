@@ -1,10 +1,13 @@
 import { parseArgs, USAGE } from "./args.ts";
 import { defaultSeams } from "./defaults.ts";
 import { formatHuman, formatJson } from "./format.ts";
-import { init } from "./init.ts";
+import { init, initAsync } from "./init.ts";
+import type { StoreRuntime } from "./ledger.ts";
+import { replayCommand } from "./replay.ts";
 import { schemas } from "./schemas-cmd.ts";
 import type { Seams } from "./seams.ts";
-import { validateFactory } from "./validate.ts";
+import { simulateCommand } from "./simulate.ts";
+import { validateAndCompile, validateFactory } from "./validate.ts";
 
 export const VERSION = "0.0.0";
 
@@ -62,7 +65,10 @@ export function run(argv: readonly string[], io: Io): Outcome {
     case "ledger":
     case "plan":
     case "explain":
-      // Asynchronous: bin.ts runs them with gateRun(), ledgerImport(), plan() and explain().
+    case "simulate":
+    case "replay":
+      // Asynchronous: bin.ts runs them with gateRun(), ledgerImport(), plan() and explain(), and
+      // runAsync() runs simulate and replay.
       return {
         code: 2,
         stdout: "",
@@ -81,5 +87,59 @@ export function run(argv: readonly string[], io: Io): Outcome {
         stderr: "",
       };
     }
+  }
+}
+
+export interface AsyncIo extends Io {
+  /** For `replay`: opens a SQLite event store (bin.ts picks the runtime's driver). */
+  openStore?: StoreRuntime["openStore"];
+}
+
+/**
+ * What the binary runs for `validate`, `init`, `simulate` and `replay`: `run()`, plus the
+ * asynchronous parts. `validate` and `init` also compile the agent workflow with the engine's
+ * `compile` (see validateAndCompile); everything else is `run()`.
+ */
+export async function runAsync(argv: readonly string[], io: AsyncIo): Promise<Outcome> {
+  const parsed = parseArgs(argv);
+  let stdout = "";
+  let stderr = "";
+  const rt = {
+    cwd: io.cwd,
+    out: (text: string) => {
+      stdout += text;
+    },
+    err: (text: string) => {
+      stderr += text;
+    },
+    ...(io.seams ? { seams: io.seams } : {}),
+    ...(io.remoteUrl ? { remoteUrl: io.remoteUrl } : {}),
+  };
+  switch (parsed.command) {
+    case "validate": {
+      const report = await validateAndCompile({
+        dir: parsed.dir,
+        kind: parsed.kind,
+        cwd: io.cwd,
+        seams: io.seams ?? defaultSeams(),
+      });
+      return {
+        code: report.ok ? 0 : 1,
+        stdout: parsed.json ? formatJson(report) : formatHuman(report),
+        stderr: "",
+      };
+    }
+    case "init":
+      return { code: await initAsync(parsed.args, rt), stdout, stderr };
+    case "simulate":
+      return { code: await simulateCommand(parsed.args, rt), stdout, stderr };
+    case "replay": {
+      const openStore = io.openStore;
+      if (!openStore)
+        return { code: 2, stdout: "", stderr: "factory: replay needs an event store driver\n" };
+      return { code: await replayCommand(parsed.args, { ...rt, openStore }), stdout, stderr };
+    }
+    default:
+      return run(argv, io);
   }
 }

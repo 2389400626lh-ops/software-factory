@@ -3,10 +3,15 @@
  * (factory.yaml, workflows/verify.pull-request.yaml, gates/, runners/), cut down to what a
  * repository needs on day one and filled in with its own commands.
  *
+ * Without `--verify-only`, also the agent workflow: an issue intake source, a small overlay on the
+ * built-in `dev.issue-to-pr@1` template (workflows/dev.issue-to-pr.yaml) with this repository's
+ * gates, and the default agents (agents/*.md, embedded in @agentrail/agent-stage).
+ *
  * Every gate is a file in `gates/`, so the two workflows share them and each one gets editor
  * completion on its own. `test/init.test.ts` checks that every combination validates with no
- * errors and no warnings.
+ * errors and no warnings, and that the agent workflow compiles.
  */
+import { DEFAULT_AGENT_FILES, DEFAULT_AGENTS } from "@agentrail/agent-stage";
 import type { Stack } from "./detect.ts";
 
 export interface InitInput {
@@ -62,30 +67,30 @@ ${input.repo ? `          repos: [${q(input.repo)}]\n` : ""}          labels: ["
           authors: [${AGENT_BOTS.map(q).join(", ")}]
         admission: { ignore_bots: false }
         workflow: verify.pull-request`;
-  const issueSource = `      # An issue with this label becomes a run of dev.issue-to-pr.
-      - id: issue_labeled
+  const issueSource = `      # An issue labelled \`factory\` becomes a run of dev.issue-to-pr (workflows/dev.issue-to-pr.yaml).
+      # The person who adds the label must have write access to the repository or more; bots are
+      # ignored. An issue that isn't admitted gets a comment saying why, and every event is
+      # recorded with why it matched or didn't.
+      - id: issues
         type: github.issue_labeled
-        filter: { label: factory }
+        filter:
+${input.repo ? `          repos: [${q(input.repo)}]\n` : ""}          label: factory
+        admission: { requester_roles: [write], ignore_bots: true, on_rejected: notify_requester }
         workflow: dev.issue-to-pr
-`;
-  const admission = input.verifyOnly
-    ? ""
-    : `    # Who may start a run. Every inbound event is recorded with why it matched or didn't.
-    admission:
-      requester_roles: [write, maintain, admin]
-      ignore_bots: true
-      on_rejected: notify_requester
 `;
   const defaults = input.verifyOnly
     ? `  defaults:
     runner: default
 `
-    : `  defaults:
+    : `  # What a run gets unless its workflow or stage says otherwise: the runner, the agent harness,
+  # and the limits a run stops at (a failing gate goes back to the agent at most twice).
+  defaults:
     runner: default
     permissions: read_only
     harness: claude-code
     limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }
 
+  # Across all runs: no new stage starts once a day's spend reaches the cap.
   budgets:
     daily: { max_cost_usd: 50 }
     max_concurrent_runs: 2
@@ -98,7 +103,7 @@ metadata:
   name: ${input.name}
 spec:
   intake:
-${admission}    sources:
+    sources:
 ${input.verifyOnly ? "" : issueSource}${verifySource}
 
   # Where sandboxes run: Docker on the machine that runs the factory.
@@ -155,47 +160,53 @@ ${gateList(gateNames(input.stack), "        ")}
 }
 
 function devWorkflow(input: InitInput): string {
-  return `# Issue to pull request: an agent implements the issue in a sandbox, the gates check the
-# change, a person approves exactly what the gates checked, and the factory merges it.
-# Agent stages run from Milestone 1b on; until then \`factory validate\` checks this file and
-# verify.pull-request does the work.
+  const gates = gateNames(input.stack);
+  const commandNote = gates.some((g) => ["tests", "typecheck", "lint"].includes(g))
+    ? " The commands they run are in\n      # ../runners/default.yaml (verify_commands), filled in from what `factory init` found."
+    : " No test, lint or type-check command was\n      # found: add them to ../runners/default.yaml, then add their gates here.";
+  return `# Issue to pull request, for this repository. It extends the built-in template
+# dev.issue-to-pr@1, and only says what differs from it: maps merge by key, stages by \`id\`.
+# \`factory explain dev.issue-to-pr\` prints the whole workflow and where each value comes from.
+#
+#   triage     an agent classifies the issue and sets its risk (low, medium, high)
+#   plan       for medium and high risk, an agent writes a short plan...
+#   plan_review  ...that the requester approves before any code is written
+#   implement  an agent changes the code in a sandbox; the gates below check it, and a failing
+#              gate goes back to the agent with what failed, at most twice
+#   open_pr    the factory opens a draft pull request
+#   review     a person approves exactly the change the gates checked
+#   merge      the factory merges it
+#
+# The agents are Markdown files in ../agents/ (triage.md, plan.md, implement.md): edit them to
+# change what each agent does. \`factory simulate --title "…"\` walks this workflow without running
+# anything.
+#
+# This is version 2 so it doesn't replace the built-in version 1 it extends; a run uses the
+# highest version.
 apiVersion: factory/v1beta1
 kind: WorkflowTemplate
 metadata:
   name: dev.issue-to-pr
   domain: software
-  version: 1
-  description: An issue, implemented by an agent, gated, approved and merged.
+  version: 2
+  description: An issue, triaged, planned when risky, implemented by an agent, gated, reviewed and merged.
+extends: dev.issue-to-pr@1
 spec:
-  defaults:
-    permissions: read_only
-    limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }
-
-  artifacts:
-    change: { type: git/pull_request }
-    evidence: { type: evidence/bundle }
-
   stages:
     - id: implement
-      kind: agent
-      profile: implement
-      permissions: workspace_write
-      outputs: [change, evidence]
+      # The gates the change must pass, cheapest first.${commandNote}
       gates:
-${gateList(gateNames(input.stack), "        ")}
-      # A failing gate goes back to the agent, up to defaults.limits.max_gate_retries times.
-      on_gate_fail: { feedback_to: implement }
-    - { id: review, kind: approval, policy: one }
-    - { id: merge, kind: effect, effector: github.merge_pull_request }
+${gateList(gates, "        ")}
+      # The template has two more, left out until they have what they need:
+      #   required_checks  waits for this repository's CI. Name the checks in spec.gates:
+      #                      required_checks: { checks: ["<your CI check>"] }
+      #   ai_review        a review against rubrics/code.md by a model from a different vendor
+      #                    than the agent's; it needs a judge model configured.
 
-  approvals:
-    one:
-      approvers: { resolver: codeowners }
-      count: 1
-      # Nobody approves their own request, and the agent never approves.
-      exclude: [requester, agent, last_pusher]
-      binds_to: [change, evidence]
-      timeout: { remind_every: 8h, escalate_after: 48h, expire_after: 7d }
+  # The template's protected_paths gate lists .factory/** and .github/workflows/**; this adds
+  # the globs in ../policy/protected-paths.txt, which the verify.pull-request workflow uses too.
+  gates:
+    protected_paths: { paths_file: policy/protected-paths.txt }
 `;
 }
 
@@ -332,14 +343,6 @@ const PROTECTED_PATHS = `# One glob per line, relative to the repository root. T
 .github/workflows/**
 `;
 
-const IMPLEMENT_PROFILE = `# What the implementing agent gets: how much context, and which tools.
-apiVersion: factory/v1beta1
-kind: TaskProfile
-metadata: { name: implement, description: "Implements one issue in the run's own branch." }
-spec:
-  context: { budget_tokens: 12000 }
-`;
-
 /** Every file under `.factory/`, in the order they are reported. */
 export function initFiles(input: InitInput): TemplateFile[] {
   return [
@@ -349,7 +352,10 @@ export function initFiles(input: InitInput): TemplateFile[] {
       ? []
       : [
           { path: "workflows/dev.issue-to-pr.yaml", content: devWorkflow(input) },
-          { path: "profiles/implement.yaml", content: IMPLEMENT_PROFILE },
+          ...DEFAULT_AGENTS.map((name) => ({
+            path: `agents/${name}.md`,
+            content: DEFAULT_AGENT_FILES[name],
+          })),
         ]),
     ...gateFiles(input),
     { path: "policy/protected-paths.txt", content: PROTECTED_PATHS },

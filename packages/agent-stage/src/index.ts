@@ -1,5 +1,6 @@
 export type { AgentError, AgentErrorCode, AgentProblem } from "./agent.ts";
 export { agentPath, loadAgent, parseAgent } from "./agent.ts";
+export { DEFAULT_AGENT_FILES } from "./default-agents.gen.ts";
 export { DEFAULT_AGENTS, defaultAgentsFactoryDir } from "./defaults.ts";
 export type { AgentStageDeps, HarnessFactory, HarnessFactoryContext } from "./executor.ts";
 export {
