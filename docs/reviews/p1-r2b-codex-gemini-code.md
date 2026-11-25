@@ -383,7 +383,11 @@ No tests for these. Each is one line of behaviour the lead may want to decide on
 - **The answer.** It reaches the agent in one place, `answerSection`, in both the fresh and the resumed prompt: under a sentence that calls it the requester's words, inside a fence one backtick longer than the longest run in the text. I could not close the fence from inside.
 - **The question file** is size-capped, decoded strictly, checked field by field and redacted before it is parsed or shown. It wins over other outputs; a write stage pushes first. A forced `git add` of `.factory-out/` is undone before the commit, so a question file cannot ride along on the branch.
 
-**`bun run check`**, `bash scripts/ci/factory-net-test.sh` and `bun run secrets:scan` pass with the seven skipped proofs in place (counts in the final report).
+**The repository's checks, with the seven skipped proofs in place**
+
+- `bash scripts/ci/factory-net-test.sh` and `bun run secrets:scan` pass.
+- `bun run check`: lint, typecheck and the UI check pass. The Bun suite passes (2,204 pass, 64 skip, 0 fail). The Vitest suite passes with four workers (`vitest run --maxWorkers=4`: 2,198 passed, 65 skipped).
+- **`bun run check` as one command did not exit 0 on this machine.** Other sessions were running their suites and Docker at the same time (load average 18 to 35 on 14 cores). In each of five full runs, two to nine Vitest tests outside this branch failed, nearly all on the 5-second timeout and a different set each time. One came back in every run after the first: `packages/verify/test/pipeline.test.ts`, "answers already_verified for a verified head unless rerun". Every one of them passes when its file runs alone. This branch adds a report, three skipped test files and one skipped Go test file, so I take these as load, but the lead should run `bun run check` once on a quiet machine.
 
 ## What I could not check
 
