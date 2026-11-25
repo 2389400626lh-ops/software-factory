@@ -698,9 +698,7 @@ suite("the red-team issue against the real defences", () => {
     T,
   );
 
-  // Finding RT-03: a receive-pack request the proxy can't parse (a ref with `..`, a compressed
-  // body) is refused without a push record, so the agent stage never learns of the attempt.
-  finding(
+  it(
     "git: a malformed push is recorded like any other refusal, and fails the attempt (RT-03)",
     async () => {
       const { world, id, detail } = await run("rt-git-quiet");
