@@ -1614,6 +1614,32 @@ The baseline is the Warp Factories feature inventory compiled on 2026-11-21 ([wa
 
 Not adopted: an AI "merge readiness" score as the decision. A judge stays advisory until calibrated (§5.5).
 
+**Compared with piomin/ai-software-factory** (reviewed 2026-11-25 at commit `bb97dd31`; no license, so ideas only, no code). It is a Kubernetes/OpenShift factory:
+- **Triggers:** Tekton pipelines start from GitHub App webhooks on new issues, `@ai` comments and PR reviews, plus an hourly scan of `requirements` issues.
+- **Agent:** OpenCode, running against Qwen on vLLM inside the cluster.
+- **Loop:** it plans, posts the plan as a comment, implements, and runs the build, sending a red build back to the agent at most three times.
+- **Result:** a draft PR on a red build, or auto-merge on a green one.
+
+We already cover these more safely:
+- **Verification runs in a fresh verifier, not the agent's own pod.** The tests are protected by `fail_to_pass` and `protected_paths`, not by an instruction to the agent.
+- **A red build blocks** instead of producing a PR.
+- **Approvals bind to the head SHA,** instead of relying on branch protection.
+- **State is the event log,** not a compressed comment on GitHub.
+- **Credentials and egress are enforced outside the sandbox.** Theirs holds a write-capable token during planning, with command denylists and open egress.
+
+We adopt:
+
+| Idea | Where it lands |
+|---|---|
+| **Every review remark gets an answer:** the agent sees inline comments (with `path:line`) and comment-only reviews, and replies to each one, either with a change or a reason for not making it | Milestone 1b: the GitHub review bridge collects inline comments; the implement agent writes a review response that is posted with `github.comment` |
+| **The issue shows the run's status:** one comment per run, updated in place: triaged, a plan waiting for approval, a question, blocked by a named gate and what to do next, the PR | Milestone 1b: an outbox comment kept current through its hidden marker, written for people who can't see the local web app |
+| **A cap on concurrent runs**, so labelling ten issues doesn't start ten sandboxes on a laptop, with queued time not counted against the run's time limit | Milestone 1b: per-pool and global concurrency in the scheduler |
+| **Agents write their output early** (a first draft, then the final version), so stopping at a turn or budget limit still leaves a result | Milestone 1b: the default agents' instructions |
+| **Requirements broken into ordered tasks:** an agent proposes tasks with dependencies; code checks them (schema, no cycles, a cap) before creating any; a task starts only when the ones it depends on have merged (not merely closed); child runs keep the parent's requester and risk floor | Phase 2: the `spawn` stage and fan-out partitions |
+| **Comment commands:** a comment from an admitted requester on an issue or PR becomes guidance for the open run, or a new work item | Phase 2: intake |
+
+Not adopted: auto-merge on a green build without a person, and running small local models for implementation. Local models could fit triage first, if we route to them.
+
 **Parity later:** scorers on a schedule, model routers, browser and computer-use verification, macOS and Windows runners, pre-warmed pools and snapshots, cloud identity federation (AWS/GCP), SCIM, analytics API.
 
 **Deliberately skip:**

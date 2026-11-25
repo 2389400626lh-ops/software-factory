@@ -391,3 +391,25 @@ All ten tasks ran in parallel from the Wave 5 commit, each in its own worktree, 
   - a runner image with the repository's toolchain, git, Python 3.12+ and the `claude` CLI.
 - [ ] `.factory/` with the agent workflow (`factory init` on a test repository, or added to this repository's verify-only `.factory/`).
 - [ ] Branch protection that lets the App merge.
+
+### Wave 8: leftover work, reviews and the red team (started 2026-11-25)
+
+Branches from the Wave 8 contracts commit (`c91869b`): additive fields the Wave 6 and 7 tasks asked for (see `schemas/v1beta1/CHANGELOG.md`).
+
+| ID | Task | Model |
+|---|---|---|
+| P1-29 | Codex and SSH sandboxes through the whole loop; SSH egress (ADR-0012) | GPT-6.2 Sol |
+| P1-33 | `verify_live` and the 14-day revert watch; waiting for a queued merge; the Wave 8 fields written and read; `stalled` | Opus 5.5 |
+| P1-34 | The red-team issue as an automated suite against the real defences; findings in `docs/reviews/p1-redteam.md` | Fable 5.2 |
+| P1-35 | Retire `packages/runs`; one price table (`factory up --prices`) for the model proxy's dollar budgets and the estimator | Gemini 4 Neon |
+| P1-R2a | Review of the Claude-written 1b code | GPT-6.2 Astra |
+| P1-R2b | Review of the Codex- and Gemini-written 1b code (git proxy, gateway, effectors, server, budgets, questions) | Fable 5.2 |
+| P1-R2c | The whole of 1b: every credential's path, one change from push to merge, one decision from screen to event, and whether the contracts and implementations agree | Gemini 4 Neon |
+
+**Queued after P1-33** (from the piomin/ai-software-factory comparison, architecture plan §8). Its lanes overlap P1-33's.
+- **P1-36:**
+  - every review remark gets an answer (inline comments and comment-only reviews reach the agent, and it replies to each);
+  - one status comment per run on the issue, updated in place;
+  - per-pool and global run concurrency, with queued time not counted against the run's time limit.
+- **At integration (lead):** the default agents write a first draft of their output early.
+
