@@ -142,6 +142,7 @@ export const DEFAULT_BOT_IDENTITY = {
   name: "agentrail-factory[bot]",
   email: "factory-bot@agentrail.invalid",
 };
+const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
 const TRANSCRIPT_MEDIA_TYPE = "application/x-ndjson";
 const RUN_DIR = "run";
 const MIN_HEARTBEAT_MS = 10;
@@ -205,6 +206,8 @@ class Attempt {
   readonly halt = new AbortController();
   reason: StopReason | undefined;
   readonly events: HarnessEvent[] = [];
+  transcriptBytes = 0;
+  transcriptFull = false;
   readonly notes: string[] = [];
   readonly cleanups: (() => Promise<void>)[] = [];
   readonly timers: ReturnType<typeof setTimeout>[] = [];
@@ -867,11 +870,19 @@ class Attempt {
   }
 
   forward(event: HarnessEvent): void {
+    if (this.transcriptFull) return;
     const serialized = JSON.stringify(event);
     const clean =
       this.guard.redact(serialized) === serialized
         ? event
         : redactDeep(event, (t) => this.guard.redact(t));
+    this.transcriptBytes +=
+      Buffer.byteLength(clean === event ? serialized : JSON.stringify(clean)) + 1;
+    if (this.transcriptBytes > MAX_TRANSCRIPT_BYTES) {
+      this.transcriptFull = true;
+      void this.session?.interrupt();
+      return;
+    }
     this.events.push(clean);
     try {
       this.hooks.onEvent?.(clean);
@@ -914,6 +925,12 @@ class Attempt {
       const turn = await this.runTurn(prompt);
       sent += 1;
       if (this.reason) return this.stopped();
+      if (this.transcriptFull)
+        return this.failedWithEvidence({
+          code: "transcript_too_large",
+          message: `the transcript is larger than ${MAX_TRANSCRIPT_BYTES} bytes`,
+          retryable: false,
+        });
       if (!turn.ok) return this.failedWithEvidence(turn.error);
       const result = turn.value;
       if (result.status === "interrupted") {
@@ -1008,7 +1025,7 @@ class Attempt {
     const sandbox = this.sandbox;
     if (!sandbox) return undefined;
     try {
-      return await sandbox.files.read(`${REPO_DIR}/${path}`);
+      return await sandbox.files.read(`${REPO_DIR}/${path}`, MAX_OUTPUT_BYTES + 1);
     } catch {
       return undefined;
     }
@@ -1058,6 +1075,12 @@ class Attempt {
       return ok({ problems: [], contents: [], question: checked.value });
     }
     const noOpBytes = await this.readOutput(NO_OP_FILE);
+    if (noOpBytes && noOpBytes.byteLength > MAX_OUTPUT_BYTES) {
+      return ok({
+        problems: [`\`${NO_OP_FILE}\` is larger than ${MAX_OUTPUT_BYTES} bytes.`],
+        contents,
+      });
+    }
     const noOp = noOpBytes ? this.guard.redact(new TextDecoder().decode(noOpBytes)).trim() : "";
     if (noOp) return ok({ problems: [], contents: [], noOp: noOp.slice(0, 4000) });
     for (const output of this.outputs) {

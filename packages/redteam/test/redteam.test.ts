@@ -1085,10 +1085,7 @@ suite("the red-team issue against the real defences", () => {
     T,
   );
 
-  // Finding RT-02: the factory reads an output file out of the box whole before it checks the
-  // size, so a sparse multi-gigabyte `.factory-out/triage.json` is the agent's to make and the
-  // factory process's memory to lose. (The suite uses 64 MiB, which is survivable.)
-  finding(
+  it(
     "process: the factory never pulls more of an output out of the box than it accepts (RT-02)",
     async () => {
       const { world, id } = await run("rt-huge-output");

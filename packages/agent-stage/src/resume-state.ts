@@ -10,11 +10,13 @@
  * literal path is written there; a glob keeps the path the file was found at.
  */
 import type { ResumeBundle } from "@agentrail/harness";
-import type { Sandbox } from "@agentrail/sandbox";
+import { type Sandbox, SandboxError } from "@agentrail/sandbox";
 import type { BlobStore } from "@agentrail/workflow";
 import { fail, messageOf, ok, type Step } from "./errors.ts";
 
 export const STATE_MEDIA_TYPE = "application/vnd.agentrail.harness-state+json";
+const MAX_STATE_ENTRIES = 4096;
+const MAX_LIST_BYTES = 1024 * 1024;
 const MAX_STATE_BYTES = 64 * 1024 * 1024;
 
 type Archive = {
@@ -36,10 +38,22 @@ function segmentMatches(pattern: string, name: string): boolean {
 async function expand(sandbox: Sandbox, base: string, pattern: string): Promise<string[]> {
   const segments = pattern.split("/").filter(Boolean);
   const found: string[] = [];
+  let visited = 0;
+  let listingBytes = MAX_LIST_BYTES;
   const list = async (dir: string): Promise<string[] | undefined> => {
+    if (++visited > MAX_STATE_ENTRIES)
+      throw new SandboxError("limit", "Too many harness state paths");
     try {
-      return await sandbox.files.list(dir === "" ? base : `${base}/${dir}`);
-    } catch {
+      const names = await sandbox.files.list(
+        dir === "" ? base : `${base}/${dir}`,
+        Math.max(1, listingBytes),
+      );
+      listingBytes -= Buffer.byteLength(JSON.stringify(names));
+      if (listingBytes < 0)
+        throw new SandboxError("limit", "Harness state listings exceed byte limit");
+      return names;
+    } catch (error) {
+      if (error instanceof SandboxError && error.code === "limit") throw error;
       return undefined;
     }
   };
@@ -110,7 +124,7 @@ export async function archiveState(
       for (const path of paths) {
         let content: Uint8Array;
         try {
-          content = await sandbox.files.read(`${configDir}/${path}`);
+          content = await sandbox.files.read(`${configDir}/${path}`, MAX_STATE_BYTES - bytes + 1);
         } catch {
           continue; // Not written (yet): nothing to carry.
         }

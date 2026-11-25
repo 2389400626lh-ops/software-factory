@@ -89,12 +89,12 @@ export type SandboxProcess = {
 };
 
 export type SandboxFiles = {
-  /** Paths are relative to the workspace root. */
-  read(path: string): Promise<Uint8Array>;
+  /** Workspace-relative. With maxBytes, return at most that many leading bytes. */
+  read(path: string, maxBytes?: number): Promise<Uint8Array>;
   /** Creates parent directories as needed and replaces the file. */
   write(path: string, data: Uint8Array): Promise<void>;
   /** Direct child names in lexical order. */
-  list(path?: string): Promise<string[]>;
+  list(path?: string, maxBytes?: number): Promise<string[]>;
   /** Extracts a tar stream into a directory, rejecting entries that escape it. */
   putTar(path: string, chunks: AsyncIterable<Uint8Array>): Promise<void>;
   /** Streams a tar whose entries are relative to the specified directory. */
@@ -133,7 +133,7 @@ export interface SandboxProvider {
 }
 
 export class SandboxError extends Error {
-  readonly code: "invalid" | "unsupported" | "unavailable" | "closed";
+  readonly code: "invalid" | "unsupported" | "unavailable" | "closed" | "limit";
 
   constructor(code: SandboxError["code"], message: string) {
     super(message);
