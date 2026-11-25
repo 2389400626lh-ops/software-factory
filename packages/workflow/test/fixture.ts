@@ -107,6 +107,7 @@ export type SetupOptions = {
   costUsd?: number;
   overrideActors?: Principal[];
   recordGates?: boolean;
+  transcripts?: boolean;
 };
 
 export async function setup(options: SetupOptions = {}) {
@@ -133,6 +134,7 @@ export async function setup(options: SetupOptions = {}) {
     ...(options.agents ? { script: options.agents } : {}),
     ...(options.triage ? { triage: options.triage } : {}),
     ...(options.costUsd === undefined ? {} : { costUsd: options.costUsd }),
+    ...(options.transcripts ? { transcripts: true } : {}),
   });
   const workflow = factory.get("dev.issue-to-pr");
   const gates = scriptedGates({

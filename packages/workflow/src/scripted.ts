@@ -43,6 +43,8 @@ export type ScriptedExecutorOptions = {
   costUsd?: number;
   /** A run whose bundle the executor exports with every outcome. Default true. */
   exportResume?: boolean;
+  /** Store a transcript (JSON lines) for each attempt and return it with the outcome. */
+  transcripts?: boolean;
 };
 
 export type ScriptedExecutor = AgentStageExecutor & {
@@ -149,6 +151,18 @@ export function scriptedExecutor(options: ScriptedExecutorOptions): ScriptedExec
       counts.set(req.stage.id, n + 1);
       const step = options.script?.[req.stage.id]?.[n] ?? "submit";
       const resume = options.exportResume === false ? {} : { resume: bundle(req, n + 1) };
+      const transcript = options.transcripts
+        ? {
+            transcript: {
+              kind: "transcript" as const,
+              mediaType: "application/x-ndjson",
+              hash: await options.blobs.put(
+                `${JSON.stringify({ type: "turn", stage: req.stage, attempt: n + 1 })}\n`,
+                "application/x-ndjson",
+              ),
+            },
+          }
+        : {};
       if (step === "crash") return new Promise<AgentStageOutcome>(() => {});
       if (step === "hang") {
         while (!hooks.signal.aborted) {
@@ -170,6 +184,7 @@ export function scriptedExecutor(options: ScriptedExecutorOptions): ScriptedExec
           usage: usage(),
           summary: "Done.",
           ...resume,
+          ...transcript,
         };
       if (step === "budget_exceeded") return { kind: "budget_exceeded", usage: usage(), ...resume };
       if ("question" in step)
@@ -180,6 +195,7 @@ export function scriptedExecutor(options: ScriptedExecutorOptions): ScriptedExec
           ...(step.options ? { options: step.options } : {}),
           usage: usage(),
           resume: bundle(req, n + 1),
+          ...transcript,
         };
       if ("no_op" in step) return { kind: "no_op", reason: step.no_op, usage: usage() };
       return {

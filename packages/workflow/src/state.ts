@@ -18,6 +18,7 @@ import type {
   EventEnvelope,
   FactoryEvent,
   GitPointer,
+  Limits,
   Principal,
   RiskTier,
   RunStatus,
@@ -38,8 +39,27 @@ export const TERMINAL: ReadonlySet<RunStatus> = new Set([
   "rolled_back",
 ]);
 
-/** The artifact type that holds a harness session to resume (`ResumeBundle` JSON, by hash). */
+/**
+ * The artifact type that held a harness session to resume (`ResumeBundle` JSON, by hash), before
+ * `stage.completed` and `run.input_requested` carried it as `resume`. Still read, for old logs.
+ */
 export const RESUME_TYPE = "harness/resume";
+
+/** The artifact type of an agent attempt's transcript (harness events as JSON lines). */
+export const TRANSCRIPT_TYPE = "harness/transcript";
+
+/** A line comment on the artifact an approval binds to (plan review). */
+export type LineComment = { text: string; line?: number; quote?: string };
+
+/** What an agent is shown for a decision: the comment, then each line comment. */
+export function feedbackText(comment: string | undefined, comments: readonly LineComment[] = []) {
+  const lines = comments.map((c) => {
+    const at = c.line === undefined ? "" : `Line ${c.line}`;
+    const quote = c.quote === undefined ? "" : ` ("${c.quote}")`;
+    return at === "" && quote === "" ? c.text : `${at}${quote}: ${c.text}`.trimStart();
+  });
+  return [comment?.trim(), ...lines].filter((x): x is string => !!x).join("\n");
+}
 
 export type Feedback = {
   cause: "gate_failed" | "changes_requested" | "guidance";
@@ -95,6 +115,7 @@ export type ApprovalRecord = {
     channel: ApprovalDecidedPayload["channel"];
     group?: string;
     comment?: string;
+    comments?: LineComment[];
     at: string;
   }[];
   auto?: boolean;
@@ -133,6 +154,9 @@ export type LeaseRecord = {
   expiresAt: string;
 };
 
+/** The requester's answer to an agent's question, with the question it answers. */
+export type Answer = { questionId: string; text: string; question?: string };
+
 export type Current =
   | {
       kind: "agent";
@@ -140,7 +164,7 @@ export type Current =
       phase: "ready" | "leased";
       lease?: LeaseRecord;
       feedback?: Feedback;
-      answer?: { questionId: string; text: string };
+      answer?: Answer;
       /** The resume bundle to continue from, by blob hash. */
       resume?: string;
     }
@@ -168,6 +192,8 @@ export type RunView = {
   params: Record<string, unknown>;
   initiator: Principal;
   createdAt: string;
+  /** The run's budgets as `run.created` recorded them. Absent in logs from before Wave 8. */
+  limits?: Limits;
   status: RunStatus;
   reason?: string;
   /** The timer that ends the current wait, if any. */
@@ -192,7 +218,7 @@ export type RunView = {
   /** The latest resume bundle per stage id, by blob hash. */
   sessions: Record<string, string>;
   /** Inputs waiting for a stage's next attempt. */
-  pending: Record<string, { feedback?: Feedback; answer?: { questionId: string; text: string } }>;
+  pending: Record<string, { feedback?: Feedback; answer?: Answer }>;
   lastComment?: string;
   lastGuidance?: string;
   passes: Record<string, PassRecord>;
@@ -349,6 +375,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       break;
     case "stage.completed":
       if (e.payload.usage) s.usage.push(e.payload.usage);
+      if (e.payload.resume !== undefined) s.sessions[e.payload.stage.id] = e.payload.resume;
       break;
     case "stage.retry_scheduled": {
       const p = e.payload;
@@ -400,8 +427,10 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         ...(m.git === undefined ? {} : { git: m.git }),
         ...(m.supersedes === undefined ? {} : { supersedes: m.supersedes }),
       };
+      // Old logs recorded the resume bundle as an artifact; transcripts are evidence. Neither is
+      // one of the run's named artifacts.
       if (m.type === RESUME_TYPE) s.sessions[m.producedBy.stage.id] = m.hash;
-      else {
+      else if (m.type !== TRANSCRIPT_TYPE) {
         s.artifacts[m.name] = record;
         s.versions.push(record);
       }
@@ -426,6 +455,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       }
       break;
     case "run.input_requested":
+      if (e.payload.resume !== undefined) s.sessions[e.payload.stage.id] = e.payload.resume;
       s.current = {
         kind: "question",
         stage: e.payload.stage,
@@ -438,7 +468,13 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
     case "run.input_received":
       if (s.current.kind === "question" && s.current.questionId === e.payload.questionId) {
         const id = s.current.stage.id;
-        s.pending[id] = { answer: { questionId: e.payload.questionId, text: e.payload.answer } };
+        s.pending[id] = {
+          answer: {
+            questionId: e.payload.questionId,
+            text: e.payload.answer,
+            question: s.current.question,
+          },
+        };
       }
       break;
     case "gate.pass_started": {
@@ -516,9 +552,11 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           channel: p.channel,
           ...(p.group === undefined ? {} : { group: p.group }),
           ...(p.comment === undefined ? {} : { comment: p.comment }),
+          ...(p.comments === undefined ? {} : { comments: p.comments }),
           at: e.occurredAt,
         });
-      if (p.comment !== undefined) s.lastComment = p.comment;
+      if (p.comment !== undefined || (p.comments?.length ?? 0) > 0)
+        s.lastComment = feedbackText(p.comment, p.comments);
       if (a && p.decision === "request_changes") a.status = "changes_requested";
       if (a && p.decision === "reject") a.status = "rejected";
       break;
@@ -628,6 +666,7 @@ export function reduceRunCreated(view: RunView | null, envelope: EventEnvelope):
     params: (e.payload.params ?? {}) as Record<string, unknown>,
     initiator: e.payload.initiator,
     createdAt: e.occurredAt,
+    ...(e.payload.limits === undefined ? {} : { limits: e.payload.limits }),
   };
 }
 

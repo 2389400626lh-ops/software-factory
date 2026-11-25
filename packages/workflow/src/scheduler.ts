@@ -30,7 +30,7 @@ import type {
   ProducedArtifact,
   Result,
 } from "./contract.ts";
-import { type OutcomeBody, resolveAgent } from "./decide.ts";
+import { limitsOf, type OutcomeBody, resolveAgent } from "./decide.ts";
 import { type EffectJob, effectActor, SYSTEM } from "./domain.ts";
 import { gitChangeOf, runStream, type WorkflowEngine } from "./engine.ts";
 import { type Current, currentChange, type RunView, stageKey } from "./state.ts";
@@ -224,10 +224,7 @@ export function createScheduler(options: SchedulerOptions) {
         resume = undefined;
       }
     }
-    const limits = {
-      ...(config.factoryDefaults.limits ?? {}),
-      ...(config.definition.spec.defaults?.limits ?? {}),
-    };
+    const limits = v.limits ?? limitsOf(config);
     const status = engine.deps.budget.status(
       limits,
       v.usage,

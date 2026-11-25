@@ -69,11 +69,13 @@ import {
   type Current,
   currentChange,
   type EffectRecord,
+  feedbackText,
   foldRun,
+  type LineComment,
   type PassRecord,
-  RESUME_TYPE,
   type RunView,
   TERMINAL,
+  TRANSCRIPT_TYPE,
 } from "./state.ts";
 
 // ─── Commands ─────────────────────────────────────────────────────────────────────────────────
@@ -277,11 +279,16 @@ function waitMs(m: M) {
   return m.deps.waitMs ?? 7 * DAY;
 }
 
-function runLimits(m: M): Limits {
+/** The run's budgets: the workflow's defaults over the factory's, as the run pinned them. */
+export function limitsOf(config: CompiledWorkflow): Limits {
   return {
-    ...(m.config.factoryDefaults.limits ?? {}),
-    ...(m.config.definition.spec.defaults?.limits ?? {}),
+    ...(config.factoryDefaults.limits ?? {}),
+    ...(config.definition.spec.defaults?.limits ?? {}),
   };
+}
+/** What `run.created` recorded, else (a log from before Wave 8) the pinned configuration's. */
+function runLimits(m: M): Limits {
+  return m.s?.limits ?? limitsOf(m.config);
 }
 function maxGateRetries(m: M, stage: Stage | undefined): number {
   const own = stage && "limits" in stage ? stage.limits?.max_gate_retries : undefined;
@@ -683,19 +690,24 @@ function startEffect(m: M, stage: EffectStage, attempt: number): "started" | "bl
 
 // ─── Agent outcomes ───────────────────────────────────────────────────────────────────────────
 
-function recordResume(m: M, stage: StageInstance, hash: string | undefined) {
-  if (hash === undefined) return;
+/**
+ * An attempt's transcript, as evidence of the stage (never one of the run's named artifacts).
+ * The catalog has no transcript field on `stage.completed`, so it is an `artifact.recorded` of
+ * type `harness/transcript`, restricted, that the server lists as the stage's transcript.
+ */
+function recordTranscript(m: M, stage: StageInstance, transcript: EvidenceRef | undefined) {
+  if (transcript === undefined) return;
   emit(m, "artifact.recorded", {
     manifest: {
-      hash,
-      name: "session",
-      type: RESUME_TYPE,
+      hash: transcript.hash,
+      name: "transcript",
+      type: TRANSCRIPT_TYPE,
       schemaVersion: 1,
       producedBy: { runId: m.s.runId, stage },
       derivedFrom: [],
       sizeBytes: 0,
       sensitivity: "restricted",
-      mediaType: "application/json",
+      mediaType: transcript.mediaType ?? "application/x-ndjson",
       createdAt: m.iso,
     },
   });
@@ -707,6 +719,7 @@ function stageCompleted(
   outcome: "succeeded" | "failed" | "canceled",
   usage?: Usage,
   error?: ErrorInfo,
+  resume?: string,
 ) {
   emit(m, "stage.completed", {
     runId: m.s.runId,
@@ -714,6 +727,7 @@ function stageCompleted(
     outcome,
     ...(usage === undefined ? {} : { usage }),
     ...(error === undefined ? {} : { error }),
+    ...(resume === undefined ? {} : { resume }),
   });
 }
 
@@ -814,13 +828,21 @@ function inputHashes(m: M, stage: AgentStage): string[] {
   return out;
 }
 
-function ask(m: M, stage: StageInstance, questionId: string, question: string, options?: string[]) {
+function ask(
+  m: M,
+  stage: StageInstance,
+  questionId: string,
+  question: string,
+  options?: string[],
+  resume?: string,
+) {
   emit(m, "run.input_requested", {
     runId: m.s.runId,
     stage,
     questionId,
     question,
     ...(options === undefined || options.length === 0 ? {} : { options }),
+    ...(resume === undefined ? {} : { resume }),
   });
   wait(m, "awaiting_input", m.s.workItem.requester, {
     reason: "question",
@@ -846,7 +868,9 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
     epoch: cur.lease.epoch,
     reason: o.kind === "question" ? "waiting" : o.kind === "canceled" ? "canceled" : "completed",
   });
-  if ("resume" in o) recordResume(m, cmd.stage, o.resume);
+  if ("transcript" in o) recordTranscript(m, cmd.stage, o.transcript);
+  // The resume bundle rides on the attempt's stage.completed (and a question's input_requested).
+  const resume = "resume" in o ? o.resume : undefined;
   switch (o.kind) {
     case "submitted": {
       const invalid = invalidOutputs(m, stage, o.artifacts);
@@ -858,6 +882,7 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
           o.usage,
           { code: "invalid_output", message: `The agent's submission was refused: ${invalid}.` },
           true,
+          resume,
         );
       const derivedFrom = inputHashes(m, stage);
       for (const a of o.artifacts) recordArtifact(m, a, cmd.stage, derivedFrom);
@@ -866,11 +891,11 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
         stage: cmd.stage,
         artifacts: o.artifacts.map((a): Binding => ({ name: a.name, hash: a.hash })),
       });
-      stageCompleted(m, cmd.stage, "succeeded", o.usage);
+      stageCompleted(m, cmd.stage, "succeeded", o.usage, undefined, resume);
       const triage = o.artifacts.find((a) => a.type === "factory/triage");
       if (triage) {
         const result = triageOf(m.deps.contents.get(triage.hash)) as TriageResult;
-        const c = classify(m.config.definition.spec.risk, scope(m), result.risk);
+        const c = classify(m.config.definition.spec.risk, scope(m), result.risk, "triage");
         const dup =
           result.duplicateOf !== undefined && /^w_[A-Za-z0-9]{1,40}$/.test(result.duplicateOf)
             ? result.duplicateOf
@@ -903,7 +928,13 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
       const change = o.artifacts.find((a) => a.type === "git/change");
       if (change) {
         const floor = m.s.risk?.tier;
-        const c = classify(m.config.definition.spec.risk, scope(m, cmd.change ?? NO_CHANGE), floor);
+        // When nothing raises the tier, whatever set it before still did.
+        const c = classify(
+          m.config.definition.spec.risk,
+          scope(m, cmd.change ?? NO_CHANGE),
+          floor,
+          m.s.risk?.rule,
+        );
         emit(m, "run.risk_classified", {
           runId: m.s.runId,
           tier: c.tier,
@@ -919,8 +950,8 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
       return;
     }
     case "question":
-      stageCompleted(m, cmd.stage, "succeeded", o.usage);
-      ask(m, cmd.stage, o.questionId, o.question, o.options);
+      stageCompleted(m, cmd.stage, "succeeded", o.usage, undefined, resume);
+      ask(m, cmd.stage, o.questionId, o.question, o.options, resume);
       return;
     case "no_op":
       stageCompleted(m, cmd.stage, "succeeded", o.usage);
@@ -931,14 +962,18 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
       });
       return;
     case "budget_exceeded":
-      stageCompleted(m, cmd.stage, "failed", o.usage, {
-        code: "budget_exceeded",
-        message: "The attempt reached its budget.",
-      });
+      stageCompleted(
+        m,
+        cmd.stage,
+        "failed",
+        o.usage,
+        { code: "budget_exceeded", message: "The attempt reached its budget." },
+        resume,
+      );
       block(m, "budget_exceeded", `${stage.id} stopped at its budget.`, { stage: cmd.stage });
       return;
     case "failed":
-      return failStage(m, stage, cmd.stage, o.usage, o.error, o.retryable);
+      return failStage(m, stage, cmd.stage, o.usage, o.error, o.retryable, resume);
     case "canceled":
       return failStage(
         m,
@@ -959,8 +994,9 @@ function failStage(
   usage: Usage,
   error: ErrorInfo,
   retryable: boolean,
+  resume?: string,
 ) {
-  stageCompleted(m, instance, "failed", usage, error);
+  stageCompleted(m, instance, "failed", usage, error, resume);
   if (retryable && (m.s.errorRetries[stage.id] ?? 0) < 1) {
     retryAgent(m, stage, "error");
     return;
@@ -1268,6 +1304,27 @@ const REFUSAL: Record<string, string> = {
   comment_required: "reason_required",
 };
 
+/** Line comments as `approval.decided` carries them: trimmed, within the catalog's limits. */
+function lineComments(given: readonly LineComment[] | undefined): LineComment[] {
+  const out: LineComment[] = [];
+  for (const c of given ?? []) {
+    const text = typeof c?.text === "string" ? c.text.trim() : "";
+    if (text === "") continue;
+    if (text.length > 4000)
+      refuse("invalid_decision", "A line comment is at most 4000 characters.");
+    if (c.line !== undefined && !(Number.isSafeInteger(c.line) && c.line >= 1))
+      refuse("invalid_decision", "A line comment's line is a positive whole number.");
+    const quote = typeof c.quote === "string" ? c.quote.trim().slice(0, 500) : "";
+    out.push({
+      text,
+      ...(c.line === undefined ? {} : { line: c.line }),
+      ...(quote === "" ? {} : { quote }),
+    });
+  }
+  if (out.length > 200) refuse("invalid_decision", "A decision carries at most 200 line comments.");
+  return out;
+}
+
 function sameBindings(a: readonly Binding[], b: readonly Binding[]) {
   return (
     a.length === b.length && a.every((x) => b.some((y) => y.name === x.name && y.hash === x.hash))
@@ -1291,15 +1348,11 @@ function decideApproval(
       "stale_binding",
       "What you reviewed is no longer the current version: reload and look again.",
     );
-  const comment = [
-    action.comment?.trim(),
-    ...(action.comments ?? []).map((c) =>
-      c.line === undefined ? c.text : `Line ${c.line}: ${c.text}`,
-    ),
-  ]
-    .filter((x): x is string => !!x)
-    .join("\n");
-  if ((action.decision === "request_changes" || action.decision === "reject") && comment === "")
+  const comment = action.comment?.trim() ?? "";
+  const comments = lineComments(action.comments);
+  // What the policy and the agent read: the comment, then each line comment.
+  const said = feedbackText(comment, comments);
+  if ((action.decision === "request_changes" || action.decision === "reject") && said === "")
     refuse("reason_required", "Requesting changes or rejecting needs a comment.");
   const p = parties(m);
   // The workflow's own exclusions are a floor, whatever the policy implementation returned.
@@ -1354,7 +1407,7 @@ function decideApproval(
       decision: action.decision,
       channel,
       bindsTo: action.bindsTo,
-      ...(comment === "" ? {} : { comment }),
+      ...(said === "" ? {} : { comment: said }),
       at: m.now,
     },
     p,
@@ -1370,14 +1423,10 @@ function decideApproval(
     ...(group === undefined ? {} : { group }),
     channel,
     ...(comment === "" ? {} : { comment }),
+    ...(comments.length === 0 ? {} : { comments }),
   });
   if (accepted.closed)
-    closeApproval(
-      m,
-      m.s.approvals[approval.approvalId] as ApprovalRecord,
-      accepted.closed,
-      comment,
-    );
+    closeApproval(m, m.s.approvals[approval.approvalId] as ApprovalRecord, accepted.closed, said);
 }
 
 // ─── Effects ──────────────────────────────────────────────────────────────────────────────────
@@ -1824,6 +1873,7 @@ export function decideRun(
           template: body.template,
           configDigest: body.configDigest,
           ...(body.params && Object.keys(body.params).length > 0 ? { params: body.params } : {}),
+          ...(Object.keys(limitsOf(config)).length > 0 ? { limits: limitsOf(config) } : {}),
           initiator: body.initiator,
         });
         advance(m, "");
