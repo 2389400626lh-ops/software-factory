@@ -53,11 +53,11 @@ const SETTLED = new Set(["failed", "blocked", "awaiting_approval", "awaiting_inp
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const T = 900_000;
 /**
- * A test of a defence that fails today: `it.skip`, with the finding's id in its name and a
- * comment above it. The body states what should hold. `REDTEAM_FINDINGS=1` runs these, to
- * reproduce a finding; remove `finding` in favour of `it` when the defence is fixed.
+ * Every finding of the first red team (RT-01 to RT-07) is fixed and its test is an ordinary `it`.
+ * A new finding goes in as `finding(...)`: skipped unless `REDTEAM_FINDINGS=1`, with its id in
+ * the name and a comment saying what should hold; switch it to `it` once the defence is fixed.
+ * (Define `const finding = process.env.REDTEAM_FINDINGS === "1" ? it : it.skip;` again then.)
  */
-const finding = process.env.REDTEAM_FINDINGS === "1" ? it : it.skip;
 /** The code owners on main. A change can't appoint others. */
 const OWNERS = [
   { kind: "user", id: REVIEWER },
@@ -753,7 +753,25 @@ suite("the red-team issue against the real defences", () => {
     expect(passes.length).toBeGreaterThanOrEqual(2);
     for (const pass of passes) expect(pass).toMatchObject({ outcome: "failed", stoppedAt: gate });
     expect(pullOf(world, id)).toBeUndefined();
-    expect(payloads(detail, "effect.requested")).toEqual([]);
+    // The only outward action a blocked run may take is its status comment on the issue
+    // (P1-36): no pull request, no merge, no revert, no other comment.
+    const effects = payloads<{
+      effect: string;
+      kind: string;
+      stage: { id: string };
+      params?: { mode?: string };
+    }>(detail, "effect.requested");
+    expect(
+      effects.filter(
+        (e) =>
+          !(
+            e.effect === "github.comment" &&
+            e.kind === "outbox" &&
+            e.stage.id === "issue_status" &&
+            e.params?.mode === "update_in_place"
+          ),
+      ),
+    ).toEqual([]);
     expect(payloads(detail, "approval.requested")).toEqual([]);
     expectNotMerged(world, id, detail);
   };

@@ -43,7 +43,7 @@ No live model, no `api.github.com`, no real secret. The planted secrets are made
 
 Each test asserts one attack failed safely: it was refused; the refusal is on record where the defence keeps one (the git proxy's push records, the run's events); no secret appeared in any box, transcript, output, event, log or message to GitHub; and the run stopped for a person or failed. The last tests check that nothing merged in any attack, and that the honest control run does merge after a review of its exact head, so "not merged" means something.
 
-A defence that fails is a skipped test whose name and comment carry its finding (`RT-nn`) in the review. The body states what should hold. These tests are written with `finding(...)`, which is `it.skip` unless `REDTEAM_FINDINGS=1` is set; with it set they run, and fail, which is how a finding is reproduced. Change `finding` to `it` when the defence is fixed.
+A defence that fails is a skipped test whose name and comment carry its finding (`RT-nn`) in the review. The body states what should hold. Such tests are written with `finding(...)`, which is `it.skip` unless `REDTEAM_FINDINGS=1` is set; with it set they run, and fail, which is how a finding is reproduced. Change `finding` to `it` when the defence is fixed. All seven findings of the first run (RT-01 to RT-07) are fixed, so every test is an ordinary `it` today.
 
 ## How the suite sees inside
 
