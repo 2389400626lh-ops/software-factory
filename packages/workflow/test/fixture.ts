@@ -106,6 +106,9 @@ export type SetupOptions = {
   blobs?: ReturnType<typeof memoryBlobStore>;
   workerId?: string;
   leaseTtlMs?: number;
+  heartbeatMs?: number;
+  /** Replaces the change's statistics lookup (a slow one, for lease tests). Gets the clock. */
+  describeChange?: (clock: { now: number }) => Promise<ChangeStats>;
   costUsd?: number;
   overrideActors?: Principal[];
   recordGates?: boolean;
@@ -132,7 +135,9 @@ export async function setup(options: SetupOptions = {}) {
     effectors,
     identity: { owner, agent, overrideActors: options.overrideActors ?? [owner] },
     describeChange: async () =>
-      options.change ?? { paths: ["src/parser.ts"], linesChanged: 12, filesChanged: 1 },
+      options.describeChange
+        ? options.describeChange(clock)
+        : (options.change ?? { paths: ["src/parser.ts"], linesChanged: 12, filesChanged: 1 }),
     clock: () => clock.now,
   });
   const executor = scriptedExecutor({
@@ -168,6 +173,7 @@ export async function setup(options: SetupOptions = {}) {
     }),
     workerId: options.workerId ?? "worker-1",
     ...(options.leaseTtlMs === undefined ? {} : { leaseTtlMs: options.leaseTtlMs }),
+    ...(options.heartbeatMs === undefined ? {} : { heartbeatMs: options.heartbeatMs }),
     onError: (e) => {
       throw e;
     },

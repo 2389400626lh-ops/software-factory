@@ -664,22 +664,31 @@ export function createScheduler(options: SchedulerOptions) {
     }
     // Another worker owns the attempt now; whatever this one did is not the run's.
     if (lost) return;
-    const { body, change } = await toBody(outcome);
-    const reported = await engine.handle(
-      {
-        key: `outcome:${leaseId}`,
-        stream,
-        actor: SYSTEM.scheduler,
-        body: {
-          type: "agent_outcome",
-          stage: cur.stage,
-          leaseId,
-          outcome: body,
-          ...(change ? { change } : {}),
-        } as unknown as Json,
-      },
-      fence,
-    );
+    // Describing the change (its statistics) and recording the outcome can outlast a lease too:
+    // keep it renewed until the outcome is written, so a finished attempt is never discarded as
+    // a stale fence (red-team note, P1-F9).
+    const finalizing = setInterval(() => void renew().catch(report), heartbeatMs);
+    let reported: Awaited<ReturnType<typeof engine.handle>>;
+    try {
+      const { body, change } = await toBody(outcome);
+      reported = await engine.handle(
+        {
+          key: `outcome:${leaseId}`,
+          stream,
+          actor: SYSTEM.scheduler,
+          body: {
+            type: "agent_outcome",
+            stage: cur.stage,
+            leaseId,
+            outcome: body,
+            ...(change ? { change } : {}),
+          } as unknown as Json,
+        },
+        fence,
+      );
+    } finally {
+      clearInterval(finalizing);
+    }
     if (!reported.ok) report(new Error(`outcome for ${leaseId} not recorded: ${reported.error}`));
     await core.leases.release(fence);
   }

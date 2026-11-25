@@ -583,6 +583,37 @@ describe("leases and crashes", () => {
     expect((await t.checkLog()).matches).toBe(true);
   });
 
+  it("keeps the lease while a finished attempt's outcome is described and recorded", async () => {
+    // Describing the change outlasts the lease three times over; renewals keep it alive, so the
+    // finished attempt's outcome is recorded instead of being fenced off as stale (P1-F9).
+    const t = await setup({
+      leaseTtlMs: 1000,
+      heartbeatMs: 5,
+      describeChange: async (clock) => {
+        for (let i = 0; i < 6; i++) {
+          clock.now += 500;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        return { paths: ["src/parser.ts"], linesChanged: 12, filesChanged: 1 };
+      },
+    });
+    const runId = await t.submit();
+    for (let i = 0; i < 400; i++) {
+      const v = await t.view(runId);
+      if (v.artifacts.change) break;
+      await t.scheduler.tick();
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    const v = await t.view(runId);
+    expect(v.artifacts.change).toBeDefined();
+    // Recorded under the first lease: it never expired, and implement ran once.
+    const events = await t.events(runId);
+    expect(ofType(events, "lease.expired")).toHaveLength(0);
+    expect(
+      ofType(events, "stage.started").filter((e) => e.payload.stage.id === "implement"),
+    ).toHaveLength(1);
+  });
+
   it("stops an attempt whose lease another worker took over", async () => {
     const t = await setup({ agents: { implement: ["hang"] }, leaseTtlMs: 1000 });
     const runId = await t.submit();
