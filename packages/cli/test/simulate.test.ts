@@ -102,6 +102,7 @@ describe("factory simulate", () => {
       "implement#1",
       "open_pr#1",
       "review#1",
+      "mark_ready#1",
       "merge#1",
       "verify_live#1",
     ]);
@@ -156,6 +157,7 @@ approvals:
       "implement#2",
       "open_pr#1",
       "review#1",
+      "mark_ready#1",
       "merge#1",
       "verify_live#1",
     ]);

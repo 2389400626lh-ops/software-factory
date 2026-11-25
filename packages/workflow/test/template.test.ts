@@ -24,10 +24,11 @@ describe("the built-in dev.issue-to-pr template", () => {
       "implement:agent",
       "open_pr:effect",
       "review:approval",
+      "mark_ready:effect",
       "merge:effect",
       "verify_live:verify_live",
     ]);
-    const [triage, plan, planReview, implement, openPr, review, merge, live] = stages;
+    const [triage, plan, planReview, implement, openPr, review, markReady, merge, live] = stages;
     expect(triage?.kind === "agent" && triage.outputs).toEqual(["triage"]);
     expect(plan?.when).toBe("risk.tier != 'low'");
     expect(plan?.kind === "agent" && plan.outputs).toEqual(["spec"]);
@@ -52,6 +53,11 @@ describe("the built-in dev.issue-to-pr template", () => {
       "run_initiator",
       "agent",
       "last_pusher",
+    ]);
+    // GitHub doesn't merge a draft: the approved pull request is marked ready first.
+    expect(markReady?.kind === "effect" && [markReady.effector, markReady.input]).toEqual([
+      "github.mark_ready",
+      "change",
     ]);
     expect(merge?.kind === "effect" && merge.effector).toBe("github.merge_pull_request");
     // After the merge: post-merge CI for a short window, advisory until a repository names its

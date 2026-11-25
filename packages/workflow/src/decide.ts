@@ -22,6 +22,9 @@ import type {
   Actor,
   AgentStage,
   ApprovalChannel,
+  Decision as ApprovalDecision,
+  ApprovalPolicySpec,
+  ApprovalRequirements,
   ApprovalStage,
   Binding,
   BlockedDetail,
@@ -29,6 +32,7 @@ import type {
   ErrorInfo,
   EventEnvelope,
   EvidenceRef,
+  Exclusion,
   GateStage,
   IntakeEventReceivedPayload,
   Limits,
@@ -55,14 +59,19 @@ import {
   renderTemplate,
   renderValue,
   scopeOf,
+  UNKNOWN_CHANGE,
 } from "./cel.ts";
 import type { CompiledWorkflow } from "./compile.ts";
 import type {
+  ApprovalOpened,
+  ApprovalOpenInput,
   ApprovalParties,
   ApprovalPolicies,
   ApprovalState,
   BudgetPolicy,
+  BudgetStatus,
   ProducedArtifact,
+  Result,
   TriageResult,
 } from "./contract.ts";
 import type { PullState, RevertFound } from "./observe.ts";
@@ -212,7 +221,7 @@ export type DomainDeps = {
   configs: { get(digest: string): CompiledWorkflow | undefined };
   /** JSON content of artifacts by hash (triage results), and change stats by change hash. */
   contents: { get(hash: string): unknown; stats(hash: string): ChangeStats | undefined };
-  approvals: ApprovalPolicies;
+  approvals: EngineApprovalPolicies;
   budget: BudgetPolicy;
   /** Whether an effector needs a satisfied approval; undefined for an unknown effector. */
   effectors: { requiresApproval(name: string): boolean | undefined };
@@ -232,6 +241,15 @@ export type DomainDeps = {
   mergeQueueMs?: number;
   /** How long after the merge the revert watch looks for a revert. Default 14 days. */
   revertWatchMs?: number;
+};
+
+/**
+ * The approval policies, and what the engine uses beyond the contract when the implementation has
+ * it: `escalation` resolves a timeout's `escalate_to` (@agentrail/approvals has it). Without it an
+ * escalation goes to the approval's current roster.
+ */
+export type EngineApprovalPolicies = ApprovalPolicies & {
+  escalation?(input: ApprovalOpenInput): Result<Principal[]>;
 };
 
 export type Refusal = { code: string; message: string };
@@ -304,6 +322,15 @@ function emit(m: M, type: string, payload: Record<string, unknown>) {
 const iso = (ms: number) => new Date(ms).toISOString();
 const samePrincipal = (a: Principal | undefined, b: Principal | undefined) =>
   a !== undefined && b !== undefined && a.kind === b.kind && a.id === b.id;
+/**
+ * One forge account, for separation of duties: a person and a bot with the same login are the
+ * same account (the factory acting with a person's token is `bot:<login>`, and that account's
+ * reviews arrive as `user:<login>`), and logins compare without case.
+ */
+const accountOf = (p: Principal) =>
+  `${p.kind === "user" || p.kind === "bot" ? "account" : p.kind}:${p.id.toLowerCase()}`;
+const sameAccount = (a: Principal | undefined, b: Principal | undefined) =>
+  a !== undefined && b !== undefined && accountOf(a) === accountOf(b);
 const sameStage = (a: StageInstance, b: StageInstance) => a.id === b.id && a.attempt === b.attempt;
 
 function stages(m: M): Stage[] {
@@ -327,6 +354,42 @@ export function limitsOf(config: CompiledWorkflow): Limits {
 function runLimits(m: M): Limits {
   return m.s?.limits ?? limitsOf(m.config);
 }
+
+/**
+ * The run's spend against its budgets. Cost counts every attempt. Time is the agents' active time
+ * (`Usage.activeMs`, never the hours a run waits for a person), counted from the last fresh time
+ * allowance a person granted with `retry` (`run.status_changed` reason `time_budget_renewed`).
+ */
+export function runBudget(
+  view: RunView,
+  limits: Limits,
+  budget: BudgetPolicy,
+  now: number,
+): BudgetStatus {
+  const createdAt = Date.parse(view.createdAt);
+  const allowance = view.timeAllowance;
+  if (!allowance) return budget.status(limits, view.usage, createdAt, now);
+  const { max_minutes, max_hours, ...rest } = limits;
+  const cost = budget.status(rest, view.usage, createdAt, now);
+  const time = budget.status(
+    {
+      ...(max_minutes === undefined ? {} : { max_minutes }),
+      ...(max_hours === undefined ? {} : { max_hours }),
+    },
+    view.usage.slice(allowance.from),
+    Date.parse(allowance.at),
+    now,
+  );
+  const exceeded = cost.exceeded ?? time.exceeded;
+  return {
+    spentUsd: cost.spentUsd,
+    ...(cost.limitUsd === undefined ? {} : { limitUsd: cost.limitUsd }),
+    elapsedMs: time.elapsedMs,
+    ...(time.limitMs === undefined ? {} : { limitMs: time.limitMs }),
+    ...(exceeded ? { exceeded } : {}),
+  };
+}
+const budgetOf = (m: M) => runBudget(m.s, runLimits(m), m.deps.budget, m.now);
 function maxGateRetries(m: M, stage: Stage | undefined): number {
   const own = stage && "limits" in stage ? stage.limits?.max_gate_retries : undefined;
   return own ?? runLimits(m).max_gate_retries ?? 2;
@@ -350,7 +413,7 @@ export function runScope(
   view: RunView,
   config: CompiledWorkflow,
   deps: DomainDeps,
-  change?: ChangeStats,
+  change?: ChangeStats | typeof UNKNOWN_CHANGE,
 ) {
   const decls = config.definition.spec.artifacts ?? {};
   const artifacts: Record<
@@ -373,7 +436,8 @@ export function runScope(
     artifacts,
   });
 }
-const scope = (m: M, change?: ChangeStats) => runScope(m.s, m.config, m.deps, change);
+const scope = (m: M, change?: ChangeStats | typeof UNKNOWN_CHANGE) =>
+  runScope(m.s, m.config, m.deps, change);
 
 // ─── Status, waits and blocks ─────────────────────────────────────────────────────────────────
 
@@ -637,7 +701,7 @@ export function resolveAgent(
 
 function startAgent(m: M, stage: AgentStage, attempt: number): "started" | "blocked" {
   const instance = { id: stage.id, attempt };
-  const spent = m.deps.budget.status(runLimits(m), m.s.usage, Date.parse(m.s.createdAt), m.now);
+  const spent = budgetOf(m);
   if (spent.exceeded) {
     block(
       m,
@@ -882,6 +946,19 @@ function inputHashes(m: M, stage: AgentStage): string[] {
   return out;
 }
 
+/**
+ * The choices offered with a question, as `run.input_requested` carries them: trimmed, without
+ * blanks or repeats, and at least two (one choice is no choice), else none: the answer is free text.
+ */
+export function questionOptions(options: readonly unknown[] | undefined): string[] | undefined {
+  const choices = [
+    ...new Set(
+      (options ?? []).map((o) => (typeof o === "string" ? o.trim() : "")).filter((o) => o !== ""),
+    ),
+  ];
+  return choices.length >= 2 ? choices : undefined;
+}
+
 function ask(
   m: M,
   stage: StageInstance,
@@ -890,17 +967,19 @@ function ask(
   options?: string[],
   resume?: string,
 ) {
+  const text = question.trim() === "" ? "The agent asked for input without saying what." : question;
+  const choices = questionOptions(options);
   emit(m, "run.input_requested", {
     runId: m.s.runId,
     stage,
     questionId,
-    question,
-    ...(options === undefined || options.length === 0 ? {} : { options }),
+    question: text,
+    ...(choices === undefined ? {} : { options: choices }),
     ...(resume === undefined ? {} : { resume }),
   });
   wait(m, "awaiting_input", m.s.workItem.requester, {
     reason: "question",
-    detail: question.slice(0, 500),
+    detail: text.slice(0, 500),
     stage,
   });
 }
@@ -982,10 +1061,13 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
       const change = o.artifacts.find((a) => a.type === "git/change");
       if (change) {
         const floor = m.s.risk?.tier;
+        // A change whose paths and size couldn't be read is not an empty diff: every rule that
+        // reads it counts as matching, so the run gets the stricter review, never the ordinary one.
+        const stats = cmd.change ?? m.deps.contents.stats(change.hash);
         // When nothing raises the tier, whatever set it before still did.
         const c = classify(
           m.config.definition.spec.risk,
-          scope(m, cmd.change ?? NO_CHANGE),
+          scope(m, stats ?? UNKNOWN_CHANGE),
           floor,
           m.s.risk?.rule,
         );
@@ -1590,6 +1672,7 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
     bindsTo.push({ name: b, hash: a.hash });
   }
   const approvalId = `${m.s.runId}:${stage.id}:${cmd.stage.attempt}:approval`;
+  const autonomy = m.config.definition.spec.autonomy;
   const opened = m.deps.approvals.open({
     runId: m.s.runId,
     stage: cmd.stage,
@@ -1598,6 +1681,19 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
     policy,
     bindsTo,
     parties: parties(m),
+    // Earned autonomy, with the work as it stands: the risk tier and the triage agent's class.
+    ...(autonomy?.mode === undefined
+      ? {}
+      : {
+          autonomy: {
+            mode: autonomy.mode,
+            ...(autonomy.scope ? { scope: autonomy.scope } : {}),
+            work: {
+              ...(m.s.risk ? { risk: m.s.risk.tier } : {}),
+              ...(m.s.workClass === undefined ? {} : { class: m.s.workClass }),
+            },
+          },
+        }),
     resolverInputs: { ...cmd.resolver, owner: m.deps.identity.owner },
     now: m.now,
   });
@@ -1609,7 +1705,9 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
   const quorum = o.quorum.filter((q) => q.required >= 1);
   if (quorum.length === 0)
     return block(m, "policy_denied", `Approval ${name} has no quorum.`, { stage: cmd.stage });
-  const mode = m.config.definition.spec.autonomy?.mode;
+  const mode = autonomy?.mode;
+  // In shadow mode the policy says what auto mode would have done.
+  const would = (o as ApprovalOpened & { wouldAutoApprove?: unknown }).wouldAutoApprove;
   emit(m, "approval.requested", {
     runId: m.s.runId,
     stage: cmd.stage,
@@ -1620,6 +1718,7 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
     excluded: o.excluded,
     ...(o.expiresAt === undefined ? {} : { expiresAt: iso(o.expiresAt) }),
     ...(mode === undefined ? {} : { autonomyMode: mode }),
+    ...(mode === "shadow" && typeof would === "boolean" ? { wouldAutoApprove: would } : {}),
   });
   o.timers.forEach((t, i) => {
     setTimer(m, `${approvalId}:${t.purpose}:${i + 1}`, t.purpose, t.due, {
@@ -1712,6 +1811,46 @@ function closeApproval(
   retryAgent(m, target, "changes_requested");
 }
 
+const MIN_REASON = 10;
+const DEFAULT_EXCLUDE: Exclusion[] = ["requester", "run_initiator", "agent", "last_pusher"];
+const DEFAULT_DECISIONS: ApprovalDecision[] = ["approve", "request_changes", "reject"];
+
+/** `ApprovalOpened` with the pinned policy's rules `approval.requested` has no fields for. */
+type PolicyOpened = ApprovalOpened & {
+  exclude?: Exclusion[];
+  decisions?: ApprovalDecision[];
+  channels?: ApprovalChannel[];
+  order?: "any" | "sequential";
+  require?: ApprovalRequirements;
+};
+
+/**
+ * An open approval as its policy implementation decides it: the quorum, exclusions and expiry
+ * that `approval.requested` (and any escalation) recorded, and the pinned policy's rules that
+ * event can't carry: exclusions, offered decisions, channels, quorum order and requirements.
+ * Rebuilt from the run's pinned configuration for every decision (and its preview), so a decision
+ * after a restart is checked exactly like one before it.
+ */
+function openedOf(approval: ApprovalRecord, policy: ApprovalPolicySpec | undefined): PolicyOpened {
+  const opened: PolicyOpened = {
+    quorum: approval.quorum.map((q) => ({
+      group: q.group,
+      required: q.required,
+      eligible: q.eligible ?? [],
+    })),
+    excluded: approval.excluded,
+    ...(approval.expiresAt === undefined ? {} : { expiresAt: Date.parse(approval.expiresAt) }),
+    timers: [],
+  };
+  if (!policy) return opened;
+  opened.exclude = [...(policy.exclude ?? DEFAULT_EXCLUDE)];
+  opened.decisions = [...(policy.decisions ?? DEFAULT_DECISIONS)];
+  opened.order = policy.order ?? "any";
+  if (policy.channels) opened.channels = [...policy.channels];
+  if (policy.require) opened.require = { ...policy.require };
+  return opened;
+}
+
 const REFUSAL: Record<string, string> = {
   not_eligible: "not_eligible",
   excluded: "separation_of_duties",
@@ -1765,46 +1904,50 @@ function decideApproval(
       "stale_binding",
       "What you reviewed is no longer the current version: reload and look again.",
     );
+  const policy = m.config.approvals[approval.policy];
   const comment = action.comment?.trim() ?? "";
   const comments = lineComments(action.comments);
   // What the policy and the agent read: the comment, then each line comment.
   const said = feedbackText(comment, comments);
   if ((action.decision === "request_changes" || action.decision === "reject") && said === "")
     refuse("reason_required", "Requesting changes or rejecting needs a comment.");
+  if (action.decision === "reject" && said.length < MIN_REASON)
+    refuse(
+      "reason_required",
+      `A rejection needs a written reason of at least ${MIN_REASON} characters.`,
+    );
+  // The pinned policy's own rules are a floor too, whatever the policy implementation does.
+  if (policy?.channels && !policy.channels.includes(via))
+    refuse("invalid_decision", `Approval ${approval.policy} isn't decided through ${via}.`);
+  if (!(policy?.decisions ?? DEFAULT_DECISIONS).includes(action.decision))
+    refuse("invalid_decision", `Approval ${approval.policy} doesn't offer ${action.decision}.`);
+  if (policy?.require?.reason && said === "")
+    refuse("reason_required", `Approval ${approval.policy} needs a written reason.`);
   const p = parties(m);
-  // The workflow's own exclusions are a floor, whatever the policy implementation returned.
-  const declared = m.config.approvals[approval.policy]?.exclude ?? [
-    "requester",
-    "run_initiator",
-    "agent",
-    "last_pusher",
-  ];
+  // The requester may withdraw their own request (reject) even where separation of duties keeps
+  // them from approving: a rejection can't satisfy anything. @agentrail/approvals has the same rule.
+  const withdrawing = action.decision === "reject" && sameAccount(actor, p.requester);
+  // The workflow's own exclusions are a floor, whatever the policy implementation returned. The
+  // agent (the factory's own forge account, under any kind) is always excluded.
+  const declared = policy?.exclude ?? DEFAULT_EXCLUDE;
   const floor = [
     declared.includes("requester") ? p.requester : undefined,
     declared.includes("run_initiator") ? p.initiator : undefined,
     declared.includes("last_pusher") ? p.lastPusher : undefined,
   ];
   if (
-    approval.excluded.some((x) => samePrincipal(x, actor)) ||
-    floor.some((x) => samePrincipal(x, actor)) ||
-    samePrincipal(actor, p.agent) ||
-    (approval.bindsTo.some((b) => m.s.artifacts[b.name]?.type === "git/change") &&
-      samePrincipal(actor, p.lastPusher))
+    !withdrawing &&
+    (approval.excluded.some((x) => sameAccount(x, actor)) ||
+      floor.some((x) => sameAccount(x, actor)) ||
+      sameAccount(actor, p.agent) ||
+      (approval.bindsTo.some((b) => m.s.artifacts[b.name]?.type === "git/change") &&
+        sameAccount(actor, p.lastPusher)))
   )
     refuse("separation_of_duties", "Separation of duties: you can't decide this approval.");
   const state: ApprovalState = {
     approvalId: approval.approvalId,
     bindsTo: approval.bindsTo,
-    opened: {
-      quorum: approval.quorum.map((q) => ({
-        group: q.group,
-        required: q.required,
-        eligible: q.eligible ?? [],
-      })),
-      excluded: approval.excluded,
-      ...(approval.expiresAt === undefined ? {} : { expiresAt: Date.parse(approval.expiresAt) }),
-      timers: [],
-    },
+    opened: openedOf(approval, policy),
     decisions: approval.decisions.map((d) => ({
       actor: d.actor,
       decision: d.decision,
@@ -1989,7 +2132,11 @@ function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
     if (t.purpose === "approval_reminder")
       emit(m, "approval.reminder_sent", { runId: m.s.runId, approvalId: a.approvalId, to });
     else if (t.purpose === "approval_escalation")
-      emit(m, "approval.escalated", { runId: m.s.runId, approvalId: a.approvalId, to });
+      emit(m, "approval.escalated", {
+        runId: m.s.runId,
+        approvalId: a.approvalId,
+        to: escalationTargets(m, a) ?? to,
+      });
     else if (t.purpose === "approval_expiry") {
       const policy = m.config.approvals[a.policy];
       const outcome = policy?.timeout?.on_expire === "reject" ? "rejected" : "expired";
@@ -2017,6 +2164,43 @@ function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
     });
 }
 
+/**
+ * Who an escalation goes to: the pinned policy's `timeout.escalate_to`, resolved by the policy
+ * implementation with the same exclusions, never the factory's own account. Undefined (the
+ * current roster is reminded instead) when the policy names nobody, the implementation can't
+ * resolve it, or it resolves to nobody who may decide.
+ */
+function escalationTargets(m: M, a: ApprovalRecord): Principal[] | undefined {
+  const policy = m.config.approvals[a.policy];
+  if (!policy?.timeout?.escalate_to || !m.deps.approvals.escalation) return undefined;
+  const change = currentChange(m.s);
+  const stats = change ? m.deps.contents.stats(change.hash) : undefined;
+  const p = parties(m);
+  const resolved = m.deps.approvals.escalation({
+    runId: m.s.runId,
+    stage: a.stage,
+    approvalId: a.approvalId,
+    policyName: a.policy,
+    policy,
+    bindsTo: a.bindsTo,
+    parties: p,
+    resolverInputs: {
+      owner: m.deps.identity.owner,
+      ...(stats ? { changedPaths: stats.paths } : {}),
+    },
+    now: m.now,
+  });
+  if (!resolved.ok) return undefined;
+  const to = resolved.value.filter(
+    (x) =>
+      x.kind === "user" &&
+      !a.excluded.some((e) => sameAccount(e, x)) &&
+      !sameAccount(x, p.agent) &&
+      !sameAccount(x, p.lastPusher),
+  );
+  return to.length > 0 ? to : undefined;
+}
+
 // ─── Actions ──────────────────────────────────────────────────────────────────────────────────
 
 function isSteerer(m: M, actor: Principal) {
@@ -2034,7 +2218,7 @@ function requireSteerer(m: M, actor: Principal) {
 /** Waivers and resolutions: an override actor independent of the work. */
 function requireOverride(m: M, actor: Principal) {
   const p = parties(m);
-  if ([p.requester, p.initiator, p.agent, p.lastPusher].some((x) => samePrincipal(x, actor)))
+  if ([p.requester, p.initiator, p.agent, p.lastPusher].some((x) => sameAccount(x, actor)))
     refuse(
       "separation_of_duties",
       "Separation of duties: the requester, the initiator, the agent and the last pusher can't override a gate.",
@@ -2116,14 +2300,20 @@ function act(m: M, action: RunActionRequest, actor: Principal, channel?: Approva
       const stage = b.stage === undefined ? undefined : stageDef(m, b.stage.id);
       if (!stage) refuse("not_applicable", "There is nothing to retry.");
       if (stage?.kind === "agent" && b.reason === "budget_exceeded") {
-        const spent = m.deps.budget.status(
-          runLimits(m),
-          m.s.usage,
-          Date.parse(m.s.createdAt),
-          m.now,
-        );
-        if (spent.exceeded)
-          refuse("not_applicable", `The run is still over its ${spent.exceeded} budget.`);
+        const spent = budgetOf(m);
+        // Money spent stays spent: a run over its cost budget needs a larger budget, not a retry.
+        if (spent.exceeded === "cost")
+          refuse("not_applicable", "The run is still over its cost budget.");
+        // Time is different: a person retrying grants the agents a fresh allowance, recorded with
+        // who granted it (the event's actor).
+        if (spent.exceeded === "time") {
+          const minutes = Math.round((spent.limitMs ?? 0) / 60_000);
+          status(m, "running", {
+            reason: "time_budget_renewed",
+            detail: `${actor.id} granted the agents a fresh ${minutes}-minute time allowance.`,
+            stage: { id: stage.id, attempt: (m.s.attempts[stage.id] ?? 0) + 1 },
+          });
+        }
         retryAgent(m, stage, "error");
         return;
       }
@@ -2140,12 +2330,29 @@ function act(m: M, action: RunActionRequest, actor: Principal, channel?: Approva
         enter(m, blockedAt, (m.s.attempts[blockedAt.id] ?? 0) + 1);
         return;
       }
+      const last = m.s.lastPassId === undefined ? undefined : m.s.passes[m.s.lastPassId];
+      if (
+        action.gate !== undefined &&
+        last &&
+        !(last.gates ?? gatesOf(m, last.stage.id)).includes(action.gate)
+      )
+        refuse("not_applicable", `${action.gate} isn't one of this pass's gates.`);
       return startPassAgain(m, "rerun_gate");
     }
     case "cancel": {
       requireSteerer(m, actor);
       if (s.status === "applying")
         refuse("not_applicable", "An effect is being applied; it can't be canceled.");
+      // An outward write that started and whose outcome isn't recorded may have happened, or may
+      // still: cancel after it, so a canceled run never writes to the forge afterwards.
+      const writing = Object.values(s.effects).find(
+        (fx) => fx.status === "started" && fx.stage.id !== "revert",
+      );
+      if (writing)
+        refuse(
+          "not_applicable",
+          `${writing.effect} has started and its outcome isn't known yet; cancel once it finishes.`,
+        );
       const cur = s.current;
       if (cur.kind === "agent") {
         if (cur.lease)
@@ -2213,7 +2420,8 @@ function act(m: M, action: RunActionRequest, actor: Principal, channel?: Approva
       )
         refuse("stale_binding", "That version is no longer the current one.");
       const p = pass as PassRecord;
-      if (p.results[action.gate] !== undefined && p.results[action.gate]?.result !== "inconclusive")
+      // Only a gate that ran on this version and couldn't decide can be settled.
+      if (p.results[action.gate]?.result !== "inconclusive")
         refuse("not_applicable", `${action.gate} wasn't inconclusive on this version.`);
       if (action.reason.trim().length < 10)
         refuse("reason_required", "A resolution needs a written reason of at least 10 characters.");

@@ -241,6 +241,11 @@ export type RunView = {
   timers: Record<string, TimerRecord>;
   timerSeq: number;
   usage: Usage[];
+  /**
+   * The fresh time allowance a person granted (`retry` on a run blocked for time): the time
+   * budget counts the usage recorded from `usage[from]` on.
+   */
+  timeAllowance?: { from: number; at: string };
   /** The change landed on its base branch: by the merge effector, or by the merge queue. */
   merged?: MergedChange;
   /** The landed change was reverted (`change.reverted`). */
@@ -335,14 +340,18 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       if (p.reason === undefined) delete s.reason;
       else s.reason = p.reason;
       if (p.reason === "guide" && p.detail !== undefined) s.lastGuidance = p.detail;
+      if (p.reason === "time_budget_renewed")
+        s.timeAllowance = { from: s.usage.length, at: e.occurredAt };
       if (p.to === "verifying" && p.stage) {
         const key = stageKey(p.stage);
         const n = (s.passCount[key] ?? 0) + 1;
         s.passCount[key] = n;
         const passId = passIdFor(s.runId, p.stage, n);
-        const change = Object.values(s.artifacts).find(
-          (a) => a.type === "git/change" && a.stage.id === p.stage?.id,
-        );
+        // The change the stage produced, or, for a `gate` stage, the run's current one.
+        const change =
+          Object.values(s.artifacts).find(
+            (a) => a.type === "git/change" && a.stage.id === p.stage?.id,
+          ) ?? currentChange(s);
         s.passes[passId] = {
           passId,
           stage: p.stage,
@@ -650,6 +659,23 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
     case "approval.expired": {
       const a = s.approvals[e.payload.approvalId];
       if (a) a.status = "expired";
+      break;
+    }
+    case "approval.escalated": {
+      // The escalation's people may decide too: every group gains them, never an excluded one.
+      const a = s.approvals[e.payload.approvalId];
+      if (a?.status !== "open") break;
+      const account = (p: Principal) =>
+        `${p.kind === "user" || p.kind === "bot" ? "account" : p.kind}:${p.id.toLowerCase()}`;
+      const barred = new Set(a.excluded.map(account));
+      const added = e.payload.to.filter((p) => p.kind === "user" && !barred.has(account(p)));
+      if (added.length === 0) break;
+      a.quorum = a.quorum.map((q) => {
+        const eligible = [...(q.eligible ?? [])];
+        for (const p of added)
+          if (!eligible.some((x) => x.kind === p.kind && x.id === p.id)) eligible.push(p);
+        return { ...q, eligible };
+      });
       break;
     }
     case "effect.requested": {

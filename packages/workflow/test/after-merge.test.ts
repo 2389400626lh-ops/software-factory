@@ -15,7 +15,7 @@ const DAY = 86_400_000;
 const LOOK = 30_000;
 /** The scripted effectors' pull requests: the run's own, and the revert. */
 const PR = 100;
-const REVERT_PR = 102;
+const REVERT_PR = 103;
 
 /** dev.issue-to-pr@2: post-merge CI named and mandatory, with the stage's own window and on_fail. */
 function strict(stage: { on_fail?: "rollback" | "block"; window?: string } = {}): FactoryDocument {

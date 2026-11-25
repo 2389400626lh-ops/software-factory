@@ -1,6 +1,4 @@
-// @ts-nocheck: these P1-R2c tests are skipped and their test data doesn't match every type yet.
-// The task that fixes their findings removes this line and the type errors when it un-skips them.
-import type { ApprovalPolicy, Principal } from "@agentrail/contracts";
+import type { ApprovalPolicySpec, Principal } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
 import { approvalPolicies } from "../../../approvals/src/index.ts";
 import { type FactoryDocument, simulate } from "../../src/index.ts";
@@ -9,8 +7,8 @@ import { compileWith, reviewer, second, setup } from "../fixture.ts";
 const third: Principal = { kind: "user", id: "security-reviewer" };
 
 describe("p1-r2c approval policy enforcement and autonomy", () => {
-  it.skip("[SYS-02] workflow engine enforces policy channels and sequential quorum order on decide", async () => {
-    const webOnlyPolicy: ApprovalPolicy = {
+  it("[SYS-02] workflow engine enforces policy channels and sequential quorum order on decide", async () => {
+    const webOnlyPolicy: ApprovalPolicySpec = {
       binds_to: "change",
       quorum: [
         { name: "owners", approvers: { static: [`user:${reviewer.id}`] }, count: 1 },
@@ -74,7 +72,7 @@ describe("p1-r2c approval policy enforcement and autonomy", () => {
     expect(wrongChannel.ok).toBe(false);
   });
 
-  it.skip("[SYS-16] live engine passes autonomy to approvals.open so auto-approve fires, and simulate honours policy rules", async () => {
+  it("[SYS-16] live engine passes autonomy to approvals.open so auto-approve fires, and simulate honours policy rules", async () => {
     const autoWorkflow: FactoryDocument = {
       file: ".factory/workflows/auto.yaml",
       data: {

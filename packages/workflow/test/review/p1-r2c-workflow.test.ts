@@ -1,5 +1,3 @@
-// @ts-nocheck: these P1-R2c tests are skipped and their test data doesn't match every type yet.
-// The task that fixes their findings removes this line and the type errors when it un-skips them.
 import { describe, expect, it } from "vitest";
 import {
   type AgentStageExecutor,
@@ -19,7 +17,7 @@ import {
 import { agent, compileWith, owner, REPO, reviewer, START, setup } from "../fixture.ts";
 
 describe("p1-r2c workflow engine integrity and contract consistency", () => {
-  it.skip("[SYS-03] standalone kind:'gate' stage binds its pass to the prior stage's git/change and completes", async () => {
+  it("[SYS-03] standalone kind:'gate' stage binds its pass to the prior stage's git/change and completes", async () => {
     const standaloneGateWorkflow: FactoryDocument = {
       file: ".factory/workflows/standalone-gate.yaml",
       data: {
@@ -50,7 +48,7 @@ describe("p1-r2c workflow engine integrity and contract consistency", () => {
     expect(pass?.artifactHash).toMatch(/^sha256:[a-f0-9]{64}$/);
   });
 
-  it.skip("[SYS-07] rerun_gate without a specific gate name passes rerun:[] so cached gates re-execute", async () => {
+  it("[SYS-07] rerun_gate without a specific gate name passes rerun:[] so cached gates re-execute", async () => {
     const wf: FactoryDocument = {
       file: ".factory/workflows/rerun.yaml",
       data: {
@@ -77,14 +75,8 @@ describe("p1-r2c workflow engine integrity and contract consistency", () => {
     const t = await setup({
       docs: [wf],
       gates: [
-        {
-          outcome: "error",
-          results: [{ gate: "tests", result: "error", enforcement: "hard_mandatory" }],
-        },
-        {
-          outcome: "satisfied",
-          results: [{ gate: "tests", result: "pass", enforcement: "hard_mandatory" }],
-        },
+        { outcome: "error", gate: "tests" },
+        { outcome: "satisfied", gate: "tests" },
       ],
     });
     const origRun = t.scheduler.rerun.bind(t.scheduler);
@@ -103,7 +95,7 @@ describe("p1-r2c workflow engine integrity and contract consistency", () => {
     expect(rerunCalledWith?.gates).toEqual([]);
   });
 
-  it.skip("[SYS-08] resolve_gate refuses a nonexistent or unrun gate name", async () => {
+  it("[SYS-08] resolve_gate refuses a nonexistent or unrun gate name", async () => {
     const wf: FactoryDocument = {
       file: ".factory/workflows/resolve.yaml",
       data: {
@@ -134,12 +126,7 @@ describe("p1-r2c workflow engine integrity and contract consistency", () => {
     const t = await setup({
       docs: [wf],
       overrideActors: [reviewer],
-      gates: [
-        {
-          outcome: "inconclusive",
-          results: [{ gate: "judge", result: "inconclusive", enforcement: "soft_mandatory" }],
-        },
-      ],
+      gates: [{ outcome: "inconclusive", gate: "judge" }],
     });
     const runId = await t.submit({ workflow: "acme.resolve", dedupeKey: "sys-08" });
     await t.drain();
@@ -162,7 +149,7 @@ describe("p1-r2c workflow engine integrity and contract consistency", () => {
     expect(res.ok).toBe(false);
   });
 
-  it.skip("[SYS-12] agent question outcome with fewer than 2 options does not crash event validation", async () => {
+  it("[SYS-12] agent question outcome with fewer than 2 options does not crash event validation", async () => {
     const wf: FactoryDocument = {
       file: ".factory/workflows/ask.yaml",
       data: {
@@ -178,15 +165,8 @@ describe("p1-r2c workflow engine integrity and contract consistency", () => {
     const t = await setup({
       docs: [wf],
       agents: {
-        implement: [
-          {
-            kind: "question",
-            questionId: "q_1",
-            question: "Should I proceed?",
-            options: ["yes"],
-            usage: { costUsd: 0.05 },
-          },
-        ],
+        // One choice is no choice: run.input_requested needs at least two options, or none.
+        implement: [{ question: "Should I proceed?", options: ["yes", "  "] }],
       },
     });
     const runId = await t.submit({ workflow: "acme.ask", dedupeKey: "sys-12" });
@@ -201,7 +181,7 @@ describe("p1-r2c workflow engine integrity and contract consistency", () => {
     expect(view.status).toBe("awaiting_input");
   });
 
-  it.skip("[SYS-13] agent stage transcript is recorded in events so the server can serve it", async () => {
+  it("[SYS-13] agent stage transcript is recorded in events so the server can serve it", async () => {
     const wf: FactoryDocument = {
       file: ".factory/workflows/transcript.yaml",
       data: {
@@ -242,7 +222,11 @@ describe("p1-r2c workflow engine integrity and contract consistency", () => {
           kind: "submitted",
           artifacts: [{ name: "change", type: "git/change", hash: gitChangeHash(git), git }],
           usage: { costUsd: 0.1 },
-          transcript: { hash: transcriptHash, mediaType: "application/x-ndjson" },
+          transcript: {
+            kind: "transcript",
+            hash: transcriptHash,
+            mediaType: "application/x-ndjson",
+          },
         };
       },
     };
@@ -291,7 +275,7 @@ describe("p1-r2c workflow engine integrity and contract consistency", () => {
     expect(JSON.stringify(events)).toContain(transcriptHash);
   });
 
-  it.skip("[SYS-14] plan review line comments are preserved on approval.decided.comments", async () => {
+  it("[SYS-14] plan review line comments are preserved on approval.decided.comments", async () => {
     const wf: FactoryDocument = {
       file: ".factory/workflows/plan-comments.yaml",
       data: {

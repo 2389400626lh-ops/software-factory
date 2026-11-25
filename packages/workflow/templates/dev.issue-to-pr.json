@@ -121,6 +121,12 @@
         "policy": "{{ risk.tier == 'high' ? 'review_high' : 'review' }}"
       },
       {
+        "id": "mark_ready",
+        "kind": "effect",
+        "effector": "github.mark_ready",
+        "input": "change"
+      },
+      {
         "id": "merge",
         "kind": "effect",
         "effector": "github.merge_pull_request",

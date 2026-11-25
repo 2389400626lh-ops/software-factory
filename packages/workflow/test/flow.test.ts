@@ -32,6 +32,7 @@ describe("the low-risk path", () => {
       "implement",
       "open_pr",
       "review",
+      "mark_ready",
       "merge",
       "verify_live",
     ]);
@@ -84,6 +85,7 @@ describe("the low-risk path", () => {
       ["implement", "done"],
       ["open_pr", "done"],
       ["review", "done"],
+      ["mark_ready", "done"],
       ["merge", "done"],
       ["verify_live", "done"],
     ]);
@@ -170,6 +172,7 @@ describe("medium risk", () => {
       "plan_review",
       "open_pr",
       "review",
+      "mark_ready",
       "merge",
       "verify_live",
     ]);
@@ -188,15 +191,20 @@ describe("medium risk", () => {
     await t.drain();
     let v = await t.view(runId);
     expect(v.approvals[`${runId}:review:1:approval`]?.policy).toBe("review_high");
-    await t.decide(runId, "approve", reviewer);
+    // review_high requires a written reason (`require.reason`).
+    expect(await t.decide(runId, "approve", reviewer)).toMatchObject({
+      ok: false,
+      error: { code: "reason_required" },
+    });
+    await t.decide(runId, "approve", reviewer, "Checked the migration.");
     await t.drain();
     v = await t.view(runId);
     expect(v.status).toBe("awaiting_approval");
-    expect(await t.decide(runId, "approve", reviewer)).toMatchObject({
+    expect(await t.decide(runId, "approve", reviewer, "Again.")).toMatchObject({
       ok: false,
       error: { code: "already_decided" },
     });
-    await t.decide(runId, "approve", second);
+    await t.decide(runId, "approve", second, "Read every file.");
     await t.drain();
     expect((await t.view(runId)).status).toBe("succeeded");
   });
@@ -440,7 +448,8 @@ describe("questions, budgets and cancel", () => {
     });
     const implement = t.executor.requests.find((r) => r.stage.id === "implement");
     expect(implement?.limits.maxCostUsd).toBe(13);
-    expect(implement?.limits.maxMinutes).toBeGreaterThan(59);
+    // Time is the agents' active time: triage worked one minute of the 60.
+    expect(implement?.limits.maxMinutes).toBe(59);
     expect((await t.act(runId, { kind: "retry" }, requester)).ok).toBe(true);
     await t.drain();
     expect(

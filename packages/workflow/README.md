@@ -16,7 +16,7 @@ The workflow engine of Milestone 1b (P1-18): it compiles `.factory/` workflows, 
 
 [templates/dev.issue-to-pr.yaml](templates/dev.issue-to-pr.yaml) is the source; `templates/dev.issue-to-pr.json` is generated from it (`bun packages/workflow/scripts/templates.ts`, `--check` in a test) and embedded as a JSON module, so a compiled binary needs no YAML parser or file read.
 
-`triage` (agent, `factory/triage`) → `plan` (agent, `text/spec`, when risk isn't low) → `plan_review` (approval bound to `spec`, the requester approves) → `implement` (agent, `git/change`, the 1a gates, failures fed back at most twice) → `open_pr` (`github.open_pull_request`, draft) → `review` (approval bound to `change`; `review_high` with two approvers for high risk) → `merge` (`github.merge_pull_request`, through the merge queue when the base has one) → `verify_live` (`post_merge_ci` on the merge commit for a 30-minute window, `on_fail: rollback`).
+`triage` (agent, `factory/triage`) → `plan` (agent, `text/spec`, when risk isn't low) → `plan_review` (approval bound to `spec`, the requester approves) → `implement` (agent, `git/change`, the 1a gates, failures fed back at most twice) → `open_pr` (`github.open_pull_request`, draft) → `review` (approval bound to `change`; `review_high` with two approvers, the web only and a written reason for high risk) → `mark_ready` (`github.mark_ready`: GitHub merges no draft) → `merge` (`github.merge_pull_request`, through the merge queue when the base has one) → `verify_live` (`post_merge_ci` on the merge commit for a 30-minute window, `on_fail: rollback`).
 
 `post_merge_ci` is `builtin.required_checks`, **advisory**, with no `checks`: it waits for whatever checks run on the merge commit (none at all passes after a short grace), and a failure is shown but doesn't roll back. A repository names its checks and raises the enforcement in its overlay (`gates: { post_merge_ci: { kind: builtin.required_checks, checks: [ci], enforcement: hard_mandatory } }`) to make a failure open a revert pull request.
 
@@ -65,14 +65,20 @@ Choices the catalog left open:
 
 Ported from the retired `packages/runs` (Phase 0's machine) onto catalog events, with the tests that apply (`test/guards.test.ts`, `test/flow.test.ts`):
 
-- Separation of duties: the requester, the initiator, the agent and the last pusher never approve a change bound to them (the workflow's own `exclude` list is a floor, whatever the approval implementation returns), waive a gate or settle an inconclusive one. Waivers and resolutions need an override actor (default: the owner).
+- Separation of duties: the requester, the initiator, the agent and the last pusher never approve a change bound to them (the workflow's own `exclude` list is a floor, whatever the approval implementation returns), waive a gate or settle an inconclusive one. Parties compare as forge accounts: a person and a bot with one login are one account, so the factory acting with a person's token (`bot:<login>`) can't review as `user:<login>`. The agent is always excluded. The requester may withdraw with a `reject` (at least 10 characters of reason), which can satisfy nothing. Waivers and resolutions need an override actor (default: the owner).
+- A decision is checked against the approval as the pinned policy opened it: the quorum and exclusions `approval.requested` recorded (plus any escalation's people), and the policy's channels, offered decisions, quorum order and `require.reason`, rebuilt from the run's configuration for every decision and preview, so a decision after a restart is checked like one before it. The engine enforces channels, decisions and a required reason itself too (`invalid_decision`, `reason_required`).
+- Earned autonomy reaches the policy: `open` gets the workflow's `autonomy` mode and scope and the work as it stands (risk tier, class). An escalation goes to the policy's `timeout.escalate_to`, resolved by the policy implementation's `escalation` (with the same exclusions), else to the current roster; the escalated people may then decide.
 - Bindings: a decision names the hashes the person saw; a waiver or resolution the artifact hash. Anything stale is refused (`stale_binding`). A new artifact version invalidates open and satisfied approvals bound to the old one (`approval.invalidated`).
 - Gate failures go back to `on_gate_fail.feedback_to` at most `max_gate_retries` times (default 2) with the structured feedback; the same fingerprint twice in a row blocks at once (`gate_failed`, owned by the requester). Guidance reopens the stage without replenishing the automatic retries.
 - A gate `error` blocks as `gate_error` (owned by the workflow maintainer, the owner in solo mode); `retry` re-runs the pass without an agent retry. A verifier that doesn't start counts as an error.
 - Only `soft_mandatory` gates can be waived, with a reason of at least 10 characters. After a waiver the run goes on, or a new pass runs the gates the stopped pass never reached.
 - An effector that requires approval runs only with a satisfied approval bound to the current hash of the artifact it applies; only the effector presenting that approval starts it (`approved → applying`). `applying` can't be canceled, and a final run changes only by recording effects (a revert).
 - Every waiting status names an owner and a deadline, and a timer ends it (`expired`) unless the wait ends first (the timer is canceled, so it never fires).
-- Budgets: a stage doesn't start once the run reached a limit (`budget_exceeded`, owned by the requester), and an attempt that stops at its budget blocks the same way; `retry` resumes once the budget allows.
+- Budgets: a stage doesn't start once the run reached a limit (`budget_exceeded`, owned by the requester), and an attempt that stops at its budget blocks the same way. Time is the agents' active time (`Usage.activeMs`), never waits for people. `retry` on a run over its time budget grants a fresh allowance (`run.status_changed` reason `time_budget_renewed`, whose actor granted it; the time budget counts from there); a run over its cost budget stays blocked.
+- Risk after implement: a change whose paths and size couldn't be read is not an empty diff. Every risk rule that reads `change` counts as matching (CEL sees no `change`; `classify` fails closed), so the run gets the stricter review.
+- Cancel waits for an outward write whose outcome isn't recorded (an effect `started`): it is refused until the effect finishes, and a run that ended never delivers a new write (only its revert).
+- A gate pass whose `gate.pass_completed` is already in the log (the worker stopped before reporting) settles from that record, never from a second evaluation under the same pass id. `rerun_gate` without a gate re-runs every gate fresh (`rerun: []`); the named gate must be one of the pass's.
+- A question's options are trimmed, blanks and repeats dropped, and kept only when at least two remain.
 
 Not ported, because 1b has no such stages or they moved elsewhere: fanout, loops, take-over, pause/resume, gate tier ordering (the 1a gate engine orders tiers) and the v1 replay compatibility. Live verification and rollback are built on catalog events instead (see "After the merge").
 
@@ -115,7 +121,7 @@ From a blocked `verify_live`, `retry` or `rerun_gate` watches again with a new p
 
 ## simulate and replay
 
-`simulate(workflow, workItem, scenario)` runs the real engine, scheduler and coordinator over an in-memory store with a fake clock and scripted stand-ins ([src/scripted.ts](src/scripted.ts), `scriptedObserver` in [src/observe.ts](src/observe.ts)): what triage says, how each gate pass ends, each reviewer's decision, each effect (`queued` for a merge queue), what the forge shows after the merge. It returns the stage path, the events and whether the log replays. `replayStore(engine)` refolds the store's whole history and compares it with the stored projections; `foldLog(events)` folds an exported log with no store.
+`simulate(workflow, workItem, scenario)` runs the real engine, scheduler and coordinator over an in-memory store with a fake clock and scripted stand-ins ([src/scripted.ts](src/scripted.ts), `scriptedObserver` in [src/observe.ts](src/observe.ts)): what triage says, how each gate pass ends, each reviewer's decision, each effect (`queued` for a merge queue), what the forge shows after the merge. It returns the stage path, the events and whether the log replays. The scenario's `policies` and `budget` default to the stand-ins in `simple.ts`; pass @agentrail/approvals' `approvalPolicies()` and @agentrail/budgets' `budgetPolicy()` to simulate what the live engine enforces (this package can't import them: they depend on it). `replayStore(engine)` refolds the store's whole history and compares it with the stored projections; `foldLog(events)` folds an exported log with no store.
 
 ## Wiring it up (Wave 7)
 
@@ -137,7 +143,8 @@ scheduler.run(signal);
 - `AgentStageOutcome.notes` aren't recorded: no catalog event carries them yet.
 - Pools' `max_concurrent_runs` isn't enforced; the scheduler has one `maxConcurrent`.
 - Decisions arrive through `act` with the `web` channel; GitHub reviews need a channel on the action (see the report).
-- A `rerun_gate` list lives in the scheduler's memory until the pass runs.
+- A named `rerun_gate` list lives in the scheduler's memory until the pass runs; after a restart the pass's trigger (`rerun_gate`, in the log) re-runs every gate fresh instead.
+- The scheduler renews an attempt's lease while it prepares the request and checks it once more before the executor starts; a lost lease aborts the attempt and nothing of it is reported.
 - A revert's retry timer on a run that already ended needs no configuration, so it works after a restart; a final run's other timers are canceled when it ends.
 
 ## Verification

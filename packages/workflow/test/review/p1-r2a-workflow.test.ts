@@ -22,7 +22,7 @@ function overlay(spec: Record<string, unknown>): FactoryDocument {
 }
 
 // APR-01: observe the policy argument on an ordinary permitted web decision. The probe always refuses.
-it.skip("passes the pinned review restrictions to the decision policy", async () => {
+it("passes the pinned review restrictions to the decision policy", async () => {
   const real = approvalPolicies();
   let observed: unknown;
   const probe: ApprovalPolicies = {
@@ -60,7 +60,7 @@ it.skip("passes the pinned review restrictions to the decision policy", async ()
 });
 
 // FLOW-01: the fixture forge enforces GitHub's rule that the PR must be ready before merge.
-it.skip("takes a draft PR through the ready transition before merging", async () => {
+it("takes a draft PR through the ready transition before merging", async () => {
   const t = await setup();
   let draft = true;
   for (const fx of t.effectors) {
@@ -84,7 +84,7 @@ it.skip("takes a draft PR through the ready transition before merging", async ()
 });
 
 // RISK-01: a transient failure to read the change is different from measuring an empty diff.
-it.skip("does not open low-risk review for a submitted change with unknown size and paths", async () => {
+it("does not open low-risk review for a submitted change with unknown size and paths", async () => {
   const t = await setup();
   t.engine.options.describeChange = async () => undefined;
   const id = await t.submit();
@@ -95,7 +95,7 @@ it.skip("does not open low-risk review for a submitted change with unknown size 
 });
 
 // LEASE-01: the replacement holds the real store lease before the first worker finishes preparing.
-it.skip("rechecks ownership after a slow repository lookup before invoking the executor", async () => {
+it("rechecks ownership after a slow repository lookup before invoking the executor", async () => {
   const t = await setup();
   const id = await t.submit();
   const stream = `run:${id}`;
@@ -132,7 +132,7 @@ it.skip("rechecks ownership after a slow repository lookup before invoking the e
 });
 
 // RERUN-01: the runner contract uses an empty array for a deliberate fresh run of every gate.
-it.skip("bypasses the cache for every gate when a person requests a full rerun", async () => {
+it("bypasses the cache for every gate when a person requests a full rerun", async () => {
   const t = await setup({ gates: ["error", "satisfied"] });
   const id = await t.submit();
   await t.drain();
@@ -143,7 +143,7 @@ it.skip("bypasses the cache for every gate when a person requests a full rerun",
 });
 
 // REC-01: commit all gate facts, including completion, then restart before the worker reports back.
-it.skip("settles a durably completed gate pass across a coordinator restart", async () => {
+it("settles a durably completed gate pass across a coordinator restart", async () => {
   const t = await setup();
   const id = await t.submit();
   for (let i = 0; i < 20 && (await t.view(id)).current.kind !== "gates"; i++) {
@@ -176,7 +176,7 @@ it.skip("settles a durably completed gate pass across a coordinator restart", as
 });
 
 // APR-02: an in-scope auto approval depends on the classified work, scope and mode reaching open().
-it.skip("uses the configured autonomy scope and classified work when opening a review", async () => {
+it("uses the configured autonomy scope and classified work when opening a review", async () => {
   const t = await setup({
     docs: [overlay({ autonomy: { mode: "auto", scope: { tiers: ["low"] } } })],
     approvals: approvalPolicies(),
@@ -187,7 +187,7 @@ it.skip("uses the configured autonomy scope and classified work when opening a r
 });
 
 // APR-03: the escalation recipient differs from the original reviewer.
-it.skip("escalates an unanswered approval to the policy's named backup", async () => {
+it("escalates an unanswered approval to the policy's named backup", async () => {
   const t = await setup({
     docs: [
       overlay({

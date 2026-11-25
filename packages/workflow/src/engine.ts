@@ -11,7 +11,6 @@ import { canonical } from "./canonical.ts";
 import type { ChangeStats } from "./cel.ts";
 import { type CompiledWorkflow, configBytes, parseConfig } from "./compile.ts";
 import type {
-  ApprovalPolicies,
   BlobStore,
   BudgetPolicy,
   Effector,
@@ -19,7 +18,13 @@ import type {
   ProducedArtifact,
   Result,
 } from "./contract.ts";
-import { type Decision, type DomainDeps, decideRun, type RunCommand } from "./decide.ts";
+import {
+  type Decision,
+  type DomainDeps,
+  decideRun,
+  type EngineApprovalPolicies,
+  type RunCommand,
+} from "./decide.ts";
 import { runDomain, SYSTEM } from "./domain.ts";
 import { currentChange, type RunView } from "./state.ts";
 
@@ -28,7 +33,7 @@ export type WorkflowEngineOptions = {
   /** This writer's stable origin id (`engine(store, nodeId, …)`). */
   node: string;
   blobs: BlobStore;
-  approvals: ApprovalPolicies;
+  approvals: EngineApprovalPolicies;
   budget: BudgetPolicy;
   /** The installed effectors (only `name` and `requiresApproval` are read here). */
   effectors: readonly Pick<Effector, "name" | "requiresApproval">[];
