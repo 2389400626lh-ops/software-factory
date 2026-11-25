@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 
@@ -20,6 +21,7 @@ export interface FakePR {
   labels?: string[];
   files: FakeFile[];
   changedFiles?: number;
+  timeline?: { event: string }[];
   diff?: string;
 }
 export interface FakeCheck {
@@ -31,6 +33,7 @@ export interface FakeCheck {
   app?: { id: number };
   output?: Record<string, unknown>;
   details_url?: string;
+  external_id?: string;
 }
 export interface FakeRepo {
   slug: string;
@@ -49,6 +52,7 @@ export interface RecordedRequest {
   path: string;
   accept?: string | undefined;
   userAgent?: string | undefined;
+  ifNoneMatch?: string | undefined;
   authenticated: boolean;
   body: unknown;
 }
@@ -87,6 +91,7 @@ export async function createFakeGitHub(
       method,
       path: path + url.search,
       accept: req.headers.accept,
+      ifNoneMatch: req.headers["if-none-match"],
       userAgent: req.headers["user-agent"],
       authenticated: !!req.headers.authorization,
       body,
@@ -123,8 +128,22 @@ export async function createFakeGitHub(
         res.setHeader("link", `<${url.href}>; rel="next"`);
       }
       const part = items.slice((index - 1) * size, index * size);
-      return json(wrap ? wrap(part) : part);
+      const data = wrap ? wrap(part) : part;
+      const etag = `"${createHash("sha256")
+        .update(JSON.stringify([data, res.getHeader("link")]))
+        .digest("hex")}"`;
+      res.setHeader("etag", etag);
+      if (req.headers["if-none-match"] === etag) {
+        res.statusCode = 304;
+        res.end();
+        return;
+      }
+      return json(data);
     };
+    if (route === "issues" && sub === "timeline" && method === "GET") {
+      const pr = repo.pulls?.find((p) => p.number === Number(param));
+      return pr ? page(pr.timeline ?? []) : missing();
+    }
     if (route === "pulls" && method === "GET") {
       const pr = repo.pulls?.find((p) => p.number === Number(param));
       if (!pr) return missing();
@@ -156,6 +175,10 @@ export async function createFakeGitHub(
         path = segments.slice(1).map(decodeURIComponent).join("/");
       if (!files || !Object.hasOwn(files, path)) return missing();
       const b = Buffer.from(files[path] as Uint8Array);
+      if (req.headers.accept === "application/vnd.github.raw+json") {
+        res.end(b);
+        return;
+      }
       return json({
         type: "file",
         size: b.length,

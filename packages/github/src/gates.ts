@@ -6,6 +6,7 @@ import {
   failure,
   type GitHubClient,
   object,
+  type RequestOptions,
   type Result,
   repoPath,
   string,
@@ -37,7 +38,7 @@ function checkRun(value: unknown): Observation {
 async function observations(
   client: GitHubClient,
   path: string,
-  signal: AbortSignal,
+  opts: RequestOptions,
 ): Promise<Result<Observation[]>> {
   let expectedRuns = 0;
   const runs = await client.pages(
@@ -47,7 +48,7 @@ async function observations(
       expectedRuns = count(page.total_count);
       return array(page.check_runs).map(checkRun);
     },
-    { signal },
+    opts,
   );
   if (!runs.ok) return runs;
   if (runs.value.length !== expectedRuns) return failure("Incomplete check run list");
@@ -58,7 +59,7 @@ async function observations(
         const row = object(s);
         return { name: string(row.context), state: string(row.state) };
       }),
-    { signal },
+    opts,
   );
   if (!statuses.ok) return statuses;
   const seen = new Set<string>();
@@ -108,26 +109,30 @@ export function githubGateEvaluator(client: GitHubClient, pollMs = 5000): GateEv
             };
           return { result: "error", summary: r.error.message };
         }
-        checks = r.value;
+        checks = r.value.filter((c) => c.name !== "Factory gates");
       } else return { result: "error", summary: "Unsupported GitHub gate" };
       if (!checks.length) return { result: "fail", summary: "No required checks configured" };
+      const opts = { signal, pageCache: new Map() };
+      let previous: string | undefined;
+      let interval = pollMs;
       while (!signal.aborted) {
-        const r = await observations(client, `${root}/commits/${change.head.sha}`, signal);
+        const r = await observations(client, `${root}/commits/${change.head.sha}`, opts);
         if (!r.ok) return signal.aborted ? expired : { result: "error", summary: r.error.message };
         let waiting = false;
         for (const check of checks) {
           const found = r.value.filter(
             (o) => o.name === check.name && (check.appId === null || o.appId === check.appId),
           );
-          if (!found.length && !external)
-            return { result: "fail", summary: `Missing required check: ${check.name}` };
           if (found.some((o) => o.state === "red"))
             return { result: "fail", summary: `Check did not pass: ${check.name}` };
           if (!found.length || found.some((o) => o.state === "pending")) waiting = true;
         }
         if (!waiting)
           return { result: "pass", summary: `${checks.map((c) => c.name).join(", ")} passed` };
-        await delay(pollMs, undefined, { signal });
+        const snapshot = JSON.stringify(r.value);
+        interval = previous === snapshot ? Math.min(interval * 2, 60_000) : pollMs;
+        previous = snapshot;
+        await delay(interval, undefined, { signal });
       }
       return expired;
     } catch {

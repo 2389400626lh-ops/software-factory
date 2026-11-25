@@ -199,3 +199,83 @@ it("replays an undelivered resolution with the original payload after restart an
   expect(events[1]).toEqual(events[0]);
   await p.close();
 });
+
+it("does not fetch a pagination link on a different origin", async () => {
+  const requested: string[] = [];
+  fake.connection.fetch = async (url) => {
+    requested.push(url.origin);
+    return Response.json([], { headers: { link: '<http://elsewhere.invalid/page>; rel="next"' } });
+  };
+  const p = poller();
+  try {
+    await cycle(p);
+    expect(requested).toEqual([new URL(fake.connection.baseUrl).origin]);
+  } finally {
+    await p.close();
+  }
+});
+
+it("holds queued verification until a bounded quota reset, including after restart", async () => {
+  fake.pulls.push(pull(1));
+  const get = fake.connection.fetch;
+  fake.connection.fetch = async (url, init) => {
+    const response = await get(url, init);
+    response.headers.set("x-ratelimit-remaining", "0");
+    response.headers.set("x-ratelimit-reset", "4102444800");
+    return response;
+  };
+  let p = poller();
+  await cycle(p);
+  expect(calls).toEqual([]);
+  await p.close();
+  fake.connection.fetch = get;
+  p = poller();
+  try {
+    now += 3_599_999;
+    await cycle(p);
+    expect(calls).toEqual([]);
+    now++;
+    await cycle(p);
+    expect(calls).toEqual(["1/a"]);
+  } finally {
+    await p.close();
+  }
+});
+
+it("does not publish a closure for a PR with no verified run", async () => {
+  fake.pulls.push(pull(1));
+  const p = poller(async () => ({
+    ok: true,
+    value: { status: "skipped", reason: "no_matching_source", detail: "unmatched" },
+  }));
+  try {
+    await cycle(p);
+    fake.closed.set(1, false);
+    await cycle(p);
+    expect(events).toEqual([]);
+  } finally {
+    await p.close();
+  }
+});
+
+it("stops automatic retries after three failures across restarts, until the version changes", async () => {
+  const pr = pull(1);
+  fake.pulls.push(pr);
+  const verify = async () => ({ ok: false as const, error: "missing configuration" });
+  let p = poller(verify);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await cycle(p);
+    now += 10_000;
+  }
+  await p.close();
+  p = poller(verify);
+  try {
+    await cycle(p);
+    expect(calls).toHaveLength(3);
+    pr.base.sha = sha("c");
+    await cycle(p);
+    expect(calls).toHaveLength(4);
+  } finally {
+    await p.close();
+  }
+});

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { appTokenProvider, createGitHubClient, staticToken } from "@agentrail/github";
+import { appTokenProvider, createGitHubClient } from "@agentrail/github";
 import {
   type CredentialStore,
   fileCredentialStore,
@@ -34,14 +34,21 @@ export async function upConnection(
   slug?: string,
   store = fileCredentialStore(),
   token = process.env.GITHUB_TOKEN,
+  useToken = false,
 ): Promise<Connection> {
-  if (token && !slug)
+  if (useToken && !token) throw Error("--github-token requires GITHUB_TOKEN");
+  const listed = useToken ? { apps: [], problems: [] } : unwrap(await store.list());
+  if (!listed.apps.length && listed.problems.length)
+    throw Error("Could not read stored GitHub App credentials");
+  if (token && !slug && !listed.apps.length)
     return {
       host: "github.com",
       baseUrl: GITHUB_COM.apiBaseUrl,
-      tokenProvider: staticToken(token),
+      identityDescription:
+        "GITHUB_TOKEN (check-run writes enabled, requires checks:write on the repository)",
+      tokenProvider: { getToken: async () => ({ ok: true, value: token }) },
     };
-  const app = unwrap(await store.get(await selectApp(store, slug)));
+  const app = unwrap(await store.get(selectApp(listed.apps, slug)));
   let installationId = app.installationId;
   if (installationId === null) {
     const installations = unwrap(await listInstallations({ app }));
@@ -51,6 +58,7 @@ export async function upConnection(
     unwrap(await store.put({ ...app, installationId }));
   }
   return {
+    identityDescription: `GitHub App ${app.slug}@${app.host}, installation ${installationId} (${app.permissions.checks === "write" ? "can write check runs" : "missing checks:write permission"})`,
     host: app.host,
     baseUrl: app.apiBaseUrl,
     tokenProvider: appTokenProvider({
@@ -116,7 +124,12 @@ export async function prepareVerify(
   warn: (message: string) => void,
 ) {
   const repos = args.repos?.length ? args.repos : configuredRepos(configRoot);
-  const connection = rt.connection ?? (await upConnection(args.app, rt.credentials));
+  const connection =
+    rt.connection ??
+    (await upConnection(args.app, rt.credentials, process.env.GITHUB_TOKEN, args.githubToken));
+  warn(
+    `Verification identity: ${connection.identityDescription ?? (connection.tokenProvider.readOnly ? "configured read-only connection" : "configured connection with writes enabled")}`,
+  );
   const verify =
     rt.makeVerifier?.(connection, source) ?? pipelineVerifier(connection, source, stateDir, warn);
   const poller = createPoller({

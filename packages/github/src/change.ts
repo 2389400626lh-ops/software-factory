@@ -156,30 +156,43 @@ export function createChangeReader(
       if (parts.some((s) => !s || s === "." || s === "..")) throw Error("Invalid repository path");
       const key = `${rev}/${path}`;
       if (cache.has(key)) return cache.get(key)?.slice() ?? null;
-      const r = await client.request(
+      const contentPath =
         repoPath(rev === "head" ? headSlug : change.repo.slug) +
-          "/contents/" +
-          parts.map(encodeURIComponent).join("/") +
-          "?ref=" +
-          change[rev].sha,
-        (value): Uint8Array | null | { tooLarge: number } => {
+        "/contents/" +
+        parts.map(encodeURIComponent).join("/") +
+        "?ref=" +
+        change[rev].sha;
+      const r = await client.request(
+        contentPath,
+        (value): Uint8Array | null | { rawSize: number } => {
           if (Array.isArray(value)) return null;
           const f = object(value);
           if (f.type !== "file") return null;
           // The contents API inlines files up to 1 MiB. Null would claim the file doesn't exist.
           if (count(f.size) > 1024 * 1024 || f.encoding === "none")
-            return { tooLarge: count(f.size) };
+            return { rawSize: count(f.size) };
           if (f.encoding !== "base64") throw Error();
           const bytes = Buffer.from(string(f.content), "base64");
           if (bytes.length !== f.size) throw Error();
           return Uint8Array.from(bytes);
         },
-        opts,
+        { ...opts, accept: "application/vnd.github.object+json" },
       );
       if (!r.ok && r.error.status !== 404) throw Error(r.error.message);
-      if (r.ok && r.value !== null && !(r.value instanceof Uint8Array))
-        throw Error(`${path} is larger than the 1 MiB the GitHub contents API returns`);
-      const bytes = r.ok && r.value instanceof Uint8Array ? r.value : null;
+      let bytes = r.ok ? r.value : null;
+      if (bytes !== null && !(bytes instanceof Uint8Array)) {
+        if (bytes.rawSize > 16 * 1024 * 1024) throw Error(`${path} is larger than 16 MiB`);
+        const raw = await client.request(
+          contentPath,
+          (v) => {
+            if (!(v instanceof Uint8Array)) throw Error();
+            return v;
+          },
+          { ...opts, accept: "application/vnd.github.raw+json", rawSize: bytes.rawSize },
+        );
+        if (!raw.ok) throw Error(raw.error.message);
+        bytes = raw.value;
+      }
       cache.set(key, bytes);
       return bytes?.slice() ?? null;
     },

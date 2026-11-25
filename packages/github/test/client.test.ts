@@ -44,12 +44,12 @@ describe("REST and authentication", () => {
       ok: false,
       error: { status: 403, message: "secondary rate limit for [redacted]" },
     });
-    fake.inject({ path, status: 500 });
+    fake.inject({ path, status: 500, times: 3 });
     expect(await client.request(path.slice(1), Boolean)).toMatchObject({
       ok: false,
       error: { status: 500 },
     });
-    expect(fake.requests).toHaveLength(7);
+    expect(fake.requests).toHaveLength(9);
     expect(
       fake.requests.every((r) => r.userAgent === "agentrail-software-factory" && r.authenticated),
     ).toBe(true);
@@ -160,4 +160,19 @@ it("blocks pagination outside the configured API origin before sending credentia
   });
   expect((await client.pages("rows", () => [])).ok).toBe(false);
   expect(requests).toBe(1);
+});
+
+it("rejects redirects on authenticated transport and retries a dropped read", async () => {
+  const modes: RequestInit["redirect"][] = [];
+  const client = createGitHubClient({
+    tokenProvider: staticToken("test-token-read"),
+    maxRetryDelayMs: 0,
+    fetch: async (_url, init) => {
+      modes.push(init.redirect);
+      if (modes.length === 1) throw Error("connection reset");
+      return Response.json(42);
+    },
+  });
+  expect(unwrap(await client.request("data", Number))).toBe(42);
+  expect(modes).toEqual(["error", "error"]);
 });

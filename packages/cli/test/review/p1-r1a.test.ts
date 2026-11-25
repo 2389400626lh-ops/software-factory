@@ -1,5 +1,6 @@
 import { createGitHubClient, startCheckRun } from "@agentrail/github";
 import { createFakeGitHub } from "@agentrail/github/testing";
+import { fileCredentialStore } from "@agentrail/github-app";
 import { createFakeJudgeModel } from "@agentrail/judge";
 import { buildEvaluators } from "@agentrail/verify";
 import { expect, it } from "vitest";
@@ -7,11 +8,18 @@ import { ctx, PASS } from "../../../judge/test/helpers.ts";
 import { judgeFrom } from "../../src/gate.ts";
 import { upConnection } from "../../src/up-verify.ts";
 
-it.skip("CLI-01: the token selected by up can publish a check on the configured forge", async () => {
+it("CLI-01: the token selected by up can publish a check on the configured forge", async () => {
   const repo = "acme/widgets";
   const forge = await createFakeGitHub({ repos: [{ slug: repo }] });
   try {
-    const { tokenProvider } = await upConnection(undefined, undefined, "test-token-r1a");
+    const { tokenProvider } = await upConnection(
+      undefined,
+      {
+        ...fileCredentialStore(),
+        list: async () => ({ ok: true, value: { apps: [], problems: [] } }),
+      },
+      "test-token-r1a",
+    );
     const client = createGitHubClient({ baseUrl: forge.baseUrl, tokenProvider });
     expect(await startCheckRun(client, repo, "b".repeat(40))).toMatchObject({ ok: true });
   } finally {
