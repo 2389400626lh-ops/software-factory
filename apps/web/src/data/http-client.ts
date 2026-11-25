@@ -1,14 +1,21 @@
 /**
  * FactoryClient over HTTP API v0 (packages/contracts/src/api.ts), the API `factory up` serves.
  *
- * v0 is verify-only: runs, run detail, the Inbox's gate asks, two event streams and one action
- * (`rerun_gate`). Everything else the interface has answers "not available yet", and
- * `capabilities` says so up front, so screens disable or hide those controls instead of failing.
+ * A verify-only server (Milestone 1a) has runs, run detail, the Inbox's gate asks, two event
+ * streams and one action (`rerun_gate`). An agent-run server (Milestone 1b) adds work items, the
+ * cost estimate, workflows, blobs and every other action kind. `connectHttpClient` asks the
+ * server which it is, and `capabilities` says so up front, so screens disable or hide what the
+ * server can't do instead of failing.
+ *
+ * Every action carries what the person saw (an approval's `bindsTo`, a waiver's artifact hash)
+ * and an `Idempotency-Key`, so a retried request lands once. A refusal (409) comes back as a
+ * `Result` with the server's `code` and a sentence for it.
  *
  * fetch and EventSource are injected; nothing here touches a global except through them.
  */
 import type {
   ApiError,
+  EstimateResponse,
   FactoryEvent,
   HealthResponse,
   InboxResponse,
@@ -18,10 +25,22 @@ import type {
   RunActionResponse,
   RunDetailResponse,
   RunsResponse,
+  WorkflowsResponse,
+  WorkItemCreated,
+  WorkItemsResponse,
 } from "@agentrail/contracts";
 import type { RunEvent } from "../model/events.ts";
 import type { Principal, RunDetail } from "../model/types.ts";
+import {
+  API_ACTIONS,
+  isRefusal,
+  refused,
+  toActionRequest,
+  toDecideRequest,
+  UNSUPPORTED_BY_API,
+} from "./actions.ts";
 import type {
+  BlobText,
   Capabilities,
   ConnectionState,
   FactoryClient,
@@ -32,6 +51,7 @@ import type {
 import { NOT_AVAILABLE } from "./client.ts";
 import {
   principalsOf,
+  principalsOfDetail,
   toInboxItem,
   toPrincipal,
   toRunDetail,
@@ -73,7 +93,9 @@ export const ROUTES = {
 } as const;
 
 const withId = (route: string, id: string) => route.replace(":id", encodeURIComponent(id));
+const withHash = (route: string, hash: string) => route.replace(":hash", encodeURIComponent(hash));
 
+/** A verify-only server (Milestone 1a): reads, the ledger and `rerun_gate`. */
 export const V0_CAPABILITIES: Capabilities = {
   decide: false,
   bulkApprove: false,
@@ -81,6 +103,23 @@ export const V0_CAPABILITIES: Capabilities = {
   people: false,
   ledger: true,
   catalog: false,
+  workItems: false,
+  workflows: false,
+  blobs: false,
+};
+
+/**
+ * An agent-run server (Milestone 1b): decisions, every action kind the API has, work items with
+ * the estimate, workflows and blobs. Bulk approve has no route (each decision carries its own
+ * bindings), and the review queue, runners and connections have no read model yet.
+ */
+export const AGENT_CAPABILITIES: Capabilities = {
+  ...V0_CAPABILITIES,
+  decide: true,
+  actions: API_ACTIONS,
+  workItems: true,
+  workflows: true,
+  blobs: true,
 };
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -92,6 +131,10 @@ export type HttpClientOptions = {
   EventSource: EventSourceFactory;
   /** The signed-in person, from GET me */
   me: MeResponse;
+  /** What the server can do (`connectHttpClient` finds out). Default: a verify-only server */
+  capabilities?: Capabilities;
+  /** A fresh `Idempotency-Key` per action. Default: a random UUID */
+  newKey?: () => string;
   timers?: Timers;
   backoff?: Backoff;
 };
@@ -161,6 +204,40 @@ const isHealthResponse = (v: unknown): v is HealthResponse =>
   isObject(v) && v.ok === true && typeof v.version === "string" && v.mode === "local";
 const isPrincipal = (v: unknown): v is MeResponse =>
   isObject(v) && typeof v.id === "string" && typeof v.kind === "string";
+const isRange = (v: unknown): boolean =>
+  isObject(v) &&
+  typeof v.low === "number" &&
+  typeof v.expected === "number" &&
+  typeof v.high === "number";
+const isEstimate = (v: unknown): v is EstimateResponse =>
+  isObject(v) &&
+  isRange(v.usd) &&
+  isRange(v.minutes) &&
+  isObject(v.basis) &&
+  typeof v.basis.kind === "string" &&
+  Array.isArray(v.byStage);
+const isWorkItemsResponse = (v: unknown): v is WorkItemsResponse =>
+  Array.isArray(v) &&
+  v.every(
+    (row) =>
+      isObject(row) &&
+      isObject(row.workItem) &&
+      typeof row.workItem.id === "string" &&
+      typeof row.workItem.title === "string" &&
+      Array.isArray(row.runIds),
+  );
+const isWorkItemCreated = (v: unknown): v is WorkItemCreated =>
+  isObject(v) && v.ok === true && typeof v.workItemId === "string" && typeof v.runId === "string";
+const isWorkflowsResponse = (v: unknown): v is WorkflowsResponse =>
+  Array.isArray(v) &&
+  v.every(
+    (w) =>
+      isObject(w) &&
+      typeof w.name === "string" &&
+      typeof w.version === "number" &&
+      Array.isArray(w.stages) &&
+      Array.isArray(w.intake),
+  );
 const isFactoryEvent = (v: unknown): v is FactoryEvent =>
   isObject(v) &&
   typeof v.id === "string" &&
@@ -344,12 +421,56 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     };
   }
 
-  const notAvailable = <T>(): Promise<Result<T>> =>
-    Promise.resolve({ ok: false as const, error: NOT_AVAILABLE });
+  const capabilities = opts.capabilities ?? V0_CAPABILITIES;
+  const newKey = opts.newKey ?? randomKey;
+  const blobs = new Map<string, BlobText>();
+  const failure = (e: unknown): { ok: false; error: string } => ({
+    ok: false,
+    error: e instanceof Error ? e.message : String(e),
+  });
+
+  /** A JSON POST. A failed request (4xx/5xx) is a value; only a dropped connection throws. */
+  async function post(
+    path: string,
+    body: unknown,
+    headers: Record<string, string> = {},
+  ): Promise<{ status: number; ok: boolean; body: unknown }> {
+    const res = await opts.fetch(url(path), {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, ok: res.ok, body: await readJson(res).catch(() => undefined) };
+  }
+
+  /**
+   * POST runs/:id/actions with an `Idempotency-Key`. A dropped connection is retried once with
+   * the same key, so the action lands once whether or not the first request arrived.
+   */
+  async function sendAction(runId: string, request: RunActionRequest): Promise<Result> {
+    const headers = { "idempotency-key": newKey() };
+    const path = withId(ROUTES.runActions, runId);
+    let res: Awaited<ReturnType<typeof post>>;
+    try {
+      res = await post(path, request, headers);
+    } catch {
+      try {
+        res = await post(path, request, headers);
+      } catch (e) {
+        return failure(e);
+      }
+    }
+    const parsed: RunActionResponse | unknown = res.body;
+    if (res.ok && isObject(parsed) && parsed.ok === true) return { ok: true, value: undefined };
+    const text = errorText(parsed, res.status);
+    if (isObject(parsed) && isRefusal(parsed.code)) return refused(parsed.code, text);
+    if (res.status === 501) return { ok: false, error: NOT_AVAILABLE };
+    return { ok: false, error: text };
+  }
 
   return {
     source: "api",
-    capabilities: V0_CAPABILITIES,
+    capabilities,
     connection,
     subscribeConnection(listener) {
       connectionListeners.add(listener);
@@ -380,7 +501,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
           withId(ROUTES.runEvents, id),
           getSnapshot(opts.fetch, url(withId(ROUTES.run, id)), isRunDetailResponse),
         );
-        learn(principalsOf(res.run));
+        learn(principalsOfDetail(res));
         return toRunDetail(res, people);
       } catch (e) {
         if (e instanceof ApiFailure && e.status === 404) return null;
@@ -399,25 +520,98 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       diffViews.set(runId, set);
     },
     diffViewed: async (runId) => [...(diffViews.get(runId) ?? [])],
-    decide: () => notAvailable(),
-    bulkApprove: () => notAvailable(),
+    async decide(input): Promise<Result> {
+      if (!capabilities.decide) return { ok: false, error: NOT_AVAILABLE };
+      const mapped = toDecideRequest(input);
+      if (!mapped.ok) return mapped;
+      return sendAction(input.runId, mapped.request);
+    },
+    // No route: every decision carries its own approval id and bindings
+    bulkApprove: async () => ({ ok: false, error: NOT_AVAILABLE }),
     async act(runId, action): Promise<Result> {
-      if (action.kind !== "rerun_gate") return { ok: false, error: NOT_AVAILABLE };
-      const body: RunActionRequest =
-        action.gate === undefined
-          ? { kind: "rerun_gate" }
-          : { kind: "rerun_gate", gate: action.gate };
+      if (!capabilities.actions.has(action.kind))
+        return {
+          ok: false,
+          error:
+            capabilities.decide && UNSUPPORTED_BY_API.has(action.kind)
+              ? `The factory server has no "${action.kind}" action yet`
+              : NOT_AVAILABLE,
+        };
+      const mapped = toActionRequest(action);
+      if (!mapped.ok) return mapped;
+      return sendAction(runId, mapped.request);
+    },
+    async listWorkItems() {
+      if (!capabilities.workItems) return [];
+      const rows = await snapshot(
+        ROUTES.events,
+        getSnapshot(opts.fetch, url(ROUTES.workItems), isWorkItemsResponse),
+      );
+      learn(rows.map((r) => r.workItem.requester).filter((p) => isObject(p)));
+      return rows;
+    },
+    async createWorkItem(request) {
+      if (!capabilities.workItems) return { ok: false, error: NOT_AVAILABLE };
       try {
-        const res = await opts.fetch(url(withId(ROUTES.runActions, runId)), {
-          method: "POST",
-          headers: { "content-type": "application/json", accept: "application/json" },
-          body: JSON.stringify(body),
-        });
-        const parsed = (await readJson(res)) as RunActionResponse | undefined;
-        if (res.ok && isObject(parsed) && parsed.ok === true) return { ok: true, value: undefined };
-        return { ok: false, error: errorText(parsed, res.status) };
+        const res = await post(ROUTES.workItems, request);
+        if (res.ok && isWorkItemCreated(res.body))
+          return {
+            ok: true,
+            value: {
+              workItemId: res.body.workItemId,
+              runId: res.body.runId,
+              duplicate: res.body.duplicate === true,
+            },
+          };
+        return { ok: false, error: errorText(res.body, res.status) };
       } catch (e) {
-        return { ok: false, error: e instanceof Error ? e.message : String(e) };
+        return failure(e);
+      }
+    },
+    async estimate(request) {
+      if (!capabilities.workItems) return { ok: false, error: NOT_AVAILABLE };
+      try {
+        const res = await post(ROUTES.estimate, request);
+        if (res.ok && isEstimate(res.body)) return { ok: true, value: res.body };
+        return {
+          ok: false,
+          error: res.ok
+            ? `Unexpected response from ${ROUTES.estimate}`
+            : errorText(res.body, res.status),
+        };
+      } catch (e) {
+        return failure(e);
+      }
+    },
+    async listWorkflows() {
+      if (!capabilities.workflows) return [];
+      return getJson(opts.fetch, url(ROUTES.workflows), isWorkflowsResponse);
+    },
+    async getBlob(hash): Promise<Result<BlobText>> {
+      if (!capabilities.blobs) return { ok: false, error: NOT_AVAILABLE };
+      // Content-addressed: a blob never changes, so one fetch per hash is enough
+      const known = blobs.get(hash);
+      if (known) return { ok: true, value: known };
+      try {
+        const res = await opts.fetch(url(withHash(ROUTES.blob, hash)));
+        if (!res.ok) {
+          const body = await readJson(res).catch(() => undefined);
+          return {
+            ok: false,
+            error:
+              res.status === 404
+                ? "This content isn't stored (it was deleted, or no run refers to it)"
+                : errorText(body, res.status),
+          };
+        }
+        const mediaType = (res.headers.get("content-type") ?? "application/octet-stream")
+          .split(";")[0]
+          ?.trim() as string;
+        const blob: BlobText = { hash, mediaType, text: await res.text() };
+        blobs.set(hash, blob);
+        return { ok: true, value: blob };
+      } catch (e) {
+        return failure(e);
       }
     },
     close() {
@@ -428,7 +622,49 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
   };
 }
 
-export type ConnectOptions = Omit<HttpClientOptions, "me"> & {
+/** `Idempotency-Key` values: a UUID where the runtime has one, random hex otherwise. */
+function randomKey(): string {
+  const c = globalThis.crypto as { randomUUID?: () => string } | undefined;
+  if (typeof c?.randomUUID === "function") return c.randomUUID();
+  let out = "";
+  for (let i = 0; i < 32; i++) out += Math.floor(Math.random() * 16).toString(16);
+  return out;
+}
+
+/**
+ * Which server is this? The contract has no capability list, so the client asks the two
+ * Milestone 1b GET routes: a server that lists work items runs agents (and takes decisions and
+ * every action kind); a verify-only server answers 404 or 501. Never throws.
+ */
+export async function probeCapabilities(
+  fetchFn: FetchLike,
+  base: string,
+  init?: RequestInit,
+): Promise<Capabilities> {
+  const answers = async (route: string, guard: (v: unknown) => boolean): Promise<boolean> => {
+    try {
+      const res = await fetchFn(`${base}${route}`, {
+        headers: { accept: "application/json" },
+        ...init,
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return false;
+      }
+      return guard(await readJson(res));
+    } catch {
+      return false;
+    }
+  };
+  const [workItems, workflows] = await Promise.all([
+    answers(ROUTES.workItems, isWorkItemsResponse),
+    answers(ROUTES.workflows, isWorkflowsResponse),
+  ]);
+  if (!workItems) return { ...V0_CAPABILITIES, workflows };
+  return { ...AGENT_CAPABILITIES, workflows };
+}
+
+export type ConnectOptions = Omit<HttpClientOptions, "me" | "capabilities"> & {
   /** How long to wait for /health before deciding nothing is there */
   timeoutMs?: number;
 };
@@ -454,7 +690,8 @@ export async function connectHttpClient(opts: ConnectOptions): Promise<Connected
     const init: RequestInit = controller ? { signal: controller.signal } : {};
     const health = await getJson(opts.fetch, `${base}${ROUTES.health}`, isHealthResponse, init);
     const me = await getJson(opts.fetch, `${base}${ROUTES.me}`, isPrincipal, init);
-    return { ok: true, health, client: createHttpClient({ ...opts, me }) };
+    const capabilities = await probeCapabilities(opts.fetch, base, init);
+    return { ok: true, health, client: createHttpClient({ ...opts, me, capabilities }) };
   } catch (e) {
     if (timedOut) return { ok: false, error: `No answer from ${ROUTES.health} in ${timeoutMs} ms` };
     return { ok: false, error: e instanceof Error ? e.message : String(e) };

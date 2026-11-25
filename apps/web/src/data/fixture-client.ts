@@ -3,11 +3,13 @@
  * candidate finishing, gates completing) through the same event reducer Phase 1 will use, and it
  * re-checks every decision with the model's safety rules, as the real server must.
  */
+import type { Principal as ContractPrincipal, WorkItem } from "@agentrail/contracts";
 import { checkApproval, frictionFor } from "../model/approval.ts";
 import { checkBulkApprove } from "../model/bulk.ts";
 import { applyRunEvent, type ReduceContext, type RunEvent } from "../model/events.ts";
 import { deriveInbox } from "../model/inbox.ts";
 import type { GateEvidence, Principal, RunDetail, RunSummary } from "../model/types.ts";
+import { refused, toActionRequest, toDecideRequest } from "./actions.ts";
 import {
   type DecideInput,
   type FactoryClient,
@@ -15,7 +17,10 @@ import {
   type Result,
   type RunAction,
   type Unsubscribe,
+  type WorkItemRow,
 } from "./client.ts";
+import { toInboxItem, toRunDetail, toRunSummary } from "./contract-map.ts";
+import { type ActionOutcome, createDemoBackend } from "./demo/backend.ts";
 import { type FixtureOptions, generateFixtures } from "./fixtures.ts";
 import { createRng } from "./rng.ts";
 
@@ -104,6 +109,53 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
   const runListeners = new Map<string, Set<(e: RunEvent) => void>>();
   const sessionListeners = new Set<() => void>();
   let actingAs = fixtures.me;
+  // The agent runs (Milestone 1b) live in a backend that speaks the API's own shapes; this client
+  // maps its answers exactly as the HTTP client maps a server's
+  const agent = createDemoBackend({ now: () => scheduler.now() });
+  const viewer = (): ContractPrincipal => {
+    const p = people.get(actingAs) as Principal;
+    return { kind: p.kind === "user" ? "user" : "bot", id: p.id, displayName: p.name };
+  };
+  /** Tells subscribers an agent run changed; they refetch, as they do after any event. */
+  const touched = (runId: string) => {
+    const e: RunEvent = { type: "stream.resynced", runId, at: scheduler.now() };
+    for (const l of listeners) l(e);
+    for (const l of runListeners.get(runId) ?? []) l(e);
+  };
+  const outcome = (o: ActionOutcome): Result =>
+    o.ok
+      ? { ok: true, value: undefined }
+      : o.code
+        ? refused(o.code, o.error)
+        : { ok: false, error: o.error };
+  /** After an approval: the bot applies and merges, one visible step at a time. */
+  const settle = (runId: string) => {
+    const step = () => {
+      if (!agent.advance(runId)) return;
+      touched(runId);
+      scheduler.after(2500, step);
+    };
+    scheduler.after(1500, step);
+  };
+  /** The older demo runs as work items, so the Work items screen lists every run. */
+  const legacyWorkItems = (): WorkItemRow[] =>
+    [...runs.values()].map((r) => {
+      const requester = people.get(r.requesterId);
+      const workItem: WorkItem = {
+        id: r.workItem.id,
+        title: r.title,
+        source: { type: r.workItem.source, externalId: r.workItem.ref },
+        requester: {
+          kind: "user",
+          id: r.requesterId,
+          displayName: requester?.name ?? r.requesterId,
+        },
+        domain: r.domain,
+        ...(r.risk ? { riskTier: r.risk } : {}),
+        createdAt: new Date(r.startedAt).toISOString(),
+      };
+      return { workItem, runIds: [r.id] };
+    });
 
   const wait = <T>(v: T): Promise<T> =>
     latency > 0
@@ -368,6 +420,9 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
       case "retry":
         emit({ type: "run.state_changed", runId, at: at(), state: "queued" });
         return { ok: true, value: undefined };
+      case "resolve_gate":
+      case "revert":
+        return { ok: false, error: "This demo run has no such action; try one of the agent runs" };
     }
   }
 
@@ -441,9 +496,21 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     subscribeConnection: () => () => {},
     me,
     listPeople: () => wait(clone(fixtures.people)),
-    listInbox: () => wait(clone(deriveInbox([...runs.values()], people))),
-    listRuns: () => wait([...runs.values()].map((r) => clone(toSummary(r)))),
-    getRun: (id) => wait(runs.has(id) ? clone(runs.get(id) as RunDetail) : null),
+    listInbox: () =>
+      wait([
+        ...agent.inbox(viewer()).map(toInboxItem),
+        ...clone(deriveInbox([...runs.values()], people)),
+      ]),
+    listRuns: () =>
+      wait([
+        ...agent.runs().map(toRunSummary),
+        ...[...runs.values()].map((r) => clone(toSummary(r))),
+      ]),
+    getRun(id) {
+      const detail = agent.detail(id, viewer());
+      if (detail) return wait(toRunDetail(detail, people));
+      return wait(runs.has(id) ? clone(runs.get(id) as RunDetail) : null);
+    },
     listLedger: () => wait(clone(fixtures.ledger)),
     subscribe(listener) {
       listeners.add(listener);
@@ -466,7 +533,17 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
       await wait(undefined);
     },
     diffViewed: (runId) => wait(viewed(runId)),
-    decide: (input) => wait(decideNow(input)),
+    decide(input) {
+      if (!agent.has(input.runId)) return wait(decideNow(input));
+      const mapped = toDecideRequest(input);
+      if (!mapped.ok) return wait(mapped);
+      const r = outcome(agent.act(input.runId, mapped.request, viewer()));
+      if (r.ok) {
+        touched(input.runId);
+        settle(input.runId);
+      }
+      return wait(r);
+    },
     async bulkApprove(items) {
       const user = me();
       const rows = items
@@ -498,7 +575,38 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
       }
       return wait({ ok: true as const, value: { approved } });
     },
-    act: (runId, action) => wait(actNow(runId, action)),
+    act(runId, action) {
+      if (!agent.has(runId)) return wait(actNow(runId, action));
+      const mapped = toActionRequest(action);
+      if (!mapped.ok) return wait(mapped);
+      const r = outcome(agent.act(runId, mapped.request, viewer()));
+      if (r.ok) touched(runId);
+      return wait(r);
+    },
+    listWorkItems: () => wait([...agent.workItems(), ...legacyWorkItems()]),
+    createWorkItem(request) {
+      if (request.title.trim().length === 0)
+        return wait({ ok: false as const, error: "Give the work item a title" });
+      const made = agent.createWorkItem(request, viewer());
+      touched(made.runId);
+      return wait({
+        ok: true as const,
+        value: { workItemId: made.workItemId, runId: made.runId, duplicate: made.duplicate },
+      });
+    },
+    estimate: (request) => wait({ ok: true as const, value: agent.estimate(request) }),
+    listWorkflows: () => wait(agent.workflows()),
+    getBlob(hash) {
+      const blob = agent.blob(hash);
+      return wait(
+        blob
+          ? { ok: true as const, value: { hash, mediaType: blob.mediaType, text: blob.text } }
+          : {
+              ok: false as const,
+              error: "This content isn't stored (it was deleted, or no run refers to it)",
+            },
+      );
+    },
     setActingAs(userId) {
       if (!people.has(userId)) return;
       actingAs = userId;

@@ -1,8 +1,17 @@
 import type { FactoryEvent, MeResponse } from "@agentrail/contracts";
 import { API_ROUTES } from "@agentrail/contracts";
 import { beforeEach, describe, expect, it } from "vitest";
-import { NOT_AVAILABLE } from "../src/data/client.ts";
-import { connectHttpClient, createHttpClient, ROUTES } from "../src/data/http-client.ts";
+import { REFUSAL_TEXT } from "../src/data/actions.ts";
+import { NOT_AVAILABLE, type RunAction } from "../src/data/client.ts";
+import { createDemoBackend } from "../src/data/demo/backend.ts";
+import { BLOB_HASH, BLOB_TEXT } from "../src/data/demo/blobs.ts";
+import {
+  AGENT_CAPABILITIES,
+  connectHttpClient,
+  createHttpClient,
+  ROUTES,
+  V0_CAPABILITIES,
+} from "../src/data/http-client.ts";
 import { selectClient } from "../src/data/select.ts";
 import type { Backoff } from "../src/data/sse.ts";
 import type { RunEvent } from "../src/model/events.ts";
@@ -37,6 +46,28 @@ function state(): FakeState {
   };
 }
 
+/** A server that runs agents: the demo backend's runs, seen by Avery (an eligible approver). */
+const AVERY: MeResponse = { kind: "user", id: "u_avery", displayName: "Avery Lin" };
+function agentState(me: MeResponse = AVERY): FakeState {
+  return { ...state(), me, agent: createDemoBackend({ now: () => Date.UTC(2026, 10, 24, 15) }) };
+}
+
+/** A client on an agent-run server, with predictable Idempotency-Keys (key-1, key-2, …). */
+function agentClient(s = agentState(), opts: Parameters<typeof fakeFetch>[1] = {}) {
+  const server = fakeFetch(s, opts);
+  let n = 0;
+  const c = createHttpClient({
+    fetch: server.fetch,
+    EventSource: FakeEventSource,
+    me: s.me,
+    capabilities: AGENT_CAPABILITIES,
+    newKey: () => `key-${++n}`,
+  });
+  const agent = s.agent;
+  if (!agent) throw new Error("agentClient needs an agent server");
+  return { c, server, agent };
+}
+
 const runEvent = (e: FactoryEvent, seq: number, node = "coord-a"): FactoryEvent =>
   ({ ...e, id: `${node}:${seq}`, node, seq }) as FactoryEvent;
 
@@ -63,7 +94,7 @@ describe("routes", () => {
   });
 
   it("every API v0 route is used by some client call", async () => {
-    const s = state();
+    const s = agentState();
     const server = fakeFetch(s);
     const r = await connectHttpClient({ fetch: server.fetch, EventSource: FakeEventSource });
     if (!r.ok) throw new Error(r.error);
@@ -73,6 +104,10 @@ describe("routes", () => {
     await c.listInbox();
     await c.listLedger();
     await c.act(VERIFY_ID, { kind: "rerun_gate" });
+    await c.listWorkItems();
+    await c.estimate({ title: "Add SSO login" });
+    await c.listWorkflows();
+    await c.getBlob(BLOB_HASH.planWebhookV2);
     const off1 = c.subscribe(() => {});
     const off2 = c.subscribeRun(VERIFY_ID, () => {});
     const used = new Set(server.hits.map((h) => h.route));
@@ -81,8 +116,7 @@ describe("routes", () => {
       if (path === API_ROUTES.events) used.add("events");
       if (path === API_ROUTES.runEvents.replace(":id", VERIFY_ID)) used.add("runEvents");
     }
-    // Milestone 1b routes the client doesn't call yet. P1-25 adds the calls and empties this list.
-    const notYetCalled = new Set(["workItems", "estimate", "workflows", "blob"]);
+    const notYetCalled = new Set<string>();
     expect([...used].sort()).toEqual(
       Object.keys(API_ROUTES)
         .filter((route) => !notYetCalled.has(route))
@@ -102,7 +136,8 @@ describe("connecting", () => {
     expect(r.health.version).toBe("0.1.0-test");
     expect(r.client.source).toBe("api");
     expect(r.client.me()).toMatchObject({ id: "alice", name: "Alice Chen", kind: "user" });
-    expect(server.hits.map((h) => h.path)).toEqual([API_ROUTES.health, API_ROUTES.me]);
+    // /health and /me first; then it asks which server this is (see "capabilities")
+    expect(server.hits.slice(0, 2).map((h) => h.path)).toEqual([API_ROUTES.health, API_ROUTES.me]);
   });
 
   it("fails without throwing when the server errors", async () => {
@@ -270,6 +305,457 @@ describe("actions", () => {
       catalog: false,
     });
     expect([...c.capabilities.actions]).toEqual(["rerun_gate"]);
+  });
+});
+
+describe("capabilities", () => {
+  it("a verify-only server gets the Milestone 1a capabilities", async () => {
+    const server = fakeFetch(state());
+    const r = await connectHttpClient({ fetch: server.fetch, EventSource: FakeEventSource });
+    if (!r.ok) throw new Error(r.error);
+    expect(r.client.capabilities).toEqual(V0_CAPABILITIES);
+    expect(
+      server.hits
+        .slice(2)
+        .map((h) => h.route)
+        .sort(),
+    ).toEqual(["workItems", "workflows"]);
+  });
+
+  it("a server that lists work items takes decisions and every action kind the API has", async () => {
+    const server = fakeFetch(agentState());
+    const r = await connectHttpClient({ fetch: server.fetch, EventSource: FakeEventSource });
+    if (!r.ok) throw new Error(r.error);
+    const caps = r.client.capabilities;
+    expect(caps).toMatchObject({
+      decide: true,
+      workItems: true,
+      workflows: true,
+      blobs: true,
+      ledger: true,
+      bulkApprove: false,
+      catalog: false,
+    });
+    expect([...caps.actions].sort()).toEqual(
+      [
+        "answer",
+        "cancel",
+        "guide",
+        "rerun_gate",
+        "resolve_gate",
+        "retry",
+        "revert",
+        "waive",
+      ].sort(),
+    );
+  });
+
+  it("a server that errors on the probes is treated as verify-only", async () => {
+    const s = state();
+    const inner = fakeFetch(s);
+    const r = await connectHttpClient({
+      fetch: (input, init) =>
+        input.endsWith("/work-items") || input.endsWith("/workflows")
+          ? Promise.reject(new TypeError("Failed to fetch"))
+          : inner.fetch(input, init),
+      EventSource: FakeEventSource,
+    });
+    expect(r.ok && r.client.capabilities).toEqual(V0_CAPABILITIES);
+  });
+});
+
+describe("agent runs: reads", () => {
+  it("lists agent runs and reads one with its approvals, artifacts, question and estimate", async () => {
+    const { c } = agentClient();
+    const runs = await c.listRuns();
+    expect(runs.filter((r) => r.id.startsWith("r_a")).length).toBe(9);
+    const plan = await c.getRun("r_a02");
+    expect(plan?.approvalViews?.at(-1)).toMatchObject({
+      status: "open",
+      viewer: { canDecide: true },
+    });
+    expect(plan?.artifactViews?.map((a) => a.type)).toEqual([
+      "factory/triage",
+      "text/spec",
+      "text/spec",
+    ]);
+    expect(plan?.estimate?.usd.expected).toBeGreaterThan(0);
+    expect((await c.getRun("r_a06"))?.question?.questionId).toBe("q_a06_1");
+    expect((await c.getRun("r_a05"))?.readiness?.headline).toMatch(/^Ready for review: 7 of 7/);
+    // Approvers and the asked owner are learned as people, for names on the screens
+    expect((await c.listPeople()).map((p) => p.id)).toEqual(
+      expect.arrayContaining(["u_avery", "u_priya", "u_marco", "a_factory"]),
+    );
+  });
+
+  it("puts approvals and questions in the Inbox with their bindings", async () => {
+    const { c, agent } = agentClient();
+    const items = await c.listInbox();
+    const review = items.find((i) => i.runId === "r_a05");
+    expect(review).toMatchObject({ section: "approvals", approval: { plan: false } });
+    expect(review?.approval?.bindsTo).toEqual(
+      agent.detail("r_a05", AVERY)?.approvals?.at(-1)?.bindsTo,
+    );
+    expect(items.find((i) => i.runId === "r_a06")).toMatchObject({
+      section: "questions",
+      question: { questionId: "q_a06_1" },
+    });
+  });
+
+  it("says why the viewer can't decide, from the server", async () => {
+    const marco: MeResponse = { kind: "user", id: "u_marco", displayName: "Marco Rossi" };
+    const { c } = agentClient(agentState(marco));
+    const run = await c.getRun("r_a05");
+    expect(run?.approvalViews?.at(-1)?.viewer).toEqual({
+      canDecide: false,
+      refusal: "separation_of_duties",
+    });
+    const row = (await c.listInbox()).find((i) => i.runId === "r_a05");
+    expect(row?.actions?.find((a) => a.id === "approve")?.disabledReason).toBe(
+      REFUSAL_TEXT.separation_of_duties,
+    );
+  });
+});
+
+describe("agent runs: decisions", () => {
+  const approvalOf = async (c: ReturnType<typeof agentClient>["c"], runId: string) => {
+    const a = (await c.getRun(runId))?.approvalViews?.at(-1);
+    if (!a) throw new Error("no approval");
+    return a;
+  };
+
+  it("sends the approval id and the bindings the person was shown, with an Idempotency-Key", async () => {
+    const { c, server, agent } = agentClient();
+    const a = await approvalOf(c, "r_a05");
+    const r = await c.decide({
+      runId: "r_a05",
+      decision: "approve",
+      artifactHash: a.bindsTo[0]?.hash ?? "",
+      approvalId: a.approvalId,
+      bindsTo: a.bindsTo,
+    });
+    expect(r).toEqual({ ok: true, value: undefined });
+    const hit = server.hits.at(-1);
+    expect(hit).toMatchObject({ method: "POST", route: "runActions" });
+    expect(hit?.body).toEqual({
+      kind: "decide",
+      approvalId: a.approvalId,
+      decision: "approve",
+      bindsTo: a.bindsTo,
+    });
+    expect(hit?.headers["idempotency-key"]).toBe("key-1");
+    expect(agent.detail("r_a05", AVERY)?.run.status).toBe("approved");
+  });
+
+  it("sends the comment and the plan's line comments when asking for changes", async () => {
+    const { c, server } = agentClient();
+    const a = await approvalOf(c, "r_a02");
+    const comments = [
+      { line: 14, quote: "5. After the last attempt", text: "Name the columns." },
+      { text: "   " },
+    ];
+    const r = await c.decide({
+      runId: "r_a02",
+      decision: "request_changes",
+      artifactHash: a.bindsTo[0]?.hash ?? "",
+      approvalId: a.approvalId,
+      bindsTo: a.bindsTo,
+      reason: "  Nearly there.  ",
+      comments,
+    });
+    expect(r.ok).toBe(true);
+    expect(server.hits.at(-1)?.body).toEqual({
+      kind: "decide",
+      approvalId: a.approvalId,
+      decision: "request_changes",
+      bindsTo: a.bindsTo,
+      comment: "Nearly there.",
+      comments: [comments[0]],
+    });
+  });
+
+  it("never sends a decision without the approval and bindings that were shown", async () => {
+    const { c, server } = agentClient();
+    const before = server.hits.length;
+    const r = await c.decide({ runId: "r_a05", decision: "approve", artifactHash: "sha256:x" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toMatch(/Reload the run/);
+    expect(server.hits.length).toBe(before);
+  });
+
+  it("surfaces every refusal as its code and a readable message", async () => {
+    const { c, agent } = agentClient();
+    const a = await approvalOf(c, "r_a02");
+    const first = (await c.getRun("r_a02"))?.approvalViews?.[0];
+    const base = { runId: "r_a02", artifactHash: "", approvalId: a.approvalId, bindsTo: a.bindsTo };
+    // The plan changed since it was loaded: the bindings sent are the old version's
+    expect(await c.decide({ ...base, decision: "approve", bindsTo: first?.bindsTo ?? [] })).toEqual(
+      { ok: false, code: "stale_binding", error: REFUSAL_TEXT.stale_binding },
+    );
+    expect(await c.decide({ ...base, decision: "reject", reason: "no" })).toEqual({
+      ok: false,
+      code: "reason_required",
+      error: REFUSAL_TEXT.reason_required,
+    });
+    expect(await c.decide({ ...base, decision: "approve" })).toEqual({
+      ok: true,
+      value: undefined,
+    });
+    expect(await c.decide({ ...base, decision: "approve" })).toEqual({
+      ok: false,
+      code: "already_decided",
+      error: REFUSAL_TEXT.already_decided,
+    });
+    expect(agent.detail("r_a02", AVERY)?.run.status).toBe("running");
+
+    for (const [who, code] of [
+      ["u_marco", "separation_of_duties"],
+      ["u_jun", "not_eligible"],
+    ] as const) {
+      const other = agentClient(agentState({ kind: "user", id: who }));
+      const view = await approvalOf(other.c, "r_a05");
+      const r = await other.c.decide({
+        runId: "r_a05",
+        decision: "approve",
+        artifactHash: "",
+        approvalId: view.approvalId,
+        bindsTo: view.bindsTo,
+      });
+      expect(r).toEqual({ ok: false, code, error: REFUSAL_TEXT[code] });
+    }
+    const r = await c.act("r_a08", { kind: "retry" });
+    expect(r).toMatchObject({ ok: false, code: "not_applicable" });
+    if (!r.ok)
+      expect(r.error).toBe(
+        `${REFUSAL_TEXT.not_applicable} (Only a blocked run can be tried again)`,
+      );
+  });
+
+  it("retries a dropped request once with the same key, so the decision lands once", async () => {
+    const { c, server, agent } = agentClient(agentState(), { dropActions: 1 });
+    const a = await approvalOf(c, "r_a05");
+    const r = await c.decide({
+      runId: "r_a05",
+      decision: "approve",
+      artifactHash: "",
+      approvalId: a.approvalId,
+      bindsTo: a.bindsTo,
+    });
+    // The first request reached the server and the answer was lost; the retry gets the same answer
+    expect(r).toEqual({ ok: true, value: undefined });
+    const posts = server.hits.filter((h) => h.route === "runActions");
+    expect(posts.map((h) => h.headers["idempotency-key"])).toEqual(["key-1", "key-1"]);
+    expect(agent.detail("r_a05", AVERY)?.approvals?.at(-1)?.decisions.length).toBe(1);
+  });
+
+  it("gives up after the one retry when the connection stays down", async () => {
+    const { c, server } = agentClient(agentState(), { dropActions: 2 });
+    const r = await c.act("r_a07", { kind: "retry" });
+    expect(r).toEqual({ ok: false, error: "Failed to fetch" });
+    expect(server.hits.filter((h) => h.route === "runActions").length).toBe(2);
+  });
+});
+
+describe("agent runs: every action kind", () => {
+  const cases: { run: string; action: RunAction; body: unknown }[] = [
+    {
+      run: "r_a06",
+      action: { kind: "answer", questionId: "q_a06_1", text: "No, only active ones" },
+      body: { kind: "answer", questionId: "q_a06_1", text: "No, only active ones" },
+    },
+    {
+      run: "r_a07",
+      action: { kind: "guide", text: "Do src/billing only." },
+      body: { kind: "guide", message: "Do src/billing only." },
+    },
+    { run: "r_a07", action: { kind: "retry" }, body: { kind: "retry" } },
+    {
+      run: "r_a03",
+      action: { kind: "cancel", reason: "Not needed any more" },
+      body: { kind: "cancel", reason: "Not needed any more" },
+    },
+    { run: "r_a03", action: { kind: "cancel" }, body: { kind: "cancel" } },
+    {
+      run: "r_a05",
+      action: { kind: "rerun_gate", gate: "tests" },
+      body: { kind: "rerun_gate", gate: "tests" },
+    },
+    {
+      run: "r_a08",
+      action: { kind: "revert", reason: "It broke the install docs." },
+      body: { kind: "revert", reason: "It broke the install docs." },
+    },
+  ];
+
+  it("posts each as the contract's RunActionRequest, each with its own key", async () => {
+    for (const k of cases) {
+      const { c, server } = agentClient();
+      expect(await c.act(k.run, k.action)).toEqual({ ok: true, value: undefined });
+      expect(server.hits.at(-1)).toMatchObject({
+        method: "POST",
+        route: "runActions",
+        body: k.body,
+      });
+    }
+    const { c, server } = agentClient();
+    await c.act("r_a07", { kind: "guide", text: "Do src/billing only." });
+    await c.act("r_a03", { kind: "cancel" });
+    expect(server.hits.map((h) => h.headers["idempotency-key"])).toEqual(["key-1", "key-2"]);
+  });
+
+  it("waives and settles a gate on the version the person saw", async () => {
+    const { c, server, agent } = agentClient();
+    const card = agent.peek("r_a05")?.evidence[0];
+    const soft = card?.gates.find((g) => g.name === "fail_to_pass");
+    const judge = card?.gates.find((g) => g.name === "ai_review");
+    if (!soft || !judge) throw new Error("no gates");
+    soft.result = "fail";
+    judge.result = "inconclusive";
+    const artifactHash = soft.artifactHash;
+    const reason = "The file is new, so nothing fails on base.";
+    expect(
+      await c.act("r_a05", { kind: "waive", gate: "fail_to_pass", reason, artifactHash }),
+    ).toEqual({
+      ok: true,
+      value: undefined,
+    });
+    expect(server.hits.at(-1)?.body).toEqual({
+      kind: "waive_gate",
+      gate: "fail_to_pass",
+      artifactHash,
+      reason,
+    });
+    const settle = {
+      kind: "resolve_gate",
+      gate: "ai_review",
+      artifactHash,
+      pass: true,
+      reason,
+    } as const;
+    expect((await c.act("r_a05", settle)).ok).toBe(true);
+    expect(server.hits.at(-1)?.body).toEqual(settle);
+    const run = await c.getRun("r_a05");
+    expect(run?.evidence.find((e) => e.gate === "fail_to_pass")?.result).toBe("waived");
+    // A waiver on a version that is no longer current is refused
+    const stale = await c.act("r_a05", {
+      kind: "waive",
+      gate: "tests",
+      reason,
+      artifactHash: `sha256:${"1".repeat(64)}`,
+    });
+    expect(stale).toMatchObject({ ok: false, code: "stale_binding" });
+  });
+
+  it("sends nothing when what the person saw isn't known", async () => {
+    const { c, server } = agentClient();
+    expect((await c.act("r_a06", { kind: "answer", text: "No" })).ok).toBe(false);
+    expect(
+      (await c.act("r_a05", { kind: "waive", gate: "tests", reason: "long enough reason" })).ok,
+    ).toBe(false);
+    expect(server.hits.length).toBe(0);
+  });
+
+  it("says so when the server has no such action (demo-only actions, or a 501)", async () => {
+    const { c, server } = agentClient();
+    expect(await c.act("r_a03", { kind: "pause" })).toEqual({
+      ok: false,
+      error: 'The factory server has no "pause" action yet',
+    });
+    expect(server.hits.length).toBe(0);
+    // A verify-only run on the same server: its handler knows only rerun_gate
+    expect(await c.act(VERIFY_ID, { kind: "retry" })).toEqual({ ok: false, error: NOT_AVAILABLE });
+    expect(server.hits.at(-1)?.route).toBe("runActions");
+  });
+});
+
+describe("blobs", () => {
+  it("fetches a plan by hash, with its media type, once", async () => {
+    const { c, server } = agentClient();
+    const r = await c.getBlob(BLOB_HASH.planWebhookV2);
+    expect(r).toEqual({
+      ok: true,
+      value: {
+        hash: BLOB_HASH.planWebhookV2,
+        mediaType: "text/markdown",
+        text: BLOB_TEXT.planWebhookV2.text,
+      },
+    });
+    expect(server.hits.at(-1)?.path).toBe(
+      `/api/v0/blobs/${encodeURIComponent(BLOB_HASH.planWebhookV2)}`,
+    );
+    await c.getBlob(BLOB_HASH.planWebhookV2);
+    expect(server.hits.length).toBe(1);
+    const triage = await c.getBlob(BLOB_HASH.triageBugfix);
+    expect(triage.ok && JSON.parse(triage.value.text).class).toBe("bugfix");
+    const transcript = await c.getBlob(BLOB_HASH.transcriptImplement);
+    expect(transcript.ok && transcript.value.mediaType).toBe("application/x-ndjson");
+  });
+
+  it("says a blob isn't stored (404), and never asks a verify-only server", async () => {
+    const { c } = agentClient();
+    const r = await c.getBlob(`sha256:${"0".repeat(64)}`);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toMatch(/isn't stored/);
+    const v0 = client();
+    expect(await v0.c.getBlob(BLOB_HASH.planWebhookV2)).toEqual({
+      ok: false,
+      error: NOT_AVAILABLE,
+    });
+    expect(v0.server.hits.length).toBe(0);
+  });
+});
+
+describe("work items, the estimate and workflows", () => {
+  it("lists work items with their runs", async () => {
+    const { c } = agentClient();
+    const rows = await c.listWorkItems();
+    expect(rows.length).toBe(9);
+    expect(rows[0]).toMatchObject({ workItem: { id: "w_a01" }, runIds: ["r_a01"] });
+  });
+
+  it("asks for the estimate before anything starts, then creates the work item", async () => {
+    const { c, server, agent } = agentClient();
+    const request = { title: "Add SSO login", body: "With Okta.", repo: "acme/web" };
+    const estimate = await c.estimate(request);
+    expect(estimate.ok && estimate.value.basis).toMatchObject({
+      kind: "history",
+      class: "feature",
+    });
+    expect(server.hits.at(-1)).toMatchObject({ method: "POST", route: "estimate", body: request });
+    expect(agent.workItems().length).toBe(9);
+    const made = await c.createWorkItem(request);
+    expect(made).toEqual({
+      ok: true,
+      value: { workItemId: "w_n01", runId: "r_n01", duplicate: false },
+    });
+    expect(server.hits.at(-1)).toMatchObject({ method: "POST", route: "workItems", body: request });
+    expect(await c.createWorkItem(request)).toMatchObject({
+      value: { runId: "r_n01", duplicate: true },
+    });
+    expect((await c.getRun("r_n01"))?.state).toBe("queued");
+  });
+
+  it("reports the server's error for a request it rejects", async () => {
+    const { c } = agentClient();
+    expect(await c.createWorkItem({ title: " " })).toEqual({
+      ok: false,
+      error: "a work item needs a title",
+    });
+  });
+
+  it("reads the effective workflows", async () => {
+    const { c } = agentClient();
+    const flows = await c.listWorkflows();
+    expect(flows.map((w) => w.name)).toEqual(["dev.issue-to-pr", "verify.pull_request"]);
+  });
+
+  it("a verify-only client has none of these, and asks for none", async () => {
+    const { c, server } = client();
+    expect(await c.listWorkItems()).toEqual([]);
+    expect(await c.listWorkflows()).toEqual([]);
+    expect(await c.estimate({ title: "x" })).toEqual({ ok: false, error: NOT_AVAILABLE });
+    expect(await c.createWorkItem({ title: "x" })).toEqual({ ok: false, error: NOT_AVAILABLE });
+    expect(server.hits.length).toBe(0);
   });
 });
 

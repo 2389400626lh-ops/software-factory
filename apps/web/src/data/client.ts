@@ -6,14 +6,29 @@
  * Screens only ever talk to this interface, and ask `capabilities` before offering a control the
  * current client can't carry out.
  */
-import type { LedgerEntry } from "@agentrail/contracts";
+import type {
+  ActionRefusal,
+  Binding,
+  CostEstimate,
+  LedgerEntry,
+  PlanComment,
+  WorkflowsResponse,
+  WorkItem,
+  WorkItemCreateRequest,
+} from "@agentrail/contracts";
 import type { ApprovalBlocker, Channel } from "../model/approval.ts";
 import type { RunEvent } from "../model/events.ts";
 import type { Decision, InboxItem, Principal, RunDetail, RunSummary } from "../model/types.ts";
 
 export type Result<T = undefined> =
   | { ok: true; value: T }
-  | { ok: false; error: string; blockers?: ApprovalBlocker[] };
+  | {
+      ok: false;
+      error: string;
+      blockers?: ApprovalBlocker[];
+      /** Why the server refused the action (HTTP 409), when it said */
+      code?: ActionRefusal;
+    };
 
 export type Unsubscribe = () => void;
 
@@ -24,26 +39,38 @@ export type DecideInput = {
   artifactHash: string;
   reason?: string;
   channel?: Channel;
+  /**
+   * The approval being decided and the exact bindings the person was shown (agent runs). The
+   * server refuses the decision with `stale_binding` when they are no longer current.
+   */
+  approvalId?: string;
+  bindsTo?: Binding[];
+  /** Plan review: comments anchored to lines of the plan */
+  comments?: PlanComment[];
 };
 
 /** Actions on blocked runs and questions (§5.5 "Retries used up"). */
 export type RunAction =
-  | { kind: "answer"; text: string }
+  | { kind: "answer"; text: string; questionId?: string }
   | { kind: "guide"; text: string }
   | { kind: "take_over" }
   | { kind: "rerun_gate"; gate?: string }
   | { kind: "reroute"; pool: string }
   | { kind: "connect"; connection: string }
-  | { kind: "waive"; gate: string; reason: string }
+  | { kind: "waive"; gate: string; reason: string; artifactHash?: string }
+  /** Settle an inconclusive gate on the version the person saw */
+  | { kind: "resolve_gate"; gate: string; artifactHash: string; pass: boolean; reason: string }
+  /** Open a revert pull request for the merged change */
+  | { kind: "revert"; reason: string }
   | { kind: "pause" }
   | { kind: "resume" }
-  | { kind: "cancel" }
+  | { kind: "cancel"; reason?: string }
   | { kind: "retry" };
 
 /** Where the data comes from: the demo fixtures or a running `factory up`. */
 export type DataSource = "fixtures" | "api";
 
-/** What this client can do. API v0 is read-mostly; v1 (Milestone 1b) adds decisions. */
+/** What this client can do. A verify-only server reads and re-runs gates; an agent-run server (Milestone 1b) also takes decisions. */
 export type Capabilities = {
   /** Approve, request changes, reject */
   decide: boolean;
@@ -54,8 +81,14 @@ export type Capabilities = {
   people: boolean;
   /** The run ledger, for Insights (API v0: GET ledger) */
   ledger: boolean;
-  /** Screens that have no read model yet: work items, workflows, review queue, runners, connections */
+  /** Screens that have no read model yet: review queue, runners, connections */
   catalog: boolean;
+  /** Work items, the New work item form and its cost estimate (Milestone 1b) */
+  workItems: boolean;
+  /** The read-only Workflows view (Milestone 1b) */
+  workflows: boolean;
+  /** Stored blobs by hash: plans, triage results, transcripts (Milestone 1b) */
+  blobs: boolean;
 };
 
 export const ALL_ACTIONS: ReadonlySet<RunAction["kind"]> = new Set<RunAction["kind"]>([
@@ -70,6 +103,8 @@ export const ALL_ACTIONS: ReadonlySet<RunAction["kind"]> = new Set<RunAction["ki
   "resume",
   "cancel",
   "retry",
+  "resolve_gate",
+  "revert",
 ]);
 
 export const FULL_CAPABILITIES: Capabilities = {
@@ -79,13 +114,25 @@ export const FULL_CAPABILITIES: Capabilities = {
   people: true,
   ledger: true,
   catalog: true,
+  workItems: true,
+  workflows: true,
+  blobs: true,
 };
 
 /** The live stream's health, for the "live · synced" footer and the shell. */
 export type ConnectionState = "connecting" | "live" | "reconnecting" | "offline";
 
-/** The error text of every method API v0 doesn't have. */
-export const NOT_AVAILABLE = "Not available yet: API v0 is verify-only (decisions arrive in v1)";
+/** The error text of everything a verify-only server can't do. */
+export const NOT_AVAILABLE =
+  "Not available here: this factory server only verifies pull requests (it runs no agents)";
+
+/** A work item with the runs it started, newest first (GET work-items). */
+export type WorkItemRow = { workItem: WorkItem; runIds: string[] };
+
+export type WorkItemCreated = { workItemId: string; runId: string; duplicate: boolean };
+
+/** A stored blob as text: a plan (Markdown), a triage result (JSON), a transcript (JSON lines). */
+export type BlobText = { hash: string; mediaType: string; text: string };
 
 export interface FactoryClient {
   readonly source: DataSource;
@@ -114,4 +161,14 @@ export interface FactoryClient {
     items: { runId: string; artifactHash: string }[],
   ): Promise<Result<{ approved: string[] }>>;
   act(runId: string, action: RunAction): Promise<Result>;
+  /** Work items, newest first, with the runs each one started */
+  listWorkItems(): Promise<WorkItemRow[]>;
+  /** The New work item form: starts a run (or names the one an identical open item already has) */
+  createWorkItem(request: WorkItemCreateRequest): Promise<Result<WorkItemCreated>>;
+  /** What a work item is expected to cost, before it starts */
+  estimate(request: WorkItemCreateRequest): Promise<Result<CostEstimate>>;
+  /** The effective workflows, read-only */
+  listWorkflows(): Promise<WorkflowsResponse>;
+  /** One stored blob by `sha256:<hex>`; only blobs a run's events reference are served */
+  getBlob(hash: string): Promise<Result<BlobText>>;
 }
