@@ -78,7 +78,10 @@ export function createScheduler(options: SchedulerOptions) {
   const heartbeatMs = options.heartbeatMs ?? Math.max(1000, Math.floor(ttl / 3));
   const maxConcurrent = options.maxConcurrent ?? 2;
   const agents = new Map<string, Running>();
-  const passes = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  const passes = new Map<
+    string,
+    { controller: AbortController; done: Promise<void>; runId: string }
+  >();
   const opening = new Set<string>();
   const rerun = new Map<string, string[]>();
   let stopping = false;
@@ -367,6 +370,7 @@ export function createScheduler(options: SchedulerOptions) {
     const stream = runStream(v.runId);
     const built = await buildRequest(v, cur, controller.signal);
     let outcome: AgentStageOutcome;
+    let lost = false;
     if (!built.ok) {
       outcome = { kind: "failed", error: built.error, retryable: true, usage: { costUsd: 0 } };
     } else {
@@ -376,6 +380,7 @@ export function createScheduler(options: SchedulerOptions) {
           heartbeatMs,
           async heartbeat() {
             const renewed = await core.leases.renew(fence, ttl);
+            if (!renewed.ok) lost = true;
             return renewed.ok;
           },
         });
@@ -399,6 +404,8 @@ export function createScheduler(options: SchedulerOptions) {
       await core.leases.release(fence);
       return;
     }
+    // Another worker owns the attempt now; whatever this one did is not the run's.
+    if (lost) return;
     const { body, change } = await toBody(outcome);
     const reported = await engine.handle(
       {
@@ -466,7 +473,7 @@ export function createScheduler(options: SchedulerOptions) {
         passes.delete(passId);
         kick();
       });
-    passes.set(passId, { controller, done });
+    passes.set(passId, { controller, done, runId: v.runId });
     return true;
   }
 
@@ -529,11 +536,16 @@ export function createScheduler(options: SchedulerOptions) {
         if (await openApproval(v, cur.stage)) did = true;
       }
     }
-    // Aborted work on runs that ended.
+    // Work on runs that ended, and gate passes the run has moved past, stops.
     for (const running of agents.values()) {
       if (active.includes(running.runId) || running.controller.signal.aborted) continue;
       const v = await engine.view(running.runId);
       if (v && v.current.kind !== "agent") running.controller.abort();
+    }
+    for (const [passId, pass] of passes) {
+      if (pass.controller.signal.aborted) continue;
+      const v = await engine.view(pass.runId);
+      if (!v || v.current.kind !== "gates" || v.current.passId !== passId) pass.controller.abort();
     }
     return did;
   }
@@ -553,10 +565,13 @@ export function createScheduler(options: SchedulerOptions) {
     /** Ticks until nothing is left to do and no work is in flight (tests, simulate). */
     async drain(maxRounds = 10_000) {
       for (let i = 0; i < maxRounds; i++) {
+        // Work that finishes during a tick may leave work for the next one, so the drain ends
+        // only after a tick that did nothing, with nothing in flight before or after it.
+        const before = inFlight().length;
         const did = await tick();
         const pending = inFlight();
-        if (!did && pending.length === 0) return;
-        if (!did) await Promise.race(pending);
+        if (!did && before === 0 && pending.length === 0) return;
+        if (!did && pending.length > 0) await Promise.race(pending);
       }
       throw new Error("scheduler did not settle");
     },

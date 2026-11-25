@@ -461,6 +461,36 @@ describe("leases and crashes", () => {
     expect((await t.checkLog()).matches).toBe(true);
   });
 
+  it("stops an attempt whose lease another worker took over", async () => {
+    const t = await setup({ agents: { implement: ["hang"] }, leaseTtlMs: 1000 });
+    const runId = await t.submit();
+    for (let i = 0; i < 200; i++) {
+      const v = await t.view(runId);
+      if (
+        v.current.kind === "agent" &&
+        v.current.stage.id === "implement" &&
+        v.current.phase === "leased"
+      )
+        break;
+      await t.scheduler.tick();
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    // The clock jumps past the lease (a suspended laptop); another worker claims the stream.
+    t.clock.now += 5000;
+    const stolen = await t.engine.core.leases.claim(`run:${runId}`, "worker-x", 60_000);
+    expect(stolen.ok).toBe(true);
+    // The hanging attempt's next heartbeat fails, so it stops; its report is fenced off.
+    for (let i = 0; i < 200 && t.scheduler.inFlight() > 0; i++)
+      await new Promise((r) => setTimeout(r, 2));
+    expect(t.scheduler.inFlight()).toBe(0);
+    const v = await t.view(runId);
+    expect(v.current).toMatchObject({
+      kind: "agent",
+      phase: "leased",
+      stage: { id: "implement", attempt: 1 },
+    });
+  });
+
   it("refuses an outcome outside the worker path, and other commands from a worker", async () => {
     const t = await setup({ agents: { triage: ["hang"] } });
     const runId = await t.submit();
