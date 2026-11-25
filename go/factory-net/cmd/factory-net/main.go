@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/agentrail-co/software-factory/go/factory-net/internal/api"
+	"github.com/agentrail-co/software-factory/go/factory-net/internal/gateway"
 	"github.com/agentrail-co/software-factory/go/factory-net/internal/gitproxy"
 	"github.com/agentrail-co/software-factory/go/factory-net/internal/node"
 )
@@ -29,6 +30,7 @@ const usage = `factory-net: the software factory's network sidecar
 Usage:
   factory-net node [flags]   join a tailnet and serve the local API
   factory-net git-proxy [flags]   serve Git and its local control API without a tailnet
+  factory-net gateway            serve sandbox egress using configuration on stdin
   factory-net version        print versions
 
 Run "factory-net node -h" for node flags.
@@ -42,6 +44,11 @@ func main() {
 	switch os.Args[1] {
 	case "node":
 		os.Exit(runNode(os.Args[2:]))
+	case "gateway":
+		if err := gateway.Run(os.Args[2:], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "git-proxy":
 		os.Exit(runGit(os.Args[2:]))
 	case "version", "--version", "-v":

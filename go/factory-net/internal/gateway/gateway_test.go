@@ -1,0 +1,112 @@
+package gateway
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestForwarding(t *testing.T) {
+	const authority = "host.docker.internal:1234"
+	const token = "test-token-gateway"
+	for _, key := range []string{"X-Api-Key", "Authorization", ""} {
+		r := route{Host: authority}
+		if key != "" {
+			r.Token = token
+		}
+		received := false
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			received = true
+			data, err := io.ReadAll(req.Body)
+			if err != nil || string(data) != "request" || req.URL.RequestURI() != "/api?x=1" {
+				t.Error("request body or URL changed")
+			}
+			wantKey, wantBearer := "", ""
+			if key == "X-Api-Key" {
+				wantKey = token
+			}
+			if key == "Authorization" {
+				wantBearer = "Bearer " + token
+			}
+			if req.Header.Get("X-Api-Key") != wantKey || req.Header.Get("Authorization") != wantBearer {
+				t.Error("unexpected credential at upstream")
+			}
+			w.WriteHeader(http.StatusCreated)
+			io.WriteString(w, "response")
+		}))
+		t.Cleanup(up.Close)
+		req := httptest.NewRequest("POST", "/api?x=1", strings.NewReader("request"))
+		req.Host = authority
+		if key == "X-Api-Key" {
+			req.Header.Set(key, placeholder)
+		}
+		if key == "Authorization" {
+			req.Header.Set(key, "Bearer "+placeholder)
+		}
+		w := httptest.NewRecorder()
+		handler(r, up.Listener.Addr().String(), up.Client().Transport).ServeHTTP(w, req)
+		if !received || w.Code != 201 || w.Body.String() != "response" {
+			t.Fatal("proxy did not forward response")
+		}
+	}
+}
+
+func TestRefusalBeforeForwarding(t *testing.T) {
+	const host = "host.docker.internal:1234"
+	for _, c := range []struct {
+		name, method, uri, authority string
+		headers                      http.Header
+		bound                        bool
+	}{
+		{"port", "GET", "/", "host.docker.internal:1235", nil, false},
+		{"destination", "GET", "/", "192.0.2.1:1234", nil, false},
+		{"absolute", "GET", "http://host.docker.internal:1234/path", host, nil, false},
+		{"authority form", "GET", "//192.0.2.1/path", host, nil, false},
+		{"tunnel", "CONNECT", host, host, nil, false},
+		{"trace", "TRACE", "/", host, nil, false},
+		{"upgrade", "GET", "/", host, http.Header{"Upgrade": {"websocket"}}, false},
+		{"missing", "GET", "/", host, nil, true},
+		{"key", "GET", "/", host, http.Header{"X-Api-Key": {"test-token-other"}}, true},
+		{"bearer", "GET", "/", host, http.Header{"Authorization": {"Bearer test-token-other"}}, true},
+		{"duplicate", "GET", "/", host, http.Header{"X-Api-Key": {placeholder, placeholder}}, true},
+		{"mixed", "GET", "/", host, http.Header{"X-Api-Key": {placeholder}, "Authorization": {"Basic test-token-other"}}, true},
+		{"unbound", "GET", "/", host, http.Header{"Authorization": {"Bearer test-token-other"}}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(c.method, c.uri, nil)
+			req.Host = c.authority
+			if c.headers != nil {
+				req.Header = c.headers
+			}
+			r := route{Host: host}
+			if c.bound {
+				r.Token = "test-token-gateway"
+			}
+			w := httptest.NewRecorder()
+			handler(r, "unused", unexpectedTransport{t}).ServeHTTP(w, req)
+			if w.Code != 403 {
+				t.Fatalf("got status %d", w.Code)
+			}
+		})
+	}
+}
+
+type unexpectedTransport struct{ t *testing.T }
+
+func (u unexpectedTransport) RoundTrip(_ *http.Request) (*http.Response, error) {
+	u.t.Fatal("refused request reached transport")
+	return nil, nil
+}
+
+func TestInvalidConfiguration(t *testing.T) {
+	for _, value := range []string{"host.docker.internal", "host.docker.internal:0", "host.docker.internal:65536", "192.0.2.1:80", "*.example:443", "127.0.0.1:080"} {
+		if _, err := (route{Host: value}).port(); err == nil {
+			t.Fatal("unsupported route accepted")
+		}
+	}
+	if _, err := (route{Host: "127.0.0.1:12", Token: "test-token\r\nX: value"}).port(); err == nil {
+		t.Fatal("invalid credential accepted")
+	}
+}
