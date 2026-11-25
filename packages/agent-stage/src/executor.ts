@@ -1071,11 +1071,11 @@ class Attempt {
 
   // ─── Outputs ────────────────────────────────────────────────────────────────────────────────
 
-  async readOutput(path: string): Promise<Uint8Array | undefined> {
+  async readOutput(path: string, maxBytes = MAX_OUTPUT_BYTES): Promise<Uint8Array | undefined> {
     const sandbox = this.sandbox;
     if (!sandbox) return undefined;
     try {
-      return await sandbox.files.read(`${REPO_DIR}/${path}`, MAX_OUTPUT_BYTES + 1);
+      return await sandbox.files.read(`${REPO_DIR}/${path}`, maxBytes + 1);
     } catch {
       return undefined;
     }
@@ -1160,12 +1160,12 @@ class Attempt {
         continue;
       }
       const file = output.file as string;
-      const bytes = await this.readOutput(file);
+      const maxBytes = output.maxBytes ?? MAX_OUTPUT_BYTES;
+      const bytes = await this.readOutput(file, maxBytes);
       if (!bytes) {
         problems.push(`\`${output.name}\`: \`${file}\` is missing.`);
         continue;
       }
-      const maxBytes = output.maxBytes ?? MAX_OUTPUT_BYTES;
       if (bytes.byteLength > maxBytes) {
         problems.push(`\`${output.name}\`: \`${file}\` is larger than ${maxBytes} bytes.`);
         continue;

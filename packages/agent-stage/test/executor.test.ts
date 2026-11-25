@@ -1121,6 +1121,33 @@ describe("failures", () => {
     expect(proxy.closed.has("gs_1")).toBe(true);
   });
 
+  test("asks for a smaller review response before storing it", async () => {
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: "claude/simple.jsonl",
+          run: "mkdir -p .factory-out && head -c 49153 /dev/zero > .factory-out/review-response.md",
+        },
+        {
+          prompt: "larger than 49152 bytes",
+          stdout: "claude/simple.jsonl",
+          run: "echo 'Covered the empty input.' > .factory-out/review-response.md",
+        },
+      ],
+    });
+    const req = triageRequest({
+      outputs: [{ name: "review_response", type: "text/review_response" }],
+    });
+    const submitted = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(req, hooks()),
+      "submitted",
+    );
+    expect(text(blobs, submitted.artifacts[0]?.hash ?? "")).toBe("Covered the empty input.\n");
+  });
+
   test("never puts the git session URL in events, transcripts or errors", async () => {
     const fake = await fakeHarness({
       dir,

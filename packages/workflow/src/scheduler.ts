@@ -38,10 +38,10 @@ import type {
 } from "./contract.ts";
 import {
   limitsOf,
-  needsReviewResponse,
   type OutcomeBody,
   pullNumberOf,
   resolveAgent,
+  reviewOutput,
   runBudget,
 } from "./decide.ts";
 import { type EffectJob, effectActor, isObserveJob, type ObserveJob, SYSTEM } from "./domain.ts";
@@ -51,8 +51,9 @@ import {
   type Current,
   currentChange,
   isIssueStatus,
+  isReviewResponse,
   type PassRecord,
-  REVIEW_RESPONSE,
+  REVIEW_RESPONSE_BYTES,
   type RunView,
   revertKeyOf,
   stageKey,
@@ -182,10 +183,12 @@ export function createScheduler(options: SchedulerOptions) {
     };
     let result: EffectResult;
     try {
-      if (fx.key.startsWith(`${v.runId}:review-response-`) && fx.effect === "github.comment") {
+      if (isReviewResponse(fx, v.runId)) {
         const hash = fx.params?.responseHash;
-        const body = typeof hash === "string" && (await text(hash));
-        if (!body) throw Error("The review response could not be read.");
+        const blob = typeof hash === "string" ? await engine.options.blobs.get(hash) : undefined;
+        if (!blob?.content.byteLength || blob.content.byteLength > REVIEW_RESPONSE_BYTES)
+          throw Error("The review response is missing or exceeds the size limit.");
+        const body = new TextDecoder("utf-8", { fatal: true }).decode(blob.content);
         request.params = { number: fx.params?.number, body };
       }
       result = await effector.apply(request, new AbortController().signal);
@@ -424,7 +427,8 @@ export function createScheduler(options: SchedulerOptions) {
       name,
       type: decls[name]?.type ?? "unknown/unknown",
     }));
-    if (needsReviewResponse(v, stage)) outputs.push(REVIEW_RESPONSE);
+    const response = reviewOutput(v, stage, config);
+    if (response && !stage.outputs.includes(response.name)) outputs.push(response);
     const pushRef =
       outputs.some((o) => o.type === "git/change") && r.permissions === "workspace_write"
         ? `refs/heads/factory/${v.runId}/${stage.id}`

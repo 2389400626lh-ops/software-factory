@@ -53,7 +53,9 @@ The prompt tells the agent where each output goes, relative to the checkout:
 | question for the requester | `.factory-out/question.json`: `{ "question": "…", "options": ["…"] }` (`question` required, non-empty, ≤ 2,000 characters; `options` optional, 2–6 non-empty strings of ≤ 200 characters each; no other fields) → `question` |
 | nothing to do | `.factory-out/no-op.md`, its reason → `no_op` |
 
-**Precedence when several files exist:** `.factory-out/question.json` wins over `.factory-out/no-op.md`, and any stage outputs written alongside a question are ignored (the next attempt redoes them with the requester's answer). `.factory-out/no-op.md` wins over stage outputs.
+For a pull request review, the agent writes a Markdown answer to each remark in `.factory-out/review-response.md` (48 KiB maximum). It can submit the existing head with an explanation when no code changes are needed. The workflow posts the response on the pull request after confirming the head.
+
+**Precedence when several files exist:** `.factory-out/question.json` wins over `.factory-out/no-op.md`, and any stage outputs written alongside a question are ignored (the next attempt redoes them with the requester's answer). `.factory-out/no-op.md` wins over stage outputs except when a review response is due.
 
 A question returns `question` with a stable `questionId` (derived from the run, stage attempt and question text), usage, the transcript, and a resume bundle (carrying the asked question so the next attempt quotes it alongside the requester's answer as untrusted input, never as factory instructions). For a `workspace_write` stage, the work so far is pushed to the push ref first, so the resumed attempt continues from it. An invalid `.factory-out/question.json` gets one follow-up turn to fix it; if it is still invalid, the attempt fails with `question_invalid` (`retryable: false`). The harness's MCP ask tool (`mcp__factory__ask`) route also remains supported for later.
 

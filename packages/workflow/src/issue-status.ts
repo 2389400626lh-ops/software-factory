@@ -1,12 +1,10 @@
 import type { FactoryEvent } from "@agentrail/contracts";
-import type { RunView } from "./state.ts";
+import { latestPull, type RunView } from "./state.ts";
 
 /** Public destinations come from the recorded pull request, never the local factory server. */
 function pullLink(view: RunView): string | undefined {
-  const pull = Object.values(view.effects).findLast(
-    (fx) => fx.effect === "github.open_pull_request" && fx.status === "succeeded",
-  )?.result;
-  if (!pull || typeof pull.number !== "number" || typeof pull.url !== "string") return undefined;
+  const pull = latestPull(view);
+  if (!pull?.url) return undefined;
   const url = URL.parse(pull.url);
   if (
     !url ||

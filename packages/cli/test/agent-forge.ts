@@ -104,6 +104,7 @@ export async function agentForge(options: {
   const requests: Request[] = [];
   let clock = Date.UTC(2026, 10, 25, 12);
   let ids = 100;
+  let rejectEdit = false;
 
   const refSha = (ref: string): string | undefined => {
     try {
@@ -260,6 +261,10 @@ export async function agentForge(options: {
     }
     const editComment = /^\/issues\/comments\/(\d+)$/.exec(rest);
     if (editComment && method === "PATCH") {
+      if (rejectEdit) {
+        rejectEdit = false;
+        return json({ message: "Fixture refused the edit" }, 422);
+      }
       const comment = [...comments.values()].flat().find((c) => c.id === Number(editComment[1]));
       if (!comment) return missing();
       comment.body = body.body;
@@ -377,6 +382,9 @@ export async function agentForge(options: {
     requests,
     refSha,
     headOf,
+    rejectNextCommentEdit() {
+      rejectEdit = true;
+    },
     grant(login: string, role: "read" | "write" | "admin") {
       roles.set(login, role);
     },

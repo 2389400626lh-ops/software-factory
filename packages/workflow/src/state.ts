@@ -52,9 +52,13 @@ export const TRANSCRIPT_TYPE = "harness/transcript";
 export type LineComment = { text: string; line?: number; quote?: string };
 
 /** What an agent is shown for a decision: the comment, then each line comment. */
-export function feedbackText(comment: string | undefined, comments: readonly LineComment[] = []) {
+export function feedbackText(
+  comment: string | undefined,
+  comments: readonly LineComment[] = [],
+  channel?: ApprovalDecidedPayload["channel"],
+) {
   const lines = comments.map((c) => {
-    if (c.quote?.startsWith("File: "))
+    if (channel === "github_review" && c.quote?.startsWith("File: "))
       return `${c.quote.slice(6)}${c.line === undefined ? "" : `:${c.line}`} — ${c.text}`;
     const at = c.line === undefined ? "" : `Line ${c.line}`;
     const quote = c.quote === undefined ? "" : ` ("${c.quote}")`;
@@ -144,6 +148,14 @@ export type EffectRecord = {
   error?: { code: string; message: string };
   retryable?: boolean;
 };
+
+export function isReviewResponse(fx: EffectRecord, runId: string) {
+  return (
+    fx.kind === "outbox" &&
+    fx.effect === "github.comment" &&
+    fx.key === `${runId}:review-response-${fx.stage.id}:${fx.stage.attempt}:github.comment`
+  );
+}
 
 export function isIssueStatus(fx: EffectRecord, runId: string) {
   return (
@@ -527,7 +539,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
             ...(approval.guidance ?? []),
             ...approval.decisions
               .filter((d) => d.decision === "request_changes")
-              .map((d) => feedbackText(d.comment, d.comments)),
+              .map((d) => feedbackText(d.comment, d.comments, d.channel)),
           ].join("\n");
           if (remarks) {
             const feedback = { cause: p.cause, text: remarks };
@@ -684,7 +696,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           at: e.occurredAt,
         });
       if (p.comment !== undefined || (p.comments?.length ?? 0) > 0)
-        s.lastComment = feedbackText(p.comment, p.comments);
+        s.lastComment = feedbackText(p.comment, p.comments, p.channel);
       if (a && p.decision === "request_changes") a.status = "changes_requested";
       if (a && p.decision === "reject") a.status = "rejected";
       break;
@@ -860,6 +872,21 @@ export function foldRun(view: RunView | null, envelope: EventEnvelope): RunView 
 
 export function isTerminal(view: RunView | null): boolean {
   return view !== null && TERMINAL.has(view.status);
+}
+
+/** The most recently opened pull request. A closed PR may have been replaced on a later attempt. */
+export function latestPull(view: RunView): { number: number; url?: string } | undefined {
+  const result = Object.values(view.effects).findLast(
+    (fx) =>
+      fx.effect === "github.open_pull_request" &&
+      fx.status === "succeeded" &&
+      typeof fx.result?.number === "number",
+  )?.result;
+  if (typeof result?.number === "number")
+    return {
+      number: result.number,
+      ...(typeof result.url === "string" ? { url: result.url } : {}),
+    };
 }
 
 /** The current change artifact (the newest `git/change`), if any. */

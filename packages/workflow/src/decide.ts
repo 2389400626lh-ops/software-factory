@@ -84,7 +84,9 @@ import {
   feedbackText,
   foldRun,
   isIssueStatus,
+  isReviewResponse,
   type LineComment,
+  latestPull,
   type PassRecord,
   REVIEW_RESPONSE,
   REVIEW_RESPONSE_BYTES,
@@ -865,8 +867,22 @@ function pushRefFor(runId: string, stageId: string) {
   return `refs/heads/factory/${runId}/${stageId}`;
 }
 
-export function needsReviewResponse(view: RunView, stage: AgentStage): boolean {
-  return !!view.reviewFeedback?.[stage.id] && pullNumberOf(view) !== undefined;
+export function reviewOutput(view: RunView, stage: AgentStage, config: CompiledWorkflow) {
+  const cur = view.current;
+  // A ready attempt persisted by an older coordinator carries the decision on the attempt.
+  const legacy =
+    cur.kind === "agent" &&
+    cur.stage.id === stage.id &&
+    cur.feedback?.cause === "changes_requested" &&
+    currentChange(view)?.stage.id === stage.id;
+  if ((!view.reviewFeedback?.[stage.id] && !legacy) || pullNumberOf(view) === undefined)
+    return undefined;
+  const declared = config.definition.spec.artifacts ?? {};
+  const existing = stage.outputs.find((name) => declared[name]?.type === REVIEW_RESPONSE.type);
+  if (existing) return { ...REVIEW_RESPONSE, name: existing };
+  let name: string = REVIEW_RESPONSE.name;
+  for (let i = 2; Object.hasOwn(declared, name); i++) name = `${REVIEW_RESPONSE.name}_${i}`;
+  return { ...REVIEW_RESPONSE, name };
 }
 
 /** Checks a submission against the stage's declared outputs. Returns why it is invalid, if it is. */
@@ -874,18 +890,19 @@ function invalidOutputs(
   m: M,
   stage: AgentStage,
   artifacts: ProducedArtifact[],
+  response: ReturnType<typeof reviewOutput>,
 ): string | undefined {
   const decls = m.config.definition.spec.artifacts ?? {};
-  const responseRequired = needsReviewResponse(m.s, stage);
   const names = artifacts.map((a) => a.name);
-  if (responseRequired && !names.includes(REVIEW_RESPONSE.name))
-    return "the review needs a written response";
+  if (response && !names.includes(response.name)) return "the review needs a written response";
   for (const out of stage.outputs) if (!names.includes(out)) return `the stage must submit ${out}`;
   for (const a of artifacts) {
-    if (responseRequired && a.name === REVIEW_RESPONSE.name) {
+    if (a.name === response?.name) {
       if (
         a.type !== REVIEW_RESPONSE.type ||
-        !a.sizeBytes ||
+        !Number.isSafeInteger(a.sizeBytes) ||
+        a.sizeBytes === undefined ||
+        a.sizeBytes <= 0 ||
         a.sizeBytes > REVIEW_RESPONSE_BYTES ||
         names.filter((n) => n === a.name).length !== 1
       )
@@ -1042,7 +1059,8 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
   const resume = "resume" in o ? o.resume : undefined;
   switch (o.kind) {
     case "submitted": {
-      const invalid = invalidOutputs(m, stage, o.artifacts);
+      const expected = reviewOutput(m.s, stage, m.config);
+      const invalid = invalidOutputs(m, stage, o.artifacts, expected);
       if (invalid)
         return failStage(
           m,
@@ -1062,7 +1080,7 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
       });
       stageCompleted(m, cmd.stage, "succeeded", o.usage, undefined, resume);
       const response = o.artifacts.find(
-        (a) => a.name === REVIEW_RESPONSE.name && a.type === REVIEW_RESPONSE.type,
+        (a) => a.name === expected?.name && a.type === REVIEW_RESPONSE.type,
       );
       const pull = pullNumberOf(m.s);
       if (response && pull !== undefined && o.artifacts.some((a) => a.type === "git/change"))
@@ -1531,12 +1549,7 @@ function requestRevert(m: M, reason: string) {
 
 /** The pull request the run opened, from its effects. */
 export function pullNumberOf(view: RunView): number | undefined {
-  for (const fx of Object.values(view.effects)) {
-    if (fx.effect !== "github.open_pull_request" || fx.status !== "succeeded") continue;
-    const n = fx.result?.number;
-    if (typeof n === "number") return n;
-  }
-  return undefined;
+  return latestPull(view)?.number;
 }
 
 function onObserved(m: M, cmd: Extract<RunCommand, { type: "observed" }>) {
@@ -1978,7 +1991,7 @@ function decideApproval(
   const comment = action.comment?.trim() ?? "";
   const comments = lineComments(action.comments);
   // What the policy and the agent read: the comment, then each line comment.
-  const said = feedbackText(comment, comments);
+  const said = feedbackText(comment, comments, via);
   if ((action.decision === "request_changes" || action.decision === "reject") && said === "")
     refuse("reason_required", "Requesting changes or rejecting needs a comment.");
   if (action.decision === "reject" && said.length < MIN_REASON)
@@ -2105,7 +2118,10 @@ function effectResult(m: M, cmd: Extract<RunCommand, { type: "effect_result" }>)
       : r.error;
   const retryable = r?.retryable;
   const policy = m.deps.effectRetries ?? { max: 3, backoffMs: 30_000 };
-  const again = retryable && fx.tries < policy.max && (current || fx.stage.id === "revert");
+  const again =
+    retryable &&
+    fx.tries < policy.max &&
+    (current || fx.stage.id === "revert" || isReviewResponse(fx, m.s.runId));
   emit(m, "effect.failed", {
     runId: m.s.runId,
     idempotencyKey: cmd.key,
@@ -2171,7 +2187,12 @@ function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
   if (retry) {
     const fx = m.s.effects[retry[1] as string];
     const current = m.s.current.kind === "effect" && m.s.current.key === fx?.key;
-    if (fx && fx.status === "failed" && fx.retryable && (current || fx.stage.id === "revert"))
+    if (
+      fx &&
+      fx.status === "failed" &&
+      fx.retryable &&
+      (current || fx.stage.id === "revert" || isReviewResponse(fx, m.s.runId))
+    )
       requestAgain(m, fx);
     return;
   }

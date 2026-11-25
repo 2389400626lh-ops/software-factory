@@ -36,6 +36,7 @@ import {
   feedbackText,
   gitChangeOf,
   type LiveCheckResult,
+  latestPull,
   type PullState,
   type Result,
   type RevertFound,
@@ -58,13 +59,8 @@ export type ReviewBridgeOptions = {
 
 /** The pull request the factory opened for a run, from its recorded effects. */
 export function pullRequestOf(view: RunView): { number: number; url: string } | undefined {
-  for (const effect of Object.values(view.effects)) {
-    if (effect.effect !== "github.open_pull_request" || effect.status !== "succeeded") continue;
-    const r = effect.result as { number?: unknown; url?: unknown } | undefined;
-    if (typeof r?.number === "number" && typeof r.url === "string")
-      return { number: r.number, url: r.url };
-  }
-  return undefined;
+  const pull = latestPull(view);
+  return pull?.url ? { number: pull.number, url: pull.url } : undefined;
 }
 
 /** The `rel="next"` page of a paged GitHub list, from its Link header. */
@@ -198,12 +194,19 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
     const approvals = positions.filter((r) => r.state.toUpperCase() === "APPROVED");
     let decided = 0;
     let needsRetry = approval.status === "changes_requested" || !!approval.guidance?.length;
-    for (const review of [...requests, ...comments, ...approvals]) {
-      const key = `github-review:${slug}#${pull.number}:${review.id}`;
+    // Read inline remarks on approving reviews before any vote can close the quorum.
+    // On an unchanged head the vote can still be taken after the agent answers.
+    const contributions = [
+      ...requests.map((review) => ({ review, kind: "changes" as const })),
+      ...comments.map((review) => ({ review, kind: "guidance" as const })),
+      ...approvals.map((review) => ({ review, kind: "inline" as const })),
+      ...approvals.map((review) => ({ review, kind: "vote" as const })),
+    ];
+    for (const { review, kind } of contributions) {
+      const key = `github-review:${slug}#${pull.number}:${review.id}${kind === "inline" ? ":remarks" : ""}`;
       if (done.has(key)) continue;
-      const state = review.state.toUpperCase();
-      if (state === "APPROVED" && needsRetry) break;
-      const guidance = state === "COMMENTED";
+      if (kind === "vote" && needsRetry) break;
+      const guidance = kind === "guidance" || kind === "inline";
       // Validate a comment-only review's author and exact head through the same mapping.
       const mapped = decisionFromGitHubReview(
         guidance ? { ...review, state: "CHANGES_REQUESTED" } : review,
@@ -222,11 +225,15 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
       }
       const d = mapped.decision;
       if (d.decision !== "approve" && d.decision !== "request_changes") continue;
-      const collect = d.decision === "request_changes";
+      const collect = kind !== "vote";
       const inline = collect ? await inlineRemarks(slug, pull.number, review) : [];
+      if (kind === "inline" && !inline.length) {
+        done.add(key);
+        continue;
+      }
       let action: RunActionRequest;
       if (guidance) {
-        const message = feedbackText(review.body ?? undefined, inline);
+        const message = feedbackText(review.body ?? undefined, inline, "github_review");
         if (!message) {
           done.add(key);
           continue;
@@ -238,7 +245,7 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
         const overflow: PlanComment[] = [];
         for (const c of inline)
           (structured.length < 200 && c.text.length <= 4000 ? structured : overflow).push(c);
-        const comment = feedbackText(d.comment, overflow);
+        const comment = feedbackText(d.comment, overflow, "github_review");
         action = {
           kind: "decide",
           approvalId: d.approvalId,
