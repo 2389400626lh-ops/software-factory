@@ -204,6 +204,12 @@ export function leasedExecutor(run: AgentStageExecutor["run"]): AgentStageExecut
         });
         // Give the scheduler a fresh lease for persisting the outcome.
         await renew();
+        if (lost.signal.aborted && outcome.kind !== "canceled") {
+          const notes = [...(outcome.notes ?? [])];
+          if (outcome.kind === "failed" && outcome.error.code === "push_refused")
+            notes.push(outcome.error.message);
+          return { kind: "canceled", usage: outcome.usage, ...(notes.length ? { notes } : {}) };
+        }
         return outcome;
       } finally {
         clearInterval(timer);
