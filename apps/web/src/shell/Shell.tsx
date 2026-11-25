@@ -34,15 +34,15 @@ type NavItem = {
   label: string;
   count?: "inbox" | "runs" | "review";
   section?: "settings";
-  /** Shown only when the client has this; API v0 has neither */
-  needs?: "catalog" | "ledger";
+  /** Shown only when the client has this */
+  needs?: "catalog" | "ledger" | "workItems" | "workflows";
 };
 
 const NAV: NavItem[] = [
   { to: "/", label: "Needs you", count: "inbox" },
   { to: "/runs", label: "Runs", count: "runs" },
-  { to: "/work-items", label: "Work items", needs: "catalog" },
-  { to: "/workflows", label: "Workflows", needs: "catalog" },
+  { to: "/work-items", label: "Work items", needs: "workItems" },
+  { to: "/workflows", label: "Workflows", needs: "workflows" },
   { to: "/review", label: "Review queue", count: "review", needs: "catalog" },
   { to: "/insights", label: "Insights", needs: "ledger" },
   { to: "/runners", label: "Runners", section: "settings", needs: "catalog" },

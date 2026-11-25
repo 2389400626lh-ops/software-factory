@@ -2,6 +2,8 @@ import { createRootRoute, createRoute, createRouter } from "@tanstack/react-rout
 import { gated } from "@/screens/Gated";
 import { InboxScreen } from "@/screens/InboxScreen";
 import { InsightsScreen } from "@/screens/InsightsScreen";
+import { NewWorkItemScreen } from "@/screens/NewWorkItemScreen";
+import { PlanReviewScreen } from "@/screens/PlanReviewScreen";
 import { ReviewQueueScreen } from "@/screens/ReviewQueueScreen";
 import { RUN_TABS, RunDetailScreen, type RunTab } from "@/screens/RunDetailScreen";
 import { RunsScreen } from "@/screens/RunsScreen";
@@ -36,6 +38,13 @@ const runRoute = createRoute({
   component: RunDetailScreen,
 });
 
+/** Plan review is its own screen (§8): the plan, line comments, and a decision bound to its hash. */
+const planRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/runs/$runId/plan",
+  component: PlanReviewScreen,
+});
+
 const page = <P extends string>(path: P, component: () => React.ReactNode) =>
   createRoute({ getParentRoute: () => rootRoute, path, component });
 
@@ -43,8 +52,10 @@ const routeTree = rootRoute.addChildren([
   inboxRoute,
   runsRoute,
   runRoute,
-  page("/work-items", gated(WorkItemsScreen, "catalog", "Work items")),
-  page("/workflows", gated(WorkflowsScreen, "catalog", "Workflows")),
+  planRoute,
+  page("/work-items", gated(WorkItemsScreen, "workItems", "Work items")),
+  page("/work-items/new", gated(NewWorkItemScreen, "workItems", "New work item")),
+  page("/workflows", gated(WorkflowsScreen, "workflows", "Workflows")),
   page("/review", gated(ReviewQueueScreen, "catalog", "Review queue")),
   page("/insights", gated(InsightsScreen, "ledger", "Insights")),
   page("/runners", gated(RunnersScreen, "catalog", "Runners")),

@@ -6,11 +6,14 @@ The web app `factory up` serves on localhost, composed from the vendored
 [architecture plan](../../docs/architecture-plan.md). Screens talk to one interface, `FactoryClient`
 (`src/data/client.ts`), with two implementations:
 
-- **HTTP API v0** (`src/data/http-client.ts`, P1-06): runs, run detail, the Inbox's gate asks, the
-  run ledger (P1-14), the two SSE streams and the `rerun_gate` action, as
-  `packages/contracts/src/api.ts` defines them.
+- **HTTP API v0** (`src/data/http-client.ts`, P1-06 and P1-25): every route and action kind of
+  `packages/contracts/src/api.ts`. A verify-only server (Milestone 1a) serves runs, run detail, the
+  Inbox's gate asks, the ledger, the two SSE streams and `rerun_gate`; a server that runs agents
+  (Milestone 1b) adds decisions, answers, guidance, retry, cancel, waivers, revert, work items with
+  the cost estimate, workflows and blobs. The client asks the server which it is (below).
 - **Demo fixtures** (`src/data/fixture-client.ts`, P0-16b): a seeded in-memory factory with a live
-  script, for every screen including the ones API v0 doesn't serve yet.
+  script. Its agent runs (`src/data/demo/`) are kept in the API's own shapes and go through the
+  same mapping as a server's answers.
 
 ## Run it
 
@@ -31,16 +34,55 @@ Which data the app shows:
 | `?data=fixtures` in the URL | Demo fixtures, always |
 
 Over the API, the nav shows `local · v<version> · live` (or `reconnecting…`, `offline, retrying`).
-Controls API v0 can't carry out (approve, request changes, reject, bulk approve, retry, cancel,
-waive, answer, guide, take over, pause) are disabled with "Not available yet", and the screens with
-no read model yet (Work items, Workflows, Review queue, Runners, Connections) are hidden from the
-nav and say so if opened by URL. `client.capabilities` is the switch. Insights reads `GET ledger`.
+`client.capabilities` is the switch for everything a server may not have, and
+`connectHttpClient` sets it by asking: after `/health` and `/me` it reads `GET work-items` and
+`GET workflows`. A server that lists work items runs agents, so decisions, every action kind the
+API has, work items, the estimate and blobs are on; one that answers 404 or 501 is verify-only,
+and those controls are disabled with the reason, with Work items and Workflows hidden from the
+nav. Bulk approve has no route (every decision carries its own bindings), take over, re-route,
+connect and pause have no action yet, and the Review queue, Runners and Connections have no read
+model, on any server. Insights reads `GET ledger`.
 
 Tests live in `test/` and run under both runners from the repo root: `bun run test` (Vitest on
 Node) and `bun run test:bun`. `bun run check` runs lint, typecheck, the affectUI license check and
 both test runs.
 
+A browser check of the agent-run screens (plan review, approvals, a refusal, a question, revert,
+the New work item form, every run tab; it fails on any console error) drives headless Chrome on
+the demo data. It needs Chrome and a running dev server, so it isn't part of `bun run check`:
+
+```sh
+bun run --cwd apps/web dev -- --port 5391 &
+BASE=http://127.0.0.1:5391 bun apps/web/scripts/browser-check.ts   # CHROME=<binary> elsewhere than macOS
+```
+
 ### Things to try
+
+Agent runs (Milestone 1b), all in the demo data (`?data=fixtures`):
+
+- **Plan review** (`/runs/r_a02/plan`): the plan's Markdown from the blob store, one source line
+  per row. It is a second version, so the screen shows what was asked for on the first and marks
+  the lines that changed; "Changes since version 1" is the line diff. Hover a line and press `+` to
+  comment on it. Approve, or Request changes (your line comments go with the comment). The
+  decision is bound to the plan's hash.
+- **Readiness headline and review** (`/runs/r_a05`): "Ready for review: 7 of 7 required checks
+  passed, 1 advisory warning" at the top of the Decision and Gates tabs. Approve it there or from
+  its Inbox row (low risk: one click); the bot then applies and merges it. Its Trace tab has the
+  agent's transcript by turn, its Sandbox tab the runner, isolation, pool, lease and spend.
+- **Refusals**: switch "Acting as" to Marco Rossi, who requested those runs. The Inbox row and
+  the run say "Separation of duties: the requester, the agent and the last pusher can't decide
+  this", in the server's words, and the buttons are disabled.
+- **A question** (`/runs/r_a06`): answer it from the run or the Inbox; the suggested answers fill
+  the box.
+- **Gates failed and sent back** (`/runs/r_a04`), **blocked on budget** (`/runs/r_a07`: try again,
+  guide, cancel; the Sandbox tab shows spend over the estimate), **merged** (`/runs/r_a08`:
+  Revert), **reverted** (`/runs/r_a09`), **triage running** (`/runs/r_a01`), **implementing**
+  (`/runs/r_a03`).
+- **New work item** (Work items → New work item): the estimate, with its range and where the
+  numbers come from, comes before "Start the run"; change the request and it must be asked again.
+- **Workflows**: the effective workflows, read-only: intake, stages in order, and what each runs.
+
+The older demo runs:
 
 - **Keyboard triage** in Needs you: `J`/`K` move, `A` approves a low-risk row in one keystroke
   (medium and high open the decision view instead), `O` opens, `X` selects. Select a few rows to see
@@ -96,14 +138,17 @@ both test runs.
 | `…?tab=fanout` | Live perf.optimize fanout: candidates, race, all generations, blackboard | parallel-attempts, fan-out-grid, segmented-control | `screens/run/FanoutTab.tsx` (candidate table) |
 | `…?tab=artifact` | Artifact by type: diff, IaC plan, hypothesis board, yardstick, question (thin) | diff-timeline, badge | `screens/run/ArtifactTab.tsx` |
 | `…?tab=gates` | Evidence blocks, re-run, waive (soft gates only, with a reason) | card, code-block, dialog, text-area | `screens/run/GatesTab.tsx` |
-| `…?tab=approvals` | Quorum, exclusions, timeout ladder, audit trail (thin) | — | `screens/run/ApprovalsTab.tsx` |
+| `…?tab=decision` (agent runs) | Readiness headline, the open approval with the viewer's rights, the question, a block's actions, revert on a merged run, the request, artifacts, estimate against spend | button, dialog, text-area, toaster | `screens/run/AgentDecisionTab.tsx`, `components/agent/DecisionControls.tsx` |
+| `/runs/$runId/plan` | Plan review: Markdown by line, line comments, approve or request changes bound to the plan's hash, the diff against the version it replaced | button, text-area, segmented-control, skeleton | `screens/PlanReviewScreen.tsx`, `components/agent/PlanDocument.tsx`, `PlanDiff.tsx` |
+| `…?tab=approvals` | Quorum per group, who is excluded and why, every decision with its comments, whether the viewer may decide (agent runs); policy, timeout ladder and audit trail (older demo runs) | — | `screens/run/ApprovalsTab.tsx` |
 | `…?tab=timeline` | Narrative / compact / raw | agent-trail, code-block, segmented-control | `screens/run/TimelineTab.tsx` |
-| `…?tab=trace` | Time and cost per step | trace-waterfall, cost-waterfall | `screens/run/TraceTab.tsx` |
-| `…?tab=sandbox` | Lease, take control, release (thin) | button | `screens/run/SandboxTab.tsx` |
+| `…?tab=trace` | Agent stage attempts (harness, model, tokens, cost) and the transcript by turn, from the blob store (agent runs); time and cost per step (older demo runs) | trace-waterfall, cost-waterfall, skeleton | `screens/run/TraceTab.tsx`, `components/agent/TranscriptView.tsx` |
+| `…?tab=sandbox` | Runner, isolation, pool, lease and worker; spend against the estimate and the wall-clock limit; every attempt (agent runs). Take control and release (older demo runs, thin) | button | `screens/run/SandboxTab.tsx` |
 | `/insights` | Cost per accepted outcome, autonomy %, approval latency, acceptance per week; per kind of task; failures that keep coming back; flaky tests; recent merges | stat-card, trend-chart, change-summary, agent-ledger | `screens/InsightsScreen.tsx` over `model/insights.ts` (`@agentrail/ledger`'s functions) |
-| `/workflows` | Templates, gate pass rates, autonomy panel with kill switch (thin) | autonomy-dial, switch, card | `screens/WorkflowsScreen.tsx` |
+| `/workflows` | The effective workflows, read-only: where each is defined, intake, stages in order with agent, gates, approval, effector and `when` | empty-state, skeleton | `screens/WorkflowsScreen.tsx`, `components/agent/WorkflowView.tsx` |
 | `/review` | Spot audits of auto-approved runs, judge calibration (thin) | review-center | `screens/ReviewQueueScreen.tsx` |
-| `/work-items` | Work items with their runs (thin) | card | `screens/WorkItemsScreen.tsx` |
+| `/work-items` | Work items with their runs, newest first | empty-state, skeleton | `screens/WorkItemsScreen.tsx` |
+| `/work-items/new` | New work item: the request, the cost estimate (range and basis) before anything starts | button, text-field, text-area, toaster | `screens/NewWorkItemScreen.tsx`, `components/agent/WorkItemForm.tsx`, `EstimateView.tsx` |
 | `/runners`, `/connections` | Pools; integrations, with Connect for the blocked SRE run (thin) | card, badge, button | `screens/SettingsScreens.tsx` |
 
 Routing is TanStack Router with code-based routes (`src/router.tsx`); the run tab and the runs layout
@@ -121,9 +166,19 @@ src/
     events.ts     RunEvent union and the reducer that folds events into a RunDetail
     states.ts     run/gate/stage states → semantic states; blocked reasons with owner and action
     insights.ts   weekly windows over @agentrail/ledger's insights(): the server's numbers, exactly
+    decisions.ts  agent-run approvals: may the viewer decide (the server's answer), what a decision
+                  must carry, plan comments and versions, the request bound to what was on screen
+    markdown.ts   a plan's Markdown, one row per source line; line-diff.ts: two versions compared
+    transcript.ts an agent's transcript (harness events as JSON lines) by turn, read defensively
+    estimate.ts   the cost estimate in words; work-item.ts: the New work item form's state
   data/
     client.ts        the FactoryClient interface (the seam), capabilities, data source, connection state
-    http-client.ts   FactoryClient over HTTP API v0; connectHttpClient() asks /health and /me first
+    actions.ts       the UI's actions and decisions as RunActionRequest; refusal codes as sentences
+    http-client.ts   FactoryClient over HTTP API v0; connectHttpClient() asks /health and /me, then
+                     which Milestone 1b routes the server has
+    demo/            agent runs in the API's shapes: scenarios.ts (one run per state), blobs.ts
+                     (plans, triage results, transcripts under their real SHA-256), backend.ts (the
+                     read models with the viewer's rights, every action kind and its refusals)
     sse.ts           SSE with backoff, Last-Event-ID resume and per-node de-duplication
     contract-map.ts  contract read models (RunSummary, EvidenceCard, InboxItem, FactoryEvent) → view types
     select.ts        which client: ?data=fixtures, API v0, or fixtures as a fallback
@@ -133,6 +188,9 @@ src/
   styles/tokens.css  semantic states → affectUI colors, light and dark
   theme/            badge tones per state, theme and scope preferences
   components/bits.tsx  small pieces of ours (badges, stage rail, gate row, hash, diff view)
+  components/agent/    agent-run pieces, free of router and data hooks so tests render them:
+                       decision controls, plan document and diff, estimate, readiness headline,
+                       work item form, workflow view, transcript
   screens/, shell/  the screens above; screens/Gated.tsx says "not available yet"
   components/ui/    vendored affectUI items: never edited here
 ```
@@ -197,6 +255,46 @@ carries no diff body, so the Artifact tab shows file stats and links to the PR; 
 optional, so the UI's `risk` is optional too and an unclassified run gets high-risk friction;
 there is no approval-policy read model (no group label, exclusions or ladder over v0); a run's
 rebase cleanliness is only visible through `approval.carried_over` events and `stale` flags.
+
+## Agent runs over the API (P1-25)
+
+- **A decision carries what the person saw.** `decide` sends the approval's id and the `bindsTo`
+  that were on screen (`model/decisions.ts`, `decisionInput`), never whatever is current when the
+  button is pressed; a waiver sends the artifact hash of the gate row; an answer the question's id.
+  When any of these isn't known, nothing is sent. The server answers a decision on a replaced
+  version with `stale_binding`, and the screen reloads.
+- **Who may decide is the server's call.** The run detail's `ApprovalView.viewer` and an Inbox
+  action's `disabledReason` are shown as they are; `model/approval.ts` (friction, separation of
+  duties) is used only by the older demo runs. Each `ActionRefusal` code has one sentence
+  (`data/actions.ts`); the server's own text is added when it says more.
+- **Idempotency.** Every action has a fresh `Idempotency-Key`. A dropped connection is retried
+  once with the same key, so the action lands once whether or not the first request arrived.
+- **Plans are rendered line by line**, by our own small Markdown reader (headings, lists, code
+  fences, quotes, inline code, emphasis, http(s) and mailto links), as React elements: no HTML is
+  built from an agent's text, and no Markdown library is bundled. A comment is
+  `{ line, quote, text }`; the quote keeps it readable after the plan changes.
+- **A comment is required to request changes**, as the contract and the `approval.decided` event
+  say; line comments go with it, they don't replace it. A rejection's reason has 10 characters.
+- **Transcripts** are read as JSON lines of the harness's normalized events (`turn`, `seq`,
+  `type`), defensively: anything else is counted and skipped. The contract doesn't fix the
+  transcript's format, so this is an assumption (see "Gaps").
+- **The Workflows screen lost its autonomy dial and gate pass rates**: they were static demo
+  numbers, and the screen now shows the server's read model, which has neither.
+- **Component tests render to markup** (`react-dom/server`), because the tests run under both
+  Vitest on Node and `bun test` with no DOM. Clicks are covered one level down (the pure functions
+  in `model/`) and one level up (`test/agent-flows.test.ts`, through the client the screens use).
+
+### Gaps in the contract, worked around here
+
+| What a screen needs | What the contract has | What the app does |
+|---|---|---|
+| The run's limits (cost, minutes, gate retries) for the Sandbox tab | Nothing in `RunDetailResponse`; a `budget_wall_clock` timer and the block's sentence | Shows spend, spend against the estimate, the wall-clock timer, and the server's sentence when blocked on budget |
+| A transcript for a run with no evidence card yet (triage, plan, a block before the first submit), and one per stage | `EvidenceCard.transcript` only | Shows the card's transcript; says when none is linked |
+| The transcript's format | Not stated | Reads JSON lines of harness events; says "holds no harness events" otherwise |
+| Which server this is | No capability list on `/health` | Probes `GET work-items` and `GET workflows` at connect |
+| Deciding from a "Returned to you" Inbox row | `Returned` has an approval id and a hash, no artifact name | The row opens the run |
+| A diff's body, and comments on a code diff | `FileChange` has counts only | Files and stats, with a link to the pull request |
+| Who is asked to answer a question, as a right | `QuestionView.owner`; no `viewer` | Says who is asked; the server decides |
 
 ## Decisions taken here
 

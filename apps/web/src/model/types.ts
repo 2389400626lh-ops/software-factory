@@ -10,7 +10,10 @@
  * Plain data only: no functions, no classes, JSON-serialisable.
  */
 import type {
+  ApprovalView,
+  ArtifactView,
   AutonomyMode,
+  Binding,
   BlockedReason as ContractBlockedReason,
   DiffStat as ContractDiffStat,
   Enforcement as ContractEnforcement,
@@ -21,9 +24,12 @@ import type {
   GateResult as ContractGateResult,
   RiskTier as ContractRiskTier,
   StageKind as ContractStageKind,
+  CostEstimate,
+  InboxAction,
   IsolationTier,
   RunStatus,
   StageRailItem,
+  WorkItem,
 } from "@agentrail/contracts";
 
 export type RiskTier = ContractRiskTier;
@@ -257,7 +263,54 @@ export type FanoutState = {
   selection: string;
 };
 
-export type Question = { text: string; askedAt: number; askedBy: string };
+export type Question = {
+  text: string;
+  askedAt: number;
+  askedBy: string;
+  /** The id an answer must name (agent runs); absent in the older demo runs */
+  questionId?: string;
+  /** Suggested answers, when the agent offered some */
+  options?: string[];
+  /** Who is asked to answer */
+  ownerId?: string;
+};
+
+/** The one line a reviewer reads first, derived by the server from gates and approvals. */
+export type Readiness = { state: "ready" | "not_ready" | "pending"; headline: string };
+
+/**
+ * One attempt of one stage as the run's events tell it: where it ran (runner, pool, isolation,
+ * lease) and what it spent. The Sandbox tab lists these.
+ */
+export type StageRun = {
+  stageId: string;
+  attempt: number;
+  kind: string;
+  state: "running" | "succeeded" | "failed" | "canceled";
+  startedAt: number;
+  endedAt?: number;
+  harness?: string;
+  model?: string;
+  runner?: string;
+  pool?: string;
+  isolation?: IsolationTier;
+  leaseId?: string;
+  /** The worker node holding the lease */
+  worker?: string;
+  costUsd?: number;
+  activeMs?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  error?: string;
+};
+
+/** A revert of the merged change, asked for from the run (`revert` action, `github.revert`). */
+export type RevertRequest = {
+  state: "requested" | "opened" | "failed";
+  at: number;
+  url?: string;
+  error?: string;
+};
 
 /** §2.4 blocked reason with the owner the Inbox shows. */
 export type BlockedInfo = {
@@ -302,6 +355,8 @@ export type RunSummary = {
    * on GitHub", "merged on GitHub", "closed on GitHub without merging".
    */
   forgeStatus?: string;
+  /** Where the run stands, in one plain sentence from the server */
+  statusDetail?: string;
   /** Current artifact hash, so list views can check approval freshness without the detail */
   artifactHash?: string;
   /** Who may approve (from the policy), so list views can check bulk approval without the detail */
@@ -355,7 +410,30 @@ export type RunDetail = RunSummary & {
     confidence: "low" | "medium" | "high";
     citations: string[];
   }[];
-  sandbox?: { runner: string; pool: string; lease: string; heldBy: "agent" | "human" | "none" };
+  sandbox?: {
+    runner: string;
+    pool: string;
+    lease: string;
+    heldBy: "agent" | "human" | "none";
+    isolation?: IsolationTier;
+  };
+  /** Agent runs (Milestone 1b): the work item as it was requested */
+  request?: WorkItem;
+  /** Every artifact the run produced, oldest first: triage results, plans, changes */
+  artifactViews?: ArtifactView[];
+  /** Every approval the run opened, oldest first, with what the viewer may do; the open one is last */
+  approvalViews?: ApprovalView[];
+  /** The estimate made before the run started */
+  estimate?: CostEstimate;
+  /** The readiness headline of the current evidence card */
+  readiness?: Readiness;
+  /** Agent transcripts in the blob store, newest card first */
+  transcripts?: EvidenceLink[];
+  /** Stage attempts with where they ran and what they spent, oldest first */
+  stageRuns?: StageRun[];
+  /** When the run's wall-clock budget runs out (`timer.set`, budget_wall_clock) */
+  budgetDeadline?: number;
+  revert?: RevertRequest;
   /** Files, lines added and removed for the current version */
   diffStat?: DiffStat;
   /** Where the gates ran (never the agent's sandbox), from the evidence card */
@@ -414,6 +492,13 @@ export type InboxItem = {
   gate?: GateAsk;
   /** Why it needs someone, in plain language (from the server's Inbox read model) */
   why?: string;
+  /**
+   * The approval a decision from this row lands on, with the exact bindings shown (agent runs).
+   * `plan` is true when it binds a plan (`text/spec`), which is reviewed on its own screen.
+   */
+  approval?: { approvalId: string; policy: string; bindsTo: Binding[]; plan: boolean };
+  /** The server's buttons for the row; a `disabledReason` says why the viewer can't use one */
+  actions?: InboxAction[];
   /** Ordering inside a section: older first */
   since: number;
 };

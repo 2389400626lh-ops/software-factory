@@ -4,7 +4,7 @@
  * coalesced: a burst of events while a load is in flight causes one more load, not one per event.
  */
 
-import type { LedgerEntry } from "@agentrail/contracts";
+import type { LedgerEntry, WorkflowsResponse } from "@agentrail/contracts";
 import {
   createContext,
   type ReactNode,
@@ -18,7 +18,13 @@ import {
 } from "react";
 import type { RunEvent } from "@/model/events";
 import type { InboxItem, Principal, RunDetail, RunSummary } from "@/model/types";
-import type { ConnectionState, FactoryClient, Unsubscribe } from "./client.ts";
+import type {
+  BlobText,
+  ConnectionState,
+  FactoryClient,
+  Unsubscribe,
+  WorkItemRow,
+} from "./client.ts";
 import type { FixtureControls } from "./fixture-client.ts";
 
 type Ctx = {
@@ -169,6 +175,56 @@ export function useLedger(): Live<LedgerEntry[]> {
   const { client } = useFactory();
   const sub = useCallback((cb: (e: RunEvent) => void) => client.subscribe(cb), [client]);
   return useLive(() => client.listLedger(), sub, "ledger");
+}
+
+/** Work items with their runs; reloaded on events, since a new run or a finished one changes it. */
+export function useWorkItems(): Live<WorkItemRow[]> {
+  const { client } = useFactory();
+  const sub = useCallback((cb: (e: RunEvent) => void) => client.subscribe(cb), [client]);
+  return useLive(() => client.listWorkItems(), sub, "work-items");
+}
+
+const NEVER: Unsubscribe = () => {};
+
+/** The effective workflows. They change only when the factory's config does, so no live reload. */
+export function useWorkflows(): Live<WorkflowsResponse> {
+  const { client } = useFactory();
+  const sub = useCallback(() => NEVER, []);
+  return useLive(() => client.listWorkflows(), sub, "workflows");
+}
+
+export type BlobState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "ready"; blob: BlobText }
+  | { status: "failed"; error: string };
+
+/** One stored blob by hash (a plan, a triage result, a transcript). Content never changes. */
+export function useBlob(hash: string | undefined): BlobState {
+  const { client } = useFactory();
+  const [state, setState] = useState<BlobState>({ status: hash ? "loading" : "idle" });
+  useEffect(() => {
+    if (!hash) {
+      setState({ status: "idle" });
+      return;
+    }
+    let alive = true;
+    setState({ status: "loading" });
+    client.getBlob(hash).then(
+      (r) => {
+        if (!alive) return;
+        setState(r.ok ? { status: "ready", blob: r.value } : { status: "failed", error: r.error });
+      },
+      (e: unknown) => {
+        if (alive)
+          setState({ status: "failed", error: e instanceof Error ? e.message : String(e) });
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [client, hash]);
+  return state;
 }
 
 /** People by id, loaded once. */

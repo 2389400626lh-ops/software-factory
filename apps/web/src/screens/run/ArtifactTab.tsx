@@ -4,6 +4,7 @@
  * shows its coordinates, diff stat and files (API v0 carries no diff bodies).
  * Opening this tab counts as opening the diff of this exact version.
  */
+import { Link } from "@tanstack/react-router";
 import { useEffect } from "react";
 import { DiffView, Hash, Section } from "@/components/bits";
 import { Badge } from "@/components/ui/badge";
@@ -28,7 +29,20 @@ export function ArtifactTab({ run }: { run: RunDetail }) {
         </p>
       )}
 
-      {run.artifact?.type === "git/pull_request" && <PullRequest run={run} />}
+      {(run.artifact?.type === "git/pull_request" || run.artifact?.type === "git/change") && (
+        <PullRequest run={run} />
+      )}
+
+      {run.artifact?.type === "text/spec" && (
+        <Section title="Plan">
+          <p>
+            This run's current artifact is a plan.{" "}
+            <Link to="/runs/$runId/plan" params={{ runId: run.id }}>
+              Read and review the plan
+            </Link>
+          </p>
+        </Section>
+      )}
 
       {run.plan && (
         <Section title="Plan · terraform">

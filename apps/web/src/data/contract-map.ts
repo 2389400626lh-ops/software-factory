@@ -27,6 +27,7 @@ import type {
   GateSummary,
   QuorumProgress,
   RunDetailResponse,
+  StageKind,
   StageRailItem,
 } from "@agentrail/contracts";
 import type { RunEvent } from "../model/events.ts";
@@ -48,8 +49,10 @@ import type {
   InboxSection,
   Principal,
   Question,
+  RevertRequest,
   RunDetail,
   RunSummary,
+  StageRun,
   TimelineEntry,
   TimelineKind,
 } from "../model/types.ts";
@@ -203,6 +206,7 @@ export function toRunSummary(run: ContractRunSummary): RunSummary {
   const blocked = blockedOf(run);
   if (blocked) out.blocked = blocked;
   if (run.riskTier) out.risk = run.riskTier;
+  if (run.detail) out.statusDetail = run.detail;
   if (run.lastPusher) out.lastPusherId = run.lastPusher.id;
   if (run.parentRunId) out.parentRunId = run.parentRunId;
   if (run.artifact) out.artifactHash = run.artifact.hash;
@@ -789,7 +793,13 @@ function openQuestion(events: readonly FactoryEvent[]): Question | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
     if (e?.type === "run.input_requested" && !answered.has(e.payload.questionId))
-      return { text: e.payload.question, askedAt: ms(e.occurredAt), askedBy: e.payload.stage.id };
+      return {
+        text: e.payload.question,
+        askedAt: ms(e.occurredAt),
+        askedBy: e.payload.stage.id,
+        questionId: e.payload.questionId,
+        ...(e.payload.options ? { options: e.payload.options } : {}),
+      };
   }
   return undefined;
 }
@@ -861,6 +871,96 @@ export function resolutionOf(
   return out;
 }
 
+/** Every principal a run detail names beyond its summary: approvers, deciders, the asked owner. */
+export function principalsOfDetail(res: RunDetailResponse): ContractPrincipal[] {
+  const out: ContractPrincipal[] = [...principalsOf(res.run)];
+  if (res.workItem?.requester) out.push(res.workItem.requester);
+  for (const a of res.approvals ?? []) {
+    for (const g of a.quorum) out.push(...g.eligible);
+    out.push(...a.excluded, ...a.decisions.map((d) => d.actor));
+  }
+  if (res.question) out.push(res.question.owner);
+  return out;
+}
+
+const AGENT_STAGE: ReadonlySet<StageKind> = new Set<StageKind>(["agent"]);
+
+/**
+ * Stage attempts as the events tell them: `stage.started` says where an attempt runs (harness,
+ * model, runner, pool, isolation, lease), `lease.granted` names the worker, and `stage.completed`
+ * what it spent. Agent stages only: the Sandbox tab is about the agent's box.
+ */
+export function stageRunsOf(events: readonly FactoryEvent[]): StageRun[] {
+  const out: StageRun[] = [];
+  const find = (s: { id: string; attempt: number }) =>
+    out.find((r) => r.stageId === s.id && r.attempt === s.attempt);
+  for (const e of events) {
+    if (e.type === "stage.started") {
+      const p = e.payload;
+      if (!AGENT_STAGE.has(p.kind)) continue;
+      const run: StageRun = {
+        stageId: p.stage.id,
+        attempt: p.stage.attempt,
+        kind: p.kind,
+        state: "running",
+        startedAt: ms(e.occurredAt),
+      };
+      if (p.harness) run.harness = p.harness;
+      if (p.model) run.model = p.model;
+      if (p.runner) run.runner = p.runner;
+      if (p.pool) run.pool = p.pool;
+      if (p.isolation) run.isolation = p.isolation;
+      if (p.leaseId) run.leaseId = p.leaseId;
+      out.push(run);
+    } else if (e.type === "lease.granted") {
+      const run = find(e.payload.stage);
+      if (run) {
+        run.worker = e.payload.worker;
+        run.leaseId = e.payload.leaseId;
+        run.pool ??= e.payload.pool;
+      }
+    } else if (e.type === "stage.completed") {
+      const run = find(e.payload.stage);
+      if (!run) continue;
+      run.state = e.payload.outcome;
+      run.endedAt = ms(e.occurredAt);
+      const u = e.payload.usage;
+      if (u) {
+        run.costUsd = u.costUsd;
+        if (u.activeMs !== undefined) run.activeMs = u.activeMs;
+        if (u.inputTokens !== undefined) run.inputTokens = u.inputTokens;
+        if (u.outputTokens !== undefined) run.outputTokens = u.outputTokens;
+      }
+      if (e.payload.error) run.error = e.payload.error.message;
+    }
+  }
+  return out;
+}
+
+/** The latest `github.revert` effect the run asked for, if any. */
+export function revertOf(events: readonly FactoryEvent[]): RevertRequest | undefined {
+  let out: RevertRequest | undefined;
+  for (const e of events) {
+    if (
+      (e.type !== "effect.requested" &&
+        e.type !== "effect.succeeded" &&
+        e.type !== "effect.failed") ||
+      e.payload.effect !== "github.revert"
+    )
+      continue;
+    const at = ms(e.occurredAt);
+    if (e.type === "effect.requested") out = { state: "requested", at };
+    else if (e.type === "effect.succeeded")
+      out = {
+        state: "opened",
+        at,
+        ...(e.payload.externalUrl ? { url: e.payload.externalUrl } : {}),
+      };
+    else out = { state: "failed", at, error: e.payload.error.message };
+  }
+  return out;
+}
+
 export function toRunDetail(
   res: RunDetailResponse,
   people?: ReadonlyMap<string, Principal>,
@@ -906,8 +1006,50 @@ export function toRunDetail(
   ];
   if (attachments.length > 0) detail.attachments = attachments;
   if (res.run.fanout) detail.fanout = toFanout(res.run.fanout, summary.startedAt);
-  const question = openQuestion(res.events);
+  const question: Question | undefined = res.question
+    ? {
+        text: res.question.question,
+        askedAt: ms(res.question.askedAt),
+        askedBy: res.question.stage.id,
+        questionId: res.question.questionId,
+        ownerId: res.question.owner.id,
+        ...(res.question.options ? { options: res.question.options } : {}),
+      }
+    : openQuestion(res.events);
   if (question) detail.question = question;
+  if (res.workItem) detail.request = res.workItem;
+  if (res.artifacts) detail.artifactViews = res.artifacts;
+  if (res.approvals) detail.approvalViews = res.approvals;
+  if (res.estimate) detail.estimate = res.estimate;
+  if (card?.readiness) detail.readiness = card.readiness;
+  const transcripts = res.evidence
+    .flatMap((c) => [
+      ...(c.transcript ? [c.transcript] : []),
+      ...(c.attachments ?? []).filter((a) => a.kind === "transcript"),
+    ])
+    .filter((t, i, all) => all.findIndex((x) => x.hash === t.hash) === i);
+  if (transcripts.length > 0) detail.transcripts = transcripts;
+  const stageRuns = stageRunsOf(res.events);
+  if (stageRuns.length > 0) {
+    detail.stageRuns = stageRuns;
+    const last = stageRuns.findLast((r) => r.runner !== undefined || r.leaseId !== undefined);
+    if (last)
+      detail.sandbox = {
+        runner: last.runner ?? "",
+        pool: last.pool ?? res.run.pool ?? "",
+        lease: last.leaseId ?? "",
+        heldBy: last.state === "running" ? "agent" : "none",
+        ...((last.isolation ?? res.run.isolation)
+          ? { isolation: last.isolation ?? res.run.isolation }
+          : {}),
+      };
+  }
+  const deadline = res.events.findLast(
+    (e) => e.type === "timer.set" && e.payload.purpose === "budget_wall_clock",
+  );
+  if (deadline?.type === "timer.set") detail.budgetDeadline = ms(deadline.payload.fireAt);
+  const revert = revertOf(res.events);
+  if (revert) detail.revert = revert;
   if (isVerifyOnly(res.run.stages, res.events)) {
     detail.verifyOnly = true;
     const forge = forgeStatusOf(res.run.status, res.run.reason);
@@ -919,6 +1061,9 @@ export function toRunDetail(
 }
 
 /* ------------------------------------------------------------------ inbox */
+
+/** The artifact type of a plan (packages/workflow/src/contract.ts, `ProducedArtifact`). */
+export const PLAN_TYPE = "text/spec";
 
 const SECTION: Record<ContractInboxItem["kind"], InboxSection> = {
   approval: "approvals",
@@ -945,6 +1090,7 @@ export function toInboxItem(item: ContractInboxItem): InboxItem {
     assigneeIds: (item.assignees ?? [item.owner]).map((p) => p.id),
     since: ms(item.since),
     why: item.why,
+    actions: item.actions,
   };
   if (item.riskTier) out.risk = item.riskTier;
   if (item.deadline?.action === "escalates") out.escalateAt = ms(item.deadline.at);
@@ -961,6 +1107,14 @@ export function toInboxItem(item: ContractInboxItem): InboxItem {
     };
     if (a.ladder?.escalateAt) out.escalateAt = ms(a.ladder.escalateAt);
     if (a.ladder?.expireAt) out.expireAt = ms(a.ladder.expireAt);
+    out.approval = {
+      approvalId: a.approvalId,
+      policy: a.policy,
+      // Exactly what the row shows as under decision: the server compares these with the
+      // approval's own bindings and refuses a decision made on anything else
+      bindsTo: a.approving.map((b) => ({ name: b.name, hash: b.hash })),
+      plan: a.approving.some((b) => b.type === PLAN_TYPE),
+    };
   } else if ("stale" in item) {
     const s = item.stale;
     out.artifactHash = s.currentHash;
@@ -977,6 +1131,9 @@ export function toInboxItem(item: ContractInboxItem): InboxItem {
       text: item.question.text,
       askedAt: ms(item.question.askedAt),
       askedBy: item.question.stageId ?? item.owner.id,
+      questionId: item.question.questionId,
+      ownerId: item.owner.id,
+      ...(item.question.options ? { options: item.question.options } : {}),
     };
   } else if ("gate" in item) {
     out.gate = { ...item.gate };

@@ -6,6 +6,7 @@
  * kept but marked as not counting.
  */
 import { useState } from "react";
+import { ReadinessHeadline } from "@/components/agent/Readiness";
 import { Hash, Section, StateBadge } from "@/components/bits";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -218,6 +219,7 @@ export function GatesTab({ run }: { run: RunDetail }) {
 
   return (
     <div className="sf-gates">
+      {run.readiness && <ReadinessHeadline readiness={run.readiness} />}
       {showCard && <EvidenceCardSummary run={run} current={current} />}
       <div className="sf-gates__intro">
         <p className="sf-muted">
@@ -365,7 +367,13 @@ function WaiveDialog({
   const { client } = useFactory();
   const [reason, setReason] = useState("");
   const send = async () => {
-    const r = await client.act(runId, { kind: "waive", gate: gate.gate, reason });
+    // The waiver names the version it is for: the server refuses it if that isn't current
+    const r = await client.act(runId, {
+      kind: "waive",
+      gate: gate.gate,
+      reason,
+      artifactHash: gate.artifactHash,
+    });
     if (r.ok) {
       toast.success(`${gate.gate} waived`, {
         description: "The waiver is recorded and counted in Insights.",
