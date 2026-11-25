@@ -14,11 +14,12 @@ This directory is laid out like a repo's `.factory/` directory (architecture pla
 | `workflows/devops.plan-apply.yaml` | `WorkflowTemplate` | Policy gates, a quorum approval, a `wait` stage (§4) |
 | `workflows/perf.optimize.yaml` | `WorkflowTemplate` | A `loop` of `fanout` generations with Pareto selection (§4.1) |
 | `workflows/meta.improve.yaml` | `WorkflowTemplate` | The self-improvement loop (§5.12) |
+| `workflows/verify.pull-request.yaml` | `WorkflowTemplate` | Verify-only mode (§5.5): one `gate` stage with the Milestone 1a gates, for PRs the `verify_prs` intake source in `factory.yaml` matches by label or author |
 | `overlay/.factory/workflows/web.issue-to-pr.yaml` | `WorkflowTemplate` | A repo overlay using `extends:` with `add` (§3.3) |
 | `gates/*.yaml` | `Gate` | Reusable gate definitions |
 | `approvals/*.yaml` | `ApprovalPolicy` | A reusable approval policy |
 | `profiles/*.yaml` | `TaskProfile` | `bugfix-small` is the one from §5.7 |
-| `runners/*.yaml` | `Runner` | `bench` is the measurement runner from §4.1 |
+| `runners/*.yaml` | `Runner` | `bench` is the measurement runner from §4.1; `factory-ci` (Bun and Node, built from `action/runner/Dockerfile`) verifies this repository |
 | `pools/*.yaml` | `Pool` | A pool defined outside `factory.yaml` |
 | `rubrics/`, `policy/` | — | Files the gates above refer to |
 

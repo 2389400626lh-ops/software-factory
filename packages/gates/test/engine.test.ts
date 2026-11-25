@@ -399,8 +399,20 @@ describe("tier order and stopping (§5.5 'Order inside one pass')", () => {
     // Results and rows are listed cheapest tier first.
     expect(summary.results.map((r) => r.gate)).toEqual(["diff_limits", "tests", "ci", "review"]);
     expect(summary.rows.map((r) => r.name)).toEqual(["diff_limits", "tests", "ci", "review"]);
-    // gate.pass_started lists the gates as they were given.
-    expect(h.events[0]?.payload).toMatchObject({ gates: ["review", "ci", "tests", "diff_limits"] });
+    expect(h.events[0]?.payload).toMatchObject({
+      gates: ["review", "ci", "tests", "diff_limits"],
+      plan: [
+        {
+          gate: "diff_limits",
+          kind: "builtin.diff_limits",
+          enforcement: "hard_mandatory",
+          tier: "static",
+        },
+        { gate: "tests", kind: "command", enforcement: "hard_mandatory", tier: "execution" },
+        { gate: "ci", kind: "external_check", enforcement: "hard_mandatory", tier: "external" },
+        { gate: "review", kind: "llm_judge", enforcement: "advisory", tier: "judge" },
+      ],
+    });
   });
 
   it("runs the gates of one tier in parallel", async () => {
@@ -782,6 +794,15 @@ describe("events", () => {
       artifactHash: ARTIFACT,
       baseSha: BASE_SHA,
       gates: ["diff_limits", "tests"],
+      plan: [
+        {
+          gate: "diff_limits",
+          kind: "builtin.diff_limits",
+          enforcement: "hard_mandatory",
+          tier: "static",
+        },
+        { gate: "tests", kind: "command", enforcement: "hard_mandatory", tier: "execution" },
+      ],
     });
     expect(h.events[2]?.payload).toEqual({
       runId: "r_8f2c",

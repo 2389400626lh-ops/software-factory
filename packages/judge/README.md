@@ -12,7 +12,7 @@ const judge = createJudgeEvaluator({
     { vendor: "anthropic", model: "claude-opus-5-5", price: { inputUsdPerMTok: 5, outputUsdPerMTok: 25 } },
   ],
   calibration: { record: async (r) => ledger.append(r) },
-  authorModel: (change) => runMetadataFor(change), // optional; see "Model selection"
+  authorModel: (change) => runMetadataFor(change), // optional fallback
 });
 // judge.kinds = ["llm_judge"], judge.tier = "judge": the engine runs it last, after every
 // mandatory gate has passed.
@@ -111,7 +111,7 @@ The `catalog` lists the models the judge may use, in preference order. For each 
 3. When the author's vendor is known, never that vendor. If nothing is left, the result is `inconclusive` with the summary "no judge model from a vendor other than the author's (…)", and no model is called.
 4. The first remaining entry wins. When the author's vendor is unknown, `detail` says the cross-vendor rule could not be checked.
 
-The author comes from `authorModel(change)` (run metadata, injected by the caller). The default, `authorFromChange`, knows only a few agent bot logins (`claude[bot]` → anthropic, `chatgpt-codex-connector[bot]` → openai, `google-labs-jules[bot]` → google); people and other bots are unknown.
+The author comes from `change.author.agent` when it specifies a vendor or model. Otherwise the evaluator tries the optional injected `authorModel(change)` lookup. If neither source supplies a vendor or model, `authorFromChange` checks known agent logins (`claude[bot]` → anthropic, `chatgpt-codex-connector[bot]` → openai, `google-labs-jules[bot]` → google). Any other login leaves the vendor unknown.
 
 Models are reached only through `createProxyJudgeModel`, which talks to `@agentrail/model-proxy` with a per-run proxy token. The proxy swaps the token for the vendor key outside the box, enforces the run's model allow-list and charges its budget. Anthropic models get one forced tool (`submit_judgement`) whose input schema is the output schema; OpenAI models get `response_format: json_schema, strict: true` (range keywords such as `maxLength` are stripped from the wire copy; the full schema is still enforced locally). Other vendors return an error until the proxy routes them. A `JudgeModel` is one method, `complete(request, signal) → {ok, text, usage} | {ok: false, error}`, so other transports and the test fake (`createFakeJudgeModel`) plug in the same way.
 

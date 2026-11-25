@@ -7,6 +7,7 @@ import type {
   FactoryEvent,
   HealthResponse,
   InboxResponse,
+  LedgerResponse,
   MeResponse,
   RunActionRequest,
   RunDetailResponse,
@@ -22,6 +23,7 @@ export type FakeState = {
   runs: RunsResponse;
   details: Map<string, RunDetailResponse>;
   inbox: InboxResponse;
+  ledger: LedgerResponse;
   /** The log, in order; the SSE routes replay from it */
   events: FactoryEvent[];
 };
@@ -73,6 +75,8 @@ export function fakeFetch(state: FakeState, opts: { fail?: number; hang?: boolea
       }
       case "inbox":
         return json(200, state.inbox);
+      case "ledger":
+        return json(200, state.ledger);
       case "runActions": {
         if (method !== "POST") return json(405, { ok: false, error: "POST only" });
         const req = body as RunActionRequest;

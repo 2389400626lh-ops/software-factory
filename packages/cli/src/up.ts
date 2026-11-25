@@ -1,8 +1,6 @@
 /**
- * `factory up`: the local factory in one process. Today that is the event store, the
- * coordinator's HTTP API v0 and the web app; verify mode (PR polling, gate passes) joins in
- * Wave 2. Runtime-specific parts (the socket server and SQLite driver) are injected by the
- * entry point, bin.ts.
+ * Starts the local event store, coordinator, web app and optional verification poller.
+ * bin.ts supplies the runtime's HTTP server and SQLite driver.
  */
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -20,7 +18,10 @@ import type { EventStore } from "@agentrail/store";
 import { VERSION } from "./main.ts";
 import type { UpArgs } from "./up-args.ts";
 
+import { prepareVerify, type VerifyRuntime } from "./up-verify.ts";
+
 export interface UpRuntime {
+  verification?: VerifyRuntime;
   serve: Serve;
   /** Opens (or creates) a SQLite event store; ":memory:" for a throwaway one. */
   openStore: (path: string) => Promise<EventStore>;
@@ -133,10 +134,12 @@ export async function startUp(
   let source: CoreSource | undefined;
   let server: RunningServer | undefined;
   let liveTimer: ReturnType<typeof setTimeout> | undefined;
+  let verification: Awaited<ReturnType<typeof prepareVerify>> | undefined;
   let stopped = false;
   const cleanup = async () => {
     stopped = true;
     if (liveTimer) clearTimeout(liveTimer);
+    await verification?.close();
     await server?.close();
     await source?.close();
     await store.close();
@@ -144,6 +147,15 @@ export async function startUp(
 
   try {
     source = await coreSource(store, { node: args.demo ? "demo" : "local", owner });
+    if (args.verify)
+      verification = await prepareVerify(
+        args,
+        dirname(defaultStateDir(rt.cwd)),
+        dirname(storePath),
+        source,
+        rt.verification ?? {},
+        (message) => rt.err(`factory up: ${message}\n`),
+      );
     let demoDone = Promise.resolve();
     if (args.demo) {
       const data = demoData(now(), owner);
@@ -171,6 +183,7 @@ export async function startUp(
     }
     try {
       server = await startServer({
+        actions: verification?.actions,
         serve: rt.serve,
         source,
         version: VERSION,
@@ -179,14 +192,16 @@ export async function startUp(
         webDir,
       });
     } catch (error) {
-      await cleanup();
-      if (error instanceof PortInUseError)
+      if (error instanceof PortInUseError) {
+        await cleanup();
         return {
           ok: false,
           message: `port ${args.port} on 127.0.0.1 is already in use. Stop whatever is using it, or pass --port <n> (--port 0 picks a free port).`,
         };
+      }
       throw error;
     }
+    verification?.start();
     const s = server;
     let closing: Promise<void> | undefined;
     return {

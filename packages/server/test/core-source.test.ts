@@ -134,7 +134,8 @@ describe("coreSource over a SQLite event log", () => {
       const deadline = Date.now() + 1000;
       while ((await source.listRuns()).length === 0 && Date.now() < deadline)
         await new Promise((r) => setTimeout(r, 10));
-      expect((await source.listRuns()).map((r) => r.id)).toEqual(["r_demo913"]);
+      const created = (run as NonNullable<typeof run>).payload as { runId: string };
+      expect((await source.listRuns()).map((r) => r.id)).toEqual([created.runId]);
       await source.close();
     } finally {
       await store.close();

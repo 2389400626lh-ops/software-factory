@@ -82,6 +82,16 @@ bun packages/cli/src/bin.ts up --demo      # in-memory store with five sample ve
 
 Details (routes, SSE resume, Host/Origin checks, static serving): [packages/server/README.md](../server/README.md).
 
+### `factory up --verify`
+
+Starts the local server and polls pull requests every 30 seconds, verifying each new head (`@agentrail/intake`, `@agentrail/verify`). Repeat `--repo owner/name` to choose repositories; without `--repo` it reads `filter.repos` from the `github.pull_request` intake sources in the nearest `.factory/factory.yaml`. `--app <slug>` picks a stored GitHub App; with no slug, `GITHUB_TOKEN` wins when it is set. The poller resumes from the state directory after a restart. The web app's "Re-run" button re-verifies through the same pipeline.
+
+## `factory github-app`
+
+- `factory github-app create [--org <org>] [--preset 1a|1b] [--webhook-url <url>] [--ghes <host>] [--name <name>] [--no-wait]` opens GitHub's App registration page, saves the credentials locally (`@agentrail/github-app`), and prints the install link. By default it then waits for the installation and saves its id; `--no-wait` returns after printing the link.
+- `factory github-app list` shows the stored apps and their installation ids.
+- `factory github-app delete <slug>` removes the local credentials and prints the GitHub settings page where you delete the App itself.
+
 ## The two seams
 
 Both are interfaces in [`src/seams.ts`](src/seams.ts), selected in [`src/defaults.ts`](src/defaults.ts).

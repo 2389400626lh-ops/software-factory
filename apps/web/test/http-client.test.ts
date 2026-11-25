@@ -10,6 +10,7 @@ import {
   exampleDetail,
   exampleEvents,
   exampleInbox,
+  exampleLedger,
   exampleRuns,
   VERIFY_ID,
   verifyDetail,
@@ -31,6 +32,7 @@ function state(): FakeState {
       [detail.run.id, detail],
     ]),
     inbox: exampleInbox,
+    ledger: exampleLedger,
     events: exampleEvents,
   };
 }
@@ -69,6 +71,7 @@ describe("routes", () => {
     await c.listRuns();
     await c.getRun(VERIFY_ID);
     await c.listInbox();
+    await c.listLedger();
     await c.act(VERIFY_ID, { kind: "rerun_gate" });
     const off1 = c.subscribe(() => {});
     const off2 = c.subscribeRun(VERIFY_ID, () => {});
@@ -78,9 +81,7 @@ describe("routes", () => {
       if (path === API_ROUTES.events) used.add("events");
       if (path === API_ROUTES.runEvents.replace(":id", VERIFY_ID)) used.add("runEvents");
     }
-    // `ledger` joined the contract in Wave 2-0; P1-14 wires the client to it and drops this filter.
-    const expected = Object.keys(API_ROUTES).filter((route) => route !== "ledger");
-    expect([...used].sort()).toEqual(expected.sort());
+    expect([...used].sort()).toEqual(Object.keys(API_ROUTES).sort());
     off1();
     off2();
   });
@@ -255,15 +256,30 @@ describe("actions", () => {
       { kind: "waive", gate: "tests", reason: "because I said so" },
     ] as const)
       expect(await c.act(VERIFY_ID, action)).toEqual({ ok: false, error: NOT_AVAILABLE });
-    expect(await c.listLedger()).toEqual([]);
     expect(server.hits.length).toBe(before);
     expect(c.capabilities).toMatchObject({
       decide: false,
       bulkApprove: false,
-      ledger: false,
+      ledger: true,
       catalog: false,
     });
     expect([...c.capabilities.actions]).toEqual(["rerun_gate"]);
+  });
+});
+
+describe("ledger", () => {
+  it("reads GET ledger as the contract's LedgerEntry list, unchanged", async () => {
+    const { c, server } = client();
+    const entries = await c.listLedger();
+    expect(entries).toEqual(exampleLedger);
+    expect(server.hits.at(-1)).toMatchObject({ method: "GET", path: API_ROUTES.ledger });
+  });
+
+  it("fails loudly on a body that isn't a ledger", async () => {
+    const s = state();
+    s.ledger = [{ id: "le_x" }] as never;
+    const { c } = client(s);
+    await expect(c.listLedger()).rejects.toThrow(/Unexpected response/);
   });
 });
 

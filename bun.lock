@@ -17,6 +17,7 @@
       "version": "0.0.0",
       "dependencies": {
         "@agentrail/contracts": "workspace:*",
+        "@agentrail/ledger": "workspace:*",
         "@tanstack/react-router": "^1.170.46",
         "react": "19",
         "react-dom": "19",
@@ -53,8 +54,15 @@
       "dependencies": {
         "@agentrail/cel": "workspace:*",
         "@agentrail/contracts": "workspace:*",
+        "@agentrail/gates": "workspace:*",
+        "@agentrail/github": "workspace:*",
+        "@agentrail/github-app": "workspace:*",
+        "@agentrail/intake": "workspace:*",
+        "@agentrail/judge": "workspace:*",
+        "@agentrail/ledger": "workspace:*",
         "@agentrail/server": "workspace:*",
         "@agentrail/store": "workspace:*",
+        "@agentrail/verify": "workspace:*",
         "yaml": "2.8.1",
       },
     },
@@ -102,6 +110,7 @@
       "dependencies": {
         "@agentrail/contracts": "workspace:*",
         "@agentrail/gates": "workspace:*",
+        "@agentrail/github-app": "workspace:*",
       },
     },
     "packages/github-app": {
@@ -116,6 +125,20 @@
       },
       "devDependencies": {
         "fast-check": "^4.3.0",
+      },
+    },
+    "packages/intake": {
+      "name": "@agentrail/intake",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/github": "workspace:*",
+        "@agentrail/server": "workspace:*",
+        "@agentrail/verify": "workspace:*",
+      },
+      "devDependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/github-app": "workspace:*",
+        "@agentrail/store": "workspace:*",
       },
     },
     "packages/judge": {
@@ -173,6 +196,7 @@
       "dependencies": {
         "@agentrail/contracts": "workspace:*",
         "@agentrail/core": "workspace:*",
+        "@agentrail/ledger": "workspace:*",
         "@agentrail/store": "workspace:*",
         "@hono/node-server": "2.1.11",
         "hono": "4.13.21",
@@ -209,7 +233,16 @@
       "version": "0.0.0",
       "dependencies": {
         "@agentrail/contracts": "workspace:*",
+        "@agentrail/core": "workspace:*",
         "@agentrail/gates": "workspace:*",
+        "@agentrail/github": "workspace:*",
+        "@agentrail/judge": "workspace:*",
+        "@agentrail/sandbox": "workspace:*",
+        "@agentrail/verifier": "workspace:*",
+      },
+      "devDependencies": {
+        "@agentrail/ledger": "workspace:*",
+        "yaml": "2.8.1",
       },
     },
     "spikes/gateway": {
@@ -267,6 +300,8 @@
     "@agentrail/github-app": ["@agentrail/github-app@workspace:packages/github-app"],
 
     "@agentrail/harness": ["@agentrail/harness@workspace:packages/harness"],
+
+    "@agentrail/intake": ["@agentrail/intake@workspace:packages/intake"],
 
     "@agentrail/judge": ["@agentrail/judge@workspace:packages/judge"],
 

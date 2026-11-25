@@ -303,13 +303,52 @@ describe("model selection in the evaluator", () => {
     expect(out.summary).toBe('no judge model matches "google/*"');
   });
 
-  it("uses run metadata over the login heuristic", async () => {
+  it("uses the change author metadata ahead of the lookup and bot login", async () => {
+    const model = createFakeJudgeModel(() => PASS);
+    const out = await judge({
+      model,
+      authorModel: () => ({ vendor: "anthropic" }),
+    }).evaluate(
+      ctx({
+        change: change({
+          author: {
+            ...change().author,
+            agent: { vendor: "openai", model: "gpt-6.2" },
+          },
+        }),
+      }),
+    );
+    expect(out.judge?.model).toBe("anthropic/claude-opus-5-5");
+  });
+
+  it("uses the injected lookup when the change only names the harness", async () => {
     const model = createFakeJudgeModel(() => PASS);
     const out = await judge({
       model,
       authorModel: () => ({ vendor: "openai", model: "gpt-6.2" }),
-    }).evaluate(ctx());
+    }).evaluate(
+      ctx({ change: change({ author: { ...change().author, agent: { harness: "codex" } } }) }),
+    );
     expect(out.judge?.model).toBe("anthropic/claude-opus-5-5");
+  });
+
+  it("excludes the author's model when the change supplies a model without a vendor", async () => {
+    const out = await judge({ model: createFakeJudgeModel(() => PASS) }).evaluate(
+      ctx({
+        change: change({
+          author: { login: "octocat", kind: "user", agent: { model: "claude-opus-5-5" } },
+        }),
+      }),
+    );
+    expect(out.judge?.model).toBe("openai/gpt-6.2");
+  });
+
+  it("uses the bot login when the injected lookup has no vendor or model", async () => {
+    const out = await judge({
+      model: createFakeJudgeModel(() => PASS),
+      authorModel: () => ({}),
+    }).evaluate(ctx());
+    expect(out.judge?.model).toBe("openai/gpt-6.2");
   });
 
   it("notes when the author's vendor is unknown", async () => {

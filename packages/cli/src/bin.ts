@@ -1,22 +1,47 @@
 #!/usr/bin/env bun
+import { fileCredentialStore } from "@agentrail/github-app";
 import { serveBun } from "@agentrail/server/serve-bun";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
 import { parseArgs } from "./args.ts";
+import { gateRun } from "./gate.ts";
+import { githubApp } from "./github-app.ts";
+import { ledgerImport } from "./ledger.ts";
 import { run } from "./main.ts";
 import { checkoutWebDir, up } from "./up.ts";
 
 const argv = process.argv.slice(2);
 const parsed = parseArgs(argv);
-if (parsed.command === "up") {
-  // The entry point picks the runtime's socket server and SQLite driver (ADR-0007). Both socket
-  // modules load on either runtime; only the chosen one runs. The SQLite driver is imported
-  // lazily, because Node has no bun:sqlite and Bun has no node:sqlite.
-  const sqliteDriver = (
-    process.versions.bun
-      ? await import("@agentrail/store/sqlite-bun")
-      : await import("@agentrail/store/sqlite-node")
+// The entry point picks the runtime's SQLite driver (ADR-0007), lazily, because Node has no
+// bun:sqlite and Bun has no node:sqlite.
+const sqlite = async () =>
+  (process.versions.bun
+    ? await import("@agentrail/store/sqlite-bun")
+    : await import("@agentrail/store/sqlite-node")
   ).open;
+if (parsed.command === "gate" || parsed.command === "ledger") {
+  const sqliteDriver = await sqlite();
+  const io = {
+    openStore: (path: string) => openSqlite(sqliteDriver, path),
+    cwd: process.cwd(),
+    out: (text: string) => process.stdout.write(text),
+    err: (text: string) => process.stderr.write(text),
+  };
+  if (parsed.command === "gate") {
+    const abort = new AbortController();
+    process.once("SIGINT", () => abort.abort());
+    process.once("SIGTERM", () => abort.abort());
+    process.exitCode = await gateRun(parsed.args, {
+      ...io,
+      env: process.env,
+      credentials: () => fileCredentialStore(),
+      signal: abort.signal,
+    });
+  } else process.exitCode = await ledgerImport(parsed.args, io);
+} else if (parsed.command === "up") {
+  // The entry point picks the runtime's socket server too. Both socket modules load on either
+  // runtime; only the chosen one runs.
+  const sqliteDriver = await sqlite();
   const stop = new Promise<string>((resolve) => {
     const on = (signal: NodeJS.Signals) => {
       process.once(signal, () => {
@@ -37,6 +62,8 @@ if (parsed.command === "up") {
     stop,
     defaultWebDir: checkoutWebDir(),
   });
+} else if (parsed.command === "github-app") {
+  process.exitCode = await githubApp(parsed.argv, { out: console.log, err: console.error });
 } else {
   const outcome = run(argv, { cwd: process.cwd() });
   if (outcome.stdout) process.stdout.write(outcome.stdout);

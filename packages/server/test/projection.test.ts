@@ -1,7 +1,17 @@
 import { validate } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
-import { createProjection, memorySource } from "../src/index.ts";
-import { demoEvents, demoLive, OWNER } from "./helpers.ts";
+import {
+  type CatalogFact,
+  createProjection,
+  DEMO_GATES,
+  demoData,
+  memorySource,
+  notRunReason,
+  summarizeGates,
+  tierOfKind,
+  toEvents,
+} from "../src/index.ts";
+import { demoEvents, demoLive, NOW, OWNER } from "./helpers.ts";
 
 function issues(kind: "RunSummary" | "EvidenceCard" | "InboxItem" | "Event", doc: unknown) {
   const r = validate(kind, doc);
@@ -18,13 +28,15 @@ describe("demo data", () => {
   it("projects into read models that match the v1beta1 schemas", async () => {
     const source = memorySource(demoEvents(), { owner: OWNER });
     const runs = await source.listRuns();
-    expect(runs.map((r) => [r.id, r.status])).toEqual([
+    expect(runs.slice(0, 5).map((r) => [r.id, r.status])).toEqual([
       ["r_demo925", "verifying"],
       ["r_demo902", "blocked"],
       ["r_demo921", "awaiting_input"],
       ["r_demo917", "blocked"],
       ["r_demo913", "awaiting_approval"],
     ]);
+    // The history is resolved: merged PRs succeeded, closed ones were rejected.
+    expect(new Set(runs.slice(5).map((r) => r.status))).toEqual(new Set(["succeeded", "rejected"]));
     for (const run of runs) {
       expect(issues("RunSummary", run), run.id).toEqual([]);
       const detail = await source.getRun(run.id);
@@ -95,7 +107,7 @@ describe("projection", () => {
 
   it("applies live events: the verifying run finishes", async () => {
     const source = memorySource(demoEvents(), { owner: OWNER });
-    expect((await source.getRun("r_demo925"))?.run.gates.pending).toBe(3);
+    expect((await source.getRun("r_demo925"))?.run.gates.pending).toBe(4);
     source.append(demoLive());
     const run = (await source.getRun("r_demo925"))?.run;
     expect(run?.status).toBe("awaiting_approval");
@@ -137,5 +149,180 @@ describe("projection", () => {
     ]);
     const inbox = await source.inbox();
     expect(inbox.some((i) => i.run.id === "r_demo921")).toBe(false);
+  });
+});
+
+describe("gate rows from gate.pass_started.plan", () => {
+  const seed = () => demoData(NOW, OWNER).seed;
+  const at = NOW + 60_000;
+  const stage = { id: "verify", attempt: 3 };
+  const fresh = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+  const started = (plan: unknown[] | undefined, gates: string[]): CatalogFact => ({
+    type: "gate.pass_started",
+    typeVersion: 1,
+    stream: "run:r_demo913",
+    actor: { kind: "system", component: "verifier" },
+    at,
+    payload: {
+      runId: "r_demo913",
+      stage,
+      passId: "r_demo913.p9",
+      trigger: "new_artifact_version",
+      artifactHash: fresh,
+      gates,
+      ...(plan === undefined ? {} : { plan }),
+    },
+  });
+  const rowsOf = async (facts: CatalogFact[]) => {
+    const source = memorySource(toEvents(facts), { owner: OWNER });
+    const detail = await source.getRun("r_demo913");
+    return { card: detail?.evidence[0], run: detail?.run };
+  };
+
+  it("pending rows take kind and enforcement from the plan", async () => {
+    const plan = [
+      { gate: "lint", kind: "policy", enforcement: "advisory", tier: "static" },
+      {
+        gate: "required_checks",
+        kind: "external_check",
+        enforcement: "soft_mandatory",
+        tier: "external",
+      },
+    ];
+    const { card } = await rowsOf([...seed(), started(plan, ["lint", "required_checks"])]);
+    expect(card?.gates.map((g) => [g.name, g.kind, g.enforcement, g.state])).toEqual([
+      ["lint", "policy", "advisory", "pending"],
+      ["required_checks", "external_check", "soft_mandatory", "pending"],
+    ]);
+    expect(issues("EvidenceCard", card)).toEqual([]);
+  });
+
+  it("without a plan, a gate keeps the kind its last result had; an unknown one is guessed", async () => {
+    const { card } = await rowsOf([
+      ...seed(),
+      started(undefined, ["required_checks", "brand_new"]),
+    ]);
+    expect(card?.gates.map((g) => [g.name, g.kind, g.enforcement])).toEqual([
+      ["required_checks", "external_check", "hard_mandatory"],
+      ["brand_new", "command", "hard_mandatory"],
+    ]);
+  });
+
+  it("gates the pass did not run are 'not run' with the engine's reason, not pending", async () => {
+    const source = memorySource(demoEvents(), { owner: OWNER });
+    for (const [runId, stoppedAt] of [
+      ["r_demo917", "protected_paths"],
+      ["r_demo902", "secret_scan"],
+    ] as const) {
+      const detail = await source.getRun(runId);
+      const card = detail?.evidence[0];
+      const notRun = card?.gates.filter((g) => g.state !== "done") ?? [];
+      expect(notRun.length, runId).toBeGreaterThan(0);
+      for (const row of notRun) {
+        expect(row.summary).toBe("Not run");
+        expect(row.detail).toBe(
+          row.kind === "llm_judge"
+            ? `Not run: the judge runs only once every mandatory gate has passed, and ${stoppedAt} did not.`
+            : `Not run: the pass stopped at ${stoppedAt}.`,
+        );
+      }
+      expect(card?.gateSummary.pending, runId).toBe(0);
+      expect(card?.gateSummary.total, runId).toBe(7);
+      expect(detail?.run.gates.pending, runId).toBe(0);
+      expect(issues("EvidenceCard", card)).toEqual([]);
+    }
+    // #917 stopped in the static tier: nothing from the execution, external or judge tiers ran.
+    const card = (await source.getRun("r_demo917"))?.evidence[0];
+    expect(
+      card?.gates
+        .filter((g) => g.state === "done")
+        .map((g) => g.name)
+        .sort(),
+    ).toEqual(["diff_limits", "protected_paths"]);
+  });
+
+  it("a new pass on the same version clears the not-run marks", async () => {
+    const source = memorySource(demoEvents(), { owner: OWNER });
+    const before = (await source.getRun("r_demo917"))?.evidence[0];
+    const hash = before?.approving[0]?.hash ?? "";
+    const rerun = toEvents([
+      ...seed(),
+      {
+        ...started(
+          DEMO_GATES.map(({ gate, kind, enforcement, tier }) => ({
+            gate,
+            kind,
+            enforcement,
+            tier,
+          })),
+          DEMO_GATES.map((g) => g.gate),
+        ),
+        stream: "run:r_demo917",
+        payload: {
+          runId: "r_demo917",
+          stage: { id: "verify", attempt: 1 },
+          passId: "r_demo917.p2",
+          trigger: "verify_only",
+          artifactHash: hash,
+          gates: DEMO_GATES.map((g) => g.gate),
+          plan: DEMO_GATES.map(({ gate, kind, enforcement, tier }) => ({
+            gate,
+            kind,
+            enforcement,
+            tier,
+          })),
+        },
+      },
+    ]);
+    const after = memorySource(rerun, { owner: OWNER });
+    const card = (await after.getRun("r_demo917"))?.evidence[0];
+    expect(card?.gates.every((g) => g.state === "pending" && g.detail === undefined)).toBe(true);
+    expect(card?.gateSummary.pending).toBe(7);
+  });
+
+  it("a skipped stage takes its kind from stage.skipped", async () => {
+    const skipped: CatalogFact = {
+      type: "stage.skipped",
+      typeVersion: 1,
+      stream: "run:r_demo913",
+      actor: { kind: "system", component: "coordinator" },
+      at,
+      payload: {
+        runId: "r_demo913",
+        stage: { id: "review", attempt: 1 },
+        reason: "low_risk",
+        kind: "approval",
+      },
+    };
+    const { run } = await rowsOf([...seed(), skipped]);
+    expect(run?.stages.find((s) => s.id === "review")).toMatchObject({
+      kind: "approval",
+      state: "skipped",
+    });
+  });
+});
+
+describe("summarizeGates", () => {
+  it("counts not-run rows in the total but not as pending", () => {
+    const row = (name: string) =>
+      ({
+        name,
+        kind: "command",
+        enforcement: "hard_mandatory",
+        state: "pending",
+        artifactHash: "x",
+      }) as const;
+    expect(summarizeGates([row("a"), row("b")], new Set(["b"]))).toMatchObject({
+      total: 2,
+      pending: 1,
+    });
+  });
+
+  it("tierOfKind and notRunReason match the engine", () => {
+    expect(tierOfKind("llm_judge")).toBe("judge");
+    expect(tierOfKind("external_check")).toBe("external");
+    expect(tierOfKind("command")).toBe("execution");
+    expect(tierOfKind("builtin.protected_paths")).toBe("static");
+    expect(notRunReason("static", "x")).toBe("Not run: the pass stopped at x.");
   });
 });

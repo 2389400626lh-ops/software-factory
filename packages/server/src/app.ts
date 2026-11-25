@@ -11,6 +11,7 @@ import {
   type EventId,
   type HealthResponse,
   type InboxResponse,
+  type LedgerResponse,
   type MeResponse,
   type Principal,
   type RunActionRequest,
@@ -140,6 +141,20 @@ export function createApp(options: AppOptions) {
     return c.json(body);
   });
 
+  app.get(API_ROUTES.ledger, async (c) => {
+    const window: { from?: string; to?: string } = {};
+    for (const name of ["from", "to"] as const) {
+      const value = c.req.query(name);
+      if (value === undefined) continue;
+      if (!isTimestamp(value)) return error(c, 400, `${name} must be an RFC 3339 timestamp`);
+      window[name] = value;
+    }
+    const head = await source.head();
+    const body: LedgerResponse = await source.ledger(window);
+    if (head) c.header(HEAD_HEADER, head);
+    return c.json(body);
+  });
+
   async function events(c: Context, runId?: string) {
     const raw = c.req.header("last-event-id") ?? c.req.query("lastEventId");
     let after: EventId | undefined;
@@ -203,6 +218,7 @@ export function createApp(options: AppOptions) {
     [API_ROUTES.runs, "GET, HEAD"],
     [API_ROUTES.run, "GET, HEAD"],
     [API_ROUTES.inbox, "GET, HEAD"],
+    [API_ROUTES.ledger, "GET, HEAD"],
     [API_ROUTES.events, "GET, HEAD"],
     [API_ROUTES.runEvents, "GET, HEAD"],
     [API_ROUTES.runActions, "POST"],
@@ -245,6 +261,13 @@ export function createApp(options: AppOptions) {
     /** Ends every SSE stream; call before closing the socket. */
     closeStreams: () => hub.closeAll(),
   };
+}
+
+const RFC3339 = /^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})$/;
+
+/** True for an RFC 3339 date-time that names a real instant. */
+export function isTimestamp(value: string): boolean {
+  return RFC3339.test(value) && Number.isFinite(Date.parse(value));
 }
 
 /** Validates a POST runs/:id/actions body. Returns the request, or a message for a 400. */

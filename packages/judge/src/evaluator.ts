@@ -45,7 +45,7 @@ export type JudgeEvaluatorOptions = {
   /** Models the judge may use, in preference order. */
   catalog: readonly CatalogEntry[];
   calibration?: CalibrationSink;
-  /** The author's vendor/model, from run metadata. Default: known bot logins (`authorFromChange`). */
+  /** Looks up the author's vendor/model when the change does not carry either field. */
   authorModel?: (change: Change) => AuthorModel | Promise<AuthorModel>;
   /** Default: `.factory/<path>` at the change's base revision. */
   loadRubric?: RubricLoader;
@@ -90,6 +90,13 @@ export function createJudgeEvaluator(opts: JudgeEvaluatorOptions): GateEvaluator
   };
 }
 
+async function resolveAuthor(change: Change, lookup: JudgeEvaluatorOptions["authorModel"]) {
+  const agent = change.author.agent;
+  if (agent?.vendor || agent?.model) return agent;
+  const lookedUp = await lookup?.(change);
+  return lookedUp?.vendor || lookedUp?.model ? lookedUp : authorFromChange(change);
+}
+
 async function evaluate(opts: JudgeEvaluatorOptions, ctx: GateContext): Promise<GateOutcome> {
   const spec = ctx.gate.spec as LlmJudgeGate;
   if (spec.kind !== "llm_judge") {
@@ -105,7 +112,7 @@ async function evaluate(opts: JudgeEvaluatorOptions, ctx: GateContext): Promise<
   }
 
   const change = ctx.change;
-  const author = await (opts.authorModel ?? authorFromChange)(change);
+  const author = await resolveAuthor(change, opts.authorModel);
   const selection = selectModel(opts.catalog, spec.model, author);
   if (!selection.ok) return { result: selection.result, summary: selection.summary };
   const entry = selection.entry;

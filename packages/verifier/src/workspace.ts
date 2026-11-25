@@ -7,6 +7,7 @@ import type {
   ExecResult,
   GateContext,
   GateOutcome,
+  VerifierPass,
   VerifierProvider,
   VerifierWorkspace,
 } from "@agentrail/gates";
@@ -18,6 +19,8 @@ import { scannerBinary } from "./gitleaks.ts";
 
 export const DEFAULT_VERIFIER_IMAGE =
   "python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50";
+export const RUNNER_IMAGE_HINT =
+  "Configure a runner image with Python 3.12+ and the repository's tools";
 
 export type VerifierOptions = {
   evidence: EvidenceSink;
@@ -30,14 +33,23 @@ export type VerifierOptions = {
   outputLimitBytes?: number;
   /** Optional host file containing an executable that matches a pinned checksum. Required for local scanning. */
   gitleaksPath?: string;
+  /**
+   * Prefix for the containers and temporary directories the verifier creates. Default
+   * "agentrail-verifier". Tests pass their task prefix (AGENTS.md: `sf-p<phase>-<task>-*`).
+   */
+  namePrefix?: string;
 };
 
 /** Additional file operations used by the built-in gates and their in-process fakes. */
 export interface ExecutionWorkspace extends VerifierWorkspace {
   readonly verifyCommands?: Record<string, string>;
-  writeFile?(rev: Revision, path: string, data: Uint8Array): Promise<void>;
   installScanner?(): Promise<void>;
   reset?(rev: Revision): Promise<void>;
+}
+
+interface LogCapturingWorkspace extends ExecutionWorkspace {
+  writeFile: NonNullable<VerifierWorkspace["writeFile"]>;
+  captureLogs(sink: EvidenceSink, links: EvidenceLink[]): void;
 }
 
 type Allocation = {
@@ -49,15 +61,9 @@ type Allocation = {
 type ScopeOptions = {
   runner?: string;
   signal: AbortSignal;
-  evidence: EvidenceSink;
-  links?: EvidenceLink[];
   scanOnly?: boolean;
   timeoutMs?: number;
 };
-const scopes = new WeakMap<
-  VerifierWorkspace,
-  (options: ScopeOptions) => Promise<ExecutionWorkspace>
->();
 
 export function relativePath(path: string): string {
   if (
@@ -185,7 +191,7 @@ export function createVerifierProvider(options: VerifierOptions): VerifierProvid
       ? createLocalProvider()
       : createDockerProvider({
           image: DEFAULT_VERIFIER_IMAGE,
-          containerNamePrefix: "sf-p1-02-verifier",
+          containerNamePrefix: options.namePrefix ?? "agentrail-verifier",
         }));
   const limit = options.outputLimitBytes ?? 64 * 1024;
   if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid verifier output limit");
@@ -196,13 +202,14 @@ export function createVerifierProvider(options: VerifierOptions): VerifierProvid
     const lifecycle = new AbortController();
     let disposal: Promise<void> | undefined;
 
-    async function scope(config: ScopeOptions): Promise<ExecutionWorkspace> {
+    async function scope(config: ScopeOptions): Promise<LogCapturingWorkspace> {
       const signal = AbortSignal.any([pass.signal, config.signal, lifecycle.signal]);
       signal.throwIfAborted();
       const name = config.runner ?? pass.runner;
       if (name && !options.resolveRunner)
         throw new VerifierError("The named verifier runner is unresolved");
       const runner = (await options.resolveRunner?.(name)) ?? {};
+      signal.throwIfAborted();
       if (
         runner.egress?.allow.length &&
         (!options.sandboxProvider || !provider.capabilities().egressControl)
@@ -212,6 +219,8 @@ export function createVerifierProvider(options: VerifierOptions): VerifierProvid
       const spec = sandboxSpec(runner, kind === "local");
       const revisions = new Map<Revision, Allocation>();
       let closed = false;
+      let evidence = options.evidence;
+      let links: EvidenceLink[] | undefined;
 
       async function prepare(box: Sandbox, rev: Revision): Promise<Sandbox> {
         signal.throwIfAborted();
@@ -227,12 +236,16 @@ export function createVerifierProvider(options: VerifierOptions): VerifierProvid
               },
               signal,
               limit,
-              config.evidence,
+              evidence,
               `${rev} setup`,
-              config.links,
+              links,
             );
             if (result.reason === "timeout")
               throw new DOMException("Runner setup timed out", "TimeoutError");
+            if (result.code === 126 || result.code === 127)
+              throw new VerifierError(
+                `${rev} runner setup could not execute. ${RUNNER_IMAGE_HINT}.`,
+              );
             if (result.reason !== "exit" || result.code !== 0)
               throw new VerifierError(`${rev} runner setup failed`);
           }
@@ -259,20 +272,15 @@ export function createVerifierProvider(options: VerifierOptions): VerifierProvid
 
       return {
         verifyCommands: runner.verify_commands ?? {},
+        captureLogs(sink, destination) {
+          evidence = sink;
+          links = destination;
+        },
         async exec(rev, command, commandSignal) {
           const cwd = posix.join("checkout", relativePath(command.cwd ?? "."));
           const combined = commandSignal ? AbortSignal.any([signal, commandSignal]) : signal;
           combined.throwIfAborted();
-          return run(
-            await forRev(rev),
-            cwd,
-            command,
-            combined,
-            limit,
-            config.evidence,
-            rev,
-            config.links,
-          );
+          return run(await forRev(rev), cwd, command, combined, limit, evidence, rev, links);
         },
         async readFile(rev, path) {
           const target = posix.join("checkout", relativePath(path));
@@ -287,7 +295,12 @@ export function createVerifierProvider(options: VerifierOptions): VerifierProvid
         async installScanner() {
           if (!config.scanOnly)
             throw new VerifierError("Scanner tooling requires a dedicated workspace");
-          const binary = await scannerBinary(kind, signal, options.gitleaksPath);
+          const binary = await scannerBinary(
+            kind,
+            signal,
+            options.gitleaksPath,
+            options.namePrefix ?? "agentrail-verifier",
+          );
           const box = await forRev("head");
           await box.files.write("checkout/control/gitleaks", binary);
         },
@@ -317,17 +330,28 @@ export function createVerifierProvider(options: VerifierOptions): VerifierProvid
       return pending.release;
     }
 
-    let direct: Promise<ExecutionWorkspace> | undefined;
+    let direct: Promise<LogCapturingWorkspace> | undefined;
     function directScope() {
-      direct ??= scope({ signal: pass.signal, evidence: options.evidence });
+      direct ??= scope({ signal: pass.signal });
       return direct;
     }
-    const workspace: VerifierWorkspace = {
+    const workspace: VerifierPass = {
+      forGate(gate, signal) {
+        return scope({
+          signal,
+          ...(gate.spec.runner ? { runner: gate.spec.runner } : {}),
+          timeoutMs: gate.timeoutMs,
+          scanOnly: gate.spec.kind === "builtin.secret_scan",
+        });
+      },
       async exec(rev, command, signal) {
         return (await directScope()).exec(rev, command, signal);
       },
       async readFile(rev, path) {
         return (await directScope()).readFile(rev, path);
+      },
+      async writeFile(rev, path, data) {
+        await (await directScope()).writeFile(rev, path, data);
       },
       async dispose() {
         lifecycle.abort();
@@ -343,7 +367,6 @@ export function createVerifierProvider(options: VerifierOptions): VerifierProvid
         await disposal;
       },
     };
-    scopes.set(workspace, scope);
     return workspace;
   };
 }
@@ -361,21 +384,19 @@ export async function inExecution(
   const evidence: EvidenceLink[] = [];
   const deadline = AbortSignal.timeout(ctx.gate.timeoutMs);
   const signal = AbortSignal.any([deadline, ctx.signal]);
-  const factory = scopes.get(ctx.workspace);
-  let workspace: ExecutionWorkspace | undefined;
+  const provided: VerifierPass = ctx.workspace;
+  let owned: VerifierWorkspace | undefined;
   let outcome: GateOutcome | undefined;
   try {
-    workspace = factory
-      ? await factory({
-          ...(ctx.gate.spec.runner ? { runner: ctx.gate.spec.runner } : {}),
-          signal,
-          evidence: ctx.evidence,
-          links: evidence,
-          timeoutMs: ctx.gate.timeoutMs,
-          scanOnly: ctx.gate.spec.kind === "builtin.secret_scan",
-        })
-      : withEvidence(ctx.workspace, ctx.evidence, evidence);
-    outcome = await evaluate(workspace, signal, evidence);
+    // Direct evaluator callers can pass a VerifierPass. The engine already supplies the gate scope.
+    owned = await provided.forGate?.(ctx.gate, signal);
+    const workspace: ExecutionWorkspace = owned ?? provided;
+    if ("captureLogs" in workspace && typeof workspace.captureLogs === "function") {
+      workspace.captureLogs(ctx.evidence, evidence);
+      outcome = await evaluate(workspace, signal, evidence);
+    } else {
+      outcome = await evaluate(withEvidence(workspace, ctx.evidence, evidence), signal, evidence);
+    }
     signal.throwIfAborted();
   } catch (error) {
     const timedOut =
@@ -396,9 +417,9 @@ export async function inExecution(
               : "Verifier operation failed",
         };
   }
-  if (factory && workspace) {
+  if (owned) {
     try {
-      await workspace.dispose();
+      await owned.dispose();
     } catch {
       outcome = { result: "error", summary: "Could not dispose the verifier sandbox" };
     }

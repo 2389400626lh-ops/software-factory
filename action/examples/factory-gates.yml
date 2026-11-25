@@ -1,0 +1,43 @@
+# An example workflow that runs the factory's gates on pull requests. Copy it to
+# .github/workflows/factory-gates.yml.
+#
+# Why pull_request_target: the workflow and the checkout come from the base branch, so a pull
+# request can't edit the job that judges it. The PR's code never runs on the runner itself; the
+# verifier fetches the head commit into a Docker sandbox with no network and no credentials, and
+# .factory/ is read at the base revision. Don't add steps that check out or run the PR's head here,
+# and don't use isolation: local with this trigger.
+#
+# In this repository the action is ./action. Elsewhere use
+#   agentrail-co/software-factory/action@<full commit SHA> # <tag>
+name: Factory gates
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, labeled, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: write
+  statuses: read
+
+concurrency:
+  group: factory-gates-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: Factory gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the base revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the factory's gates
+        uses: ./action
+        with:
+          # This repository's runner image: Bun 1.4.5 and Node 24 (examples/runners/factory-ci.yaml).
+          runner-dockerfile: action/runner/Dockerfile

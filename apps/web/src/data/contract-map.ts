@@ -39,6 +39,7 @@ import type {
   BlockedReason,
   Candidate,
   CandidateStatus,
+  ChangeResolution,
   Decision,
   Domain,
   FanoutState,
@@ -159,6 +160,22 @@ export function isVerifyOnly(
   return stages.length > 0 && stages.every((s) => !NOT_VERIFY_ONLY.has(s.kind));
 }
 
+/**
+ * Where a verify-only run stands with the forge, from its status and the reason the server gave:
+ * passing verifications wait for a person to merge on GitHub (there is no factory approval), and
+ * `change.resolved` ends the run as `succeeded` (merged) or `rejected` (closed).
+ */
+export function forgeStatusOf(
+  status: ContractRunSummary["status"],
+  reason: string | undefined,
+): string | undefined {
+  if (status === "awaiting_approval") return "waiting for someone to merge it on GitHub";
+  if (status === "succeeded" && reason === "change_merged") return "merged on GitHub";
+  if (status === "rejected" && reason === "change_closed")
+    return "closed on GitHub without merging";
+  return undefined;
+}
+
 export function toRunSummary(run: ContractRunSummary): RunSummary {
   const requester = run.requester ?? run.initiator;
   const out: RunSummary = {
@@ -190,7 +207,11 @@ export function toRunSummary(run: ContractRunSummary): RunSummary {
   if (run.parentRunId) out.parentRunId = run.parentRunId;
   if (run.artifact) out.artifactHash = run.artifact.hash;
   if (run.approvals?.eligible) out.eligibleApproverIds = run.approvals.eligible.map((p) => p.id);
-  if (isVerifyOnly(run.stages)) out.verifyOnly = true;
+  if (isVerifyOnly(run.stages)) {
+    out.verifyOnly = true;
+    const forge = forgeStatusOf(run.status, run.reason);
+    if (forge) out.forgeStatus = forge;
+  }
   return out;
 }
 
@@ -213,17 +234,67 @@ export function toArtifactRef(a: BoundArtifact): ArtifactRef {
   return out;
 }
 
-/** One gate row: a pending or running gate takes its state as its result. */
-export function toGateEvidence(row: GateRow): GateEvidence {
+/** Why a pass did not run a gate: its tier (from the plan, when it had one) and where it stopped. */
+export type NotRun = { stoppedAt?: string; tier?: string };
+
+/** The engine's words for a gate the pass did not run (packages/gates `runGatePass`). */
+export function notRunText(info: NotRun, kind: string): string {
+  if (info.stoppedAt === undefined)
+    return "Not run: the pass ended without a result for this gate.";
+  return info.tier === "judge" || (info.tier === undefined && kind === "llm_judge")
+    ? `Not run: the judge runs only once every mandatory gate has passed, and ${info.stoppedAt} did not.`
+    : `Not run: the pass stopped at ${info.stoppedAt}.`;
+}
+
+/**
+ * Gates that the latest pass over each artifact version did not run, keyed `gate@hash`: the pass
+ * completed (`gate.pass_completed`) and they have no result, because the engine stopped after a
+ * tier with a mandatory failure (§5.5). The contract's GateRow has no "not run" state, so a pending
+ * row alone can't tell; the run's events can.
+ */
+export function notRunGates(events: readonly FactoryEvent[]): Map<string, NotRun> {
+  const open = new Map<string, Map<string, string | undefined>>();
+  const out = new Map<string, NotRun>();
+  for (const e of events) {
+    if (e.type === "gate.pass_started") {
+      const tiers = new Map((e.payload.plan ?? []).map((g) => [g.gate, g.tier] as const));
+      const hash = e.payload.artifactHash;
+      open.set(hash, new Map(e.payload.gates.map((g) => [g, tiers.get(g)])));
+      for (const key of [...out.keys()]) if (key.endsWith(`@${hash}`)) out.delete(key);
+    } else if (e.type === "gate.result_recorded") {
+      open.get(e.payload.artifactHash)?.delete(e.payload.gate);
+    } else if (e.type === "gate.pass_completed") {
+      const hash = e.payload.artifactHash;
+      for (const [gate, tier] of open.get(hash) ?? []) {
+        out.set(`${gate}@${hash}`, {
+          ...(e.payload.stoppedAt === undefined ? {} : { stoppedAt: e.payload.stoppedAt }),
+          ...(tier === undefined ? {} : { tier }),
+        });
+      }
+      open.delete(hash);
+    }
+  }
+  return out;
+}
+
+/**
+ * One gate row: a pending or running gate takes its state as its result; a gate the pass did not
+ * run (`notRun`) is "not_run", with the reason.
+ */
+export function toGateEvidence(row: GateRow, notRun?: NotRun): GateEvidence {
+  const skipped = notRun !== undefined && row.state !== "done";
   const out: GateEvidence = {
     gate: row.name,
     kind: row.kind,
     enforcement: row.enforcement,
-    result: row.state === "done" ? (row.result ?? "error") : row.state,
-    summary: row.summary ?? (row.state === "done" ? (row.result ?? "") : row.state),
+    result: skipped ? "not_run" : row.state === "done" ? (row.result ?? "error") : row.state,
+    summary: skipped
+      ? "Not run"
+      : (row.summary ?? (row.state === "done" ? (row.result ?? "") : row.state)),
     artifactHash: row.artifactHash,
   };
-  if (row.detail) out.detail = row.detail;
+  if (skipped) out.detail = row.detail ?? notRunText(notRun, row.kind);
+  else if (row.detail) out.detail = row.detail;
   if (row.reproduce) out.reproduce = row.reproduce;
   if (row.findings) out.findings = row.findings;
   if (row.evidence) out.evidence = row.evidence;
@@ -236,7 +307,10 @@ export function toGateEvidence(row: GateRow): GateEvidence {
 }
 
 /** Every card's gate rows, newest card first, one row per (gate, artifact hash). */
-export function flattenEvidence(cards: readonly EvidenceCard[]): GateEvidence[] {
+export function flattenEvidence(
+  cards: readonly EvidenceCard[],
+  notRun: ReadonlyMap<string, NotRun> = new Map(),
+): GateEvidence[] {
   const seen = new Set<string>();
   const out: GateEvidence[] = [];
   for (const card of cards) {
@@ -244,7 +318,7 @@ export function flattenEvidence(cards: readonly EvidenceCard[]): GateEvidence[] 
       const key = `${row.name}@${row.artifactHash}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      out.push(toGateEvidence(row));
+      out.push(toGateEvidence(row, notRun.get(key)));
     }
   }
   return out;
@@ -758,6 +832,35 @@ export function toRunEvent(e: FactoryEvent, people?: ReadonlyMap<string, Princip
 
 /* ------------------------------------------------------------------ run detail */
 
+/** How the run's pull request ended on the forge: the latest `change.resolved`, and any revert. */
+export function resolutionOf(
+  events: readonly FactoryEvent[],
+  people?: ReadonlyMap<string, Principal>,
+): ChangeResolution | undefined {
+  let out: ChangeResolution | undefined;
+  const name = (p: ContractPrincipal | undefined) =>
+    p === undefined ? undefined : (people?.get(p.id)?.name ?? p.displayName ?? p.id);
+  for (const e of events) {
+    if (e.type === "change.resolved") {
+      const by = name(e.payload.by);
+      out = {
+        kind: e.payload.resolution,
+        at: ms(e.occurredAt),
+        ...(by === undefined ? {} : { by }),
+        ...(e.payload.url === undefined ? {} : { url: e.payload.url }),
+      };
+    } else if (e.type === "change.reverted" && out) {
+      const by = name(e.payload.by);
+      out.reverted = {
+        at: ms(e.occurredAt),
+        ...(by === undefined ? {} : { by }),
+        ...(e.payload.url === undefined ? {} : { url: e.payload.url }),
+      };
+    }
+  }
+  return out;
+}
+
 export function toRunDetail(
   res: RunDetailResponse,
   people?: ReadonlyMap<string, Principal>,
@@ -770,7 +873,7 @@ export function toRunDetail(
     card?.approving[0];
   const detail: RunDetail = {
     ...summary,
-    evidence: flattenEvidence(res.evidence),
+    evidence: flattenEvidence(res.evidence, notRunGates(res.events)),
     claims: (card?.claims ?? []).map((c) => ({ text: c.text })),
     files: card?.files ?? [],
     attempts: (card?.history ?? []).map(toAttempt),
@@ -805,7 +908,13 @@ export function toRunDetail(
   if (res.run.fanout) detail.fanout = toFanout(res.run.fanout, summary.startedAt);
   const question = openQuestion(res.events);
   if (question) detail.question = question;
-  if (isVerifyOnly(res.run.stages, res.events)) detail.verifyOnly = true;
+  if (isVerifyOnly(res.run.stages, res.events)) {
+    detail.verifyOnly = true;
+    const forge = forgeStatusOf(res.run.status, res.run.reason);
+    if (forge) detail.forgeStatus = forge;
+  }
+  const resolution = resolutionOf(res.events, people);
+  if (resolution) detail.resolution = resolution;
   return detail;
 }
 

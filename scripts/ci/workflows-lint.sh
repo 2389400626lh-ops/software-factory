@@ -16,4 +16,6 @@ if ! command -v actionlint > /dev/null 2>&1; then
 fi
 
 actionlint
+# The example workflow a repository copies to run the factory's gates (action/README).
+actionlint action/examples/*.yml
 echo "workflows: ok"

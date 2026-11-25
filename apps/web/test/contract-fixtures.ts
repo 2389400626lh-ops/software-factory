@@ -10,6 +10,7 @@ import type {
   EvidenceCard,
   FactoryEvent,
   InboxItem,
+  LedgerEntry,
   RunDetailResponse,
   RunSummary,
 } from "@agentrail/contracts";
@@ -23,6 +24,12 @@ function readYaml<T>(path: string): T[] {
     return d.toJS() as T;
   });
 }
+
+/** examples/ledger/ledger.jsonl: what GET /api/v0/ledger serves. */
+export const exampleLedger: LedgerEntry[] = readFileSync(`${examples}ledger/ledger.jsonl`, "utf8")
+  .split("\n")
+  .filter((line) => line.trim() !== "")
+  .map((line) => JSON.parse(line) as LedgerEntry);
 
 export const exampleRuns = readYaml<RunSummary>("read-models/run-summaries.yaml");
 export const exampleCard = readYaml<EvidenceCard>(

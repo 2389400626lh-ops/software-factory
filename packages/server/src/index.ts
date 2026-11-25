@@ -4,6 +4,7 @@ export {
   CSP,
   createApp,
   HEAD_HEADER,
+  isTimestamp,
   parseAction,
   SECURITY_HEADERS,
 } from "./app.ts";
@@ -13,14 +14,32 @@ export {
   type CoreSourceOptions,
   coreSource,
 } from "./core-source.ts";
-export { type DemoData, demoData, toEvents } from "./demo.ts";
-export { createProjection, type Projection, runIdOf, summarizeGates } from "./projection.ts";
+export {
+  DEMO_GATES,
+  DEMO_TIERS,
+  type DemoData,
+  type DemoGate,
+  type DemoTier,
+  demoData,
+  type SimulatedPass,
+  simulatePass,
+  toEvents,
+} from "./demo.ts";
+export {
+  createProjection,
+  notRunReason,
+  type Projection,
+  runIdOf,
+  summarizeGates,
+  tierOfKind,
+} from "./projection.ts";
 export { type Listening, PortInUseError, type Serve, type ServeOptions } from "./serve.ts";
 export { type RunningServer, type StartOptions, startServer } from "./server.ts";
 export {
   type EventsQuery,
   type EventsResult,
   isEventId,
+  type LedgerQuery,
   LOCAL_OWNER,
   type MemorySourceOptions,
   memorySource,

@@ -11,7 +11,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useMe, usePeople, useRun } from "@/data/react";
-import { minutes, money } from "@/lib/format";
+import { minutes, money, relative } from "@/lib/format";
 import { currentEvidence, quorumStatus } from "@/model/approval";
 import type { RunDetail } from "@/model/types";
 import { ApprovalsTab } from "./run/ApprovalsTab";
@@ -166,6 +166,7 @@ export function RunDetailScreen() {
               : `requested by ${people.get(run.requesterId)?.name ?? run.requesterId} · ${run.workItem.ref}`}
           </span>
         </div>
+        {verifyOnly && <ForgeStatus run={run} />}
         <StageRail stages={run.stages} labeled />
       </header>
 
@@ -182,6 +183,63 @@ export function RunDetailScreen() {
       </div>
     </div>
   );
+}
+
+/**
+ * Where a verify-only run's pull request stands on GitHub, in one plain sentence. There is no
+ * factory approval for these runs: a person merging the PR on GitHub is the approval, and
+ * `change.resolved` ends the run (docs/phase-1/plan.md, Wave 2 decisions).
+ */
+export function ForgeStatus({ run, now = Date.now() }: { run: RunDetail; now?: number }) {
+  const pr = run.artifact?.pr;
+  const prText = pr ? `PR #${pr.number}` : (run.artifact?.label ?? "the pull request");
+  const prLink = (url: string | undefined) =>
+    url ? (
+      <a href={url} target="_blank" rel="noreferrer">
+        {prText}
+      </a>
+    ) : (
+      prText
+    );
+  const r = run.resolution;
+  if (r) {
+    const by = r.by ? ` by ${r.by}` : "";
+    return (
+      <p className="sf-run__forge" data-forge-status={r.reverted ? "reverted" : r.kind}>
+        {r.kind === "merged" ? (
+          <>
+            {prLink(r.url ?? pr?.url)} was merged on GitHub{by}{" "}
+            <time dateTime={new Date(r.at).toISOString()}>{relative(r.at, now)}</time>.
+            {r.reverted && (
+              <>
+                {" "}
+                It was reverted
+                {r.reverted.by ? ` by ${r.reverted.by}` : ""}{" "}
+                <time dateTime={new Date(r.reverted.at).toISOString()}>
+                  {relative(r.reverted.at, now)}
+                </time>
+                .
+              </>
+            )}
+          </>
+        ) : (
+          <>
+            {prLink(r.url ?? pr?.url)} was closed on GitHub without merging{by}{" "}
+            <time dateTime={new Date(r.at).toISOString()}>{relative(r.at, now)}</time>.
+          </>
+        )}
+      </p>
+    );
+  }
+  if (run.state === "awaiting_approval") {
+    return (
+      <p className="sf-run__forge" data-forge-status="awaiting_merge">
+        The gates passed. Waiting for someone to merge {prLink(pr?.url)} on GitHub: for a
+        verify-only run, that merge is the approval.
+      </p>
+    );
+  }
+  return null;
 }
 
 function TabBody({ tab, run, onTab }: { tab: RunTab; run: RunDetail; onTab: (t: RunTab) => void }) {

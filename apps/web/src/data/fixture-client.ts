@@ -130,7 +130,10 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     const pending = run.evidence.filter(
       (e) =>
         e.artifactHash === hash &&
-        (e.result === "pending" || e.result === "running" || e.result === "error"),
+        (e.result === "pending" ||
+          e.result === "running" ||
+          e.result === "not_run" ||
+          e.result === "error"),
     );
     pending.forEach((e, i) => {
       scheduler.after(startDelay + i * 450, () => {

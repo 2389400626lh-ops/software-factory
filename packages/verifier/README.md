@@ -7,12 +7,16 @@ register `createCommandEvaluator()`, `createFailToPassEvaluator()` and
 
 ## Isolation and checkouts
 
-- **Docker by default.** Each gate gets its own container, and fail-to-pass uses
-  separate containers for base, head and any head rerun. The default is a
-  digest-pinned Python 3.13 image. A runner can select an image with Python 3.12+
-  and the project toolchain. Supply `resolveRunner(name)` to get the trusted runner
-  spec. The gate's runner takes precedence over the pass runner. Resolve
-  devcontainers to images before calling the provider.
+- **Docker by default.** The provider stages the revisions once per pass workspace
+  and supplies an isolated workspace through `forGate`. Containers start when
+  a gate first accesses a revision. Fail-to-pass uses separate containers for
+  base, head and any head rerun. The default is a small, digest-pinned
+  `python:3.13-slim` image that provides the verifier's file-transfer tools
+  without bundling project toolchains. Real repositories need a runner image
+  with Python 3.12+, the project's tools and its test dependencies. For example,
+  this repository needs Bun and Node 24. Supply `resolveRunner(name)` to load the
+  trusted runner spec. The gate's runner takes precedence over the pass runner.
+  Resolve devcontainers to images before calling the provider.
 - **Local is direct execution.** Set `isolation: "local"` explicitly for trusted
   fixtures or CI jobs. This uses temporary directories and separate process
   groups on the host. The process can access the host filesystem and network at
@@ -33,9 +37,9 @@ contents. The source can be a local path or a direct HTTPS Git endpoint
 supporting fetch by commit ID. HTTPS authentication comes from
 `gitAuth(url, signal)` as an `{ authorization }` header value. It is available
 only to the host Git fetch process. Redirects, ambient Git configuration and
-interactive credential prompts are disabled. The engine disposes the provider
-workspace when the pass finishes, which removes the temporary Git store and
-any remaining sandbox allocations.
+interactive credential prompts are disabled. The engine disposes gate workspaces
+after each attempt and the pass workspace after the execution tier. Disposing
+the pass workspace removes the temporary Git store and any remaining containers.
 
 ## Gate decisions
 
@@ -44,8 +48,9 @@ any remaining sandbox allocations.
   `{{ runner.verify_commands.<name> }}`. An integration may supply additional
   trusted bindings through `createCommandEvaluator({ bindings })`. The
   interpolated text becomes shell source. Exit 0 passes, any other code or a
-  timeout fails, and transport problems return an error. The rendered command
-  is the reproduce command.
+  timeout fails, and transport problems return an error. Exit 126 or 127 includes
+  a hint to configure a runner image with the repository's tools. The rendered
+  command is the reproduce command.
 - **`builtin.fail_to_pass`** selects changed JavaScript and TypeScript
   `*.test.*`, `*.spec.*` and `__tests__` files, pytest's `test_*.py` and
   `*_test.py`, and Go's `*_test.go`. The evaluator factory accepts
@@ -53,8 +58,9 @@ any remaining sandbox allocations.
   has no discovery options. JS framework detection uses the nearest applicable
   package manifest and recognizes test scripts, Vitest or Jest dependencies,
   and Bun package-manager declarations. JS tools can come from
-  `node_modules/.bin` or the image PATH. The provider copies just the selected
-  head test files to the base checkout and runs them against base code.
+  `node_modules/.bin` or the image PATH. The gate uses the workspace's
+  `writeFile` to copy just the selected head tests to base and runs them against
+  base code. A workspace without `writeFile` returns an error.
   Baseline assertion failures must pass by identity on head, and all executed
   head tests must pass. A head assertion failure gets one rerun in a clean
   checkout. Recovery marks the gate flaky. Missing tests yield inconclusive
@@ -83,7 +89,8 @@ source ~/.nvm/nvm.sh && nvm use
 bun run check
 CI=true bun run test packages/verifier/test/docker.test.ts
 CI=true bun test packages/verifier/test/docker.test.ts
-docker ps -a --filter 'name=sf-p1-02-' --format '{{.Names}}'
+docker ps -a --filter 'name=sf-p1-15-' --format '{{.Names}}'   # the Docker test's prefix
+docker ps -a --filter 'name=agentrail-verifier' --format '{{.Names}}'   # the product default (`namePrefix`)
 ```
 
 The Docker test builds a fixture image and runs Vitest, pytest, command, and

@@ -1,0 +1,53 @@
+# Verify-only mode (architecture plan §5.5, Milestone 1a): the factory's gates on a pull request
+# that another agent or a person opened. An intake source with `type: github.pull_request`
+# (factory.yaml, `verify_prs`) picks the PRs; this workflow's one stage is the gate pass.
+#
+# The configuration is read from the PR's base revision, never its head, so a PR can't remove the
+# gates it is judged by; protected_paths flags any edit to .factory/ itself.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata:
+  name: verify.pull-request
+  domain: software
+  version: 1
+  description: The Milestone 1a gates on a pull request from any agent or person.
+spec:
+  stages:
+    - id: verify
+      kind: gate
+      # Bun 1.4.5 and Node 24 (runners/factory-ci.yaml), for dogfooding this repository.
+      runner: factory-ci
+      gates:
+        - protected_paths
+        - diff_limits
+        - secret_scan
+        - tests
+        - fail_to_pass
+        - required_checks
+        - ai_review
+
+  # protected_paths and secret_scan are reusable gates in ../gates/.
+  gates:
+    diff_limits:
+      { kind: builtin.diff_limits, max_files: 40, max_lines: 1500, enforcement: soft_mandatory }
+    tests:
+      {
+        kind: command,
+        run: "{{ runner.verify_commands.test }}",
+        timeout: 30m,
+        enforcement: hard_mandatory,
+      }
+    fail_to_pass: { kind: builtin.fail_to_pass, timeout: 20m, enforcement: soft_mandatory }
+    # Name the CI checks explicitly: branch protection may also require "Factory gates", and this
+    # gate must not wait on itself.
+    required_checks:
+      {
+        kind: builtin.required_checks,
+        checks: ["CI passed"],
+        timeout: 45m,
+        enforcement: hard_mandatory,
+      }
+    # Runs only with a model catalog and model-proxy access; otherwise it is recorded as an
+    # error, which an advisory gate never blocks on.
+    ai_review:
+      { kind: llm_judge, rubric: rubrics/code.md, model: "openai/*", enforcement: advisory }

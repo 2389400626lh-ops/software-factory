@@ -78,7 +78,7 @@ export function selectModel(
 /**
  * Known agent bot logins and the vendor whose models they run by default. A heuristic: some
  * of these agents can run other vendors' models, so run metadata, when there is any, should
- * win (pass `authorModel` to the evaluator).
+ * win (supply `change.author.agent` or the evaluator's `authorModel` lookup).
  */
 export const KNOWN_AGENT_LOGINS: Readonly<Record<string, AuthorModel>> = {
   "claude[bot]": { vendor: "anthropic" },

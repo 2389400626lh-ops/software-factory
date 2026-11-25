@@ -1,0 +1,322 @@
+/**
+ * `factory gate run` and `factory ledger import` end to end: the fake GitHub, a local fixture
+ * repository, validate's real loader for the base `.factory/`, the local verifier, and a SQLite
+ * event store (in memory, or in a state directory).
+ */
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { validate } from "@agentrail/contracts";
+import { type AppCredentials, type CredentialStore, secret } from "@agentrail/github-app";
+import { parseJsonl, projectLedger } from "@agentrail/ledger";
+import { openSqlite } from "@agentrail/store";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  type FixtureRepo,
+  factoryFiles,
+  fakeGitHub,
+  fakePull,
+  fixtureRepo,
+  SLUG,
+  TOKEN,
+} from "../../verify/test/support.ts";
+import { parseArgs } from "../src/args.ts";
+import { type GateRuntime, gateRun, repoFromRemote } from "../src/gate.ts";
+import { GATE_EXIT, type GateRunArgs, parseGateArgs } from "../src/gate-args.ts";
+import { allEvents, ledgerImport, openLog } from "../src/ledger.ts";
+import { parseLedgerArgs } from "../src/ledger-args.ts";
+
+const sqliteOpen = (
+  process.versions.bun
+    ? await import("@agentrail/store/sqlite-bun")
+    : await import("@agentrail/store/sqlite-node")
+).open;
+
+const LABEL = ["factory:verify"];
+let repo: FixtureRepo;
+let base: string;
+let scratch: string;
+beforeEach(async () => {
+  repo = await fixtureRepo("sf-p1-12-cli-");
+  base = await repo.commit(factoryFiles());
+  scratch = mkdtempSync(join(tmpdir(), "sf-p1-12-cli-out-"));
+});
+afterEach(async () => {
+  await repo.dispose();
+  rmSync(scratch, { recursive: true, force: true });
+});
+
+function args(pr: number, more: Partial<GateRunArgs> = {}): GateRunArgs {
+  const parsed = parseGateArgs(["run", "--pr", String(pr), "--repo", SLUG, "--isolation", "local"]);
+  if (parsed === "help" || !parsed.ok) throw new Error("bad test args");
+  return { ...parsed.args, ...more };
+}
+
+function runtime(apiUrl: string, extra: Partial<GateRuntime> = {}) {
+  const out: string[] = [];
+  const err: string[] = [];
+  const rt: GateRuntime = {
+    openStore: (path) => openSqlite(sqliteOpen, path),
+    cwd: scratch,
+    out: (t) => out.push(t),
+    err: (t) => err.push(t),
+    env: { GITHUB_TOKEN: TOKEN, GITHUB_API_URL: apiUrl },
+    ...extra,
+  };
+  return { rt, out, err, text: () => out.join(""), errors: () => err.join("") };
+}
+
+describe("factory gate run", () => {
+  it("exits 0 when satisfied, writes the ledger entry and the job summary", async () => {
+    const head = await repo.commit({ "src/app.txt": "two\n" });
+    const gh = await fakeGitHub(repo, [
+      await fakePull(repo, { number: 3, base, head, labels: LABEL }),
+    ]);
+    try {
+      const summary = join(scratch, "summary.md");
+      const io = runtime(gh.fake.baseUrl);
+      io.rt.env = {
+        ...io.rt.env,
+        GITHUB_RUN_ID: "4242",
+        GITHUB_RUN_ATTEMPT: "2",
+        GITHUB_REPOSITORY: SLUG,
+        GITHUB_STEP_SUMMARY: summary,
+      };
+      const code = await gateRun(args(3, { ledgerOut: "out/ledger.jsonl" }), io.rt);
+      expect(io.errors()).toBe("");
+      expect(code).toBe(GATE_EXIT.satisfied);
+      expect(io.text()).toContain("PR #3 satisfied");
+      expect(io.text()).toMatch(/pass\s+tests \(hard_mandatory\)/);
+
+      const parsed = parseJsonl(readFileSync(join(scratch, "out/ledger.jsonl"), "utf8"));
+      expect(parsed.problems).toEqual([]);
+      expect(parsed.entries).toHaveLength(1);
+      expect(parsed.entries[0]).toMatchObject({
+        verifyOnly: true,
+        outcome: { value: "pending" },
+        provenance: {
+          kind: "github_action",
+          node: "gha-4242-2",
+          repo: SLUG,
+          workflowRunId: 4242,
+          workflowRunAttempt: 2,
+        },
+      });
+      expect(readFileSync(summary, "utf8")).toContain("Factory gates — success");
+      expect(gh.seed.checks?.[0]).toMatchObject({
+        conclusion: "success",
+        details_url: `https://github.com/${SLUG}/actions/runs/4242`,
+      });
+    } finally {
+      await gh.close();
+    }
+  });
+
+  it("exits 1 on a failed mandatory gate, 0 for a skipped PR, 3 for a base that doesn't validate", async () => {
+    const touchesCi = await repo.commit({ ".github/workflows/x.yml": "on: push\n" });
+    await repo.checkout(base);
+    const plain = await repo.commit({ "src/app.txt": "two\n" });
+    await repo.checkout(base);
+    const brokenBase = await repo.commit({
+      ".factory/workflows/verify.pull-request.yaml": `apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: verify.pull-request, version: 1 }
+spec:
+  stages: [{ id: verify, kind: gate, gates: [diff_limits] }]
+  gates:
+    diff_limits: { kind: builtin.diff_limits, max_files: many, enforcement: hard_mandatory }
+`,
+    });
+    const brokenHead = await repo.commit({ "src/app.txt": "three\n" });
+    const gh = await fakeGitHub(repo, [
+      await fakePull(repo, { number: 4, base, head: touchesCi, labels: LABEL }),
+      await fakePull(repo, { number: 5, base, head: plain }),
+      await fakePull(repo, { number: 6, base: brokenBase, head: brokenHead, labels: LABEL }),
+    ]);
+    try {
+      let io = runtime(gh.fake.baseUrl);
+      expect(await gateRun(args(4), io.rt)).toBe(GATE_EXIT.failed);
+      expect(io.text()).toMatch(/fail\s+protected_paths/);
+
+      io = runtime(gh.fake.baseUrl);
+      expect(await gateRun(args(5), io.rt)).toBe(GATE_EXIT.satisfied);
+      expect(io.text()).toContain("skipped (no_matching_source)");
+
+      io = runtime(gh.fake.baseUrl);
+      expect(await gateRun(args(6, { json: true }), io.rt)).toBe(GATE_EXIT.error);
+      const result = JSON.parse(io.text());
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain("does not validate");
+    } finally {
+      await gh.close();
+    }
+  });
+
+  it("exits 2 without credentials or with a bad command line", async () => {
+    const io = runtime("http://127.0.0.1:9");
+    io.rt.env = {};
+    expect(await gateRun(args(1), io.rt)).toBe(GATE_EXIT.usage);
+    expect(io.errors()).toContain("GITHUB_TOKEN");
+    expect(parseArgs(["gate", "run"])).toMatchObject({ command: "error" });
+    expect(parseArgs(["gate", "run", "--pr", "x"])).toMatchObject({ command: "error" });
+    expect(parseArgs(["gate", "run", "--pr", "3", "--isolation", "vm"])).toMatchObject({
+      command: "error",
+    });
+    expect(parseArgs(["gate", "run", "--pr", "3", "--rerun=yes"])).toMatchObject({
+      command: "error",
+    });
+    expect(parseArgs(["gate", "nope"])).toMatchObject({ command: "error" });
+    expect(
+      parseArgs(["gate", "run", "--pr=12", "--ledger-out=x.jsonl", "--state-dir", "s"]),
+    ).toMatchObject({
+      command: "gate",
+      args: { pr: 12, ledgerOut: "x.jsonl", stateDir: "s", isolation: "docker", rerun: false },
+    });
+    expect(parseLedgerArgs(["import"])).toMatchObject({ ok: false });
+    expect(parseArgs(["ledger", "import", "a.jsonl", "--state-dir=s"])).toMatchObject({
+      command: "ledger",
+      args: { file: "a.jsonl", stateDir: "s" },
+    });
+  });
+
+  it("keeps a state directory: a verified head exits with its earlier outcome unless --rerun", async () => {
+    const head = await repo.commit({ "status.txt": "broken\n" });
+    const gh = await fakeGitHub(repo, [
+      await fakePull(repo, { number: 7, base, head, labels: LABEL }),
+    ]);
+    try {
+      const state = join(scratch, "state");
+      let io = runtime(gh.fake.baseUrl);
+      expect(await gateRun(args(7, { stateDir: state }), io.rt)).toBe(GATE_EXIT.failed);
+      expect(existsSync(join(state, "factory.sqlite"))).toBe(true);
+      expect(readFileSync(join(state, ".gitignore"), "utf8")).toContain("*");
+
+      io = runtime(gh.fake.baseUrl);
+      expect(await gateRun(args(7, { stateDir: state }), io.rt)).toBe(GATE_EXIT.failed);
+      expect(io.text()).toContain("skipped (already_verified)");
+      expect(gh.seed.checks).toHaveLength(1);
+
+      io = runtime(gh.fake.baseUrl);
+      expect(await gateRun(args(7, { stateDir: state, rerun: true }), io.rt)).toBe(
+        GATE_EXIT.failed,
+      );
+      expect(gh.seed.checks).toHaveLength(2);
+    } finally {
+      await gh.close();
+    }
+  });
+
+  it("takes the repo from the origin remote, and authenticates as a stored GitHub App", async () => {
+    expect(repoFromRemote("https://github.com/acme/widgets.git")).toBe("acme/widgets");
+    expect(repoFromRemote("git@github.com:acme/widgets.git")).toBe("acme/widgets");
+    expect(repoFromRemote("ssh://git@github.com/acme/widgets")).toBe("acme/widgets");
+    expect(repoFromRemote("not a url")).toBeUndefined();
+
+    const head = await repo.commit({ "src/app.txt": "two\n" });
+    await repo.git(["remote", "add", "origin", `https://github.com/${SLUG}.git`]);
+    const gh = await fakeGitHub(repo, [
+      await fakePull(repo, { number: 8, base, head, labels: LABEL }),
+    ]);
+    try {
+      const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+      const app: AppCredentials = {
+        host: "github.com",
+        webBaseUrl: "https://github.com",
+        apiBaseUrl: gh.fake.baseUrl,
+        id: 99,
+        slug: "agentrail-factory-test",
+        name: "agentrail-factory-test",
+        clientId: "Iv1.test",
+        owner: { login: "acme", type: "Organization" },
+        htmlUrl: "https://github.com/apps/agentrail-factory-test",
+        permissions: { checks: "write" },
+        events: [],
+        createdAt: "2026-11-24T00:00:00Z",
+        installationId: 1234,
+        privateKey: secret(privateKey.export({ type: "pkcs1", format: "pem" }).toString()),
+        webhookSecret: null,
+        clientSecret: secret("test-secret-client"),
+      };
+      const { privateKey: _k, webhookSecret: _w, clientSecret: _c, ...summary } = app;
+      const store: CredentialStore = {
+        put: async () => ({ ok: true, value: undefined }),
+        get: async () => ({ ok: true, value: app }),
+        list: async () => ({ ok: true, value: { apps: [summary], problems: [] } }),
+        delete: async () => ({ ok: true, value: false }),
+      };
+      const io = runtime(gh.fake.baseUrl, { cwd: repo.dir, credentials: () => store });
+      io.rt.env = { GITHUB_API_URL: gh.fake.baseUrl };
+      const parsed = parseGateArgs(["run", "--pr", "8", "--isolation", "local"]);
+      if (parsed === "help" || !parsed.ok) throw new Error("bad args");
+      expect(await gateRun(parsed.args, io.rt)).toBe(GATE_EXIT.satisfied);
+      expect(gh.fake.requests.some((r) => r.path === "/app/installations/1234/access_tokens")).toBe(
+        true,
+      );
+      expect(gh.seed.checks?.[0]?.conclusion).toBe("success");
+    } finally {
+      await gh.close();
+    }
+  });
+});
+
+describe("factory ledger import", () => {
+  it("imports an Action's ledger file once, however often it runs", async () => {
+    const head = await repo.commit({ "src/app.txt": "two\n" });
+    const gh = await fakeGitHub(repo, [
+      await fakePull(repo, { number: 9, base, head, labels: LABEL }),
+    ]);
+    let exported: string;
+    try {
+      const io = runtime(gh.fake.baseUrl);
+      io.rt.env = { ...io.rt.env, GITHUB_RUN_ID: "77", GITHUB_REPOSITORY: SLUG };
+      expect(await gateRun(args(9, { ledgerOut: "ledger.jsonl" }), io.rt)).toBe(0);
+      exported = readFileSync(join(scratch, "ledger.jsonl"), "utf8");
+    } finally {
+      await gh.close();
+    }
+    // A bad line is reported, not fatal.
+    writeFileSync(join(scratch, "ledger.jsonl"), `${exported}not json\n`);
+
+    const state = join(scratch, "laptop");
+    const rt = runtime("http://127.0.0.1:9").rt;
+    const report = (lines: string[]) => ({
+      ...rt,
+      out: (t: string) => lines.push(t),
+      err: (t: string) => lines.push(t),
+    });
+    const first: string[] = [];
+    expect(
+      await ledgerImport({ file: "ledger.jsonl", stateDir: state, json: false }, report(first)),
+    ).toBe(0);
+    expect(first.join("")).toContain("1 added, 0 updated, 0 unchanged, 1 bad line");
+    const second: string[] = [];
+    expect(
+      await ledgerImport({ file: "ledger.jsonl", stateDir: state, json: true }, report(second)),
+    ).toBe(0);
+    expect(JSON.parse(second.at(-1) as string)).toMatchObject({
+      added: [],
+      unchanged: [expect.any(String)],
+    });
+
+    const log = await openLog(rt, state);
+    try {
+      const events = await allEvents(log.source);
+      expect(events.filter((e) => e.type === "ledger.entry_imported")).toHaveLength(1);
+      for (const e of events) expect(validate("Event", e).ok).toBe(true);
+      const [entry] = parseJsonl(exported).entries;
+      expect(projectLedger(events)).toEqual([entry]);
+    } finally {
+      await log.close();
+    }
+
+    writeFileSync(join(scratch, "junk.jsonl"), "nope\n");
+    const junk: string[] = [];
+    expect(
+      await ledgerImport({ file: "junk.jsonl", stateDir: state, json: false }, report(junk)),
+    ).toBe(1);
+    expect(
+      await ledgerImport({ file: "missing.jsonl", stateDir: state, json: false }, report([])),
+    ).toBe(2);
+  });
+});

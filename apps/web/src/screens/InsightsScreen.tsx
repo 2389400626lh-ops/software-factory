@@ -1,34 +1,42 @@
 /**
- * Insights (minimal): cost per accepted outcome, autonomy %, approval latency, acceptance; and a
- * ledger of what effectors changed. Numbers come from model/insights.ts over the fixture ledger.
+ * Insights v0 (§5.10 item 7) from the run ledger: cost per accepted outcome, autonomy, approval
+ * latency and acceptance, per week and per kind of task; the failures that keep coming back and
+ * the flaky tests; recent merges. Every number is `@agentrail/ledger`'s (model/insights.ts), over
+ * `GET /api/v0/ledger` or the fixture ledger.
  */
-import { AgentLedger, type LedgerEntry } from "@/components/ui/agent-ledger";
+import type { LedgerEntry } from "@agentrail/contracts";
+import { Link } from "@tanstack/react-router";
+import { AgentLedger, type LedgerEntry as EffectEntry } from "@/components/ui/agent-ledger";
 import { ChangeSummary } from "@/components/ui/change-summary";
+import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatCard } from "@/components/ui/stat-card";
 import { toast } from "@/components/ui/toaster";
 import { TrendChart } from "@/components/ui/trend-chart";
-import { useLedger, useRuns } from "@/data/react";
-import { minutes, money } from "@/lib/format";
+import { useFactory, useLedger } from "@/data/react";
+import { minutes, money, plural } from "@/lib/format";
 import {
-  acceptance,
-  approvalLatency,
-  autonomyPercent,
-  costPerAccepted,
-  costPerAcceptedByKind,
-  type LedgerOutcome,
-  weekly,
+  type InsightsView,
+  insightsView,
+  ledgerNow,
+  OUTCOME_LABEL,
+  pctChange,
+  series,
+  toMinutes,
 } from "@/model/insights";
 
-const pctChange = (series: (number | null)[]): number | undefined => {
-  const [prev, last] = series.slice(-2);
-  if (prev == null || last == null || prev === 0) return undefined;
-  return +((100 * (last - prev)) / prev).toFixed(1);
-};
+const round = (n: number | null) => (n === null ? "—" : `${Math.round(n)}%`);
 
 export function InsightsScreen() {
   const ledger = useLedger();
-  const runs = useRuns();
+  const { client } = useFactory();
+  if (ledger.error && !ledger.data) {
+    return (
+      <div className="sf-page">
+        <EmptyState title="Couldn't load the ledger" text={ledger.error} />
+      </div>
+    );
+  }
   if (!ledger.data) {
     return (
       <div className="sf-page">
@@ -36,17 +44,52 @@ export function InsightsScreen() {
       </div>
     );
   }
-  const rows = ledger.data;
-  const weeks = [...new Set(rows.map((r) => r.week))].sort((a, b) => a - b);
-  const labels = weeks.map((w) => `W${w}`);
-  const last = rows.filter((r) => r.week === weeks.at(-1));
-  const cpa = weekly(rows, weeks, costPerAccepted);
-  const auto = weekly(rows, weeks, autonomyPercent);
-  const p50 = weekly(rows, weeks, (r: LedgerOutcome[]) => approvalLatency(r).p50);
-  const untouched = weekly(rows, weeks, (r: LedgerOutcome[]) => acceptance(r)?.untouched ?? null);
-  const byKind = costPerAcceptedByKind(rows);
-  const acc = acceptance(last);
-  const lat = approvalLatency(last);
+  const entries = ledger.data;
+  if (entries.length === 0) {
+    return (
+      <div className="sf-page">
+        <header className="sf-page__head">
+          <h1>Insights</h1>
+        </header>
+        <EmptyState
+          title="No ledger entries yet"
+          text="A run gets a ledger entry once its first gate pass completes or it ends. Verify a pull request and come back."
+          action={<Link to="/runs">See the runs</Link>}
+          tall
+        />
+      </div>
+    );
+  }
+  const view = insightsView(entries, ledgerNow(entries, Date.now()));
+  return (
+    <InsightsBody
+      view={view}
+      entries={entries}
+      source={client.source === "api" ? "run ledger" : "fixture ledger"}
+    />
+  );
+}
+
+function InsightsBody({
+  view,
+  entries,
+  source,
+}: {
+  view: InsightsView;
+  entries: LedgerEntry[];
+  source: string;
+}) {
+  const { windows, weekly, span, current } = view;
+  const labels = windows.map((w) => w.label);
+  const cpa = series(weekly, (k) => k.costPerAcceptedUsd);
+  const auto = series(weekly, (k) => k.autonomyPercent);
+  const p50 = series(weekly, (k) => toMinutes(k.time.approvalLatencyMs.p50));
+  const untouched = series(weekly, (k) => k.acceptance?.untouched ?? null);
+  const lat = current.time.approvalLatencyMs;
+  const acc = current.acceptance;
+  const thisWeekCpa = current.costPerAcceptedUsd;
+  const lastWeekCpa = weekly.at(-2)?.costPerAcceptedUsd ?? null;
+  const review = current.time.humanReviewMs;
 
   const spark = (label: string, values: (number | null)[]) => (
     <TrendChart
@@ -57,65 +100,77 @@ export function InsightsScreen() {
     />
   );
 
-  const effects: LedgerEntry[] = (runs.data ?? [])
-    .filter(
-      (r) => r.state === "succeeded" || r.state === "applying" || r.state === "verifying_live",
+  const byKind = span.byKind;
+  const effects: EffectEntry[] = entries
+    .filter((e) => e.outcome.basis === "change_merged" || e.outcome.basis === "effect_applied")
+    .sort(
+      (a, b) => Date.parse(b.finishedAt ?? b.updatedAt) - Date.parse(a.finishedAt ?? a.updatedAt),
     )
     .slice(0, 6)
-    .map((r) => ({
-      id: r.id,
-      action: r.template.name.startsWith("devops") ? "Applied plan" : "Merged PR",
-      target: r.title,
-      system: r.template.name.startsWith("devops") ? "Terraform" : "GitHub",
-      at: r.updatedAt,
-      detail: `${r.template.name} v${r.template.version} · ${money(r.costUsd)}`,
-      reversible: true,
+    .map((e) => ({
+      id: e.id,
+      action: e.outcome.basis === "change_merged" ? "Merged PR" : "Applied change",
+      target: `${e.workItem.externalId ? `${e.workItem.externalId} ` : ""}${e.workItem.title ?? e.runId}`,
+      system: e.workItem.repo ? `GitHub · ${e.workItem.repo}` : "GitHub",
+      at: Date.parse(e.finishedAt ?? e.updatedAt),
+      detail: `${e.workflow.name} v${e.workflow.version} · ${OUTCOME_LABEL[e.outcome.value]} · ${money(e.cost.usd)}`,
+      reversible: e.outcome.value !== "reverted",
     }));
 
   return (
     <div className="sf-page">
       <header className="sf-page__head">
         <h1>Insights</h1>
-        <span className="sf-muted">Last {weeks.length} weeks · fixture ledger</span>
+        <span className="sf-muted">
+          Last {plural(windows.length, "week")} · {plural(span.totals.runs, "run")} · {source}
+        </span>
       </header>
       <div className="sf-stats">
         <StatCard
           label="Cost per accepted outcome"
-          value={cpa.at(-1) ?? 0}
+          value={thisWeekCpa === null ? "—" : thisWeekCpa}
           format={(n) => money(n)}
           change={pctChange(cpa)}
           changeLabel="vs last week"
           lowerIsBetter
           chart={spark("Cost per accepted", cpa)}
-          footer="All spend, including work that didn't land, over accepted runs"
+          footer="All decided spend, including work that didn't land, over accepted runs"
         />
         <StatCard
           label="Autonomy"
-          value={`${Math.round(auto.at(-1) ?? 0)}%`}
+          value={round(current.autonomyPercent)}
           change={pctChange(auto)}
           changeLabel="vs last week"
           chart={spark("Autonomy %", auto)}
-          footer="Approvals made by auto mode (low tier, earned)"
+          footer={
+            current.autonomyPercent === 0 || current.autonomyPercent === null
+              ? "Every decision was a person's (verify-only runs are merged by people)"
+              : "Decisions made by auto mode (low tier, earned)"
+          }
         />
         <StatCard
           label="Approval latency, p50"
-          value={lat.p50 !== null ? minutes(lat.p50) : "—"}
+          value={lat.p50 !== null ? minutes(lat.p50 / 60_000) : "—"}
           change={pctChange(p50)}
           changeLabel="vs last week"
           lowerIsBetter
           chart={spark("Approval latency p50 (min)", p50)}
-          footer={lat.p90 !== null ? `p90 ${minutes(lat.p90)}` : undefined}
+          footer={
+            lat.p90 !== null
+              ? `p90 ${minutes(lat.p90 / 60_000)} · first passing gates to the merge or decision`
+              : "First passing gates to the merge or decision"
+          }
         />
         <StatCard
           label="Accepted untouched"
-          value={`${Math.round(acc?.untouched ?? 0)}%`}
+          value={round(acc?.untouched ?? null)}
           change={pctChange(untouched)}
           changeLabel="vs last week"
           chart={spark("Untouched %", untouched)}
           footer={
             acc
               ? `after edits ${Math.round(acc.afterEdits)}% · reverted ${Math.round(acc.reverted)}%`
-              : undefined
+              : "Nothing landed this week"
           }
         />
       </div>
@@ -127,17 +182,48 @@ export function InsightsScreen() {
           <TrendChart
             variant="bar"
             label="Cost per accepted outcome by task kind"
-            labels={byKind.map((k) => k.kind)}
-            tooltipLabels={byKind.map((k) => `${k.kind} · ${k.runs} runs`)}
+            labels={byKind.map((k) => k.taskKind)}
+            tooltipLabels={byKind.map(
+              (k) =>
+                `${k.taskKind} · ${plural(k.runs, "run")} · acceptance ${round(k.acceptanceRate)}`,
+            )}
             series={[
               {
                 label: "Cost per accepted",
-                values: byKind.map((k) => (k.value === null ? null : +k.value.toFixed(2))),
+                values: byKind.map((k) =>
+                  k.costPerAcceptedUsd === null ? null : +k.costPerAcceptedUsd.toFixed(2),
+                ),
               },
             ]}
             format={(n) => money(n)}
             height={180}
           />
+          <table className="sf-table" data-insights="by-kind">
+            <thead>
+              <tr>
+                <th scope="col">Kind</th>
+                <th scope="col">Runs</th>
+                <th scope="col">Accepted</th>
+                <th scope="col">Rejected</th>
+                <th scope="col">Reverted</th>
+                <th scope="col">Pending</th>
+              </tr>
+            </thead>
+            <tbody>
+              {byKind.map((k) => (
+                <tr key={k.taskKind}>
+                  <td>
+                    <code>{k.taskKind}</code>
+                  </td>
+                  <td>{k.runs}</td>
+                  <td>{k.outcomes.accepted_untouched + k.outcomes.accepted_after_edits}</td>
+                  <td>{k.outcomes.rejected + k.outcomes.abandoned}</td>
+                  <td>{k.outcomes.reverted}</td>
+                  <td>{k.pending}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </section>
         <ChangeSummary
           title="What changed"
@@ -145,34 +231,129 @@ export function InsightsScreen() {
           changes={[
             {
               label: "Cost per accepted",
-              change: `${money(cpa.at(-1) ?? 0)}, was ${money(cpa.at(-2) ?? 0)}`,
-              tone: (cpa.at(-1) ?? 0) <= (cpa.at(-2) ?? 0) ? "good" : "bad",
-              direction: (cpa.at(-1) ?? 0) <= (cpa.at(-2) ?? 0) ? "down" : "up",
+              change:
+                thisWeekCpa === null
+                  ? "Nothing accepted yet this week"
+                  : `${money(thisWeekCpa)}${lastWeekCpa === null ? "" : `, was ${money(lastWeekCpa)}`}`,
+              tone:
+                thisWeekCpa === null || lastWeekCpa === null
+                  ? "neutral"
+                  : thisWeekCpa <= lastWeekCpa
+                    ? "good"
+                    : "bad",
+              ...(thisWeekCpa !== null && lastWeekCpa !== null
+                ? { direction: thisWeekCpa <= lastWeekCpa ? ("down" as const) : ("up" as const) }
+                : {}),
             },
             {
-              label: "Autonomy",
-              change: `${Math.round(auto.at(-1) ?? 0)}% of approvals`,
+              label: "Outcomes",
+              change: `${current.landed} landed · ${current.outcomes.rejected} rejected · ${current.pending} pending`,
               tone: "neutral",
-              direction: "up",
             },
             {
-              label: "Review minutes",
-              change: `${last.reduce((s, r) => s + r.reviewMinutes, 0)} min of human review`,
+              label: "Reverts",
+              change:
+                current.outcomes.reverted === 0
+                  ? "None this week"
+                  : `${plural(current.outcomes.reverted, "change")} reverted`,
+              tone: current.outcomes.reverted === 0 ? "good" : "bad",
+            },
+            {
+              label: "Human review",
+              change:
+                review === null
+                  ? "Not measured yet"
+                  : `${minutes(review / 60_000)} of human review`,
               tone: "neutral",
             },
           ]}
         />
       </div>
-      <AgentLedger
-        title="Recent effects"
-        agent="effectors"
-        entries={effects}
-        onUndo={(ids) =>
-          toast.info(`Revert ${ids.length > 1 ? "PRs" : "PR"} opened`, {
-            description: "A revert goes through review again (fixture).",
-          })
-        }
-      />
+      <div className="sf-insights__grid">
+        <section className="sf-card-pad" aria-labelledby="fingerprints">
+          <h2 id="fingerprints" className="sf-h">
+            Failures that keep coming back
+          </h2>
+          {span.topFingerprints.length === 0 ? (
+            <p className="sf-muted">No failure fingerprints in this window.</p>
+          ) : (
+            <table className="sf-table" data-insights="fingerprints">
+              <thead>
+                <tr>
+                  <th scope="col">Gate</th>
+                  <th scope="col">Fingerprint</th>
+                  <th scope="col">Seen</th>
+                  <th scope="col">Runs</th>
+                  <th scope="col">Kinds</th>
+                </tr>
+              </thead>
+              <tbody>
+                {span.topFingerprints.map((f) => (
+                  <tr key={`${f.gate}:${f.fingerprint}`}>
+                    <td>
+                      <code>{f.gate}</code>
+                    </td>
+                    <td>
+                      <code>{f.fingerprint}</code>
+                    </td>
+                    <td>{f.count}×</td>
+                    <td>{f.runs}</td>
+                    <td className="sf-muted">{f.taskKinds.join(", ")}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </section>
+        <section className="sf-card-pad" aria-labelledby="flaky">
+          <h2 id="flaky" className="sf-h">
+            Flaky tests
+          </h2>
+          {span.flakyTests.length === 0 ? (
+            <p className="sf-muted">No test failed and then passed on a rerun in this window.</p>
+          ) : (
+            <table className="sf-table" data-insights="flaky">
+              <thead>
+                <tr>
+                  <th scope="col">Test</th>
+                  <th scope="col">Gate</th>
+                  <th scope="col">Runs</th>
+                </tr>
+              </thead>
+              <tbody>
+                {span.flakyTests.map((f) => (
+                  <tr key={`${f.gate}:${f.test ?? ""}`}>
+                    <td>
+                      {f.test ? (
+                        <code>{f.test}</code>
+                      ) : (
+                        <span className="sf-muted">(no test named)</span>
+                      )}
+                    </td>
+                    <td>
+                      <code>{f.gate}</code>
+                    </td>
+                    <td>{f.runs}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </section>
+      </div>
+      {effects.length > 0 && (
+        <AgentLedger
+          title="Recent merges"
+          agent="GitHub"
+          entries={effects}
+          undone={[]}
+          onUndo={(ids) =>
+            toast.info(`Reverting ${ids.length > 1 ? "PRs" : "a PR"} isn't available yet`, {
+              description: "A revert would go through review again. It arrives with Milestone 1b.",
+            })
+          }
+        />
+      )}
     </div>
   );
 }
