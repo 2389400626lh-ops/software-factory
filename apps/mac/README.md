@@ -4,10 +4,11 @@ A native macOS shell around the same web UI (`apps/web`), built on [Electrobun](
 
 What it does:
 
-- **Runs `factory up` itself** on a free 127.0.0.1 port and supervises it. It restarts the engine with backoff if it exits (on the same port), stops it on quit, and keeps its log in `~/Library/Logs/Agentrail Factory/factory-up.log` ("Show engine log" in the menu opens it in Console).
+- **Runs `factory up` itself** on a free 127.0.0.1 port and supervises it. It restarts the engine with backoff if it exits (on the same port), stops it on quit, and keeps its log in `~/Library/Logs/Agentrail Factory/factory-up.log` ("Show engine log" in the menu opens it in Console). It starts the engine with `--ready-json` (the engine prints `{"event":"ready","url":…,"port":…,"version":…}` once it listens) and `--parent-pid <the app>` (the engine exits by itself within a second if the app dies without stopping it). An older `factory` that refuses those flags is started again without them, and read from its `factory up: serving <url>` line; the pid file still stops one a crashed app left behind.
 - **One window** on the web UI that engine serves. Closing it keeps the app in the menu bar; "Open Factory" brings it back.
 - **A menu-bar icon with the "Needs you" count** (`◆ 3`): the inbox items that are yours, from `GET /api/v0/inbox`, re-read on every event of the `GET /api/v0/events` stream. The menu lists them; picking one opens its run.
-- **A notification when a new item needs you.** Clicking it opens that run in the window. Several new items at once give one summary notification, which opens the inbox.
+- **A notification when a new item needs you.** Clicking it opens that run in the window. Several new items at once give one summary notification, which opens the inbox. The app keeps one notification at a time (the click handler can't tell which was clicked; see below), and saves what it is about in `notification.json`, so clicking one left in Notification Center after a quit relaunches the app into that run.
+- **Launch at login** (prepared, untested): `"launchAtLogin": true` in `settings.json` registers the app with SMAppService at start, `false` removes it, no key leaves login items alone. Never in a dev build. macOS registers only a signed app, so this has not run yet; there is no menu item until it has.
 - **Deep links:** `agentrail://runs/<run id>` (optionally `?tab=gates` and the other run tabs) and `agentrail://inbox`. A dev build uses `agentrail-dev://`.
 - **Demo mode:** sample data with no GitHub (`factory up --demo`, in memory). Turn it on with `bun run --cwd apps/mac dev -- --demo` (which sets `AGENTRAIL_DEMO=1`), or with "Use demo data" in the menu (saved in `settings.json`, so an installed app keeps it). Electrobun's launcher doesn't pass command-line arguments to the app, so `open … --args --demo` does nothing. Demo data adds no inbox items while it plays, so in demo mode the app posts one notification at start; "Send a test notification" in the menu posts another.
 
@@ -39,11 +40,22 @@ bun run --cwd apps/mac build             # app bundle + DMG (ad-hoc signed)
 
 The first `dev` or `build` downloads Electrobun's toolchain (Hutch 0.30.0, Bun 1.4.4, the Electrobun 2.0.7 core; ≈120 MB) from Electrobun's GitHub Releases into `apps/mac/.hutch-home/`, checking each SHA-256. Set `HUTCH_HOME` to share one copy between checkouts. Nothing is installed outside the repo, and `electrobun init` (which would install Hutch globally) is never run.
 
+## Check the web app in WebKit
+
+```sh
+bun run --cwd apps/mac webkit-check            # every screen, light and dark, in the system WKWebView
+bun run --cwd apps/mac webkit-check -- --docs  # also refresh docs/webkit/
+```
+
+Needs `xcrun swiftc` (Xcode or the Command Line Tools). The latest results and the problems found are in [docs/webkit-check.md](docs/webkit-check.md).
+
 ## Layout
 
 ```
 src/            runtime-neutral logic, tested under Vitest (Node) and bun test
-  supervisor.ts   runs and restarts `factory up`; parses its "serving" line
+  supervisor.ts   runs and restarts `factory up`; reads its JSON ready line (or an older one's "serving" line)
+  notifications.ts one notification at a time; which page a click opens, saved across relaunches
+  login-item.ts   launch at login: the setting against what SMAppService reports
   inbox.ts        the "Needs you" count and new items: GET inbox + the event stream
   sse.ts          an incremental server-sent events parser
   deep-link.ts    agentrail:// links → web app paths
@@ -54,7 +66,10 @@ shell/          the Electrobun project (not in the root typecheck; it needs the 
   electrobun.config.ts, hutch.config.ts   pinned versions, bundle id, URL scheme, files to bundle
   src/bun/index.ts                        the main process: window, menu bar, notifications, links
   src/bun/notification-click.ts           a UNUserNotificationCenter delegate through bun:ffi
-scripts/        dev.ts, build.ts, hutch.ts (runs the Electrobun CLI), sign-adhoc.ts
+  src/bun/login-item.ts                   SMAppService's mainAppService through bun:ffi (untested until signed)
+scripts/        dev.ts, build.ts, hutch.ts (runs the Electrobun CLI), sign-adhoc.ts,
+                webkit-check.ts + webkit-check.swift (every screen in the system WKWebView)
+docs/           webkit-check.md and its screenshots
 spike/          ADR-0010's spike: the same minimal shell on Electron and Electrobun, and the measurements
 ```
 
@@ -76,6 +91,7 @@ bun run --cwd apps/mac spike:measure    # bundle size, cold/warm start, idle mem
 ## Known limits (see ADR-0010)
 
 - Signing is ad hoc. Notarization, Gatekeeper and auto-update need the owner's Apple Developer ID; the updater is off (`updateAuthority: "none"`).
-- Electrobun has no notification-click event. The FFI delegate can tell *that* a notification was clicked but not *which*, so the app keeps one notification at a time.
-- No launch at login and no Keychain yet (Milestone 1c).
-- No screenshots in `docs/`: screen capture wasn't permitted where this was built.
+- Electrobun has no notification-click event. The FFI delegate can tell *that* a notification was clicked but not *which*, so the app keeps one notification at a time. A real click has not been made on this Mac (no Accessibility access to click); a Bun test sends the delegate the click message the way macOS does. No banner shows while the app is frontmost (that delegate method must answer synchronously, which a thread-safe FFI callback can't).
+- Launch at login is code only until the app is signed.
+- The GitHub App's secrets go to the Keychain on macOS once `factory` uses `platformCredentialStore` from `@agentrail/github-app` (the app runs the same `factory`).
+- `docs/` has WebKit screenshots taken by the check above, not of the app's window: screen capture isn't permitted where this was built.
