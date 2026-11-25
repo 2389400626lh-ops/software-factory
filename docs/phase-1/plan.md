@@ -115,4 +115,5 @@ Wave 1 branches merge into `phase-1/wave-1`, which lands on `main` through a pul
   - "Re-run" calls `rerun_gate`, which answers 501 until verify mode adds a handler;
   - decide the verify-only run lifecycle: the demo leaves a passed verification in `awaiting_approval`, but verify-only runs have no factory approval (the merge happens on GitHub);
   - the bundle is about 1 MB (295 kB gzipped); split it later.
+- **P1-01 × P1-09 (fixed by the lead).** P1-01 branched before CEL had `dyn`, so its policy gate printed "the CEL engine has no `dyn` yet" and a test asserted that `work.params` can't be read. With P1-09 merged the expression compiles; a work item without `params` now fails at evaluation with CEL's own `missing field "params"`. The stale hint is gone and the test checks the new behaviour. Found by running both full suites on the integrated branch (1,308 Vitest and 1,312 Bun tests passed; this was the one failure on each).
 

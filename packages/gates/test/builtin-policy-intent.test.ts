@@ -170,7 +170,9 @@ describe("policy (CEL)", () => {
     }
   });
 
-  it("says why an open schema field can't be read yet (the CEL engine has no dyn)", async () => {
+  it("reads an open schema field as dyn, and errors at evaluation when the work item lacks it", async () => {
+    // work.params is open in the WorkItem schema, so it is declared dyn and the expression
+    // compiles; this Change's work item sets no params, so evaluation fails, naming the field.
     const outcome = await evaluator.evaluate(
       contextFor(
         policy("work.params.priority == 'high'"),
@@ -178,8 +180,9 @@ describe("policy (CEL)", () => {
       ),
     );
     expect(outcome.result).toBe("error");
-    expect(outcome.detail).toContain("work.params has an open type in its schema");
-    expect(workVariables().open).toEqual(["work.params"]);
+    expect(outcome.summary).toContain("could not be evaluated");
+    expect(outcome.detail).toContain('missing field "params"');
+    expect(workVariables().open).toEqual(["work.params.*"]);
   });
 
   it("is an error when the gate has no expression", async () => {

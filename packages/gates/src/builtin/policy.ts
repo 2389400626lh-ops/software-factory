@@ -70,14 +70,9 @@ export function createPolicyEvaluator(options: PolicyEvaluatorOptions = {}): Cac
 
       const checked = checkCel(expression, variables, bindings);
       if (!checked.ok) {
+        // Open schema fields (work.params) are `dyn` (P1-09): they compile, and a field the
+        // work item doesn't set fails here, at evaluation, with CEL's own message.
         const lines = [checked.message, "", `pass_when: ${expression}`];
-        const opened = work.open.filter((path) => expression.includes(path));
-        if (opened.length > 0) {
-          lines.push(
-            "",
-            `${opened.join(", ")} has an open type in its schema, and the CEL engine has no \`dyn\` yet, so it can't be read.`,
-          );
-        }
         return error(
           checked.stage === "compile"
             ? "The policy expression does not compile"

@@ -66,8 +66,8 @@ export function changeBinding(change: Change): Record<string, unknown> {
 let workScope: { variables: CelVariables; open: string[] } | undefined;
 
 /**
- * `work` as the WorkItem schema describes it. Fields with an open type (`work.params`) can't
- * be declared until the CEL engine has `dyn`; they are listed in `open`.
+ * `work` as the WorkItem schema describes it. Fields with an open type (`work.params`) are
+ * declared `dyn`; their paths are listed in `open`.
  */
 export function workVariables(): { variables: CelVariables; open: string[] } {
   if (!workScope) {
