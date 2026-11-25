@@ -1,11 +1,14 @@
 package gateway
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestForwarding(t *testing.T) {
@@ -16,9 +19,9 @@ func TestForwarding(t *testing.T) {
 		if key != "" {
 			r.Token = token
 		}
-		received := false
+		var received atomic.Bool
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			received = true
+			received.Store(true)
 			data, err := io.ReadAll(req.Body)
 			if err != nil || string(data) != "request" || req.URL.RequestURI() != "/api?x=1" {
 				t.Error("request body or URL changed")
@@ -47,7 +50,7 @@ func TestForwarding(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		handler(r, up.Listener.Addr().String(), up.Client().Transport).ServeHTTP(w, req)
-		if !received || w.Code != 201 || w.Body.String() != "response" {
+		if !received.Load() || w.Code != 201 || w.Body.String() != "response" {
 			t.Fatal("proxy did not forward response")
 		}
 	}
@@ -108,5 +111,42 @@ func TestInvalidConfiguration(t *testing.T) {
 	}
 	if _, err := (route{Host: "127.0.0.1:12", Token: "test-token\r\nX: value"}).port(); err == nil {
 		t.Fatal("invalid credential accepted")
+	}
+}
+
+func TestStreamsBeforeUpstreamFinishes(t *testing.T) {
+	const event = "data: first\n\n"
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, event)
+		http.NewResponseController(w).Flush()
+		select {
+		case <-release:
+			io.WriteString(w, "data: done\n\n")
+		case <-r.Context().Done():
+		}
+	}))
+	defer up.Close()
+	route := route{Host: "host.docker.internal:80", Token: "test-token-stream"}
+	gw := httptest.NewServer(handler(route, up.Listener.Addr().String(), up.Client().Transport))
+	defer gw.Close()
+	defer close(release)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", gw.URL+"/model", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "host.docker.internal"
+	req.Header.Set("X-Api-Key", placeholder)
+	res, err := gw.Client().Do(req)
+	if err != nil {
+		t.Fatal("stream did not open")
+	}
+	defer res.Body.Close()
+	buf := make([]byte, len(event))
+	if _, err := io.ReadFull(res.Body, buf); err != nil || string(buf) != event {
+		t.Fatal("first event did not arrive while upstream was still open")
 	}
 }

@@ -20,6 +20,10 @@ import (
 // Kept in sync with MODEL_PROXY_PLACEHOLDER_KEY by the Docker integration test.
 const placeholder = "factory-proxy-placeholder"
 
+// Sandbox leases use a signed 32-bit millisecond timer, rounded up to
+// whole seconds for Docker, with five seconds of provisioning grace.
+const maxTTLSeconds = (1<<31-1)/1000 + 6
+
 type route struct {
 	Host  string `json:"host"`
 	Token string `json:"token,omitempty"`
@@ -37,6 +41,9 @@ func (r route) port() (string, error) {
 	if err != nil || parseErr != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port ||
 		(host != "host.docker.internal" && host != "127.0.0.1") {
 		return "", errors.New("invalid gateway authority")
+	}
+	if r.Token == placeholder {
+		return "", errors.New("unresolved binding")
 	}
 	for _, c := range r.Token {
 		if c < 33 || c > 126 {
@@ -85,7 +92,8 @@ func handler(r route, target string, transport http.RoundTripper) http.Handler {
 		},
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.Host != r.Host || req.URL.IsAbs() || req.URL.Host != "" ||
+		authorityMatches := req.Host == r.Host || (strings.HasSuffix(r.Host, ":80") && req.Host+":80" == r.Host)
+		if !authorityMatches || req.URL.IsAbs() || req.URL.Host != "" ||
 			!strings.HasPrefix(req.RequestURI, "/") || strings.HasPrefix(req.RequestURI, "//") ||
 			(req.Method != "GET" && req.Method != "POST") || req.Header.Get("Upgrade") != "" ||
 			len(req.Trailer) != 0 || req.Header.Get("Proxy-Authorization") != "" {
@@ -110,7 +118,7 @@ func Run(args []string, input io.Reader, ready io.Writer) error {
 	dec := json.NewDecoder(io.LimitReader(input, 1<<20))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&cfg) != nil || dec.Decode(&struct{}{}) != io.EOF || cfg.TTLSeconds <= 0 ||
-		cfg.TTLSeconds > 2147500 || len(cfg.Routes) == 0 ||
+		cfg.TTLSeconds > maxTTLSeconds || len(cfg.Routes) == 0 ||
 		(cfg.UpstreamHost != "127.0.0.1" && cfg.UpstreamHost != "host.docker.internal") {
 		return errors.New("invalid gateway configuration")
 	}
@@ -132,13 +140,16 @@ func Run(args []string, input io.Reader, ready io.Writer) error {
 		}
 		defer listener.Close()
 		// Workload images choose their own uid. Only this run mounts the volume,
-		// read-only in the sandbox. The socket accepts authenticated HTTP requests.
+		// read-only in the sandbox. Each HTTP request is checked against its route.
 		if os.Chmod(path, 0666) != nil {
 			return errors.New("could not prepare gateway socket")
 		}
 		server := &http.Server{
-			Handler:  handler(r, net.JoinHostPort(cfg.UpstreamHost, port), transport),
-			ErrorLog: log.New(io.Discard, "", 0), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute,
+			DisableGeneralOptionsHandler: true,
+			Handler:                      handler(r, net.JoinHostPort(cfg.UpstreamHost, port), transport),
+			ErrorLog:                     log.New(io.Discard, "", 0),
+			ReadHeaderTimeout:            10 * time.Second,
+			IdleTimeout:                  time.Minute,
 		}
 		defer server.Close()
 		go func() { failed <- server.Serve(listener) }()

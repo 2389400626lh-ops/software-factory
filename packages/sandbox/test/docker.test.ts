@@ -1,7 +1,22 @@
 import assert from "node:assert/strict";
 import { createDockerProvider, dockerCapabilities } from "@agentrail/sandbox/docker";
 import { sandboxConformance } from "@agentrail/sandbox/testkit";
-import { describe, it } from "vitest";
+import { afterEach, describe, it } from "vitest";
+
+import {
+  buildImages,
+  gatewayImage,
+  modelFixture,
+  runnerImage,
+  sendPlaceholder,
+  testToken,
+} from "./gateway-fixtures.ts";
+
+let model: Awaited<ReturnType<typeof modelFixture>> | undefined;
+afterEach(async () => {
+  if (model) await model.close();
+  model = undefined;
+});
 
 async function drain(stream: AsyncIterable<Uint8Array>) {
   for await (const _chunk of stream) {
@@ -12,15 +27,39 @@ async function drain(stream: AsyncIterable<Uint8Array>) {
 sandboxConformance(
   { describe, it },
   "Docker",
-  () =>
-    createDockerProvider({
-      image: "sf-p0-17-reference:local",
-      containerNamePrefix: "sf-p1-f2-sandbox",
-    }),
+  async () => {
+    await buildImages();
+    return createDockerProvider({
+      image: runnerImage,
+      gatewayImage,
+      containerNamePrefix: "sf-p1-30-conformance",
+      resolveSecret: async ({ name, host }) =>
+        name === "model" && host === model?.host ? testToken : undefined,
+    });
+  },
   {
     ...(process.env.SANDBOX_REFERENCE_TESTS === "1" ? {} : { skip: "run fixtures/check.sh" }),
-    capabilities: dockerCapabilities,
+    caseTimeoutMs: 480_000,
+    capabilities: { ...dockerCapabilities, secretInjection: true },
     capabilityChecks: {
+      secretInjection: {
+        async spec() {
+          model = await modelFixture();
+          return {
+            network: { mode: "allowlist", allow: [model.host] },
+            secretBindings: [{ name: "model", host: model.host }],
+          };
+        },
+        async verify(box) {
+          assert(model);
+          await sendPlaceholder(box, model.host);
+          assert(
+            model.received.length === 2 &&
+              model.received[0]?.key === testToken &&
+              model.received[1]?.bearer === `Bearer ${testToken}`,
+          );
+        },
+      },
       egressControl: {
         spec: { network: { mode: "deny-all" } },
         async verify(box) {

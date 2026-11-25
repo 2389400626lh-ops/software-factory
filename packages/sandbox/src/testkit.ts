@@ -18,7 +18,8 @@ export type TestRunner = {
 };
 
 type CapabilityCheck = {
-  spec?: Partial<SandboxSpec>;
+  /** A fixture may need to bind an ephemeral port before it can describe the route. */
+  spec?: Partial<SandboxSpec> | (() => Promise<Partial<SandboxSpec>>);
   verify(sandbox: Sandbox, provider: SandboxProvider): Promise<void>;
 };
 
@@ -435,7 +436,10 @@ export function sandboxConformance(
         async () => {
           const check = options.capabilityChecks?.[capability];
           assert(check, `Provide a conformance check for advertised capability: ${capability}`);
-          await withSandbox(check.verify, check.spec);
+          await withSandbox(
+            check.verify,
+            typeof check.spec === "function" ? await check.spec() : check.spec,
+          );
         },
         timeout,
       );
