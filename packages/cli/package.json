@@ -17,8 +17,12 @@
   "dependencies": {
     "@agentrail/cel": "workspace:*",
     "@agentrail/contracts": "workspace:*",
+    "@agentrail/github": "workspace:*",
+    "@agentrail/github-app": "workspace:*",
+    "@agentrail/intake": "workspace:*",
     "@agentrail/server": "workspace:*",
     "@agentrail/store": "workspace:*",
+    "@agentrail/verify": "workspace:*",
     "yaml": "2.8.1"
   }
 }

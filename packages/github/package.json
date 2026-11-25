@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@agentrail/contracts": "workspace:*",
-    "@agentrail/gates": "workspace:*"
+    "@agentrail/gates": "workspace:*",
+    "@agentrail/github-app": "workspace:*"
   }
 }
