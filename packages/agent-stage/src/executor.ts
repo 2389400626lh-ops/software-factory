@@ -51,6 +51,7 @@ import {
   head,
   push,
   REPO_DIR,
+  remoteTip,
 } from "./git.ts";
 import { gitChangeHash, questionIdFor, sha256Ref } from "./hash.ts";
 import {
@@ -715,10 +716,6 @@ class Attempt {
       baseSha: request.repo.baseSha,
       ...(request.pushRef ? { pushRef: request.pushRef } : {}),
       branch: branchName(request),
-      continuePrevious:
-        request.resume !== undefined ||
-        request.feedback !== undefined ||
-        request.answer !== undefined,
     });
     if (!checked.ok) return checked;
     this.checkedOut = checked.value;
@@ -1070,7 +1067,13 @@ class Attempt {
         if (!changed.ok) return changed;
         const current = await head(git);
         if (!current.ok) return current;
-        if (changed.value.length === 0 && current.value === this.checkedOut?.start) {
+        // A redelivery can find the first attempt's completed change already at its ref.
+        // Feedback and answered questions still require work beyond that checkpoint.
+        const baseline =
+          this.request.resume || this.request.feedback || this.request.answer
+            ? this.checkedOut?.start
+            : this.request.repo.baseSha;
+        if (changed.value.length === 0 && current.value === baseline) {
           problems.push(
             `\`${output.name}\`: you made no changes to the repository. Make the change, or write why nothing needs doing to \`${NO_OP_FILE}\`.`,
           );
@@ -1160,14 +1163,28 @@ class Attempt {
     const session = this.gitSession;
     if (!git || !session || !request.pushRef) return ok(undefined);
     const committed = await commitAll(git, {
-      base: request.repo.baseSha,
+      base: this.checkedOut?.start ?? request.repo.baseSha,
       message,
       identity: this.deps.botIdentity ?? DEFAULT_BOT_IDENTITY,
     });
     if (!committed.ok) return committed;
     const headSha = committed.value;
     if (headSha === request.repo.baseSha) return ok(undefined);
-    const pushed = await push(git, { remoteUrl: session.remoteUrl, ref: request.pushRef });
+    const expected = this.checkedOut?.continued;
+    if (headSha === expected) {
+      // An up-to-date push creates no receive-pack record in this new session.
+      const current = await remoteTip(git, session.remoteUrl, request.pushRef);
+      if (!current.ok) return current;
+      if (current.value !== expected)
+        return fail("push_unconfirmed", "the previous push moved", true);
+      const refused = await this.refusedPushes();
+      return refused.ok ? ok({ headSha }) : refused;
+    }
+    const pushed = await push(git, {
+      remoteUrl: session.remoteUrl,
+      ref: request.pushRef,
+      expected,
+    });
     const refused = await this.refusedPushes();
     if (!refused.ok) return refused;
     if (pushed.code !== 0) {
