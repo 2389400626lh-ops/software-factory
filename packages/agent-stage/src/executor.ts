@@ -478,6 +478,14 @@ class Attempt {
       deps.sandboxes,
     );
     if (!provider.ok) return provider;
+    const leaked = this.guard.checkEnv(provider.value.entry.env);
+    if (leaked.length > 0) {
+      return fail(
+        "secret_in_env",
+        `the ${provider.value.type} sandbox env sets ${leaked.join(", ")}; credentials stay outside the box`,
+        false,
+      );
+    }
     const minutes = request.limits.maxMinutes;
     return ok({
       factory,

@@ -172,8 +172,11 @@ export async function commitAll(
   const changed = await changedPaths(git);
   if (!changed.ok) return changed;
   if (changed.value.length > 0) {
-    const add = await git(["add", "-A", "--", ".", `:(exclude)${OUTPUT_DIR}`]);
+    // The output directory is excluded (.git/info/exclude); drop it if the agent forced it in.
+    const add = await git(["add", "-A"]);
     if (add.code !== 0) return fail("git_failed", `git add failed: ${why(add)}`, true);
+    const unstage = await git(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", OUTPUT_DIR]);
+    if (unstage.code !== 0) return fail("git_failed", `git rm failed: ${why(unstage)}`, true);
     const commit = await git(
       [
         "-c",
