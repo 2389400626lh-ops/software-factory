@@ -172,8 +172,21 @@ export async function openSshReverseTunnel(
     closing ??= (async () => {
       signal.removeEventListener("abort", onAbort);
       child.stdin.end();
-      await exited;
-      await rm(dir, { recursive: true, force: true });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          exited,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              child.kill("SIGKILL");
+              reject(new SandboxError("timeout", "Closing the SSH reverse tunnel timed out"));
+            }, SSH_START_TIMEOUT_MS);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+        await rm(dir, { recursive: true, force: true });
+      }
     })();
     return closing;
   }
@@ -191,6 +204,7 @@ export async function openSshReverseTunnel(
       env,
       signal,
       timeout: SSH_START_TIMEOUT_MS,
+      killSignal: "SIGKILL",
     });
     signal.throwIfAborted();
     return { close };

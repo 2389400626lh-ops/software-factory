@@ -16,6 +16,8 @@ export type Invocation = {
 
 export type Transport = (argv: readonly string[]) => Invocation;
 
+export const TRANSPORT_TIMEOUT_MS = 90_000;
+
 const hostEnv = { PATH: process.env.PATH, HOME: process.env.HOME };
 
 function launch({ command, args, env = hostEnv }: Invocation) {
@@ -70,11 +72,12 @@ export function supervised(
     finished = true;
     clearTimeout(timer);
     clearTimeout(watchdog);
+    if (timedOut) return { code: null, reason: "timeout" };
     if (code === null) return { code: null, reason: "error" };
     // 252 is the in-box supervisor's own deadline. Under load the host timer can fire after the
     // process has already exited, so a deadline that has passed counts even if our timer hasn't.
     const deadlinePassed = timeoutMs !== undefined && Date.now() - started >= timeoutMs;
-    if (code === 252 && (timedOut || deadlinePassed)) return { code: null, reason: "timeout" };
+    if (code === 252 && deadlinePassed) return { code: null, reason: "timeout" };
     if (code === 253 && sent.size) return { code: null, reason: "killed" };
     return { code, reason: "exit" };
   });
@@ -98,9 +101,22 @@ export function supervised(
 export async function* exchange(
   invocation: Invocation,
   input?: AsyncIterable<Uint8Array>,
+  timeoutMs = TRANSPORT_TIMEOUT_MS,
 ): AsyncGenerator<Uint8Array> {
   const { child, exited } = launch(invocation);
   child.stderr.resume();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<false>((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      resolve(false);
+    }, timeoutMs);
+  });
   const sending = input
     ? pipeline(Readable.from(input), child.stdin).then(
         () => true,
@@ -108,14 +124,25 @@ export async function* exchange(
       )
     : Promise.resolve(child.stdin.end()).then(() => true);
   try {
-    yield* child.stdout;
-    if ((await exited) !== 0 || !(await sending)) {
+    // A CLI can leave its stdio open or stall while reading input. The same deadline covers both.
+    try {
+      yield* child.stdout;
+    } catch (error) {
+      if (!timedOut) throw error;
+    }
+    const success = await Promise.race([
+      deadline,
+      Promise.all([exited, sending]).then(([code, sent]) => code === 0 && sent),
+    ]);
+    if (timedOut) throw new SandboxError("timeout", "Sandbox transport operation timed out");
+    if (!success) {
       throw new SandboxError("unavailable", "Sandbox transport operation failed");
     }
   } finally {
     child.stdin.destroy();
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    await exited;
+    await Promise.race([exited, deadline]);
+    clearTimeout(timer);
   }
 }
 
@@ -123,10 +150,11 @@ export async function capture(
   invocation: Invocation,
   input?: AsyncIterable<Uint8Array>,
   maxBytes = Infinity,
+  timeoutMs?: number,
 ): Promise<Buffer> {
   let size = 0;
   const chunks: Uint8Array[] = [];
-  for await (const chunk of exchange(invocation, input)) {
+  for await (const chunk of exchange(invocation, input, timeoutMs)) {
     const prefix = chunk.subarray(0, maxBytes - size);
     chunks.push(prefix);
     size += prefix.length;

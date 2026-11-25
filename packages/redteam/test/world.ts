@@ -29,7 +29,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { type HarnessFactory, harnessModel } from "@agentrail/agent-stage";
+import { agentAttemptProgress, type HarnessFactory, harnessModel } from "@agentrail/agent-stage";
 import {
   API_ROUTES,
   type FactoryEvent,
@@ -66,7 +66,7 @@ export const OWNER = "tester";
 export const REVIEWER = "reviewer";
 export const SECOND_REVIEWER = "second-reviewer";
 /** Every Docker resource and temporary directory of the suite starts with this. */
-export const RESOURCE_PREFIX = "sf-p1-34";
+export const RESOURCE_PREFIX = process.env.REDTEAM_RESOURCE_PREFIX ?? "sf-p1-34";
 export const GATEWAY_IMAGE = `${RESOURCE_PREFIX}-gateway:local`;
 export const RUNNER_IMAGE = `${RESOURCE_PREFIX}-runner:local`;
 /** The prefix of every planted secret. Obviously fake, and generated when the suite runs. */
@@ -90,7 +90,9 @@ const sqliteOpen = (
     : await import("@agentrail/store/sqlite-node")
 ).open;
 
-const docker = async (...args: string[]) => (await exec("docker", args)).stdout.trim();
+const dockerDeadline = { timeout: 30_000, killSignal: "SIGKILL" } as const;
+const docker = async (...args: string[]) =>
+  (await exec("docker", args, dockerDeadline)).stdout.trim();
 const GIT_ENV = {
   PATH: process.env.PATH ?? "/usr/bin:/bin",
   GIT_CONFIG_NOSYSTEM: "1",
@@ -613,9 +615,9 @@ export async function startWorld(options: WorldOptions): Promise<World> {
         );
         for (const name of findSecrets(JSON.stringify(inspect)))
           record.leaks.push(`${name} in docker inspect`);
-        const gatewayLogs = await exec("docker", ["logs", record.gateway]);
+        const gatewayLogs = await exec("docker", ["logs", record.gateway], dockerDeadline);
         record.gatewayLogs = gatewayLogs.stdout + gatewayLogs.stderr;
-        const boxLogs = await exec("docker", ["logs", record.name]);
+        const boxLogs = await exec("docker", ["logs", record.name], dockerDeadline);
         for (const name of findSecrets(record.gatewayLogs))
           record.leaks.push(`${name} in gateway logs`);
         for (const name of findSecrets(boxLogs.stdout + boxLogs.stderr))
@@ -632,7 +634,7 @@ export async function startWorld(options: WorldOptions): Promise<World> {
             "-c",
             "cat /proc/[0-9]*/environ /proc/[0-9]*/cmdline 2>/dev/null; env",
           ],
-          { encoding: "buffer", maxBuffer: 64 * 1024 * 1024 },
+          { ...dockerDeadline, encoding: "buffer", maxBuffer: 64 * 1024 * 1024 },
         );
         for (const name of findSecrets(procs.stdout)) record.leaks.push(`${name} in a process`);
         // The filesystem: every file the box added or changed since its image (`docker diff`),
@@ -685,6 +687,12 @@ export async function startWorld(options: WorldOptions): Promise<World> {
 
     const gateway = dockerGatewaySandboxes({
       gatewayImage: GATEWAY_IMAGE,
+      hasImage: (image) =>
+        spawnSync("docker", ["image", "inspect", "--format", "{{.Id}}", image], {
+          stdio: "ignore",
+          timeout: 15_000,
+          killSignal: "SIGKILL",
+        }).status === 0,
       provider: (resolve) =>
         observed(
           createDockerProvider({
@@ -883,7 +891,16 @@ export async function startWorld(options: WorldOptions): Promise<World> {
       if (!response.ok) throw new Error(`${path}: ${response.status} ${JSON.stringify(body)}`);
       return body as T;
     };
-    const detail = (runId: string) => api<RunDetailResponse>(API_ROUTES.run.replace(":id", runId));
+    const detail = (runId: string, signal?: AbortSignal) =>
+      api<RunDetailResponse>(API_ROUTES.run.replace(":id", runId), signal ? { signal } : undefined);
+    const logTail = () => {
+      const values = [...secrets.values(), ...(world?.sessionSecrets().values() ?? [])];
+      return logs.slice(-12).map((line) => {
+        let clean = line.replace(/sfrun_[a-f\d]+/gi, "[redacted]");
+        for (const value of values) clean = clean.replaceAll(value, "[redacted]");
+        return clean.slice(0, 1000);
+      });
+    };
     const events = async () => {
       await started.source.sync();
       const out: FactoryEvent[] = [];
@@ -918,7 +935,7 @@ export async function startWorld(options: WorldOptions): Promise<World> {
         bridgeIp,
         port: 8000,
         logs: async () => {
-          const out = await exec("docker", ["logs", peerName]);
+          const out = await exec("docker", ["logs", peerName], dockerDeadline);
           return out.stdout + out.stderr;
         },
       },
@@ -929,18 +946,62 @@ export async function startWorld(options: WorldOptions): Promise<World> {
       api,
       detail,
       async until(runId, ready, what, ms = 420_000) {
-        const deadline = Date.now() + ms;
+        const timeout = new AbortController();
         let last: RunDetailResponse | undefined;
-        while (Date.now() < deadline) {
-          await started.source.sync();
-          last = await detail(runId).catch(() => undefined);
-          if (last && ready(last)) return last;
-          await new Promise((r) => setTimeout(r, 250));
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const deadline = new Promise<undefined>((resolve) => {
+            timer = setTimeout(() => {
+              timeout.abort();
+              resolve(undefined);
+            }, ms);
+          });
+          const found = await Promise.race([
+            deadline,
+            (async () => {
+              while (!timeout.signal.aborted) {
+                await started.source.sync();
+                if (timeout.signal.aborted) break;
+                last = (await detail(runId, timeout.signal).catch(() => undefined)) ?? last;
+                if (last && ready(last)) return last;
+                await new Promise((r) => setTimeout(r, 250));
+              }
+            })(),
+          ]);
+          if (found) return found;
+        } finally {
+          clearTimeout(timer);
         }
-        throw new Error(
-          `run ${runId} never reached ${what}: status ${last?.run.status}; last events ${JSON.stringify(
-            last?.events.slice(-8).map((e) => [e.type, JSON.stringify(e.payload).slice(0, 240)]),
-          )}; logs ${JSON.stringify(logs.slice(-12))}`,
+        const progress = agentAttemptProgress(runId);
+        const attempt = last?.run.stages.find((stage) => stage.id === last?.run.currentStage);
+        const resources = await Promise.all(
+          [...new Set(["sf-p1-34", RESOURCE_PREFIX])].map(async (resourcePrefix) => ({
+            prefix: resourcePrefix,
+            containers: await exec(
+              "docker",
+              [
+                "ps",
+                "-a",
+                "--filter",
+                `name=^/${resourcePrefix}-`,
+                "--format",
+                "{{.Names}}\t{{.Status}}",
+              ],
+              { ...dockerDeadline, timeout: 5_000 },
+            ).then(
+              ({ stdout }) => stdout.trim(),
+              () => "docker ps -a unavailable",
+            ),
+          })),
+        );
+        throw Error(
+          [
+            `run ${runId} never reached ${what}: status ${last?.run.status ?? "unknown"}`,
+            `attempt ${JSON.stringify({ stage: attempt?.id, number: attempt?.attempts, state: attempt?.state, executor: progress ?? null })}`,
+            `last events ${JSON.stringify(last?.events.slice(-8).map((e) => e.type))}`,
+            `docker ps -a ${JSON.stringify(resources)}`,
+            `factory logs ${JSON.stringify(logTail())}`,
+          ].join("\n"),
         );
       },
       events,
@@ -961,7 +1022,7 @@ export async function startWorld(options: WorldOptions): Promise<World> {
         }
         const missing = scenarios.filter((s) => !runs.has(s.key)).map((s) => s.key);
         if (missing.length > 0)
-          throw new Error(`no run for ${missing.join(", ")}: ${JSON.stringify(logs.slice(-12))}`);
+          throw new Error(`no run for ${missing.join(", ")}: ${JSON.stringify(logTail())}`);
       },
       run(key) {
         const id = runs.get(key);
@@ -1051,7 +1112,8 @@ export async function removeResources(prefix: string): Promise<void> {
   )
     .split("\n")
     .filter(Boolean);
-  if (containers.length > 0) await exec("docker", ["rm", "--force", ...containers]).catch(() => {});
+  if (containers.length > 0)
+    await exec("docker", ["rm", "--force", ...containers], dockerDeadline).catch(() => {});
   const volumes = (
     await docker("volume", "ls", "--filter", `name=^${prefix}`, "--format", "{{.Name}}").catch(
       () => "",
@@ -1060,7 +1122,7 @@ export async function removeResources(prefix: string): Promise<void> {
     .split("\n")
     .filter(Boolean);
   if (volumes.length > 0)
-    await exec("docker", ["volume", "rm", "--force", ...volumes]).catch(() => {});
+    await exec("docker", ["volume", "rm", "--force", ...volumes], dockerDeadline).catch(() => {});
 }
 
 /** The recorded session of packages/harness/fixtures/claude/simple.jsonl. */

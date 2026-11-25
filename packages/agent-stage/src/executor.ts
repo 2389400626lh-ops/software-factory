@@ -27,7 +27,12 @@ import {
   type SessionSpec,
   type TurnResult,
 } from "@agentrail/harness";
-import type { EgressPolicy, Sandbox, SandboxSpec } from "@agentrail/sandbox";
+import {
+  type EgressPolicy,
+  type Sandbox,
+  SandboxError,
+  type SandboxSpec,
+} from "@agentrail/sandbox";
 import type {
   AgentStageExecutor,
   AgentStageHooks,
@@ -41,6 +46,7 @@ import type {
   Result,
 } from "@agentrail/workflow";
 import { runCommand } from "./commands.ts";
+import { within } from "./deadline.ts";
 import { fail, messageOf, ok, type StageError, type Step } from "./errors.ts";
 import {
   type Checkout,
@@ -82,11 +88,13 @@ import { archiveState, restoreState } from "./resume-state.ts";
 import {
   type ChosenProvider,
   chooseProvider,
+  DEFAULT_TTL_MS,
   defaultEgress,
   type EgressInput,
   egressAllowlist,
   modelBindings,
   type SandboxEntry,
+  SETUP_MARGIN_MS,
   sandboxSpec,
   sandboxTtl,
 } from "./sandbox-spec.ts";
@@ -137,6 +145,16 @@ export type AgentStageDeps = {
   priceTable?: PriceTable;
   /** Follow-up turns for missing or invalid outputs. Default 2. */
   maxFollowUps?: number;
+  timeouts?: {
+    /** An individual dependency call, or workspace/output phase. Default 120 s. */
+    ioMs?: number;
+    /** Harness result and event stream. Defaults to the wall limit plus 30 s. */
+    turnMs?: number;
+    /** An individual cleanup operation. Default 60 s. */
+    cleanupMs?: number;
+    /** Setup and cleanup allowance above the wall limit. */
+    attemptMarginMs?: number;
+  };
 };
 
 export const DEFAULT_BOT_IDENTITY = {
@@ -147,7 +165,33 @@ const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
 const TRANSCRIPT_MEDIA_TYPE = "application/x-ndjson";
 const RUN_DIR = "run";
 const MIN_HEARTBEAT_MS = 10;
+const IO_BOUND_MS = 120_000;
 const CLEANUP_BOUND_MS = 60_000;
+const CANCEL_PROVISION_GRACE_MS = 5_000;
+const DEFAULT_WALL_MS = DEFAULT_TTL_MS - SETUP_MARGIN_MS;
+const wallMs = (request: AgentStageRequest) =>
+  request.limits?.maxMinutes === undefined
+    ? DEFAULT_WALL_MS
+    : Math.max(0, Math.ceil(request.limits.maxMinutes * 60_000));
+
+class AttemptTimeout extends Error {
+  readonly code: string;
+
+  constructor(code: string, step: string) {
+    super(`Timed out during ${step}`);
+    this.code = code;
+  }
+}
+
+type Progress = { stage: AgentStageRequest["stage"]; step: string; usage?: () => Usage };
+const activeAttempts = new Map<string, Progress>();
+const requestProgress = new WeakMap<AgentStageRequest, Progress>();
+
+/** In-process diagnostics. The step names are factory-owned and contain no dependency output. */
+export function agentAttemptProgress(runId: string) {
+  const active = activeAttempts.get(runId);
+  return active && { stage: active.stage, step: active.step };
+}
 
 type StopReason = "canceled" | "deadline";
 
@@ -176,15 +220,27 @@ export function modelBaseUrl(harness: HarnessKind, proxyUrl: string): string {
 }
 
 /** Keep one renewal loop around the entire worker operation, including its outer network lane. */
-export function leasedExecutor(run: AgentStageExecutor["run"]): AgentStageExecutor {
+export function leasedExecutor(
+  run: AgentStageExecutor["run"],
+  marginMs = SETUP_MARGIN_MS,
+): AgentStageExecutor {
   return {
     async run(request, hooks) {
       const lost = new AbortController();
+      const watchdog = new AbortController();
+      const progress: Progress = { stage: request.stage, step: "prepare sandbox network lane" };
+      requestProgress.set(request, progress);
+      activeAttempts.set(request.runId, progress);
+      const startedAt = Date.now();
+      const signal = AbortSignal.any([hooks.signal, lost.signal, watchdog.signal]);
       let pending: Promise<void> | undefined;
       function renew() {
-        if (lost.signal.aborted) return;
-        pending ??= hooks
-          .heartbeat()
+        if (signal.aborted) return;
+        pending ??= within(
+          CLEANUP_BOUND_MS,
+          () => hooks.heartbeat(),
+          () => new AttemptTimeout("lease_timeout", "renew lease"),
+        )
           .then(
             (alive) => {
               if (!alive) lost.abort();
@@ -198,12 +254,32 @@ export function leasedExecutor(run: AgentStageExecutor["run"]): AgentStageExecut
       }
       const timer = setInterval(renew, Math.max(MIN_HEARTBEAT_MS, hooks.heartbeatMs));
       try {
-        const outcome = await run(request, {
-          ...hooks,
-          signal: AbortSignal.any([hooks.signal, lost.signal]),
-        });
-        // Give the scheduler a fresh lease for persisting the outcome.
-        await renew();
+        if (hooks.signal.aborted) return { kind: "canceled", usage: { costUsd: 0 } };
+        let outcome: AgentStageOutcome;
+        try {
+          outcome = await within(
+            wallMs(request) + marginMs,
+            async () => {
+              const result = await run(request, { ...hooks, signal });
+              progress.step = "renew lease before reporting outcome";
+              await renew();
+              return result;
+            },
+            () => {
+              const error = new AttemptTimeout("attempt_timeout", progress.step);
+              watchdog.abort(error);
+              return error;
+            },
+          );
+        } catch (error) {
+          if (!(error instanceof AttemptTimeout) || error.code !== "attempt_timeout") throw error;
+          return {
+            kind: "failed",
+            error: { code: error.code, message: error.message },
+            retryable: true,
+            usage: progress.usage?.() ?? { costUsd: 0, activeMs: Date.now() - startedAt },
+          };
+        }
         if (lost.signal.aborted && outcome.kind !== "canceled") {
           const notes = [...(outcome.notes ?? [])];
           if (outcome.kind === "failed" && outcome.error.code === "push_refused")
@@ -213,14 +289,18 @@ export function leasedExecutor(run: AgentStageExecutor["run"]): AgentStageExecut
         return outcome;
       } finally {
         clearInterval(timer);
-        await pending;
+        requestProgress.delete(request);
+        if (activeAttempts.get(request.runId) === progress) activeAttempts.delete(request.runId);
       }
     },
   };
 }
 
 export function createAgentStageExecutor(deps: AgentStageDeps): AgentStageExecutor {
-  return leasedExecutor((request, hooks) => runAgentAttempt(deps, request, hooks));
+  return leasedExecutor(
+    (request, hooks) => runAgentAttempt(deps, request, hooks),
+    deps.timeouts?.attemptMarginMs,
+  );
 }
 
 /** Run inside a leasedExecutor. factory up also owns a lane outside the attempt. */
@@ -229,19 +309,24 @@ export async function runAgentAttempt(
   request: AgentStageRequest,
   hooks: AgentStageHooks,
 ): Promise<AgentStageOutcome> {
-  const attempt = new Attempt(deps, request, hooks);
+  const attempt = new Attempt(deps, request, hooks, requestProgress.get(request));
   let outcome: AgentStageOutcome;
   let audit: Step<void>;
   try {
-    outcome = await attempt.run();
-  } catch (error) {
-    outcome = attempt.failed({
-      code: "internal_error",
-      message: messageOf(error),
-      retryable: false,
-    });
+    try {
+      outcome = await attempt.run();
+    } catch (error) {
+      outcome = attempt.halt.signal.aborted
+        ? await attempt.stopped()
+        : attempt.failed({ code: "internal_error", message: messageOf(error), retryable: false });
+    }
+    const timeout = attempt.timeout;
+    if (timeout) {
+      outcome = attempt.failed({ code: timeout.code, message: timeout.message, retryable: true });
+    }
   } finally {
     audit = await attempt.dispose();
+    attempt.setStep("close sandbox network lane");
   }
   if (!audit.ok) {
     const error = { code: audit.error.code, message: attempt.guard.redact(audit.error.message) };
@@ -276,8 +361,12 @@ class Attempt {
   transcriptBytes = 0;
   transcriptFull = false;
   readonly notes: string[] = [];
-  readonly cleanups: (() => Promise<void>)[] = [];
-  readonly timers: ReturnType<typeof setTimeout>[] = [];
+  readonly progress: Progress;
+  readonly provisioning = new Set<Promise<unknown>>();
+  readonly blobs: BlobStore;
+  timeout: AttemptTimeout | undefined;
+  budgetTimer: ReturnType<typeof setTimeout> | undefined;
+  abortListener: (() => void) | undefined;
 
   // Set as the attempt goes.
   outputs: PlannedOutput[] = [];
@@ -291,49 +380,206 @@ class Attempt {
   baseUsage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
   summary: string | undefined;
 
-  constructor(deps: AgentStageDeps, request: AgentStageRequest, hooks: AgentStageHooks) {
+  constructor(
+    deps: AgentStageDeps,
+    request: AgentStageRequest,
+    hooks: AgentStageHooks,
+    progress?: Progress,
+  ) {
     this.deps = deps;
     this.request = request;
     this.hooks = hooks;
     this.clock = deps.clock ?? Date.now;
     this.startedAt = this.clock();
+    this.progress = progress ?? { stage: request.stage, step: "validate request" };
+    this.progress.usage = () => this.usage();
+    this.blobs = {
+      get: (hash) => this.wait("blob_store_timeout", "read blob", () => deps.blobs.get(hash)),
+      put: (bytes, type) =>
+        this.wait("blob_store_timeout", "store blob", () => deps.blobs.put(bytes, type)),
+    };
   }
 
   // ─── Lifecycle ──────────────────────────────────────────────────────────────────────────────
 
-  stopWith(reason: StopReason): void {
-    // A cancel or a lost lease still wins over a deadline already reached.
-    if (this.reason && (this.reason !== "deadline" || reason === "deadline")) return;
-    this.reason = reason;
-    if (reason !== "deadline") this.halt.abort();
-    void this.session?.interrupt();
+  setStep(step: string): void {
+    this.progress.step = step;
   }
 
-  startWatching(deadlineMs: number | undefined): void {
-    const onAbort = () => this.stopWith("canceled");
+  wait<T>(
+    code: string,
+    operation: string,
+    work: () => Promise<T>,
+    ms = this.deps.timeouts?.ioMs ?? IO_BOUND_MS,
+  ): Promise<T> {
+    const step = this.progress.step;
+    const expire = () => {
+      const timeout = new AttemptTimeout(
+        code,
+        step === operation ? step : `${step} (${operation})`,
+      );
+      this.timeout ??= timeout;
+      this.halt.abort(timeout);
+      this.interrupt();
+      return timeout;
+    };
+    return within(ms, work, expire, this.halt.signal).catch((error: unknown) => {
+      if (error instanceof SandboxError && error.code === "timeout") throw expire();
+      throw error;
+    });
+  }
+
+  interrupt(): void {
+    if (this.session)
+      void Promise.resolve()
+        .then(() => this.session?.interrupt())
+        .catch(() => {});
+  }
+
+  startWatching(): void {
+    const onAbort = () => {
+      this.reason = "canceled";
+      this.halt.abort(this.hooks.signal.reason);
+      this.interrupt();
+    };
+    this.abortListener = onAbort;
     if (this.hooks.signal.aborted) onAbort();
     else this.hooks.signal.addEventListener("abort", onAbort, { once: true });
-    this.cleanups.push(async () => this.hooks.signal.removeEventListener("abort", onAbort));
 
-    if (deadlineMs !== undefined) {
-      this.timers.push(setTimeout(() => this.stopWith("deadline"), Math.max(0, deadlineMs)));
+    if (this.request.limits.maxMinutes !== undefined) {
+      this.budgetTimer = setTimeout(
+        () => {
+          if (this.reason) return;
+          this.reason = "deadline";
+          this.interrupt();
+        },
+        Math.min(wallMs(this.request), 2_147_483_647),
+      );
+    }
+  }
+
+  async cleanup<T>(
+    operation: string,
+    work: () => Promise<T>,
+    code = "cleanup_timeout",
+    ms = this.deps.timeouts?.cleanupMs ?? CLEANUP_BOUND_MS,
+  ): Promise<Step<T>> {
+    this.setStep(`cleanup (${operation})`);
+    try {
+      const result = await within(
+        ms,
+        work,
+        () => new AttemptTimeout(code, `cleanup (${operation})`),
+      );
+      return ok(result);
+    } catch (error) {
+      if (error instanceof AttemptTimeout) return fail(error.code, error.message, true);
+      if (error instanceof SandboxError && error.code === "timeout")
+        return fail(code, `Timed out during cleanup (${operation})`, true);
+      // Provider cleanup failures are existing best-effort behavior. Avoid leaking their inputs.
+      this.notes.push(`Could not ${operation} during cleanup.`);
+      return fail("cleanup_failed", `Could not ${operation} during cleanup.`, true);
     }
   }
 
   async dispose(): Promise<Step<void>> {
-    for (const timer of this.timers) clearTimeout(timer);
-    try {
-      if (this.session) await bounded(this.session.close(), CLEANUP_BOUND_MS);
-      for (const cleanup of this.cleanups.reverse()) await bounded(cleanup(), CLEANUP_BOUND_MS);
-      // After stopping the box it can no longer push. Closing the git session deletes its records.
-      return (
-        (await bounded(this.refusedPushes(), CLEANUP_BOUND_MS)) ??
-        fail("git_proxy_failed", "couldn't read push records before closing the git session", true)
+    this.setStep("cleanup");
+    clearTimeout(this.budgetTimer);
+    if (this.abortListener) this.hooks.signal.removeEventListener("abort", this.abortListener);
+    // During shutdown, briefly join provisioning so the caller can close the provider and
+    // proxy after in-flight allocations are revoked. The finalizers still handle late arrivals.
+    if (this.reason === "canceled" && this.provisioning.size > 0) {
+      const settled = await this.cleanup(
+        "release canceled provisioning",
+        () => Promise.allSettled(this.provisioning),
+        "cleanup_timeout",
+        Math.min(this.deps.timeouts?.cleanupMs ?? CLEANUP_BOUND_MS, CANCEL_PROVISION_GRACE_MS),
       );
-    } finally {
-      if (this.gitSession)
-        await bounded(this.deps.gitProxy.close(this.gitSession.id), CLEANUP_BOUND_MS);
+      if (!settled.ok) this.notes.push(settled.error.message);
     }
+    const session = this.session;
+    const box = this.sandbox;
+    const git = this.gitSession;
+    const harness = session
+      ? await this.cleanup("close harness session", () => session.close())
+      : ok(undefined);
+    const sandbox = box
+      ? await this.cleanup("destroy sandbox", () => box.destroy())
+      : ok(undefined);
+    // After stopping the box it can no longer push. Closing the git session deletes its records.
+    const audit = await this.refusedPushes(true);
+    const closed = git
+      ? await this.cleanup(
+          "close git session",
+          () => this.deps.gitProxy.close(git.id),
+          "git_proxy_timeout",
+        )
+      : ok(undefined);
+    if (!audit.ok && audit.error.code === "push_refused") return audit;
+    if (!harness.ok && harness.error.code !== "cleanup_failed") return harness;
+    if (!sandbox.ok && sandbox.error.code !== "cleanup_failed") return sandbox;
+    if (!audit.ok) return audit;
+    if (!closed.ok && closed.error.code !== "cleanup_failed") return closed;
+    return ok(undefined);
+  }
+
+  provision<T>(create: () => Promise<T>, release: (value: T) => unknown): Promise<T> {
+    const pending = Promise.resolve()
+      .then(() => {
+        this.halt.signal.throwIfAborted();
+        return create();
+      })
+      .then(async (value) => {
+        if (this.halt.signal.aborted) {
+          await release(value);
+          this.halt.signal.throwIfAborted();
+        }
+        return value;
+      });
+    this.provisioning.add(pending);
+    const forget = () => this.provisioning.delete(pending);
+    void pending.then(forget, forget);
+    return pending;
+  }
+
+  /** If creation completes after cancellation, release the handle without resuming the attempt. */
+  adopt<T>(value: T, release: () => Promise<unknown>): T {
+    if (this.halt.signal.aborted) {
+      void Promise.resolve()
+        .then(release)
+        .catch(() => {});
+      this.halt.signal.throwIfAborted();
+    }
+    return value;
+  }
+
+  /** Prevent a phase that completes after cancellation from making any new workspace calls. */
+  forWork(box: Sandbox): Sandbox {
+    return {
+      ...box,
+      id: box.id,
+      expose: (port) => box.expose(port),
+      stop: () => box.stop(),
+      destroy: () => box.destroy(),
+      exec: (argv, options) =>
+        this.wait("sandbox_timeout", "start sandbox command", async () => {
+          const process = await box.exec(argv, options);
+          return this.adopt(process, () => process.kill("SIGKILL"));
+        }),
+      files: {
+        read: (path, maxBytes) =>
+          this.wait("sandbox_timeout", "read sandbox file", () => box.files.read(path, maxBytes)),
+        list: (path, maxBytes) =>
+          this.wait("sandbox_timeout", "list sandbox files", () => box.files.list(path, maxBytes)),
+        write: (path, data) =>
+          this.wait("sandbox_timeout", "write sandbox file", () => box.files.write(path, data)),
+        putTar: (path, chunks) =>
+          this.wait("sandbox_timeout", "write sandbox archive", () =>
+            box.files.putTar(path, chunks),
+          ),
+        getTar: (path) => box.files.getTar(path),
+      },
+    };
   }
 
   usage(): Usage {
@@ -351,10 +597,11 @@ class Attempt {
   // ─── Outcomes ───────────────────────────────────────────────────────────────────────────────
 
   async transcript(): Promise<EvidenceRef | undefined> {
-    if (this.events.length === 0) return undefined;
+    if (this.events.length === 0 || this.halt.signal.aborted) return undefined;
+    this.setStep("store transcript");
     try {
       const jsonl = this.events.map((e) => JSON.stringify(e)).join("\n");
-      const hash = await this.deps.blobs.put(`${jsonl}\n`, TRANSCRIPT_MEDIA_TYPE);
+      const hash = await this.blobs.put(`${jsonl}\n`, TRANSCRIPT_MEDIA_TYPE);
       return {
         hash,
         kind: "transcript",
@@ -369,14 +616,15 @@ class Attempt {
 
   /** The session's resume bundle with its state archived, when the session can be exported. */
   async resumeBundle(): Promise<ResumeBundle | undefined> {
-    if (!this.session || !this.sandbox) return undefined;
+    if (!this.session || !this.sandbox || this.halt.signal.aborted) return undefined;
+    this.setStep("archive harness state");
     const exported = this.session.exportSession();
     if (!exported.ok) return undefined;
     const archived = await archiveState(
-      this.sandbox,
+      this.forWork(this.sandbox),
       this.configDir,
       exported.value,
-      this.deps.blobs,
+      this.blobs,
       this.guard.redact,
     );
     return archived.ok ? archived.value : undefined;
@@ -425,18 +673,26 @@ class Attempt {
     if (this.hooks.signal.aborted) return { kind: "canceled", usage: this.usage() };
 
     // 1. Everything that can be checked without I/O.
+    this.setStep("validate request");
     const planned = this.plan();
     if (!planned.ok) return this.failed(planned.error);
-    const { factory, provider, deadlineMs } = planned.value;
+    const { factory, provider } = planned.value;
 
-    this.startWatching(deadlineMs);
+    this.startWatching();
 
     // 2. Inputs and skills, outside the sandbox.
+    this.setStep("load inputs");
     const inputs = await this.loadInputs();
     if (!inputs.ok) return this.failed(inputs.error);
+    this.setStep("fetch skills");
     const skills = await fetchSkills(
       request.agent.meta.skills ?? [],
-      deps.skills,
+      {
+        fetch: (skill) =>
+          this.wait("skill_fetch_timeout", "fetch skills", () =>
+            deps.skills.fetch(skill, this.halt.signal),
+          ),
+      },
       this.halt.signal,
     );
     if (this.reason) return this.stopped();
@@ -444,6 +700,7 @@ class Attempt {
 
     // 3. The git session, then the sandbox with egress only to the proxies.
     const ttlMs = sandboxTtl(request.runner.spec, request.limits.maxMinutes);
+    this.setStep("open git session");
     const opened = await this.openGitSession(provider.reach, ttlMs);
     if (this.reason) return this.stopped();
     if (!opened.ok) return this.failed(opened.error);
@@ -468,17 +725,22 @@ class Attempt {
       providerType: provider.type,
     });
     if (!bindings.ok) return this.failed(bindings.error);
+    this.setStep("create sandbox");
     const created = await this.createSandbox(provider, ttlMs, egress.value, bindings.value);
     if (this.reason) return this.stopped();
     if (!created.ok) return this.failed(created.error);
     const sandbox = created.value;
 
     // 4. The workspace and the checkout.
-    const prepared = await this.prepareWorkspace(sandbox, provider.entry, opened.value);
+    this.setStep("prepare workspace");
+    const prepared = await this.wait("sandbox_timeout", "prepare workspace", () =>
+      this.prepareWorkspace(sandbox, provider.entry, opened.value),
+    );
     if (this.reason) return this.stopped();
     if (!prepared.ok) return this.failed(prepared.error);
 
     // 5. The driver, the run-owned harness config and skills, and the session.
+    this.setStep("build harness driver");
     const driver = await this.buildDriver(factory, sandbox);
     if (this.reason) return this.stopped();
     if (!driver.ok) return this.failed(driver.error);
@@ -490,10 +752,14 @@ class Attempt {
       if (tools?.deny?.length)
         this.notes.push("Codex has no per-tool rules. The agent's tools.deny was not enforced.");
     }
-    const configured = await this.configureHarness(sandbox, kind, skills.value);
+    this.setStep("configure harness");
+    const configured = await this.wait("sandbox_timeout", "configure harness", () =>
+      this.configureHarness(sandbox, kind, skills.value),
+    );
     if (!configured.ok) return this.failed(configured.error);
     const spec = this.sessionSpec(prepared.value, configured.value, kind, modelProxyUrl);
     if (!spec.ok) return this.failed(spec.error);
+    this.setStep("start harness session");
     const started = await this.startSession(driver.value, spec.value);
     if (this.reason) return this.stopped();
     if (!started.ok) return this.failed(started.error);
@@ -512,7 +778,7 @@ class Attempt {
     return this.turns(prompt);
   }
 
-  plan(): Step<{ factory: HarnessFactory; provider: ChosenProvider; deadlineMs?: number }> {
+  plan(): Step<{ factory: HarnessFactory; provider: ChosenProvider }> {
     const { request, deps } = this;
     const outputs = planOutputs(request.outputs);
     if (!outputs.ok) return outputs;
@@ -567,12 +833,7 @@ class Attempt {
         false,
       );
     }
-    const minutes = request.limits.maxMinutes;
-    return ok({
-      factory,
-      provider: provider.value,
-      ...(minutes !== undefined ? { deadlineMs: Math.max(0, minutes * 60_000) } : {}),
-    });
+    return ok({ factory, provider: provider.value });
   }
 
   async loadInputs(): Promise<Step<PromptInput[]>> {
@@ -584,7 +845,7 @@ class Attempt {
       }
       let stored: Awaited<ReturnType<BlobStore["get"]>>;
       try {
-        stored = await this.deps.blobs.get(artifact.hash);
+        stored = await this.blobs.get(artifact.hash);
       } catch (error) {
         return fail(
           "blob_store_failed",
@@ -616,22 +877,30 @@ class Attempt {
   async openGitSession(reach: "loopback" | "docker", ttlMs: number): Promise<Step<GitSession>> {
     const { request, deps } = this;
     const credential = async (signal: AbortSignal) => {
-      const got = await deps.gitCredential(request.repo.slug, signal);
+      const got = await this.wait("git_proxy_timeout", "resolve git credential", () =>
+        deps.gitCredential(request.repo.slug, AbortSignal.any([signal, this.halt.signal])),
+      );
       if (got.ok) this.guard.addCredential(got.value.token);
       return got;
     };
     let opened: Result<GitSession>;
     try {
-      opened = await deps.gitProxy.open({
-        runId: request.runId,
-        stage: request.stage,
-        repo: request.repo.slug,
-        upstream: request.repo.cloneUrl,
-        pushRefs: request.pushRef ? [request.pushRef] : [],
-        credential,
-        expiresAt: this.clock() + ttlMs,
-        reach,
-      });
+      opened = await this.wait("git_proxy_timeout", "open git session", () =>
+        this.provision(
+          () =>
+            deps.gitProxy.open({
+              runId: request.runId,
+              stage: request.stage,
+              repo: request.repo.slug,
+              upstream: request.repo.cloneUrl,
+              pushRefs: request.pushRef ? [request.pushRef] : [],
+              credential,
+              expiresAt: this.clock() + ttlMs,
+              reach,
+            }),
+          (result) => result.ok && deps.gitProxy.close(result.value.id),
+        ),
+      );
     } catch (error) {
       return fail("git_proxy_failed", `can't open a git session: ${messageOf(error)}`, true);
     }
@@ -668,25 +937,24 @@ class Attempt {
         "io.agentrail.attempt": String(request.stage.attempt),
       },
     });
-    const creating = entry.provider.create(spec);
-    // Registered before awaiting, so a box that arrives after a cancel is still destroyed.
-    this.cleanups.push(async () => {
-      const box = await creating.catch(() => undefined);
-      await box?.destroy();
-    });
-    const result = await raceAbort(creating, this.halt.signal);
-    if (result.aborted) return fail("canceled", "canceled", false);
-    if (!result.ok) {
-      const error = result.error as { code?: unknown; message?: unknown };
-      const config = error.code === "invalid" || error.code === "unsupported";
+    try {
+      const box = await this.wait("sandbox_timeout", "create sandbox", () =>
+        this.provision(
+          () => entry.provider.create(spec),
+          (created) => created.destroy(),
+        ),
+      );
+      this.sandbox = box;
+      return ok(this.forWork(box));
+    } catch (error) {
+      const code = (error as { code?: string })?.code;
+      const config = code === "invalid" || code === "unsupported";
       return fail(
         config ? "sandbox_unsupported" : "sandbox_failed",
-        `can't create the sandbox: ${messageOf(result.error)}`,
+        `can't create the sandbox: ${messageOf(error)}`,
         !config,
       );
     }
-    this.sandbox = result.value;
-    return ok(result.value);
   }
 
   async prepareWorkspace(
@@ -763,8 +1031,10 @@ class Attempt {
       signal: this.halt.signal,
       redact: (t) => this.guard.redact(t),
     });
-    this.git = git;
-    const checked = await checkout(sandbox, git, {
+    const boundedGit: Git = (args, stdin) =>
+      this.wait("sandbox_timeout", "run sandbox git command", () => git(args, stdin));
+    this.git = boundedGit;
+    const checked = await checkout(sandbox, boundedGit, {
       remoteUrl: session.remoteUrl,
       baseRef: request.repo.baseRef,
       baseSha: request.repo.baseSha,
@@ -824,12 +1094,14 @@ class Attempt {
   async buildDriver(factory: HarnessFactory, sandbox: Sandbox): Promise<Step<HarnessDriver>> {
     let built: Result<HarnessDriver>;
     try {
-      built = await factory({
-        sandbox,
-        root: this.root,
-        harness: this.request.harness,
-        signal: this.halt.signal,
-      });
+      built = await this.wait("harness_timeout", "build harness driver", () =>
+        factory({
+          sandbox,
+          root: this.root,
+          harness: this.request.harness,
+          signal: this.halt.signal,
+        }),
+      );
     } catch (error) {
       return fail(
         "harness_failed",
@@ -886,7 +1158,12 @@ class Attempt {
   ): Promise<Step<{ resumed: boolean }>> {
     const bundle = this.request.resume;
     if (bundle) {
-      const resumed = await driver.resume(bundle, spec);
+      const resumed = await this.wait("harness_timeout", "resume harness session", () =>
+        this.provision(
+          () => driver.resume(bundle, spec),
+          (result) => result.ok && result.value.close(),
+        ),
+      );
       if (resumed.ok) {
         this.session = resumed.value;
         this.baseUsage = {
@@ -897,11 +1174,11 @@ class Attempt {
         const exported = resumed.value.exportSession();
         if (exported.ok && this.sandbox) {
           const restored = await restoreState(
-            this.sandbox,
+            this.forWork(this.sandbox),
             this.configDir,
             bundle,
             exported.value.stateFiles,
-            this.deps.blobs,
+            this.blobs,
           );
           if (!restored.ok) return restored;
         }
@@ -912,7 +1189,12 @@ class Attempt {
         return fail(resumed.error.code, resumed.error.message, resumed.error.retryable);
       }
     }
-    const started = await driver.start(spec);
+    const started = await this.wait("harness_timeout", "start harness session", () =>
+      this.provision(
+        () => driver.start(spec),
+        (result) => result.ok && result.value.close(),
+      ),
+    );
     if (!started.ok)
       return fail(started.error.code, started.error.message, started.error.retryable);
     this.session = started.value;
@@ -920,7 +1202,7 @@ class Attempt {
   }
 
   forward(event: HarnessEvent): void {
-    if (this.transcriptFull) return;
+    if (this.halt.signal.aborted || this.transcriptFull) return;
     const serialized = JSON.stringify(event);
     const clean =
       this.guard.redact(serialized) === serialized
@@ -930,7 +1212,7 @@ class Attempt {
       Buffer.byteLength(clean === event ? serialized : JSON.stringify(clean)) + 1;
     if (this.transcriptBytes > MAX_TRANSCRIPT_BYTES) {
       this.transcriptFull = true;
-      void this.session?.interrupt();
+      this.interrupt();
       return;
     }
     this.events.push(clean);
@@ -957,9 +1239,8 @@ class Attempt {
       for await (const event of sent.value.events) this.forward(event);
     })();
     // A stop that came while the turn was being sent still interrupts it.
-    if (this.reason) void session.interrupt();
-    const result = await sent.value.result;
-    await pump;
+    if (this.reason) this.interrupt();
+    const [result] = await Promise.all([sent.value.result, pump]);
     return ok(result);
   }
 
@@ -972,7 +1253,13 @@ class Attempt {
     let questionFollowUps = 0;
     let sent = 0;
     for (;;) {
-      const turn = await this.runTurn(prompt);
+      this.setStep(`turn ${sent + 1}`);
+      const turn = await this.wait(
+        "turn_timeout",
+        this.progress.step,
+        () => this.runTurn(prompt),
+        this.deps.timeouts?.turnMs ?? wallMs(request) + 30_000,
+      );
       sent += 1;
       if (this.reason) return this.stopped();
       if (this.transcriptFull)
@@ -1010,7 +1297,8 @@ class Attempt {
         return this.question({ ...result.question, ...(options ? { options } : {}) });
       }
 
-      const collected = await this.collect();
+      this.setStep("collect outputs");
+      const collected = await this.wait("sandbox_timeout", "collect outputs", () => this.collect());
       if (!collected.ok) return this.failedWithEvidence(collected.error, true);
       if (collected.value.question) {
         const asked = collected.value.question;
@@ -1075,7 +1363,7 @@ class Attempt {
     const sandbox = this.sandbox;
     if (!sandbox) return undefined;
     try {
-      return await sandbox.files.read(`${REPO_DIR}/${path}`, maxBytes + 1);
+      return await this.forWork(sandbox).files.read(`${REPO_DIR}/${path}`, maxBytes + 1);
     } catch {
       return undefined;
     }
@@ -1203,12 +1491,23 @@ class Attempt {
   }
 
   /** Any push the proxy refused in this session fails the attempt: the agent tried to push elsewhere. */
-  async refusedPushes(): Promise<Step<void>> {
+  async refusedPushes(cleaning = false): Promise<Step<void>> {
     const session = this.gitSession;
     if (!session) return ok(undefined);
     let records: Awaited<ReturnType<GitProxy["pushes"]>>;
     try {
-      records = await this.deps.gitProxy.pushes(session.id);
+      const read = () => this.deps.gitProxy.pushes(session.id);
+      if (cleaning) {
+        const audited = await this.cleanup(
+          "read git proxy push records",
+          read,
+          "git_proxy_timeout",
+        );
+        if (!audited.ok) return audited;
+        records = audited.value;
+      } else {
+        records = await this.wait("git_proxy_timeout", "read push records", read);
+      }
     } catch (error) {
       return fail("git_proxy_failed", `can't read the session's pushes: ${messageOf(error)}`, true);
     }
@@ -1252,6 +1551,8 @@ class Attempt {
 
   /** Commits what the agent left, pushes to `pushRef` and confirms the push with the proxy. */
   async pushChange(message: string): Promise<Step<{ headSha: string } | undefined>> {
+    this.setStep("push");
+
     const { request } = this;
     const git = this.git;
     const session = this.gitSession;
@@ -1288,7 +1589,9 @@ class Attempt {
         true,
       );
     }
-    const records = await this.deps.gitProxy.pushes(session.id);
+    const records = await this.wait("git_proxy_timeout", "confirm push", () =>
+      this.deps.gitProxy.pushes(session.id),
+    );
     if (!records.ok)
       return fail(
         "git_proxy_failed",
@@ -1375,12 +1678,13 @@ class Attempt {
         ...(transcript ? { transcript } : {}),
       };
     }
+    this.setStep("store outputs");
     const artifacts: ProducedArtifact[] = [];
     for (const { output, content } of collected.contents) {
       const bytes = new TextEncoder().encode(content);
       let hash: string;
       try {
-        hash = await this.deps.blobs.put(bytes, output.mediaType as string);
+        hash = await this.blobs.put(bytes, output.mediaType as string);
       } catch (error) {
         return this.failedWithEvidence({
           code: "blob_store_failed",
@@ -1474,41 +1778,4 @@ function questionOptions(
   if (!Array.isArray(options) || options.length === 0) return undefined;
   if (!options.every((o) => typeof o === "string")) return undefined;
   return options as string[];
-}
-
-async function raceAbort<T>(
-  promise: Promise<T>,
-  signal: AbortSignal,
-): Promise<
-  | { aborted: true }
-  | { aborted: false; ok: true; value: T }
-  | { aborted: false; ok: false; error: unknown }
-> {
-  if (signal.aborted) return { aborted: true };
-  return new Promise((resolve) => {
-    const onAbort = () => resolve({ aborted: true });
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve({ aborted: false, ok: true, value });
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve({ aborted: false, ok: false, error });
-      },
-    );
-  });
-}
-
-async function bounded<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const result = await Promise.race([
-    promise.catch(() => undefined),
-    new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => resolve(undefined), ms);
-    }),
-  ]);
-  if (timer) clearTimeout(timer);
-  return result;
 }

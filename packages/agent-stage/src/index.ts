@@ -4,6 +4,7 @@ export { DEFAULT_AGENT_FILES } from "./default-agents.gen.ts";
 export { DEFAULT_AGENTS, defaultAgentsFactoryDir } from "./defaults.ts";
 export type { AgentStageDeps, HarnessFactory, HarnessFactoryContext } from "./executor.ts";
 export {
+  agentAttemptProgress,
   createAgentStageExecutor,
   DEFAULT_BOT_IDENTITY,
   harnessModel,

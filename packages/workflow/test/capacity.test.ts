@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { leasedExecutor } from "../../agent-stage/src/executor.ts";
 import { type AgentStageRequest, compileFactory, createScheduler } from "../src/index.ts";
 import { factoryYaml, loadAgent, runnerYaml, setup } from "./fixture.ts";
 
@@ -95,4 +96,51 @@ it("queues four labelled issues within the global and routed pool caps and spend
   await scheduler.drain();
   for (const id of ids) expect((await t.view(id)).status).toBe("no_op");
   expect((await t.checkLog()).matches).toBe(true);
+});
+
+it("releases the agent slot after a watchdog abort and retries the failed attempt", async () => {
+  const t = await setup();
+  const attempts: number[] = [];
+  let firstSignal: AbortSignal | undefined;
+  const executor = leasedExecutor(async (request, hooks) => {
+    attempts.push(request.stage.attempt);
+    if (request.stage.attempt === 1) {
+      firstSignal = hooks.signal;
+      await new Promise<never>(() => {});
+    }
+    expect(hooks.signal.aborted).toBe(false);
+    return { kind: "no_op", reason: "Already fixed.", usage: { costUsd: 0 } };
+  }, 40);
+  const scheduler = createScheduler({
+    engine: t.engine,
+    gates: t.gates,
+    effectors: t.effectors,
+    maxConcurrent: 1,
+    workerId: "watchdog",
+    resolveRepo: async (slug) => ({
+      ok: true,
+      value: { cloneUrl: slug, baseRef: "main", baseSha: "a".repeat(40) },
+    }),
+    executor: {
+      run: (request, hooks) => executor.run({ ...request, limits: { maxMinutes: 0 } }, hooks),
+    },
+  });
+  const id = await t.submit();
+  await scheduler.drain();
+  expect(attempts).toEqual([1, 2]);
+  expect(firstSignal?.aborted).toBe(true);
+  expect(scheduler.inFlight()).toBe(0);
+  expect((await t.view(id)).status).toBe("no_op");
+  expect(await t.events(id)).toContainEqual(
+    expect.objectContaining({
+      type: "stage.completed",
+      payload: expect.objectContaining({
+        outcome: "failed",
+        error: {
+          code: "attempt_timeout",
+          message: expect.stringContaining("prepare sandbox network lane"),
+        },
+      }),
+    }),
+  );
 });
