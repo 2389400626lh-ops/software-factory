@@ -8,6 +8,11 @@ function limit(text: string, max = 65535) {
   const written = buf.write(text);
   return buf.toString("utf8", 0, written) + note;
 }
+/** One line of plain text, at most 200 characters, for a check run's title. */
+function clip(s: string) {
+  const line = s.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim();
+  return line.length > 200 ? `${line.slice(0, 199)}…` : line;
+}
 function cell(s: string) {
   return s.replace(/[\r\n]+/g, " ").replace(/[\\|`*_[\]~<>#!]/g, (c) => `\\${c}`);
 }
@@ -34,9 +39,11 @@ export function checkConclusion(card: EvidenceCard) {
 }
 export function renderEvidenceCard(card: EvidenceCard) {
   const conclusion = checkConclusion(card),
-    title = `Factory gates — ${conclusion}`;
+    // The readiness headline (P1-26) is what a reviewer reads first, so it is the title.
+    title = card.readiness ? clip(card.readiness.headline) : `Factory gates — ${conclusion}`;
   const summary = limit(
     [
+      ...(card.readiness ? [`**${cell(card.readiness.headline)}**`] : []),
       `Run ${cell(card.runId)} · <code>${literalTitle(card.workItem.title)}</code>`,
       `Verifier isolation: ${card.verifier?.isolation === "direct" ? "direct (local verification without isolation)" : (card.verifier?.isolation ?? "unreported")}`,
       `Evidence: \`${card.evidenceHash}\``,

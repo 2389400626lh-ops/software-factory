@@ -107,7 +107,7 @@ describe("factory gate run", () => {
           workflowRunAttempt: 2,
         },
       });
-      expect(readFileSync(summary, "utf8")).toContain("Factory gates — success");
+      expect(readFileSync(summary, "utf8")).toContain("## Ready for review: 3 of 3 required");
       expect(gh.seed.checks?.[0]).toMatchObject({
         conclusion: "success",
         details_url: `https://github.com/${SLUG}/actions/runs/4242`,
