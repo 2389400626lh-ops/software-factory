@@ -110,7 +110,8 @@ describe("open: resolvers", () => {
   });
 
   it("refuses malformed policies", () => {
-    expect(openError({ approvers: undefined }).code).toBe("invalid_policy");
+    const neither = policies.open({ ...input(), policy: { binds_to: "change" } });
+    expect(neither.ok ? null : neither.error.code).toBe("invalid_policy");
     expect(
       openError({
         quorum: [

@@ -81,7 +81,11 @@ describe("decide: refusals", () => {
 
   it("refuses decisions and channels the policy doesn't offer", () => {
     expect(
-      refusal(s, decision("bob", { decision: "edit", editedArtifact: bindsTo[0] }), parties),
+      refusal(
+        s,
+        decision("bob", { decision: "edit", editedArtifact: { name: "change", hash: hash("e") } }),
+        parties,
+      ),
     ).toBe("not_eligible");
     const webOnly = state({ channels: ["web"] });
     expect(refusal(webOnly, decision("bob", { channel: "slack" }), parties)).toBe("not_eligible");

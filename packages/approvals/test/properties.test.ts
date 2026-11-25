@@ -62,7 +62,9 @@ function feasible(state: ApprovalState, actors: Principal[]): boolean {
   return fill(0);
 }
 
-function setup(s: fc.RecordValue<typeof scenario>) {
+type Scenario = typeof scenario extends fc.Arbitrary<infer T> ? T : never;
+
+function setup(s: Scenario) {
   const opened = policies.open(
     input(
       { quorum: s.quorum, order: s.order, ...(s.exclude ? { exclude: s.exclude } : {}) },
