@@ -14,3 +14,4 @@ One ADR per open technical question. Copy [0000-template.md](0000-template.md).
 | 0008 | CEL implementation | P0-10 | accepted: go with conditions |
 | 0009 | Schema versioning and compatibility | P0-01 | accepted: go (freeze at end of Phase 0) |
 | 0010 | Mac app shell: Electrobun | P1-16 | proposed: go with conditions |
+| 0011 | Docker sandbox egress: no network, one socket per proxy, the run token added outside | P1-30 | accepted: go |
