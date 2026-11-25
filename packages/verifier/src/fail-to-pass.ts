@@ -12,7 +12,12 @@ import {
   testCommand,
   testGroup,
 } from "./test-commands.ts";
-import { type ExecutionWorkspace, inExecution, relativePath } from "./workspace.ts";
+import {
+  type ExecutionWorkspace,
+  inExecution,
+  RUNNER_IMAGE_HINT,
+  relativePath,
+} from "./workspace.ts";
 
 export type FailToPassOptions = {
   /** Overrides test discovery globs. The v1beta1 gate schema does not declare this field. */
@@ -102,13 +107,21 @@ async function runTests(
     return { outcome: { result: "fail", summary: `${stage} tests timed out`, reproduce } } as const;
   if (result.reason !== "exit" || result.code === 126 || result.code === 127) {
     return {
-      outcome: { result: "error", summary: `${stage} test runner could not execute`, reproduce },
+      outcome: {
+        result: "error",
+        summary: `${stage} test runner could not execute. ${RUNNER_IMAGE_HINT}.`,
+        reproduce,
+      },
     } as const;
   }
   const bytes = await workspace.readFile(rev, report);
   if (!bytes)
     return {
-      outcome: { result: "error", summary: `${stage} test runner produced no report`, reproduce },
+      outcome: {
+        result: "error",
+        summary: `${stage} test runner produced no report. ${RUNNER_IMAGE_HINT}.`,
+        reproduce,
+      },
     } as const;
   evidence.push(
     await ctx.evidence.put({
@@ -140,10 +153,14 @@ export function createFailToPassEvaluator(options: FailToPassOptions = {}): Gate
     tier: "execution",
     evaluate(ctx) {
       return inExecution(ctx, async (workspace, signal, evidence) => {
+        const write = workspace.writeFile?.bind(workspace);
+        if (!write)
+          return {
+            result: "error",
+            summary: "Fail-to-pass needs a verifier workspace with writeFile",
+          };
         const selected = await select(ctx, options);
         if (!selected.groups) return { result: "inconclusive", summary: selected.reason };
-        const write = workspace.writeFile?.bind(workspace);
-        if (!write) throw new VerifierError("Fail-to-pass needs verifier file transfer");
         for (const [path, bytes] of selected.overlays) {
           signal.throwIfAborted();
           await write("base", path, bytes);

@@ -1,7 +1,7 @@
 import { compile, evaluate, fromValue, toVariables } from "@agentrail/cel";
 import type { GateContext, GateEvaluator } from "@agentrail/gates";
 import { VerifierError } from "./checkout.ts";
-import { inExecution } from "./workspace.ts";
+import { inExecution, RUNNER_IMAGE_HINT } from "./workspace.ts";
 
 export function shellQuote(arg: string) {
   return `'${arg.replaceAll("'", "'\\''")}'`;
@@ -62,7 +62,10 @@ export function createCommandEvaluator(
           return { result: "error", summary: "Command did not exit normally", reproduce };
         return {
           result: result.code === 0 ? "pass" : "fail",
-          summary: `Command exited with code ${result.code}`,
+          summary:
+            result.code === 126 || result.code === 127
+              ? `Command exited with code ${result.code}. ${RUNNER_IMAGE_HINT}.`
+              : `Command exited with code ${result.code}`,
           reproduce,
           metrics: { durationMs: result.durationMs },
         };

@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { ChangeFile, ChangeReader } from "@agentrail/gates";
+import {
+  type ChangeFile,
+  type ChangeReader,
+  createMemoryGateCache,
+  runGatePass,
+} from "@agentrail/gates";
 import { describe, expect, it } from "vitest";
 import {
   createCommandEvaluator,
@@ -12,12 +17,12 @@ import {
   createVerifierProvider,
   secretScanEvaluator,
 } from "../src/index.ts";
-import { decode, evidenceRecorder, fakeChange, gateContext } from "./harness.ts";
+import { decode, encode, evidenceRecorder, fakeChange, gateContext } from "./harness.ts";
 
 const exec = promisify(execFile);
 const docker =
   spawnSync("docker", ["info", "--format", "{{.ServerVersion}}"], { timeout: 15_000 }).status === 0;
-const image = "sf-p1-02-verifier-fixture:local";
+const image = "sf-p1-15-verifier-fixture:local";
 const runSuite = docker || process.env.CI === "true" ? describe : describe.skip;
 const failToPass = { kind: "builtin.fail_to_pass", enforcement: "hard_mandatory" } as const;
 
@@ -26,7 +31,7 @@ async function fixture(
   headFiles: Record<string, string>,
   files: ChangeFile[],
 ) {
-  const dir = await mkdtemp(join(tmpdir(), "sf-p1-02-fixture-"));
+  const dir = await mkdtemp(join(tmpdir(), "sf-p1-15-fixture-"));
   const dispose = () => rm(dir, { force: true, recursive: true });
   const git = (args: string[]) =>
     exec("git", args, {
@@ -151,6 +156,8 @@ runSuite(
             summary: "1 baseline test failure passed on head",
           });
           expect(command.result).toBe("pass");
+          await workspace.writeFile?.("head", "probe.txt", encode("written"));
+          expect(decode((await workspace.readFile("head", "probe.txt")) ?? "")).toBe("written");
           const capped = await workspace.exec(
             "head",
             { argv: ["printf", "actual artifact output"] },
@@ -187,26 +194,41 @@ runSuite(
         ],
       );
       try {
-        const workspace = await provider(py.change, { signal });
-        try {
-          const [tests, scan] = await Promise.all([
-            createFailToPassEvaluator().evaluate(
-              gateContext(failToPass, { ...py, evidence, signal, workspace }),
-            ),
-            secretScanEvaluator.evaluate(
-              gateContext(
-                { kind: "builtin.secret_scan", enforcement: "hard_mandatory" },
-                { ...py, evidence, signal, workspace },
-              ),
-            ),
-          ]);
-          expect(tests.result).toBe("pass");
-          expect(scan).toMatchObject({ result: "fail", findings: [{ path: "new.txt", line: 2 }] });
-          expect(JSON.stringify(scan).includes(synthetic)).toBe(false);
-          expect(stored.some((entry) => decode(entry.content).includes(synthetic))).toBe(false);
-        } finally {
-          await workspace.dispose();
-        }
+        const result = await runGatePass(
+          {
+            runId: "fixture",
+            stage: { id: "verify", attempt: 1 },
+            passId: "fixture-pass",
+            trigger: "verify_only",
+            change: py.change,
+            gates: [
+              { ...gateContext(failToPass).gate, name: "tests" },
+              {
+                ...gateContext({ kind: "builtin.secret_scan", enforcement: "hard_mandatory" }).gate,
+                name: "secrets",
+              },
+            ],
+          },
+          {
+            verifier: provider,
+            evaluators: [createFailToPassEvaluator(), secretScanEvaluator],
+            reader: py.reader,
+            evidence,
+            cache: createMemoryGateCache(),
+            clock: { now: Date.now },
+            emit() {},
+            signal,
+          },
+        );
+        if (!result.ok) throw new Error(result.error.message);
+        const [tests, scan] = result.summary.results;
+        expect(tests).toMatchObject({ result: "pass" });
+        expect(scan).toMatchObject({
+          result: "fail",
+          outcome: { findings: [{ path: "new.txt", line: 2 }] },
+        });
+        expect(JSON.stringify(scan).includes(synthetic)).toBe(false);
+        expect(stored.some((entry) => decode(entry.content).includes(synthetic))).toBe(false);
       } finally {
         await py.dispose();
       }
