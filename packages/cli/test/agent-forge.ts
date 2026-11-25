@@ -164,6 +164,25 @@ export async function agentForge(options: {
   const missing = () => json({ message: "Not Found" }, 404);
 
   function graphql(body: { query: string; variables: Record<string, unknown> }) {
+    if (/mutation EffectMarkReady/.test(body.query)) {
+      // GitHub's markPullRequestReadyForReview: a draft becomes ready; a ready PR stays ready.
+      const input = body.variables.input as { pullRequestId?: string } | undefined;
+      const pr = pulls.find((p) => `PR_${p.number}` === input?.pullRequestId);
+      if (!pr) return json({ errors: [{ message: "Could not resolve to a node" }] });
+      pr.draft = false;
+      return json({
+        data: {
+          markPullRequestReadyForReview: {
+            pullRequest: {
+              number: pr.number,
+              url: pullUrl(pr.number),
+              headRefOid: headOf(pr),
+              isDraft: false,
+            },
+          },
+        },
+      });
+    }
     if (!/query EffectPullRequest/.test(body.query))
       return json({ errors: [{ message: "unsupported GraphQL operation" }] });
     const pr = pulls.find((p) => p.number === body.variables.number);
@@ -178,6 +197,7 @@ export async function agentForge(options: {
             headRefOid: headOf(pr),
             isDraft: pr.draft,
             baseRefName: pr.base,
+            baseRefOid: refSha(`refs/heads/${pr.base}`),
             merged: pr.merged,
             mergeCommit: pr.mergeSha ? { oid: pr.mergeSha } : null,
             mergeQueue: null,
@@ -285,6 +305,8 @@ export async function agentForge(options: {
         return tagged(reviews.get(pr.number) ?? [], conditional);
       if (pull[2] === "/merge" && method === "PUT") {
         const head = headOf(pr);
+        // GitHub refuses to merge a draft (R2a FLOW-01, R2b EFF-01: the first e2e missed that).
+        if (pr.draft) return json({ message: "Pull Request is still a draft" }, 405);
         if (body?.sha !== head) return json({ message: "Head branch was modified" }, 409);
         git(bare, ["update-ref", `refs/heads/${pr.base}`, head]);
         pr.merged = true;
