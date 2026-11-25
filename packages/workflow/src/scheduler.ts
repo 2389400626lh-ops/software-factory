@@ -545,7 +545,8 @@ export function createScheduler(options: SchedulerOptions) {
     for (const [passId, pass] of passes) {
       if (pass.controller.signal.aborted) continue;
       const v = await engine.view(pass.runId);
-      if (!v || v.current.kind !== "gates" || v.current.passId !== passId) pass.controller.abort();
+      const at = v?.current;
+      if (at?.kind !== "gates" || at.passId !== passId) pass.controller.abort();
     }
     return did;
   }
