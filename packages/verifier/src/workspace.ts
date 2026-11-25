@@ -11,8 +11,8 @@ import type {
   VerifierProvider,
   VerifierWorkspace,
 } from "@agentrail/gates";
-import type { Sandbox, SandboxProvider, SandboxSpec } from "@agentrail/sandbox";
-import { createDockerProvider } from "@agentrail/sandbox/docker";
+import type { Sandbox, SandboxProvider } from "@agentrail/sandbox";
+import { createDockerProvider, type DockerSandboxSpec } from "@agentrail/sandbox/docker";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import { type GitAuth, type Revision, stageCheckouts, VerifierError } from "./checkout.ts";
 import { scannerBinary } from "./gitleaks.ts";
@@ -21,12 +21,14 @@ export const DEFAULT_VERIFIER_IMAGE =
   "python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50";
 export const RUNNER_IMAGE_HINT =
   "Configure a runner image with Python 3.12+ and the repository's tools";
+const evidenceLimit = 1024 * 1024;
+export const REPORT_LIMIT = 4 * 1024 * 1024;
 
 export type VerifierOptions = {
   evidence: EvidenceSink;
   /** Local is direct execution for trusted repos. It has no network or filesystem isolation. */
   isolation?: "docker" | "local";
-  resolveRunner?: (name?: string) => Runner["spec"] | Promise<Runner["spec"]>;
+  resolveRunner?: (name?: string) => VerifierRunnerSpec | Promise<VerifierRunnerSpec>;
   gitAuth?: GitAuth;
   /** Optional adapter, e.g. a Docker-compatible adapter that enforces runner allowlists. */
   sandboxProvider?: SandboxProvider;
@@ -38,6 +40,10 @@ export type VerifierOptions = {
    * "agentrail-verifier". Tests pass their task prefix (AGENTS.md: `sf-p<phase>-<task>-*`).
    */
   namePrefix?: string;
+};
+
+type VerifierRunnerSpec = Runner["spec"] & {
+  resources?: NonNullable<Runner["spec"]["resources"]> & { pids?: number };
 };
 
 /** Additional file operations used by the built-in gates and their in-process fakes. */
@@ -77,14 +83,73 @@ export function relativePath(path: string): string {
   return posix.normalize(path);
 }
 
-async function collect(stream: AsyncIterable<Uint8Array>) {
-  const buffers: Uint8Array[] = [];
-  for await (const chunk of stream) buffers.push(chunk);
-  return Buffer.concat(buffers);
+async function collect(stream: AsyncIterable<Uint8Array>, limit: number) {
+  let bytes = Buffer.alloc(0);
+  let stored = 0;
+  let total = 0;
+  for await (const chunk of stream) {
+    total += chunk.length;
+    const size = Math.min(chunk.length, limit - stored);
+    if (!size) continue;
+    if (stored + size > bytes.length) {
+      const larger = Buffer.allocUnsafe(Math.min(limit, Math.max(stored + size, bytes.length * 2)));
+      bytes.copy(larger, 0, 0, stored);
+      bytes = larger;
+    }
+    bytes.set(chunk.subarray(0, size), stored);
+    stored += size;
+  }
+  return { bytes: bytes.subarray(0, stored), total };
+}
+
+function evidenceBytes({ bytes, total }: Awaited<ReturnType<typeof collect>>) {
+  if (bytes.length === total) return bytes;
+  const note = Buffer.from(
+    `\n[Output truncated: ${total} bytes received. Kept the initial bytes only.]\n`,
+  );
+  return Buffer.concat([bytes.subarray(0, evidenceLimit - note.length), note]);
+}
+
+function cappedText(text: string): string | Uint8Array {
+  const total = Buffer.byteLength(text);
+  if (total <= evidenceLimit) return text;
+  return evidenceBytes({
+    bytes: Buffer.from(text.slice(0, evidenceLimit)).subarray(0, evidenceLimit),
+    total,
+  });
 }
 
 function clipped(bytes: Uint8Array, limit: number) {
   return new TextDecoder().decode(bytes.subarray(0, limit), { stream: bytes.length > limit });
+}
+
+async function execute(
+  box: Sandbox,
+  cwd: string,
+  command: Parameters<VerifierWorkspace["exec"]>[1],
+  signal: AbortSignal,
+  limit: number,
+) {
+  signal.throwIfAborted();
+  const started = performance.now();
+  const { argv, ...options } = command;
+  const process = await box.exec(argv, { ...options, cwd });
+  let killing: Promise<void> | undefined;
+  const cancel = () => {
+    killing = process.kill("SIGKILL").catch(() => {});
+  };
+  try {
+    // Attach both readers before a pending cancellation can drain their pipes.
+    const stdout = collect(process.stdout, limit);
+    const stderr = collect(process.stderr, limit);
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) cancel();
+    const [exit, out, err] = await Promise.all([process.exit, stdout, stderr]);
+    return { exit, out, err, durationMs: Math.round(performance.now() - started) };
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    await killing;
+  }
 }
 
 async function run(
@@ -97,51 +162,60 @@ async function run(
   label: string,
   links?: EvidenceLink[],
 ): Promise<ExecResult> {
-  signal.throwIfAborted();
-  const started = performance.now();
-  const { argv, ...options } = command;
-  const process = await box.exec(argv, { ...options, cwd });
-  let killing: Promise<void> | undefined;
-  const cancel = () => {
-    killing = process.kill("SIGKILL").catch(() => {});
+  const { exit, out, err, durationMs } = await execute(box, cwd, command, signal, evidenceLimit);
+  const stored = await Promise.all([
+    evidence.put({
+      kind: "log",
+      label: `${label} stdout`,
+      mediaType: "text/plain",
+      content: evidenceBytes(out),
+    }),
+    evidence.put({
+      kind: "log",
+      label: `${label} stderr`,
+      mediaType: "text/plain",
+      content: evidenceBytes(err),
+    }),
+  ]);
+  links?.push(...stored);
+  return {
+    ...exit,
+    reason: exit.reason === "killed" ? "signal" : exit.reason,
+    stdout: clipped(out.bytes, limit),
+    stderr: clipped(err.bytes, limit),
+    durationMs,
   };
-  try {
-    // Attach both readers before a pending cancellation can drain their pipes.
-    const stdout = collect(process.stdout);
-    const stderr = collect(process.stderr);
-    signal.addEventListener("abort", cancel, { once: true });
-    if (signal.aborted) cancel();
-    const [exit, out, err] = await Promise.all([process.exit, stdout, stderr]);
-    const durationMs = Math.round(performance.now() - started);
-    const stored = await Promise.all([
-      evidence.put({
-        kind: "log",
-        label: `${label} stdout`,
-        mediaType: "text/plain",
-        content: out,
-      }),
-      evidence.put({
-        kind: "log",
-        label: `${label} stderr`,
-        mediaType: "text/plain",
-        content: err,
-      }),
-    ]);
-    links?.push(...stored);
-    return {
-      ...exit,
-      reason: exit.reason === "killed" ? "signal" : exit.reason,
-      stdout: clipped(out, limit),
-      stderr: clipped(err, limit),
-      durationMs,
-    };
-  } finally {
-    signal.removeEventListener("abort", cancel);
-    await killing;
-  }
 }
 
-function sandboxSpec(runner: Runner["spec"], local: boolean): SandboxSpec {
+// The limit is enforced before bytes cross the sandbox transport. Read at most limit + 1
+// even if a process grows the file after the initial size check.
+const readBounded = `
+import os, pathlib, stat, sys
+
+root = pathlib.Path.cwd()
+target = (root / sys.argv[1]).resolve(strict=False)
+limit = int(sys.argv[2])
+try:
+    if not target.is_relative_to(root):
+        sys.exit(1)
+    with os.fdopen(os.open(target, os.O_RDONLY | os.O_NONBLOCK), "rb") as src:
+        info = os.fstat(src.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            sys.exit(1)
+        if info.st_size > limit:
+            sys.exit(2)
+        remaining = limit + 1
+        while remaining:
+            chunk = src.read(min(65536, remaining))
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+            remaining -= len(chunk)
+except OSError:
+    sys.exit(1)
+`;
+
+function sandboxSpec(runner: VerifierRunnerSpec, local: boolean): DockerSandboxSpec {
   if (runner.isolation && !runner.isolation.includes(local ? "direct" : "container")) {
     throw new VerifierError("The runner does not permit this verifier isolation tier");
   }
@@ -167,13 +241,14 @@ function sandboxSpec(runner: Runner["spec"], local: boolean): SandboxSpec {
           network: allowed.length ? { mode: "allowlist", allow: allowed } : { mode: "deny-all" },
         }
       : {}),
-    ...(resources
+    ...(resources || !local
       ? {
           resources: {
-            cpus: resources.cpu,
-            memoryMiB: Math.ceil(resources.memory_gb * 1024),
-            ...(resources.disk_gb !== undefined ? { diskGiB: resources.disk_gb } : {}),
-            ...(resources.gpu !== undefined
+            cpus: resources?.cpu ?? 2,
+            memoryMiB: Math.ceil((resources?.memory_gb ?? 2) * 1024),
+            ...(!local ? { pids: resources?.pids ?? 512 } : {}),
+            ...(resources?.disk_gb !== undefined ? { diskGiB: resources.disk_gb } : {}),
+            ...(resources?.gpu !== undefined
               ? { gpu: { type: "runner", count: resources.gpu } }
               : {}),
           },
@@ -185,19 +260,24 @@ function sandboxSpec(runner: Runner["spec"], local: boolean): SandboxSpec {
 
 export function createVerifierProvider(options: VerifierOptions): VerifierProvider {
   const kind = options.isolation ?? "docker";
+  const namePrefix = options.namePrefix ?? "agentrail-verifier";
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(namePrefix))
+    throw new Error("Invalid verifier name prefix");
   const provider =
     options.sandboxProvider ??
     (kind === "local"
       ? createLocalProvider()
       : createDockerProvider({
           image: DEFAULT_VERIFIER_IMAGE,
-          containerNamePrefix: options.namePrefix ?? "agentrail-verifier",
+          containerNamePrefix: namePrefix,
+          untrusted: true,
         }));
   const limit = options.outputLimitBytes ?? 64 * 1024;
   if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid verifier output limit");
 
   return async (change, pass) => {
-    const staged = await stageCheckouts(change, pass.signal, options.gitAuth);
+    if (kind === "docker" && !options.sandboxProvider) await provider.list();
+    const staged = await stageCheckouts(change, pass.signal, options.gitAuth, namePrefix);
     const boxes = new Set<Allocation>();
     const lifecycle = new AbortController();
     let disposal: Promise<void> | undefined;
@@ -226,6 +306,16 @@ export function createVerifierProvider(options: VerifierOptions): VerifierProvid
         signal.throwIfAborted();
         if (!config.scanOnly) {
           await box.files.putTar("checkout", createReadStream(staged.archive(rev), { signal }));
+          const omitted = staged.omitted[rev];
+          if (omitted) {
+            const link = await evidence.put({
+              kind: "log",
+              label: `${rev} checkout`,
+              mediaType: "text/plain",
+              content: `Omitted ${omitted} unsafe symbolic link(s) while staging the checkout.\n`,
+            });
+            links?.push(link);
+          }
           for (const setup of runner.setup ?? []) {
             const result = await run(
               box,
@@ -283,24 +373,32 @@ export function createVerifierProvider(options: VerifierOptions): VerifierProvid
           return run(await forRev(rev), cwd, command, combined, limit, evidence, rev, links);
         },
         async readFile(rev, path) {
-          const target = posix.join("checkout", relativePath(path));
-          const box = await forRev(rev);
-          return box.files.read(target).catch(() => null);
+          const target = relativePath(path);
+          const { exit, out } = await execute(
+            await forRev(rev),
+            "checkout",
+            { argv: ["python3", "-I", "-c", readBounded, target, String(REPORT_LIMIT)] },
+            signal,
+            REPORT_LIMIT,
+          );
+          if (exit.code === 2 || out.total > REPORT_LIMIT) {
+            throw new VerifierError("Verifier file exceeds the 4 MiB report limit");
+          }
+          return exit.code === 0 ? out.bytes : null;
         },
         async writeFile(rev, path, data) {
-          const target = posix.join("checkout", relativePath(path));
+          const relative = relativePath(path);
+          if (relative.split("/")[0]?.toLowerCase() === ".factory") {
+            throw new VerifierError("Cannot overlay a file in the base factory controls");
+          }
+          const target = posix.join("checkout", relative);
           const box = await forRev(rev);
           await box.files.write(target, data);
         },
         async installScanner() {
           if (!config.scanOnly)
             throw new VerifierError("Scanner tooling requires a dedicated workspace");
-          const binary = await scannerBinary(
-            kind,
-            signal,
-            options.gitleaksPath,
-            options.namePrefix ?? "agentrail-verifier",
-          );
+          const binary = await scannerBinary(kind, signal, options.gitleaksPath, namePrefix);
           const box = await forRev("head");
           await box.files.write("checkout/control/gitleaks", binary);
         },
@@ -449,13 +547,13 @@ function withEvidence(
             kind: "log",
             label: `${rev} stdout`,
             mediaType: "text/plain",
-            content: result.stdout,
+            content: cappedText(result.stdout),
           }),
           sink.put({
             kind: "log",
             label: `${rev} stderr`,
             mediaType: "text/plain",
-            content: result.stderr,
+            content: cappedText(result.stderr),
           }),
         ])),
       );

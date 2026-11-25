@@ -1,8 +1,7 @@
 /**
  * REVIEW P1-R1b: proofs for the verifier findings in docs/reviews/p1-r1b-codex-code.md.
  *
- * Each test is skipped so CI stays green until the finding is fixed. To see one fail, change
- * `it.skip(` to `it(`. Every test here fails on the code as reviewed (main at 0b67cc3).
+ * Every test here fails on the code as reviewed (main at 0b67cc3).
  *
  * None of them needs Docker: the sandbox is a fake `SandboxProvider`, and the test reports are
  * the ones real pytest 9.0.3, Vitest 5.1.1 and Go 1.24.1 wrote for the same changes (recorded
@@ -22,7 +21,7 @@ import {
   type ExecutionWorkspace,
   secretScanEvaluator,
 } from "../../src/index.ts";
-import { encode, evidenceRecorder, fakeChange, gateContext, reader } from "../harness.ts";
+import { decode, encode, evidenceRecorder, fakeChange, gateContext, reader } from "../harness.ts";
 
 const exec = promisify(execFile);
 const MiB = 1024 * 1024;
@@ -48,7 +47,7 @@ function fakeWorkspace() {
 
 /** A repository with two commits, for the host-side checkout the provider stages. */
 async function twoCommits() {
-  const dir = await mkdtemp(join(tmpdir(), "sf-p1-r1b-verifier-"));
+  const dir = await mkdtemp(join(tmpdir(), "sf-p1-f2-verifier-"));
   const git = async (args: string[]) =>
     (
       await exec("git", args, {
@@ -139,7 +138,7 @@ function fakeSandboxes(stdoutBytes = 0) {
 }
 
 describe("VFR-01: command output is held in memory and stored without a limit", () => {
-  it.skip("VFR-01: one command's output is bounded before it reaches memory and evidence", async () => {
+  it("VFR-01: one command's output is bounded before it reaches memory and evidence", async () => {
     const emitted = 64 * MiB;
     const fixture = await twoCommits();
     const { evidence, stored } = evidenceRecorder();
@@ -147,15 +146,18 @@ describe("VFR-01: command output is held in memory and stored without a limit", 
     const workspace = await createVerifierProvider({
       evidence,
       sandboxProvider: fakeSandboxes(emitted).provider,
-      namePrefix: "sf-p1-r1b-verifier",
+      namePrefix: "sf-p1-f2-verifier",
     })(fixture.change, { signal });
     try {
       const result = await workspace.exec("head", { argv: ["yes"] }, signal);
       // The value returned to the gate is capped (64 KiB)...
       expect(result.stdout.length).toBeLessThanOrEqual(64 * 1024);
-      // ...but every byte was buffered and handed to the evidence sink. Got: 67,108,864.
+      // Evidence has a separate cap and tells the reader when output was truncated.
       const largest = Math.max(...stored.map((entry) => entry.content.length));
       expect(largest).toBeLessThanOrEqual(16 * MiB);
+      expect(
+        decode(stored.find((entry) => entry.label.endsWith("stdout"))?.content ?? ""),
+      ).toContain("[Output truncated:");
     } finally {
       await workspace.dispose();
       await fixture.dispose();
@@ -164,7 +166,7 @@ describe("VFR-01: command output is held in memory and stored without a limit", 
 });
 
 describe("VFR-02: a modified file GitHub reports as binary is never scanned", () => {
-  it.skip("VFR-02: secret_scan hands a modified binary file to the scanner", async () => {
+  it("VFR-02: secret_scan hands a modified binary file to the scanner", async () => {
     // A text file becomes "binary" for git and GitHub with one NUL byte in its first 8,000
     // bytes, or through a `-diff` attribute. The pull request file list then says 0 additions
     // and has no patch, which packages/github maps to `binary: true`.
@@ -226,7 +228,7 @@ describe("VFR-03: fail_to_pass cannot pass when the new test cannot load on base
     );
   }
 
-  it.skip("VFR-03: pytest, the test imports a function the change adds", async () => {
+  it("VFR-03: pytest, the test imports a function the change adds", async () => {
     const outcome = await run(
       "test_calc.py",
       { "test_calc.py": "from calc import mul\n\ndef test_mul():\n    assert mul(2, 3) == 6\n" },
@@ -248,7 +250,7 @@ describe("VFR-03: fail_to_pass cannot pass when the new test cannot load on base
     expect(outcome).toMatchObject({ result: "pass" });
   });
 
-  it.skip("VFR-03: Vitest, the test imports a module the change adds", async () => {
+  it("VFR-03: Vitest, the test imports a module the change adds", async () => {
     const outcome = await run(
       "mul.test.js",
       {
@@ -277,7 +279,7 @@ describe("VFR-03: fail_to_pass cannot pass when the new test cannot load on base
     expect(outcome).toMatchObject({ result: "pass" });
   });
 
-  it.skip("VFR-03: Go, the test calls a function the change adds", async () => {
+  it("VFR-03: Go, the test calls a function the change adds", async () => {
     const pkg = "example.test/calc";
     const lines = (events: object[]) => events.map((event) => JSON.stringify(event)).join("\n");
     const outcome = await run(
@@ -311,14 +313,14 @@ describe("VFR-03: fail_to_pass cannot pass when the new test cannot load on base
 });
 
 describe("VFR-04: the default verifier box has no resource limits", () => {
-  it.skip("VFR-04: a runner without `resources` still gets a memory limit", async () => {
+  it("VFR-04: a runner without `resources` still gets a memory limit", async () => {
     const fixture = await twoCommits();
     const sandboxes = fakeSandboxes();
     const signal = new AbortController().signal;
     const workspace = await createVerifierProvider({
       evidence: evidenceRecorder().evidence,
       sandboxProvider: sandboxes.provider,
-      namePrefix: "sf-p1-r1b-verifier",
+      namePrefix: "sf-p1-f2-verifier",
     })(fixture.change, { signal });
     try {
       await workspace.exec("head", { argv: ["true"] }, signal);
@@ -334,7 +336,7 @@ describe("VFR-04: the default verifier box has no resource limits", () => {
 });
 
 describe("VFR-05: secret_scan errors on a changed file that is not UTF-8", () => {
-  it.skip("VFR-05: a modified Latin-1 file is scanned, not reported as a broken gate", async () => {
+  it("VFR-05: a modified Latin-1 file is scanned, not reported as a broken gate", async () => {
     const file: ChangeFile = {
       path: "docs/notes.txt",
       status: "modified",

@@ -15,9 +15,9 @@ import subprocess, sys
 
 with open(sys.argv[1], "wb") as report:
     with subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE) as process:
-        for line in process.stdout:
-            report.write(line)
-            sys.stdout.buffer.write(line)
+        while chunk := process.stdout.read1(65536):
+            report.write(chunk)
+            sys.stdout.buffer.write(chunk)
         sys.exit(process.wait())
 `;
 
