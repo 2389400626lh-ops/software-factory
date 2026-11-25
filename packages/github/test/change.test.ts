@@ -39,7 +39,11 @@ it("maps all pages and hashes exactly the manifest pointer", async () => {
   // Null means "not at this revision"; binary files come back as bytes; oversize files throw.
   expect(await reader.readFile("head", "old")).toBe(null);
   expect(Array.from((await reader.readFile("head", "bin")) ?? [])).toEqual([0, 200]);
-  await expect(reader.readFile("head", "large")).rejects.toThrow("larger than");
+  expect((await reader.readFile("head", "large"))?.length).toBe(1024 * 1024 + 1);
+  const files = seed.repo.contents?.[head];
+  if (!files) throw Error("missing fixture contents");
+  files.huge = new Uint8Array(16 * 1024 * 1024 + 1);
+  await expect(reader.readFile("head", "huge")).rejects.toThrow("larger than 16 MiB");
 });
 it("rejects truncated and over-cap file lists", async () => {
   seed.pr.changedFiles = 3;

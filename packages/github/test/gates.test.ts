@@ -60,7 +60,7 @@ it("uses branch protection, source app, head and the newest status per context",
     { sha: head, context: "lint", state: "failure" },
     { sha: head, context: "build", state: "success" },
   ];
-  expect((await evaluate(required)).result).toBe("fail");
+  expect((await evaluate(required, 150)).result).toBe("fail");
   repo.checks.push({
     id: 2,
     name: "build",
@@ -72,7 +72,7 @@ it("uses branch protection, source app, head and the newest status per context",
   expect((await evaluate(required)).result).toBe("pass");
   repo.statuses.unshift({ sha: head, context: "lint", state: "failure" });
   expect((await evaluate(required)).result).toBe("fail");
-  expect((await evaluate({ ...required, checks: ["absent"] })).result).toBe("fail");
+  expect((await evaluate({ ...required, checks: ["absent"] }, 150)).result).toBe("fail");
 });
 it("counts neutral and skipped check runs as passing, as branch protection does", async () => {
   repo.checks = ["success", "neutral", "skipped"].map((conclusion, i) => ({
@@ -103,15 +103,23 @@ it("fails, without an error retry, when the base branch has no required checks",
 });
 it("waits for pending checks or a late named check and stops at deadline or abort", async () => {
   repo.statuses = [{ sha: head, context: "build", state: "pending" }];
-  const running = evaluate({ ...required, checks: ["build"] });
-  const timer = setTimeout(
-    () => repo.statuses?.unshift({ sha: head, context: "build", state: "success" }),
-    100,
-  );
-  try {
-    expect((await running).result).toBe("pass");
-  } finally {
-    clearTimeout(timer);
+  client = createGitHubClient({
+    ...fake,
+    tokenProvider: { getToken: async () => ({ ok: true, value: "test-token-read" }) },
+    fetch: async (url, init) => {
+      const response = await fetch(url, init);
+      if (
+        url.pathname.endsWith("/statuses") &&
+        response.status === 304 &&
+        repo.statuses?.[0]?.state === "pending"
+      )
+        repo.statuses.unshift({ sha: head, context: "build", state: "success" });
+      return response;
+    },
+  });
+  expect((await evaluate({ ...required, checks: ["build"] })).result).toBe("pass");
+  for (const endpoint of ["check-runs", "statuses"]) {
+    expect(fake.requests.some((r) => r.path.includes(`/${endpoint}?`) && r.ifNoneMatch)).toBe(true);
   }
   const spec = { kind: "external_check", enforcement: "advisory", name: "audit" } as const;
   expect((await evaluate(spec, 60)).result).toBe("fail");
@@ -204,6 +212,7 @@ it("maps mandatory, inconclusive, shadow and advisory outcomes", () => {
   g.result = "inconclusive";
   expect(checkConclusion(c)).toBe("action_required");
   g.enforcement = "advisory";
+  expect(checkConclusion(c)).toBe("neutral");
   g.result = "fail";
   expect(checkConclusion(c)).toBe("neutral");
   g.enforcement = "shadow";
@@ -224,17 +233,15 @@ it("resumes at GitHub's acknowledged annotation count after a lost response", as
     tokenProvider: { getToken: async () => ({ ok: true, value: "test-token-app" }) },
     fetch: async (url, init) => {
       const response = await fetch(url, init);
-      if (init.method === "PATCH") {
+      if (init.method === "PATCH" && repo.checks?.[0]?.status === "in_progress") {
         await response.text();
         throw Error("Transport disconnected");
       }
       return response;
     },
   });
-  expect((await finishCheckRun(interrupted, slug, id, c)).ok).toBe(false);
-  expect(repo.checks?.[0]?.status).toBe("in_progress");
-  expect(repo.checks?.[0]?.output?.annotations).toHaveLength(50);
-  expect(unwrap(await finishCheckRun(client, slug, id, c))).toBe(id);
+  expect(unwrap(await finishCheckRun(interrupted, slug, id, c))).toBe(id);
+  expect(repo.checks?.[0]?.status).toBe("completed");
   expect(repo.checks?.[0]?.output?.annotations).toHaveLength(53);
 });
 it("refuses a card for another head and flags old gate results", async () => {
@@ -253,4 +260,20 @@ it("refuses a card for another head and flags old gate results", async () => {
   const id = unwrap(await startCheckRun(client, slug, head));
   expect((await finishCheckRun(client, slug, id, c)).ok).toBe(false);
   expect(repo.checks?.[0]?.status).toBe("in_progress");
+});
+
+it("shows the isolation tier including an explicit local-mode notice", () => {
+  const c = card();
+  c.verifier = { isolation: "direct" };
+  expect(renderEvidenceCard(c).summary).toContain("local verification without isolation");
+  c.verifier.isolation = "container";
+  expect(renderEvidenceCard(c).summary).toContain("Verifier isolation: container");
+});
+
+it("renders PR-authored Markdown and HTML as literal title text", () => {
+  const c = card();
+  c.workItem.title = "</code>[approve](relative) `@owner` www.example.org #123";
+  const { summary } = renderEvidenceCard(c);
+  for (const syntax of ["</code>[", "[approve]", "(relative)", "@owner", "www.", "#123"])
+    expect(summary).not.toContain(syntax);
 });

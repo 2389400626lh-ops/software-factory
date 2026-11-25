@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
+  type AppSummary,
   type CredentialStore,
   createAppFromManifest,
   enterpriseServer,
@@ -16,8 +17,7 @@ export function unwrap<T>(result: Result<T, GitHubAppError>): T {
   return result.value;
 }
 
-export async function selectApp(store: CredentialStore, slug?: string) {
-  const { apps } = unwrap(await store.list());
+export function selectApp(apps: readonly AppSummary[], slug?: string) {
   const choices = apps.filter((app) => slug === undefined || slug === app.slug);
   if (choices.length !== 1)
     throw Error(
@@ -59,7 +59,7 @@ export async function githubApp(argv: readonly string[], rt: Runtime): Promise<n
       return problems.length ? 1 : 0;
     }
     if (cmd === "delete" && args.length === 1) {
-      const app = await selectApp(store, args[0]);
+      const app = selectApp(unwrap(await store.list()).apps, args[0]);
       if (!unwrap(await store.delete(app))) throw Error("App already removed");
       const owner =
         app.owner.type === "Organization"

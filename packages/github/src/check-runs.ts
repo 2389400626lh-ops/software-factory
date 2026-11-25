@@ -11,6 +11,12 @@ function limit(text: string, max = 65535) {
 function cell(s: string) {
   return s.replace(/[\r\n]+/g, " ").replace(/[\\|`*_[\]~<>#!]/g, (c) => `\\${c}`);
 }
+function literalTitle(title: string) {
+  // A code element suppresses GFM autolinks and mentions. Only escaped text enters it.
+  return title
+    .replace(/[\p{Cc}\p{Cf}]+/gu, " ")
+    .replace(/[\p{P}\p{S}]/gu, (c) => `&#${c.codePointAt(0)};`);
+}
 export function checkConclusion(card: EvidenceCard) {
   const active = card.gates.filter((g) => g.enforcement !== "shadow");
   const current = new Set(card.approving.map((artifact) => artifact.hash));
@@ -18,7 +24,7 @@ export function checkConclusion(card: EvidenceCard) {
   const mandatory = active.filter((g) => g.enforcement.endsWith("_mandatory"));
   if (mandatory.some((g) => g.result === "fail" || g.result === "error")) return "failure";
   if (
-    active.some((g) => g.result === "inconclusive") ||
+    mandatory.some((g) => g.result === "inconclusive") ||
     mandatory.some((g) => g.state !== "done" || !g.result)
   )
     return "action_required";
@@ -31,7 +37,8 @@ export function renderEvidenceCard(card: EvidenceCard) {
     title = `Factory gates — ${conclusion}`;
   const summary = limit(
     [
-      `Run ${cell(card.runId)} · ${cell(card.workItem.title)}`,
+      `Run ${cell(card.runId)} · <code>${literalTitle(card.workItem.title)}</code>`,
+      `Verifier isolation: ${card.verifier?.isolation === "direct" ? "direct (local verification without isolation)" : (card.verifier?.isolation ?? "unreported")}`,
       `Evidence: \`${card.evidenceHash}\``,
       ...card.approving.map((a) => `Artifact ${cell(a.name)}: \`${a.hash}\``),
       "| Gate | Enforcement | Result | Evidence |\n| --- | --- | --- | --- |\n" +
@@ -75,6 +82,7 @@ export function startCheckRun(
   slug: string,
   headSha: string,
   detailsUrl?: string,
+  externalId?: string,
 ) {
   return client.request(`${repoPath(slug)}/check-runs`, id, {
     method: "POST",
@@ -83,10 +91,19 @@ export function startCheckRun(
       head_sha: headSha,
       status: "in_progress",
       details_url: detailsUrl,
+      external_id: externalId,
     },
   });
 }
 export async function finishCheckRun(
+  client: GitHubClient,
+  slug: string,
+  runId: number,
+  card: EvidenceCard,
+) {
+  return client.retryTransient(() => publishCheckRun(client, slug, runId, card));
+}
+async function publishCheckRun(
   client: GitHubClient,
   slug: string,
   runId: number,

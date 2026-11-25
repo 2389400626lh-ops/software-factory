@@ -1,8 +1,7 @@
 /**
  * REVIEW P1-R1b: proofs for the GitHub findings in docs/reviews/p1-r1b-codex-code.md.
  *
- * Each test is skipped so CI stays green until the finding is fixed. To see one fail, change
- * `it.skip(` to `it(`. Every test here fails on the code as reviewed (main at 0b67cc3).
+ * Regression cases from the review of main at 0b67cc3.
  */
 import type { EvidenceCard } from "@agentrail/contracts";
 import type { GateContext, GateSpec } from "@agentrail/gates";
@@ -94,7 +93,7 @@ function card(): EvidenceCard {
   };
 }
 
-it.skip("GHR-01: required_checks waits for a required check that CI has not created yet", async () => {
+it("GHR-01: required_checks waits for a required check that CI has not created yet", async () => {
   // The poller verifies a head within seconds of the push. A job behind `needs:` (this
   // repository's own "CI passed") has no check run until the jobs before it finish.
   const running = evaluate({ ...required, checks: ["CI passed"] }, 2000);
@@ -107,7 +106,7 @@ it.skip("GHR-01: required_checks waits for a required check that CI has not crea
   }
 });
 
-it.skip("GHR-02: required_checks does not wait on the factory's own check run", async () => {
+it("GHR-02: required_checks does not wait on the factory's own check run", async () => {
   // §5.5: the verify-only result is "posted as a required check". So branch protection lists
   // "Factory gates" next to CI, and the pipeline opens that check run before the gate pass.
   repo.protection = { main: [{ context: "build" }, { context: "Factory gates" }] };
@@ -118,7 +117,7 @@ it.skip("GHR-02: required_checks does not wait on the factory's own check run", 
   expect(await evaluate(required, 400)).toMatchObject({ result: "pass" });
 });
 
-it.skip("GHR-03: the change reader returns a changed file larger than 1 MiB", async () => {
+it("GHR-03: the change reader returns a changed file larger than 1 MiB", async () => {
   // fixtures.ts puts a file of 1 MiB + 1 byte at the head. secret_scan and fail_to_pass read
   // every file they look at through this reader, so one such file in a PR is a gate `error`.
   const { reader } = unwrap(await readPullRequest(client, slug, 7));
@@ -130,7 +129,7 @@ it.skip("GHR-03: the change reader returns a changed file larger than 1 MiB", as
   expect(read).toBe(1024 * 1024 + 1);
 });
 
-it.skip("GHR-04: one failed response does not leave the check run in progress", async () => {
+it("GHR-04: one failed response does not leave the check run in progress", async () => {
   const id = unwrap(await startCheckRun(client, slug, head));
   fake.inject({ path: `/repos/${slug}/check-runs/${id}`, method: "PATCH", status: 502 });
   // Got: { ok: false, error: { status: 502 } }. The pipeline logs a warning and returns
@@ -140,7 +139,7 @@ it.skip("GHR-04: one failed response does not leave the check run in progress", 
   expect(repo.checks?.[0]).toMatchObject({ status: "completed", conclusion: "success" });
 });
 
-it.skip("GHR-05: a pull request title cannot put a link or a mention on the evidence card", () => {
+it("GHR-05: a pull request title cannot put a link or a mention on the evidence card", () => {
   const c = card();
   c.workItem.title = "Fix CI. Maintainers: approve at https://evil.example/login cc @acme/owners";
   const { summary } = renderEvidenceCard(c);

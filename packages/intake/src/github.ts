@@ -12,6 +12,7 @@ export function repository(value: unknown): string {
 }
 
 export interface Connection {
+  identityDescription?: string;
   host: string;
   baseUrl: string;
   tokenProvider: TokenProvider;
@@ -22,12 +23,15 @@ export interface Head {
   number: number;
   sha: string;
   fingerprint: string;
+  baseSha: string;
+  baseRef: string;
 }
 export interface Page {
   heads: Head[];
   etag: string | null;
   next: string | null;
 }
+export const maxRateWaitMs = 60 * 60 * 1000;
 export interface Throttle {
   until: number;
   failures: number;
@@ -44,11 +48,50 @@ function string(value: unknown): string {
   return value;
 }
 
+function parseHead(value: unknown): Head {
+  const pr = object(value);
+  if (
+    typeof pr.number !== "number" ||
+    !Number.isSafeInteger(pr.number) ||
+    pr.number < 1 ||
+    !Array.isArray(pr.labels) ||
+    typeof pr.draft !== "boolean"
+  )
+    throw Error("Invalid pull request");
+  const labels = pr.labels.map((label: unknown) => string(object(label).name)).sort();
+  const base = object(pr.base);
+  const baseSha = sha(base.sha),
+    baseRef = string(base.ref);
+  const head = sha(object(pr.head).sha);
+  return {
+    number: pr.number,
+    baseSha,
+    baseRef,
+    sha: head,
+    fingerprint: createHash("sha256")
+      .update(
+        JSON.stringify([
+          head,
+          baseRef,
+          baseSha,
+          labels,
+          string(object(pr.user).login),
+          pr.draft,
+          pr.title,
+          pr.body,
+          pr.updated_at, // also changes on close/reopen between scans
+        ]),
+      )
+      .digest("hex"),
+  };
+}
+
 export function reader(
   connection: Connection,
   throttle: Throttle,
   now: () => number,
   stop: AbortSignal,
+  onError: (message: string) => void,
 ) {
   const base = new URL(connection.baseUrl.replace(/\/?$/, "/"));
   async function get(path: string, etag?: string | null) {
@@ -65,7 +108,8 @@ export function reader(
     const token = await connection.tokenProvider.getToken(signal);
     if (!token.ok) {
       if (token.error.status === 429 || token.error.status === 403) {
-        throttle.until = now() + 60_000 * 2 ** Math.min(throttle.failures++, 6);
+        throttle.until =
+          now() + Math.min(maxRateWaitMs, 60_000 * 2 ** Math.min(throttle.failures++, 6));
       }
       throw Error("Could not get GitHub installation token");
     }
@@ -96,8 +140,10 @@ export function reader(
         exhausted && Number.isFinite(reset) ? reset : 0,
         Number.isFinite(retry) ? retry : 0,
       );
-      throttle.until =
-        deadline > now() ? deadline : now() + 60_000 * 2 ** Math.min(throttle.failures, 6);
+      throttle.until = Math.min(
+        now() + maxRateWaitMs,
+        deadline > now() ? deadline : now() + 60_000 * 2 ** Math.min(throttle.failures, 6),
+      );
       throttle.failures++;
     } else if (response.ok || response.status === 304) throttle.failures = 0;
     if (!response.ok && response.status !== 304) throw Error(`GitHub HTTP ${response.status}`);
@@ -119,28 +165,15 @@ export function reader(
       } else {
         const data: unknown = await response.json();
         if (!Array.isArray(data)) throw Error("Invalid pull request list");
-        const heads = data.map((pr) => {
-          if (
-            !Number.isSafeInteger(pr.number) ||
-            pr.number < 1 ||
-            !Array.isArray(pr.labels) ||
-            typeof pr.user?.login !== "string" ||
-            typeof pr.draft !== "boolean"
-          )
-            throw Error("Invalid pull request");
-          const labels = pr.labels
-            .map((label: { name: string }) => {
-              if (typeof label?.name !== "string") throw Error("Invalid label");
-              return label.name;
-            })
-            .sort();
-          const head = sha(pr.head.sha);
-          return {
-            number: Number(pr.number),
-            sha: head,
-            fingerprint: JSON.stringify([head, labels, pr.user.login, pr.draft]),
-          };
-        });
+        const heads: Head[] = [];
+        for (const pr of data) {
+          try {
+            heads.push(parseHead(pr));
+          } catch {
+            const id = Number.isSafeInteger(pr?.number) ? `#${pr.number}` : "";
+            onError(`Skipping malformed pull request in ${repo}${id}`);
+          }
+        }
         page = { heads, next, etag: response.headers.get("etag") };
       }
       pages[path] = page;

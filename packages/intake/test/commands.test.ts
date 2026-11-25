@@ -171,6 +171,11 @@ it("creates, installs, lists and deletes stored apps through the manifest flow",
     expect(output.join("\n")).toContain(`${app.slug}@${stored.host}`);
     expect(output.join("\n")).toContain(`/apps/${app.slug}/installations/new`);
     expect(output.join("\n")).not.toContain("PRIVATE KEY");
+    const preferred = await upConnection(undefined, store, "test-token-env");
+    expect(preferred.baseUrl).toBe(fake.host.apiBaseUrl);
+    expect(preferred.identityDescription).toContain("can write check runs");
+    const override = await upConnection(undefined, store, "test-token-env", true);
+    expect(override.identityDescription).toContain("GITHUB_TOKEN");
     const count = fake.installationCalls.length;
     expect(await githubApp(["create", "--name", "other-factory", "--no-wait"], rt)).toBe(0);
     expect(fake.installationCalls).toHaveLength(count);

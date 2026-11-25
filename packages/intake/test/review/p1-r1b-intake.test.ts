@@ -1,8 +1,7 @@
 /**
  * REVIEW P1-R1b: proofs for the intake findings in docs/reviews/p1-r1b-codex-code.md.
  *
- * Each test is skipped so CI stays green until the finding is fixed. To see one fail, change
- * `it.skip(` to `it(`. Every test here fails on the code as reviewed (main at 0b67cc3).
+ * Regression cases from the review of main at 0b67cc3.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -80,7 +79,7 @@ async function cycle(p: ReturnType<typeof poller>) {
   await p.idle();
 }
 
-it.skip("INR-01: a pull request moved to another base branch is verified again", async () => {
+it("INR-01: a pull request moved to another base branch is verified again", async () => {
   // Verified against `release`, whose .factory/ may be weaker than main's.
   const pr = pull(1);
   pr.base = { ref: "release", sha: sha("b") };
@@ -100,7 +99,7 @@ it.skip("INR-01: a pull request moved to another base branch is verified again",
   }
 });
 
-it.skip("INR-02: rerun answers when the verification is accepted, not when it ends", async () => {
+it("INR-02: rerun answers when the verification is accepted, not when it ends", async () => {
   fake.pulls.push(pull(1));
   let release = () => {};
   const held = new Promise<void>((resolve) => {
@@ -110,7 +109,10 @@ it.skip("INR-02: rerun answers when the verification is accepted, not when it en
   const p = poller(async (target) => {
     if (first) first = false;
     else await held;
-    return verified(target.headSha);
+    const result = verified(target.headSha);
+    if (result.ok && result.value.status === "verified")
+      result.value.runId = await verifyRunIdFor(fake.connection.host, repo, target.number);
+    return result;
   });
   try {
     await cycle(p);
@@ -127,7 +129,7 @@ it.skip("INR-02: rerun answers when the verification is accepted, not when it en
   }
 });
 
-it.skip("INR-03: a closed pull request that is reopened is verified again", async () => {
+it("INR-03: a closed pull request that is reopened is verified again", async () => {
   const config: FactoryConfig = {
     factory: {
       intake: {
@@ -179,7 +181,8 @@ it.skip("INR-03: a closed pull request that is reopened is verified again", asyn
     checkRuns: false,
   });
   const results: VerifyResult[] = [];
-  fake.pulls.push(pull(1));
+  const pr = pull(1);
+  fake.pulls.push(pr);
   const p = poller(
     async (target, options) => {
       const result = await pipeline(target, options);
@@ -203,6 +206,7 @@ it.skip("INR-03: a closed pull request that is reopened is verified again", asyn
     fake.closed.set(1, false); // closed without merging
     await cycle(p);
     expect(log.events.some((event) => event.type === "change.resolved")).toBe(true);
+    pr.timeline = [{ event: "closed" }, { event: "reopened" }];
     fake.closed.delete(1); // reopened, for instance to start CI again
     await cycle(p);
     // Got: { ok: false, error: "run r_… has already ended (rejected); a reopened PR needs a new
@@ -213,7 +217,7 @@ it.skip("INR-03: a closed pull request that is reopened is verified again", asyn
   }
 });
 
-it.skip("INR-04: the reason a verification failed reaches the operator", async () => {
+it("INR-04: the reason a verification failed reaches the operator", async () => {
   fake.pulls.push(pull(1));
   const reason = "workflow verify.pull-request is not in .factory/workflows at the base revision";
   const p = poller(async () => ({ ok: false, error: reason }));
@@ -226,7 +230,7 @@ it.skip("INR-04: the reason a verification failed reaches the operator", async (
   }
 });
 
-it.skip("INR-05: one pull request the poller cannot parse does not hide the others", async () => {
+it("INR-05: one pull request the poller cannot parse does not hide the others", async () => {
   // GitHub's schema allows `user: null` on a pull request (pull-request-simple.user).
   const ghost = pull(1);
   (ghost as { user: unknown }).user = null;
@@ -242,7 +246,7 @@ it.skip("INR-05: one pull request the poller cannot parse does not hide the othe
   }
 });
 
-it.skip("CLI-01: `factory up --verify` with GITHUB_TOKEN set can still write the check run", async () => {
+it("CLI-01: `factory up --verify` with GITHUB_TOKEN set can still write the check run", async () => {
   const connection = await upConnection(
     undefined,
     fileCredentialStore({ dir: join(dir, "apps") }),
@@ -251,4 +255,39 @@ it.skip("CLI-01: `factory up --verify` with GITHUB_TOKEN set can still write the
   // Got: true. `factory gate run` builds its own provider for the same variable, with the
   // comment "Not `staticToken`: that one is read-only, and the check run is a write."
   expect(connection.tokenProvider.readOnly ?? false).toBe(false);
+});
+
+it("routes a re-run and subsequent closure to the verifier's reopened run ID", async () => {
+  fake.pulls.push(pull(1));
+  const resolved: string[] = [];
+  let runId = "r_initial";
+  const p = poller(
+    async (target) => {
+      const result = verified(target.headSha);
+      if (result.ok && result.value.status === "verified") result.value.runId = runId;
+      return result;
+    },
+    {
+      resolveRun: async (id) => {
+        resolved.push(id);
+      },
+    },
+  );
+  try {
+    await cycle(p);
+    fake.closed.set(1, false);
+    await cycle(p);
+    runId = "r_reopened";
+    fake.closed.delete(1);
+    await cycle(p);
+    expect(calls).toEqual(["1/a", "1/a"]);
+    expect((await p.rerun("r_initial", [])).ok).toBe(false);
+    expect((await p.rerun("r_reopened", [])).ok).toBe(true);
+    await p.idle();
+    fake.closed.set(1, true);
+    await cycle(p);
+    expect(resolved).toEqual(["r_initial", "r_reopened"]);
+  } finally {
+    await p.close();
+  }
 });

@@ -1,9 +1,11 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { redact } from "@agentrail/github";
 import type { CatalogFact, CoreSource } from "@agentrail/server";
-import { type VerifyPullRequest, verifyRunIdFor } from "@agentrail/verify";
+import { FINAL, type VerifyPullRequest, verifyRunIdFor, workItemIdFor } from "@agentrail/verify";
 import {
   type Connection,
   type Head,
+  maxRateWaitMs,
   type Page,
   reader,
   repository,
@@ -12,10 +14,12 @@ import {
 
 export { type Connection, repository } from "./github.ts";
 
+const maxFailures = 3;
 interface Tracked {
   head: Head;
   runId: string;
   verifiedSha?: string;
+  lastError?: string;
   artifact?: { sha: string; hash: string };
   done: boolean;
   open: boolean;
@@ -37,7 +41,7 @@ export interface PollOptions extends Connection {
   repos: readonly string[];
   cursorPath: string;
   verify: VerifyPullRequest;
-  source: Pick<CoreSource, "append" | "hasRun">;
+  source: Pick<CoreSource, "append" | "hasRun"> & Partial<Pick<CoreSource, "listRuns">>;
   /**
    * Records a merge or close and ends the run (`@agentrail/verify`'s `resolveRun`). Without it,
    * the poller appends `change.resolved` alone and the run keeps its status.
@@ -71,11 +75,31 @@ export function createPoller(options: PollOptions) {
     renameSync(`${path}.tmp`, path);
   }
   const now = options.now ?? Date.now;
+  state.throttle.until = Math.min(state.throttle.until, now() + maxRateWaitMs);
+  // Old cached pages do not include the base in their fingerprints. Refresh them once.
+  for (const cursor of Object.values(state.repos)) {
+    for (const page of Object.values(cursor.pages)) {
+      if (page.heads.some((h) => !h.baseSha)) page.etag = null;
+    }
+  }
   const controller = new AbortController();
   const signal = controller.signal;
-  const github = reader(options, state.throttle, now, signal);
-  const busy = new Map<string, Promise<unknown>>();
+  const github = reader(options, state.throttle, now, signal, options.onError);
+  const busy = new Map<Tracked, Promise<void>>();
   let scanning: Promise<void> | undefined;
+  async function knownRunId(repo: string, pr: Tracked) {
+    if (!options.source.listRuns)
+      return (await options.source.hasRun(pr.runId)) ? pr.runId : undefined;
+    // The cached outcome has no run ID. Recover the current open period from the ledger
+    // when another observer verified first, or the process exited before saving its cursor.
+    const item = await workItemIdFor(options.host, repo, pr.head.number);
+    return (await options.source.listRuns()).find(
+      (run) =>
+        run.workItem.id === item &&
+        run.workflow.name.startsWith("verify.") &&
+        !FINAL.has(run.status),
+    )?.id;
+  }
   function start(repo: string, pr: Tracked, rerun?: string[]) {
     const head = pr.head;
     const work = (async () => {
@@ -84,27 +108,37 @@ export function createPoller(options: PollOptions) {
           { repo, number: head.number, headSha: head.sha },
           { signal, ...(rerun ? { rerun } : {}) },
         );
-        if (!result.ok) throw Error("Verification failed");
-        if (result.value.status === "verified" || result.value.reason === "already_verified")
+        if (!result.ok) throw Error(result.error);
+        if (result.value.status === "skipped" && result.value.reason === "already_verified") {
+          pr.runId = (await knownRunId(repo, pr)) ?? pr.runId;
           pr.verifiedSha = head.sha;
-        if (result.value.status === "verified")
+        }
+        if (result.value.status === "verified") {
+          pr.verifiedSha = head.sha;
+          pr.runId = result.value.runId;
           pr.artifact = { sha: result.value.headSha, hash: result.value.artifactHash };
-        if (head === pr.head || pr.verifiedSha === pr.head.sha) {
+        }
+        if (head === pr.head) {
+          delete pr.lastError;
           pr.done = true;
           pr.failures = 0;
         }
         if (rerun && result.value.status === "skipped")
-          return { ok: false as const, error: result.value.reason };
-        return { ok: true as const };
-      } catch {
+          options.onError(`Re-run skipped for ${repo}#${head.number}: ${result.value.reason}`);
+      } catch (error) {
         if (head === pr.head && !signal.aborted) {
-          pr.retryAt = now() + 1000 * 2 ** Math.min(pr.failures++, 10);
-          options.onError(`Verification failed for ${repo}#${head.number}`);
+          pr.lastError = redact(error instanceof Error ? error.message : "Unknown verifier failure")
+            .replace(/[\p{Cc}\p{Cf}]/gu, " ")
+            .slice(0, 500);
+          pr.retryAt = now() + 1000 * 2 ** Math.min(pr.failures++, 4);
+          pr.done = pr.failures >= maxFailures;
+          options.onError(
+            `Verification failed for ${repo}#${head.number}: ${pr.lastError}${pr.done ? " (automatic retries stopped)" : ""}`,
+          );
         }
-        return { ok: false as const, error: "Verification failed" };
       }
     })().finally(() => {
-      busy.delete(pr.runId);
+      busy.delete(pr);
       try {
         save();
       } catch {
@@ -112,7 +146,7 @@ export function createPoller(options: PollOptions) {
       }
       pump();
     });
-    busy.set(pr.runId, work);
+    busy.set(pr, work);
     return work;
   }
   function pump() {
@@ -120,7 +154,7 @@ export function createPoller(options: PollOptions) {
     for (const repo of repos) {
       for (const pr of Object.values(state.repos[repo]?.pulls ?? {})) {
         if (busy.size >= max) return;
-        if (pr.open && !pr.done && !busy.has(pr.runId) && pr.retryAt <= now()) start(repo, pr);
+        if (pr.open && !pr.done && !busy.has(pr) && pr.retryAt <= now()) start(repo, pr);
       }
     }
   }
@@ -140,8 +174,15 @@ export function createPoller(options: PollOptions) {
             retryAt: 0,
           };
         } else if (!pr.open || pr.head.fingerprint !== head.fingerprint) {
-          pr.done = pr.open && pr.verifiedSha === head.sha;
+          const versionChanged =
+            !pr.open ||
+            pr.head.sha !== head.sha ||
+            pr.head.baseRef !== head.baseRef ||
+            pr.head.baseSha !== head.baseSha;
           pr.head = head;
+          if (!versionChanged && pr.failures > 0) continue;
+          pr.done = false;
+          delete pr.lastError;
           pr.failures = 0;
           pr.retryAt = 0;
         }
@@ -152,22 +193,23 @@ export function createPoller(options: PollOptions) {
   }
 
   async function resolveMissing(repo: string, cursor: RepoCursor, pr: Tracked) {
-    if (pr.verifiedSha || (await options.source.hasRun(pr.runId))) {
+    const runId = pr.verifiedSha ? pr.runId : await knownRunId(repo, pr);
+    if (runId) {
       const resolved = await github.resolution(repo, pr.head.number);
       if (!resolved) return; // The PR reopened during pagination.
       const { closedAt, ...payload } = resolved;
-      const key = `resolve:${pr.runId}:${closedAt}:${payload.resolution}:${payload.headSha}`;
+      const key = `resolve:${runId}:${closedAt}:${payload.resolution}:${payload.headSha}`;
       cursor.resolutions[key] = {
         type: "change.resolved",
         typeVersion: 1,
-        stream: `run:${pr.runId}`,
+        stream: `run:${runId}`,
         actor: { kind: "system", component: "intake" },
         key,
         payload: {
           ...payload,
           artifactHash:
             pr.artifact?.sha === payload.headSha ? pr.artifact.hash : payload.artifactHash,
-          runId: pr.runId,
+          runId,
           observedVia: "poll",
         },
       };
@@ -189,7 +231,7 @@ export function createPoller(options: PollOptions) {
       }
       for (const pr of Object.values(cursor.pulls)) {
         if (signal.aborted || state.throttle.until > now()) break;
-        if (pr.open || busy.has(pr.runId)) continue;
+        if (pr.open || busy.has(pr)) continue;
         try {
           await resolveMissing(repo, cursor, pr);
         } catch {
@@ -243,9 +285,10 @@ export function createPoller(options: PollOptions) {
           (p) => p.runId === id && p.open,
         );
         if (!pr) continue;
-        if (signal.aborted || busy.size >= max || busy.has(id) || state.throttle.until > now())
+        if (signal.aborted || busy.size >= max || busy.has(pr) || state.throttle.until > now())
           return { ok: false as const, error: "Verifier is busy; retry later" };
-        return start(repo, pr, gates);
+        void start(repo, pr, gates);
+        return { ok: true as const };
       }
       return { ok: false as const, error: "No open pull request for this run" };
     },
