@@ -164,9 +164,9 @@ export function listMode(list: readonly unknown[]): ListMode {
   return "index";
 }
 
-const KEY_SAFE = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+const KEY_SAFE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 const keySegment = (key: string, name: string) =>
-  key === "" ? name : KEY_SAFE.test(name) ? `${key}.${name}` : `${key}[${JSON.stringify(name)}]`;
+  KEY_SAFE.test(name) ? (key ? `${key}.${name}` : name) : `${key}[${JSON.stringify(name)}]`;
 
 /**
  * Every leaf of `value`, depth first, in document order. `originOf` says where the value at a
