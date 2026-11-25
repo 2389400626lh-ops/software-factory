@@ -305,10 +305,11 @@ rebase cleanliness is only visible through `approval.carried_over` events and `s
   node's sequence number, so a server that replays from the start still delivers nothing twice.
   After any reconnect, subscribers refetch their snapshot in case events were missed.
 - **Approval carry-over** (P1-06, Phase 0 follow-up): an approval carries over only when the new
-  version is a rebase of the approved one that applied cleanly **and** kept the patch-id, as the
-  server's run machine checks (`packages/runs`, the `rebase` action). A matching patch-id alone no
-  longer carries it. Over the API the server's `approval.carried_over` events and `stale` flags
-  decide; the UI doesn't re-derive them.
+  version is a rebase of the approved one that applied cleanly **and** kept the patch-id, as
+  Phase 0's run machine originally checked (formerly `packages/runs`, retired and replaced by
+  `packages/workflow`, where a rebase is treated as a new artifact version). A matching patch-id
+  alone no longer carries it. Over the API the server's `approval.carried_over` events and `stale`
+  flags decide; the UI doesn't re-derive them.
 - **No JSON Schema validation in the browser**: Ajv and the schemas would add hundreds of kB to
   the bundle. The client checks response shapes at the edge; the tests validate every fixture
   payload against the schemas.
