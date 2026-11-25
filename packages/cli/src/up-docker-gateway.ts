@@ -35,9 +35,16 @@ export type DockerGatewayOptions = {
   provider?: (resolveSecret: Resolve) => SandboxProvider;
 };
 
+/**
+ * Whether a local image exists. Synchronous, so it blocks the event loop while it runs: bounded
+ * to 15 s (a hung Docker daemon then reads as "not built", and the attempt is refused with the
+ * build command instead of stalling every timer in the process; P1-37).
+ */
 function dockerImageExists(image: string): boolean {
   const result = spawnSync("docker", ["image", "inspect", "--format", "{{.Id}}", image], {
     stdio: "ignore",
+    timeout: 15_000,
+    killSignal: "SIGKILL",
   });
   return result.status === 0;
 }
