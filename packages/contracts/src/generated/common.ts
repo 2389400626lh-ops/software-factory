@@ -63,7 +63,10 @@ export type ModelSelector = string;
 /** An agent harness, such as 'claude-code' or 'codex'. */
 export type Harness = string;
 
-/** Budgets for one run. Give the wall-clock limit as max_minutes or max_hours, not both. */
+/**
+ * Budgets for one run. max_minutes or max_hours (not both) limits the agents' active time; time
+ * spent waiting for a person (an approval, a question) doesn't count.
+ */
 export type Limits = {
   max_cost_usd?: number;
   max_minutes?: number;

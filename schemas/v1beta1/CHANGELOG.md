@@ -14,6 +14,8 @@ All additive, asked for by the Wave 6 and 7 tasks:
   resume bundle, so it needn't be recorded as an artifact.
 - **`run.risk_classified.rule`** may be `"triage"`: the triage agent's own tier set it.
 - **`LedgerEntry.byStage`**: spend (`usd`) and `activeMs` per stage, summed over attempts.
+- **`Limits` description:** `max_minutes`/`max_hours` limit the agents' active time; time waiting
+  for a person doesn't count (R2b BUD-01). No structural change.
 
 ## Unreleased (P1, Wave 5 contracts for Milestone 1b)
 

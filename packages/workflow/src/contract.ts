@@ -434,6 +434,11 @@ export type ApprovalVerdict =
 /** Pure functions: no I/O, no clock. The engine supplies inputs and records the results. */
 export interface ApprovalPolicies {
   open(input: ApprovalOpenInput): Result<ApprovalOpened>;
+  /**
+   * Optional. Who an escalation adds to the approval (the policy's `escalate_to`), with the same
+   * exclusions as `open`. Without it, an escalation only notifies.
+   */
+  escalation?(input: ApprovalOpenInput): Result<Principal[]>;
   decide(
     state: ApprovalState,
     decision: ApprovalDecisionInput,

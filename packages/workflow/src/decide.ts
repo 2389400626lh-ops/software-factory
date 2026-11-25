@@ -64,14 +64,12 @@ import {
 import type { CompiledWorkflow } from "./compile.ts";
 import type {
   ApprovalOpened,
-  ApprovalOpenInput,
   ApprovalParties,
   ApprovalPolicies,
   ApprovalState,
   BudgetPolicy,
   BudgetStatus,
   ProducedArtifact,
-  Result,
   TriageResult,
 } from "./contract.ts";
 import type { PullState, RevertFound } from "./observe.ts";
@@ -248,9 +246,8 @@ export type DomainDeps = {
  * it: `escalation` resolves a timeout's `escalate_to` (@agentrail/approvals has it). Without it an
  * escalation goes to the approval's current roster.
  */
-export type EngineApprovalPolicies = ApprovalPolicies & {
-  escalation?(input: ApprovalOpenInput): Result<Principal[]>;
-};
+/** Kept as an alias: `escalation` is now part of the contract's `ApprovalPolicies`. */
+export type EngineApprovalPolicies = ApprovalPolicies;
 
 export type Refusal = { code: string; message: string };
 export type Decision = { facts: Fact[] } | { refusal: Refusal };
