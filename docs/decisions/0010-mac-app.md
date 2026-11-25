@@ -98,6 +98,13 @@ It fits the stack rule (TypeScript, Bun main process, no Rust), and it is a thir
 5. **Licenses:** confirm Hutch's license (it is only a build tool), and add Electrobun's MIT notice for the shipped launcher, dylibs, `bspatch` and `zig-zstd`, plus Bun's, to `THIRD_PARTY.md` and an in-app acknowledgements file.
 6. **Pin and watch:** keep the exact Electrobun, Hutch and Bun versions in `shell/hutch.config.ts` and `package.json`. Re-run `spike:measure` on each Electrobun upgrade. Move to Swift if a second blocking gap turns up.
 
+**Progress (P1-27, 2026-11-25).**
+- Condition 1 is done in code. The FFI delegate routes a click to the latest notification's run: one notification at a time, with the target persisted so a click after a quit relaunches into it. A real click by hand is still unconfirmed.
+- Condition 3 is coded behind the `launchAtLogin` setting (never in dev builds) and is untested until the app is signed.
+- Condition 4 is done: all 19 screens rendered in the system WKWebView, light and dark, with `--demo` data, with no script or console errors. The findings and screenshots are in [`apps/mac/docs/webkit-check.md`](../../apps/mac/docs/webkit-check.md). Four layout problems were found, and they show in Chromium too.
+- The Keychain store for the GitHub App's secrets (`security -i` on stdin) and `factory up --ready-json`/`--parent-pid` (the two Consequences below) are built, and `factory` uses the Keychain on macOS.
+- Conditions 2, 5 and 6 are open: 2 needs the owner's Developer ID.
+
 ## Consequences
 
 - apps/mac is an Electrobun project (`apps/mac/shell`) plus runtime-neutral logic (`apps/mac/src`) that the repo's two test runners check. The GUI-only code is about 570 lines in `shell/src/bun/`.
