@@ -54,6 +54,7 @@ export type Section =
   | "approvals"
   | "runners"
   | "profiles"
+  | "pools"
   | "run";
 
 export interface ExplainedValue {
@@ -204,33 +205,18 @@ export function explainWorkflow(config: EffectiveConfig, wf: EffectiveDoc): Expl
     notes.push(`No intake source in ${factory.file} starts ${wf.name}.`);
 
   // defaults: factory.yaml's, overridden field by field by the workflow's.
-  const defaults = new Map<string, { value: LeafValue; origin: Origin; item: boolean }>();
-  const defaultLists = new Set<string>();
-  for (const [source, role] of [
-    [factory, "factory"],
-    [wf, undefined],
-  ] as const) {
-    const fresh = new Set<string>();
+  const defaults = new Map<string, { value: LeafValue; origin: Origin }>();
+  for (const source of [factory, wf]) {
     for (const leaf of source?.leaves ?? []) {
-      const rest = under(leaf, "spec", "defaults");
-      if (rest === undefined) continue;
-      // A list is replaced whole, not merged item by item.
-      if (leaf.item && defaultLists.has(rest) && !fresh.has(rest))
-        for (const key of [...defaults.keys()])
-          if (key.startsWith(`${rest}=`)) defaults.delete(key);
-      if (leaf.item) {
-        defaultLists.add(rest);
-        fresh.add(rest);
-      }
-      defaults.set(leaf.item ? `${rest}=${JSON.stringify(leaf.value)}` : rest, {
-        value: leaf.value,
-        origin: role === undefined ? leaf.origin : { ...leaf.origin, role },
-        item: leaf.item,
-      });
+      const path = under(leaf, "spec", "defaults");
+      if (path !== undefined)
+        defaults.set(path, {
+          value: leaf.value,
+          origin: source === factory ? { ...leaf.origin, role: "factory" } : leaf.origin,
+        });
     }
   }
-  for (const [key, d] of defaults)
-    add("defaults", d.item ? key.replace(/=.*$/s, "") : key, d.value, d.origin);
+  for (const [path, d] of defaults) add("defaults", path, d.value, d.origin);
   const defaultRunner = defaults.get("runner");
 
   // stages: every field, and the runner a stage inherits when it names none.
@@ -332,6 +318,22 @@ export function explainWorkflow(config: EffectiveConfig, wf: EffectiveDoc): Expl
     if (file) addFile("runners", "runner", file);
     else notes.push(`Runner ${name} is named but .factory/runners/ has no such runner.`);
   }
+  // Routing and runner pins can name a standalone pool document.
+  const poolNames = new Set<string>();
+  for (const rule of Array.isArray(factorySpec.routing) ? factorySpec.routing : []) {
+    if (isRec(rule)) {
+      const pool = str(rule.pool) ?? str(rule.default);
+      if (pool) poolNames.add(pool);
+    }
+  }
+  for (const name of runnerNames) {
+    const runner = doc("Runner", name)?.value.spec;
+    if (isRec(runner) && typeof runner.pool === "string") poolNames.add(runner.pool);
+  }
+  for (const name of poolNames) {
+    const file = doc("Pool", name);
+    if (file) addFile("pools", "pool", file);
+  }
   const profileNames = new Set<string>();
   const defaultProfile = isRec(spec.defaults) ? spec.defaults.profile : undefined;
   for (const v of [defaultProfile, ...stages.map((s) => s.profile)]) {
@@ -366,6 +368,7 @@ const ROLE_WORDS: Record<Role, string> = {
   approval: "approval file",
   runner: "runner file",
   profile: "profile file",
+  pool: "pool file",
   default: "engine default",
   params: "run parameters",
 };
@@ -388,6 +391,7 @@ const SECTIONS: Section[] = [
   "approvals",
   "runners",
   "profiles",
+  "pools",
 ];
 
 export function formatExplanation(e: Explanation): string {

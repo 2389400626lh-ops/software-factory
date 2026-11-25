@@ -64,6 +64,44 @@ it("attributes an effective change to the template in each workflow that inherit
   );
 });
 
+it("attributes gate reordering and removal to an intermediate overlay", async () => {
+  const leaf = ".factory/workflows/downstream.yaml";
+  repo.write({
+    [leaf]: readFileSync(join(repo.dir, overlay), "utf8")
+      .replace("name: review", "name: downstream")
+      .replace("extends: verify.pull-request@1", "extends: review@1"),
+  });
+  const baseline = repo.commit();
+  const patch = readFileSync(join(repo.dir, overlay), "utf8").replace(
+    "spec: {}",
+    "spec:\n  stages: [{ id: verify, gates: [secret_scan, protected_paths] }]",
+  );
+  repo.write({ [overlay]: patch });
+  const result = await review(["--base", baseline, "--json"]);
+  expect(result.code).toBe(0);
+  const downstream = JSON.parse(result.stdout).documents.find(
+    (d: { name: string }) => d.name === "downstream",
+  );
+  expect(downstream.layers).toMatchObject([
+    {
+      role: "base",
+      file: overlay,
+      changes: expect.arrayContaining([
+        expect.objectContaining({ op: "remove", before: "diff_limits" }),
+        expect.objectContaining({ op: "reorder", path: "spec.stages[verify].gates" }),
+      ]),
+    },
+  ]);
+});
+
+it("refuses to attach a plan to another commit", async () => {
+  repo.write({ note: "next" });
+  const other = repo.commit();
+  const result = await review(["--base", base, "--head", base, "--sha", other, "--publish"]);
+  expect(result.code).toBe(2);
+  expect(result.stderr).toContain("--sha must match");
+});
+
 it("publishes diagnostics and diff for the specified head even with different files on disk", async () => {
   const gate = ".factory/gates/diff_limits.yaml";
   repo.write({
