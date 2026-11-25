@@ -94,15 +94,19 @@ export async function keySwapForwarder(target: string, token: string) {
     "x-api-key",
     "accept-encoding",
   ]);
-  const presented = (headers: Headers) => {
-    const key = headers.get("x-api-key");
-    const bearer = /^Bearer\s+(\S+)$/i.exec(headers.get("authorization") ?? "")?.[1];
-    return [key, bearer].filter((v): v is string => v !== null && v !== undefined);
-  };
   const server = await serveProxy(
     async (request) => {
-      const keys = presented(request.headers);
-      if (keys.some((k) => k !== MODEL_PROXY_PLACEHOLDER_KEY))
+      const host = request.headers.get("host")?.toLowerCase();
+      if (host !== `127.0.0.1:${server.port}` && host !== `localhost:${server.port}`)
+        return new Response(null, { status: 403 });
+      const key = request.headers.get("x-api-key");
+      const auth = request.headers.get("authorization");
+      const bearer = auth?.match(/^Bearer (\S+)$/i)?.[1];
+      if (
+        (key === null && auth === null) ||
+        (key !== null && key !== MODEL_PROXY_PLACEHOLDER_KEY) ||
+        (auth !== null && bearer !== MODEL_PROXY_PLACEHOLDER_KEY)
+      )
         return Response.json(
           {
             type: "error",

@@ -518,13 +518,20 @@ export async function prepareAgents(input: {
       gitCredential:
         rt.gitCredential ??
         (async (_repo, signal) => {
-          const token = await connection.tokenProvider.getToken(signal);
-          return token.ok
-            ? { ok: true, value: { token: token.value, expiresAt: now() + 30 * 60_000 } }
-            : {
-                ok: false,
-                error: { code: "credential_unavailable", message: "no installation token" },
-              };
+          const provider = connection.tokenProvider;
+          if (provider.getTokenWithExpiry) {
+            const result = await provider.getTokenWithExpiry(signal);
+            if (result.ok) return result;
+          } else {
+            // Static and legacy providers have no expiry metadata. Re-read them periodically.
+            const result = await provider.getToken(signal);
+            if (result.ok)
+              return { ok: true, value: { token: result.value, expiresAt: now() + 30 * 60_000 } };
+          }
+          return {
+            ok: false,
+            error: { code: "credential_unavailable", message: "no installation token" },
+          };
         }),
       blobs,
       skills: rt.skills ?? createGitSkillFetcher(),

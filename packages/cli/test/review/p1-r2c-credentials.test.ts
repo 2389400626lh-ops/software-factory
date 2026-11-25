@@ -1,14 +1,13 @@
-// @ts-nocheck: these P1-R2c tests are skipped and their test data doesn't match every type yet.
-// The task that fixes their findings removes this line and the type errors when it un-skips them.
 import { generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { GitProxy } from "@agentrail/agent-stage";
 import { appTokenProvider } from "@agentrail/github";
+import { MODEL_PROXY_PLACEHOLDER_KEY } from "@agentrail/harness";
 import { serveProxy } from "@agentrail/model-proxy";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
+import type { GitProxy } from "@agentrail/workflow";
 import { describe, expect, it } from "vitest";
 import { startUp } from "../../src/up.ts";
 import { keySwapForwarder } from "../../src/up-sandboxes.ts";
@@ -21,7 +20,7 @@ const sqliteOpen = (
 ).open;
 
 describe("p1-r2c credential boundary and lifecycle checks", () => {
-  it.skip("[SYS-05] keySwapForwarder refuses requests that present no placeholder key instead of injecting the real sfrun_ token", async () => {
+  it("[SYS-05] keySwapForwarder refuses requests that present no placeholder key instead of injecting the real sfrun_ token", async () => {
     const runToken = `sfrun_${"a".repeat(64)}`;
     let forwardedAuth: string | null = null;
     let forwardedKey: string | null = null;
@@ -42,6 +41,16 @@ describe("p1-r2c credential boundary and lifecycle checks", () => {
         body: JSON.stringify({ model: "claude-sonnet-4-6" }),
       });
       expect(res.status).toBe(401);
+      for (const headers of [
+        { authorization: "Basic invalid" },
+        { authorization: "Basic invalid", "x-api-key": MODEL_PROXY_PLACEHOLDER_KEY },
+        { authorization: "Bearer test-token-wrong", "x-api-key": MODEL_PROXY_PLACEHOLDER_KEY },
+      ]) {
+        const refused = await fetch(forwarder.url, {
+          headers: new Headers(Object.entries(headers)),
+        });
+        expect(refused.status).toBe(401);
+      }
       expect(forwardedKey).toBeNull();
       expect(forwardedAuth).toBeNull();
     } finally {
@@ -50,7 +59,7 @@ describe("p1-r2c credential boundary and lifecycle checks", () => {
     }
   });
 
-  it.skip("[SYS-06] git credential callback reports the cached installation token's real expiry instead of hardcoding +30 minutes", async () => {
+  it("[SYS-06] git credential callback reports the cached installation token's real expiry instead of hardcoding +30 minutes", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sf-p1-r2c-cred-"));
     const slug = "acme/widget";
     const bot = "acme-factory[bot]";
@@ -117,25 +126,19 @@ spec:
       now: () => nowMs,
     });
     // Prime the cache once.
-    const primed = await tokenProvider.getToken();
+    const primed = await tokenProvider.getToken(new AbortController().signal);
     expect(primed.ok).toBe(true);
 
-    const warnings: string[] = [];
-    let seenExpiry: Date | undefined;
-    let resolveSeen: (() => void) | undefined;
-    const seen = new Promise<void>((r) => {
-      resolveSeen = r;
-    });
+    const seen = Promise.withResolvers<number>();
     const recordingProxy: GitProxy = {
-      async openSession(opts) {
-        seenExpiry = opts.credentialExpiry;
-        resolveSeen?.();
+      async open(request) {
+        const cred = await request.credential(new AbortController().signal);
+        if (cred.ok) seen.resolve(cred.value.expiresAt);
+        else seen.reject(new Error(cred.error.code));
         return { ok: false, error: { code: "stop_test", message: "captured expiry" } };
       },
-      async closeSession() {
-        return { ok: true, value: undefined };
-      },
-      async sessionPushes() {
+      async close() {},
+      async pushes() {
         return { ok: true, value: [] };
       },
     };
@@ -156,9 +159,7 @@ spec:
         openStore: (path) => openSqlite(sqliteOpen, path),
         cwd: checkout,
         out: () => {},
-        err: (msg) => {
-          warnings.push(msg);
-        },
+        err: () => {},
         stop: new Promise(() => {}),
         agents: {
           connection: { ...forge.connection, tokenProvider },
@@ -190,24 +191,17 @@ spec:
         body: JSON.stringify({ title: "Test expiry", repo: slug, workflow: "acme.min" }),
       });
       expect(res.status).toBe(202);
-      const created = (await res.json()) as { runId: string };
-      await Promise.race([
-        seen,
-        new Promise((_, rej) =>
-          setTimeout(async () => {
-            const detail = await fetch(`${origin}/api/v0/runs/${created.runId}`).then((r) =>
-              r.json(),
-            );
-            rej(
-              new Error(
-                `timed out waiting for openSession; run=${JSON.stringify(detail)}; warnings=${warnings.join(" | ")}`,
-              ),
-            );
-          }, 2_000),
-        ),
-      ]);
-      expect(seenExpiry).toBeDefined();
-      expect(seenExpiry?.getTime()).toBeLessThanOrEqual(tokenExpiresAt);
+      // The review fixture used an obsolete openSession API. Read the real credential
+      // callback that factory-net calls, including its epoch-millisecond expiration.
+      const timeout = setTimeout(
+        () => seen.reject(new Error("git credential callback did not run")),
+        8_000,
+      );
+      try {
+        expect(await seen.promise).toBe(tokenExpiresAt);
+      } finally {
+        clearTimeout(timeout);
+      }
     } finally {
       await started.close();
       await rm(dir, { recursive: true, force: true });

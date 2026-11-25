@@ -108,6 +108,10 @@ describe("REST and authentication", () => {
       const signal = new AbortController().signal;
       expect(unwrap(await provider.getToken(signal))).toBe("test-token-installation-1");
       expect(unwrap(await provider.getToken(signal))).toBe("test-token-installation-1");
+      if (!provider.getTokenWithExpiry) throw Error("Installation expiry unavailable");
+      const cached = unwrap(await provider.getTokenWithExpiry(signal));
+      expect(cached.token).toBe("test-token-installation-1");
+      expect(cached.expiresAt).toBeGreaterThanOrEqual(initial + 3_600_000);
       now = initial + 3590_000;
       expect(unwrap(await provider.getToken(signal))).toBe("test-token-installation-2");
       expect(verified).toBe(2);
