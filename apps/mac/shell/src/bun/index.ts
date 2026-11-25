@@ -30,10 +30,12 @@ import {
   notificationFor,
   notificationRouter,
   parseDeepLink,
+  reconcileLoginItem,
   superviseEngine,
   URL_SCHEME,
   watchInbox,
 } from "../../../src/index.ts";
+import { loginItem } from "./login-item.ts";
 import { clearDeliveredNotifications, installNotificationClick } from "./notification-click.ts";
 
 // Identity from the build (electrobun.config.ts): a dev build is co.agentrail.factory.dev with
@@ -60,7 +62,11 @@ log.write(`[app] ${APP_NAME} starting (pid ${process.pid})`);
 // ---- settings ---------------------------------------------------------------------------
 
 const settingsPath = join(support, "settings.json");
-type Settings = { demo?: boolean };
+/**
+ * `demo`: serve demo data. `launchAtLogin`: register the app as a login item (SMAppService);
+ * untested until the app is signed, so it has no menu item yet (login-item.ts).
+ */
+type Settings = { demo?: boolean; launchAtLogin?: boolean };
 function readSettings(): Settings {
   try {
     return JSON.parse(readFileSync(settingsPath, "utf8")) as Settings;
@@ -70,6 +76,16 @@ function readSettings(): Settings {
 }
 const settings = readSettings();
 let demo = process.env.AGENTRAIL_DEMO === "1" || settings.demo === true;
+
+// Launch at login: only touched when the setting exists, so an unsigned build (every build
+// until the Developer ID) never registers or removes a login item by accident.
+if (settings.launchAtLogin !== undefined && !DEV) {
+  const api = loginItem();
+  const outcome = api
+    ? reconcileLoginItem(settings.launchAtLogin === true, api)
+    : { action: "failed", error: "SMAppService is not available" };
+  log.write(`[app] launch at login (${settings.launchAtLogin}): ${JSON.stringify(outcome)}`);
+}
 
 // ---- the engine -------------------------------------------------------------------------
 

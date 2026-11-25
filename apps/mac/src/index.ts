@@ -12,6 +12,13 @@ export {
 } from "./inbox.ts";
 export { type LogFile, logFile } from "./log-file.ts";
 export {
+  type LoginItemApi,
+  type LoginItemOutcome,
+  type LoginItemStatus,
+  loginItemStatus,
+  reconcileLoginItem,
+} from "./login-item.ts";
+export {
   type NotificationRouter,
   type NotificationRouterOptions,
   notificationRouter,
