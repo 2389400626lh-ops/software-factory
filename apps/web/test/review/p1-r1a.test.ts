@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { createHttpClient } from "../../src/data/http-client.ts";
 import { FakeEventSource } from "../fake-server.ts";
 
-it.skip("WEB-01: the first subscription continues from the runs snapshot's event head", async () => {
+it("WEB-01: the first subscription continues from the runs snapshot's event head", async () => {
   FakeEventSource.reset();
   const client = createHttpClient({
     me: { kind: "user", id: "owner" },

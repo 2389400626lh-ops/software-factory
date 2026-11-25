@@ -44,8 +44,12 @@ import {
   type EventStream,
   openEventStream,
   type StreamState,
+  splitEventId,
   type Timers,
 } from "./sse.ts";
+
+/** The snapshot's last event id on every GET (api.ts, EVENT_HEAD_HEADER). */
+export const EVENT_HEAD = "x-factory-event-head";
 
 /**
  * The route templates of API v0, as `API_ROUTES` in the contract has them. Restated here because
@@ -161,17 +165,46 @@ const isFactoryEvent = (v: unknown): v is FactoryEvent =>
   isObject(v.payload) &&
   isObject(v.actor);
 
+type Snapshot<T> = { body: T; head: string | undefined };
+
+async function getSnapshot<T>(
+  fetchFn: FetchLike,
+  url: string,
+  guard: (v: unknown) => v is T,
+  init?: RequestInit,
+): Promise<Snapshot<T>> {
+  const res = await fetchFn(url, { headers: { accept: "application/json" }, ...init });
+  const body = await readJson(res);
+  if (!res.ok) throw new ApiFailure(res.status, errorText(body, res.status));
+  if (!guard(body)) throw new ApiFailure(res.status, `Unexpected response from ${url}`);
+  const head = res.headers.get(EVENT_HEAD) ?? undefined;
+  return { body, head: head === "" ? undefined : head };
+}
+
 async function getJson<T>(
   fetchFn: FetchLike,
   url: string,
   guard: (v: unknown) => v is T,
   init?: RequestInit,
 ): Promise<T> {
-  const res = await fetchFn(url, { headers: { accept: "application/json" }, ...init });
-  const body = await readJson(res);
-  if (!res.ok) throw new ApiFailure(res.status, errorText(body, res.status));
-  if (!guard(body)) throw new ApiFailure(res.status, `Unexpected response from ${url}`);
-  return body;
+  return (await getSnapshot(fetchFn, url, guard, init)).body;
+}
+
+/**
+ * The earliest of several snapshot heads, so a stream opened after all of them misses nothing
+ * any of them left out. Undefined when they can't be ordered (different nodes, odd ids): the
+ * stream then starts at the beginning, which is slow but complete.
+ */
+export function earliestHead(heads: readonly string[]): string | undefined {
+  let best: { id: string; node: string; seq: number } | undefined;
+  for (const id of heads) {
+    const parts = splitEventId(id);
+    if (!parts) return undefined;
+    const [node, seq] = parts;
+    if (best && best.node !== node) return undefined;
+    if (!best || seq < best.seq) best = { id, node, seq };
+  }
+  return best?.id;
 }
 
 const RANK: Record<StreamState, number> = { live: 0, connecting: 1, reconnecting: 2, offline: 3 };
@@ -190,18 +223,49 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
   const diffViews = new Map<string, Set<string>>();
 
   type Feed = {
-    stream: EventStream;
+    /** Undefined while the feed waits for the snapshots it continues from */
+    stream: EventStream | undefined;
     listeners: Set<(e: RunEvent) => void>;
     runId: string;
   };
   const feeds = new Map<string, Feed>();
+  /**
+   * Snapshot-then-stream (api.ts): a feed continues from the event head of the snapshots read
+   * for it. `heads` holds the newest head per feed path; `pending` the snapshots still in
+   * flight, which a feed opening now waits for so it doesn't start before them.
+   */
+  const heads = new Map<string, string>();
+  const pending = new Map<string, Set<Promise<string | undefined>>>();
+  function snapshot<T>(feedPath: string, read: Promise<Snapshot<T>>): Promise<T> {
+    const head = read.then(
+      (s) => s.head,
+      () => undefined,
+    );
+    const set = pending.get(feedPath) ?? new Set();
+    set.add(head);
+    pending.set(feedPath, set);
+    void head.then((h) => {
+      set.delete(head);
+      if (set.size === 0 && pending.get(feedPath) === set) pending.delete(feedPath);
+      if (h !== undefined) heads.set(feedPath, h);
+    });
+    return read.then((s) => s.body);
+  }
+  /** A fresh head for a feed whose cursor the server no longer accepts: its snapshot's head. */
+  const refreshCursor = (snapshotRoute: string) => async () => {
+    const res = await opts.fetch(url(snapshotRoute), { headers: { accept: "application/json" } });
+    await res.body?.cancel().catch(() => {});
+    return res.ok ? (res.headers.get(EVENT_HEAD) ?? undefined) : undefined;
+  };
   const connectionListeners = new Set<(s: ConnectionState) => void>();
   let lastConnection: ConnectionState = "live";
 
   const connection = (): ConnectionState => {
     let worst: StreamState = "live";
-    for (const f of feeds.values())
-      if (RANK[f.stream.state()] > RANK[worst]) worst = f.stream.state();
+    for (const f of feeds.values()) {
+      const state = f.stream ? f.stream.state() : "connecting";
+      if (RANK[state] > RANK[worst]) worst = state;
+    }
     return worst;
   };
   const announce = () => {
@@ -212,33 +276,56 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
   };
 
   /** One stream per path, shared by every subscriber, closed when the last one leaves. */
-  function follow(path: string, runId: string, listener: (e: RunEvent) => void): Unsubscribe {
+  function follow(
+    path: string,
+    runId: string,
+    snapshotRoute: string,
+    listener: (e: RunEvent) => void,
+  ): Unsubscribe {
     let feed = feeds.get(path);
     if (!feed) {
       const listeners = new Set<(e: RunEvent) => void>();
       const deliver = (e: RunEvent) => {
         for (const l of [...listeners]) l(e);
       };
-      const stream = openEventStream({
-        url: url(path),
-        EventSource: opts.EventSource,
-        ...(opts.timers ? { timers: opts.timers } : {}),
-        ...(opts.backoff ? { backoff: opts.backoff } : {}),
-        onMessage: (m) => {
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(m.data);
-          } catch {
-            return;
-          }
-          if (!isFactoryEvent(parsed)) return;
-          deliver(toRunEvent(parsed, people));
-        },
-        onState: () => announce(),
-        onResync: () => deliver({ type: "stream.resynced", runId, at: Date.now() }),
-      });
-      feed = { stream, listeners, runId };
-      feeds.set(path, feed);
+      const created: Feed = { stream: undefined, listeners, runId };
+      const open = (lastEventId: string | undefined) => {
+        if (feeds.get(path) !== created) return;
+        created.stream = openEventStream({
+          url: url(path),
+          EventSource: opts.EventSource,
+          ...(lastEventId !== undefined ? { lastEventId } : {}),
+          ...(opts.timers ? { timers: opts.timers } : {}),
+          ...(opts.backoff ? { backoff: opts.backoff } : {}),
+          refreshCursor: refreshCursor(snapshotRoute),
+          onMessage: (m) => {
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(m.data);
+            } catch {
+              return;
+            }
+            if (!isFactoryEvent(parsed)) return;
+            deliver(toRunEvent(parsed, people));
+          },
+          onState: () => announce(),
+          onResync: () => deliver({ type: "stream.resynced", runId, at: Date.now() }),
+        });
+        announce();
+      };
+      feed = created;
+      feeds.set(path, created);
+      const inFlight = pending.get(path);
+      if (inFlight && inFlight.size > 0) {
+        // Opening now would start before (or long after) the snapshots being read: wait for
+        // them, then continue from the earliest, so no reader misses an event.
+        void Promise.all([...inFlight]).then((read) => {
+          const known = read.filter((h): h is string => h !== undefined);
+          open(known.length > 0 ? earliestHead(known) : heads.get(path));
+        });
+      } else {
+        open(heads.get(path));
+      }
       announce();
     }
     const current = feed;
@@ -246,7 +333,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     return () => {
       current.listeners.delete(listener);
       if (current.listeners.size === 0 && feeds.get(path) === current) {
-        current.stream.close();
+        current.stream?.close();
         feeds.delete(path);
         announce();
       }
@@ -268,18 +355,27 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     // v0 has no people route: everyone the runs named so far, starting with you
     listPeople: async () => [...people.values()],
     async listInbox() {
-      const items = await getJson(opts.fetch, url(ROUTES.inbox), isInboxResponse);
+      const items = await snapshot(
+        ROUTES.events,
+        getSnapshot(opts.fetch, url(ROUTES.inbox), isInboxResponse),
+      );
       for (const i of items) learn([i.owner, ...(i.assignees ?? [])]);
       return items.map(toInboxItem);
     },
     async listRuns() {
-      const runs = await getJson(opts.fetch, url(ROUTES.runs), isRunsResponse);
+      const runs = await snapshot(
+        ROUTES.events,
+        getSnapshot(opts.fetch, url(ROUTES.runs), isRunsResponse),
+      );
       for (const r of runs) learn(principalsOf(r));
       return runs.map(toRunSummary);
     },
     async getRun(id): Promise<RunDetail | null> {
       try {
-        const res = await getJson(opts.fetch, url(withId(ROUTES.run, id)), isRunDetailResponse);
+        const res = await snapshot(
+          withId(ROUTES.runEvents, id),
+          getSnapshot(opts.fetch, url(withId(ROUTES.run, id)), isRunDetailResponse),
+        );
         learn(principalsOf(res.run));
         return toRunDetail(res, people);
       } catch (e) {
@@ -287,9 +383,11 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
         throw e;
       }
     },
-    listLedger: () => getJson(opts.fetch, url(ROUTES.ledger), isLedgerResponse),
-    subscribe: (listener) => follow(ROUTES.events, "", listener),
-    subscribeRun: (runId, listener) => follow(withId(ROUTES.runEvents, runId), runId, listener),
+    listLedger: () =>
+      snapshot(ROUTES.events, getSnapshot(opts.fetch, url(ROUTES.ledger), isLedgerResponse)),
+    subscribe: (listener) => follow(ROUTES.events, "", ROUTES.runs, listener),
+    subscribeRun: (runId, listener) =>
+      follow(withId(ROUTES.runEvents, runId), runId, withId(ROUTES.run, runId), listener),
     async recordDiffViewed(runId, hash) {
       // Kept in this tab only: v0 has no route for it, and nothing in v0 depends on it
       const set = diffViews.get(runId) ?? new Set();
@@ -319,7 +417,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       }
     },
     close() {
-      for (const f of feeds.values()) f.stream.close();
+      for (const f of feeds.values()) f.stream?.close();
       feeds.clear();
       announce();
     },

@@ -72,6 +72,16 @@ export type StreamOptions = {
   offlineAfter?: number;
   /** Errors the browser may retry by itself before this module takes over */
   nativeRetries?: number;
+  /**
+   * A fresh resume position, from a new snapshot. The server answers 410 to an id its log no
+   * longer holds, and an EventSource can't tell that from any other HTTP error, so after
+   * `refreshAfter` reconnects in a row that never opened, the stream asks for a new position
+   * instead of retrying the old one forever. The reconnect then reports `onResync`, so
+   * consumers reload the snapshot the new position belongs to.
+   */
+  refreshCursor?: () => Promise<string | undefined>;
+  /** Consecutive reconnects that never opened before `refreshCursor` is asked (default 2) */
+  refreshAfter?: number;
 };
 
 export type EventStream = {
@@ -98,12 +108,21 @@ export function openEventStream(opts: StreamOptions): EventStream {
   const backoff = opts.backoff ?? DEFAULT_BACKOFF;
   const offlineAfter = opts.offlineAfter ?? 5;
   const nativeRetries = opts.nativeRetries ?? 2;
+  const refreshAfter = opts.refreshAfter ?? 2;
   const highWater = new Map<string, number>();
-  let last = opts.lastEventId;
-  if (last !== undefined) {
-    const parts = splitEventId(last);
+  let last: string | undefined;
+  const resumeFrom = (id: string | undefined) => {
+    last = id;
+    highWater.clear();
+    const parts = id === undefined ? undefined : splitEventId(id);
     if (parts) highWater.set(parts[0], parts[1]);
-  }
+  };
+  resumeFrom(opts.lastEventId);
+  /** Reconnects by this module since the stream last opened */
+  let unopened = 0;
+  /** Counts openings, so a cursor fetched during one outage isn't applied after it ended */
+  let openings = 0;
+  let cursorReplaced = false;
   let es: EventSourceLike | null = null;
   let timer: unknown = null;
   let failures = 0;
@@ -128,6 +147,33 @@ export function openEventStream(opts: StreamOptions): EventStream {
     return false;
   };
 
+  let refreshing = false;
+  const reconnect = () => {
+    timer = null;
+    if (closed) return;
+    unopened++;
+    const refresh = opts.refreshCursor;
+    if (refresh && unopened >= refreshAfter && !refreshing) {
+      // In the background, so the backoff schedule stays as it is: the next reconnect uses
+      // the fresh position, unless the stream opened in the meantime.
+      refreshing = true;
+      const opened = openings;
+      refresh().then(
+        (id) => {
+          refreshing = false;
+          if (closed || opened !== openings || id === undefined) return;
+          resumeFrom(id);
+          // The snapshot the consumers hold may predate the new position: have them reload.
+          cursorReplaced = true;
+        },
+        () => {
+          refreshing = false;
+        },
+      );
+    }
+    connect();
+  };
+
   const connect = () => {
     timer = null;
     if (closed) return;
@@ -136,9 +182,12 @@ export function openEventStream(opts: StreamOptions): EventStream {
     es = source;
     source.onopen = () => {
       if (es !== source) return;
-      const resumed = everOpened;
+      const resumed = everOpened || cursorReplaced;
+      cursorReplaced = false;
       everOpened = true;
       failures = 0;
+      unopened = 0;
+      openings++;
       nativeErrors = 0;
       setState("live");
       if (resumed) opts.onResync?.();
@@ -164,7 +213,7 @@ export function openEventStream(opts: StreamOptions): EventStream {
       const delay = backoffDelay(failures, backoff);
       failures++;
       setState(failures >= offlineAfter ? "offline" : "reconnecting");
-      timer = timers.setTimeout(connect, delay);
+      timer = timers.setTimeout(reconnect, delay);
     };
   };
 
