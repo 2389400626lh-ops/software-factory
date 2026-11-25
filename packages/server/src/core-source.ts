@@ -15,6 +15,7 @@
 import { type Actor, type FactoryEvent, type Principal, validate } from "@agentrail/contracts";
 import { type Domain, engine } from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
+import type { PolicyBook } from "./projection.ts";
 import { projectionSource, type ReadModelSource } from "./source.ts";
 
 /** A catalog event before the engine gives it an id, clock and stream position. */
@@ -40,6 +41,8 @@ export interface CoreSourceOptions {
   pollMs?: number;
   /** Called when the background poll fails (it keeps going). */
   onError?: (error: unknown) => void;
+  /** Pinned configurations' approval policies (see `ReadModelSource.usePolicies`). */
+  policies?: PolicyBook;
 }
 
 /** A domain whose commands each carry one catalog fact, validated against the catalog. */
@@ -50,7 +53,10 @@ const passThrough: Domain<Body, Record<string, never>> = {
 };
 
 export async function coreSource(store: EventStore, options: CoreSourceOptions = {}) {
-  const inner = projectionSource(options.owner ? { owner: options.owner } : {});
+  const inner = projectionSource({
+    ...(options.owner ? { owner: options.owner } : {}),
+    ...(options.policies ? { policies: options.policies } : {}),
+  });
   let at: number | undefined;
   const writer = engine(
     store,
@@ -82,6 +88,8 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
           if (validate("Event", event).ok) events.push(event as FactoryEvent);
           else skipped++;
         }
+        // A new run's pinned configuration is loaded before its approvals are read.
+        await inner.prime(events.flatMap((e) => (e.type === "run.created" ? [e.payload.configDigest] : [])));
         added += inner.append(events);
         if (page.length < 256) break;
       }

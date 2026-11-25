@@ -1,20 +1,83 @@
 import type {
+  ApprovalChannel,
   ApprovalView,
   ArtifactManifest,
   ArtifactView,
   CostEstimate,
+  Decision,
   Principal,
   QuorumProgress,
 } from "@agentrail/contracts";
 import { isRecord } from "./requests.ts";
 
 export type ApprovalState = {
-  view: Omit<ApprovalView, "viewer">;
+  view: Omit<ApprovalView, "viewer" | "rules">;
   requestedAt: string;
   groups: Map<string, string | undefined>;
+  /** People `approval.escalated` added to every group, in the order they were added. */
+  escalated: Principal[];
 };
 
+/**
+ * What the run's pinned approval policy asks of a decision, as the engine enforces it
+ * (packages/workflow `decideApproval`): a written reason, the decisions it offers, the channels it
+ * accepts and the quorum order. Read from the pinned configuration, which `approval.requested`
+ * names by policy only.
+ */
+export type PolicyRules = {
+  reason: boolean;
+  viewArtifact: boolean;
+  decisions: Decision[];
+  channels?: ApprovalChannel[];
+  order: "any" | "sequential";
+};
+
+/** What else decides the viewer's rights: the pinned policy's rules and the run's requester. */
+export type ViewContext = { rules?: PolicyRules | undefined; requester?: Principal | undefined };
+
+/** The engine's default when a policy names no decisions. */
+const DEFAULT_DECISIONS: Decision[] = ["approve", "request_changes", "reject"];
+const DECISIONS = new Set<string>(["approve", "request_changes", "edit", "reject", "respond"]);
+const CHANNELS = new Set<string>(["web", "github_review", "slack", "teams", "mobile_push"]);
+/** The decisions the web app can send (`decide`'s wire shape). */
+const WEB_DECISIONS = new Set<string>(["approve", "request_changes", "reject"]);
+
+/**
+ * A pinned `ApprovalPolicySpec`'s rules, checked at the edge: undefined when `spec` isn't a policy.
+ * Unknown decisions and channels are dropped; a malformed list is treated as absent.
+ */
+export function rulesOf(spec: unknown): PolicyRules | undefined {
+  if (!isRecord(spec)) return undefined;
+  const list = <T extends string>(value: unknown, known: Set<string>): T[] | undefined =>
+    Array.isArray(value) && value.every((v) => typeof v === "string")
+      ? (value.filter((v) => known.has(v)) as T[])
+      : undefined;
+  const require = isRecord(spec.require) ? spec.require : {};
+  const channels = list<ApprovalChannel>(spec.channels, CHANNELS);
+  return {
+    reason: require.reason === true,
+    viewArtifact: require.view_artifact === true,
+    decisions: list<Decision>(spec.decisions, DECISIONS) ?? [...DEFAULT_DECISIONS],
+    ...(channels ? { channels } : {}),
+    order: spec.order === "sequential" ? "sequential" : "any",
+  };
+}
+
+/** `ApprovalView.rules`: what the web app collects before it sends a decision. */
+export function viewRules(rules: PolicyRules): NonNullable<ApprovalView["rules"]> {
+  return {
+    reason: rules.reason,
+    decisions: [...rules.decisions],
+    ...(rules.channels ? { channels: [...rules.channels] } : {}),
+  };
+}
+
 export const samePrincipal = (a: Principal, b: Principal) => a.kind === b.kind && a.id === b.id;
+
+/** The engine's account identity: a user and a bot with the same login are one account. */
+const accountKey = (p: Principal) =>
+  `${p.kind === "user" || p.kind === "bot" ? "account" : p.kind}:${p.id.toLowerCase()}`;
+export const sameAccount = (a: Principal, b: Principal) => accountKey(a) === accountKey(b);
 
 function eligibleIn(approval: ApprovalState, group: string, person: Principal) {
   return (
@@ -31,12 +94,29 @@ function hasDecision(approval: ApprovalState, person: Principal) {
   );
 }
 
+/**
+ * `approval.escalated`: the timeout ladder's people may decide too. Every group gains them, never
+ * an excluded party (the engine's rule, packages/workflow `state.ts`). Only while open.
+ */
+export function escalateApproval(approval: ApprovalState, to: readonly Principal[]) {
+  if (approval.view.status !== "open") return;
+  const barred = new Set(approval.view.excluded.map(accountKey));
+  const added = to.filter((p) => p.kind === "user" && !barred.has(accountKey(p)));
+  for (const p of added) {
+    if (!approval.escalated.some((x) => samePrincipal(x, p))) approval.escalated.push(p);
+    for (const q of approval.view.quorum)
+      if (!q.eligible.some((x) => samePrincipal(x, p))) q.eligible.push(p);
+  }
+}
+
 export function approvalView(
   approval: ApprovalState,
   viewer: Principal,
   now: number,
+  context: ViewContext = {},
 ): ApprovalView {
   const view = approval.view;
+  const { rules, requester } = context;
   const status =
     view.status === "open" && view.expiresAt && Date.parse(view.expiresAt) <= now
       ? "expired"
@@ -52,20 +132,55 @@ export function approvalView(
     if (group !== undefined && eligibleIn(approval, group, actor))
       counts.set(group, (counts.get(group) ?? 0) + 1);
   }
-  const quorum = view.quorum.map((q) => ({ ...q, approvals: counts.get(q.group) ?? 0 }));
+  const quorum = view.quorum.map((q) => ({
+    ...q,
+    eligible: [...q.eligible],
+    approvals: counts.get(q.group) ?? 0,
+  }));
   const excluded = view.excluded.some((p) => samePrincipal(p, viewer));
   const eligible = quorum.some((q) => eligibleIn(approval, q.group, viewer));
+  const decided = hasDecision(approval, viewer);
+  // The engine refuses a decision through a channel the policy doesn't accept, and one it doesn't
+  // offer (`invalid_decision`), before separation of duties.
+  const web = !rules?.channels || rules.channels.includes("web");
+  const offered = rules ? rules.decisions.filter((d) => WEB_DECISIONS.has(d)) : DEFAULT_DECISIONS;
+  // Sequential quorum: only the first group still short of its count is being asked.
+  const current =
+    rules?.order === "sequential" ? quorum.find((q) => q.approvals < q.required) : undefined;
+  const asked = !current || eligibleIn(approval, current.group, viewer);
   const rights: ApprovalView["viewer"] =
     status === "invalidated"
       ? { canDecide: false, refusal: "stale_binding" }
-      : status !== "open" || hasDecision(approval, viewer)
+      : status !== "open" || decided
         ? { canDecide: false, refusal: "already_decided" }
-        : excluded
-          ? { canDecide: false, refusal: "separation_of_duties" }
-          : eligible && viewer.kind === "user"
-            ? { canDecide: true }
-            : { canDecide: false, refusal: "not_eligible" };
-  return { ...view, status, quorum, viewer: rights };
+        : !web || offered.length === 0
+          ? { canDecide: false, refusal: "invalid_decision" }
+          : excluded
+            ? { canDecide: false, refusal: "separation_of_duties" }
+            : eligible && asked && viewer.kind === "user"
+              ? { canDecide: true }
+              : { canDecide: false, refusal: "not_eligible" };
+  // The requester may withdraw their own request: a `reject` with a reason, which separation of
+  // duties allows them (it can't satisfy anything). It goes through the same channel and offer
+  // checks as any decision.
+  if (
+    status === "open" &&
+    !decided &&
+    web &&
+    offered.includes("reject") &&
+    requester !== undefined &&
+    viewer.kind === "user" &&
+    sameAccount(viewer, requester)
+  )
+    rights.canWithdraw = true;
+  return {
+    ...view,
+    excluded: [...view.excluded],
+    status,
+    quorum,
+    viewer: rights,
+    ...(rules ? { rules: viewRules(rules) } : {}),
+  };
 }
 
 export function quorumProgress(approval: ApprovalState, view: ApprovalView): QuorumProgress {

@@ -36,6 +36,7 @@ import { formatEventId } from "@agentrail/contracts";
 import { tick } from "@agentrail/core";
 import type { CatalogFact } from "./core-source.ts";
 import { demoAgent } from "./demo-agent.ts";
+import { demoAgentRuns } from "./demo-agent-runs.ts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -1165,8 +1166,13 @@ export function demoData(now: number, owner: Principal): DemoData {
   const agent = demoAgent(now, owner, { coreCompatible: true });
   seed.push(...agent.seed);
   live.push(...agent.live);
+  const more = demoAgentRuns(now, owner, { coreCompatible: true });
+  seed.push(...more.seed);
   seed.sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
-  return { seed, live, blobs: agent.blobs };
+  const blobs: DemoData["blobs"] = {
+    get: async (hash) => more.blobs.get(hash) ?? (await agent.blobs.get(hash)),
+  };
+  return { seed, live, blobs };
 }
 
 /** Gives facts full envelopes (ids, HLCs) as one node would, for the in-memory source. */

@@ -39,10 +39,13 @@ import {
   approvalView,
   artifactView,
   budgetDetail,
+  escalateApproval,
+  type PolicyRules,
   quorumProgress,
   type RecordedLimits,
   readEstimate,
   readLimits,
+  rulesOf,
   samePrincipal,
 } from "./agent-views.ts";
 
@@ -95,6 +98,8 @@ interface CardState {
 interface RunState {
   summary: Mutable<RunSummary>;
   workItemId: string;
+  /** `run.created.configDigest`: the pinned configuration its approval policies come from. */
+  configDigest: string;
   /** Log position of run.created, for stable newest-first ordering. */
   position: number;
   cards: Map<string, CardState>;
@@ -124,10 +129,22 @@ interface RunState {
   events: number[];
 }
 
+/**
+ * The approval policies of pinned run configurations, by `configDigest`: the `approvals` map of a
+ * compiled workflow (packages/workflow `RunConfig`). Read when a view is built, so a configuration
+ * loaded after its events were folded still applies. `prime` loads one, when the book can.
+ */
+export interface PolicyBook {
+  get(configDigest: string): Readonly<Record<string, unknown>> | undefined;
+  prime?(configDigest: string): Promise<void>;
+}
+
 export interface ProjectionOptions {
   /** The local owner, who owns gate asks in solo mode. */
   owner: Principal;
   now?: () => number;
+  /** Where approval policies' rules come from. Without it, `ApprovalView.rules` is absent. */
+  policies?: PolicyBook | (() => PolicyBook | undefined);
 }
 
 /** Which run an event belongs to, if any. */
@@ -257,6 +274,23 @@ export function createProjection(options: ProjectionOptions) {
       run.summary.stages.push(item);
     }
     return item;
+  }
+
+  function book(): PolicyBook | undefined {
+    return typeof options.policies === "function" ? options.policies() : options.policies;
+  }
+
+  /** The pinned policy's rules for an approval of this run, when its configuration is known. */
+  function rulesFor(run: RunState, policy: string): PolicyRules | undefined {
+    const approvals = book()?.get(run.configDigest);
+    return approvals && Object.hasOwn(approvals, policy) ? rulesOf(approvals[policy]) : undefined;
+  }
+
+  function viewOf(run: RunState, approval: ApprovalState, viewer: Principal) {
+    return approvalView(approval, viewer, now(), {
+      rules: rulesFor(run, approval.view.policy),
+      requester: workItems.get(run.workItemId)?.requester,
+    });
   }
 
   function touch(run: RunState, at: string) {
@@ -426,6 +460,7 @@ export function createProjection(options: ProjectionOptions) {
         run.approvals.set(p.approvalId, {
           requestedAt: e.occurredAt,
           groups: new Map(),
+          escalated: [],
           view: {
             approvalId: p.approvalId,
             stage: p.stage,
@@ -434,7 +469,8 @@ export function createProjection(options: ProjectionOptions) {
             status: "open",
             decisions: [],
             excluded: p.excluded ?? [],
-            quorum: p.quorum.map((q) => ({ ...q, eligible: q.eligible ?? [], approvals: 0 })),
+            // Copied: escalation adds people, and the logged event must not change.
+            quorum: p.quorum.map((q) => ({ ...q, eligible: [...(q.eligible ?? [])], approvals: 0 })),
             ...(p.expiresAt ? { expiresAt: p.expiresAt } : {}),
           },
         });
@@ -490,6 +526,7 @@ export function createProjection(options: ProjectionOptions) {
           run.approvals.set(p.approvalId, {
             requestedAt: e.occurredAt,
             groups: new Map(),
+            escalated: [],
             view: {
               approvalId: p.approvalId,
               stage: p.stage,
@@ -522,6 +559,11 @@ export function createProjection(options: ProjectionOptions) {
           approval.view.status = e.type === "approval.expired" ? e.payload.outcome : "invalidated";
           if (item.attempts === attempt) item.state = "failed";
         }
+        break;
+      }
+      case "approval.escalated": {
+        const approval = run.approvals.get(e.payload.approvalId);
+        if (approval) escalateApproval(approval, e.payload.to);
         break;
       }
       case "approval.carried_over": {
@@ -771,6 +813,7 @@ export function createProjection(options: ProjectionOptions) {
           ...(budgets ? { budgets } : {}),
           transcripts: [],
           workItemId: p.workItemId,
+          configDigest: p.configDigest,
           position,
           cards: new Map(),
           cardOrder: [],
@@ -818,7 +861,7 @@ export function createProjection(options: ProjectionOptions) {
       [...run.approvals.values()].findLast((a) => a.view.status === "open") ??
       [...run.approvals.values()].at(-1);
     if (!run.verifyOnly && approval)
-      s.approvals = clone(quorumProgress(approval, approvalView(approval, options.owner, now())));
+      s.approvals = clone(quorumProgress(approval, viewOf(run, approval, options.owner)));
     return s;
   }
 
@@ -942,7 +985,8 @@ export function createProjection(options: ProjectionOptions) {
       if (s.status === "awaiting_approval") {
         for (const approval of run.approvals.values()) {
           if (approval.view.status !== "open") continue;
-          const view = approvalView(approval, viewer, now());
+          const view = viewOf(run, approval, viewer);
+          const rules = rulesFor(run, view.policy);
           const quorum = quorumProgress(approval, view);
           const assignees = quorum.eligible ?? [];
           const approving = view.bindsTo.map((b) => boundFor(run, b.hash));
@@ -951,11 +995,11 @@ export function createProjection(options: ProjectionOptions) {
           const decide = (
             id: "approve" | "request_changes" | "reject",
             label: string,
-          ): InboxAction => ({
-            id,
-            label,
-            ...(disabledReason ? { disabledReason } : {}),
-          });
+          ): InboxAction[] =>
+            // Only the decisions the pinned policy offers.
+            rules && !rules.decisions.includes(id)
+              ? []
+              : [{ id, label, ...(disabledReason ? { disabledReason } : {}) }];
           items.push({
             ...base,
             id: view.approvalId,
@@ -968,9 +1012,9 @@ export function createProjection(options: ProjectionOptions) {
             ...(view.expiresAt ? { deadline: { at: view.expiresAt, action: "expires" } } : {}),
             actions: [
               { ...open, label: plan ? "Review plan" : "Review change", primary: true },
-              decide("approve", "Approve"),
-              decide("request_changes", "Request changes"),
-              decide("reject", "Reject"),
+              ...decide("approve", "Approve"),
+              ...decide("request_changes", "Request changes"),
+              ...decide("reject", "Reject"),
             ],
             approval: {
               approvalId: view.approvalId,
@@ -980,11 +1024,19 @@ export function createProjection(options: ProjectionOptions) {
               viewerApproved: view.decisions.some(
                 (d) => samePrincipal(d.actor, viewer) && d.decision === "approve",
               ),
-              friction: {
-                viewArtifact: plan || s.riskTier !== "low",
-                reason: s.riskTier === "high",
-                channels: ["web"],
-              },
+              // The pinned policy's rules when its configuration is known; else a guess by risk.
+              friction: rules
+                ? {
+                    viewArtifact: rules.viewArtifact || plan,
+                    reason: rules.reason,
+                    // No list: any channel; these are the two this factory has.
+                    channels: rules.channels ?? ["web", "github_review"],
+                  }
+                : {
+                    viewArtifact: plan || s.riskTier !== "low",
+                    reason: s.riskTier === "high",
+                    channels: ["web"],
+                  },
               ...(s.autonomyMode ? { autonomyMode: s.autonomyMode } : {}),
             },
           });
@@ -1092,6 +1144,8 @@ export function createProjection(options: ProjectionOptions) {
     /** The id of the last event, if any. */
     head: (): EventId | undefined => log.at(-1)?.id,
     hasRun: (id: string) => runs.has(id),
+    /** Every run's pinned configuration digest, once each, in the order first seen. */
+    configDigests: () => [...new Set([...runs.values()].map((run) => run.configDigest))],
     /** Events strictly after `after` (a log position, -1 for the start), optionally one run's. */
     eventsAfter(after: number, limit: number, runId?: string): FactoryEvent[] {
       if (runId === undefined) return log.slice(after + 1, after + 1 + limit).map(clone);
@@ -1129,7 +1183,7 @@ export function createProjection(options: ProjectionOptions) {
         detail.artifacts = clone([...run.produced.values()]);
         detail.approvals = clone(
           [...run.approvals.values()]
-            .map((approval) => approvalView(approval, viewer, now()))
+            .map((approval) => viewOf(run, approval, viewer))
             .sort((a, b) => Number(a.status === "open") - Number(b.status === "open")),
         );
         const question = questionOf(run);

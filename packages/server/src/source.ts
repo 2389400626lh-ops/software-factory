@@ -16,7 +16,7 @@ import {
   type WorkItemsResponse,
 } from "@agentrail/contracts";
 import { entriesOf, initialLedgerState, inWindow, reduceLedger } from "@agentrail/ledger";
-import { createProjection, type Projection } from "./projection.ts";
+import { createProjection, type PolicyBook, type Projection } from "./projection.ts";
 
 export type EventsResult =
   | { ok: true; events: FactoryEvent[] }
@@ -59,6 +59,12 @@ export interface ReadModelSource {
    * subscriber and a notification can never be missed between a read and the next wait.
    */
   subscribe(onAppend: () => void): () => void;
+  /**
+   * Where approval policies come from (the pinned configurations' `approvals`), for
+   * `ApprovalView.rules` and the viewer's rights. Replaces any earlier book and loads the
+   * configurations of the runs already known. Optional: a source without it shows no rules.
+   */
+  usePolicies?(book: PolicyBook): Promise<void>;
 }
 
 export interface MemorySourceOptions {
@@ -68,15 +74,20 @@ export interface MemorySourceOptions {
   now?: () => number;
   /** Check every event against the v1beta1 catalog schema (default true). */
   validateEvents?: boolean;
+  /** Pinned configurations' approval policies (see `ReadModelSource.usePolicies`). */
+  policies?: PolicyBook;
 }
 
 export const LOCAL_OWNER: Principal = { kind: "user", id: "owner", displayName: "Local owner" };
 
 /** A read-model source over a projection, fed by `append`. Shared by both implementations. */
 export function projectionSource(options: MemorySourceOptions = {}) {
+  let book = options.policies;
+  const { policies: _policies, ...rest } = options;
   const projection: Projection = createProjection({
-    ...options,
+    ...rest,
     owner: options.owner ?? LOCAL_OWNER,
+    policies: () => book,
   });
   // The ledger folds the same events with @agentrail/ledger's reducer; entries are derived on
   // read and cached until the next event.
@@ -122,7 +133,18 @@ export function projectionSource(options: MemorySourceOptions = {}) {
     return added;
   }
 
+  /** Loads the pinned configurations named by `digests` into the current book, if it can. */
+  async function prime(digests: Iterable<string>) {
+    const current = book;
+    if (!current?.prime) return;
+    await Promise.all([...new Set(digests)].map((digest) => current.prime?.(digest)));
+  }
+
   const source: ReadModelSource = {
+    async usePolicies(next) {
+      book = next;
+      await prime(projection.configDigests());
+    },
     listRuns: async () => projection.listRuns(),
     getRun: async (id, viewer) => projection.getRun(id, viewer),
     inbox: async (viewer) => projection.inbox(viewer),
@@ -153,7 +175,7 @@ export function projectionSource(options: MemorySourceOptions = {}) {
       return () => listeners.delete(onAppend);
     },
   };
-  return { source, append, size: () => projection.size() };
+  return { source, append, prime, size: () => projection.size() };
 }
 
 /** An in-memory source built from a FactoryEvent sequence. `append` adds more, live. */

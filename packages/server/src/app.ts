@@ -28,6 +28,7 @@ import type { BlobStore, Coordinator, WorkItemRequest } from "../../workflow/src
 import { isRefusal, parseAction, parseWorkItem, SHA256 } from "./requests.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
 import { type SseOptions, sseHub } from "./sse.ts";
+import { blobPolicies } from "./policies.ts";
 import { notBuiltPage, serveStatic } from "./static.ts";
 
 export { parseAction } from "./requests.ts";
@@ -133,6 +134,8 @@ function error(
 
 export function createApp(options: AppOptions) {
   const { source } = options;
+  // Approval policies come from the pinned configurations the engine stored as blobs.
+  if (options.blobs) void source.usePolicies?.(blobPolicies(options.blobs)).catch(() => undefined);
   const hub = sseHub(source, options.sse);
   const app = new Hono();
 
