@@ -349,6 +349,40 @@ describe("triage", () => {
     expectCleanedUp();
   });
 
+  test("bounds the refusal message and preserves the proxy's omitted-update count", async () => {
+    const fake = await triageHarness();
+    const refused = {
+      ref: "r".repeat(1024),
+      oldSha: forge.baseSha,
+      newSha: forge.baseSha,
+      at: 1,
+      accepted: false,
+      reason: "ref_not_allowed",
+    };
+    const gitProxy = {
+      ...proxy,
+      async pushes() {
+        return {
+          ok: true as const,
+          value: [
+            ...Array.from({ length: 256 }, () => refused),
+            { ...refused, ref: "[omitted]", reason: "record_limit: 42 updates omitted" },
+          ],
+        };
+      },
+    };
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory, { gitProxy })).run(
+        triageRequest(),
+        hooks(),
+      ),
+      "failed",
+    );
+    expect(outcome.error.code).toBe("push_refused");
+    expect(outcome.error.message.length).toBeLessThan(1500);
+    expect(outcome.error.message).toContain("42 updates omitted");
+  });
+
   test("runs Codex the same way", async () => {
     const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
     const fake = await fakeHarness({

@@ -35,6 +35,7 @@ import type {
   AgentStageRequest,
   BlobStore,
   GitProxy,
+  GitPushRecord,
   GitSession,
   ProducedArtifact,
   Result,
@@ -1139,19 +1140,24 @@ class Attempt {
         true,
       );
     let count = 0;
-    const sample: string[] = [];
+    const sample: GitPushRecord[] = [];
+    let last: GitPushRecord | undefined;
     for (const record of records.value) {
       if (record.accepted) continue;
       count++;
-      if (sample.length < 4) {
-        const reason = record.reason ? ` (${record.reason.slice(0, 120)})` : "";
-        sample.push(`a push to ${record.ref.slice(0, 180)}${reason}`);
-      }
+      if (sample.length < 3) sample.push(record);
+      else last = record;
     }
     if (count) {
+      // factory-net's final record reports how many updates exceeded its evidence budget.
+      if (last) sample.push(last);
+      const details = sample.map((r) => {
+        const reason = r.reason ? ` (${r.reason.slice(0, 120)})` : "";
+        return `a push to ${r.ref.slice(0, 180)}${reason}`;
+      });
       const more =
         count > sample.length ? `, plus ${count - sample.length} more refusal records` : "";
-      return fail("push_refused", `the git proxy refused ${sample.join(", ")}${more}`, false);
+      return fail("push_refused", `the git proxy refused ${details.join(", ")}${more}`, false);
     }
     return ok(undefined);
   }
