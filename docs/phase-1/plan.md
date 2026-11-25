@@ -88,7 +88,7 @@ P1-12 and P1-13 meet at `VerifyPullRequest`: P1-13 codes against the type with a
 
 ### Milestone 1b (planned when 1a lands)
 
-`factory init`; the workflow interpreter running `dev.issue-to-pr` (agent stages through the harness drivers in sandboxes); intake from GitHub label or assignment, the web app's New work item, and cron; approvals in the web app and through GitHub review; effectors (open PR, comment, merge) through the git proxy in `factory-net` with branch-prefix enforcement; `simulate`, `replay`, `plan`, `explain`; resources (git-catalog resolver, tool allowlists, optional ARR bundles); budgets per run and OpenTelemetry spans; the rest of the UI. The live checks run before the first agent stage. The 1b exit adds the red-team issue and two weeks of dogfooding on this repo.
+`factory init`; the workflow interpreter running `dev.issue-to-pr` (agent stages through the harness drivers in sandboxes); intake from GitHub label or assignment, the web app's New work item, and cron; approvals in the web app and through GitHub review; effectors (open PR, comment, merge) through the git proxy in `factory-net` with branch-prefix enforcement; `simulate`, `replay`, `plan`, `explain`; resources (git-catalog resolver, tool allowlists, optional ARR bundles); budgets per run (with a cost estimate before a run) and OpenTelemetry spans; the rest of the UI, including plan review as its own screen, a readiness headline on the evidence card and a one-click revert (from the LightSprint comparison, architecture plan §8). The live checks run before the first agent stage. The 1b exit adds the red-team issue and two weeks of dogfooding on this repo.
 
 ## Rules for Phase 1 tasks
 

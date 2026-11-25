@@ -15,6 +15,7 @@
 **Revision 4** (2026-11-25, owner request) adds:
 
 - **A Mac app (§5.10, Milestone 1c).** A native macOS shell around the same web UI: menu-bar presence with the "Needs you" count, native notifications, a managed `factory up` that starts at login, Keychain for credentials, deep links, and a signed, notarized, auto-updating build. One UI codebase; the shell is chosen by a spike (ADR-0010). The §7.2 "avoid" row is about T3 Code's desktop code, not about having a desktop app.
+- **Ideas from LightSprint (§8).** Plan review before code, a plain readiness headline on the evidence card, one-click revert, a cost estimate before a run (Milestone 1b); preview environments per run and joining a running agent (Phase 2). Not adopted: an AI "merge readiness" score in place of gates.
 - **Factory as code, at Warp parity (§3.3, §8).** Besides what §3.3 already plans: agents defined as Markdown files (settings in front matter, instructions in the body), editor completion from the published schemas, a "Factory config" check on PRs that touch `.factory/`, and a skill that lets coding agents author and validate the configuration.
 
 **Revision 2** adds:
@@ -1599,6 +1600,20 @@ The baseline is the Warp Factories feature inventory compiled on 2026-11-21 ([wa
 | Non-code | Engineering-first; incident recipe is read-only; metrics PR-only | SRE and DevOps packs (P4), then PM and design | Domain-neutral core |
 | Pricing | Start $0, Scale $250/mo, plus $3.00–3.50 per agent-hour even with your own keys and compute | Business decision (§10). Proposed: no fee on customer-owned compute | — |
 
+**Compared with LightSprint** (reviewed 2026-11-25 from lightsprint.ai; a YC company from 2026, cloud-only). It is a shared workspace where PMs, designers and ops request changes in plain language from Slack, Linear or Jira; cloud agents (Claude Code, Codex, Cursor) build each change in a sandbox with a live preview; engineers approve the PR on GitHub. Its "merge readiness" is an AI score whose blocking behaviour the site doesn't state; it has no declarative configuration in the repo, no local or self-hosted mode, and no desktop app or CLI on the pages read. We adopt:
+
+| Idea | Where it lands |
+|---|---|
+| **Plan review before code:** a codebase-aware plan the team comments on and approves before implementation | Milestone 1b: the `plan` stage's artifact gets its own screen, with comments sent back to the agent and approval bound to the plan's hash |
+| **One clear readiness answer** | Milestone 1b: "Ready to merge" or "Blocked by `protected_paths`" at the top of the evidence card and the check run, derived from the gates. Not a score: gates stay the authority |
+| **Undo is one click** | Milestone 1b: a `revert` effector for a merged change, approved like any other effect, feeding the ledger's `reverted` outcome |
+| **Cost per change, shown up front** | Milestone 1b: the run's budget and an estimate next to the model choice; actual cost on the card |
+| **A live preview per task** (with a branched database when needed) | Phase 2: preview URLs from a run's sandbox (`exposedPorts`), a database branch as a runner option later |
+| **Join a running agent and steer it** | Phase 2: the Run detail's Sandbox tab (take control or release, §5.10) plus sending guidance into a live session |
+| **Non-engineers request work** | Milestone 1b: the web app's New work item form, written for people who don't read diffs; plan review is their main screen |
+
+Not adopted: an AI "merge readiness" score as the decision. A judge stays advisory until calibrated (§5.5).
+
 **Parity later:** scorers on a schedule, model routers, browser and computer-use verification, macOS and Windows runners, pre-warmed pools and snapshots, cloud identity federation (AWS/GCP), SCIM, analytics API.
 
 **Deliberately skip:**
@@ -1664,7 +1679,8 @@ The durations assume about three engineers through Phase 2 and four to five afte
 - Effectors: open PR, comment and merge with the bot identity, through the git proxy (branch-prefix enforcement).
 - Resources: the git-catalog resolver, ARR pinned bundles optional, and harness-level tool allowlists.
 - UI: Inbox, Runs, Run detail (Artifact diff, Gates, Approvals, Timeline, Trace), and a read-only Workflows view.
-- Budgets per run. OpenTelemetry spans.
+- Plan review as its own screen (comments to the agent, approval bound to the plan's hash); a readiness headline on the evidence card; a one-click `revert` effector for merged changes (§8, from LightSprint).
+- Budgets per run, with a cost estimate shown before the run starts. OpenTelemetry spans.
 
 **Exit:**
 
@@ -1704,6 +1720,7 @@ The durations assume about three engineers through Phase 2 and four to five afte
   - the content-addressed mirror
   - text-skill search within policy
 - **Team context service v1:** records, relations, context packs, intent briefing, path reservations.
+- **Preview environments:** a preview URL per run from its sandbox; joining a running agent session to steer it (§8, from LightSprint).
 - **Several agents on one task** (§5.8): `fanout` (independent, blackboard or partitioned), the `integrate` stage, and selection policies.
 - **Team policy floors** on the coordinator (§3.3).
 - **Artifact sync to peers** (§2.5): manifests travel with the event stream; bytes are fetched on first view.
