@@ -6,7 +6,8 @@ The harness driver contract (architecture plan §5.4, [ADR-0001](../../docs/deci
 - **`src/capabilities.ts`**: the capability matrix, adapted from T3 Code's provider capabilities.
 - **`src/events.ts`**: normalized events and their ordering rules.
 - **`src/permission.ts`**: the never-block permission policy.
-- **`src/process.ts`** defines `ProcessRunner`. Pass `sandboxProcessRunner(sandbox)` as the exec driver's runner to execute in an allocated sandbox. Give the driver a workspace-relative cwd and the complete child environment. `src/local-runner.ts` provides a direct subprocess runner for tests.
+- **`src/process.ts`** defines `ProcessRunner`. Pass `sandboxProcessRunner(sandbox)` as the exec driver's runner to execute in an allocated sandbox. Give the driver a workspace-relative cwd and the complete child environment, or pass `sandboxProcessRunner(sandbox, { root })` with the workspace root's absolute path and give the driver an absolute cwd under it (Claude Code keys its session state by the absolute cwd, so resume in a fresh box needs it). `src/local-runner.ts` provides a direct subprocess runner for tests.
+- **`src/isolation.ts`**: `isolatedLayout(harness, { runDir, cwd, mcpServers })`, the run-owned config layout from [ADR-0002](../../docs/decisions/0002-harness-isolation.md): config dir, throwaway `HOME`, skills dir, Claude Code's settings and strict MCP config, Codex's `config.toml`. The agent stage writes its files and passes its `isolation` in the `SessionSpec`.
 - **`src/turn.ts`**: the turn tracker every exec driver shares. It handles terminal, interrupt, crash, stall, malformed output and policy stops.
 - **`src/mappers/`**: Claude Code `stream-json` and Codex `exec --json` mappers.
 - **`src/protocols.ts`**, **`src/exec-driver.ts`**: the thin exec driver, with the argv and env it builds for each harness.
@@ -22,7 +23,7 @@ The harness driver contract (architecture plan §5.4, [ADR-0001](../../docs/deci
 - `replayTurn`: replay with no process
 - `checkEventInvariants`
 - `runOneTurn`
-- `FAKE_HARNESS_PATH`: the fake agent CLI, run with `process.execPath`. See the header of `src/testkit/fake-harness.ts` for its knobs.
+- `FAKE_HARNESS_PATH`: the fake agent CLI, run with `process.execPath`. See the header of `src/testkit/fake-harness.ts` for its knobs. For callers that build long prompts, `FAKE_HARNESS_PROMPT_MATCH=contains` picks the turn whose prompt is a marker inside the prompt sent, and a manifest turn's `run` script plays the agent's side effects (files it writes, git commands) before the recorded stdout.
 
 ## Fixtures
 

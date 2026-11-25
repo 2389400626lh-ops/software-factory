@@ -223,7 +223,8 @@ class Attempt {
   // ─── Lifecycle ──────────────────────────────────────────────────────────────────────────────
 
   stopWith(reason: StopReason): void {
-    if (this.reason) return;
+    // A cancel or a lost lease still wins over a deadline already reached.
+    if (this.reason && (this.reason !== "deadline" || reason === "deadline")) return;
     this.reason = reason;
     if (reason !== "deadline") this.halt.abort();
     void this.session?.interrupt();
@@ -342,6 +343,7 @@ class Attempt {
 
   async budgetExceeded(): Promise<AgentStageOutcome> {
     const saved = await this.saveWork();
+    if (this.halt.signal.aborted) return { kind: "canceled", usage: this.usage() };
     if (!saved.ok) return this.failedWithEvidence(saved.error);
     const resume = await this.resumeBundle();
     const transcript = await this.transcript();
@@ -1095,6 +1097,7 @@ class Attempt {
     const refused = await this.refusedPushes();
     if (!refused.ok) return this.failedWithEvidence(refused.error);
     const saved = await this.saveWork();
+    if (this.halt.signal.aborted) return { kind: "canceled", usage: this.usage() };
     if (!saved.ok) return this.failedWithEvidence(saved.error);
     const resume = await this.resumeBundle();
     if (!resume) {
@@ -1119,6 +1122,7 @@ class Attempt {
 
   async finish(collected: Collected): Promise<AgentStageOutcome> {
     const { request } = this;
+    if (this.reason) return this.stopped();
     const refused = await this.refusedPushes();
     if (!refused.ok) return this.failedWithEvidence(refused.error);
     if (collected.noOp !== undefined) {
@@ -1161,6 +1165,7 @@ class Attempt {
     const change = this.outputs.find((o) => o.kind === "change");
     if (change && request.pushRef) {
       const pushed = await this.pushChange(commitMessage(request, this.summary));
+      if (this.halt.signal.aborted) return { kind: "canceled", usage: this.usage() };
       if (!pushed.ok) return this.failedWithEvidence(pushed.error, true);
       if (!pushed.value) {
         return this.failedWithEvidence({
