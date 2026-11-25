@@ -4,7 +4,7 @@ name: Review factory configuration
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, edited]
-    paths: ['.factory/**']
+    paths: [".factory/**"]
 
 permissions:
   contents: read
