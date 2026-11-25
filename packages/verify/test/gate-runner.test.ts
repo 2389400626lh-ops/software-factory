@@ -240,7 +240,11 @@ const GATES: Record<string, GateSpec> = {
 
 type Fact = { key: string; type: string; payload: unknown };
 
-function harness(repo: FixtureRepo, gates: Record<string, GateSpec> = GATES) {
+function harness(
+  repo: FixtureRepo,
+  gates: Record<string, GateSpec> = GATES,
+  extra: Partial<Parameters<typeof createGatePassRunner>[0]> = {},
+) {
   const blobs = directoryBlobStore(join(dir, "blobs"));
   const recorded: Fact[] = [];
   const events: FactoryEvent[] = [];
@@ -260,6 +264,7 @@ function harness(repo: FixtureRepo, gates: Record<string, GateSpec> = GATES) {
     blobs,
     evaluators: buildEvaluators({ github }),
     verifier: { provider: verifier },
+    ...extra,
   });
   return { blobs, recorded, events, verifier, runner };
 }
@@ -384,6 +389,29 @@ describe("createGatePassRunner", () => {
       new AbortController().signal,
     );
     expect(second).toEqual({ ok: true, value: { outcome: "satisfied" } });
+  });
+
+  it("keeps the pass's outcome when publishing its check run fails or throws", async () => {
+    const f = await forge(repo);
+    const warnings: string[] = [];
+    const h = harness(
+      repo,
+      { ...GATES, diff_limits: { ...GATES.diff_limits, max_files: 40 } as GateSpec },
+      {
+        checks: {
+          publish: async () => {
+            throw new Error("GitHub is down");
+          },
+        },
+        onWarning: (m) => warnings.push(m),
+      },
+    );
+    const result = await h.runner.run(
+      request(f, ["protected_paths", "tests"]),
+      new AbortController().signal,
+    );
+    expect(result).toEqual({ ok: true, value: { outcome: "satisfied" } });
+    expect(warnings).toEqual([expect.stringContaining("GitHub is down")]);
   });
 
   it("answers an unknown gate, an unreadable change and a cancel with errors", async () => {

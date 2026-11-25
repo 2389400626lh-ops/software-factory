@@ -180,11 +180,12 @@ export function createGatePassRunner(deps: GatePassRunnerDeps): GatePassRunner {
       );
     const summary = result.summary;
     if (deps.checks) {
-      const published = await deps.checks.publish(
-        request.runId,
-        { workItem: request.workItem },
-        signal,
-      );
+      // The pass is recorded; publishing it is a courtesy that must not change its outcome.
+      const published = await deps.checks
+        .publish(request.runId, { workItem: request.workItem }, signal)
+        .catch((error: unknown) =>
+          fail("check_run_failed", error instanceof Error ? error.message : String(error)),
+        );
       if (!published.ok) warn(`check run for ${request.runId}: ${published.error.message}`);
     }
     const feedback = buildFeedback(summary);

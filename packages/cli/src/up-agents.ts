@@ -71,6 +71,7 @@ import {
   type VerifierSettings,
 } from "@agentrail/verify";
 import {
+  type AgentStageRequest,
   type BlobStore,
   type CompiledFactory,
   type CompiledWorkflow,
@@ -122,9 +123,7 @@ export interface AgentsRuntime {
   /** The Docker egress gateway's sandboxes (P1-30). */
   gateway?: AgentSandboxes;
   localProvider?: SandboxProvider;
-  harnesses?: (
-    request: Parameters<NonNullable<Parameters<typeof laneExecutor>[0]["harnesses"]>>[0],
-  ) => Readonly<Record<string, HarnessFactory>>;
+  harnesses?: (request: AgentStageRequest) => Readonly<Record<string, HarnessFactory>>;
   skills?: SkillFetcher;
   /** Where gates and the change source fetch a repository. Default `https://<host>/<slug>.git`. */
   cloneUrl?: (repo: string) => string;
@@ -273,10 +272,10 @@ export async function prepareAgents(input: {
   const factoryDir = join(input.root, ".factory");
   const docs = readFactoryDir(factoryDir);
   if (!docs.ok)
-    fail(
-      `cannot read ${factoryDir}: ${docs.ok ? "" : docs.error.map((e) => `${e.file}: ${e.message}`).join("; ")}`,
+    return fail(
+      `cannot read ${factoryDir}: ${docs.error.map((e) => `${e.file}: ${e.message}`).join("; ")}`,
     );
-  const documents = (docs as { value: FactoryDocument[] }).value;
+  const documents: FactoryDocument[] = docs.value;
   const compiled = await compileFactory(documents, {
     loadAgent: agentLoader(factoryDir),
     effectors: EFFECTOR_SHAPES.map((e) => e.name),
@@ -413,12 +412,18 @@ export async function prepareAgents(input: {
       // The 1a check run attaches to the PR once it exists.
       if (shape.name === "github.open_pull_request" && result.ok) {
         const r = result.result as { number?: unknown; url?: unknown };
+        // The PR is open whatever happens to the check run: never let it fail the effect.
         if (typeof r.number === "number" && typeof r.url === "string") {
-          const published = await checks.publish(
-            request.runId,
-            { pull: { number: r.number, url: r.url }, workItem: request.workItem },
-            AbortSignal.timeout(120_000),
-          );
+          const published = await checks
+            .publish(
+              request.runId,
+              { pull: { number: r.number, url: r.url }, workItem: request.workItem },
+              AbortSignal.timeout(120_000),
+            )
+            .catch((error: unknown) => ({
+              ok: false as const,
+              error: { message: error instanceof Error ? error.message : String(error) },
+            }));
           if (!published.ok) warn(`check run for ${request.runId}: ${published.error.message}`);
         }
       }
@@ -538,47 +543,60 @@ export async function prepareAgents(input: {
   // 9. Intake: issues and schedules into the coordinator; rejections as a comment.
   const intakeStop = new AbortController();
   const comment = effectors.find((e) => e.name === "github.comment") as Effector;
-  const intake = createWorkIntake({
-    ...connection,
-    cursorPath: join(input.stateDir, `work-intake-${encodeURIComponent(host)}.json`),
-    now,
-    onError: warn,
-    coordinator,
-    sources: intakeSources,
-    ...(factoryDoc?.spec?.intake?.admission ? { admission: factoryDoc.spec.intake.admission } : {}),
-    repos,
-    botLogin: bot.login,
-    cel: intakeCel,
-    async notifyRejected(notice: RejectionNotice) {
-      const result = await comment.apply(
-        {
-          runId: "intake",
-          stage: { id: "intake", attempt: 1 },
-          idempotencyKey: `intake:${notice.deliveryId}`
-            .replace(/[\s<>]/g, "_")
-            .replace(/-{2,}/g, "-"),
-          effect: "github.comment",
-          workItem: {
-            id: "w_intake",
-            title: `Issue #${notice.number}`,
-            source: { type: "github.issue", externalId: `#${notice.number}`, url: notice.url },
-            requester: { kind: "user", id: notice.requester ?? "unknown" },
-            domain: "software",
-            repo: notice.repo,
-            createdAt: new Date(now()).toISOString(),
+  const stopProxies = async () => {
+    await modelProxy.close();
+    if (supervised?.ok) await supervised.value.close();
+  };
+  let intake: ReturnType<typeof createWorkIntake>;
+  try {
+    intake = createWorkIntake({
+      ...connection,
+      cursorPath: join(input.stateDir, `work-intake-${encodeURIComponent(host)}.json`),
+      now,
+      onError: warn,
+      coordinator,
+      sources: intakeSources,
+      ...(factoryDoc?.spec?.intake?.admission
+        ? { admission: factoryDoc.spec.intake.admission }
+        : {}),
+      repos,
+      botLogin: bot.login,
+      cel: intakeCel,
+      async notifyRejected(notice: RejectionNotice) {
+        const result = await comment.apply(
+          {
+            runId: "intake",
+            stage: { id: "intake", attempt: 1 },
+            idempotencyKey: `intake:${notice.deliveryId}`
+              .replace(/[\s<>]/g, "_")
+              .replace(/-{2,}/g, "-"),
+            effect: "github.comment",
+            workItem: {
+              id: "w_intake",
+              title: `Issue #${notice.number}`,
+              source: { type: "github.issue", externalId: `#${notice.number}`, url: notice.url },
+              requester: { kind: "user", id: notice.requester ?? "unknown" },
+              domain: "software",
+              repo: notice.repo,
+              createdAt: new Date(now()).toISOString(),
+            },
+            params: {
+              number: notice.number,
+              body:
+                REJECTION[notice.reason] ??
+                `The factory didn't start work on this issue (${notice.reason}).`,
+            },
           },
-          params: {
-            number: notice.number,
-            body:
-              REJECTION[notice.reason] ??
-              `The factory didn't start work on this issue (${notice.reason}).`,
-          },
-        },
-        intakeStop.signal,
-      );
-      if (!result.ok) throw new Error(result.error.message);
-    },
-  });
+          intakeStop.signal,
+        );
+        if (!result.ok) throw new Error(result.error.message);
+      },
+    });
+  } catch (error) {
+    // An intake source the poller can't use: stop what already started, then report it.
+    await stopProxies();
+    return fail(`intake: ${error instanceof Error ? error.message : String(error)}`);
+  }
 
   // 10. GitHub reviews into approvals.
   const reviews = createReviewBridge({
@@ -662,9 +680,8 @@ export async function prepareAgents(input: {
         await intake.close().catch(() => undefined);
         await schedulerRun;
         await watchRuns().catch(() => undefined);
-        await modelProxy.close();
         await sandboxes.close?.();
-        if (supervised?.ok) await supervised.value.close();
+        await stopProxies();
         await telemetry.close();
       })();
       return closing;
