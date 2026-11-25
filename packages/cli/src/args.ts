@@ -1,17 +1,38 @@
+import {
+  EXPLAIN_USAGE,
+  EXPLAIN_USAGE_LINE,
+  type ExplainArgs,
+  parseExplainArgs,
+} from "./explain-args.ts";
 import { GATE_USAGE, GATE_USAGE_LINE, type GateRunArgs, parseGateArgs } from "./gate-args.ts";
 import { APP_USAGE } from "./github-app.ts";
+import {
+  INIT_USAGE,
+  INIT_USAGE_LINE,
+  type InitArgs,
+  parseInitArgs,
+  parseSchemasArgs,
+  SCHEMAS_USAGE,
+  SCHEMAS_USAGE_LINE,
+  type SchemasArgs,
+} from "./init-args.ts";
 import {
   LEDGER_USAGE,
   LEDGER_USAGE_LINE,
   type LedgerImportArgs,
   parseLedgerArgs,
 } from "./ledger-args.ts";
+import { PLAN_USAGE, PLAN_USAGE_LINE, type PlanArgs, parsePlanArgs } from "./plan-args.ts";
 import { isRecordKind, KINDS, type Kind, RECORD_KINDS } from "./seams.ts";
 import { parseUpArgs, UP_USAGE, UP_USAGE_LINE, type UpArgs } from "./up-args.ts";
 
 export type Parsed =
   | { command: "github-app"; argv: string[] }
   | { command: "validate"; dir: string | undefined; json: boolean; kind: Kind | undefined }
+  | { command: "init"; args: InitArgs }
+  | { command: "schemas"; args: SchemasArgs }
+  | { command: "plan"; args: PlanArgs }
+  | { command: "explain"; args: ExplainArgs }
   | { command: "up"; args: UpArgs }
   | { command: "gate"; args: GateRunArgs }
   | { command: "ledger"; args: LedgerImportArgs }
@@ -51,6 +72,34 @@ export function parseArgs(argv: readonly string[]): Parsed {
       ? { command: "ledger", args: ledger.args }
       : { command: "error", message: ledger.message };
   }
+  if (command === "init") {
+    const init = parseInitArgs(args);
+    if (init === "help") return { command: "help" };
+    return init.ok
+      ? { command: "init", args: init.args }
+      : { command: "error", message: init.message };
+  }
+  if (command === "schemas") {
+    const schemas = parseSchemasArgs(args);
+    if (schemas === "help") return { command: "help" };
+    return schemas.ok
+      ? { command: "schemas", args: schemas.args }
+      : { command: "error", message: schemas.message };
+  }
+  if (command === "plan") {
+    const plan = parsePlanArgs(args);
+    if (plan === "help") return { command: "help" };
+    return plan.ok
+      ? { command: "plan", args: plan.args }
+      : { command: "error", message: plan.message };
+  }
+  if (command === "explain") {
+    const explain = parseExplainArgs(args);
+    if (explain === "help") return { command: "help" };
+    return explain.ok
+      ? { command: "explain", args: explain.args }
+      : { command: "error", message: explain.message };
+  }
   if (command !== "validate") {
     return { command: "error", message: `unknown command: ${command}` };
   }
@@ -82,6 +131,10 @@ export const USAGE = `factory: the software factory CLI
 Usage:
   factory validate [dir] [--json]
   factory validate <file.yaml> [--kind <Kind>] [--json]
+  ${INIT_USAGE_LINE}
+  ${PLAN_USAGE_LINE}
+  ${EXPLAIN_USAGE_LINE}
+  ${SCHEMAS_USAGE_LINE}
   ${UP_USAGE_LINE}
   ${APP_USAGE}
   ${GATE_USAGE_LINE}
@@ -94,7 +147,9 @@ validate  Check .factory/ offline: schemas, references, extends chains and CEL e
           \`kind:\` field; runtime records (Event, InboxItem, ...) have none, so they need --kind.
 
 Options:
-  --json         Print the report as JSON.
+  --json         Print the report as JSON: { ok, root, files, problems[], summary, seams }. Every
+                 problem has severity, code, message, hint (what to change), file, line, column,
+                 pointer and keyword, in that order, null where one doesn't apply.
   --kind <Kind>  The schema for a single file: ${ALL_KINDS.join(", ")}.
   -h, --help     Show this help.
   -v, --version  Show the version.
@@ -102,6 +157,10 @@ Options:
 validate exit code: 0 when there are no errors (warnings never fail the run), 1 when there are
 errors, 2 when the command line is wrong.
 
+${INIT_USAGE}
+${PLAN_USAGE}
+${EXPLAIN_USAGE}
+${SCHEMAS_USAGE}
 ${UP_USAGE}
 ${GATE_USAGE}
 ${LEDGER_USAGE}`;

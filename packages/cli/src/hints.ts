@@ -130,7 +130,8 @@ export function hintFor(p: Problem): string | undefined {
 export function nameHint(what: string, value: string, known: Iterable<string>): string {
   const names = [...known].sort();
   if (names.length === 0) return `No ${what} is defined yet; define ${quote(value)} first.`;
-  return `Use one of the ${what}s that exist: ${names
+  const many = what.endsWith("y") ? `${what.slice(0, -1)}ies` : `${what}s`;
+  return `Use one of the ${many} that exist: ${names
     .slice(0, 12)
     .map(quote)
     .join(", ")}${names.length > 12 ? ", …" : ""}; or define ${quote(value)}.`;

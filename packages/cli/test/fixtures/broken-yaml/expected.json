@@ -12,33 +12,45 @@
       "severity": "error",
       "code": "yaml-syntax",
       "message": "Flow sequence in block collection must be sufficiently indented and end with a ]",
+      "hint": "Fix the YAML at this position (indentation, quotes, brackets). Nothing else in the file is checked until it parses.",
       "file": ".factory/factory.yaml",
       "line": 6,
-      "column": 1
+      "column": 1,
+      "pointer": null,
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "duplicate-key",
       "message": "Map keys must be unique",
+      "hint": "Keep one of the two keys and delete the other.",
       "file": ".factory/gates/dup-key.yaml",
       "line": 7,
-      "column": 3
+      "column": 3,
+      "pointer": null,
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "yaml-syntax",
       "message": "a file must hold exactly one YAML document (remove the `---` separator)",
+      "hint": "Fix the YAML at this position (indentation, quotes, brackets). Nothing else in the file is checked until it parses.",
       "file": ".factory/gates/multi.yaml",
       "line": 5,
-      "column": 1
+      "column": 1,
+      "pointer": null,
+      "keyword": null
     },
     {
       "severity": "error",
       "code": "yaml-syntax",
       "message": "Tabs are not allowed as indentation",
+      "hint": "Fix the YAML at this position (indentation, quotes, brackets). Nothing else in the file is checked until it parses.",
       "file": ".factory/gates/tab.yaml",
       "line": 4,
-      "column": 1
+      "column": 1,
+      "pointer": null,
+      "keyword": null
     }
   ],
   "summary": {

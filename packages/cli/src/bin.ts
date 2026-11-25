@@ -4,10 +4,12 @@ import { serveBun } from "@agentrail/server/serve-bun";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
 import { parseArgs } from "./args.ts";
+import { explain } from "./explain.ts";
 import { gateRun } from "./gate.ts";
 import { githubApp } from "./github-app.ts";
 import { ledgerImport } from "./ledger.ts";
 import { run } from "./main.ts";
+import { plan } from "./plan.ts";
 import { checkoutWebDir, up } from "./up.ts";
 
 const argv = process.argv.slice(2);
@@ -38,6 +40,25 @@ if (parsed.command === "gate" || parsed.command === "ledger") {
       signal: abort.signal,
     });
   } else process.exitCode = await ledgerImport(parsed.args, io);
+} else if (parsed.command === "plan") {
+  const abort = new AbortController();
+  process.once("SIGINT", () => abort.abort());
+  process.once("SIGTERM", () => abort.abort());
+  process.exitCode = await plan(parsed.args, {
+    cwd: process.cwd(),
+    out: (text) => process.stdout.write(text),
+    err: (text) => process.stderr.write(text),
+    env: process.env,
+    signal: abort.signal,
+  });
+} else if (parsed.command === "explain") {
+  process.exitCode = await explain(parsed.args, {
+    // Only a run id needs the store, so the driver loads when it is asked for.
+    openStore: async (path: string) => openSqlite(await sqlite(), path),
+    cwd: process.cwd(),
+    out: (text) => process.stdout.write(text),
+    err: (text) => process.stderr.write(text),
+  });
 } else if (parsed.command === "up") {
   // The entry point picks the runtime's socket server too. Both socket modules load on either
   // runtime; only the chosen one runs.
