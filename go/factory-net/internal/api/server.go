@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agentrail-co/software-factory/go/factory-net/internal/gitproxy"
+
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnstate"
 )
@@ -35,6 +37,7 @@ var ErrPeerNotFound = errors.New("no tailnet node has that address")
 
 // Config configures a Server.
 type Config struct {
+	GitProxy   *gitproxy.Proxy
 	Tailnet    Tailnet
 	ControlURL string
 	Build      BuildInfo
@@ -46,6 +49,7 @@ type Config struct {
 
 // Server serves the local API.
 type Server struct {
+	gitProxy    *gitproxy.Proxy
 	tn          Tailnet
 	controlURL  string
 	build       BuildInfo
@@ -60,6 +64,7 @@ type Server struct {
 // New returns a Server. Call Handler for its routes and Close on shutdown.
 func New(c Config) *Server {
 	s := &Server{
+		gitProxy:    c.GitProxy,
 		tn:          c.Tailnet,
 		controlURL:  c.ControlURL,
 		build:       c.Build,
@@ -80,6 +85,9 @@ func New(c Config) *Server {
 // Handler returns the API routes.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	if s.gitProxy != nil {
+		mux.Handle("/git/", GitHandler(s.gitProxy))
+	}
 	mux.HandleFunc("GET /status", s.handleStatus)
 	mux.HandleFunc("GET /whois", s.handleWhoIs)
 	mux.HandleFunc("GET /expose", s.handleListExposed)

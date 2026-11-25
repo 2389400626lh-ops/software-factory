@@ -1,6 +1,6 @@
 # factory-net
 
-The software factory's one Go binary on the network path. Phase 0 ships the **tailnet sidecar**: an embedded Tailscale node ([`tsnet`](https://pkg.go.dev/tailscale.com/tsnet)) that joins a tailnet, either Tailscale's hosted control plane or a self-hosted [Headscale](https://github.com/juanfont/headscale), and gives the TypeScript side a small HTTP API on a Unix socket. It needs no OS-level VPN and no admin rights. The egress proxy and git proxy come later. See [ADR-0005](../../docs/decisions/0005-networking.md).
+The software factory's one Go binary on the network path. Phase 0 ships the **tailnet sidecar**: an embedded Tailscale node ([`tsnet`](https://pkg.go.dev/tailscale.com/tsnet)) that joins a tailnet, either Tailscale's hosted control plane or a self-hosted [Headscale](https://github.com/juanfont/headscale), and gives the TypeScript side a small HTTP API on a Unix socket. It needs no OS-level VPN and no admin rights. The binary also serves the scoped Git proxy described below. See [ADR-0005](../../docs/decisions/0005-networking.md).
 
 A VPN is never required by the product. This is the opt-in path from architecture plan §5.9, layer 3.
 
@@ -66,10 +66,32 @@ Responses relayed through `/proxy` have `Factory-Net-*` headers removed, so only
 
 `tls: "none"` (the default) serves plain HTTP inside the tailnet. WireGuard already encrypts every packet and authenticates both ends with node keys, and WhoIs identity is bound to those keys. `tls: "tailnet-cert"` uses `tsnet.ListenTLS`, with a certificate the control plane issues. That needs Tailscale's hosted control plane with MagicDNS and HTTPS enabled; Headscale issues no certificates. ADR-0005 explains the choice.
 
+## Git proxy
+
+`factory-net node` serves the Git control routes on its existing socket, including before tailnet login. To run Git on its own, use `factory-net git-proxy --socket /path/in/private-dir/git.sock`. Both modes accept `--git-port` (default 0, assigned by the OS), `--git-max-pack-bytes` (default 33554432) and `--git-docker-gateway`.
+
+| Unix socket request | Result |
+|---|---|
+| `POST /git/sessions` | Send `runId`, `stage`, `repo`, `upstream`, `pushRefs`, `reach`, `expiresAt` and `credential: {token, expiresAt}`. Returns `{id, remoteUrl, expiresAt}`. Times are epoch milliseconds. |
+| `PUT /git/sessions/{id}/credential` | Replace the credential with `{token, expiresAt}`. |
+| `GET /git/sessions/{id}/pushes` | The session's ref updates and outcomes in completion order. |
+| `DELETE /git/sessions/{id}` | Cancel in-flight upstream requests, revoke the grant and release its audit records. Repeating the request succeeds. |
+
+Pass `createGitProxyClient({socketPath})` to the workflow. The client obtains and refreshes credentials outside the sandbox. Read the push records before closing. An expired session's records are available for one hour or until deletion. Sessions and records live in memory. Restarting the proxy revokes all grants. Reopening the same live attempt with the same scope and expiry returns its existing remote.
+
+The owner-only socket supplies the trusted upstream origin and repository. The proxy requires HTTPS except for a numeric loopback test origin. The upstream path must match the repository slug. Only the sandbox receives the capability URL. Treat the entire URL as a secret, including in Git diagnostics and command transcripts.
+
+- **Loopback and SSH.** Git listens on `127.0.0.1`. For a remote sandbox, reverse-forward its loopback port to the returned host loopback port. Forwarding the same port lets the sandbox use the returned URL verbatim.
+- **Docker Desktop on macOS.** Docker sessions use `host.docker.internal` and the host loopback listener.
+- **Native Docker on Linux.** On the first Docker session the proxy opens a second listener on the private IPv4 address of `docker0`. For a custom bridge, pass that bridge's host gateway address with `--git-docker-gateway`. The returned URL uses that address and the actual listening port. Only Docker sessions work on the bridge listener. Configure the host firewall to permit the sandbox network to reach that port. Both listeners bind a specific address.
+
+Fetches support Git protocol v2. Before forwarding a push, the proxy parses the command list, checks every ref and buffers the bounded pack. Four packs can be buffered concurrently. Pushing requires report-status support. The proxy declines push options, signed push commands and other unknown command forms. It builds a Git status report from confirmed upstream per-ref outcomes, and suppresses forge diagnostics and headers. An `upstream_error` records an unconfirmed outcome, including a connection lost after forwarding. Reconcile the upstream ref before retrying an ambiguous push.
+
 ## Layout
 
 ```
 cmd/factory-net/     CLI: flags, startup, shutdown
 internal/api/        the socket API: handlers, expose (reverse proxy in), proxy (out), wire types
+internal/gitproxy/   scoped Git sessions, pkt-line validation and smart HTTP traffic
 internal/node/       tsnet wiring and the owner-only Unix socket
 ```
