@@ -10,7 +10,7 @@ The goal, scope and exit criteria are in [architecture-plan §9](../architecture
 - **GitHub App setup moves into 1a.** The plan puts the manifest flow in `factory init` (1b), but GitHub only lets an App create check runs, and the evidence card is a check run. So 1a builds the manifest flow as a library (P1-11), and `factory init` reuses it in 1b.
 - **No microVM provider in Phase 1.** The owner decided cloud and microVM adapters come later from contributors. Phase 1 ships Docker and SSH; the adapter kit from P0-17 stays the way in.
 - **Live runs need the owner.** Tasks use fakes and recorded fixtures only (AGENTS.md rule 6). The live checks (ADR-0001 L1–L6, ADR-0002 C1–C4) and the first real PR verification are lead steps that need the owner's go-ahead and credentials.
-- **No desktop app.** The architecture plan has none (it avoids T3's Electron shell, §7.2). The UI is the web app that `factory up` serves on localhost. A desktop shell would be a new decision for the owner.
+- ~~**No desktop app.**~~ **Mac app (owner request, 2026-11-25):** a native macOS shell around the same web UI, Milestone 1c (architecture plan Revision 4). The shell is chosen by a spike (ADR-0010).
 
 ## Milestones and when you can test
 
@@ -19,6 +19,7 @@ The goal, scope and exit criteria are in [architecture-plan §9](../architecture
 | **Now** | The web prototype on fixture data (`bun run --cwd apps/web dev`): every screen, all fake | Everything behind the screens |
 | **1a, Wave 1 done** | `factory up` starts a local server and serves the web app from it; runs, run detail, gates and live updates come over the real API from a seeded event log | Real PRs; Insights; approvals |
 | **1a done ("Verify")** | Label a PR (from any agent or a person) on a test repo. Gates run in a Docker verifier, the evidence card appears as a GitHub check, and the web app shows the run, its Gates and Timeline tabs, and Insights v0. The same gates run as a GitHub Action (`factory gate run --pr N`) | Inbox decisions, Approvals, Decision, Sandbox and Trace tabs, New work item, Workflows, agent runs |
+| **1c: Mac app prototype** | The web app in a native macOS window, a menu-bar icon with the "Needs you" count, a native notification when something needs you, `factory up` started and supervised by the app | Signing, notarization and auto-update (they need the owner's Apple Developer account) |
 | **1b checkpoint ("first loop")** | Label an issue. Claude Code works on it in a Docker sandbox, gates run, you approve in the web app, and the bot opens the PR | Codex, SSH sandboxes, GitHub-review approvals, merge, budgets |
 | **1b done = release 0.1** | The whole `dev.issue-to-pr` workflow, end to end: intake, both harnesses, Docker and SSH, approvals in the web app or through GitHub review, merge through the git proxy, budgets, Insights. The red-team issue fails safely | Phase 2 items (team, Slack, broker in front of MCP) |
 
@@ -87,7 +88,7 @@ P1-12 and P1-13 meet at `VerifyPullRequest`: P1-13 codes against the type with a
 
 ### Milestone 1b (planned when 1a lands)
 
-`factory init`; the workflow interpreter running `dev.issue-to-pr` (agent stages through the harness drivers in sandboxes); intake from GitHub label or assignment, the web app's New work item, and cron; approvals in the web app and through GitHub review; effectors (open PR, comment, merge) through the git proxy in `factory-net` with branch-prefix enforcement; `simulate`, `replay`, `plan`, `explain`; resources (git-catalog resolver, tool allowlists, optional ARR bundles); budgets per run and OpenTelemetry spans; the rest of the UI. The live checks run before the first agent stage. The 1b exit adds the red-team issue and two weeks of dogfooding on this repo.
+`factory init`; the workflow interpreter running `dev.issue-to-pr` (agent stages through the harness drivers in sandboxes); intake from GitHub label or assignment, the web app's New work item, and cron; approvals in the web app and through GitHub review; effectors (open PR, comment, merge) through the git proxy in `factory-net` with branch-prefix enforcement; `simulate`, `replay`, `plan`, `explain`; resources (git-catalog resolver, tool allowlists, optional ARR bundles); budgets per run (with a cost estimate before a run) and OpenTelemetry spans; the rest of the UI, including plan review as its own screen, a readiness headline on the evidence card and a one-click revert (from the LightSprint comparison, architecture plan §8). The live checks run before the first agent stage. The 1b exit adds the red-team issue and two weeks of dogfooding on this repo.
 
 ## Rules for Phase 1 tasks
 
@@ -152,4 +153,15 @@ Wave 1 branches merge into `phase-1/wave-1`, which lands on `main` through a pul
   - The poller retries a head that was verified but whose check run wasn't published (`expectCheckRuns`, on in `factory up --verify`), within the per-head retry limit, so a forge outage during publication heals.
   - `RunnerSpec.resources.pids` in the runner schema (the verifier now caps boxes at 512 processes); a CI job for `go/cel-wasm`'s Go tests (F4's cost estimator); ADR-0008 note; the CLI README's credential order; a broker queue test that lost a release under load.
 - **Known limitations and follow-ups:** an older head's check run stays `in_progress` if the head moved on during an interrupted publication (GitHub shows the current head's checks, so the PR isn't held up); the pass-reuse key rides in the pass id because `gate.pass_started` takes no extra fields (an `inputsDigest` field would be cleaner); the evidence-row fold exists in both `packages/verify` (`card.ts`) and `packages/server` (`projection.ts`), held equal by a test; two processes writing one store aren't serialized; the real timeline API's pagination and permission, `external_id` lookup, and authenticated HTTPS fetch need the live check.
+
+### Wave 4: Mac app and factory as code (started 2026-11-25, owner request)
+
+Runs while the Milestone 1a live check waits for the owner's GitHub App. Architecture plan Revision 4.
+
+| ID | Task | Lane | Model | Deliverable |
+|---|---|---|---|---|
+| P1-16 | Mac app shell spike and prototype | `apps/mac` (new), `docs/decisions/0010-mac-app.md` | Opus 5.5 | ADR-0010 choosing the shell (Electrobun vs Electron; Tauri excluded, Swift as the fallback), measured on bundle size, start time, menu bar, notifications, login item, embedding the engine, signing and notarization, auto-update and maturity. A working prototype: the web UI in a window, a menu-bar icon with the "Needs you" count, a native notification from the event stream, `factory up` started and supervised by the app, a deep link to a run |
+| P1-17 | Factory as code: init, plan, explain, editor support, config check, authoring skill | `packages/cli` (new commands), `action/` (the config check), `.factory/` (this repo's own), `skills/` (new) | Fable 5.2 | `factory init` (detects the stack, writes `.factory/`, `--verify-only`); `factory plan` (effective-config diff, layer by layer); `factory explain <run>`; editor completion from local schemas; a "Factory config" check for PRs touching `.factory/`; a skill for coding agents; this repo's `.factory/` (verify-only) for dogfooding |
+
+**Agents as Markdown** (`.factory/agents/<name>.md`) are designed with the 1b workflow interpreter, since agent stages execute there.
 

@@ -1,6 +1,6 @@
 # Software factory: architecture and build plan
 
-**Status:** proposal for review · **Date:** 2026-11-21 · **Revision 3:** 2026-11-24, after Phase 0
+**Status:** proposal for review · **Date:** 2026-11-21 · **Revision 3:** 2026-11-24, after Phase 0 · **Revision 4:** 2026-11-25
 
 **Revision 3** records what Phase 0 decided and corrected. The decisions live in [`docs/decisions/`](decisions/) and the summary in the [Phase 0 report](phase-0/report.md). Where an older sketch below disagrees, these win:
 
@@ -11,6 +11,12 @@
 - **Stack (§5.11):** see the updated Runtime and Policy rows.
 - **CEL is strict, so the YAML sketches follow it:** no mixing of int and double (`1.0 + params.min_effect`, `/ 2.0`); `loop` is a reserved word, so a loop stage is read by its stage id (`search.best`); strings compare alphabetically, so name the levels (`confidence in ['medium', 'high']`). Artifacts that expressions read declare a `schema`, and the work item's risk field is `work.riskTier`.
 
+
+**Revision 4** (2026-11-25, owner request) adds:
+
+- **A Mac app (§5.10, Milestone 1c).** A native macOS shell around the same web UI: menu-bar presence with the "Needs you" count, native notifications, a managed `factory up` that starts at login, Keychain for credentials, deep links, and a signed, notarized, auto-updating build. One UI codebase; the shell is chosen by a spike (ADR-0010). The §7.2 "avoid" row is about T3 Code's desktop code, not about having a desktop app.
+- **Ideas from LightSprint (§8).** Plan review before code, a plain readiness headline on the evidence card, one-click revert, a cost estimate before a run (Milestone 1b); preview environments per run and joining a running agent (Phase 2). Not adopted: an AI "merge readiness" score in place of gates.
+- **Factory as code, at Warp parity (§3.3, §8).** Besides what §3.3 already plans: agents defined as Markdown files (settings in front matter, instructions in the body), editor completion from the published schemas, a "Factory config" check on PRs that touch `.factory/`, and a skill that lets coding agents author and validate the configuration.
 
 **Revision 2** adds:
 
@@ -426,6 +432,14 @@ spec:
 5. Merge. The change applies atomically. Runs already in flight keep the version they started with.
 
 `factory explain <run>` shows which layer set each effective value for that run.
+
+**Factory as code, compared with Warp** (Revision 4). Warp Factories define a factory as a file tree rooted at `factory.yaml`, with agents and automations as Markdown files (front matter plus a prompt body), atomic apply with a last-valid fallback, a config check on PRs, published schemas for editor completion, and a skill so a coding agent can edit the definition ([warp_parity_baseline.md](../research_notes/Software%20factory%20architecture%20plan/warp_parity_baseline.md)). We match each, offline:
+
+- **Agents as Markdown:** `.factory/agents/<name>.md`, with the harness, model, profile and permissions in front matter and the instructions in the body. Agent stages refer to one by name. Validated like every other document (Milestone 1b, with the workflow interpreter).
+- **Editor completion:** `factory init` writes the JSON Schemas into the repo and the editor mapping, so completion and validation work in VS Code and JetBrains with no network.
+- **A "Factory config" check** on every PR that touches `.factory/`: `factory validate` plus `factory plan`'s diff of the effective configuration, posted as a check run.
+- **Agent-authorable:** a skill (and, in Phase 2, factory MCP tools) that lets Claude Code or Codex edit `.factory/` and run `factory validate --json` until it passes.
+- **Apply:** merging to the default branch applies the change atomically; an invalid configuration never applies, so the last valid one stays in force; runs keep the version they started with.
 
 ---
 
@@ -1273,7 +1287,7 @@ triage ✓ ─ plan (skipped: low) ─ implement ✓ (2 attempts) ─ verify ✓
 | MCP | Official MCP SDK auth providers; agentgateway; our broker |
 | Identity | Hosted: OIDC/SAML through an SSO vendor. Peers: tailnet `WhoIs` plus factory device keys. Solo: local owner |
 | Observability | OpenTelemetry spans per run, stage and tool call (GenAI conventions). Optional export to Langfuse |
-| Distribution | Homebrew or a curl installer for the compiled `factory` binary plus `factory-net`. `npx factory` for people who already have Node. A Docker Compose bundle for coordinator + gateway + optional ARR, and a Helm chart for the hosted service and for customers' Kubernetes |
+| Distribution | A signed, notarized Mac app (Milestone 1c) that bundles the engine. Homebrew or a curl installer for the compiled `factory` binary plus `factory-net`. `npx factory` for people who already have Node. A Docker Compose bundle for coordinator + gateway + optional ARR, and a Helm chart for the hosted service and for customers' Kubernetes |
 
 ### 5.12 Self-improvement loop
 
@@ -1499,7 +1513,7 @@ Read at commit `f9b19a7` (2026-11-21). MIT license, about 70k stars, version 0.1
 | Linked environments, `packages/tailscale`, `packages/ssh` | **Copy the design** | Peer and SSH patterns (§5.9) | — |
 | Web UI components (diff panel, timeline rows, approval/input panels, connection supervisor) | **Adapt selectively** | Run detail screens | M per component |
 | SQLite persistence and the 116 migrations | **Avoid** | The schema is chat-shaped, and hosted mode needs Postgres | — |
-| Electron desktop, Expo mobile, T3 Connect relay | **Avoid** | — | — |
+| Electron desktop, Expo mobile, T3 Connect relay | **Avoid** (their code; our own Mac app is §5.10, Milestone 1c) | — | — |
 
 **Risks**
 
@@ -1586,6 +1600,20 @@ The baseline is the Warp Factories feature inventory compiled on 2026-11-21 ([wa
 | Non-code | Engineering-first; incident recipe is read-only; metrics PR-only | SRE and DevOps packs (P4), then PM and design | Domain-neutral core |
 | Pricing | Start $0, Scale $250/mo, plus $3.00–3.50 per agent-hour even with your own keys and compute | Business decision (§10). Proposed: no fee on customer-owned compute | — |
 
+**Compared with LightSprint** (reviewed 2026-11-25 from lightsprint.ai; a YC company from 2026, cloud-only). It is a shared workspace where PMs, designers and ops request changes in plain language from Slack, Linear or Jira; cloud agents (Claude Code, Codex, Cursor) build each change in a sandbox with a live preview; engineers approve the PR on GitHub. Its "merge readiness" is an AI score whose blocking behaviour the site doesn't state; it has no declarative configuration in the repo, no local or self-hosted mode, and no desktop app or CLI on the pages read. We adopt:
+
+| Idea | Where it lands |
+|---|---|
+| **Plan review before code:** a codebase-aware plan the team comments on and approves before implementation | Milestone 1b: the `plan` stage's artifact gets its own screen, with comments sent back to the agent and approval bound to the plan's hash |
+| **One clear readiness answer** | Milestone 1b: "Ready to merge" or "Blocked by `protected_paths`" at the top of the evidence card and the check run, derived from the gates. Not a score: gates stay the authority |
+| **Undo is one click** | Milestone 1b: a `revert` effector for a merged change, approved like any other effect, feeding the ledger's `reverted` outcome |
+| **Cost per change, shown up front** | Milestone 1b: the run's budget and an estimate next to the model choice; actual cost on the card |
+| **A live preview per task** (with a branched database when needed) | Phase 2: preview URLs from a run's sandbox (`exposedPorts`), a database branch as a runner option later |
+| **Join a running agent and steer it** | Phase 2: the Run detail's Sandbox tab (take control or release, §5.10) plus sending guidance into a live session |
+| **Non-engineers request work** | Milestone 1b: the web app's New work item form, written for people who don't read diffs; plan review is their main screen |
+
+Not adopted: an AI "merge readiness" score as the decision. A judge stays advisory until calibrated (§5.5).
+
 **Parity later:** scorers on a schedule, model routers, browser and computer-use verification, macOS and Windows runners, pre-warmed pools and snapshots, cloud identity federation (AWS/GCP), SCIM, analytics API.
 
 **Deliberately skip:**
@@ -1628,6 +1656,13 @@ The durations assume about three engineers through Phase 2 and four to five afte
 - Works on PRs from _any_ agent, matched by label or bot author.
 - Runs from `factory up` on a laptop, or as a GitHub Action (`factory gate run --pr N`) with ledger records uploaded as artifacts and importable later.
 
+**Milestone 1c, the Mac app** (Revision 4; runs alongside 1b)
+
+- A native macOS shell around the same web UI, chosen by a spike (ADR-0010): Electrobun (Bun main process, the system WebKit, small) or Electron (proven, bundles Chromium). Tauri is out because it means writing Rust; a Swift shell is the fallback if neither meets the bar.
+- Menu-bar icon with the "Needs you" count; native notifications for approvals, questions and blocked runs; a window hosting the web UI; deep links to a run.
+- Runs and supervises `factory up` (start at login, restart on crash, logs); GitHub App credentials in the Keychain.
+- Signed with a Developer ID, notarized, auto-updating; a DMG download.
+
 **Milestone 1b, solo vertical slice**
 
 - `factory init`:
@@ -1644,7 +1679,8 @@ The durations assume about three engineers through Phase 2 and four to five afte
 - Effectors: open PR, comment and merge with the bot identity, through the git proxy (branch-prefix enforcement).
 - Resources: the git-catalog resolver, ARR pinned bundles optional, and harness-level tool allowlists.
 - UI: Inbox, Runs, Run detail (Artifact diff, Gates, Approvals, Timeline, Trace), and a read-only Workflows view.
-- Budgets per run. OpenTelemetry spans.
+- Plan review as its own screen (comments to the agent, approval bound to the plan's hash); a readiness headline on the evidence card; a one-click `revert` effector for merged changes (§8, from LightSprint).
+- Budgets per run, with a cost estimate shown before the run starts. OpenTelemetry spans.
 
 **Exit:**
 
@@ -1684,6 +1720,7 @@ The durations assume about three engineers through Phase 2 and four to five afte
   - the content-addressed mirror
   - text-skill search within policy
 - **Team context service v1:** records, relations, context packs, intent briefing, path reservations.
+- **Preview environments:** a preview URL per run from its sandbox; joining a running agent session to steer it (§8, from LightSprint).
 - **Several agents on one task** (§5.8): `fanout` (independent, blackboard or partitioned), the `integrate` stage, and selection policies.
 - **Team policy floors** on the coordinator (§3.3).
 - **Artifact sync to peers** (§2.5): manifests travel with the event stream; bytes are fetched on first view.
