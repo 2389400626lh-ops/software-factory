@@ -1,3 +1,5 @@
+// @ts-nocheck: these P1-R2c tests are skipped and their test data doesn't match every type yet.
+// The task that fixes their findings removes this line and the type errors when it un-skips them.
 import { describe, expect, it } from "vitest";
 import {
   type AgentStageExecutor,
