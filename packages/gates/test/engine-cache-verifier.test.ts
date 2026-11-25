@@ -77,6 +77,55 @@ describe("the result cache (§5.5: keyed by definition digest, artifact hash and
     expect(evaluator.calls.length).toBe(4);
   });
 
+  it("runs a gate that reads the change again when its metadata changes (GATE-01)", async () => {
+    const policy = fakeEvaluator("policy", "static", [fail("title is wrong"), pass("title ok")]);
+    const command = fakeEvaluator("command", "execution", [pass("412 passed")]);
+    const h = harness([policy, command], { verifier: fakeVerifier().provider });
+    const gates = () => [
+      // Advisory, so the failing policy doesn't stop the pass before the command runs.
+      gate("title", { kind: "policy", enforcement: "advisory" }, { digest: sha("1") }),
+      gate("tests", { kind: "command", enforcement: "advisory", run: "t" }, { digest: sha("2") }),
+    ];
+    const titled = (title: string, labels = ["factory"]) =>
+      makeChange({
+        pullRequest: { number: 3, title, body: "", url: "https://example.test/3", draft: false },
+        workItem: { id: "w_1", title },
+        labels,
+      });
+    const first = await run(h, h.input(gates(), { change: titled("Update readme") }));
+    expect(done(first, "title").result).toBe("fail");
+    // Same metadata: both results are reused.
+    const again = await run(h, h.input(gates(), { change: titled("Update readme") }));
+    expect(done(again, "title").cached).toBe(true);
+    expect(done(again, "tests").cached).toBe(true);
+    expect(policy.calls.length).toBe(1);
+    // A corrected title re-runs the policy; the command only sees the checkout, so it is reused.
+    const fixed = await run(h, h.input(gates(), { change: titled("Update README") }));
+    expect(done(fixed, "title")).toMatchObject({ result: "pass", cached: false });
+    expect(done(fixed, "tests").cached).toBe(true);
+    expect(command.calls.length).toBe(1);
+    // So does a label, and an author.
+    await run(h, h.input(gates(), { change: titled("Update README", ["factory", "urgent"]) }));
+    expect(policy.calls.length).toBe(3);
+    await run(
+      h,
+      h.input(gates(), {
+        change: { ...titled("Update README"), author: { login: "someone", kind: "user" } },
+      }),
+    );
+    expect(policy.calls.length).toBe(4);
+    expect(command.calls.length).toBe(1);
+  });
+
+  it("lets an evaluator say which inputs its result depends on", async () => {
+    const reads = fakeEvaluator("command", "execution", [pass()], { cacheInputs: "change" });
+    const h = harness([reads], { verifier: fakeVerifier().provider });
+    const tests = gate("tests", { kind: "command", enforcement: "advisory", run: "t" });
+    await run(h, h.input([tests], { change: makeChange({ labels: ["a"] }) }));
+    await run(h, h.input([tests], { change: makeChange({ labels: ["b"] }) }));
+    expect(reads.calls.length).toBe(2);
+  });
+
   it("caches a fail and an inconclusive result, with the fingerprint", async () => {
     for (const step of [fail("2 failed"), inconclusive()]) {
       const { evaluator, h } = setup([step]);

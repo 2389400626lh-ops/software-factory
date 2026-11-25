@@ -91,4 +91,27 @@ describe("readFactoryTree", () => {
       await tree.dispose();
     }
   });
+
+  it("ignores a local clone's replacement objects in the local fast path (GIT-01)", async () => {
+    const base = await repo.commit({ ".factory/factory.yaml": "real\n" });
+    // A local `git replace` maps the base's factory.yaml blob to other bytes.
+    const real = (await repo.git(["rev-parse", `${base}:.factory/factory.yaml`])).trim();
+    const other = await repo.commit({ "other.txt": "replaced\n" });
+    const swapped = (await repo.git(["rev-parse", `${other}:other.txt`])).trim();
+    await repo.git(["replace", real, swapped]);
+    expect(await repo.git(["cat-file", "blob", real])).toBe("replaced\n");
+    const tree = await readFactoryTree(
+      changeOf(repo.dir, base, base),
+      AbortSignal.timeout(30_000),
+      {
+        localRepo: repo.dir,
+      },
+    );
+    if (!tree.ok || tree.dir === undefined) throw new Error("expected a tree");
+    try {
+      expect(readFileSync(join(tree.dir, "factory.yaml"), "utf8")).toBe("real\n");
+    } finally {
+      await tree.dispose();
+    }
+  });
 });

@@ -11,7 +11,13 @@
  * Without a judge model, an `llm_judge` gate still has an evaluator: it returns `error` with the
  * reason, so an advisory judge is recorded as an error and doesn't block, while a soft_mandatory
  * one fails closed. It sits in the judge tier, so it runs last like a real judge.
+ *
+ * A judge's `pass_when` is CEL over the judge's output (`verdict`, `confidence`, `findings`, the
+ * same declarations `factory validate` checks it with). `buildEvaluators` wires that evaluator
+ * itself, so `factory gate run` and `factory up --verify` both get it (R1 finding JDG-01), and
+ * compiles the expression before the model is called: a broken `pass_when` costs no tokens.
  */
+import { type CheckedProgram, compile, evaluate, gateResultVariables } from "@agentrail/cel";
 import type { RunnerSpec } from "@agentrail/contracts";
 import {
   createStaticBuiltins,
@@ -26,6 +32,7 @@ import {
   type CatalogEntry,
   createJudgeEvaluator,
   type JudgeModel,
+  type JudgeOutput,
   type PassWhenEvaluator,
 } from "@agentrail/judge";
 import { createDockerProvider } from "@agentrail/sandbox/docker";
@@ -43,6 +50,7 @@ export type JudgeAccess = {
   model: JudgeModel;
   catalog: readonly CatalogEntry[];
   calibration?: CalibrationSink;
+  /** Default: `celPassWhen`. */
   passWhen?: PassWhenEvaluator;
 };
 
@@ -70,6 +78,68 @@ export const UNCONFIGURED_JUDGE: GateEvaluator = {
   },
 };
 
+const programs = new Map<string, CheckedProgram>();
+const JUDGE_VARIABLES = gateResultVariables.llm_judge ?? {};
+
+function compilePassWhen(
+  expression: string,
+): { ok: true; program: CheckedProgram } | { ok: false; error: string } {
+  const cached = programs.get(expression);
+  if (cached) return { ok: true, program: cached };
+  const compiled = compile(expression, { variables: JUDGE_VARIABLES, expect: "bool" });
+  if (!compiled.ok)
+    return {
+      ok: false,
+      error: compiled.errors.map((e) => `${e.line}:${e.column}: ${e.message}`).join("; "),
+    };
+  if (programs.size >= 256) programs.clear();
+  programs.set(expression, compiled.program);
+  return { ok: true, program: compiled.program };
+}
+
+/** The judge's output as CEL sees it: a finding without a path has path "". */
+function judgeBindings(output: JudgeOutput) {
+  return {
+    verdict: output.verdict,
+    confidence: output.confidence,
+    findings: output.findings.map((f) => ({
+      severity: f.severity,
+      message: f.message,
+      path: f.path ?? "",
+    })),
+  };
+}
+
+/** Evaluates a judge gate's `pass_when` with @agentrail/cel. */
+export const celPassWhen: PassWhenEvaluator = async (expression, output) => {
+  const compiled = compilePassWhen(expression);
+  if (!compiled.ok) return { ok: false, error: `does not compile: ${compiled.error}` };
+  const result = evaluate(compiled.program, judgeBindings(output));
+  if (!result.ok) return { ok: false, error: result.error.message };
+  if (typeof result.value !== "boolean") return { ok: false, error: "did not return a bool" };
+  return { ok: true, value: result.value };
+};
+
+/** The judge, refusing a `pass_when` that doesn't compile before it calls a model. */
+function checkPassWhenFirst(judge: GateEvaluator): GateEvaluator {
+  return {
+    ...judge,
+    async evaluate(ctx) {
+      const expression = (ctx.gate.spec as { pass_when?: unknown }).pass_when;
+      if (typeof expression === "string") {
+        const compiled = compilePassWhen(expression);
+        if (!compiled.ok)
+          return {
+            result: "error",
+            summary: "The judge's pass_when does not compile",
+            detail: `${compiled.error}\n\npass_when: ${expression}`,
+          };
+      }
+      return judge.evaluate(ctx);
+    },
+  };
+}
+
 /** Never another run for the same work item: one PR is one work item and one verify run. */
 export const ONE_RUN_PER_PULL_REQUEST: DedupeLookup = async () => [];
 
@@ -85,15 +155,18 @@ export function buildEvaluators(input: {
     createFailToPassEvaluator(),
     secretScanEvaluator,
     githubGateEvaluator(input.github, input.githubPollMs),
-    input.judge
-      ? createJudgeEvaluator({
-          model: input.judge.model,
-          catalog: input.judge.catalog,
-          ...(input.judge.calibration ? { calibration: input.judge.calibration } : {}),
-          ...(input.judge.passWhen ? { passWhen: input.judge.passWhen } : {}),
-        })
-      : UNCONFIGURED_JUDGE,
+    input.judge ? judgeEvaluator(input.judge) : UNCONFIGURED_JUDGE,
   ];
+}
+
+function judgeEvaluator(judge: JudgeAccess): GateEvaluator {
+  const evaluator = createJudgeEvaluator({
+    model: judge.model,
+    catalog: judge.catalog,
+    ...(judge.calibration ? { calibration: judge.calibration } : {}),
+    passWhen: judge.passWhen ?? celPassWhen,
+  });
+  return judge.passWhen ? evaluator : checkPassWhenFirst(evaluator);
 }
 
 /**

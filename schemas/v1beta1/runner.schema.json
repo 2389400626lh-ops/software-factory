@@ -99,6 +99,11 @@
             "gpu": {
               "type": "integer",
               "minimum": 0
+            },
+            "pids": {
+              "description": "The most processes the sandbox may run at once. The verifier defaults to 512.",
+              "type": "integer",
+              "minimum": 1
             }
           }
         },

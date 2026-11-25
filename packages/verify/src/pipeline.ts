@@ -1,27 +1,39 @@
 /**
  * `createPullRequestVerifier(deps)`: the one implementation of `VerifyPullRequest`
  * (src/contract.ts). README.md walks through it step by step.
+ *
+ * A verification is resumable. Everything a pass owes after it completes (its stage outcome,
+ * the run's status, the evidence card and the check run) is derived from the run's events and
+ * the check runs on the forge, so a later verification finishes what an interrupted one left
+ * undone before it answers `already_verified` (R1 finding VER-01).
  */
-import type { Actor, EvidenceCard, Principal, RunStatus, WorkItem } from "@agentrail/contracts";
+import type {
+  Actor,
+  EvidenceCard,
+  GateRow,
+  Principal,
+  RunStatus,
+  RunStatusChangedPayload,
+  StageInstance,
+  WorkItem,
+} from "@agentrail/contracts";
 import {
   type Change,
+  changeInputsDigest,
   createMemoryGateCache,
   type DedupeLookup,
+  digestOf,
   type EvidenceSink,
   type GateCache,
   type GateEventDraft,
+  type GatePassOutcome,
   type GatePassSummary,
   type ResolvedGate,
   runGatePass,
 } from "@agentrail/gates";
-import {
-  finishCheckRun,
-  type GitHubClient,
-  gitPointer,
-  readPullRequest,
-  startCheckRun,
-} from "@agentrail/github";
-import { buildEvidenceCard } from "./card.ts";
+import { type GitHubClient, gitPointer, readPullRequest } from "@agentrail/github";
+import { buildEvidenceCard, conclusionOf, evidenceRows } from "./card.ts";
+import { cancelCheck, completeCheck, createCheck, listChecks } from "./checks.ts";
 import type { ConfigLoader } from "./config.ts";
 import type { VerifyOutcome, VerifyPullRequest, VerifyResult } from "./contract.ts";
 import {
@@ -33,9 +45,11 @@ import {
 import { memoryEvidenceSink } from "./evidence.ts";
 import { verifyRunIdFor, workItemIdFor } from "./ids.ts";
 import { matchPullRequest, PULL_REQUEST_SOURCE } from "./intake.ts";
+import { withRunLock } from "./lock.ts";
 import type { VerifyFact, VerifyLog } from "./log.ts";
+import { countReopens, localPeriod } from "./periods.ts";
 import { resolveVerifyPlan, type VerifyPlan } from "./resolve.ts";
-import { FINAL, runStateOf } from "./state.ts";
+import { FINAL, type LoggedPass, passIdFor, reusablePass, runStateOf } from "./state.ts";
 
 export type PullRequestVerifierDeps = {
   /** Reads the PR and publishes the check run. Needs `checks: write` to publish. */
@@ -65,11 +79,19 @@ export type PullRequestVerifierDeps = {
   /** How often the external-check gates poll (default 5 s). */
   githubPollMs?: number;
   now?: () => number;
-  /** Called with every evidence card, after it is built. */
-  onEvidenceCard?: (card: EvidenceCard, outcome: VerifyOutcome) => void;
+  /**
+   * Called with every evidence card once it is built: for a new pass, and for an earlier pass a
+   * verification reuses (`already_verified`), whose outcome is then that pass's.
+   */
+  onEvidenceCard?: (
+    card: EvidenceCard,
+    outcome: Extract<VerifyOutcome, { status: "verified" }>,
+  ) => void;
   /** Something didn't stop the verification but someone should know (a check run failed). */
   onWarning?: (message: string) => void;
 };
+
+type Verified = Extract<VerifyOutcome, { status: "verified" }>;
 
 const SYSTEM: Record<"intake" | "verify", Actor> = {
   intake: { kind: "system", component: "intake" },
@@ -97,11 +119,29 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function nonce(): string {
+  return [...crypto.getRandomValues(new Uint8Array(4))]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/**
+ * What a pass ran on: the effective plan (the workflow, its gates and runner, all from the base
+ * revision) and the change's mutable inputs (title, body, labels, author). A completed pass with
+ * the same artifact and key still answers for the change; any difference verifies it again
+ * (R1 finding GATE-01). 12 hex digits, carried in the pass id.
+ */
+async function passKey(plan: VerifyPlan, change: Change): Promise<string> {
+  const digest = await digestOf({ plan: plan.configDigest, inputs: changeInputsDigest(change) });
+  return digest.slice("sha256:".length, "sha256:".length + 12);
+}
+
 export function createPullRequestVerifier(deps: PullRequestVerifierDeps): VerifyPullRequest {
   const cache = deps.cache ?? createMemoryGateCache();
   const host = deps.host ?? "github.com";
   const now = deps.now ?? Date.now;
   const evidence = deps.evidence ?? memoryEvidenceSink();
+  const publishing = deps.checkRuns ?? true;
   const warn = (text: string) => deps.onWarning?.(text);
 
   return async (target, options) => {
@@ -135,7 +175,6 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
     const read = await readPullRequest(deps.github, slug, target.number, signal);
     if (!read.ok)
       return { ok: false, error: `reading PR #${target.number}: ${read.error.message}` };
-    const { reader } = read.value;
     const pr = read.value.change.pullRequest;
     if (!pr) return { ok: false, error: "the change has no pull request" };
     if (pr.draft) return skipped("draft", `PR #${pr.number} is a draft`);
@@ -145,30 +184,71 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
         `PR #${pr.number}'s head is ${read.value.change.head.sha}, not ${target.headSha}`,
       );
 
+    // 2. The run of the PR's current open period (one per period, contract.ts).
+    const counted = await countReopens(deps.github, slug, pr.number, signal);
+    if (!counted.ok) return { ok: false, error: counted.error };
+    let runId: string;
+    if (counted.reopens === undefined) {
+      warn(`the forge has no timeline for PR #${pr.number}; counting its reopens from this store`);
+      runId = (await localPeriod(deps.log, host, slug, pr.number)).runId;
+    } else runId = await verifyRunIdFor(host, slug, pr.number, counted.reopens);
+
+    // One verification of a run at a time (VER-07).
+    return withRunLock(deps.log, runId, () =>
+      verifyRun({ slug, runId, read: read.value, pr, rerun: options.rerun, signal }),
+    );
+  }
+
+  async function verifyRun(input: {
+    slug: string;
+    runId: string;
+    read: Extract<Awaited<ReturnType<typeof readPullRequest>>, { ok: true }>["value"];
+    pr: NonNullable<Change["pullRequest"]>;
+    rerun: string[] | undefined;
+    signal: AbortSignal;
+  }): Promise<VerifyResult> {
+    const { slug, runId, pr, signal } = input;
+    const { reader } = input.read;
     const workItemId = await workItemIdFor(host, slug, pr.number);
-    const runId = await verifyRunIdFor(host, slug, pr.number);
     const change: Change & { pullRequest: typeof pr } = {
-      ...read.value.change,
+      ...input.read.change,
       pullRequest: pr,
       workItem: { id: workItemId, title: pr.title, ...(pr.body ? { body: pr.body } : {}) },
     };
+    const runStream = `run:${runId}`;
+    const at = () => now();
+    const deadline = () => new Date(at() + (deps.waitingDays ?? 7) * DAY).toISOString();
+    const fact = (
+      key: string,
+      stream: string,
+      actor: Actor,
+      type: VerifyFact["type"],
+      payload: unknown,
+    ): VerifyFact => ({
+      key: `verify:${key}`,
+      type,
+      typeVersion: 1,
+      stream,
+      actor,
+      payload,
+      at: at(),
+    });
 
-    // 2. The run so far. The artifact hash covers the base commit, so a verified head was
-    //    verified under this same base configuration: no need to fetch it again.
-    const run = runStateOf(await deps.log.runEvents(runId));
+    let events = await deps.log.runEvents(runId);
+    let run = runStateOf(events);
+    const reread = async () => {
+      events = await deps.log.runEvents(runId);
+      run = runStateOf(events);
+    };
     if (run.status !== undefined && FINAL.has(run.status))
       return {
         ok: false,
-        error: `run ${runId} has already ended (${run.status}); a reopened PR needs a new run`,
+        error: `run ${runId} has ended (${run.status}) but PR #${pr.number} is open; the forge does not show its reopen yet, so try again shortly`,
       };
-    const previous = run.verified.get(change.artifactHash);
-    if (previous !== undefined && options.rerun === undefined)
-      return skipped(
-        "already_verified",
-        `head ${change.head.sha.slice(0, 12)} was already verified (${previous}); pass rerun to verify it again`,
-      );
 
-    // 3. Configuration from the base revision, never the head.
+    // 3. Configuration from the base revision, never the head. Read every time: a new base is a
+    //    new artifact version, verified under that base's configuration (INR-01), and the intake
+    //    source must still admit the PR before an earlier result is reused (GATE-01).
     const loaded = await deps.loadConfig(change, signal);
     if (!loaded.ok) return { ok: false, error: loaded.error };
     if (!loaded.config)
@@ -181,12 +261,9 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
     const resolved = await resolveVerifyPlan(config, match.source.workflow);
     if (!resolved.ok) return { ok: false, error: resolved.error };
     const plan = resolved.plan;
+    const key = await passKey(plan, change);
 
     const isolation = deps.verifier?.isolation === "local" ? "direct" : "container";
-    const attempt = run.stageStarts + 1;
-    const stage = { id: plan.stageId, attempt };
-    // One pass per stage attempt; attempts always grow, so ids and append keys never repeat.
-    const passId = `${runId}.p${attempt}`;
     const requester: Principal = {
       kind: change.author.kind === "bot" ? "bot" : "user",
       id: change.author.login,
@@ -197,16 +274,35 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
       id: `${slug}:maintainers`,
       displayName: `${slug} maintainers`,
     };
-    const at = () => now();
-    const deadline = () => new Date(at() + (deps.waitingDays ?? 7) * DAY).toISOString();
-    const runStream = `run:${runId}`;
+    const who = () => ({ requester, maintainers, deadline: deadline() });
+    const title = pr.title.trim() === "" ? `PR #${pr.number}` : pr.title;
 
-    // 5. Lifecycle up to `verifying`.
+    // 5. Owed work: a pass that completed but whose stage outcome or status was never recorded.
+    const owed = run.history.filter(
+      (p) =>
+        p.completed !== undefined &&
+        (!p.settled || (!p.stageCompleted && p.completed.outcome !== "inconclusive")),
+    );
+    for (const pass of owed) {
+      await settle(pass);
+      // The next one's status change starts where this one left the run.
+      await reread();
+    }
+
+    // 6. An earlier pass that still answers for this artifact version and these inputs.
+    const reused =
+      input.rerun === undefined ? reusablePass(run, change.artifactHash, key) : undefined;
+    if (reused) return reuse(reused);
+
+    // 7. A new pass. Lifecycle up to `verifying`.
+    const attempt = run.stageStarts + 1;
+    const stage = { id: plan.stageId, attempt };
+    const passId = passIdFor(runId, attempt, key, nonce());
     const before: VerifyFact[] = [];
     if (!run.created) {
       const workItem: WorkItem = {
         id: workItemId,
-        title: pr.title.trim() === "" ? `PR #${pr.number}` : pr.title,
+        title,
         ...(pr.body.trim() === "" ? {} : { body: pr.body.slice(0, MAX_BODY) }),
         source: { type: PULL_REQUEST_SOURCE, externalId: `#${pr.number}`, url: pr.url },
         requester,
@@ -215,15 +311,17 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
         ...(change.labels.length > 0 ? { labels: [...change.labels] } : {}),
         createdAt: new Date(at()).toISOString(),
       };
+      // The work item is on its own stream, which a retry can't read back. Its key names its
+      // content, so a retry after an interruption here restates it instead of conflicting with
+      // the receipt of the first attempt (VER-02).
+      const content = (await digestOf(workItem)).slice("sha256:".length, "sha256:".length + 16);
       before.push(
         fact(
-          `${runId}:work_item.created`,
+          `${runId}:work_item.created:${content}`,
           `work_item:${workItemId}`,
           SYSTEM.intake,
           "work_item.created",
-          {
-            workItem,
-          },
+          { workItem },
         ),
         fact(`${runId}:run.created`, runStream, SYSTEM.verify, "run.created", {
           runId,
@@ -234,47 +332,31 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
         }),
       );
     }
-    const newVersion = !run.artifacts.includes(change.artifactHash);
-    if (newVersion) {
-      const supersedes = run.artifacts[run.artifacts.length - 1];
-      before.push(
-        fact(
-          `${runId}:artifact:${change.artifactHash}`,
-          runStream,
-          SYSTEM.verify,
-          "artifact.recorded",
-          {
-            manifest: {
-              hash: change.artifactHash,
-              name: "change",
-              type: "git/pull_request",
-              schemaVersion: 1,
-              producedBy: { runId, stage },
-              derivedFrom: [],
-              ...(supersedes === undefined ? {} : { supersedes }),
-              sizeBytes: 0,
-              sensitivity: "normal",
-              git: gitPointer(change),
-              createdAt: new Date(at()).toISOString(),
-            },
-          },
-        ),
-      );
-    }
+    const moved = run.current !== change.artifactHash;
+    if (moved) before.push(artifactFact(stage));
     const from: RunStatus = run.status ?? "queued";
     if (from !== "verifying") {
       const first = !run.created || run.passes === 0;
+      const reason = first
+        ? "verify_only"
+        : moved
+          ? "new_artifact_version"
+          : input.rerun !== undefined
+            ? "rerun"
+            : "inputs_changed";
+      const detail = {
+        verify_only: `Verifying PR #${pr.number}.`,
+        new_artifact_version: `PR #${pr.number} has a new version: head ${change.head.sha.slice(0, 12)} on ${change.base.ref} at ${change.base.sha.slice(0, 12)}.`,
+        rerun: `Verifying PR #${pr.number} again.`,
+        inputs_changed: `Verifying PR #${pr.number} again: its title, body, labels or author, or the base configuration, changed.`,
+      }[reason];
       before.push(
         fact(`${passId}:verifying`, runStream, SYSTEM.verify, "run.status_changed", {
           runId,
           from,
           to: "verifying",
-          reason: first ? "verify_only" : newVersion ? "new_artifact_version" : "rerun",
-          detail: first
-            ? `Verifying PR #${pr.number}.`
-            : newVersion
-              ? `PR #${pr.number} has a new head commit.`
-              : `Verifying PR #${pr.number} again.`,
+          reason,
+          detail,
           stage,
         }),
       );
@@ -290,20 +372,25 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
     );
     await deps.log.append(before);
 
-    // 6. The check run, in progress.
+    // 8. The check run, in progress. Its external_id is the pass id, so a later verification
+    //    can find it and finish it.
     let checkRunId: number | undefined;
-    if (deps.checkRuns ?? true) {
-      const started = await startCheckRun(
+    if (publishing) {
+      const started = await createCheck(
         deps.github,
         slug,
-        change.head.sha,
-        deps.detailsUrl?.({ runId, workItemId }),
+        {
+          headSha: change.head.sha,
+          externalId: passId,
+          ...detailsUrlFor(),
+        },
+        signal,
       );
       if (started.ok) checkRunId = started.value;
-      else warn(`could not start the check run: ${started.error.message}`);
+      else warn(`could not start the check run: ${started.error}`);
     }
 
-    // 7. The gate pass. Every engine event is appended before the next one is made.
+    // 9. The gate pass. Every engine event is appended before the next one is made.
     let seq = 0;
     const emit = async (draft: GateEventDraft) => {
       seq++;
@@ -345,7 +432,7 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
         }),
         reader,
         evidence,
-        cache: rerunCache(cache, plan.gates, options.rerun),
+        cache: rerunCache(cache, plan.gates, input.rerun),
         clock: { now },
         emit,
         signal,
@@ -364,107 +451,281 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
         }),
       ]);
       if (checkRunId !== undefined)
-        await cancelCheckRun(deps.github, slug, checkRunId, result.error.message);
+        await cancelCheck(
+          deps.github,
+          slug,
+          checkRunId,
+          result.error.message,
+          AbortSignal.timeout(30_000),
+        );
       return { ok: false, error: `the gate pass stopped: ${result.error.message}` };
     }
-    const summary = result.summary;
 
-    // 8. Lifecycle after the pass.
-    const after: VerifyFact[] = [];
-    if (summary.outcome !== "inconclusive") {
-      after.push(
-        fact(`${passId}:stage.completed`, runStream, SYSTEM.verify, "stage.completed", {
-          runId,
-          stage,
-          outcome: summary.outcome === "satisfied" ? "succeeded" : "failed",
-          usage: { costUsd: summary.costUsd, activeMs: summary.durationMs },
-          ...(summary.outcome === "satisfied"
-            ? {}
-            : {
-                error: {
-                  code: summary.outcome === "error" ? "gate_error" : "gate_failed",
-                  message: `Stopped at ${summary.stoppedAt ?? summary.blocking[0] ?? "a gate"}.`,
-                },
-              }),
-        }),
+    // 10. Lifecycle after the pass, then the evidence card on the check run.
+    await reread();
+    const pass = run.history.find((p) => p.passId === passId);
+    if (!pass?.completed) throw new Error(`pass ${passId} is not in the log after it completed`);
+    await settle(pass, result.summary);
+    await reread();
+    return publishPass(pass, {
+      fresh: result.summary,
+      ...(checkRunId === undefined ? {} : { checkRunId }),
+      reused: false,
+    });
+
+    // ---- helpers, closed over this verification ------------------------------------------
+
+    function detailsUrlFor(): { detailsUrl?: string } {
+      const url = deps.detailsUrl?.({ runId, workItemId });
+      return url ? { detailsUrl: url } : {};
+    }
+
+    /** `artifact.recorded` for the change: a new version, or a return to an earlier one. */
+    function artifactFact(producedBy: StageInstance): VerifyFact {
+      const first = !run.artifacts.includes(change.artifactHash);
+      return fact(
+        first
+          ? `${runId}:artifact:${change.artifactHash}`
+          : `${runId}:artifact:${change.artifactHash}:${run.heads}`,
+        runStream,
+        SYSTEM.verify,
+        "artifact.recorded",
+        {
+          manifest: {
+            hash: change.artifactHash,
+            name: "change",
+            type: "git/pull_request",
+            schemaVersion: 1,
+            producedBy: { runId, stage: producedBy },
+            derivedFrom: [],
+            ...(run.current === undefined ? {} : { supersedes: run.current }),
+            sizeBytes: 0,
+            sensitivity: "normal",
+            git: gitPointer(change),
+            createdAt: new Date(at()).toISOString(),
+          },
+        },
       );
     }
-    after.push(
-      fact(`${passId}:settled`, runStream, SYSTEM.verify, "run.status_changed", {
+
+    function rowsOf(pass: LoggedPass): GateRow[] {
+      return evidenceRows(events, pass.artifactHash, pass.passId);
+    }
+
+    /**
+     * Records what a completed pass owes the lifecycle: its stage outcome (none for an
+     * inconclusive pass, whose stage waits on a person) and the run's next status. From the log
+     * alone, so an interrupted verification's pass can be settled by the next one. Facts already
+     * in the log are not repeated.
+     */
+    async function settle(pass: LoggedPass, fresh?: GatePassSummary) {
+      const done = pass.completed;
+      if (!done) return;
+      const rows = rowsOf(pass);
+      const facts: VerifyFact[] = [];
+      if (!pass.stageCompleted && done.outcome !== "inconclusive") {
+        facts.push(
+          fact(`${pass.passId}:stage.completed`, runStream, SYSTEM.verify, "stage.completed", {
+            runId,
+            stage: pass.stage,
+            outcome: done.outcome === "satisfied" ? "succeeded" : "failed",
+            // The cost is known only to the process that ran the pass; a resumed one leaves it out.
+            ...(fresh ? { usage: { costUsd: fresh.costUsd, activeMs: fresh.durationMs } } : {}),
+            ...(done.outcome === "satisfied"
+              ? {}
+              : {
+                  error: {
+                    code: done.outcome === "error" ? "gate_error" : "gate_failed",
+                    message: `Stopped at ${done.stoppedAt ?? "a gate"}.`,
+                  },
+                }),
+          }),
+        );
+      }
+      if (!pass.settled)
+        facts.push(
+          fact(`${pass.passId}:settled`, runStream, SYSTEM.verify, "run.status_changed", {
+            runId,
+            from: currentStatus(),
+            ...settlement(done.outcome, done.stoppedAt, rows, plan, who()),
+            stage: pass.stage,
+          }),
+        );
+      if (facts.length > 0) await deps.log.append(facts);
+    }
+
+    /** The status a change starts from: never a final one, which ends the run. */
+    function currentStatus(): RunStatusChangedPayload["from"] {
+      const status = run.status ?? "queued";
+      if (FINAL.has(status)) throw new Error(`run ${runId} has ended (${status})`);
+      return status as RunStatusChangedPayload["from"];
+    }
+
+    /**
+     * Answers with an earlier pass. First the run is put back on that pass: a return to an
+     * earlier head is recorded as a change of head, and the status is the pass's own (VER-03).
+     * Then its card is published, finishing a check run an interruption left open.
+     */
+    async function reuse(pass: LoggedPass): Promise<VerifyResult> {
+      const done = pass.completed as NonNullable<LoggedPass["completed"]>;
+      if (run.current !== change.artifactHash) {
+        await deps.log.append([artifactFact(pass.stage)]);
+        await reread();
+      }
+      const target = settlement(done.outcome, done.stoppedAt, rowsOf(pass), plan, who());
+      if (run.statusPass !== pass.passId || run.status !== target.to) {
+        await deps.log.append([
+          fact(
+            `${pass.passId}:settled@${run.heads}`,
+            runStream,
+            SYSTEM.verify,
+            "run.status_changed",
+            {
+              runId,
+              from: currentStatus(),
+              ...target,
+              detail:
+                `PR #${pr.number} is back at a version verified earlier. ${target.detail}`.slice(
+                  0,
+                  500,
+                ),
+              stage: pass.stage,
+            },
+          ),
+        ]);
+        await reread();
+      }
+      const published = await publishPass(pass, { reused: true });
+      if (!published.ok) return published;
+      return skipped(
+        "already_verified",
+        `head ${change.head.sha.slice(0, 12)} on base ${change.base.sha.slice(0, 12)} was already verified (${done.outcome}, pass ${pass.passId}); pass rerun to verify it again`,
+      );
+    }
+
+    /** Builds the pass's card from the log and publishes it on its check run. */
+    async function publishPass(
+      pass: LoggedPass,
+      how: { fresh?: GatePassSummary; checkRunId?: number; reused: boolean },
+    ): Promise<VerifyResult> {
+      const done = pass.completed as NonNullable<LoggedPass["completed"]>;
+      const rows = rowsOf(pass);
+      const outcome: Verified = {
+        status: "verified",
         runId,
-        from: "verifying",
-        ...settle(summary, plan, { requester, maintainers, deadline: deadline() }),
-        stage,
-      }),
-    );
-    await deps.log.append(after);
-
-    // 9. The evidence card, on the check run.
-    const outcome: VerifyOutcome = {
-      status: "verified",
-      runId,
-      workItemId,
-      passId,
-      artifactHash: change.artifactHash,
-      headSha: change.head.sha,
-      outcome: summary.outcome,
-      workflow: plan.workflow.name,
-    };
-    const card = await buildEvidenceCard({
-      runId,
-      workItem: {
-        id: workItemId,
-        title: pr.title.trim() === "" ? `PR #${pr.number}` : pr.title,
-        externalId: `#${pr.number}`,
-        url: pr.url,
-        sourceType: PULL_REQUEST_SOURCE,
-      },
-      workflow: { name: plan.workflow.name, version: plan.workflow.version },
-      change,
-      summary,
-      version: newVersion
-        ? run.artifacts.length + 1
-        : Math.max(1, run.artifacts.indexOf(change.artifactHash) + 1),
-      isolation,
-      protectedPaths: protectedPathsOf(summary),
-    });
-    if (!card.ok) {
-      if (checkRunId !== undefined) await cancelCheckRun(deps.github, slug, checkRunId, card.error);
-      return { ok: false, error: card.error };
+        workItemId,
+        passId: pass.passId,
+        artifactHash: change.artifactHash,
+        headSha: change.head.sha,
+        outcome: done.outcome,
+        workflow: plan.workflow.name,
+      };
+      const card = await buildEvidenceCard({
+        runId,
+        workItem: {
+          id: workItemId,
+          title,
+          externalId: `#${pr.number}`,
+          url: pr.url,
+          sourceType: PULL_REQUEST_SOURCE,
+        },
+        workflow: { name: plan.workflow.name, version: plan.workflow.version },
+        change,
+        rows,
+        verifiedAt: done.at,
+        version: Math.max(1, run.artifacts.indexOf(change.artifactHash) + 1),
+        isolation,
+        ...(how.fresh ? { costUsd: how.fresh.costUsd, durationMs: how.fresh.durationMs } : {}),
+      });
+      if (!card.ok) {
+        if (how.checkRunId !== undefined)
+          await cancelCheck(
+            deps.github,
+            slug,
+            how.checkRunId,
+            card.error,
+            AbortSignal.timeout(30_000),
+          );
+        return { ok: false, error: card.error };
+      }
+      const id = await publishCheck(pass, card.card, conclusionOf(done.outcome, rows), how);
+      if (id !== undefined) outcome.checkRunId = id;
+      deps.onEvidenceCard?.(card.card, outcome);
+      return { ok: true, value: outcome };
     }
-    if (checkRunId !== undefined) {
-      const finished = await finishCheckRun(deps.github, slug, checkRunId, card.card);
-      if (finished.ok) outcome.checkRunId = checkRunId;
-      else warn(`could not finish the check run: ${finished.error.message}`);
-    }
-    deps.onEvidenceCard?.(card.card, outcome);
-    return { ok: true, value: outcome };
 
-    function fact(
-      key: string,
-      stream: string,
-      actor: Actor,
-      type: VerifyFact["type"],
-      payload: unknown,
-    ): VerifyFact {
-      return { key: `verify:${key}`, type, typeVersion: 1, stream, actor, payload, at: at() };
+    /**
+     * Puts the card on the pass's check run: the one it opened, or the one a later verification
+     * finds by its external_id. A pass whose check run isn't the newest of this run's on the
+     * commit (another version shares the head) gets a fresh one, so the commit shows this
+     * pass's result. A forge failure is a warning; the next verification tries again.
+     */
+    async function publishCheck(
+      pass: LoggedPass,
+      card: EvidenceCard,
+      conclusion: ReturnType<typeof conclusionOf>,
+      how: { checkRunId?: number; reused: boolean },
+    ): Promise<number | undefined> {
+      if (!publishing) return undefined;
+      let id = how.checkRunId;
+      if (id === undefined) {
+        // A new pass whose check run could not be started has already been warned about.
+        if (!how.reused) return undefined;
+        const listed = await listChecks(deps.github, slug, change.head.sha, signal);
+        if (!listed.ok) {
+          warn(`could not read the check runs: ${listed.error}`);
+          return undefined;
+        }
+        const latest = listed.value.filter((c) => c.externalId?.startsWith(`${runId}.`)).at(-1);
+        if (latest?.externalId === pass.passId) {
+          if (latest.status === "completed") return latest.id;
+          id = latest.id;
+        } else {
+          const created = await createCheck(
+            deps.github,
+            slug,
+            { headSha: change.head.sha, externalId: pass.passId, ...detailsUrlFor() },
+            signal,
+          );
+          if (!created.ok) {
+            warn(`could not start the check run: ${created.error}`);
+            return undefined;
+          }
+          id = created.value;
+        }
+      }
+      const finished = await completeCheck(deps.github, slug, id, card, conclusion, signal);
+      if (!finished.ok) {
+        warn(`could not finish the check run: ${finished.error}`);
+        return undefined;
+      }
+      return id;
     }
   }
 }
 
-/** The run's next status once the pass is over (docs/phase-1/plan.md, Wave 2 decisions). */
-function settle(
-  summary: GatePassSummary,
+/** The run's next status once a pass is over (docs/phase-1/plan.md, Wave 2 decisions). */
+function settlement(
+  outcome: GatePassOutcome,
+  stoppedAt: string | undefined,
+  rows: readonly GateRow[],
   plan: VerifyPlan,
   who: { requester: Principal; maintainers: Principal; deadline: string },
 ) {
-  const gate = summary.stoppedAt ?? summary.blocking[0] ?? plan.gates[0]?.name ?? "verify";
-  const row = summary.rows.find((r) => r.name === gate);
+  const blocking = rows.find(
+    (r) =>
+      r.state === "done" &&
+      (r.enforcement === "soft_mandatory" || r.enforcement === "hard_mandatory") &&
+      r.result !== "pass" &&
+      r.result !== "waived",
+  );
+  const gate = stoppedAt ?? blocking?.name ?? plan.gates[0]?.name ?? "verify";
+  const row = rows.find((r) => r.name === gate);
   const why = row?.summary ? `${gate}: ${row.summary}` : gate;
-  switch (summary.outcome) {
+  switch (outcome) {
     case "satisfied": {
-      const advisory = summary.results.filter(
-        (r) => r.status === "done" && r.effect === "advisory",
+      const advisory = rows.filter(
+        (r) => r.state === "done" && r.enforcement === "advisory" && r.result !== "pass",
       ).length;
       return {
         to: "awaiting_approval" as const,
@@ -502,15 +763,6 @@ function settle(
   }
 }
 
-/** Paths a protected_paths gate flagged, from its findings. */
-function protectedPathsOf(summary: GatePassSummary): Set<string> {
-  const paths = new Set<string>();
-  for (const r of summary.results)
-    if (r.status === "done" && r.kind === "builtin.protected_paths" && r.effectiveResult === "fail")
-      for (const f of r.outcome.findings ?? []) if (f.path) paths.add(f.path);
-  return paths;
-}
-
 /**
  * The cache, minus the gates being re-run: `rerun: []` re-runs every gate, `rerun: ["tests"]`
  * only that one. The fresh results are still stored for the next pass.
@@ -530,15 +782,4 @@ function rerunCache(
     get: async (key) => (fresh.has(key.definitionDigest) ? undefined : cache.get(key)),
     set: (key, value) => cache.set(key, value),
   };
-}
-
-async function cancelCheckRun(github: GitHubClient, slug: string, id: number, why: string) {
-  await github.request(`repos/${slug}/check-runs/${id}`, () => undefined, {
-    method: "PATCH",
-    body: {
-      status: "completed",
-      conclusion: "cancelled",
-      output: { title: "Factory gates — cancelled", summary: why.slice(0, 1000) || "Stopped." },
-    },
-  });
 }

@@ -1,3 +1,7 @@
 # gitleaks false positives, by fingerprint. Each needs a reason.
 # Base64 of "not-a-session": a forged session id in a negative test (P0-08).
 292d4a8dcf2243ad555882545c63dd86c5681049:spikes/gateway/test/gateway.test.ts:generic-api-key:206
+# A fake JWT ({"alg":"RS256"}.{"iss":"test"}.signature) and a fake PEM block (body "TESTKEY"):
+# inputs to the error scrubber's test, which checks they are redacted (P1-F4, APP-01).
+5cd7ac57c00b7ec926191bdfaec10c62df19a8a1:packages/github-app/test/diagnostics.test.ts:jwt:59
+5cd7ac57c00b7ec926191bdfaec10c62df19a8a1:packages/github-app/test/diagnostics.test.ts:private-key:60

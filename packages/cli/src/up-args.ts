@@ -6,6 +6,7 @@ export interface UpArgs {
   verify?: boolean;
   repos?: string[];
   app?: string;
+  githubToken?: boolean;
   port: number;
   stateDir: string | undefined;
   webDir: string | undefined;
@@ -36,6 +37,10 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         args.repos.push(v);
         break;
       }
+      case "--github-token":
+        if (inline !== undefined) return { ok: false, message: "--github-token takes no value" };
+        args.githubToken = true;
+        break;
       case "--app": {
         const v = value();
         if (!v || v.startsWith("-")) return { ok: false, message: "--app needs a slug" };
@@ -75,14 +80,15 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         };
     }
   }
-  if ((args.repos || args.app) && !args.verify)
-    return { ok: false, message: "--repo and --app require --verify" };
+  if (args.githubToken && args.app) return { ok: false, message: "Choose --app or --github-token" };
+  if ((args.repos || args.app || args.githubToken) && !args.verify)
+    return { ok: false, message: "--repo, --app and --github-token require --verify" };
   if (args.demo && args.verify) return { ok: false, message: "Choose --demo or --verify" };
   return { ok: true, args };
 }
 
 export const UP_USAGE_LINE =
-  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--demo | --verify [--repo owner/name]... [--app slug]]";
+  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--demo | --verify [--repo owner/name]... [--app slug | --github-token]]";
 
 export const UP_USAGE = `up        Start the local factory: the coordinator's HTTP API and the web app on
           http://127.0.0.1:<port>, over the event store in the state directory.
@@ -94,6 +100,7 @@ up options:
                      nearest .factory/ at or above the current directory, else in it).
   --web-dir <dir>    The built web app (default: apps/web/dist of this checkout).
   --verify           Poll pull requests. --repo owner/name is repeatable; --app selects a stored App.
+  --github-token     Use GITHUB_TOKEN even when an App is stored. Requires checks:write.
   --demo             Serve demo verification runs from an in-memory store. Nothing is
                      written to the state directory.
 `;

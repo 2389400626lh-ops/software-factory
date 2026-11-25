@@ -75,6 +75,39 @@ export const HEAD_HEADER = EVENT_HEAD_HEADER;
 const RUN_ID = /^r_[A-Za-z0-9]{1,40}$/;
 const GATE = /^[a-z][a-z0-9_]{0,62}$/;
 const MAX_ACTION_BYTES = 16 * 1024;
+
+/**
+ * Reads a request body as UTF-8, stopping (and cancelling the body) as soon as it passes `max`
+ * bytes, so an oversized request costs at most `max` bytes of memory. Undefined when too large.
+ */
+export async function readLimited(request: Request, max: number): Promise<string | undefined> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null && /^\d+$/.test(declared) && Number(declared) > max) {
+    await request.body?.cancel().catch(() => {});
+    return undefined;
+  }
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => {});
+      return undefined;
+    }
+    chunks.push(value);
+  }
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(body);
+}
 const SAFE = new Set(["GET", "HEAD", "OPTIONS"]);
 
 function error(c: Context, status: number, message: string, headers: Record<string, string> = {}) {
@@ -192,9 +225,8 @@ export function createApp(options: AppOptions) {
     const type = c.req.header("content-type") ?? "";
     if (!/^application\/json\b/i.test(type))
       return error(c, 415, "content-type must be application/json");
-    const text = await c.req.text();
-    if (new TextEncoder().encode(text).byteLength > MAX_ACTION_BYTES)
-      return error(c, 413, "request body too large");
+    const text = await readLimited(c.req.raw, MAX_ACTION_BYTES);
+    if (text === undefined) return error(c, 413, "request body too large");
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);

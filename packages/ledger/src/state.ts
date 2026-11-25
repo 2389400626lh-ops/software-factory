@@ -90,7 +90,18 @@ export type RunFacts = {
   /** effect.requested artifact hashes for effector effects, by idempotency key. */
   effectHashes: Record<string, string>;
   applied?: Marker & { hash?: string };
-  resolution?: Marker & { kind: "merged" | "closed"; hash?: string; by?: Principal };
+  resolution?: Marker & {
+    kind: "merged" | "closed";
+    hash?: string;
+    /** The change's head commit when it was merged or closed. */
+    headSha?: string;
+    by?: Principal;
+  };
+  /**
+   * The git commit of each of this run's git artifacts (`artifact.recorded`), by artifact hash.
+   * Optional: state folded before the ledger read `artifact.recorded` has none.
+   */
+  commits?: Record<string, string>;
   revert?: Marker;
 };
 

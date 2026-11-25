@@ -11,6 +11,7 @@ import type {
   Principal,
   StageInstance,
 } from "@agentrail/contracts";
+import { entryIdFor } from "./entries.ts";
 import { pickEntry } from "./merge.ts";
 import {
   type GateFacts,
@@ -38,6 +39,7 @@ export const LEDGER_EVENT_TYPES: ReadonlySet<string> = new Set([
   "work_item.classified",
   "run.created",
   "run.status_changed",
+  "artifact.recorded",
   "stage.started",
   "stage.completed",
   "stage.retry_scheduled",
@@ -149,6 +151,10 @@ export function reduceLedger(state: LedgerState, envelope: EventEnvelope): Ledge
     }
     case "ledger.entry_imported": {
       const entry = event.payload.entry;
+      // An entry under another run's id would replace that run's entry (P1-R1a LED-01).
+      if (entry.id !== entryIdFor(entry.runId)) {
+        return state;
+      }
       const prev = own(state.imported, entry.id);
       const next: LedgerEntry = prev ? pickEntry(prev, entry) : entry;
       return next === prev
@@ -156,7 +162,11 @@ export function reduceLedger(state: LedgerState, envelope: EventEnvelope): Ledge
         : { ...state, imported: { ...state.imported, [entry.id]: next } };
     }
     default: {
-      const runId = (event.payload as { runId?: unknown }).runId;
+      // artifact.recorded names its run inside the manifest; every other run event at the top.
+      const runId =
+        event.type === "artifact.recorded"
+          ? event.payload.manifest.producedBy.runId
+          : (event.payload as { runId?: unknown }).runId;
       const prev = typeof runId === "string" ? own(state.runs, runId) : undefined;
       if (!prev) {
         // A run whose run.created this log never saw (a partial log): nothing to attach to.
@@ -351,6 +361,13 @@ function reduceRun(run: RunFacts, event: FactoryEvent, ms: number): RunFacts {
       const hash = own(run.effectHashes, p.idempotencyKey);
       return { ...run, applied: { ...mark, ...(hash === undefined ? {} : { hash }) } };
     }
+    case "artifact.recorded": {
+      const { hash, git } = event.payload.manifest;
+      if (git === undefined || own(run.commits ?? {}, hash) !== undefined) {
+        return run;
+      }
+      return { ...run, commits: { ...run.commits, [hash]: git.commit } };
+    }
     case "change.resolved": {
       // The latest wins: a pull request closed and then reopened and merged ends up merged.
       const p = event.payload;
@@ -360,6 +377,7 @@ function reduceRun(run: RunFacts, event: FactoryEvent, ms: number): RunFacts {
           ...mark,
           kind: p.resolution,
           ...(p.artifactHash === undefined ? {} : { hash: p.artifactHash }),
+          headSha: p.headSha,
           ...(p.by === undefined ? {} : { by: p.by as Principal }),
         },
       };

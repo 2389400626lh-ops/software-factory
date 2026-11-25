@@ -16,7 +16,11 @@ register `createCommandEvaluator()`, `createFailToPassEvaluator()` and
   with Python 3.12+, the project's tools and its test dependencies. For example,
   this repository needs Bun and Node 24. Supply `resolveRunner(name)` to load the
   trusted runner spec. The gate's runner takes precedence over the pass runner.
-  Resolve devcontainers to images before calling the provider.
+  Resolve devcontainers to images before calling the provider. Verifier
+  containers run as UID/GID 65534 with capabilities dropped and
+  no-new-privileges enabled. They default to two CPUs, 2 GiB of memory, and 512
+  processes. Runner resource settings can override CPU and memory. A
+  programmatic runner resolver can also set `resources.pids`.
 - **Local is direct execution.** Set `isolation: "local"` explicitly for trusted
   fixtures or CI jobs. This uses temporary directories and separate process
   groups on the host. The process can access the host filesystem and network at
@@ -32,14 +36,19 @@ register `createCommandEvaluator()`, `createFailToPassEvaluator()` and
 The provider initializes a temporary Git object store on the host, fetches
 the two full commit IDs, then transfers tar snapshots of the tracked trees.
 It overrides Git's release export attributes to preserve tracked files and
-their contents. The snapshots omit Git metadata, untracked files and submodule
-contents. The source can be a local path or a direct HTTPS Git endpoint
+their contents. Each revision gets the base commit's `.factory/` directory
+before any runner setup. The snapshots omit Git metadata, untracked files,
+submodule contents, and symlinks with absolute targets or parent traversals.
+Omitted symlinks are noted in evidence. The source can be a local path or a direct HTTPS Git endpoint
 supporting fetch by commit ID. HTTPS authentication comes from
 `gitAuth(url, signal)` as an `{ authorization }` header value. It is available
 only to the host Git fetch process. Redirects, ambient Git configuration and
 interactive credential prompts are disabled. The engine disposes gate workspaces
 after each attempt and the pass workspace after the execution tier. Disposing
 the pass workspace removes the temporary Git store and any remaining containers.
+On startup, the provider reaps marked resources from dead local owner processes
+with the same name prefix. Docker also removes verifier containers when their
+in-container lifetime ends.
 
 ## Gate decisions
 
@@ -61,15 +70,20 @@ the pass workspace removes the temporary Git store and any remaining containers.
   `node_modules/.bin` or the image PATH. The gate uses the workspace's
   `writeFile` to copy just the selected head tests to base and runs them against
   base code. A workspace without `writeFile` returns an error.
-  Baseline assertion failures must pass by identity on head, and all executed
-  head tests must pass. A head assertion failure gets one rerun in a clean
+  Baseline assertion failures must pass by identity on head. A pytest or
+  Vitest test that could not load on base must pass in the same file on head,
+  and a Go test package that failed to build must run a selected test
+  successfully on head. All executed head tests must pass.
+  A head assertion failure gets one rerun in a clean
   checkout. Recovery marks the gate flaky. Missing tests yield inconclusive
   and missing or malformed reports yield an error. Vitest, Bun, Jest and pytest
   supply JUnit XML. Go supplies `go test -json` records filtered by test names
-  declared in changed files. Both report formats are retained as evidence.
+  declared in changed files. Both report formats are retained as evidence up
+  to 4 MiB per report. Oversized reports produce an error.
 - **`builtin.secret_scan`** supplies only the added lines of modified or
-  renamed text files, at their original line offsets, and whole new files to
-  gitleaks. The scanner uses pinned gitleaks 8.30.1 and its built-in rules.
+  renamed text files, at their original line offsets, and whole new and
+  changed binary files to gitleaks. It masks text by byte, including files
+  encoded outside UTF-8. The scanner uses pinned gitleaks 8.30.1 and its built-in rules.
   The Docker provider sources the executable from a digest-pinned OCI image
   and validates its SHA-256 before transfer. For an offline worker or the local
   provider, `gitleaksPath` points to a verified executable from that image
@@ -79,8 +93,9 @@ the pass workspace removes the temporary Git store and any remaining containers.
   passing result.
 
 The workspace returns capped stdout and stderr in `ExecResult` (64 KiB per
-stream by default) and sends the complete execution streams to the evidence
-sink. The scanner suppresses raw gitleaks output before it reaches those streams.
+stream by default) and stores up to 1 MiB per stream in evidence. The workspace
+drains excess output without retaining it and adds a truncation notice to
+the evidence. The scanner suppresses raw gitleaks output before it reaches those streams.
 
 ## Verification
 
@@ -89,10 +104,10 @@ source ~/.nvm/nvm.sh && nvm use
 bun run check
 CI=true bun run test packages/verifier/test/docker.test.ts
 CI=true bun test packages/verifier/test/docker.test.ts
-docker ps -a --filter 'name=sf-p1-15-' --format '{{.Names}}'   # the Docker test's prefix
+docker ps -a --filter 'name=sf-p1-f2-' --format '{{.Names}}'   # the Docker test's prefix
 docker ps -a --filter 'name=agentrail-verifier' --format '{{.Names}}'   # the product default (`namePrefix`)
 ```
 
-The Docker test builds a fixture image and runs Vitest, pytest, command, and
-gitleaks against local fixture repositories. It reports a skip when Docker is
+The Docker test exercises the default image and builds a fixture image to run
+Vitest, pytest, command, and gitleaks against local fixture repositories. It reports a skip when Docker is
 unavailable locally and fails on a missing daemon when `CI=true`.

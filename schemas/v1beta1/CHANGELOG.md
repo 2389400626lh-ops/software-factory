@@ -2,6 +2,12 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (P1, Wave 3 review fixes)
+
+- **`RunnerSpec.resources.pids`** (optional integer ≥ 1): the most processes a sandbox may run
+  at once. The verifier now limits verifier boxes to 512 processes by default (R1 finding
+  VFR-04); this lets a runner raise or lower it. Additive.
+
 ## Unreleased (P1, Wave 2 contracts)
 
 - **`gate.pass_started` gains an optional `plan`**: each gate's `kind`, `enforcement` and `tier`, in

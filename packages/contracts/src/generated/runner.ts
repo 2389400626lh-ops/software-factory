@@ -33,6 +33,8 @@ export type RunnerSpec = {
     memory_gb: number;
     disk_gb?: number;
     gpu?: number;
+    /** The most processes the sandbox may run at once. The verifier defaults to 512. */
+    pids?: number;
   };
   /** The isolation tiers this runner accepts. */
   isolation?: IsolationTier[];

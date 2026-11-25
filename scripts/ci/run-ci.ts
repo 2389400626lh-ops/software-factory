@@ -3,7 +3,7 @@
  * order, on this machine. Every step runs even if an earlier one fails, so you
  * see everything CI would see. The exit code is 1 if any step failed.
  *
- * Hooks (store-postgres, factory-binary, factory-net, sandbox-suite, gateway-stack) run only
+ * Hooks (store-postgres, factory-binary, factory-net, cel-wasm, sandbox-suite, gateway-stack) run only
  * when their code exists, as decided by scripts/ci/detect-hooks.sh. Each hook script also skips
  * itself locally when it lacks its tool or input.
  *
@@ -44,6 +44,11 @@ const STEPS: Step[] = [
     name: "hook: factory-net",
     argv: ["bash", "scripts/ci/factory-net-test.sh"],
     hook: "factory_net",
+  },
+  {
+    name: "hook: cel-wasm",
+    argv: ["bash", "scripts/ci/cel-wasm-test.sh"],
+    hook: "cel_wasm",
   },
   {
     name: "hook: sandbox-suite",

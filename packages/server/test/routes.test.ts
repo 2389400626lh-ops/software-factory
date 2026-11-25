@@ -13,6 +13,7 @@ import type {
 import { API_ROUTES, validate } from "@agentrail/contracts";
 import { projectLedger } from "@agentrail/ledger";
 import { describe, expect, it, vi } from "vitest";
+import { readLimited } from "../src/app.ts";
 import { HEAD_HEADER, isTimestamp } from "../src/index.ts";
 import { demoApp, demoEvents, demoLive, ORIGIN, OWNER } from "./helpers.ts";
 
@@ -170,6 +171,50 @@ describe("POST runs/:id/actions", () => {
     const big = { kind: "rerun_gate", pad: "x".repeat(20_000) };
     expect((await request(path, post(big))).status).toBe(413);
     expect(actions).not.toHaveBeenCalled();
+  });
+
+  it("stops reading an oversized body at the limit, with or without a content length", async () => {
+    const actions = vi.fn(async () => ({ ok: true }) as const);
+    const { request } = demoApp({ actions });
+    let pulled = 0;
+    const chunk = new TextEncoder().encode(`{"kind":"rerun_gate","pad":"${"x".repeat(4096)}`);
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled++;
+        controller.enqueue(chunk);
+      },
+    });
+    const res = await request(path, {
+      method: "POST",
+      headers: { origin: ORIGIN, "content-type": "application/json" },
+      body: endless,
+      duplex: "half",
+    } as RequestInit);
+    expect(res.status).toBe(413);
+    // 16 KiB is five 4 KiB chunks; a stream read to the end would never finish.
+    expect(pulled).toBeLessThan(10);
+
+    const declared = await request(path, {
+      method: "POST",
+      headers: {
+        origin: ORIGIN,
+        "content-type": "application/json",
+        "content-length": String(1024 * 1024),
+      },
+      body: "{}",
+    });
+    expect(declared.status).toBe(413);
+    expect(actions).not.toHaveBeenCalled();
+  });
+
+  it("reads a body that is exactly at the limit", async () => {
+    expect(
+      await readLimited(new Request("http://x/", { method: "POST", body: "a".repeat(16) }), 16),
+    ).toBe("a".repeat(16));
+    expect(
+      await readLimited(new Request("http://x/", { method: "POST", body: "a".repeat(17) }), 16),
+    ).toBeUndefined();
+    expect(await readLimited(new Request("http://x/", { method: "POST" }), 16)).toBe("");
   });
 
   it("404 for an unknown run", async () => {

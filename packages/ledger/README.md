@@ -79,6 +79,11 @@ pass was `satisfied`. `edits` counts:
 - distinct artifact versions that gate passes saw after it, in the same stage;
 - the merged (`change.resolved.artifactHash`) or applied (`effect.requested.artifactHash`) version,
   if no pass saw it;
+- a merge whose head commit (`change.resolved.headSha`) no recorded artifact had, or whose
+  `artifactHash` was recorded (`artifact.recorded`, `git.commit`) at a different commit: that
+  head is a version nobody verified. A merge reported by `headSha` alone is matched to the
+  recorded artifact at that commit. A run with no recorded git artifacts (an older log) can only
+  compare hashes;
 - approvers' `edit` decisions.
 
 A clean rebase whose approval carried over (`approval.carried_over`) is the same version, not an
@@ -130,7 +135,9 @@ newline. Entries sharing an id are merged first. The same entries always give th
 **Import** (`parseJsonl`, then `planImport(current, incoming)`):
 
 - A line that is not JSON or not a valid `LedgerEntry` is reported with its line number and
-  skipped.
+  skipped. So is an entry whose `id` is not `entryIdFor(runId)`: merging by id would let it
+  replace another run's entry. `planImport` also refuses such entries (`report.rejected`), and
+  the projection ignores a `ledger.entry_imported` that carries one.
 - Entries with the same id merge by a **total order**: more final outcome first (`pending` <
   decided < `reverted`), then higher `version`, then later `updatedAt`, then the canonical JSON
   text. The merge keeps the greatest, so it is commutative, associative and idempotent:

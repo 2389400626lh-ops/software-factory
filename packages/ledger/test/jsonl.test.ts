@@ -143,7 +143,13 @@ describe("import", () => {
     };
     const plan = planImport([merged], [pending]);
     expect(plan.entries).toEqual([merged]);
-    expect(plan.report).toEqual({ added: [], replaced: [], unchanged: ["le_ren1"], conflicts: [] });
+    expect(plan.report).toEqual({
+      added: [],
+      replaced: [],
+      unchanged: ["le_ren1"],
+      conflicts: [],
+      rejected: [],
+    });
   });
 
   it("reports a conflict (same id and version, different content) and resolves it the same way from either side", () => {

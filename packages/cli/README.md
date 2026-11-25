@@ -84,7 +84,7 @@ Details (routes, SSE resume, Host/Origin checks, static serving): [packages/serv
 
 ### `factory up --verify`
 
-Starts the local server and polls pull requests every 30 seconds, verifying each new head (`@agentrail/intake`, `@agentrail/verify`). Repeat `--repo owner/name` to choose repositories; without `--repo` it reads `filter.repos` from the `github.pull_request` intake sources in the nearest `.factory/factory.yaml`. `--app <slug>` picks a stored GitHub App; with no slug, `GITHUB_TOKEN` wins when it is set. The poller resumes from the state directory after a restart. The web app's "Re-run" button re-verifies through the same pipeline.
+Starts the local server and polls pull requests every 30 seconds, verifying each new head (`@agentrail/intake`, `@agentrail/verify`). Repeat `--repo owner/name` to choose repositories; without `--repo` it reads `filter.repos` from the `github.pull_request` intake sources in the nearest `.factory/factory.yaml`. It authenticates as a stored GitHub App when one exists (`--app <slug>` picks one when there are several); `--github-token` uses `GITHUB_TOKEN` instead. At startup it prints which identity it uses and whether that identity can write the "Factory gates" check run. The poller resumes from the state directory after a restart. The web app's "Re-run" button re-verifies through the same pipeline.
 
 ## `factory github-app`
 

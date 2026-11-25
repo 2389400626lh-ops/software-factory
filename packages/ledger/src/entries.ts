@@ -66,9 +66,39 @@ function canonicalHash(run: RunFacts, hash: string): string {
 }
 
 /**
+ * The artifact a merge landed, and whether it is one this run can vouch for. A merge reports its
+ * head commit and, when the observer computed it, the artifact hash. When the run recorded the
+ * commits of its git artifacts, the head commit decides: a head no recorded artifact had is a
+ * version nobody verified (P1-R1a LED-02), and so is a hash whose recorded commit is not the
+ * head. Without recorded commits only the hash can be compared, as before.
+ */
+function mergedArtifact(
+  run: RunFacts,
+  known: ReadonlySet<string>,
+): { hash?: string; unverified: boolean } {
+  const resolution = run.resolution;
+  if (resolution?.kind !== "merged") return { unverified: false };
+  const commits = run.commits ?? {};
+  const head = resolution.headSha;
+  const hash = resolution.hash;
+  if (head === undefined || Object.keys(commits).length === 0) {
+    return hash === undefined ? { unverified: false } : { hash, unverified: false };
+  }
+  if (hash !== undefined) {
+    const commit = own(commits, hash);
+    return { hash, unverified: commit !== undefined && commit !== head };
+  }
+  const atHead = Object.keys(commits).filter((h) => own(commits, h) === head);
+  if (atHead.length === 0) return { unverified: true };
+  const vouched = atHead.find((h) => known.has(canonicalHash(run, h)));
+  return { hash: vouched ?? (atHead[atHead.length - 1] as string), unverified: false };
+}
+
+/**
  * Edits after the first satisfied version: per stage, distinct artifact versions seen after it
- * (rebases that carried approval over are the same version); a merged or applied hash no pass saw;
- * and approvers' 'edit' decisions.
+ * (rebases that carried approval over are the same version); a merged or applied version no pass
+ * saw (a merge at a head commit no recorded artifact had counts too); and approvers' 'edit'
+ * decisions.
  */
 export function editsOf(run: RunFacts): number {
   let edits = run.approval.edits;
@@ -88,7 +118,11 @@ export function editsOf(run: RunFacts): number {
     for (const h of after) known.add(h);
     edits += after.size;
   }
-  const finalHash = run.resolution?.kind === "merged" ? run.resolution.hash : run.applied?.hash;
+  const merged = mergedArtifact(run, known);
+  if (merged.unverified) {
+    return edits + 1;
+  }
+  const finalHash = run.resolution?.kind === "merged" ? merged.hash : run.applied?.hash;
   if (finalHash !== undefined) {
     const final = canonicalHash(run, finalHash);
     if (anyPassed ? !known.has(final) : lastSeen !== undefined && final !== lastSeen) {

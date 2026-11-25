@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { promisify } from "node:util";
+import { dockerOwnerLabels } from "@agentrail/sandbox/docker";
 import { VerifierError } from "./checkout.ts";
 
 export const GITLEAKS_VERSION = "8.30.1";
@@ -37,6 +38,10 @@ export async function scannerBinary(
           "none",
           "--name",
           name,
+          ...Object.entries(dockerOwnerLabels(namePrefix)).flatMap(([key, value]) => [
+            "--label",
+            `${key}=${value}`,
+          ]),
           "--entrypoint",
           "cat",
           dockerImage,

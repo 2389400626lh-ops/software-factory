@@ -33,7 +33,7 @@ Install the App on each repository it reads, including a private fork when readi
 
 `request(relativePath, decode, options)` and `pages(relativePath, decodePage, options)` return `{ ok: true, value }` or `{ ok: false, error: { status, message } }`. Status zero denotes a local, decoding or transport failure. Paths are relative to the API prefix. Pagination follows same-origin Link headers within that prefix. Requests reject redirects, redact authentication credentials from server errors, and carry the User-Agent `agentrail-software-factory`.
 
-Each request has a 90-second deadline covering the response body and retries. Two rate-limit retries are allowed by default. The client respects Retry-After and primary quota reset times. A secondary limit without a header begins with a one-minute delay. A wait exceeding the configured maximum returns the error immediately. Configure these with `timeoutMs`, `maxRetries`, and `maxRetryDelayMs`. HTTP 5xx and ambiguous network failures return directly to the caller. [GitHub rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)
+Each request has a 90-second deadline covering the response body and retries. Two rate-limit retries are allowed by default. The client respects Retry-After and primary quota reset times. A secondary limit without a header begins with a one-minute delay. A wait exceeding the configured maximum returns the error immediately. Configure these with `timeoutMs`, `maxRetries`, and `maxRetryDelayMs`. Reads retry HTTP 5xx and network failures with bounded exponential backoff. Check completion retries from the acknowledged annotation offset. Ambiguous check creation failures return to the caller. [GitHub rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)
 
 ## Change identity and reader
 
@@ -45,11 +45,11 @@ The manifest hash is `sha256:` plus lowercase hex SHA-256 of UTF-8 `JSON.stringi
 
 Persist this entire pointer in the artifact manifest to reproduce the hash. PR title, labels, author and patch text are outside the hash. File pagination must return the declared number of distinct paths and the PR revisions must match a second metadata read. GitHub exposes at most 3,000 PR files. A larger or incomplete result fails closed. Copied files map to additions. For the file-list binary flag, GitHub exposes a missing patch and zero line counts as an indirect signal. Empty files and mode-only changes can also have that shape, and pure renames have no textual patch. [GitHub pull requests](https://docs.github.com/en/rest/pulls/pulls)
 
-The reader caches the SHA-pinned three-dot comparison and contents. It returns bytes for UTF-8 text files up to 1 MiB, including empty files. Missing entries, directories, larger files, NUL-containing content and invalid UTF-8 return null. Other API errors propagate as sanitized exceptions through the shared ChangeReader interface.
+The reader caches the SHA-pinned three-dot comparison and contents. It returns bytes for text and binary files up to 16 MiB. Files above the inline contents limit are streamed from the SHA-pinned raw representation and checked against the declared length. Missing entries and directories return null. Larger files raise an error naming the path. Other API errors propagate as sanitized exceptions through the shared ChangeReader interface.
 
 ## Gates and evidence
 
-Register `githubGateEvaluator(client)` for both external-tier kinds. Required checks use explicit names or classic base-branch protection, including App IDs when supplied. Empty requirements and absent required checks fail closed. Use explicit CI names if branch protection also requires the aggregate `Factory gates` check, to avoid a self-dependency. The external gate waits for its configured `name` to appear. Both read check runs and the newest status per context for the exact head SHA. Every matching source must report success. Pending results poll until the resolved timeout or caller cancellation. A transport failure yields a gate error.
+Register `githubGateEvaluator(client)` for both external-tier kinds. Required checks use explicit names or classic base-branch protection, including App IDs when supplied. The branch-protection list excludes the aggregate `Factory gates` check. Empty requirements fail closed. Missing checks remain pending until the timeout. The external gate waits for its configured `name` to appear. Both read check runs and the newest status per context for the exact head SHA. Every matching source must report success. Pending results use per-page ETags and increasing polling intervals up to one minute while observations stay the same. A transport failure yields a gate error.
 
 Call `startCheckRun(client, slug, headSha, detailsUrl?)` once per pass and retain its numeric ID. Supply that ID and the pass's immutable EvidenceCard to `finishCheckRun(client, slug, id, card)`. Use one publisher per pass. On a partial update, call finish again with the same card. It reads the server's annotation count before appending remaining findings. The final batch sets the conclusion.
 
@@ -59,7 +59,7 @@ The summary identifies the run, artifacts and evidence bundle, followed by the g
 | --- | --- |
 | A non-shadow gate references an artifact outside the card's approving set | `action_required` |
 | Mandatory failure or gate error | `failure` |
-| Non-shadow inconclusive result or unfinished mandatory gate | `action_required` |
+| Mandatory inconclusive result or unfinished mandatory gate | `action_required` |
 | Only shadow gates, no gates, or an advisory gate without a pass | `neutral` |
 | Remaining completed pass, including recorded mandatory waivers | `success` |
 

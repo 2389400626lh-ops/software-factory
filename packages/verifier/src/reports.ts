@@ -6,6 +6,7 @@ export type TestCase = {
   name: string;
   status: "passed" | "failed" | "error" | "skipped";
   durationMs: number;
+  collectionError?: boolean;
 };
 
 function milliseconds(value: unknown): number {
@@ -48,7 +49,10 @@ export function parseJUnit(xml: string): TestCase[] {
       caseDepth = depth;
     }
     if (current && depth === caseDepth + 1) {
-      if (local === "error") current.status = "error";
+      if (local === "error") {
+        current.status = "error";
+        if (attributes.message?.value === "collection failure") current.collectionError = true;
+      }
       if (local === "failure" && current.status !== "error") current.status = "failed";
       if (local === "skipped" && current.status === "passed") current.status = "skipped";
     }
@@ -65,11 +69,18 @@ export function parseJUnit(xml: string): TestCase[] {
   return tests;
 }
 
-export function parseGoReport(report: string): TestCase[] {
+export function parseGoReport(report: string, packageBuildFailures?: Set<string>): TestCase[] {
   const tests: TestCase[] = [];
   for (const line of report.split("\n")) {
     if (!line.trim()) continue;
     const event = JSON.parse(line);
+    if (
+      typeof event?.Package === "string" &&
+      event.Action === "fail" &&
+      event.FailedBuild === `${event.Package} [${event.Package}.test]`
+    ) {
+      packageBuildFailures?.add(event.Package);
+    }
     if (typeof event?.Test !== "string" || typeof event?.Package !== "string") continue;
     const status =
       event.Action === "pass"

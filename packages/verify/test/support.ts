@@ -133,33 +133,59 @@ export async function fakePull(repo: FixtureRepo, spec: PrSpec): Promise<FakePR>
   };
 }
 
+/**
+ * GitHub's issue timeline, which the fake GitHub doesn't serve: `events` holds each PR's timeline
+ * event names, oldest first. Wraps `fetch`; every other request goes to the fake.
+ */
+export function timelineFetch(
+  events: Map<number, string[]>,
+  next: (url: URL, init: RequestInit) => Promise<Response> = (url, init) => fetch(url, init),
+) {
+  return async (url: URL, init: RequestInit): Promise<Response> => {
+    const m = /\/repos\/[^/]+\/[^/]+\/issues\/(\d+)\/timeline$/.exec(url.pathname);
+    if (!m || (init.method ?? "GET") !== "GET") return next(url, init);
+    const body = (events.get(Number(m[1])) ?? []).map((event, i) => ({ id: i + 1, event }));
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+}
+
 export async function fakeGitHub(repo: FixtureRepo, pulls: FakePR[]) {
   const seed: FakeRepo = { slug: SLUG, cloneUrl: repo.dir, pulls, checks: [] };
   const fake = await createFakeGitHub({ repos: [seed] });
+  const timelines = new Map<number, string[]>();
   return {
     fake,
     seed,
-    /** A client with a writable test token. `patch` rewrites PR JSON (the fake has no `state`). */
+    timelines,
+    /** Adds a `reopened` event to a PR's timeline. */
+    reopen(number: number) {
+      timelines.set(number, [...(timelines.get(number) ?? []), "closed", "reopened"]);
+    },
+    /** A fetch that serves the timeline and passes the rest to the fake. */
+    fetch: timelineFetch(timelines),
+    /**
+     * A client with a writable test token, and the timeline route. `patch` rewrites PR JSON (the
+     * fake has no `state`).
+     */
     client(patch?: (pr: Record<string, unknown>) => void): GitHubClient {
       return createGitHubClient({
         baseUrl: fake.baseUrl,
         tokenProvider: { getToken: async () => ({ ok: true, value: TOKEN }) },
         maxRetries: 0,
-        ...(patch
-          ? {
-              async fetch(url: URL, init: RequestInit) {
-                const response = await fetch(url, init);
-                if ((init.method ?? "GET") !== "GET" || !/\/pulls\/\d+$/.test(url.pathname))
-                  return response;
-                const body = (await response.json()) as Record<string, unknown>;
-                patch(body);
-                return new Response(JSON.stringify(body), {
-                  status: response.status,
-                  headers: { "content-type": "application/json" },
-                });
-              },
-            }
-          : {}),
+        fetch: timelineFetch(timelines, async (url, init) => {
+          const response = await fetch(url, init);
+          if (!patch || (init.method ?? "GET") !== "GET" || !/\/pulls\/\d+$/.test(url.pathname))
+            return response;
+          const body = (await response.json()) as Record<string, unknown>;
+          patch(body);
+          return new Response(JSON.stringify(body), {
+            status: response.status,
+            headers: { "content-type": "application/json" },
+          });
+        }),
       });
     },
     async replace(pr: FakePR) {
