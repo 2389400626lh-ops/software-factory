@@ -31,6 +31,7 @@ function fakeWorkspace() {
     readFile: vi.fn<ExecutionWorkspace["readFile"]>(async () => null),
     writeFile: vi.fn<NonNullable<ExecutionWorkspace["writeFile"]>>(async () => {}),
     installScanner: vi.fn(async () => {}),
+    reset: vi.fn<NonNullable<ExecutionWorkspace["reset"]>>(async () => {}),
     async dispose() {},
   };
   return workspace;
@@ -97,7 +98,10 @@ describe("fail-to-pass gate", () => {
     workspace.exec
       .mockResolvedValueOnce(exit(1))
       .mockResolvedValueOnce(exit(1))
-      .mockResolvedValueOnce(exit());
+      .mockImplementationOnce(async () => {
+        expect(workspace.reset).toHaveBeenCalledWith("head");
+        return exit();
+      });
     workspace.readFile
       .mockResolvedValueOnce(testReport("<failure/>"))
       .mockResolvedValueOnce(testReport("<failure/>"))
@@ -130,6 +134,51 @@ describe("fail-to-pass gate", () => {
     expect(workspace.exec.mock.calls.length).toBe(1);
   });
 
+  it("matches a nested pytest collection failure to passing tests in the same file", async () => {
+    const workspace = fakeWorkspace();
+    const path = "tests/unit/test_fix.py";
+    workspace.exec.mockResolvedValueOnce(exit(2)).mockResolvedValueOnce(exit());
+    workspace.readFile
+      .mockResolvedValueOnce(
+        encode(
+          '<testsuite><testcase classname="" name="tests.unit.test_fix"><error message="collection failure"/></testcase></testsuite>',
+        ),
+      )
+      .mockResolvedValueOnce(
+        encode(
+          '<testsuite><testcase classname="tests.unit.test_fix" name="test_fix"/></testsuite>',
+        ),
+      );
+    const outcome = await createFailToPassEvaluator().evaluate(
+      gateContext(spec, {
+        workspace,
+        change: { ...fakeChange, files: [{ ...testFile, path }] },
+        reader: reader({ [path]: "from new_module import fix" }),
+      }),
+    );
+    expect(outcome.result).toBe("pass");
+  });
+
+  it("fails when the selected tests already pass on base", async () => {
+    const workspace = fakeWorkspace();
+    workspace.readFile.mockResolvedValue(testReport(""));
+    expect(
+      await createFailToPassEvaluator().evaluate(gateContext(spec, { ...common, workspace })),
+    ).toMatchObject({ result: "fail", summary: "Changed tests already pass on base" });
+  });
+
+  it("refuses oversized reports before parsing or storing them", async () => {
+    const workspace = fakeWorkspace();
+    workspace.readFile.mockResolvedValue(new Uint8Array(4 * 1024 * 1024 + 1));
+    const { evidence, stored } = evidenceRecorder();
+    expect(
+      await createFailToPassEvaluator().evaluate(
+        gateContext(spec, { ...common, workspace, evidence }),
+      ),
+    ).toMatchObject({ result: "error", summary: "Base test report exceeds the 4 MiB limit" });
+    expect(stored.some((item) => item.kind === "junit")).toBe(false);
+  });
+
   it("requires the same failing test to actually execute on head", async () => {
     const workspace = fakeWorkspace();
     workspace.exec.mockResolvedValueOnce(exit(1)).mockResolvedValueOnce(exit());
@@ -154,6 +203,27 @@ describe("fail-to-pass gate", () => {
 });
 
 describe("secret scan", () => {
+  it("rejects a scanner location outside the files it scanned", async () => {
+    const workspace = fakeWorkspace();
+    workspace.exec.mockResolvedValueOnce(exit(3));
+    workspace.readFile.mockResolvedValueOnce(encode('[{"path":"other.txt","line":1}]'));
+    const file = { ...testFile, status: "added" as const };
+    const outcome = await secretScanEvaluator.evaluate(
+      gateContext(
+        { kind: "builtin.secret_scan", enforcement: "hard_mandatory" },
+        {
+          workspace,
+          change: { ...fakeChange, files: [file] },
+          reader: reader({ [file.path]: "test-token-fake" }),
+        },
+      ),
+    );
+    expect(outcome).toMatchObject({
+      result: "error",
+      summary: "Secret scan reported an invalid source location",
+    });
+  });
+
   it("handles context, removals and Git-quoted file paths", () => {
     const diff =
       'diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\n' +

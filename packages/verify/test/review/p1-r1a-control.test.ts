@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import { buildVerifier, memoryEvidenceSink } from "../../src/index.ts";
 import { fixtureRepo } from "../support.ts";
 
-it.skip("VER-06: a command inspecting a factory-owned control file sees the base version", async () => {
+it("VER-06: a command inspecting a factory-owned control file sees the base version", async () => {
   const repo = await fixtureRepo("sf-p1-r1a-control-");
   try {
     const path = ".factory/policy/revision.txt";

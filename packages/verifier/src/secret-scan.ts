@@ -73,15 +73,21 @@ export function addedLineNumbers(patch: string, paths: ReadonlySet<string>) {
 }
 
 function addedContent(file: ChangeFile, bytes: Uint8Array, lines: ReadonlySet<number> | undefined) {
-  if (file.status === "added") return bytes;
+  if (file.status === "added" || file.binary) return bytes;
   if (!lines || lines.size !== file.added) {
     throw new VerifierError("Secret scan could not account for all added lines in the diff");
   }
-  const content = text.decode(bytes).split("\n");
-  if ([...lines].some((line) => line < 1 || line > content.length)) {
+  const content = new Uint8Array(bytes.length);
+  let line = 1;
+  let size = 0;
+  for (const byte of bytes) {
+    if (byte === 10 || lines.has(line)) content[size++] = byte;
+    if (byte === 10) line++;
+  }
+  if ([...lines].some((number) => number < 1 || number > line)) {
     throw new VerifierError("Secret scan diff does not match the head file");
   }
-  return encode.encode(content.map((line, index) => (lines.has(index + 1) ? line : "")).join("\n"));
+  return content.subarray(0, size);
 }
 
 // Scanner output may contain matched source text even with redaction enabled. Keep the raw
@@ -104,7 +110,14 @@ try:
     ], cwd=control, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
     if status not in (0, 3):
         sys.exit(2)
-    findings = json.loads(raw.read_text()) if raw.exists() else []
+    if raw.exists():
+        with raw.open("rb") as report:
+            data = report.read(4 * 1024 * 1024 + 1)
+        if len(data) > 4 * 1024 * 1024:
+            sys.exit(2)
+        findings = json.loads(data)
+    else:
+        findings = []
     if (status == 3) != bool(findings):
         sys.exit(2)
     projected = [{
@@ -124,14 +137,14 @@ export const secretScanEvaluator: GateEvaluator = {
     return inExecution(ctx, async (workspace, signal, evidence) => {
       const files = ctx.change.files.filter(
         (file) =>
-          file.status === "added" || (file.status !== "removed" && !file.binary && file.added > 0),
+          file.status === "added" || (file.status !== "removed" && (file.binary || file.added > 0)),
       );
       if (!files.length) return { result: "pass", summary: "No added content to scan" };
       const write = workspace.writeFile?.bind(workspace);
       if (!write || !workspace.installScanner)
         throw new VerifierError("Secret scan needs a dedicated verifier scanner");
       const modified = new Set(
-        files.filter((file) => file.status !== "added").map((file) => file.path),
+        files.filter((file) => file.status !== "added" && !file.binary).map((file) => file.path),
       );
       const additions = modified.size
         ? addedLineNumbers(await ctx.reader.patch(), modified)

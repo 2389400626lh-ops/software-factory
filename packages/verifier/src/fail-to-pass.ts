@@ -15,6 +15,7 @@ import {
 import {
   type ExecutionWorkspace,
   inExecution,
+  REPORT_LIMIT,
   RUNNER_IMAGE_HINT,
   relativePath,
 } from "./workspace.ts";
@@ -45,6 +46,7 @@ async function select(ctx: GateContext, options: FailToPassOptions) {
   for (const file of ctx.change.files) {
     if (file.status === "removed" || file.binary) continue;
     const path = relativePath(file.path);
+    if (path.split("/")[0]?.toLowerCase() === ".factory") continue;
     if (options.testGlobs && !options.testGlobs.some((glob) => matchesGlob(path, glob))) continue;
     if (!isTest(path, options.testGlobs !== undefined)) continue;
     const bytes = await ctx.reader.readFile("head", path);
@@ -123,6 +125,15 @@ async function runTests(
         reproduce,
       },
     } as const;
+  if (bytes.length > REPORT_LIMIT) {
+    return {
+      outcome: {
+        result: "error",
+        summary: `${stage} test report exceeds the 4 MiB limit`,
+        reproduce,
+      },
+    } as const;
+  }
   evidence.push(
     await ctx.evidence.put({
       kind: junit ? "junit" : "report",
@@ -132,14 +143,43 @@ async function runTests(
     }),
   );
   let tests: TestCase[];
+  const buildFailures = new Set<string>();
   try {
-    tests = (junit ? parseJUnit : parseGoReport)(text.decode(bytes));
+    const reportText = text.decode(bytes);
+    tests = junit ? parseJUnit(reportText) : parseGoReport(reportText, buildFailures);
   } catch {
     return {
       outcome: { result: "error", summary: `${stage} test report was malformed`, reproduce },
     } as const;
   }
-  return { tests, code: result.code, reproduce };
+  return { tests, buildFailures, code: result.code, reproduce };
+}
+
+function reportPath(path: string, cwd: string) {
+  return posix.normalize(posix.isAbsolute(path) ? path : posix.join(cwd, path));
+}
+
+function pytestModule(path: string) {
+  return path.replace(/\.py$/, "").replaceAll("/", ".");
+}
+
+/** Identify file-level failures the frameworks report before they discover any tests. */
+function unloadableFile(group: TestGroup, test: TestCase) {
+  if (group.framework === "pytest" && test.collectionError) {
+    const paths = group.paths.filter((path) => test.name === pytestModule(path));
+    return paths.length === 1 ? paths[0] : undefined;
+  }
+  if (group.framework === "vitest" && test.status === "failed" && test.name === test.className) {
+    return group.paths.find((path) => reportPath(test.name, group.cwd) === path);
+  }
+}
+
+function passedInFile(group: TestGroup, path: string, test: TestCase) {
+  if (test.status !== "passed") return false;
+  if (test.file && reportPath(test.file, group.cwd) === path) return true;
+  if (group.framework === "vitest") return reportPath(test.className, group.cwd) === path;
+  const module = pytestModule(path);
+  return test.className === module || test.className.startsWith(`${module}.`);
 }
 
 function withoutPassed(baseline: TestCase[], head: TestCase[]) {
@@ -181,32 +221,52 @@ export function createFailToPassEvaluator(options: FailToPassOptions = {}): Gate
             "Base",
           );
           if (baseline.outcome) return baseline.outcome;
-          if (!baseline.tests.some((test) => test.status !== "skipped")) {
+          const selectedBuildFailures =
+            group.framework === "go" && baseline.code === 1 ? [...baseline.buildFailures] : [];
+          const loadFailures = new Map<TestCase, string>();
+          for (const test of baseline.tests) {
+            const path = unloadableFile(group, test);
+            if (path) loadFailures.set(test, path);
+          }
+          if (
+            !selectedBuildFailures.length &&
+            !baseline.tests.some((test) => test.status !== "skipped")
+          ) {
             return {
               result: "inconclusive",
               summary: "Base test run had no executed tests",
               reproduce: baseline.reproduce,
             };
           }
-          const failed = baseline.tests.filter((test) => test.status === "failed");
-          const errors = baseline.tests.filter((test) => test.status === "error");
-          const baselineFindings = findingsFor("base", failed);
+          const failed = baseline.tests.filter(
+            (test) => test.status === "failed" && !loadFailures.has(test),
+          );
+          const errors = baseline.tests.filter(
+            (test) => test.status === "error" && !loadFailures.has(test),
+          );
+          const regressed = failed.length + loadFailures.size + selectedBuildFailures.length;
+          const baselineFindings = findingsFor("base", [...failed, ...loadFailures.keys()]);
           if (
             errors.length ||
-            (baseline.code !== 0 && !failed.length) ||
-            (baseline.code === 0 && failed.length)
+            (baseline.code !== 0 && !regressed) ||
+            (baseline.code === 0 && regressed)
           ) {
             return {
               result: "error",
               summary: "Base test run did not establish a test regression",
-              findings: findingsFor("base", [...errors, ...failed]),
+              findings: [...findingsFor("base", errors), ...baselineFindings],
               reproduce: baseline.reproduce,
             };
           }
           findings.push(
             ...baselineFindings.map((finding) => ({ ...finding, severity: "info" as const })),
+            ...selectedBuildFailures.map((pkg) => ({
+              severity: "info" as const,
+              message: "Base test package failed to build",
+              test: pkg,
+            })),
           );
-          fixed += failed.length;
+          fixed += regressed;
 
           let head = await runTests(workspace, write, ctx, evidence, signal, "head", group, "Head");
           if (head.outcome) return head.outcome;
@@ -233,10 +293,24 @@ export function createFailToPassEvaluator(options: FailToPassOptions = {}): Gate
           const missing = withoutPassed([...failed, ...firstFailures], head.tests).filter(
             (test) => !remaining.some((other) => testId(test) === testId(other)),
           );
+          const missingFiles = [...new Set(loadFailures.values())].filter(
+            (path) => !head.tests.some((test) => passedInFile(group, path, test)),
+          );
+          const missingPackages = selectedBuildFailures.filter(
+            (pkg) =>
+              !head.tests.some(
+                (test) =>
+                  test.status === "passed" &&
+                  test.className === pkg &&
+                  group.goTests.includes(test.name),
+              ),
+          );
           if (
             head.code !== 0 ||
             remaining.length ||
             missing.length ||
+            missingFiles.length ||
+            missingPackages.length ||
             !head.tests.some((test) => test.status === "passed")
           ) {
             const failedHead = findingsFor("head", remaining);
@@ -245,7 +319,20 @@ export function createFailToPassEvaluator(options: FailToPassOptions = {}): Gate
               test: displayName(test),
               message: "Expected a passing head result for this test",
             }));
-            const ids = [...new Set([...remaining, ...missing].map(testId))].sort();
+            for (const test of [...missingFiles, ...missingPackages]) {
+              missingHead.push({
+                severity: "high",
+                test,
+                message: "Expected passing head tests for this file or package",
+              });
+            }
+            const ids = [
+              ...new Set([
+                ...[...remaining, ...missing].map(testId),
+                ...missingFiles.map((path) => JSON.stringify(["file", path])),
+                ...missingPackages.map((pkg) => JSON.stringify(["package", pkg])),
+              ]),
+            ].sort();
             return {
               result: "fail",
               summary: "Changed tests did not pass on head",

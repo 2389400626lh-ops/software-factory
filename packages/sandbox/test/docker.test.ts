@@ -13,7 +13,10 @@ sandboxConformance(
   { describe, it },
   "Docker",
   () =>
-    createDockerProvider({ image: "sf-p0-17-reference:local", containerNamePrefix: "sf-p0-17" }),
+    createDockerProvider({
+      image: "sf-p0-17-reference:local",
+      containerNamePrefix: "sf-p1-f2-sandbox",
+    }),
   {
     ...(process.env.SANDBOX_REFERENCE_TESTS === "1" ? {} : { skip: "run fixtures/check.sh" }),
     capabilities: dockerCapabilities,
