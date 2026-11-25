@@ -370,6 +370,7 @@ export function scriptedEffectors(script: Record<string, EffectScript[]> = {}): 
 export const SIMULATED = {
   owner: { kind: "user", id: "owner" } as Principal,
   reviewer: { kind: "user", id: "reviewer" } as Principal,
+  secondReviewer: { kind: "user", id: "second-reviewer" } as Principal,
   requester: { kind: "user", id: "requester" } as Principal,
   agent: { kind: "bot", id: "factory[bot]" } as Principal,
 };

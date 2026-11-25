@@ -62,6 +62,14 @@ const fail = <T>(code: string, message: string): Result<T> => ({
 });
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/**
+ * The WorkItem schema wants a dotted source type (`github.issue`); the contract also names `web`
+ * and `cron`, which become `factory.web` and `factory.cron`.
+ */
+export function sourceType(type: string): string {
+  return type.includes(".") ? type : `factory.${type}`;
+}
+
 function jsonType(v: unknown) {
   return Array.isArray(v) ? "array" : v === null ? "null" : typeof v;
 }
@@ -116,7 +124,7 @@ export function createCoordinator(options: CoordinatorOptions): Coordinator {
           title: request.title,
           ...(request.body === undefined ? {} : { body: request.body }),
           source: {
-            type: request.source.type,
+            type: sourceType(request.source.type),
             ...(request.source.externalId === undefined
               ? {}
               : { externalId: request.source.externalId }),

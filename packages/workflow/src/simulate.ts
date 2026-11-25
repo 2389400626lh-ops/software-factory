@@ -26,6 +26,7 @@ import type { ApprovalPolicies, CostEstimator, TriageResult } from "./contract.t
 import { createCoordinator } from "./coordinator.ts";
 import { workflowEngine } from "./engine.ts";
 import { memoryStore } from "./memory-store.ts";
+import { replayStore } from "./replay.ts";
 import { createScheduler } from "./scheduler.ts";
 import {
   type AgentScript,
@@ -76,6 +77,8 @@ export type SimulationResult = {
   events: FactoryEvent[];
   /** What each scripted person did. */
   actions: { kind: string; stage?: string; detail?: string }[];
+  /** Whether folding the log from scratch gives the stored projections. */
+  replayMatches: boolean;
 };
 
 const START = Date.parse("2026-01-05T09:00:00.000Z");
@@ -100,7 +103,9 @@ export async function simulate(
     store: memoryStore(),
     node: "simulate",
     blobs,
-    approvals: scenario.policies ?? simpleApprovalPolicies({ approvers: [SIMULATED.reviewer] }),
+    approvals:
+      scenario.policies ??
+      simpleApprovalPolicies({ approvers: [SIMULATED.reviewer, SIMULATED.secondReviewer] }),
     budget: simpleBudgetPolicy(),
     effectors,
     identity: { owner: SIMULATED.owner, agent: SIMULATED.agent, overrideActors: [SIMULATED.owner] },
@@ -174,6 +179,13 @@ export async function simulate(
       const raw = scenario.approvals?.[cur.stage.id]?.[count] ?? "approve";
       const step = typeof raw === "string" ? { decision: raw } : raw;
       const comment = step.comment ?? (step.decision === "approve" ? undefined : "Please revise.");
+      // The next eligible person who hasn't decided yet.
+      const decided = (p: Principal) =>
+        a.decisions.some((d) => d.actor.kind === p.kind && d.actor.id === p.id);
+      const actor = a.quorum
+        .flatMap((q) => q.eligible ?? [])
+        .find((p) => p.kind === "user" && !decided(p));
+      if (!actor) break;
       const r = await coordinator.act(
         runId,
         {
@@ -183,7 +195,7 @@ export async function simulate(
           bindsTo: a.bindsTo,
           ...(comment ? { comment } : {}),
         },
-        SIMULATED.reviewer,
+        actor,
         key,
       );
       actions.push({
@@ -253,5 +265,6 @@ export async function simulate(
     path,
     events,
     actions,
+    replayMatches: (await replayStore(engine)).matches,
   };
 }
