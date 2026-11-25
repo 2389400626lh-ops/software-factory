@@ -106,6 +106,7 @@ export const V0_CAPABILITIES: Capabilities = {
   workItems: false,
   workflows: false,
   blobs: false,
+  agents: false,
 };
 
 /**
@@ -120,7 +121,26 @@ export const AGENT_CAPABILITIES: Capabilities = {
   workItems: true,
   workflows: true,
   blobs: true,
+  agents: true,
 };
+
+/**
+ * What a server that says what it can do (`HealthResponse.capabilities`) may be offered:
+ * `agents` is everything of Milestone 1b, `verify` alone is a verify-only server, and neither
+ * is a server that only reads (no action at all). Undefined when the server sends no list (an
+ * older server): probe it instead.
+ */
+export function capabilitiesFromHealth(health: HealthResponse): Capabilities | undefined {
+  const list = health.capabilities;
+  if (!Array.isArray(list)) return undefined;
+  if (list.includes("agents")) {
+    // An agent server without `verify` has no verify-only runs, but its own runs' gates still
+    // re-run through the coordinator, so the action set stays the API's
+    return AGENT_CAPABILITIES;
+  }
+  if (list.includes("verify")) return V0_CAPABILITIES;
+  return { ...V0_CAPABILITIES, actions: new Set<RunAction["kind"]>() };
+}
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -201,7 +221,12 @@ const isLedgerResponse = (v: unknown): v is LedgerResponse =>
       Array.isArray(e.gates),
   );
 const isHealthResponse = (v: unknown): v is HealthResponse =>
-  isObject(v) && v.ok === true && typeof v.version === "string" && v.mode === "local";
+  isObject(v) &&
+  v.ok === true &&
+  typeof v.version === "string" &&
+  v.mode === "local" &&
+  (v.capabilities === undefined ||
+    (Array.isArray(v.capabilities) && v.capabilities.every((c) => typeof c === "string")));
 const isPrincipal = (v: unknown): v is MeResponse =>
   isObject(v) && typeof v.id === "string" && typeof v.kind === "string";
 const isRange = (v: unknown): boolean =>
@@ -471,6 +496,8 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
   return {
     source: "api",
     capabilities,
+    // In solo mode GET me is the factory's owner
+    ownerId: me.id,
     connection,
     subscribeConnection(listener) {
       connectionListeners.add(listener);
@@ -632,9 +659,10 @@ function randomKey(): string {
 }
 
 /**
- * Which server is this? The contract has no capability list, so the client asks the two
- * Milestone 1b GET routes: a server that lists work items runs agents (and takes decisions and
- * every action kind); a verify-only server answers 404 or 501. Never throws.
+ * Which server is this, when its /health has no capability list (a server from before Wave 8)?
+ * The client asks the two Milestone 1b GET routes: a server that lists work items runs agents
+ * (and takes decisions and every action kind); a verify-only server answers 404 or 501. Never
+ * throws. A server that sends `HealthResponse.capabilities` is never probed.
  */
 export async function probeCapabilities(
   fetchFn: FetchLike,
@@ -673,7 +701,10 @@ export type Connected =
   | { ok: true; client: HttpClient; health: HealthResponse }
   | { ok: false; error: string };
 
-/** Asks /health and /me, then builds the client. Never throws. */
+/**
+ * Asks /health and /me, then builds the client. What the server can do comes from /health's
+ * `capabilities`; only a server that doesn't send them is probed. Never throws.
+ */
 export async function connectHttpClient(opts: ConnectOptions): Promise<Connected> {
   const base = opts.baseUrl ?? "";
   const timers = opts.timers;
@@ -690,7 +721,8 @@ export async function connectHttpClient(opts: ConnectOptions): Promise<Connected
     const init: RequestInit = controller ? { signal: controller.signal } : {};
     const health = await getJson(opts.fetch, `${base}${ROUTES.health}`, isHealthResponse, init);
     const me = await getJson(opts.fetch, `${base}${ROUTES.me}`, isPrincipal, init);
-    const capabilities = await probeCapabilities(opts.fetch, base, init);
+    const capabilities =
+      capabilitiesFromHealth(health) ?? (await probeCapabilities(opts.fetch, base, init));
     return { ok: true, health, client: createHttpClient({ ...opts, me, capabilities }) };
   } catch (e) {
     if (timedOut) return { ok: false, error: `No answer from ${ROUTES.health} in ${timeoutMs} ms` };

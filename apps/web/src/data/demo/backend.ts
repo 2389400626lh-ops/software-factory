@@ -111,6 +111,21 @@ export function viewerRights(approval: StoredApproval, viewer: Principal): Appro
 
 const openApproval = (r: AgentRun) => r.approvals.findLast((a) => a.status === "open");
 
+/**
+ * Who may answer a question, steer or retry a run: the engine's rule (packages/workflow,
+ * `requireSteerer`): the requester, whoever started the run, or the factory's owner.
+ */
+export function maySteer(r: AgentRun, actor: Principal): boolean {
+  return [r.workItem.requester, r.run.initiator, OWNER].some((p) => p?.id === actor.id);
+}
+
+/** The engine refuses `retry` on a gate failure, except after the merge (`verify_live`). */
+export function retryRefusal(r: AgentRun): string | undefined {
+  if (r.run.blocked?.reason !== "gate_failed") return undefined;
+  if (r.run.currentStage === "verify_live") return undefined;
+  return "Gate failures need guidance, a waiver or a rejection, not a retry.";
+}
+
 /** A rough class from the words of a request, for the estimate's basis. */
 function classOf(request: WorkItemCreateRequest): { cls: string; risk: "low" | "medium" } {
   const text =
@@ -284,6 +299,11 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
       case "answer": {
         if (status !== "awaiting_input" || r.question?.questionId !== q.questionId)
           return refuse("not_applicable", "That question is no longer open");
+        if (r.question.owner.id !== actor.id && !maySteer(r, actor))
+          return refuse(
+            "not_eligible",
+            "Only the requester, whoever started the run, or the factory's owner can do this.",
+          );
         if (q.text.trim().length === 0) return refuse("reason_required", "Write an answer first");
         emit(r, "run.input_received", user(actor), { questionId: q.questionId, answer: q.text });
         const stage = r.question.stage.id;
@@ -313,6 +333,8 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
       case "retry": {
         if (status !== "blocked")
           return refuse("not_applicable", "Only a blocked run can be tried again");
+        const no = retryRefusal(r);
+        if (no) return refuse("not_applicable", no);
         setStatus(r, "queued");
         r.run.detail = "Queued to try again";
         r.run.stages = rail(r.run.currentStage ?? "implement", "pending", {
@@ -504,7 +526,8 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
       const a = openApproval(r);
       if (a && r.run.status === "awaiting_approval") out.push(approvalItem(r, a, viewer));
       if (r.question && r.run.status === "awaiting_input") {
-        const mine = r.question.owner.id === viewer.id;
+        // The person asked, and anyone the engine lets answer (the factory's owner among them)
+        const mine = r.question.owner.id === viewer.id || maySteer(r, viewer);
         const item: QuestionInboxItem = {
           id: `question:${r.question.questionId}`,
           kind: "question",
@@ -546,12 +569,20 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
           mine: owner.id === viewer.id,
           why: r.run.detail ?? r.run.blocked.reason,
           since: r.run.waiting?.since ?? r.run.updatedAt,
-          actions: [
-            { id: "retry", label: "Try again", primary: true },
-            { id: "guide", label: "Guide" },
-            { id: "cancel", label: "Cancel" },
-            { id: "open", label: "Open" },
-          ],
+          // Only what the engine accepts: a gate failure takes guidance or a waiver, not a retry
+          actions: retryRefusal(r)
+            ? [
+                { id: "guide", label: "Guide", primary: true },
+                { id: "waive", label: "Waive" },
+                { id: "cancel", label: "Cancel" },
+                { id: "open", label: "Open" },
+              ]
+            : [
+                { id: "retry", label: "Try again", primary: true },
+                { id: "guide", label: "Guide" },
+                { id: "cancel", label: "Cancel" },
+                { id: "open", label: "Open" },
+              ],
           blocked: r.run.blocked,
         };
         out.push(item);
@@ -576,6 +607,8 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
         approvals: r.approvals.map((a) => ({ ...a, viewer: viewerRights(a, viewer) })),
         ...(r.question ? { question: r.question } : {}),
         ...(r.estimate ? { estimate: r.estimate } : {}),
+        ...(r.limits ? { limits: r.limits } : {}),
+        ...(r.transcripts ? { transcripts: r.transcripts } : {}),
       });
     },
     inbox: (viewer) => structuredClone(inbox(viewer)),
@@ -623,7 +656,7 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
         r.run.reason = "change_merged";
         r.run.detail = "Merged by the factory bot";
         r.run.completedAt = new Date(opts.now()).toISOString();
-        r.run.stages = rail("merge", "done", { skipPlan: r.run.riskTier === "low" });
+        r.run.stages = rail("verify_live", "done", { skipPlan: r.run.riskTier === "low" });
         const card = r.evidence[0];
         if (card?.readiness)
           card.readiness = {

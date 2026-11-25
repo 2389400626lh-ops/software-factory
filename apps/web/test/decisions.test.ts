@@ -5,7 +5,7 @@ import { NOT_AVAILABLE } from "../src/data/client.ts";
 import { toInboxItem, toRunDetail } from "../src/data/contract-map.ts";
 import { createDemoBackend } from "../src/data/demo/backend.ts";
 import { BLOB_HASH } from "../src/data/demo/blobs.ts";
-import { OWNER, REQUESTER } from "../src/data/demo/scenarios.ts";
+import { OWNER, REQUESTER, SECOND } from "../src/data/demo/scenarios.ts";
 import {
   approvalAvailability,
   approvalOfPlan,
@@ -15,6 +15,7 @@ import {
   feedbackOn,
   isPlanApproval,
   lineComment,
+  mayAnswer,
   openApprovalOf,
   planVersions,
   putComment,
@@ -136,13 +137,54 @@ describe("Inbox rows", () => {
     });
   });
 
-  it("let only the person asked answer a question", () => {
+  it("let the person asked, and whoever the server allows, answer a question", () => {
     expect(rowAnswer(row("r_a06"), CAN)).toEqual({ enabled: true });
-    expect(rowAnswer(row("r_a06", REQUESTER), CAN)).toEqual({
+    // The engine lets the requester answer too; someone else follows the server's button
+    expect(rowAnswer(row("r_a06", REQUESTER), CAN)).toEqual({ enabled: true });
+    expect(rowAnswer(row("r_a06", SECOND), CAN)).toEqual({
       enabled: false,
       reason: "Avery Lin is asked",
     });
     expect(rowAnswer(row("r_a06"), CANNOT)).toEqual({ enabled: false, reason: NOT_AVAILABLE });
+  });
+
+  it("let the factory's owner answer a question on someone else's issue (SYS-11, SRV-01)", () => {
+    // An older server disables the button for everyone but the person asked
+    const asked = row("r_a15", REQUESTER);
+    const older = {
+      ...asked,
+      actions: [{ id: "answer" as const, label: "Answer", disabledReason: "Marco Rossi is asked" }],
+    };
+    expect(asked.question?.ownerId).toBe(REQUESTER.id);
+    expect(rowAnswer(older, CAN, { id: OWNER.id, ownerId: OWNER.id })).toEqual({ enabled: true });
+    expect(rowAnswer(older, CAN, { id: REQUESTER.id, ownerId: OWNER.id })).toEqual({
+      enabled: true,
+    });
+    expect(rowAnswer(older, CAN, { id: SECOND.id, ownerId: OWNER.id })).toEqual({
+      enabled: false,
+      reason: "Marco Rossi is asked",
+    });
+    expect(rowAnswer(older, CANNOT, { id: OWNER.id, ownerId: OWNER.id })).toEqual({
+      enabled: false,
+      reason: NOT_AVAILABLE,
+    });
+  });
+
+  it("show the answer form to the person asked or the factory's owner, nobody else", () => {
+    const q = run("r_a15").question;
+    expect(q?.ownerId).toBe(REQUESTER.id);
+    expect(mayAnswer(q, { id: REQUESTER.id, ownerId: OWNER.id }, CAN)).toEqual({ enabled: true });
+    expect(mayAnswer(q, { id: OWNER.id, ownerId: OWNER.id }, CAN)).toEqual({ enabled: true });
+    expect(mayAnswer(q, { id: SECOND.id, ownerId: OWNER.id }, CAN)).toEqual({
+      enabled: false,
+      reason: "The person asked, or the factory's owner, answers this",
+    });
+    expect(mayAnswer(q, { id: OWNER.id, ownerId: OWNER.id }, CANNOT)).toMatchObject({
+      enabled: false,
+    });
+    expect(mayAnswer(undefined, { id: OWNER.id, ownerId: OWNER.id }, CAN)).toMatchObject({
+      enabled: false,
+    });
   });
 });
 

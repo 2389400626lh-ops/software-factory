@@ -20,14 +20,16 @@ export function semanticOfRun(state: RunState): SemanticState {
     case "approved":
     case "applying":
     case "verifying_live":
-    case "rolling_back":
       return "running";
     case "awaiting_approval":
     case "awaiting_input":
     case "paused":
+    // A worker died: the factory runs the attempt again when one is free (not blocked on anyone)
+    case "stalled":
+    // A check failed after the merge: the revert pull request waits for people to review it
+    case "rolling_back":
       return "waiting";
     case "blocked":
-    case "stalled":
       return "blocked";
     case "succeeded":
       return "pass";
@@ -184,12 +186,13 @@ export function boardColumnOf(state: RunState): BoardColumn {
     case "running":
     case "verifying":
     case "paused":
+    // Recovers on its own: the attempt runs again when a worker is free
+    case "stalled":
       return "running";
     case "awaiting_approval":
     case "awaiting_input":
       return "needs_human";
     case "blocked":
-    case "stalled":
       return "blocked";
     case "approved":
     case "applying":

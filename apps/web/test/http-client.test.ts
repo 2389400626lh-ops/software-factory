@@ -364,7 +364,7 @@ describe("agent runs: reads", () => {
   it("lists agent runs and reads one with its approvals, artifacts, question and estimate", async () => {
     const { c } = agentClient();
     const runs = await c.listRuns();
-    expect(runs.filter((r) => r.id.startsWith("r_a")).length).toBe(9);
+    expect(runs.filter((r) => r.id.startsWith("r_a")).length).toBe(15);
     const plan = await c.getRun("r_a02");
     expect(plan?.approvalViews?.at(-1)).toMatchObject({
       status: "open",
@@ -705,7 +705,7 @@ describe("work items, the estimate and workflows", () => {
   it("lists work items with their runs", async () => {
     const { c } = agentClient();
     const rows = await c.listWorkItems();
-    expect(rows.length).toBe(9);
+    expect(rows.length).toBe(15);
     expect(rows[0]).toMatchObject({ workItem: { id: "w_a01" }, runIds: ["r_a01"] });
   });
 
@@ -718,7 +718,7 @@ describe("work items, the estimate and workflows", () => {
       class: "feature",
     });
     expect(server.hits.at(-1)).toMatchObject({ method: "POST", route: "estimate", body: request });
-    expect(agent.workItems().length).toBe(9);
+    expect(agent.workItems().length).toBe(15);
     const made = await c.createWorkItem(request);
     expect(made).toEqual({
       ok: true,

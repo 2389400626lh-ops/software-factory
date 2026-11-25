@@ -47,6 +47,8 @@ import type {
   GateEvidence,
   InboxItem,
   InboxSection,
+  LiveWatch,
+  MergeQueued,
   Principal,
   Question,
   RevertRequest,
@@ -207,6 +209,8 @@ export function toRunSummary(run: ContractRunSummary): RunSummary {
   if (blocked) out.blocked = blocked;
   if (run.riskTier) out.risk = run.riskTier;
   if (run.detail) out.statusDetail = run.detail;
+  if (run.reason) out.statusReason = run.reason;
+  if (run.waiting) out.waitingOnId = run.waiting.owner.id;
   if (run.lastPusher) out.lastPusherId = run.lastPusher.id;
   if (run.parentRunId) out.parentRunId = run.parentRunId;
   if (run.artifact) out.artifactHash = run.artifact.hash;
@@ -918,7 +922,12 @@ export function stageRunsOf(events: readonly FactoryEvent[]): StageRun[] {
         run.worker = e.payload.worker;
         run.leaseId = e.payload.leaseId;
         run.pool ??= e.payload.pool;
+        // A new lease on the same attempt: a worker picked it up again
+        delete run.leaseExpiredAt;
       }
+    } else if (e.type === "lease.expired") {
+      const run = out.findLast((r) => r.leaseId === e.payload.leaseId);
+      if (run && run.state === "running") run.leaseExpiredAt = ms(e.occurredAt);
     } else if (e.type === "stage.completed") {
       const run = find(e.payload.stage);
       if (!run) continue;
@@ -935,6 +944,73 @@ export function stageRunsOf(events: readonly FactoryEvent[]): StageRun[] {
     }
   }
   return out;
+}
+
+const MERGE_EFFECT = "github.merge_pull_request";
+
+/**
+ * A merge the merge queue holds: the latest merge effect answered `{ status: "queued" }`, no
+ * `change.resolved` came after it, and the run is still `applying` (packages/workflow, "After the
+ * merge"). The run's status doesn't change for it, so only the events tell.
+ */
+export function mergeQueuedOf(
+  events: readonly FactoryEvent[],
+  status: string,
+): MergeQueued | undefined {
+  if (status !== "applying") return undefined;
+  let out: MergeQueued | undefined;
+  for (const e of events) {
+    if (e.type === "effect.succeeded" && e.payload.effect === MERGE_EFFECT) {
+      const r = e.payload.result;
+      if (r?.status !== "queued") {
+        out = undefined;
+        continue;
+      }
+      const number = typeof r.number === "number" ? r.number : undefined;
+      const url =
+        typeof r.url === "string" && /^https?:\/\//i.test(r.url) ? r.url : e.payload.externalUrl;
+      out = {
+        since: ms(e.occurredAt),
+        ...(number === undefined ? {} : { number }),
+        ...(url === undefined ? {} : { url }),
+      };
+    } else if (e.type === "change.resolved") out = undefined;
+  }
+  return out;
+}
+
+/**
+ * `verify_live`: the latest post-merge pass (`gate.pass_started`, trigger `post_effect`) and the
+ * end of its window (`timer.set`, `verify_live_window`), while the run is `verifying_live`.
+ */
+export function liveWatchOf(
+  events: readonly FactoryEvent[],
+  status: string,
+  detail?: string,
+): LiveWatch | undefined {
+  if (status !== "verifying_live") return undefined;
+  const pass = events.findLast(
+    (e) => e.type === "gate.pass_started" && e.payload.trigger === "post_effect",
+  );
+  if (pass?.type !== "gate.pass_started")
+    return detail ? { since: 0, gates: [], detail } : undefined;
+  const window = events.findLast(
+    (e) => e.type === "timer.set" && e.payload.purpose === "verify_live_window",
+  );
+  return {
+    since: ms(pass.occurredAt),
+    gates: [...pass.payload.gates],
+    ...(window?.type === "timer.set" ? { until: ms(window.payload.fireAt) } : {}),
+    ...(detail ? { detail } : {}),
+  };
+}
+
+/** Gate retries used: the latest `stage.retry_scheduled` a gate failure caused. */
+export function gateRetriesUsedOf(events: readonly FactoryEvent[]): number | undefined {
+  const last = events.findLast(
+    (e) => e.type === "stage.retry_scheduled" && e.payload.cause === "gate_failed",
+  );
+  return last?.type === "stage.retry_scheduled" ? last.payload.retriesUsed : undefined;
 }
 
 /** The latest `github.revert` effect the run asked for, if any. */
@@ -1022,13 +1098,30 @@ export function toRunDetail(
   if (res.approvals) detail.approvalViews = res.approvals;
   if (res.estimate) detail.estimate = res.estimate;
   if (card?.readiness) detail.readiness = card.readiness;
-  const transcripts = res.evidence
-    .flatMap((c) => [
-      ...(c.transcript ? [c.transcript] : []),
-      ...(c.attachments ?? []).filter((a) => a.kind === "transcript"),
-    ])
-    .filter((t, i, all) => all.findIndex((x) => x.hash === t.hash) === i);
-  if (transcripts.length > 0) detail.transcripts = transcripts;
+  if (res.transcripts) {
+    // Wave 8: one transcript per agent stage attempt, in the server's order
+    detail.stageTranscripts = res.transcripts.map((t) => ({
+      stageId: t.stage.id,
+      attempt: t.stage.attempt,
+      hash: t.hash,
+    }));
+  } else {
+    // An older server links a transcript from an evidence card only
+    const transcripts = res.evidence
+      .flatMap((c) => [
+        ...(c.transcript ? [c.transcript] : []),
+        ...(c.attachments ?? []).filter((a) => a.kind === "transcript"),
+      ])
+      .filter((t, i, all) => all.findIndex((x) => x.hash === t.hash) === i);
+    if (transcripts.length > 0) detail.transcripts = transcripts;
+  }
+  if (res.limits) detail.limits = { ...res.limits };
+  const retriesUsed = gateRetriesUsedOf(res.events);
+  if (retriesUsed !== undefined) detail.gateRetriesUsed = retriesUsed;
+  const queued = mergeQueuedOf(res.events, res.run.status);
+  if (queued) detail.mergeQueued = queued;
+  const live = liveWatchOf(res.events, res.run.status, res.run.detail);
+  if (live) detail.liveWatch = live;
   const stageRuns = stageRunsOf(res.events);
   if (stageRuns.length > 0) {
     detail.stageRuns = stageRuns;
