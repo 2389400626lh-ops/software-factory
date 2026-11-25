@@ -11,7 +11,7 @@ sandboxConformance(
     if (!identityFile || !knownHostsFile) throw new Error("SSH fixture paths are missing");
     return createSshProvider({
       host: "127.0.0.1",
-      port: 57122,
+      port: Number(process.env.SANDBOX_SSH_PORT ?? 57122),
       user: "sandbox",
       identityFile,
       knownHostsFile,

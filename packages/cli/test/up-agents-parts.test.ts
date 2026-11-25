@@ -172,15 +172,85 @@ describe("agent sandboxes: the egress seam", () => {
 
   it("refuses Docker without an egress gateway, and local without the development flag", () => {
     const plain = agentSandboxes({ devLocal: false });
-    expect(plain.types).toEqual([]);
+    expect(plain.types).toEqual(["ssh"]);
     expect(poolRefusal("box", docker, plain, { devLocal: false })).toBe(
       `pool box ${DOCKER_REFUSAL}`,
     );
     expect(poolRefusal("dev", local, plain, { devLocal: false })).toBe(`pool dev ${LOCAL_REFUSAL}`);
     const dev = agentSandboxes({ devLocal: true });
-    expect(dev.types).toEqual(["local"]);
+    expect(dev.types).toEqual(["ssh", "local"]);
     expect(poolRefusal("dev", local, dev, { devLocal: true })).toBeUndefined();
     expect(poolRefusal("box", docker, dev, { devLocal: true })).toMatch(/egress gateway/);
+  });
+
+  it("refuses an SSH pool without an egress attestation even with local development enabled", async () => {
+    const dev = agentSandboxes({ devLocal: true });
+    const pool = {
+      name: "remote",
+      spec: {
+        providers: [{ type: "ssh", isolation: "vm" as const }, ...local.providers],
+      },
+    };
+    expect(poolRefusal(pool.name, pool.spec, dev, { devLocal: true })).toMatch(
+      /tunnels-only.*ADR-0012/,
+    );
+    const outcome = await dev.open(
+      {
+        runId: "r_ssh",
+        stage: { id: "implement", attempt: 1 },
+        pool,
+        runToken: "test-token-run",
+        modelProxyUrl: "http://127.0.0.1:7000",
+      },
+      new AbortController().signal,
+    );
+    expect(outcome).toMatchObject({ ok: false, error: { code: "ssh_pool_unsupported" } });
+  });
+
+  it("refuses runner egress outside the two SSH proxy destinations", async () => {
+    const sandboxes = agentSandboxes({ devLocal: false });
+    const outcome = await sandboxes.open(
+      {
+        runId: "r_ssh",
+        stage: { id: "implement", attempt: 1 },
+        pool: {
+          name: "remote",
+          spec: {
+            providers: [
+              {
+                type: "ssh",
+                isolation: "vm",
+                config: {
+                  egress: "tunnels-only",
+                  host: "vm.example.test",
+                  user: "sandbox",
+                  identityFile: "/fixture/id",
+                  knownHostsFile: "/fixture/known_hosts",
+                },
+              },
+            ],
+          },
+        },
+        runToken: "test-token-run",
+        modelProxyUrl: "http://127.0.0.1:7000",
+      },
+      new AbortController().signal,
+    );
+    if (!outcome.ok) throw new Error(outcome.error.message);
+    const lane = outcome.value;
+    try {
+      const entry = lane.sandboxes.ssh;
+      if (!entry || !lane.egress) throw new Error("Expected an SSH lane");
+      const egress = lane.egress({
+        allow: [new URL(lane.modelProxyUrl).host, "127.0.0.1:7001", "example.test"],
+        capabilities: entry.provider.capabilities(),
+        providerType: "ssh",
+        isolation: "vm",
+      });
+      expect(egress).toMatchObject({ ok: false, error: { code: "egress_unsupported" } });
+    } finally {
+      await lane.close();
+    }
   });
 
   it("hands Docker pools to an installed gateway, with the run's token", async () => {
@@ -551,6 +621,18 @@ ${pools}
     expect(refused).toMatchObject({
       ok: false,
       message: expect.stringContaining("--dev-unsafe-local-sandbox"),
+    });
+  });
+
+  it("refuses an unattested SSH pool at startup", async () => {
+    const root = await factory({
+      "factory.yaml": yaml("    main: { providers: [{ type: ssh, isolation: vm }] }"),
+      "runners/default.yaml": runner,
+    });
+    const refused = await startUp(args, rt(root));
+    expect(refused).toMatchObject({
+      ok: false,
+      message: expect.stringMatching(/no pool can run agents here:.*tunnels-only.*ADR-0012/s),
     });
   });
 
