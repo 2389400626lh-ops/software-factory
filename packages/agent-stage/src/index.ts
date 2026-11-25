@@ -11,10 +11,28 @@ export {
 export { OUTPUT_DIR } from "./git.ts";
 export type { ExecHarnessOptions } from "./harnesses.ts";
 export { defaultHarnesses, execHarness } from "./harnesses.ts";
-export { gitChangeHash } from "./hash.ts";
-export { checkTriage, NO_OP_FILE, type PlannedOutput, planOutputs } from "./outputs.ts";
+export { gitChangeHash, questionIdFor } from "./hash.ts";
+export {
+  checkQuestion,
+  checkTriage,
+  MAX_OPTION_CHARS,
+  MAX_QUESTION_CHARS,
+  MAX_QUESTION_OPTIONS,
+  NO_OP_FILE,
+  type PlannedOutput,
+  planOutputs,
+  QUESTION_FILE,
+  type QuestionOutput,
+} from "./outputs.ts";
 export { ASK_TOOL, permissionPolicy, READ_ONLY_TOOLS } from "./permissions.ts";
-export { commitMessage, followUpPrompt, HEADINGS, initialPrompt, resumePrompt } from "./prompt.ts";
+export {
+  commitMessage,
+  followUpPrompt,
+  HEADINGS,
+  initialPrompt,
+  questionFollowUpPrompt,
+  resumePrompt,
+} from "./prompt.ts";
 export { STATE_MEDIA_TYPE } from "./resume-state.ts";
 export type { ChosenProvider, EgressInput, SandboxEntry } from "./sandbox-spec.ts";
 export { defaultEgress, egressAllowlist, parseDuration, sandboxTtl } from "./sandbox-spec.ts";

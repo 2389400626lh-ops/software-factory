@@ -21,3 +21,21 @@ export function gitChangeHash(change: Pick<GitChange, "repo" | "baseSha" | "head
     canonical({ baseCommit: change.baseSha, commit: change.headSha, repo: change.repo }),
   );
 }
+
+/**
+ * A stable id for a question written to `.factory-out/question.json`, derived from the run,
+ * stage attempt and question text. Matches `common.schema.json#/$defs/Id`.
+ */
+export function questionIdFor(input: {
+  runId: string;
+  stage: { id: string; attempt: number };
+  question: string;
+}): string {
+  const digest = createHash("sha256")
+    .update(
+      JSON.stringify([input.runId, input.stage.id, input.stage.attempt, input.question.trim()]),
+    )
+    .digest("hex")
+    .slice(0, 24);
+  return `q_${digest}`;
+}
