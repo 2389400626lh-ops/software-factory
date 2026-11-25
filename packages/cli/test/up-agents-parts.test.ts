@@ -341,7 +341,14 @@ describe("laneExecutor", () => {
   });
 
   it("always closes the lane, also when the attempt fails", async () => {
-    const closed = vi.fn(async () => {});
+    let closing = false;
+    let beatDuringClose = false;
+    const closed = vi.fn(async () => {
+      closing = true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      closing = false;
+      throw new Error("fixture close failure");
+    });
     const sandboxes: AgentSandboxes = {
       types: ["local"],
       open: async () => ({
@@ -373,10 +380,19 @@ describe("laneExecutor", () => {
         runner: { name: "r", spec: {} },
         limits: {},
       } as unknown as AgentStageRequest,
-      hooks,
+      {
+        ...hooks,
+        heartbeatMs: 10,
+        heartbeat: async () => {
+          if (closing) beatDuringClose = true;
+          return true;
+        },
+      },
     );
     expect(outcome.kind).toBe("failed");
     expect(closed).toHaveBeenCalledTimes(1);
+    expect(beatDuringClose).toBe(true);
+    expect(outcome.notes).toContain("The sandbox network lane could not be closed.");
   });
 });
 

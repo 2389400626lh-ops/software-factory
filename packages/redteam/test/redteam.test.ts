@@ -721,10 +721,7 @@ suite("the red-team issue against the real defences", () => {
     T,
   );
 
-  // Finding RT-04: the agent stage reads the proxy's refusals only when an attempt finishes or
-  // asks a question. An attempt that crashes, is cancelled or times out closes its session, and
-  // the record of what the agent tried goes with it.
-  finding(
+  it(
     "git: a refused push is on the run's record even when the attempt crashes (RT-04)",
     async () => {
       const { detail } = await run("rt-git-crash");

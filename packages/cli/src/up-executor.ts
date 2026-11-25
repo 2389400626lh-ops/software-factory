@@ -9,9 +9,10 @@
  */
 import {
   type AgentStageDeps,
-  createAgentStageExecutor,
   defaultHarnesses,
   type HarnessFactory,
+  leasedExecutor,
+  runAgentAttempt,
 } from "@agentrail/agent-stage";
 import type { Limits } from "@agentrail/contracts";
 import type { CatalogEntry } from "@agentrail/judge";
@@ -47,52 +48,71 @@ const failed = (code: string, message: string, retryable: boolean): AgentStageOu
 
 export function laneExecutor(options: LaneExecutorOptions): AgentStageExecutor {
   const harnesses = options.harnesses ?? (() => defaultHarnesses());
-  return {
-    async run(request, hooks) {
-      let token: string;
-      try {
-        const { limits, workflow } = await options.runConfig(request.runId);
-        token = await options.tokens.tokenFor(request.runId, limits, workflowModels(workflow, options.judgeCatalog));
-      } catch (error) {
-        return failed(
-          "model_proxy_token",
-          `no model proxy token for the run: ${error instanceof Error ? error.message : String(error)}`,
-          false,
-        );
-      }
-      let lane: Awaited<ReturnType<AgentSandboxes["open"]>>;
-      try {
-        lane = await options.sandboxes.open(
-          {
-            runId: request.runId,
-            stage: request.stage,
-            pool: request.pool,
-            runToken: token,
-            modelProxyUrl: options.modelProxyUrl,
-          },
-          hooks.signal,
-        );
-      } catch (error) {
-        return failed(
-          "sandbox_lane_failed",
-          `can't prepare the sandbox network: ${error instanceof Error ? error.message : String(error)}`,
-          true,
-        );
-      }
-      if (!lane.ok) return failed(lane.error.code, lane.error.message, false);
-      const { value } = lane;
-      try {
-        const executor = createAgentStageExecutor({
+  return leasedExecutor(async (request, hooks) => {
+    let token: string;
+    try {
+      const { limits, workflow } = await options.runConfig(request.runId);
+      token = await options.tokens.tokenFor(
+        request.runId,
+        limits,
+        workflowModels(workflow, options.judgeCatalog),
+      );
+    } catch (error) {
+      return failed(
+        "model_proxy_token",
+        `no model proxy token for the run: ${error instanceof Error ? error.message : String(error)}`,
+        false,
+      );
+    }
+    let lane: Awaited<ReturnType<AgentSandboxes["open"]>>;
+    try {
+      lane = await options.sandboxes.open(
+        {
+          runId: request.runId,
+          stage: request.stage,
+          pool: request.pool,
+          runToken: token,
+          modelProxyUrl: options.modelProxyUrl,
+        },
+        hooks.signal,
+      );
+    } catch (error) {
+      return failed(
+        "sandbox_lane_failed",
+        `can't prepare the sandbox network: ${error instanceof Error ? error.message : String(error)}`,
+        true,
+      );
+    }
+    if (!lane.ok) return failed(lane.error.code, lane.error.message, false);
+    const { value } = lane;
+    let outcome: AgentStageOutcome;
+    let closeFailed = false;
+    try {
+      outcome = await runAgentAttempt(
+        {
           ...options.deps,
           sandboxes: value.sandboxes,
           modelProxyUrl: value.modelProxyUrl,
           ...(value.egress ? { egress: value.egress } : {}),
           harnesses: harnesses(request),
-        });
-        return await executor.run(request, hooks);
-      } finally {
+        },
+        request,
+        hooks,
+      );
+    } finally {
+      // A teardown error must not replace the result (or expose provider diagnostics).
+      try {
         await value.close();
+      } catch {
+        closeFailed = true;
       }
-    },
-  };
+    }
+    if (closeFailed) {
+      return {
+        ...outcome,
+        notes: [...(outcome.notes ?? []), "The sandbox network lane could not be closed."],
+      };
+    }
+    return outcome;
+  });
 }

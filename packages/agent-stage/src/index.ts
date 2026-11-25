@@ -7,7 +7,9 @@ export {
   createAgentStageExecutor,
   DEFAULT_BOT_IDENTITY,
   harnessModel,
+  leasedExecutor,
   modelBaseUrl,
+  runAgentAttempt,
 } from "./executor.ts";
 export { OUTPUT_DIR } from "./git.ts";
 export type { ExecHarnessOptions } from "./harnesses.ts";
