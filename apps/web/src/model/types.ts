@@ -355,6 +355,8 @@ export type RunSummary = {
    * on GitHub", "merged on GitHub", "closed on GitHub without merging".
    */
   forgeStatus?: string;
+  /** Where the run stands, in one plain sentence from the server */
+  statusDetail?: string;
   /** Current artifact hash, so list views can check approval freshness without the detail */
   artifactHash?: string;
   /** Who may approve (from the policy), so list views can check bulk approval without the detail */

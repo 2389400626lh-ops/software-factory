@@ -10,10 +10,12 @@ import { Badge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useMe, usePeople, useRun } from "@/data/react";
+import { useFactory, useMe, usePeople, useRun } from "@/data/react";
 import { minutes, money, relative } from "@/lib/format";
 import { currentEvidence, quorumStatus } from "@/model/approval";
+import { approvalAvailability, openApprovalOf, quorumOf } from "@/model/decisions";
 import type { RunDetail } from "@/model/types";
+import { AgentDecisionTab } from "./run/AgentDecisionTab";
 import { ApprovalsTab } from "./run/ApprovalsTab";
 import { ArtifactTab } from "./run/ArtifactTab";
 import { DecisionTab } from "./run/DecisionTab";
@@ -65,6 +67,7 @@ export function RunDetailScreen() {
   const { data: run, loading, error } = useRun(runId);
   const people = usePeople();
   const me = useMe();
+  const { client } = useFactory();
 
   if (loading) {
     return (
@@ -112,8 +115,18 @@ export function RunDetailScreen() {
     run.policy && run.artifact
       ? quorumStatus(run, run.policy, run.approvals, run.artifact, people)
       : null;
-  const waitingOn =
-    run.policy && run.state === "awaiting_approval"
+  // Agent runs: the server says who may decide, and its approval carries the quorum
+  const serverApproval = run.approvalViews?.at(-1);
+  const openApproval = openApprovalOf(run);
+  const serverQuorum = serverApproval
+    ? quorumOf(serverApproval).reduce(
+        (sum, g) => ({ have: sum.have + g.have, need: sum.need + g.need }),
+        { have: 0, need: 0 },
+      )
+    : null;
+  const waitingOn = openApproval
+    ? `awaiting ${approvalAvailability(openApproval, client.capabilities).enabled ? "you" : "approvers"} (${openApproval.policy.replace(/_/g, " ")})`
+    : run.policy && run.state === "awaiting_approval"
       ? `awaiting ${run.policy.eligible.includes(me.id) && run.requesterId !== me.id ? "you" : "approvers"} (${run.policy.groupLabel})`
       : null;
 
@@ -124,8 +137,8 @@ export function RunDetailScreen() {
     label:
       t === "gates"
         ? `Gates ${run.gates.passed}/${gatesCount}`
-        : t === "approvals" && q
-          ? `Approvals ${q.have}/${q.need}`
+        : t === "approvals" && (serverQuorum ?? q)
+          ? `Approvals ${(serverQuorum ?? q)?.have}/${(serverQuorum ?? q)?.need}`
           : t.charAt(0).toUpperCase() + t.slice(1),
   }));
 
@@ -255,7 +268,12 @@ function TabBody({ tab, run, onTab }: { tab: RunTab; run: RunDetail; onTab: (t: 
     );
   switch (tab) {
     case "decision":
-      return <DecisionTab run={run} onTab={onTab} />;
+      // An agent run's approvals come from the server with the viewer's rights
+      return run.approvalViews ? (
+        <AgentDecisionTab run={run} onTab={onTab} />
+      ) : (
+        <DecisionTab run={run} onTab={onTab} />
+      );
     case "fanout":
       return <FanoutTab run={run} />;
     case "artifact":

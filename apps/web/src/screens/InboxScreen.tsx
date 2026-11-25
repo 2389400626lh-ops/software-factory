@@ -27,6 +27,13 @@ import { minutes, money, plural, relative } from "@/lib/format";
 import { frictionFor } from "@/model/approval";
 import { checkBulkApprove } from "@/model/bulk";
 import {
+  type Availability,
+  MIN_REASON,
+  rowAnswer,
+  rowDecision,
+  rowDecisionInput,
+} from "@/model/decisions";
+import {
   filterScope,
   groupInbox,
   keyToTriage,
@@ -40,7 +47,10 @@ import { BLOCKED } from "@/model/states";
 import type { InboxItem, Principal, SemanticState } from "@/model/types";
 import { usePrefs } from "@/theme/prefs";
 
-type Prompt = { kind: "answer" | "guide"; item: InboxItem } | null;
+type Prompt =
+  | { kind: "answer" | "guide"; item: InboxItem }
+  | { kind: "request_changes" | "reject"; item: InboxItem }
+  | null;
 
 /** Typing in a field or working in a dialog must never trigger triage keys. */
 function keysBelongElsewhere(e: KeyboardEvent): boolean {
@@ -93,11 +103,14 @@ export function InboxScreen() {
   const caps = client.capabilities;
   const open = useCallback(
     (item: InboxItem) =>
-      navigate({
-        to: "/runs/$runId",
-        params: { runId: item.runId },
-        search: { tab: tabFor(item) },
-      }),
+      // A plan is reviewed on its own screen
+      item.approval?.plan
+        ? navigate({ to: "/runs/$runId/plan", params: { runId: item.runId } })
+        : navigate({
+            to: "/runs/$runId",
+            params: { runId: item.runId },
+            search: { tab: tabFor(item) },
+          }),
     [navigate],
   );
 
@@ -109,6 +122,28 @@ export function InboxScreen() {
       }
       if (!caps.decide) {
         toast.info("Approving isn't available yet", { description: NOT_AVAILABLE });
+        return;
+      }
+      if (item.approval) {
+        // An agent run's approval: the server said whether this viewer may decide, and why not
+        const can = rowDecision(item, "approve", caps);
+        if (!can.enabled) {
+          toast.info("You can't approve this", { description: can.reason });
+          return;
+        }
+        // A plan is read before it is approved, and anything above low risk is decided in the run
+        if (item.approval.plan || !frictionFor(item.risk).oneClick) {
+          open(item);
+          return;
+        }
+        const input = rowDecisionInput(item, { decision: "approve", comment: "" });
+        if (!input) return;
+        const r = await client.decide(input);
+        if (r.ok)
+          toast.success("Approved", {
+            description: `${item.title} · bound to ${item.approval.bindsTo.map((b) => b.hash.slice(7, 11)).join(", ")}…`,
+          });
+        else toast.error("Can't approve", { description: r.error });
         return;
       }
       const friction = frictionFor(item.risk);
@@ -310,6 +345,19 @@ export function InboxScreen() {
                   onApprove={() => approve(item)}
                   onOpen={() => open(item)}
                   onAction={() => runAction(item)}
+                  onSendBack={(kind) => setPrompt({ kind, item })}
+                  decisions={
+                    item.approval
+                      ? {
+                          approve: rowDecision(item, "approve", caps),
+                          request_changes: rowDecision(item, "request_changes", caps),
+                          reject: rowDecision(item, "reject", caps),
+                        }
+                      : undefined
+                  }
+                  answer={
+                    item.section === "questions" && item.actions ? rowAnswer(item, caps) : undefined
+                  }
                   canAct={actionAllowed(item, caps.actions, caps.decide)}
                 />
               ))}
@@ -345,7 +393,26 @@ export function InboxScreen() {
           prompt={prompt}
           onClose={() => setPrompt(null)}
           onSend={async (text) => {
-            const r = await client.act(prompt.item.runId, { kind: prompt.kind, text });
+            if (prompt.kind === "request_changes" || prompt.kind === "reject") {
+              const input = rowDecisionInput(prompt.item, { decision: prompt.kind, comment: text });
+              if (!input) return;
+              const d = await client.decide(input);
+              if (d.ok) {
+                toast.success(
+                  prompt.kind === "reject"
+                    ? "Rejected; the run has ended"
+                    : "Sent back to the agent",
+                );
+                setPrompt(null);
+              } else toast.error("Not recorded", { description: d.error });
+              return;
+            }
+            const r = await client.act(
+              prompt.item.runId,
+              prompt.kind === "answer"
+                ? { kind: "answer", text, questionId: prompt.item.question?.questionId }
+                : { kind: "guide", text },
+            );
             if (r.ok) {
               toast.success(
                 prompt.kind === "answer"
@@ -375,6 +442,12 @@ type RowProps = {
   onAction: () => void;
   /** The client can carry out the row's main action */
   canAct: boolean;
+  /** Agent-run approvals: request changes or reject from the row, with a comment */
+  onSendBack: (kind: "request_changes" | "reject") => void;
+  /** Agent-run approvals: what the server lets this viewer do, each with its reason when not */
+  decisions?: Record<"approve" | "request_changes" | "reject", Availability>;
+  /** Agent-run questions: whether this viewer is the one asked */
+  answer?: Availability;
   ref: (el: HTMLLIElement | null) => void;
 };
 
@@ -441,9 +514,14 @@ function InboxRow({
   onOpen,
   onAction,
   canAct,
+  onSendBack,
+  decisions,
+  answer,
   ref,
 }: RowProps) {
-  const mine = item.assigneeIds.includes(me.id);
+  // On an agent run's row the server says whether the viewer may decide (and why not)
+  const mine = decisions ? decisions.approve.enabled : item.assigneeIds.includes(me.id);
+  const cant = decisions && !decisions.approve.enabled ? decisions.approve.reason : undefined;
   const icon =
     item.section === "blocked" && item.blocked
       ? { glyph: BLOCKED[item.blocked.reason].glyph, s: "blocked" as const }
@@ -508,6 +586,13 @@ function InboxRow({
               )}
               {item.escalateAt && <span>escalates {relative(item.escalateAt, now)}</span>}
               {!mine && <span className="sf-muted">for {others.join(", ") || "others"}</span>}
+              {item.approval?.plan && <span>plan review</span>}
+              {item.why && item.approval && <span className="sf-muted">{item.why}</span>}
+              {cant && (
+                <span className="sf-s" data-s="waiting" data-cant-decide>
+                  You can't decide this: {cant}
+                </span>
+              )}
             </>
           )}
           {item.section === "stale" && item.interdiff && (
@@ -558,8 +643,32 @@ function InboxRow({
             disabled={!mine || !canAct}
             title={canAct ? undefined : NOT_AVAILABLE}
           >
-            {oneClick ? "Approve" : "Decide"} <Kbd>A</Kbd>
+            {item.approval?.plan ? "Review plan" : oneClick ? "Approve" : "Decide"} <Kbd>A</Kbd>
           </Button>
+        )}
+        {item.section === "approvals" && decisions && (
+          <>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => onSendBack("request_changes")}
+              disabled={!decisions.request_changes.enabled}
+              title={
+                decisions.request_changes.enabled ? undefined : decisions.request_changes.reason
+              }
+            >
+              Request changes
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => onSendBack("reject")}
+              disabled={!decisions.reject.enabled}
+              title={decisions.reject.enabled ? undefined : decisions.reject.reason}
+            >
+              Reject
+            </Button>
+          </>
         )}
         {item.section === "stale" && (
           <Button size="sm" variant="secondary" onClick={onAction}>
@@ -567,7 +676,13 @@ function InboxRow({
           </Button>
         )}
         {item.section === "questions" && (
-          <Button size="sm" variant="secondary" onClick={onAction} disabled={!mine || !canAct}>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={onAction}
+            disabled={answer ? !answer.enabled : !mine || !canAct}
+            title={answer && !answer.enabled ? answer.reason : undefined}
+          >
             Answer
           </Button>
         )}
@@ -589,6 +704,40 @@ function InboxRow({
   );
 }
 
+const PROMPT: Record<
+  NonNullable<Prompt>["kind"],
+  { title: string; label: string; hint: string; send: string; min: number }
+> = {
+  answer: {
+    title: "Answer the agent",
+    label: "Your answer",
+    hint: "It's recorded with the run, so the question isn't asked again.",
+    send: "Send answer",
+    min: 1,
+  },
+  guide: {
+    title: "Guide the next attempt",
+    label: "What should the agent try?",
+    hint: "Goes to the agent as one more attempt, in a fresh sandbox.",
+    send: "Send guidance",
+    min: 1,
+  },
+  request_changes: {
+    title: "Request changes",
+    label: "What should change?",
+    hint: "Goes to the agent, which works on a new version. It comes back to you when it's ready.",
+    send: "Send back to the agent",
+    min: 1,
+  },
+  reject: {
+    title: "Reject",
+    label: "Why are you rejecting it?",
+    hint: `At least ${MIN_REASON} characters. Ends the run; nothing is merged.`,
+    send: "Reject and end the run",
+    min: MIN_REASON,
+  },
+};
+
 function PromptDialog({
   prompt,
   onClose,
@@ -599,16 +748,20 @@ function PromptDialog({
   onSend: (text: string) => void;
 }) {
   const [text, setText] = useState("");
-  const answer = prompt.kind === "answer";
+  const p = PROMPT[prompt.kind];
+  const ready = text.trim().length >= p.min;
+  const binds = prompt.item.approval?.bindsTo ?? [];
   return (
     <Dialog
       open
       onOpenChange={(o) => !o && onClose()}
-      title={answer ? "Answer the agent" : "Guide the next attempt"}
+      title={p.title}
       description={
-        answer
+        prompt.kind === "answer"
           ? prompt.item.question?.text
-          : `${prompt.item.title}: ${prompt.item.blocked?.detail ?? ""}`
+          : prompt.kind === "guide"
+            ? `${prompt.item.title}: ${prompt.item.blocked?.detail ?? ""}`
+            : `${prompt.item.title} · binds to ${binds.map((b) => `${b.name} ${b.hash.slice(7, 17)}`).join(", ")}`
       }
       footer={
         <>
@@ -616,25 +769,31 @@ function PromptDialog({
             Cancel
           </Button>
           <Button
-            variant="primary"
-            disabled={text.trim().length === 0}
-            onClick={() => onSend(text)}
+            variant={prompt.kind === "reject" ? "destructive" : "primary"}
+            disabled={!ready}
+            onClick={() => onSend(text.trim())}
           >
-            {answer ? "Send answer" : "Send guidance"}
+            {p.send}
           </Button>
         </>
       }
     >
+      {prompt.kind === "answer" && (prompt.item.question?.options?.length ?? 0) > 0 && (
+        <fieldset className="sf-row-actions sf-options">
+          <legend className="sf-sr">Suggested answers</legend>
+          {prompt.item.question?.options?.map((o) => (
+            <Button key={o} size="sm" variant="secondary" onClick={() => setText(o)}>
+              {o}
+            </Button>
+          ))}
+        </fieldset>
+      )}
       <TextArea
-        label={answer ? "Your answer" : "What should the agent try?"}
-        hint={
-          answer
-            ? "It's recorded as a Decision, so the question isn't asked again."
-            : "Goes to the agent as one more attempt, in a fresh sandbox."
-        }
+        label={p.label}
+        hint={p.hint}
         value={text}
         onChange={(e) => setText(e.target.value)}
-        onSubmitShortcut={(v) => v.trim() && onSend(v)}
+        onSubmitShortcut={(v) => v.trim().length >= p.min && onSend(v.trim())}
         minRows={3}
         data-autofocus
       />

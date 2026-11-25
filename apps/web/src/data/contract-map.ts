@@ -206,6 +206,7 @@ export function toRunSummary(run: ContractRunSummary): RunSummary {
   const blocked = blockedOf(run);
   if (blocked) out.blocked = blocked;
   if (run.riskTier) out.risk = run.riskTier;
+  if (run.detail) out.statusDetail = run.detail;
   if (run.lastPusher) out.lastPusherId = run.lastPusher.id;
   if (run.parentRunId) out.parentRunId = run.parentRunId;
   if (run.artifact) out.artifactHash = run.artifact.hash;

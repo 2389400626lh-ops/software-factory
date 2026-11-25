@@ -88,6 +88,7 @@ const SUMMARY_KEYS = [
   "artifactHash",
   "eligibleApproverIds",
   "verifyOnly",
+  "statusDetail",
 ] as const satisfies readonly (keyof RunSummary)[];
 
 export function toSummary(run: RunDetail): RunSummary {
