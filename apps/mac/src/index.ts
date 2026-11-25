@@ -11,14 +11,31 @@ export {
   watchInbox,
 } from "./inbox.ts";
 export { type LogFile, logFile } from "./log-file.ts";
+export {
+  type LoginItemApi,
+  type LoginItemOutcome,
+  type LoginItemStatus,
+  loginItemStatus,
+  reconcileLoginItem,
+} from "./login-item.ts";
+export {
+  type NotificationRouter,
+  type NotificationRouterOptions,
+  notificationRouter,
+  type SavedTarget,
+  safePath,
+} from "./notifications.ts";
 export { engineLine, menuTitle, type Notice, noticeFor, notificationFor } from "./present.ts";
 export { type SseMessage, sseParser } from "./sse.ts";
 export {
   type ChildLike,
+  type EngineProtocol,
   type EngineState,
   type EngineStatus,
   type EngineSupervisor,
   nodeSpawn,
+  parseReady,
+  type Ready,
   type Spawn,
   type SupervisorOptions,
   superviseEngine,

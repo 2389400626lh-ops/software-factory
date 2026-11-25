@@ -4,9 +4,9 @@ import type { RunActionRequest } from "@agentrail/contracts";
 import { appTokenProvider, createGitHubClient } from "@agentrail/github";
 import {
   type CredentialStore,
-  fileCredentialStore,
   GITHUB_COM,
   listInstallations,
+  platformCredentialStore,
 } from "@agentrail/github-app";
 import { type Connection, createPoller, repository } from "@agentrail/intake";
 import type { CoreSource } from "@agentrail/server";
@@ -33,7 +33,7 @@ export interface VerifyRuntime {
 }
 export async function upConnection(
   slug?: string,
-  store = fileCredentialStore(),
+  store = platformCredentialStore(),
   token = process.env.GITHUB_TOKEN,
   useToken = false,
 ): Promise<Connection> {

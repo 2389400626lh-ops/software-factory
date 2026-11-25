@@ -7,7 +7,11 @@
   "exports": "./src/index.ts",
   "dependencies": {
     "@agentrail/contracts": "workspace:*",
+    "@agentrail/harness": "workspace:*",
     "@agentrail/ledger": "workspace:*",
     "@agentrail/workflow": "workspace:*"
+  },
+  "devDependencies": {
+    "fast-check": "4.11.0"
   }
 }

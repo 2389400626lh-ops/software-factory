@@ -88,8 +88,8 @@ export async function completeCheck(
   conclusion: CheckConclusion,
   signal: AbortSignal,
 ): Promise<Result<number>> {
-  const { annotations, summary } = renderEvidenceCard(card);
-  const title = `${CHECK_NAME} — ${conclusion}`;
+  const { annotations, summary, title: headline } = renderEvidenceCard(card);
+  const title = card.readiness ? headline : `${CHECK_NAME} — ${conclusion}`;
   const path = `repos/${slug}/check-runs/${id}`;
   const existing = await github.request(
     path,

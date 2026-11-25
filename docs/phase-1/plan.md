@@ -1,6 +1,6 @@
 # Phase 1: solo factory, release 0.1
 
-**Status:** Milestone 1a merged (2026-11-25); its live check waits for the owner. Milestone 1b started: Wave 5 (contracts) by the lead.
+**Status:** Milestone 1a merged (2026-11-25); its live check waits for the owner. Milestone 1b: Wave 5 (contracts) merged; Wave 6 (ten building blocks) integrated on `phase-1/wave-6`. Next is Wave 7, wiring them into `factory up`.
 
 The goal, scope and exit criteria are in [architecture-plan §9](../architecture-plan.md#phase-1-solo-factory-release-01-8-weeks). This file is the task board. The lead (Opus 5.5) owns it: writes the shared contracts, briefs every task, reviews and merges each branch through a pull request, and runs the end-to-end checks.
 
@@ -208,3 +208,115 @@ Runs while the Milestone 1a live check waits for the owner's GitHub App. Archite
 - **P1-17 (merged).** Took three runs: Fable 5.2 twice (both ended on a model API overload, 529; the lead committed each run's work as found) and GPT-6.2 Astra to finish. Delivers `factory init` (stack detection; `--verify-only`; never overwrites without `--force`), `factory plan` (effective-config diff by document and layer, text and `--json`), `factory explain` (each effective value with the file and line that set it; a run's configuration recovered from its recorded base), `factory schemas` (local JSON Schemas and editor mapping, so completion works offline and doesn't depend on the undecided `$id` domain), the "Factory config" check (`action/examples/factory-config.yml`), the authoring skill (`skills/factory-config/SKILL.md`), and this repo's own `.factory/` (verify-only on `factory:verify` or the agent bots; typecheck, protected paths, diff limits, secret scan, required `CI passed`). **Not yet active:** the example workflows aren't in `.github/workflows/`; activating them makes this repository its own Milestone 1a test bed through the Action (the owner's go-ahead).
 - **P1-16 (merged, prototype).** ADR-0010: **Electrobun 2.0.7, go with conditions** (92 MB installed and 42 MB zipped against Electron's 252/129 MB; warm start 442 ms against 353 ms). The prototype supervises a `factory up` sidecar on a free port (restart with backoff, stopped on quit, an orphan from a force-killed app stopped on next launch), shows the "Needs you" count in the menu bar from the inbox and the event stream, posts native notifications, and opens runs from `agentrail://runs/<id>` links (dev builds use their own bundle id and `agentrail-dev://`). Build: `bun run --cwd apps/mac build` (an `.app` and a `.dmg`). **Milestone 1c to do:** notification clicks (Electrobun reports none; an FFI delegate tells only *that* one was clicked, so one notification at a time), launch at login (SMAppService), Developer ID signing, notarization, Gatekeeper and auto-update (the owner's Apple Developer account), every screen checked in WebKit, the licenses of Electrobun's shipped binaries and Hutch confirmed (THIRD_PARTY.md), Keychain for credentials, `factory up --parent-pid` and a machine-readable ready line (so the app stops parsing `serving <url>`), and demo data that ends with a run needing the owner (so `--demo` shows a real notification). The app must be installed in `~/Applications` or `/Applications` for links and notifications to work.
 
+### Wave 6: building blocks (merged into `phase-1/wave-6`, 2026-11-25)
+
+All ten tasks ran in parallel from the Wave 5 commit, each in its own worktree, and were merged by the lead with both suites run on the combined branch. One follow-up task (P1-25b) fixed the display bugs P1-27's WebKit check found.
+
+- **P1-18 workflow engine (Opus 5.5).**
+  - **Core:** each decision's events carry the decision's own time; a fact can name its cause; `Domain.completed` turns an effect's result into a command in the same transaction (so core no longer writes a private `effect.succeeded`); `Domain.fired`; timer cancellation; `leases.release`.
+  - **Workflow:** `compile` (overlays moved here from the CLI, `TemplatePin`, config digest), the built-in `dev.issue-to-pr` template (with a JSON copy for the binary), CEL risk rules that only raise, the run decider over catalog events with `ActionRefusal` codes, the engine, a one-process scheduler, the `Coordinator`, `simulate` and `replay`.
+  - **Decisions:**
+    - `work_item.created` is written in the run's stream, together with `run.created`.
+    - Resume bundles are recorded as an artifact of type `harness/resume`.
+    - A question ends the attempt.
+    - Effects are recorded as `effector` only when the effector requires approval, and as `outbox` otherwise (the schema's own definitions).
+    - The workflow's `exclude` list is a floor.
+  - **Not built yet:**
+    - lease renewal events;
+    - the `stalled` status;
+    - per-pool concurrency;
+    - the `fanout`, `loop`, `spawn`, `wait` and `verify_live` stages, which `compile` refuses.
+- **P1-19 agent stage (Opus 5.5).**
+  - `loadAgent`, plus the default `triage`, `plan` and `implement` agents.
+  - `createAgentStageExecutor`, which does one attempt:
+    1. checks the request;
+    2. reads its inputs and pinned skills outside the sandbox;
+    3. opens a git session and a sandbox whose egress reaches only the proxies;
+    4. clones at the base commit and runs turns, with follow-ups for missing outputs;
+    5. commits and pushes `HEAD` to the session URL, and confirms the push with `GitProxy.pushes`;
+    6. always cleans up.
+  - Outputs go under a git-ignored `.factory-out/`. Resume state is archived as a blob and remapped across sandboxes.
+- **P1-20 git proxy (GPT-6.2 Astra).**
+  - `factory-net`'s `internal/gitproxy` parses `receive-pack` commands and re-encodes them. It refuses the whole push if any update is a delete, a tag, a ref not listed exactly, or a duplicate, or if it uses an unknown capability or a push option. It requires a status report, caps the pack size, adds the credential upstream and never echoes it, and doesn't follow redirects.
+  - It listens on loopback and for Docker (`host.docker.internal` on macOS, the `docker0` gateway on Linux, never `0.0.0.0`).
+  - `createGitProxyClient` in `packages/net`.
+  - The lead read the enforcement code. Force-pushing the run's own ref is allowed, as P1-19 needs.
+- **P1-21 effectors (GPT-6.2 Sol).** The five GitHub effectors.
+  - Each one recovers an earlier call's result: a PR by its head ref, a comment by a hidden marker.
+  - A merge checks that the approval binds the change hash and that the head and base are unchanged, and it pins the head SHA (REST `sha`, GraphQL `expectedHeadOid`). Through a merge queue it returns `queued`.
+- **P1-22 approvals (Sonnet 5.5).**
+  - Approvers can be static, from CODEOWNERS, the requester, a team or a CEL rule, with a fallback.
+  - The four exclusions apply.
+  - Quorum is computed by maximum matching, so one person fills one place.
+  - Also: timers, auto-approval only in `auto` mode, `reduceApproval`, and GitHub reviews accepted only on the bound head commit.
+  - Property tests cover separation of duties.
+- **P1-23 intake for issues (Sonnet 5.5).**
+  - Sources: `github.issue_labeled`, `github.issue_assigned`, `github.issue` and `schedule.cron`.
+  - The requester is whoever applied the label or made the assignment.
+  - Admission ranks roles, and every observation is recorded once with its reason.
+  - Delivery ids are deterministic. Cron follows Vixie's day-field rule and catches up only once.
+- **P1-24 budgets and telemetry (Gemini 4 Neon, its first task here: passed).**
+  - `budgetPolicy` and `costEstimator`: the 10th, 50th and 90th percentiles over five or more similar runs, then widened to the workflow, then list prices with a note.
+  - `@agentrail/telemetry` builds OpenTelemetry spans from the event log, with deterministic ids, OTLP/HTTP JSON and a bounded exporter, and has no SDK dependency.
+- **P1-25 web app (Fable 5.2).**
+  - A data layer for every new route and action, with idempotency keys and a capability probe.
+  - Nine demo agent runs.
+  - The plan review screen, with line comments and a diff between versions.
+  - Decision, Approvals, Trace, Sandbox, Gates and Artifact tabs for agent runs.
+  - Inbox decisions, Work items, New work item with the estimate, and Workflows.
+- **P1-25b display fixes (Sonnet 5.5).** A page rendered while hidden draws no frames, so affectUI's entrance animations stayed on frame one: empty buttons, no chart bars, `$0.00`. Motion now counts as reduced until the page is first shown. The Runs table's empty logo checkbox and cut headers, and the Runs board's half columns, are fixed too.
+- **P1-26 server API (GPT-6.2 Sol).**
+  - The new routes and all nine action kinds, passed to an injected `Coordinator`.
+  - Blobs are served only when the log references them, with CSP `sandbox` and `nosniff`, and as plain text unless they are Markdown or JSON.
+  - Projections of agent runs and their inbox items.
+  - The readiness headline, and a demo agent run.
+- **P1-27 Mac app follow-ups (Sonnet 5.5).**
+  - Notification clicks, one notification at a time.
+  - `factory up --ready-json` and `--parent-pid`.
+  - A Keychain credential store; secrets go in through `security -i` on stdin.
+  - A WebKit check of all 19 screens, light and dark.
+  - Launch at login behind a setting, untested until signing.
+
+**Lead integration changes:**
+- `factory` now uses the Keychain store on macOS.
+- The contract gained `ApprovalOpenInput.autonomy` and `ActionRefusal` `invalid_decision`.
+- The web form's source type is `factory.web` (a bare `web` fails `DottedName`).
+- The readiness headline is the check run's title.
+- The server neither lists nor serves `harness/resume` artifacts.
+- ADR-0010 records the Mac app conditions that are now done.
+- `bun.lock` was regenerated.
+
+**For Wave 7** (from the reports):
+
+*Wiring `factory up`:*
+- Pass P1-22's and P1-24's real policies in place of `packages/workflow/src/simple.ts`.
+- The `GatePassRunner` records its results through `engine.recordGateEvents` and honours waivers and resolutions.
+- Pass `work: { coordinator, sources, admission, botLogin, cel, notifyRejected }` to the intake poller, with `notifyRejected` going to `github.comment`.
+- Pass the effectors the App's bot login and the web base URL.
+- Inject the coordinator, the workflows provider and the blob store into the server.
+
+*Missing pieces before a real agent run:*
+- A Docker network whose only route is the proxies (the Docker provider rejects allowlists today).
+- Swapping the sandbox's placeholder model key for an `sfrun_` run token outside the sandbox.
+- A factory MCP server for `mcp__factory__ask`.
+- The default agents embedded in the binary.
+- A way for GitHub review decisions to reach `Coordinator.act` with the `github_review` channel (not a field a browser can set).
+
+*Behaviour to respect:*
+- Read the git push records before `close`, which deletes them.
+- An `upstream_error` push is unconfirmed: check the ref before retrying.
+- Redact the session URL from transcripts.
+- When the merge queue is used, wait for the real merge before post-merge checks.
+
+*Additive schema asks:*
+- `limits` and `estimate` on `run.created`;
+- `comments` on `approval.decided`;
+- a `resume` hash on `stage.completed` and `run.input_requested`;
+- `"triage"` as a `run.risk_classified.rule`;
+- per-stage cost (`byStage`) on `LedgerEntry`;
+- `notes` on `AgentStageOutcome`;
+- run limits and per-stage transcripts on `RunDetailResponse`;
+- a capability list on `/health`.
+
+*Cleanup:*
+- Retire `packages/runs` (the ported guards are listed in the workflow README).

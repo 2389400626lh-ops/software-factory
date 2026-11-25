@@ -51,10 +51,19 @@ export {
 export { Secret, secret } from "./secret.ts";
 export {
   type AppRef,
+  type CommandRunner,
   type CredentialStore,
   credentialFileName,
   defaultCredentialDir,
   type FileStoreOptions,
   fileCredentialStore,
+  type KeychainStoreOptions,
+  keychainCredentialStore,
+  keychainService,
   type ListedApps,
+  macosKeychainVault,
+  nodeCommandRunner,
+  type PlatformStoreOptions,
+  platformCredentialStore,
+  type SecretVault,
 } from "./store.ts";

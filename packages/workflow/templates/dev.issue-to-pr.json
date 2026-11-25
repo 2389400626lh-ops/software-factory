@@ -1,0 +1,216 @@
+{
+  "apiVersion": "factory/v1beta1",
+  "kind": "WorkflowTemplate",
+  "metadata": {
+    "name": "dev.issue-to-pr",
+    "domain": "software",
+    "version": 1,
+    "description": "An issue, triaged, planned when risky, implemented in a sandbox, gated, reviewed and merged."
+  },
+  "spec": {
+    "defaults": {
+      "permissions": "read_only",
+      "limits": {
+        "max_cost_usd": 15,
+        "max_minutes": 60,
+        "max_gate_retries": 2
+      }
+    },
+    "artifacts": {
+      "triage": {
+        "type": "factory/triage",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "class": {
+              "type": "string"
+            },
+            "risk": {
+              "type": "string",
+              "enum": ["low", "medium", "high"]
+            },
+            "summary": {
+              "type": "string"
+            },
+            "profile": {
+              "type": "string"
+            },
+            "question": {
+              "type": "string"
+            }
+          },
+          "required": ["class", "risk", "summary"]
+        }
+      },
+      "spec": {
+        "type": "text/spec"
+      },
+      "change": {
+        "type": "git/change"
+      }
+    },
+    "risk": {
+      "classify": [
+        {
+          "when": "has(work.labels) && work.labels.exists(l, l == 'factory:high-risk')",
+          "tier": "high"
+        },
+        {
+          "when": "change.paths.exists(p, p.startsWith('.github/') || p.startsWith('.factory/'))",
+          "tier": "high"
+        },
+        {
+          "when": "change.lines_changed > 400 || change.files_changed > 20",
+          "tier": "medium"
+        }
+      ],
+      "default": "low"
+    },
+    "stages": [
+      {
+        "id": "triage",
+        "kind": "agent",
+        "description": "Classify the work item, set its risk tier, look for duplicates, ask if it is too thin.",
+        "outputs": ["triage"]
+      },
+      {
+        "id": "plan",
+        "kind": "agent",
+        "when": "risk.tier != 'low'",
+        "description": "A short plan for the requester to approve.",
+        "inputs": ["triage"],
+        "outputs": ["spec"]
+      },
+      {
+        "id": "plan_review",
+        "kind": "approval",
+        "when": "risk.tier != 'low'",
+        "policy": "plan_review"
+      },
+      {
+        "id": "implement",
+        "kind": "agent",
+        "permissions": "workspace_write",
+        "inputs": ["triage", "spec"],
+        "outputs": ["change"],
+        "gates": [
+          "protected_paths",
+          "diff_limits",
+          "secret_scan",
+          "tests",
+          "fail_to_pass",
+          "required_checks",
+          "ai_review"
+        ],
+        "on_gate_fail": {
+          "feedback_to": "implement"
+        }
+      },
+      {
+        "id": "open_pr",
+        "kind": "effect",
+        "effector": "github.open_pull_request",
+        "input": "change",
+        "with": {
+          "draft": true
+        }
+      },
+      {
+        "id": "review",
+        "kind": "approval",
+        "policy": "{{ risk.tier == 'high' ? 'review_high' : 'review' }}"
+      },
+      {
+        "id": "merge",
+        "kind": "effect",
+        "effector": "github.merge_pull_request",
+        "input": "change"
+      }
+    ],
+    "gates": {
+      "protected_paths": {
+        "kind": "builtin.protected_paths",
+        "paths": [".factory/**", ".github/workflows/**"],
+        "enforcement": "hard_mandatory"
+      },
+      "diff_limits": {
+        "kind": "builtin.diff_limits",
+        "max_files": 40,
+        "max_lines": 1500,
+        "enforcement": "soft_mandatory"
+      },
+      "secret_scan": {
+        "kind": "builtin.secret_scan",
+        "enforcement": "hard_mandatory"
+      },
+      "tests": {
+        "kind": "command",
+        "run": "{{ runner.verify_commands.test }}",
+        "timeout": "30m",
+        "enforcement": "hard_mandatory"
+      },
+      "fail_to_pass": {
+        "kind": "builtin.fail_to_pass",
+        "timeout": "20m",
+        "enforcement": "soft_mandatory"
+      },
+      "required_checks": {
+        "kind": "builtin.required_checks",
+        "timeout": "45m",
+        "enforcement": "hard_mandatory"
+      },
+      "ai_review": {
+        "kind": "llm_judge",
+        "rubric": "rubrics/code.md",
+        "model": "openai/*",
+        "enforcement": "advisory"
+      }
+    },
+    "approvals": {
+      "plan_review": {
+        "approvers": {
+          "resolver": "requester"
+        },
+        "count": 1,
+        "exclude": ["agent"],
+        "binds_to": "spec",
+        "decisions": ["approve", "request_changes", "reject"],
+        "timeout": {
+          "remind_every": "1d",
+          "expire_after": "7d"
+        }
+      },
+      "review": {
+        "approvers": {
+          "resolver": "codeowners"
+        },
+        "count": 1,
+        "exclude": ["requester", "run_initiator", "agent", "last_pusher"],
+        "binds_to": "change",
+        "timeout": {
+          "remind_every": "1d",
+          "escalate_after": "3d",
+          "expire_after": "14d"
+        }
+      },
+      "review_high": {
+        "approvers": {
+          "resolver": "codeowners"
+        },
+        "count": 2,
+        "exclude": ["requester", "run_initiator", "agent", "last_pusher"],
+        "binds_to": "change",
+        "channels": ["web"],
+        "require": {
+          "view_artifact": true,
+          "reason": true
+        },
+        "timeout": {
+          "remind_every": "1d",
+          "escalate_after": "3d",
+          "expire_after": "14d"
+        }
+      }
+    }
+  }
+}

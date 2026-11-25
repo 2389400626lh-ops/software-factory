@@ -1,0 +1,1270 @@
+/**
+ * `AgentStageExecutor`: one attempt of one agent stage (workflow contract).
+ *
+ * 1. Check the request (outputs, push ref, harness, provider) before touching anything.
+ * 2. Read the inputs and fetch the agent's skills, outside the sandbox.
+ * 3. Open a git proxy session, then create the sandbox with egress only to the proxies.
+ * 4. Clone through the session URL at the base commit; work on the push ref's branch.
+ * 5. Write the run-owned harness config and skills; start or resume the harness session.
+ * 6. Run turns, forwarding events, renewing the lease, watching the budget and the clock.
+ * 7. Collect the outputs (follow-up turns for missing or invalid ones), store them, and for a
+ *    `git/change` commit, push through the session and confirm the push with the proxy.
+ * 8. Always close the session and destroy the sandbox.
+ *
+ * No credential enters the sandbox: git goes through the session URL, models through the model
+ * proxy with a placeholder key. Every env given to the sandbox is checked for credentials.
+ */
+import type { EvidenceRef, Usage } from "@agentrail/contracts";
+import {
+  type HarnessDriver,
+  type HarnessEvent,
+  type HarnessKind,
+  type HarnessSession,
+  type IsolatedLayout,
+  isolatedLayout,
+  type PriceTable,
+  type ResumeBundle,
+  type SessionSpec,
+  type TurnResult,
+} from "@agentrail/harness";
+import type { EgressPolicy, Sandbox } from "@agentrail/sandbox";
+import type {
+  AgentStageExecutor,
+  AgentStageHooks,
+  AgentStageOutcome,
+  AgentStageRequest,
+  BlobStore,
+  GitProxy,
+  GitSession,
+  ProducedArtifact,
+  Result,
+} from "@agentrail/workflow";
+import { runCommand } from "./commands.ts";
+import { fail, messageOf, ok, type StageError, type Step } from "./errors.ts";
+import {
+  type Checkout,
+  changedPaths,
+  checkout,
+  commitAll,
+  type Git,
+  gitIn,
+  head,
+  push,
+  REPO_DIR,
+} from "./git.ts";
+import { gitChangeHash, sha256Ref } from "./hash.ts";
+import {
+  checkTriage,
+  MAX_OUTPUT_BYTES,
+  NO_OP_FILE,
+  type PlannedOutput,
+  planOutputs,
+  triageJson,
+} from "./outputs.ts";
+import { permissionPolicy } from "./permissions.ts";
+import {
+  commitMessage,
+  followUpPrompt,
+  initialPrompt,
+  MAX_INPUT_CHARS,
+  type PromptContext,
+  type PromptInput,
+  resumePrompt,
+} from "./prompt.ts";
+import { archiveState, restoreState } from "./resume-state.ts";
+import {
+  type ChosenProvider,
+  chooseProvider,
+  defaultEgress,
+  type EgressInput,
+  egressAllowlist,
+  type SandboxEntry,
+  sandboxSpec,
+  sandboxTtl,
+} from "./sandbox-spec.ts";
+import { createSecretGuard, redactDeep, sessionUrlSecrets } from "./secrets.ts";
+import { type FetchedSkill, fetchSkills, renderSkills, type SkillFetcher } from "./skills.ts";
+
+export type HarnessFactoryContext = {
+  sandbox: Sandbox;
+  /** The workspace root's absolute path inside the sandbox. */
+  root: string;
+  /** The harness the stage resolved to, such as `claude-code`. */
+  harness: string;
+  signal: AbortSignal;
+};
+
+/** Builds the harness driver for one sandbox (`execHarness` for the exec drivers). */
+export type HarnessFactory = (context: HarnessFactoryContext) => Promise<Result<HarnessDriver>>;
+
+export type AgentStageDeps = {
+  /** Sandbox providers by the pool provider `type` they serve (`docker`, `ssh`, `local`). */
+  sandboxes: Readonly<Record<string, SandboxEntry>>;
+  gitProxy: GitProxy;
+  /**
+   * The upstream credential for a repository, handed to the git proxy, which fetches it when it
+   * needs it. It never reaches the sandbox.
+   */
+  gitCredential(
+    repo: string,
+    signal: AbortSignal,
+  ): Promise<Result<{ token: string; expiresAt: number }>>;
+  blobs: BlobStore;
+  /** The model proxy's base URL as the sandbox sees it (no path). Per provider: `SandboxEntry.modelProxyUrl`. */
+  modelProxyUrl: string;
+  /** Harness drivers by harness name (`claude-code`, `codex`). */
+  harnesses: Readonly<Record<string, HarnessFactory>>;
+  /** Fetches git-catalog skills (`createGitSkillFetcher`). */
+  skills: SkillFetcher;
+  clock?: () => number;
+  /** Who the factory's commits are by. */
+  botIdentity?: { name: string; email: string };
+  /** Kill a turn after this long without output. Default 300 000 ms. */
+  idleTimeoutMs?: number;
+  /** MCP servers the harness may use, by name, as URLs the sandbox can reach. Default: none. */
+  mcpServers?: Readonly<Record<string, string>>;
+  /** Decides the sandbox's network policy. Default: `defaultEgress`. */
+  egress?: (input: EgressInput) => Step<EgressPolicy | undefined>;
+  /** Prices for harnesses that report no cost (Codex). */
+  priceTable?: PriceTable;
+  /** Follow-up turns for missing or invalid outputs. Default 2. */
+  maxFollowUps?: number;
+};
+
+export const DEFAULT_BOT_IDENTITY = {
+  name: "agentrail-factory[bot]",
+  email: "factory-bot@agentrail.invalid",
+};
+const TRANSCRIPT_MEDIA_TYPE = "application/x-ndjson";
+const RUN_DIR = "run";
+const MIN_HEARTBEAT_MS = 10;
+const CLEANUP_BOUND_MS = 60_000;
+
+type StopReason = "canceled" | "lease_lost" | "deadline";
+
+const INFRA_ERRORS = new Set([
+  "harness_crashed",
+  "harness_stalled",
+  "spawn_failed",
+  "no_terminal_event",
+  "rate_limited",
+  "api_error",
+  "turn_timeout",
+  "malformed_output",
+]);
+
+/** The model id the harness takes: the part after the vendor, unless it is a wildcard. */
+export function harnessModel(selector: string | undefined): string | undefined {
+  if (!selector) return undefined;
+  const model = selector.includes("/") ? selector.slice(selector.indexOf("/") + 1) : selector;
+  return model.includes("*") ? undefined : model;
+}
+
+/** Where a harness's model API lives on the model proxy (packages/model-proxy routes). */
+export function modelBaseUrl(harness: HarnessKind, proxyUrl: string): string {
+  const base = proxyUrl.replace(/\/+$/, "");
+  return harness === "codex" ? `${base}/openai/v1` : `${base}/anthropic`;
+}
+
+export function createAgentStageExecutor(deps: AgentStageDeps): AgentStageExecutor {
+  return {
+    async run(request, hooks) {
+      const attempt = new Attempt(deps, request, hooks);
+      try {
+        return await attempt.run();
+      } catch (error) {
+        return attempt.failed({
+          code: "internal_error",
+          message: messageOf(error),
+          retryable: false,
+        });
+      } finally {
+        await attempt.dispose();
+      }
+    },
+  };
+}
+
+class Attempt {
+  readonly deps: AgentStageDeps;
+  readonly request: AgentStageRequest;
+  readonly hooks: AgentStageHooks;
+  readonly clock: () => number;
+  readonly startedAt: number;
+  readonly guard = createSecretGuard();
+  /** Aborted on cancel and on a lost lease: everything stops, nothing more is pushed or stored. */
+  readonly halt = new AbortController();
+  reason: StopReason | undefined;
+  readonly events: HarnessEvent[] = [];
+  readonly cleanups: (() => Promise<void>)[] = [];
+  readonly timers: ReturnType<typeof setTimeout>[] = [];
+  heartbeat: ReturnType<typeof setInterval> | undefined;
+
+  // Set as the attempt goes.
+  outputs: PlannedOutput[] = [];
+  gitSession: GitSession | undefined;
+  sandbox: Sandbox | undefined;
+  root = "";
+  git: Git | undefined;
+  checkedOut: Checkout | undefined;
+  session: HarnessSession | undefined;
+  configDir = "";
+  baseUsage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+  summary: string | undefined;
+
+  constructor(deps: AgentStageDeps, request: AgentStageRequest, hooks: AgentStageHooks) {
+    this.deps = deps;
+    this.request = request;
+    this.hooks = hooks;
+    this.clock = deps.clock ?? Date.now;
+    this.startedAt = this.clock();
+  }
+
+  // ─── Lifecycle ──────────────────────────────────────────────────────────────────────────────
+
+  stopWith(reason: StopReason): void {
+    // A cancel or a lost lease still wins over a deadline already reached.
+    if (this.reason && (this.reason !== "deadline" || reason === "deadline")) return;
+    this.reason = reason;
+    if (reason !== "deadline") this.halt.abort();
+    void this.session?.interrupt();
+  }
+
+  startWatching(deadlineMs: number | undefined): void {
+    const onAbort = () => this.stopWith("canceled");
+    if (this.hooks.signal.aborted) onAbort();
+    else this.hooks.signal.addEventListener("abort", onAbort, { once: true });
+    this.cleanups.push(async () => this.hooks.signal.removeEventListener("abort", onAbort));
+
+    let beating = false;
+    this.heartbeat = setInterval(
+      () => {
+        if (beating || this.reason === "canceled" || this.reason === "lease_lost") return;
+        beating = true;
+        this.hooks.heartbeat().then(
+          (alive) => {
+            beating = false;
+            if (!alive) this.stopWith("lease_lost");
+          },
+          () => {
+            // Unknown is not alive: another worker may own the attempt now.
+            beating = false;
+            this.stopWith("lease_lost");
+          },
+        );
+      },
+      Math.max(MIN_HEARTBEAT_MS, this.hooks.heartbeatMs),
+    );
+    if (deadlineMs !== undefined) {
+      this.timers.push(setTimeout(() => this.stopWith("deadline"), Math.max(0, deadlineMs)));
+    }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.heartbeat) clearInterval(this.heartbeat);
+    for (const timer of this.timers) clearTimeout(timer);
+    const session = this.session;
+    if (session) await bounded(session.close(), CLEANUP_BOUND_MS);
+    // Last in, first out: the sandbox before the git session it used.
+    for (const cleanup of this.cleanups.reverse()) {
+      await bounded(
+        cleanup().catch(() => {}),
+        CLEANUP_BOUND_MS,
+      );
+    }
+  }
+
+  usage(): Usage {
+    const activeMs = Math.max(0, this.clock() - this.startedAt);
+    if (!this.session) return { costUsd: 0, inputTokens: 0, outputTokens: 0, activeMs };
+    const total = this.session.usage();
+    return {
+      costUsd: Math.max(0, (total.cost.usd ?? 0) - this.baseUsage.costUsd),
+      inputTokens: Math.max(0, total.usage.inputTokens - this.baseUsage.inputTokens),
+      outputTokens: Math.max(0, total.usage.outputTokens - this.baseUsage.outputTokens),
+      activeMs,
+    };
+  }
+
+  // ─── Outcomes ───────────────────────────────────────────────────────────────────────────────
+
+  async transcript(): Promise<EvidenceRef | undefined> {
+    if (this.events.length === 0) return undefined;
+    try {
+      const jsonl = this.events.map((e) => JSON.stringify(e)).join("\n");
+      const hash = await this.deps.blobs.put(`${jsonl}\n`, TRANSCRIPT_MEDIA_TYPE);
+      return {
+        hash,
+        kind: "transcript",
+        label: `${this.request.stage.id} attempt ${this.request.stage.attempt}`,
+        mediaType: TRANSCRIPT_MEDIA_TYPE,
+      };
+    } catch {
+      // The transcript is evidence, not the result: an outcome without it beats none.
+      return undefined;
+    }
+  }
+
+  /** The session's resume bundle with its state archived, when the session can be exported. */
+  async resumeBundle(): Promise<ResumeBundle | undefined> {
+    if (!this.session || !this.sandbox) return undefined;
+    const exported = this.session.exportSession();
+    if (!exported.ok) return undefined;
+    const archived = await archiveState(
+      this.sandbox,
+      this.configDir,
+      exported.value,
+      this.deps.blobs,
+    );
+    return archived.ok ? archived.value : undefined;
+  }
+
+  failed(error: StageError, withResume?: ResumeBundle): AgentStageOutcome {
+    return {
+      kind: "failed",
+      error: { code: error.code, message: this.guard.redact(error.message) },
+      retryable: error.retryable,
+      usage: this.usage(),
+      ...(withResume ? { resume: withResume } : {}),
+    };
+  }
+
+  async failedWithEvidence(error: StageError, resume = false): Promise<AgentStageOutcome> {
+    const bundle = resume ? await this.resumeBundle() : undefined;
+    const transcript = await this.transcript();
+    const outcome = this.failed(error, bundle);
+    return transcript && outcome.kind === "failed" ? { ...outcome, transcript } : outcome;
+  }
+
+  async stopped(): Promise<AgentStageOutcome> {
+    if (this.reason === "deadline") return this.budgetExceeded();
+    return { kind: "canceled", usage: this.usage() };
+  }
+
+  async budgetExceeded(): Promise<AgentStageOutcome> {
+    const saved = await this.saveWork();
+    if (this.halt.signal.aborted) return { kind: "canceled", usage: this.usage() };
+    if (!saved.ok) return this.failedWithEvidence(saved.error);
+    const resume = await this.resumeBundle();
+    const transcript = await this.transcript();
+    return {
+      kind: "budget_exceeded",
+      usage: this.usage(),
+      ...(resume ? { resume } : {}),
+      ...(transcript ? { transcript } : {}),
+    };
+  }
+
+  // ─── The attempt ────────────────────────────────────────────────────────────────────────────
+
+  async run(): Promise<AgentStageOutcome> {
+    const { request, deps } = this;
+    if (this.hooks.signal.aborted) return { kind: "canceled", usage: this.usage() };
+
+    // 1. Everything that can be checked without I/O.
+    const planned = this.plan();
+    if (!planned.ok) return this.failed(planned.error);
+    const { factory, provider, deadlineMs } = planned.value;
+
+    this.startWatching(deadlineMs);
+
+    // 2. Inputs and skills, outside the sandbox.
+    const inputs = await this.loadInputs();
+    if (!inputs.ok) return this.failed(inputs.error);
+    const skills = await fetchSkills(
+      request.agent.meta.skills ?? [],
+      deps.skills,
+      this.halt.signal,
+    );
+    if (this.reason) return this.stopped();
+    if (!skills.ok) return this.failed(skills.error);
+
+    // 3. The git session, then the sandbox with egress only to the proxies.
+    const ttlMs = sandboxTtl(request.runner.spec, request.limits.maxMinutes);
+    const opened = await this.openGitSession(provider.reach, ttlMs);
+    if (this.reason) return this.stopped();
+    if (!opened.ok) return this.failed(opened.error);
+    const modelProxyUrl = provider.entry.modelProxyUrl ?? deps.modelProxyUrl;
+    const allow = egressAllowlist(
+      [modelProxyUrl, opened.value.remoteUrl, ...Object.values(deps.mcpServers ?? {})],
+      request.runner.spec,
+    );
+    const egress = (deps.egress ?? defaultEgress)({
+      allow,
+      providerType: provider.type,
+      isolation: provider.isolation,
+      capabilities: provider.entry.provider.capabilities(),
+    });
+    if (!egress.ok) return this.failed(egress.error);
+    const created = await this.createSandbox(provider.entry, ttlMs, egress.value);
+    if (this.reason) return this.stopped();
+    if (!created.ok) return this.failed(created.error);
+    const sandbox = created.value;
+
+    // 4. The workspace and the checkout.
+    const prepared = await this.prepareWorkspace(sandbox, provider.entry, opened.value);
+    if (this.reason) return this.stopped();
+    if (!prepared.ok) return this.failed(prepared.error);
+
+    // 5. The driver, the run-owned harness config and skills, and the session.
+    const driver = await this.buildDriver(factory, sandbox);
+    if (this.reason) return this.stopped();
+    if (!driver.ok) return this.failed(driver.error);
+    const kind = driver.value.harness;
+    const configured = await this.configureHarness(sandbox, kind, skills.value);
+    if (!configured.ok) return this.failed(configured.error);
+    const spec = this.sessionSpec(prepared.value, configured.value, kind, modelProxyUrl);
+    if (!spec.ok) return this.failed(spec.error);
+    const started = await this.startSession(driver.value, spec.value);
+    if (this.reason) return this.stopped();
+    if (!started.ok) return this.failed(started.error);
+
+    const context: PromptContext = {
+      request,
+      outputs: this.outputs,
+      inputs: inputs.value,
+      branch: branchName(request),
+      start: this.checkedOut?.start ?? request.repo.baseSha,
+      ...(this.checkedOut?.continued ? { continued: this.checkedOut.continued } : {}),
+    };
+    const prompt = started.value.resumed ? resumePrompt(context) : initialPrompt(context);
+
+    // 6–7. Turns, outputs, push.
+    return this.turns(prompt);
+  }
+
+  plan(): Step<{ factory: HarnessFactory; provider: ChosenProvider; deadlineMs?: number }> {
+    const { request, deps } = this;
+    const outputs = planOutputs(request.outputs);
+    if (!outputs.ok) return outputs;
+    this.outputs = outputs.value;
+    const wantsChange = outputs.value.some((o) => o.kind === "change");
+    if (wantsChange && request.permissions !== "workspace_write") {
+      return fail(
+        "invalid_request",
+        "a stage that outputs a git/change needs workspace_write",
+        false,
+      );
+    }
+    if (wantsChange && !request.pushRef) {
+      return fail("invalid_request", "a stage that outputs a git/change needs a pushRef", false);
+    }
+    if (request.pushRef !== undefined) {
+      const prefix = `refs/heads/factory/${request.runId}/`;
+      if (!request.pushRef.startsWith(prefix) || request.pushRef.length === prefix.length) {
+        return fail("invalid_request", `pushRef ${request.pushRef} is not under ${prefix}`, false);
+      }
+      if (request.permissions !== "workspace_write") {
+        return fail("invalid_request", "a read-only stage can't have a pushRef", false);
+      }
+    }
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(request.repo.baseSha)) {
+      return fail(
+        "invalid_request",
+        `baseSha ${request.repo.baseSha} is not a full commit id`,
+        false,
+      );
+    }
+    const factory = deps.harnesses[request.harness];
+    if (!factory) {
+      return fail(
+        "harness_unknown",
+        `no harness driver for ${request.harness} on this worker`,
+        false,
+      );
+    }
+    const provider = chooseProvider(
+      request.pool.name,
+      request.pool.spec,
+      request.runner.spec,
+      deps.sandboxes,
+    );
+    if (!provider.ok) return provider;
+    const leaked = this.guard.checkEnv(provider.value.entry.env);
+    if (leaked.length > 0) {
+      return fail(
+        "secret_in_env",
+        `the ${provider.value.type} sandbox env sets ${leaked.join(", ")}; credentials stay outside the box`,
+        false,
+      );
+    }
+    const minutes = request.limits.maxMinutes;
+    return ok({
+      factory,
+      provider: provider.value,
+      ...(minutes !== undefined ? { deadlineMs: Math.max(0, minutes * 60_000) } : {}),
+    });
+  }
+
+  async loadInputs(): Promise<Step<PromptInput[]>> {
+    const out: PromptInput[] = [];
+    for (const artifact of this.request.inputs) {
+      if (artifact.git || artifact.type === "git/change") {
+        out.push({ artifact });
+        continue;
+      }
+      let stored: Awaited<ReturnType<BlobStore["get"]>>;
+      try {
+        stored = await this.deps.blobs.get(artifact.hash);
+      } catch (error) {
+        return fail(
+          "blob_store_failed",
+          `can't read input ${artifact.name}: ${messageOf(error)}`,
+          true,
+        );
+      }
+      if (!stored)
+        return fail(
+          "input_missing",
+          `input ${artifact.name} (${artifact.hash}) is not stored`,
+          false,
+        );
+      const media = stored.mediaType.toLowerCase();
+      if (media.startsWith("text/") || media.includes("json") || media.includes("markdown")) {
+        const text = new TextDecoder().decode(stored.content);
+        out.push(
+          text.length > MAX_INPUT_CHARS
+            ? { artifact, text: text.slice(0, MAX_INPUT_CHARS), truncated: true }
+            : { artifact, text },
+        );
+      } else {
+        out.push({ artifact });
+      }
+    }
+    return ok(out);
+  }
+
+  async openGitSession(reach: "loopback" | "docker", ttlMs: number): Promise<Step<GitSession>> {
+    const { request, deps } = this;
+    const credential = async (signal: AbortSignal) => {
+      const got = await deps.gitCredential(request.repo.slug, signal);
+      if (got.ok) this.guard.addCredential(got.value.token);
+      return got;
+    };
+    let opened: Result<GitSession>;
+    try {
+      opened = await deps.gitProxy.open({
+        runId: request.runId,
+        stage: request.stage,
+        repo: request.repo.slug,
+        upstream: request.repo.cloneUrl,
+        pushRefs: request.pushRef ? [request.pushRef] : [],
+        credential,
+        expiresAt: this.clock() + ttlMs,
+        reach,
+      });
+    } catch (error) {
+      return fail("git_proxy_failed", `can't open a git session: ${messageOf(error)}`, true);
+    }
+    if (!opened.ok) {
+      return fail(
+        "git_proxy_failed",
+        `can't open a git session: ${opened.error.code}: ${opened.error.message}`,
+        true,
+      );
+    }
+    const session = opened.value;
+    this.gitSession = session;
+    for (const secret of sessionUrlSecrets(session.remoteUrl)) this.guard.addRedaction(secret);
+    this.cleanups.push(() => deps.gitProxy.close(session.id));
+    return ok(session);
+  }
+
+  async createSandbox(
+    entry: SandboxEntry,
+    ttlMs: number,
+    network: EgressPolicy | undefined,
+  ): Promise<Step<Sandbox>> {
+    const { request } = this;
+    const spec = sandboxSpec({
+      runner: request.runner.spec,
+      ttlMs,
+      network,
+      labels: {
+        "io.agentrail.run": request.runId,
+        "io.agentrail.stage": request.stage.id,
+        "io.agentrail.attempt": String(request.stage.attempt),
+      },
+    });
+    const creating = entry.provider.create(spec);
+    // Registered before awaiting, so a box that arrives after a cancel is still destroyed.
+    this.cleanups.push(async () => {
+      const box = await creating.catch(() => undefined);
+      await box?.destroy();
+    });
+    const result = await raceAbort(creating, this.halt.signal);
+    if (result.aborted) return fail("canceled", "canceled", false);
+    if (!result.ok) {
+      const error = result.error as { code?: unknown; message?: unknown };
+      const config = error.code === "invalid" || error.code === "unsupported";
+      return fail(
+        config ? "sandbox_unsupported" : "sandbox_failed",
+        `can't create the sandbox: ${messageOf(result.error)}`,
+        !config,
+      );
+    }
+    this.sandbox = result.value;
+    return ok(result.value);
+  }
+
+  async prepareWorkspace(
+    sandbox: Sandbox,
+    entry: SandboxEntry,
+    session: GitSession,
+  ): Promise<Step<Record<string, string>>> {
+    const { request } = this;
+    const pwd = await runCommand(sandbox, ["sh", "-c", "pwd -P"], {
+      env: { ...entry.env },
+      signal: this.halt.signal,
+    });
+    const root = pwd.stdout.trim();
+    if (pwd.code !== 0 || !root.startsWith("/")) {
+      return fail(
+        "sandbox_failed",
+        `can't find the sandbox workspace: ${pwd.error ?? pwd.stderr.trim()}`,
+        true,
+      );
+    }
+    this.root = root;
+    const runDir = `${root}/${RUN_DIR}`;
+    const home = `${runDir}/home`;
+    const env: Record<string, string> = {
+      ...entry.env,
+      HOME: home,
+      TMPDIR: `${runDir}/tmp`,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: `${home}/.gitconfig`,
+      GIT_TERMINAL_PROMPT: "0",
+    };
+    const leaked = this.guard.checkEnv(env);
+    if (leaked.length > 0) {
+      return fail(
+        "secret_in_env",
+        `the sandbox env sets ${leaked.join(", ")}; credentials stay outside the box`,
+        false,
+      );
+    }
+    const mkdir = await runCommand(
+      sandbox,
+      ["mkdir", "-p", REPO_DIR, `${RUN_DIR}/home`, `${RUN_DIR}/tmp`],
+      {
+        env,
+        signal: this.halt.signal,
+      },
+    );
+    if (mkdir.code !== 0)
+      return fail(
+        "sandbox_failed",
+        `can't prepare the workspace: ${mkdir.error ?? mkdir.stderr.trim()}`,
+        true,
+      );
+    const identity = this.deps.botIdentity ?? DEFAULT_BOT_IDENTITY;
+    const gitconfig = [
+      "[user]",
+      `\tname = ${identity.name}`,
+      `\temail = ${identity.email}`,
+      "[core]",
+      "\thooksPath = /dev/null",
+      "[safe]",
+      "\tdirectory = *",
+      "[advice]",
+      "\tdetachedHead = false",
+      "",
+    ].join("\n");
+    try {
+      await sandbox.files.write(`${RUN_DIR}/home/.gitconfig`, new TextEncoder().encode(gitconfig));
+    } catch (error) {
+      return fail("sandbox_failed", `can't write the git config: ${messageOf(error)}`, true);
+    }
+    const git = gitIn(sandbox, {
+      env,
+      signal: this.halt.signal,
+      redact: (t) => this.guard.redact(t),
+    });
+    this.git = git;
+    const checked = await checkout(sandbox, git, {
+      remoteUrl: session.remoteUrl,
+      baseRef: request.repo.baseRef,
+      baseSha: request.repo.baseSha,
+      ...(request.pushRef ? { pushRef: request.pushRef } : {}),
+      branch: branchName(request),
+      continuePrevious: request.resume !== undefined || request.feedback !== undefined,
+    });
+    if (!checked.ok) return checked;
+    this.checkedOut = checked.value;
+    return ok(env);
+  }
+
+  async configureHarness(
+    sandbox: Sandbox,
+    kind: HarnessKind,
+    skills: readonly FetchedSkill[],
+  ): Promise<Step<IsolatedLayout>> {
+    const layout = isolatedLayout(kind, {
+      runDir: `${this.root}/${RUN_DIR}`,
+      cwd: `${this.root}/${REPO_DIR}`,
+      ...(this.deps.mcpServers ? { mcpServers: this.deps.mcpServers } : {}),
+    });
+    this.configDir = this.relative(layout.configDir);
+    try {
+      for (const file of layout.files) {
+        if (this.guard.leaks(file.content)) {
+          return fail(
+            "secret_in_files",
+            `${file.path} would carry a credential into the sandbox`,
+            false,
+          );
+        }
+        await sandbox.files.write(this.relative(file.path), new TextEncoder().encode(file.content));
+      }
+      for (const dir of [layout.configDir, layout.skillsDir]) {
+        await sandbox.files.write(`${this.relative(dir)}/.keep`, new Uint8Array());
+      }
+      for (const { files } of skills) {
+        if (files.some((f) => this.guard.leaks(new TextDecoder().decode(f.content)))) {
+          return fail(
+            "secret_in_files",
+            "a skill would carry a credential into the sandbox",
+            false,
+          );
+        }
+      }
+      await renderSkills(sandbox, this.relative(layout.skillsDir), skills);
+    } catch (error) {
+      return fail("sandbox_failed", `can't write the harness config: ${messageOf(error)}`, true);
+    }
+    return ok(layout);
+  }
+
+  relative(path: string): string {
+    return path.startsWith(`${this.root}/`) ? path.slice(this.root.length + 1) : path;
+  }
+
+  async buildDriver(factory: HarnessFactory, sandbox: Sandbox): Promise<Step<HarnessDriver>> {
+    let built: Result<HarnessDriver>;
+    try {
+      built = await factory({
+        sandbox,
+        root: this.root,
+        harness: this.request.harness,
+        signal: this.halt.signal,
+      });
+    } catch (error) {
+      return fail(
+        "harness_failed",
+        `can't build the ${this.request.harness} driver: ${messageOf(error)}`,
+        true,
+      );
+    }
+    if (!built.ok) return fail(built.error.code, built.error.message, true);
+    return ok(built.value);
+  }
+
+  sessionSpec(
+    baseEnv: Record<string, string>,
+    layout: IsolatedLayout,
+    kind: HarnessKind,
+    modelProxyUrl: string,
+  ): Step<SessionSpec> {
+    const { request, deps } = this;
+    const env = { ...baseEnv, ...layout.env };
+    const leaked = this.guard.checkEnv(env);
+    if (leaked.length > 0) {
+      return fail(
+        "secret_in_env",
+        `the harness env sets ${leaked.join(", ")}; credentials stay outside the box`,
+        false,
+      );
+    }
+    const maxTurns = minDefined(request.limits.maxTurns, request.agent.meta.max_turns);
+    const model = harnessModel(request.model);
+    const limits: NonNullable<SessionSpec["limits"]> = {
+      ...(maxTurns !== undefined ? { maxTurns } : {}),
+      ...(request.limits.maxCostUsd !== undefined
+        ? { maxBudgetUsd: request.limits.maxCostUsd }
+        : {}),
+      ...(deps.idleTimeoutMs !== undefined ? { idleTimeoutMs: deps.idleTimeoutMs } : {}),
+    };
+    return ok({
+      runId: request.runId,
+      stageId: request.stage.id,
+      cwd: `${this.root}/${REPO_DIR}`,
+      env,
+      ...(model ? { model } : {}),
+      modelProxy: { baseUrl: modelBaseUrl(kind, modelProxyUrl) },
+      permissions: permissionPolicy(request.agent.meta, request.permissions),
+      isolation: layout.isolation,
+      limits,
+      ...(deps.priceTable ? { priceTable: deps.priceTable } : {}),
+    });
+  }
+
+  async startSession(
+    driver: HarnessDriver,
+    spec: SessionSpec,
+  ): Promise<Step<{ resumed: boolean }>> {
+    const bundle = this.request.resume;
+    if (bundle) {
+      const resumed = await driver.resume(bundle, spec);
+      if (resumed.ok) {
+        this.session = resumed.value;
+        this.baseUsage = {
+          inputTokens: bundle.usage.inputTokens,
+          outputTokens: bundle.usage.outputTokens,
+          costUsd: bundle.cost.usd ?? 0,
+        };
+        const exported = resumed.value.exportSession();
+        if (exported.ok && this.sandbox) {
+          const restored = await restoreState(
+            this.sandbox,
+            this.configDir,
+            bundle,
+            exported.value.stateFiles,
+            this.deps.blobs,
+          );
+          if (!restored.ok) return restored;
+        }
+        return ok({ resumed: true });
+      }
+      // Another harness or driver now: start fresh with the whole prompt, which has the answer.
+      if (resumed.error.code !== "resume_mismatch") {
+        return fail(resumed.error.code, resumed.error.message, resumed.error.retryable);
+      }
+    }
+    const started = await driver.start(spec);
+    if (!started.ok)
+      return fail(started.error.code, started.error.message, started.error.retryable);
+    this.session = started.value;
+    return ok({ resumed: false });
+  }
+
+  forward(event: HarnessEvent): void {
+    const serialized = JSON.stringify(event);
+    const clean =
+      this.guard.redact(serialized) === serialized
+        ? event
+        : redactDeep(event, (t) => this.guard.redact(t));
+    this.events.push(clean);
+    try {
+      this.hooks.onEvent?.(clean);
+    } catch {
+      // A slow or broken listener must not stop the attempt.
+    }
+  }
+
+  async runTurn(prompt: string): Promise<Step<TurnResult>> {
+    const session = this.session;
+    if (!session) return fail("internal_error", "no harness session", false);
+    if (this.guard.leaks(prompt)) {
+      return fail(
+        "secret_in_prompt",
+        "the prompt would carry a credential into the sandbox",
+        false,
+      );
+    }
+    const sent = session.sendTurn({ prompt });
+    if (!sent.ok) return fail(sent.error.code, sent.error.message, sent.error.retryable);
+    const pump = (async () => {
+      for await (const event of sent.value.events) this.forward(event);
+    })();
+    // A stop that came while the turn was being sent still interrupts it.
+    if (this.reason) void session.interrupt();
+    const result = await sent.value.result;
+    await pump;
+    return ok(result);
+  }
+
+  async turns(firstPrompt: string): Promise<AgentStageOutcome> {
+    const { request } = this;
+    const maxFollowUps = this.deps.maxFollowUps ?? 2;
+    const maxTurns = minDefined(request.limits.maxTurns, request.agent.meta.max_turns);
+    let prompt = firstPrompt;
+    let followUps = 0;
+    let sent = 0;
+    for (;;) {
+      const turn = await this.runTurn(prompt);
+      sent += 1;
+      if (this.reason) return this.stopped();
+      if (!turn.ok) return this.failedWithEvidence(turn.error);
+      const result = turn.value;
+      if (result.status === "interrupted") {
+        return this.failedWithEvidence(
+          { code: "harness_interrupted", message: "the harness stopped the turn", retryable: true },
+          true,
+        );
+      }
+      if (result.status === "failed") {
+        const error = result.error;
+        if (error?.code === "budget_exceeded" || error?.code === "max_turns")
+          return this.budgetExceeded();
+        const code = error?.code ?? "harness_error";
+        return this.failedWithEvidence(
+          {
+            code,
+            message: error?.message ?? "the turn failed",
+            retryable: (error?.retryable ?? false) || INFRA_ERRORS.has(code),
+          },
+          true,
+        );
+      }
+      if (result.result !== undefined)
+        this.summary = this.guard.redact(result.result.trim()).slice(0, 4000);
+      if (result.question) return this.question(result.question);
+
+      const collected = await this.collect();
+      if (!collected.ok) return this.failedWithEvidence(collected.error, true);
+      if (collected.value.problems.length === 0) return this.finish(collected.value);
+
+      const overBudget =
+        request.limits.maxCostUsd !== undefined &&
+        this.usage().costUsd >= request.limits.maxCostUsd;
+      if (overBudget) return this.budgetExceeded();
+      if (followUps >= maxFollowUps || (maxTurns !== undefined && sent >= maxTurns)) {
+        return this.failedWithEvidence(
+          {
+            code: "output_invalid",
+            message: `the agent did not produce its outputs: ${collected.value.problems.join("; ")}`,
+            retryable: false,
+          },
+          true,
+        );
+      }
+      followUps += 1;
+      prompt = followUpPrompt(collected.value.problems, this.outputs);
+    }
+  }
+
+  // ─── Outputs ────────────────────────────────────────────────────────────────────────────────
+
+  async readOutput(path: string): Promise<Uint8Array | undefined> {
+    const sandbox = this.sandbox;
+    if (!sandbox) return undefined;
+    try {
+      return await sandbox.files.read(`${REPO_DIR}/${path}`);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async collect(): Promise<Step<Collected>> {
+    const problems: string[] = [];
+    const contents: Collected["contents"] = [];
+    const noOpBytes = await this.readOutput(NO_OP_FILE);
+    const noOp = noOpBytes ? this.guard.redact(new TextDecoder().decode(noOpBytes)).trim() : "";
+    if (noOp) return ok({ problems: [], contents: [], noOp: noOp.slice(0, 4000) });
+    for (const output of this.outputs) {
+      if (output.kind === "change") {
+        const git = this.git;
+        if (!git) return fail("internal_error", "no checkout", false);
+        const changed = await changedPaths(git);
+        if (!changed.ok) return changed;
+        const current = await head(git);
+        if (!current.ok) return current;
+        if (changed.value.length === 0 && current.value === this.checkedOut?.start) {
+          problems.push(
+            `\`${output.name}\`: you made no changes to the repository. Make the change, or write why nothing needs doing to \`${NO_OP_FILE}\`.`,
+          );
+        }
+        continue;
+      }
+      const file = output.file as string;
+      const bytes = await this.readOutput(file);
+      if (!bytes) {
+        problems.push(`\`${output.name}\`: \`${file}\` is missing.`);
+        continue;
+      }
+      if (bytes.byteLength > MAX_OUTPUT_BYTES) {
+        problems.push(`\`${output.name}\`: \`${file}\` is larger than ${MAX_OUTPUT_BYTES} bytes.`);
+        continue;
+      }
+      let text: string;
+      try {
+        text = this.guard.redact(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      } catch {
+        problems.push(`\`${output.name}\`: \`${file}\` is not UTF-8 text.`);
+        continue;
+      }
+      if (output.kind === "triage") {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text);
+        } catch (error) {
+          problems.push(`\`${output.name}\`: \`${file}\` is not valid JSON (${messageOf(error)}).`);
+          continue;
+        }
+        const checked = checkTriage(parsed);
+        if (!checked.ok) {
+          problems.push(...checked.problems.map((p) => `\`${output.name}\`: ${p}.`));
+          continue;
+        }
+        contents.push({ output, content: triageJson(checked.value) });
+      } else {
+        if (text.trim() === "") {
+          problems.push(`\`${output.name}\`: \`${file}\` is empty.`);
+          continue;
+        }
+        contents.push({ output, content: text });
+      }
+    }
+    return ok({ problems, contents });
+  }
+
+  /** Any push the proxy refused in this session fails the attempt: the agent tried to push elsewhere. */
+  async refusedPushes(): Promise<Step<void>> {
+    const session = this.gitSession;
+    if (!session) return ok(undefined);
+    let records: Awaited<ReturnType<GitProxy["pushes"]>>;
+    try {
+      records = await this.deps.gitProxy.pushes(session.id);
+    } catch (error) {
+      return fail("git_proxy_failed", `can't read the session's pushes: ${messageOf(error)}`, true);
+    }
+    if (!records.ok)
+      return fail(
+        "git_proxy_failed",
+        `can't read the session's pushes: ${records.error.message}`,
+        true,
+      );
+    const refused = records.value.filter((r) => !r.accepted);
+    if (refused.length > 0) {
+      return fail(
+        "push_refused",
+        `the git proxy refused ${refused.map((r) => `a push to ${r.ref}${r.reason ? ` (${r.reason})` : ""}`).join(", ")}`,
+        false,
+      );
+    }
+    return ok(undefined);
+  }
+
+  /** Commits what the agent left, pushes to `pushRef` and confirms the push with the proxy. */
+  async pushChange(message: string): Promise<Step<{ headSha: string } | undefined>> {
+    const { request } = this;
+    const git = this.git;
+    const session = this.gitSession;
+    if (!git || !session || !request.pushRef) return ok(undefined);
+    const committed = await commitAll(git, {
+      base: request.repo.baseSha,
+      message,
+      identity: this.deps.botIdentity ?? DEFAULT_BOT_IDENTITY,
+    });
+    if (!committed.ok) return committed;
+    const headSha = committed.value;
+    if (headSha === request.repo.baseSha) return ok(undefined);
+    const pushed = await push(git, { remoteUrl: session.remoteUrl, ref: request.pushRef });
+    const refused = await this.refusedPushes();
+    if (!refused.ok) return refused;
+    if (pushed.code !== 0) {
+      return fail(
+        "push_failed",
+        `git push failed: ${pushed.error ?? (pushed.stderr.trim() || `exit ${pushed.code}`)}`,
+        true,
+      );
+    }
+    const records = await this.deps.gitProxy.pushes(session.id);
+    if (!records.ok)
+      return fail(
+        "git_proxy_failed",
+        `can't read the session's pushes: ${records.error.message}`,
+        true,
+      );
+    const last = [...records.value].reverse().find((r) => r.ref === request.pushRef);
+    if (!last?.accepted || last.newSha !== headSha) {
+      return fail(
+        "push_unconfirmed",
+        `the git proxy has no accepted push of ${headSha} to ${request.pushRef}${last ? ` (last: ${last.newSha})` : ""}`,
+        true,
+      );
+    }
+    return ok({ headSha });
+  }
+
+  /** Before the box goes away mid-work (a question, a budget stop): push what the agent has. */
+  async saveWork(): Promise<Step<void>> {
+    if (
+      this.request.permissions !== "workspace_write" ||
+      !this.request.pushRef ||
+      this.halt.signal.aborted
+    ) {
+      return ok(undefined);
+    }
+    const saved = await this.pushChange(
+      `factory: work in progress\n\nFactory-Run: ${this.request.runId}\nFactory-Stage: ${this.request.stage.id} (attempt ${this.request.stage.attempt})\n`,
+    );
+    return saved.ok ? ok(undefined) : saved;
+  }
+
+  async question(asked: { questionId: string; text: string }): Promise<AgentStageOutcome> {
+    const refused = await this.refusedPushes();
+    if (!refused.ok) return this.failedWithEvidence(refused.error);
+    const saved = await this.saveWork();
+    if (this.halt.signal.aborted) return { kind: "canceled", usage: this.usage() };
+    if (!saved.ok) return this.failedWithEvidence(saved.error);
+    const resume = await this.resumeBundle();
+    if (!resume) {
+      return this.failedWithEvidence({
+        code: "resume_unavailable",
+        message: "the agent asked a question but its session can't be exported",
+        retryable: true,
+      });
+    }
+    const options = questionOptions(this.events, asked.questionId);
+    const transcript = await this.transcript();
+    return {
+      kind: "question",
+      questionId: asked.questionId,
+      question: this.guard.redact(asked.text),
+      ...(options ? { options } : {}),
+      usage: this.usage(),
+      resume,
+      ...(transcript ? { transcript } : {}),
+    };
+  }
+
+  async finish(collected: Collected): Promise<AgentStageOutcome> {
+    const { request } = this;
+    if (this.reason) return this.stopped();
+    const refused = await this.refusedPushes();
+    if (!refused.ok) return this.failedWithEvidence(refused.error);
+    if (collected.noOp !== undefined) {
+      const transcript = await this.transcript();
+      return {
+        kind: "no_op",
+        reason: collected.noOp,
+        usage: this.usage(),
+        ...(transcript ? { transcript } : {}),
+      };
+    }
+    const artifacts: ProducedArtifact[] = [];
+    for (const { output, content } of collected.contents) {
+      const bytes = new TextEncoder().encode(content);
+      let hash: string;
+      try {
+        hash = await this.deps.blobs.put(bytes, output.mediaType as string);
+      } catch (error) {
+        return this.failedWithEvidence({
+          code: "blob_store_failed",
+          message: `can't store ${output.name}: ${messageOf(error)}`,
+          retryable: true,
+        });
+      }
+      if (hash !== sha256Ref(bytes)) {
+        return this.failedWithEvidence({
+          code: "blob_store_failed",
+          message: `the blob store returned ${hash} for ${output.name}, not its SHA-256`,
+          retryable: false,
+        });
+      }
+      artifacts.push({
+        name: output.name,
+        type: output.type,
+        hash,
+        ...(output.mediaType ? { mediaType: output.mediaType } : {}),
+        sizeBytes: bytes.byteLength,
+      });
+    }
+    const change = this.outputs.find((o) => o.kind === "change");
+    if (change && request.pushRef) {
+      const pushed = await this.pushChange(commitMessage(request, this.summary));
+      if (this.halt.signal.aborted) return { kind: "canceled", usage: this.usage() };
+      if (!pushed.ok) return this.failedWithEvidence(pushed.error, true);
+      if (!pushed.value) {
+        return this.failedWithEvidence({
+          code: "output_invalid",
+          message: "the change has no commits",
+          retryable: false,
+        });
+      }
+      const git = {
+        repo: request.repo.slug,
+        ref: request.pushRef,
+        baseRef: request.repo.baseRef,
+        baseSha: request.repo.baseSha,
+        headSha: pushed.value.headSha,
+      };
+      artifacts.push({ name: change.name, type: change.type, hash: gitChangeHash(git), git });
+    }
+    // Ordered as the stage listed its outputs.
+    artifacts.sort(
+      (a, b) =>
+        this.outputs.findIndex((o) => o.name === a.name) -
+        this.outputs.findIndex((o) => o.name === b.name),
+    );
+    const resume = await this.resumeBundle();
+    const transcript = await this.transcript();
+    return {
+      kind: "submitted",
+      artifacts,
+      usage: this.usage(),
+      ...(this.summary ? { summary: this.summary } : {}),
+      ...(transcript ? { transcript } : {}),
+      ...(resume ? { resume } : {}),
+    };
+  }
+}
+
+type Collected = {
+  problems: string[];
+  contents: { output: PlannedOutput; content: string }[];
+  noOp?: string;
+};
+
+function branchName(request: AgentStageRequest): string {
+  return request.pushRef
+    ? request.pushRef.replace(/^refs\/heads\//, "")
+    : `factory/${request.runId}/${request.stage.id}`;
+}
+
+function minDefined(...values: (number | undefined)[]): number | undefined {
+  const defined = values.filter((v): v is number => v !== undefined);
+  return defined.length > 0 ? Math.min(...defined) : undefined;
+}
+
+/** The ask tool's `options`, when the agent gave a list of strings. */
+function questionOptions(
+  events: readonly HarnessEvent[],
+  questionId: string,
+): string[] | undefined {
+  const call = events.find((e) => e.type === "tool.started" && e.callId === questionId);
+  if (call?.type !== "tool.started") return undefined;
+  const input = call.input as { options?: unknown } | null;
+  const options = input?.options;
+  if (!Array.isArray(options) || options.length === 0) return undefined;
+  if (!options.every((o) => typeof o === "string")) return undefined;
+  return options as string[];
+}
+
+async function raceAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<
+  | { aborted: true }
+  | { aborted: false; ok: true; value: T }
+  | { aborted: false; ok: false; error: unknown }
+> {
+  if (signal.aborted) return { aborted: true };
+  return new Promise((resolve) => {
+    const onAbort = () => resolve({ aborted: true });
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve({ aborted: false, ok: true, value });
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve({ aborted: false, ok: false, error });
+      },
+    );
+  });
+}
+
+async function bounded(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    promise.catch(() => {}),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ms);
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+}

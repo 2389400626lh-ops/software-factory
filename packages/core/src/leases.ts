@@ -77,6 +77,18 @@ export function leases(store: EventStore, clock: () => number) {
         return { ok: true, lease } as const;
       });
     },
+    /** Gives a current lease back, so the stream can be claimed at once. */
+    release(fence: Fence) {
+      return store.transaction(async (tx) => {
+        const now = clock();
+        if (!(await permits(tx, fence.stream, fence, now)))
+          return { ok: false, error: "stale-fence" } as const;
+        const { stream, holder, epoch, generation } = fence;
+        const lease = { stream, holder, epoch, generation, expires: 0, grantedAt: now };
+        await tx.put("lease", stream, JSON.stringify(lease));
+        return { ok: true } as const;
+      });
+    },
     promote() {
       return store.transaction(async (tx) => {
         const gen = deadline(await generation(tx), 1);

@@ -1,5 +1,83 @@
 # @agentrail/agent-stage
 
-Runs one agent stage: an agent written in Markdown, in a sandbox, through a harness (Milestone 1b, P1-19).
+Runs one attempt of one agent stage: an agent written in Markdown, in a sandbox, through a harness (Milestone 1b, P1-19). It implements `AgentStageExecutor` from [packages/workflow/src/contract.ts](../workflow/src/contract.ts). The task board is [docs/phase-1/plan.md](../../docs/phase-1/plan.md).
 
-The task board is [docs/phase-1/plan.md](../../docs/phase-1/plan.md). The interfaces it implements or uses are in [packages/workflow/src/contract.ts](../workflow/src/contract.ts).
+Agents never hold a forge credential or a model API key. Git goes through a `GitProxy` session URL that works for one repository and pushes only to the stage's ref; models go through the model proxy with a placeholder key.
+
+## What's here
+
+| File | What it does |
+| --- | --- |
+| `src/agent.ts` | `loadAgent(factoryDir, name)`: reads `.factory/agents/<name>.md`, validates the front matter against `agent.schema.json`, checks the name, returns the instructions and the file's SHA-256. Errors name the file, field and line |
+| `agents/` | The default agents: `triage.md` (read-only), `plan.md` (read-only), `implement.md` (workspace write). `factory init` copies them (Wave 7); `defaultAgentsFactoryDir()` points at them |
+| `src/executor.ts` | `createAgentStageExecutor(deps)`: one attempt, start to cleanup |
+| `src/harnesses.ts` | `execHarness(protocol)` and `defaultHarnesses()`: the Claude Code and Codex exec drivers over the attempt's sandbox |
+| `src/skills.ts` | Git-catalog skills: `parseSkillRef`, `createGitSkillFetcher` (host `git`, one pinned commit, no checkout, symlinks refused) |
+| `src/git.ts` | Git inside the sandbox: checkout through the session URL, commit, push |
+| `src/outputs.ts`, `src/prompt.ts`, `src/permissions.ts` | The output protocol, the prompts, the tool policy |
+| `src/resume-state.ts` | Archives a harness session's state files after export and restores them in a fresh sandbox |
+| `src/sandbox-spec.ts` | Provider choice, sandbox spec, TTL and the egress decision |
+| `src/secrets.ts` | The credential guard and redaction of the session URL |
+
+## One attempt
+
+1. **Check the request** without I/O: output types (`factory/triage`, `text/*`, at most one `git/change`), the push ref (`refs/heads/factory/<runId>/…`, only with `workspace_write`), the harness, the pool's provider, the sandbox env (no credentials by name or by shape). A failure here is `failed`, not retryable, and nothing is created.
+2. **Read the inputs** from the `BlobStore` and **fetch the skills**, outside the sandbox.
+3. **Open the git session** (`pushRefs: [pushRef]`, or none), then **create the sandbox**: image or devcontainer and resources from the runner, labels with run, stage and attempt, a TTL of the wall-clock limit plus 15 minutes (capped by the runner's `lifetime.ttl`; 2 h without either), and egress (below).
+4. **Prepare the workspace** (paths relative to the sandbox's workspace root):
+
+   ```text
+   repo/                  the checkout; the harness's cwd
+   repo/.factory-out/     the agent's outputs; excluded from git, never committed
+   run/home/              a throwaway HOME, with a .gitconfig (bot identity, no hooks)
+   run/tmp/               TMPDIR
+   run/claude/ or run/codex/   the run-owned harness config dir (CLAUDE_CONFIG_DIR, CODEX_HOME)
+   run/mcp.json           Claude Code's strict MCP config
+   ```
+
+   The checkout fetches `baseSha` through the session URL (falling back to `baseRef`) and checks out a branch named after the push ref. A retry with feedback or a resume starts from the previous attempt's push when there is one.
+5. **Configure the harness** with `isolatedLayout` (ADR-0002), render the skills into its skills dir, and start the session, or resume it from `request.resume` after restoring its state files. A bundle from another harness starts a fresh session with the whole prompt.
+6. **Run turns** with the limits: `maxTurns` (the smaller of the request's and the agent's `max_turns`) and `maxCostUsd` go to the harness; the wall clock is a timer that interrupts the turn; idle turns are killed by the driver. Events go to `hooks.onEvent` and the transcript. The lease is renewed every `heartbeatMs`; `false` (or a rejection) stops at once with `canceled`, as does `hooks.signal`.
+7. **Collect the outputs.** A missing or invalid output gets a follow-up turn (two at most) that lists the problems. Then content outputs are stored in the `BlobStore` (hash = SHA-256 of the bytes), and a `git/change` is committed (bot identity, the summary as the message), pushed to the push ref through the session URL, and confirmed with `GitProxy.pushes`. Its hash is the contract's: SHA-256 of the canonical JSON of `{ baseCommit, commit, repo }`.
+8. **Always** close the harness session, destroy the sandbox and close the git session, including after a failure, a cancel or a throw.
+
+## The output protocol
+
+The prompt tells the agent where each output goes, relative to the checkout:
+
+| Output type | Where |
+| --- | --- |
+| `factory/triage` | `.factory-out/<name>.json`: one object with `class`, `risk`, `summary` and optionally `duplicateOf`, `question`, `profile`; nothing else |
+| `text/*` (`text/spec`) | `.factory-out/<name>.md` |
+| `git/change` | the checkout itself; the agent may commit, never push |
+| nothing to do | `.factory-out/no-op.md`, its reason → `no_op` |
+
+A question goes through the harness's ask tool (`mcp__factory__ask`). It returns `question` with a resume bundle; for a workspace-write stage the work so far is pushed to the push ref first, so the resumed attempt continues from it.
+
+## Outcomes
+
+| Outcome | When |
+| --- | --- |
+| `submitted` | Every output produced; a change is pushed and confirmed. Carries the summary, the transcript and a resume bundle |
+| `question` | The agent called the ask tool |
+| `no_op` | The agent wrote `.factory-out/no-op.md` |
+| `budget_exceeded` | The harness hit `--max-turns` or `--max-budget-usd`, the attempt's cost was spent before a follow-up, or the wall clock ran out. Work so far is pushed |
+| `failed`, retryable | Sandbox, git proxy, blob store or harness trouble (crash, stall, rate limit, API error) |
+| `failed`, not retryable | Invalid requests, outputs still invalid after the follow-ups, a push the proxy refused (any ref outside the session's), a credential in the env, a throw (`internal_error`) |
+| `canceled` | `hooks.signal` aborted or the lease was lost |
+
+`usage` counts this attempt only: a resumed session's earlier turns are subtracted. Cost the harness can't report and no price table covers counts as 0.
+
+## Egress
+
+The sandbox may reach the model proxy, the git proxy and the MCP servers it was given, plus the runner's `egress.allow`. The default decision (`defaultEgress`): an allowlist where the provider advertises egress control; no policy on a `direct` provider (local, trusted solo runs only, nothing to enforce it with); refused otherwise. **The Docker provider advertises egress control but supports only `allow-all` and `deny-all`, so it refuses the allowlist.** Until the provider (or factory-net) enforces allowlists, pass `deps.egress` (Wave 7).
+
+## Tests
+
+```sh
+source ~/.nvm/nvm.sh && nvm use
+bun run test packages/agent-stage     # Vitest on Node
+bun test packages/agent-stage         # Bun
+```
+
+`test/executor.test.ts` runs the executor on the local sandbox provider with the fake harness from the harness test kit (recorded Claude Code and from-docs Codex output, turn scripts for the agent's side effects), a local bare repository as the forge, and `test/fake-git-proxy.ts`: smart HTTP over `git http-backend` on `127.0.0.1:0`, per-session secret URLs, and pre-receive hooks that refuse refs outside the session's `pushRefs`. `test/docker.test.ts` runs the triage fixture in a `sf-p1-19-agent-*` container with no network; it is skipped without Docker and required when `CI=true`.

@@ -1,0 +1,266 @@
+import type { FactoryEvent, Principal, RunActionRequest } from "@agentrail/contracts";
+import { validate } from "@agentrail/contracts";
+import type { EventStore } from "@agentrail/store";
+import {
+  type AgentScript,
+  type ApprovalPolicies,
+  type BudgetPolicy,
+  type ChangeStats,
+  type CompiledFactory,
+  type CostEstimator,
+  compileFactory,
+  createCoordinator,
+  createScheduler,
+  type EffectScript,
+  type FactoryDocument,
+  type GateScript,
+  hashBytes,
+  type LoadAgent,
+  memoryBlobStore,
+  memoryStore,
+  NO_CHANGE,
+  type RunView,
+  replayStore,
+  SIMULATED,
+  scriptedEffectors,
+  scriptedExecutor,
+  scriptedGates,
+  simpleApprovalPolicies,
+  simpleBudgetPolicy,
+  type TriageResult,
+  type WorkItemRequest,
+  workflowEngine,
+} from "../src/index.ts";
+
+export const REPO = "acme/app";
+export const { owner, reviewer, requester, agent } = SIMULATED;
+export const second: Principal = { kind: "user", id: "second-reviewer" };
+export const START = Date.parse("2026-11-25T10:00:00.000Z");
+
+export const loadAgent: LoadAgent = (name) => ({
+  ok: true,
+  value: {
+    meta: { name, description: `The ${name} agent.` },
+    instructions: `You are the ${name} agent.`,
+    digest: hashBytes(`agent:${name}`),
+  },
+});
+
+export const factoryYaml = (extra: Record<string, unknown> = {}): FactoryDocument => ({
+  file: ".factory/factory.yaml",
+  data: {
+    apiVersion: "factory/v1beta1",
+    kind: "Factory",
+    metadata: { name: "acme" },
+    spec: {
+      intake: {
+        sources: [
+          {
+            id: "issues",
+            type: "github.issue",
+            filter: { label: "factory" },
+            workflow: "dev.issue-to-pr",
+          },
+        ],
+      },
+      pools: {
+        local: { providers: [{ type: "docker", isolation: "container" }], max_concurrent_runs: 2 },
+      },
+      routing: [{ default: "local" }],
+      defaults: { runner: "default", harness: "claude-code" },
+      ...extra,
+    },
+  },
+});
+
+export const runnerYaml: FactoryDocument = {
+  file: ".factory/runners/default.yaml",
+  data: {
+    apiVersion: "factory/v1beta1",
+    kind: "Runner",
+    metadata: { name: "default" },
+    spec: { environment: { image: "node:24" }, verify_commands: { test: "bun test" } },
+  },
+};
+
+export async function compileWith(docs: FactoryDocument[] = []): Promise<CompiledFactory> {
+  const compiled = await compileFactory([factoryYaml(), runnerYaml, ...docs], { loadAgent });
+  if (!compiled.ok) throw new Error(JSON.stringify(compiled.error, null, 2));
+  return compiled.value;
+}
+
+export type SetupOptions = {
+  docs?: FactoryDocument[];
+  factory?: CompiledFactory;
+  agents?: Record<string, AgentScript[]>;
+  triage?: Partial<TriageResult>;
+  gates?: GateScript[];
+  effects?: Record<string, EffectScript[]>;
+  change?: ChangeStats;
+  approvals?: ApprovalPolicies;
+  approvers?: Principal[];
+  budget?: BudgetPolicy;
+  store?: EventStore;
+  blobs?: ReturnType<typeof memoryBlobStore>;
+  workerId?: string;
+  leaseTtlMs?: number;
+  costUsd?: number;
+  overrideActors?: Principal[];
+  recordGates?: boolean;
+};
+
+export async function setup(options: SetupOptions = {}) {
+  const clock = { now: START };
+  const blobs = options.blobs ?? memoryBlobStore();
+  const store = options.store ?? memoryStore();
+  const effectors = scriptedEffectors(options.effects ?? {});
+  const factory = options.factory ?? (await compileWith(options.docs));
+  const engine = workflowEngine({
+    store,
+    node: "local",
+    blobs,
+    approvals:
+      options.approvals ?? simpleApprovalPolicies({ approvers: options.approvers ?? [reviewer] }),
+    budget: options.budget ?? simpleBudgetPolicy(),
+    effectors,
+    identity: { owner, agent, overrideActors: options.overrideActors ?? [owner] },
+    describeChange: async () =>
+      options.change ?? { paths: ["src/parser.ts"], linesChanged: 12, filesChanged: 1 },
+    clock: () => clock.now,
+  });
+  const executor = scriptedExecutor({
+    blobs,
+    ...(options.agents ? { script: options.agents } : {}),
+    ...(options.triage ? { triage: options.triage } : {}),
+    ...(options.costUsd === undefined ? {} : { costUsd: options.costUsd }),
+  });
+  const workflow = factory.get("dev.issue-to-pr");
+  const gates = scriptedGates({
+    blobs,
+    ...(options.gates ? { script: options.gates } : {}),
+    ...(workflow ? { specs: workflow.gates } : {}),
+    ...(options.recordGates === false
+      ? {}
+      : { record: (runId, facts) => engine.recordGateEvents(runId, facts) }),
+  });
+  const scheduler = createScheduler({
+    engine,
+    executor,
+    gates,
+    effectors,
+    resolveRepo: async (slug) => ({
+      ok: true,
+      value: {
+        cloneUrl: `https://github.example/${slug}.git`,
+        baseRef: "main",
+        baseSha: "a".repeat(40),
+      },
+    }),
+    workerId: options.workerId ?? "worker-1",
+    ...(options.leaseTtlMs === undefined ? {} : { leaseTtlMs: options.leaseTtlMs }),
+    onError: (e) => {
+      throw e;
+    },
+  });
+  const estimator: CostEstimator = {
+    estimate: (input) => ({
+      usd: { low: 1, expected: 2, high: 4 },
+      minutes: { low: 5, expected: 10, high: 20 },
+      basis:
+        input.history.length > 0
+          ? { kind: "history", runs: input.history.length }
+          : { kind: "prices", note: "no history yet" },
+      byStage: input.stages
+        .filter((s) => s.kind === "agent")
+        .map((s) => ({ stage: s.id, usd: 0.5, minutes: 3 })),
+    }),
+  };
+  const coordinator = createCoordinator({ engine, factory, estimator, scheduler });
+  let deliveries = 0;
+  const request = (extra: Partial<WorkItemRequest> = {}): WorkItemRequest => ({
+    source: {
+      type: "github.issue",
+      externalId: `${REPO}#42`,
+      url: `https://github.example/${REPO}/issues/42`,
+      deliveryId: `d-${++deliveries}`,
+    },
+    title: "Parser crashes on empty input",
+    body: "Calling parse('') throws.",
+    requester,
+    repo: REPO,
+    labels: ["factory"],
+    dedupeKey: `${REPO}#42`,
+    ...extra,
+  });
+  let key = 0;
+  const t = {
+    clock,
+    blobs,
+    store,
+    engine,
+    executor,
+    gates,
+    effectors,
+    scheduler,
+    coordinator,
+    factory,
+    request,
+    async submit(extra: Partial<WorkItemRequest> = {}) {
+      const r = await coordinator.submitWorkItem(request(extra));
+      if (!r.ok) throw new Error(r.error.message);
+      return r.value.runId;
+    },
+    drain: () => scheduler.drain(),
+    async view(runId: string): Promise<RunView> {
+      const v = await engine.view(runId);
+      if (!v) throw new Error(`no run ${runId}`);
+      return v;
+    },
+    async events(runId?: string): Promise<FactoryEvent[]> {
+      const all = (await engine.core.history()) as FactoryEvent[];
+      return runId === undefined ? all : all.filter((e) => e.stream === `run:${runId}`);
+    },
+    async types(runId: string) {
+      return (await t.events(runId)).map((e) => e.type);
+    },
+    act(runId: string, action: RunActionRequest, actor: Principal = reviewer) {
+      return coordinator.act(runId, action, actor, `k${++key}`);
+    },
+    /** Decides the open approval as `actor`, with what it binds to. */
+    async decide(
+      runId: string,
+      decision: "approve" | "request_changes" | "reject",
+      actor: Principal = reviewer,
+      comment?: string,
+    ) {
+      const v = await t.view(runId);
+      if (v.current.kind !== "approval" || !v.current.approvalId)
+        throw new Error(`run is not awaiting an approval: ${v.status}`);
+      const a = v.approvals[v.current.approvalId];
+      if (!a) throw new Error("no approval");
+      return t.act(
+        runId,
+        {
+          kind: "decide",
+          approvalId: a.approvalId,
+          decision,
+          bindsTo: a.bindsTo,
+          ...(comment ? { comment } : {}),
+        },
+        actor,
+      );
+    },
+    /** Every event is a valid catalog event, and a replay of the log equals the live projections. */
+    async checkLog() {
+      for (const e of await t.events()) {
+        const r = validate("Event", e);
+        if (!r.ok) throw new Error(`${e.type} invalid: ${JSON.stringify(r.errors)}`);
+      }
+      return replayStore(engine);
+    },
+  };
+  return t;
+}
+
+export type Harness = Awaited<ReturnType<typeof setup>>;
+export { NO_CHANGE };

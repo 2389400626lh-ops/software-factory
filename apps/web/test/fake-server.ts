@@ -1,7 +1,12 @@
 /**
  * A tiny API v0 server, shaped by packages/contracts/src/api.ts and nothing else: an injected
  * fetch for the JSON routes and a fake EventSource for the two SSE routes. It doesn't depend on
- * packages/server (P1-05 builds that in parallel). Not a test file.
+ * packages/server (P1-05 and P1-26 build that in parallel). Not a test file.
+ *
+ * Without `agent` it is a verify-only server (Milestone 1a): the Milestone 1b routes answer 404
+ * and every action but `rerun_gate` answers 501. With `agent` (the demo backend, which holds agent
+ * runs in the API's shapes) it serves work items, the estimate, workflows, blobs and every action
+ * kind, with 409 refusals and `Idempotency-Key`.
  */
 import type {
   FactoryEvent,
@@ -14,6 +19,7 @@ import type {
   RunsResponse,
 } from "@agentrail/contracts";
 import { API_ROUTES } from "@agentrail/contracts";
+import type { DemoBackend } from "../src/data/demo/backend.ts";
 import type { EventSourceLike } from "../src/data/sse.ts";
 import { CLOSED, CONNECTING, OPEN, type Timers } from "../src/data/sse.ts";
 
@@ -26,6 +32,8 @@ export type FakeState = {
   ledger: LedgerResponse;
   /** The log, in order; the SSE routes replay from it */
   events: FactoryEvent[];
+  /** Agent runs and the Milestone 1b routes. Absent: a verify-only server */
+  agent?: DemoBackend;
 };
 
 export type Hit = {
@@ -33,6 +41,8 @@ export type Hit = {
   path: string;
   route: keyof typeof API_ROUTES | "unknown";
   body?: unknown;
+  /** Request headers, lower-cased */
+  headers: Record<string, string>;
 };
 
 const json = (status: number, body: unknown) =>
@@ -40,22 +50,41 @@ const json = (status: number, body: unknown) =>
 
 const routeOf = (path: string): keyof typeof API_ROUTES | "unknown" => {
   for (const [name, template] of Object.entries(API_ROUTES)) {
-    const re = new RegExp(`^${template.replace(":id", "[^/]+")}$`);
+    const re = new RegExp(`^${template.replace(":id", "[^/]+").replace(":hash", "[^/]+")}$`);
     if (re.test(path)) return name as keyof typeof API_ROUTES;
   }
   return "unknown";
 };
 
 /** fetch for the JSON routes. `fail` makes every request answer that status. */
-export function fakeFetch(state: FakeState, opts: { fail?: number; hang?: boolean } = {}) {
+export function fakeFetch(
+  state: FakeState,
+  opts: {
+    fail?: number;
+    hang?: boolean;
+    /** The first N action requests reach the server, then the connection drops before the answer */
+    dropActions?: number;
+  } = {},
+) {
   const hits: Hit[] = [];
   const actions: { runId: string; body: RunActionRequest }[] = [];
+  let drops = opts.dropActions ?? 0;
+  const agent = state.agent;
   const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
     const url = new URL(input, "http://127.0.0.1:7400");
     const method = init?.method ?? "GET";
     const route = routeOf(url.pathname);
     const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
-    hits.push({ method, path: url.pathname, route, ...(body !== undefined ? { body } : {}) });
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries((init?.headers ?? {}) as Record<string, string>))
+      headers[k.toLowerCase()] = v;
+    hits.push({
+      method,
+      path: url.pathname,
+      route,
+      ...(body !== undefined ? { body } : {}),
+      headers,
+    });
     if (opts.hang)
       return new Promise((_, reject) => {
         init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
@@ -68,20 +97,57 @@ export function fakeFetch(state: FakeState, opts: { fail?: number; hang?: boolea
       case "me":
         return json(200, state.me);
       case "runs":
-        return json(200, state.runs);
+        return json(200, [...(agent?.runs() ?? []), ...state.runs]);
       case "run": {
-        const d = state.details.get(id);
+        const d = agent?.detail(id, state.me) ?? state.details.get(id);
         return d ? json(200, d) : json(404, { ok: false, error: `no run ${id}` });
       }
       case "inbox":
-        return json(200, state.inbox);
+        return json(200, [...(agent?.inbox(state.me) ?? []), ...state.inbox]);
+      case "workItems": {
+        if (!agent) return json(404, { ok: false, error: "no such route" });
+        if (method === "GET") return json(200, agent.workItems());
+        const req = body as { title?: unknown };
+        if (typeof req?.title !== "string" || req.title.trim() === "")
+          return json(400, { ok: false, error: "a work item needs a title" });
+        return json(202, agent.createWorkItem(body as never, state.me));
+      }
+      case "estimate":
+        if (!agent || method !== "POST") return json(404, { ok: false, error: "no such route" });
+        return json(200, agent.estimate(body as never));
+      case "workflows":
+        return agent
+          ? json(200, agent.workflows())
+          : json(404, { ok: false, error: "no such route" });
+      case "blob": {
+        const blob = agent?.blob(id);
+        if (!blob) return json(404, { ok: false, error: `no blob ${id}` });
+        return new Response(blob.text, {
+          status: 200,
+          headers: { "content-type": `${blob.mediaType}; charset=utf-8` },
+        });
+      }
       case "ledger":
         return json(200, state.ledger);
       case "runActions": {
         if (method !== "POST") return json(405, { ok: false, error: "POST only" });
         const req = body as RunActionRequest;
-        if (req?.kind !== "rerun_gate") return json(400, { ok: false, error: "unknown action" });
+        if (typeof req?.kind !== "string") return json(400, { ok: false, error: "unknown action" });
+        if (agent?.has(id)) {
+          actions.push({ runId: id, body: req });
+          const r = agent.act(id, req, state.me, headers["idempotency-key"]);
+          if (drops > 0) {
+            drops--;
+            throw new TypeError("Failed to fetch");
+          }
+          return r.ok
+            ? json(202, { ok: true })
+            : json(r.status, { ok: false, error: r.error, ...(r.code ? { code: r.code } : {}) });
+        }
         if (!state.details.has(id)) return json(404, { ok: false, error: `no run ${id}` });
+        // A verify-only server handles `rerun_gate` and nothing else
+        if (req.kind !== "rerun_gate")
+          return json(501, { ok: false, error: `no handler for ${req.kind}` });
         actions.push({ runId: id, body: req });
         return json(200, { ok: true });
       }

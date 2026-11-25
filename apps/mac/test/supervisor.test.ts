@@ -1,10 +1,13 @@
+import { spawn as spawnProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { API_ROUTES } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
 import {
   type ChildLike,
   type EngineStatus,
+  parseReady,
   type Spawn,
   superviseEngine,
 } from "../src/supervisor.ts";
@@ -87,6 +90,7 @@ function setup(extra: Partial<Parameters<typeof superviseEngine>[0]> = {}) {
   const sup = superviseEngine({
     command: ["factory"],
     args: ["--demo"],
+    parentPid: 4242,
     spawn,
     now: clock.now,
     setTimer: clock.setTimer,
@@ -98,11 +102,115 @@ function setup(extra: Partial<Parameters<typeof superviseEngine>[0]> = {}) {
   return { clock, children, statuses, logs, sup, last };
 }
 
+const NEW = ["--ready-json", "--parent-pid", "4242"];
+const READY = (port: number, version = "0.4.0") =>
+  `${JSON.stringify({ event: "ready", url: `http://127.0.0.1:${port}`, port, version })}\n`;
+
+describe("parseReady", () => {
+  it("reads the JSON ready line and the old serving line", () => {
+    expect(parseReady(READY(5123).trim())).toEqual({
+      url: "http://127.0.0.1:5123",
+      port: 5123,
+      version: "0.4.0",
+    });
+    expect(parseReady('{"event":"ready","url":"http://127.0.0.1:9","port":9}')).toEqual({
+      url: "http://127.0.0.1:9",
+      port: 9,
+    });
+    expect(parseReady("factory up: serving http://127.0.0.1:7347")).toEqual({
+      url: "http://127.0.0.1:7347",
+      port: 7347,
+    });
+  });
+
+  it("refuses anything else", () => {
+    for (const line of [
+      "",
+      "{",
+      "null",
+      '"ready"',
+      '{"event":"stopped","url":"http://127.0.0.1:9","port":9}',
+      '{"event":"ready","url":"http://127.0.0.1:9","port":10}',
+      '{"event":"ready","url":"http://0.0.0.0:9","port":9}',
+      '{"event":"ready","url":"http://127.0.0.1:9/x","port":9}',
+      '{"event":"ready","url":"http://127.0.0.1:9","port":"9"}',
+      "factory up: serving http://example.com:80",
+      "  store:   in memory",
+    ])
+      expect(parseReady(line), line).toBeUndefined();
+  });
+});
+
 describe("superviseEngine", () => {
+  it("passes --ready-json and --parent-pid, and learns URL and version from the JSON line", () => {
+    const { children, sup, last } = setup();
+    sup.start();
+    expect(children[0]?.args).toEqual(["up", "--port", "0", ...NEW, "--demo"]);
+    children[0]?.print(READY(51234));
+    expect(last()).toMatchObject({
+      state: "running",
+      url: "http://127.0.0.1:51234",
+      version: "0.4.0",
+      protocol: "ready-json",
+    });
+    // The human line that follows changes nothing.
+    children[0]?.print("factory up: serving http://127.0.0.1:51234\n");
+    expect(last().state).toBe("running");
+  });
+
+  it("an older factory that refuses the new flags is started again at once without them", () => {
+    const { children, sup, last, clock, logs } = setup();
+    sup.start();
+    children[0]?.printErr("factory: unknown option: --ready-json\n\nfactory: the CLI\n");
+    children[0]?.exit(2);
+    // No backoff: the second start is immediate, and isn't counted as a restart.
+    expect(children).toHaveLength(2);
+    expect(children[1]?.args).toEqual(["up", "--port", "0", "--demo"]);
+    expect(last()).toMatchObject({ state: "starting", restarts: 0 });
+    expect(logs.some((l) => l.includes("starting it without them"))).toBe(true);
+    children[1]?.print("factory up: serving http://127.0.0.1:40001\n");
+    expect(last()).toMatchObject({
+      state: "running",
+      url: "http://127.0.0.1:40001",
+      protocol: "legacy",
+    });
+    expect(last().version).toBeUndefined();
+    // Later restarts stay legacy.
+    children[1]?.exit(1);
+    clock.advance(1000);
+    expect(children[2]?.args).toEqual(["up", "--port", "40001", "--demo"]);
+  });
+
+  it("an unknown --parent-pid alone also means an older factory", () => {
+    const { children, sup } = setup();
+    sup.start();
+    children[0]?.printErr("factory: unknown option: --parent-pid\n");
+    children[0]?.exit(2);
+    expect(children[1]?.args).toEqual(["up", "--port", "0", "--demo"]);
+  });
+
+  it("an ordinary failed start keeps the new flags and backs off", () => {
+    const { children, sup, clock } = setup();
+    sup.start();
+    children[0]?.printErr("factory up: unknown option: --bogus\n");
+    children[0]?.exit(2);
+    expect(children).toHaveLength(1);
+    clock.advance(1000);
+    expect(children[1]?.args).toEqual(["up", "--port", "0", ...NEW, "--demo"]);
+  });
+
+  it("legacy: true starts the old way from the first launch", () => {
+    const { children, sup, last } = setup({ legacy: true });
+    sup.start();
+    expect(children[0]?.args).toEqual(["up", "--port", "0", "--demo"]);
+    children[0]?.print("factory up: serving http://127.0.0.1:40002\n");
+    expect(last().protocol).toBe("legacy");
+  });
+
   it("starts on port 0 and learns the URL from the serving line, even split across chunks", () => {
     const { children, sup, last, logs } = setup();
     sup.start();
-    expect(children[0]?.args).toEqual(["up", "--port", "0", "--demo"]);
+    expect(children[0]?.args).toEqual(["up", "--port", "0", ...NEW, "--demo"]);
     expect(last().state).toBe("starting");
     children[0]?.print("factory up: serving http://127.0");
     children[0]?.print(".0.1:51234\n  store:   in memory\n");
@@ -120,7 +228,7 @@ describe("superviseEngine", () => {
     clock.advance(999);
     expect(children).toHaveLength(1);
     clock.advance(1);
-    expect(children[1]?.args).toEqual(["up", "--port", "51234", "--demo"]);
+    expect(children[1]?.args).toEqual(["up", "--port", "51234", ...NEW, "--demo"]);
     children[1]?.exit(1);
     expect(last().retryInMs).toBe(2000);
     clock.advance(2000);
@@ -157,7 +265,7 @@ describe("superviseEngine", () => {
     );
     children[1]?.exit(1);
     clock.advance(2000);
-    expect(children[2]?.args).toEqual(["up", "--port", "0", "--demo"]);
+    expect(children[2]?.args).toEqual(["up", "--port", "0", ...NEW, "--demo"]);
   });
 
   it("kills a start that never says it is serving, then restarts", () => {
@@ -203,7 +311,7 @@ describe("superviseEngine", () => {
     children[0]?.exit(0, null);
     await restarting;
     expect(children).toHaveLength(2);
-    expect(children[1]?.args).toEqual(["up", "--port", "51234", "--demo"]);
+    expect(children[1]?.args).toEqual(["up", "--port", "51234", ...NEW, "--demo"]);
     expect(last()).toMatchObject({ state: "starting", restarts: 0 });
   });
 
@@ -264,5 +372,82 @@ describe("superviseEngine with a real process", () => {
     rmSync(dir, { recursive: true, force: true });
     expect(sup.status.state).toBe("stopped");
     expect(logs.some((l) => l.includes("[engine:err] fake-up: crashing"))).toBe(true);
+    expect(statuses.find((s) => s.state === "running")).toMatchObject({
+      protocol: "ready-json",
+      version: "0.0.0-fake",
+    });
   });
+
+  it("falls back to an older factory's serving line", async () => {
+    const fixture = join(import.meta.dirname, "fixtures", "fake-up.mjs");
+    const statuses: EngineStatus[] = [];
+    const logs: string[] = [];
+    const sup = superviseEngine({
+      command: [process.execPath, fixture],
+      args: ["--legacy"],
+      onStatus: (s) => statuses.push(s),
+      log: (l) => logs.push(l),
+    });
+    sup.start();
+    await waitUntil(() => statuses.some((s) => s.state === "running"), logs);
+    expect(statuses.find((s) => s.state === "running")).toMatchObject({ protocol: "legacy" });
+    expect(logs.some((l) => l.includes("unknown option: --ready-json"))).toBe(true);
+    await sup.stop();
+    expect(sup.status.state).toBe("stopped");
+  });
+});
+
+/** Waits for `pred`, failing with the log after `ms`. */
+function waitUntil(pred: () => boolean, logs: string[], ms = 15_000) {
+  return new Promise<void>((resolve, reject) => {
+    const deadline = Date.now() + ms;
+    const tick = () =>
+      pred()
+        ? resolve()
+        : Date.now() > deadline
+          ? reject(new Error(`timed out; logs:\n${logs.join("\n")}`))
+          : setTimeout(tick, 20);
+    tick();
+  });
+}
+
+// The real `factory up` from this checkout (packages/cli/src/bin.ts), on the test's runtime.
+describe("superviseEngine with the real factory up", () => {
+  const bin = join(import.meta.dirname, "..", "..", "..", "packages", "cli", "src", "bin.ts");
+
+  it("reads the JSON ready line, and the engine exits by itself when its parent dies", async () => {
+    // Stands in for the app: the engine's --parent-pid. Killed without any cleanup.
+    const parent = spawnProcess(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+    });
+    const dir = mkdtempSync(join(tmpdir(), "sf-p1-27-sup-"));
+    const statuses: EngineStatus[] = [];
+    const logs: string[] = [];
+    const sup = superviseEngine({
+      command: [process.execPath, bin],
+      args: ["--demo"],
+      cwd: dir,
+      parentPid: parent.pid as number,
+      // Long enough that the test sees the exit before any restart.
+      minBackoffMs: 60_000,
+      onStatus: (s) => statuses.push(s),
+      log: (l) => logs.push(l),
+    });
+    try {
+      sup.start();
+      await waitUntil(() => sup.status.state === "running", logs);
+      expect(sup.status).toMatchObject({ protocol: "ready-json" });
+      expect(sup.status.version).toMatch(/^\d+\.\d+\.\d+/);
+      const res = await fetch(`${sup.status.url}${API_ROUTES.runs}`);
+      expect(res.status).toBe(200);
+      parent.kill("SIGKILL");
+      await waitUntil(() => sup.status.state === "restarting", logs);
+      expect(sup.status.lastExit).toMatchObject({ code: 0 });
+      expect(logs.some((l) => l.includes(`parent process ${parent.pid} exited`))).toBe(true);
+    } finally {
+      parent.kill("SIGKILL");
+      await sup.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 40_000);
 });

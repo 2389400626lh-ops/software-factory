@@ -1,0 +1,451 @@
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ResumeBundle } from "@agentrail/harness";
+import { createLocalProvider } from "@agentrail/sandbox/local";
+import { describe, expect, it } from "vitest";
+import {
+  commitMessage,
+  createGitSkillFetcher,
+  defaultEgress,
+  egressAllowlist,
+  harnessModel,
+  modelBaseUrl,
+  parseDuration,
+  parseSkillRef,
+  permissionPolicy,
+  planOutputs,
+  sandboxTtl,
+} from "../src/index.ts";
+import { archiveState, restoreState } from "../src/resume-state.ts";
+import { chooseProvider, sandboxSpec } from "../src/sandbox-spec.ts";
+import { createSecretGuard, redactDeep, sessionUrlSecrets } from "../src/secrets.ts";
+import { fetchSkills } from "../src/skills.ts";
+import { baseRequest, git, memoryBlobs } from "./support.ts";
+
+const COMMIT = "0123456789abcdef0123456789abcdef01234567";
+
+describe("skills", () => {
+  it("parses '<https URL>#<directory>@<full commit>'", () => {
+    expect(parseSkillRef(`https://example.test/skills.git#skills/tdd/@${COMMIT}`)).toEqual({
+      ok: true,
+      value: {
+        ref: `https://example.test/skills.git#skills/tdd/@${COMMIT}`,
+        url: "https://example.test/skills.git",
+        directory: "skills/tdd",
+        commit: COMMIT,
+        name: "tdd",
+      },
+    });
+    for (const bad of [
+      `http://example.test/s.git#tdd@${COMMIT}`,
+      "https://example.test/s.git#tdd@main",
+      `https://example.test/s.git#../tdd@${COMMIT}`,
+      `https://example.test/s.git#a/./b@${COMMIT}`,
+    ]) {
+      expect(parseSkillRef(bad).ok).toBe(false);
+    }
+  });
+
+  it("fetches a pinned directory with git, refusing symlinks, and checks what it got", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sf-p1-19-skills-"));
+    try {
+      const repo = join(dir, "catalog");
+      await mkdir(join(repo, "skills", "tdd", "ref"), { recursive: true });
+      await writeFile(
+        join(repo, "skills", "tdd", "SKILL.md"),
+        "---\nname: tdd\n---\nWrite the test first.\n",
+      );
+      await writeFile(join(repo, "skills", "tdd", "ref", "notes.md"), "notes\n");
+      await mkdir(join(repo, "skills", "linked"), { recursive: true });
+      await writeFile(join(repo, "skills", "linked", "SKILL.md"), "x\n");
+      await symlink("/etc/passwd", join(repo, "skills", "linked", "passwd"));
+      await mkdir(join(repo, "skills", "empty-ish"), { recursive: true });
+      await writeFile(join(repo, "skills", "empty-ish", "README.md"), "no SKILL.md\n");
+      await git(dir, ["init", "-q", "--template=", repo]);
+      await git(repo, ["add", "-A"]);
+      await git(repo, [
+        "-c",
+        "user.name=F",
+        "-c",
+        "user.email=f@example.test",
+        "commit",
+        "-q",
+        "-m",
+        "skills",
+      ]);
+      const commit = await git(repo, ["rev-parse", "HEAD"]);
+
+      const fetcher = createGitSkillFetcher({
+        rewriteUrl: () => `file://${repo}`,
+        allowFileUrls: true,
+      });
+      const signal = new AbortController().signal;
+      const fetched = await fetchSkills(
+        [`https://example.test/catalog.git#skills/tdd@${commit}`],
+        fetcher,
+        signal,
+      );
+      if (!fetched.ok) throw new Error(fetched.error.message);
+      const files = fetched.value[0]?.files.map((f) => [
+        f.path,
+        new TextDecoder().decode(f.content),
+      ]);
+      expect(files).toEqual([
+        ["SKILL.md", "---\nname: tdd\n---\nWrite the test first.\n"],
+        ["ref/notes.md", "notes\n"],
+      ]);
+
+      const linked = await fetchSkills(
+        [`https://example.test/catalog.git#skills/linked@${commit}`],
+        fetcher,
+        signal,
+      );
+      expect(linked.ok ? undefined : linked.error).toMatchObject({
+        code: "skill_invalid",
+        retryable: false,
+      });
+      expect(linked.ok ? "" : linked.error.message).toContain("symlink");
+      const noSkill = await fetchSkills(
+        [`https://example.test/catalog.git#skills/empty-ish@${commit}`],
+        fetcher,
+        signal,
+      );
+      expect(noSkill.ok ? "" : noSkill.error.message).toContain("no SKILL.md");
+      const missing = await fetchSkills(
+        [`https://example.test/catalog.git#skills/tdd@${"f".repeat(40)}`],
+        fetcher,
+        signal,
+      );
+      expect(missing.ok ? undefined : missing.error).toMatchObject({
+        code: "skill_fetch_failed",
+        retryable: true,
+      });
+      const twice = await fetchSkills(
+        [
+          `https://example.test/a.git#x/tdd@${commit}`,
+          `https://example.test/b.git#y/tdd@${commit}`,
+        ],
+        fetcher,
+        signal,
+      );
+      expect(twice.ok ? "" : twice.error.message).toContain("two skills are named tdd");
+      // Without the test-only switch, only https is fetched.
+      const strict = await createGitSkillFetcher({ rewriteUrl: () => `file://${repo}` }).fetch(
+        {
+          ref: "x",
+          url: "https://example.test/c.git",
+          directory: "skills/tdd",
+          commit,
+          name: "tdd",
+        },
+        signal,
+      );
+      expect(strict.ok ? undefined : strict.error.code).toBe("skill_invalid");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resume state", () => {
+  const bundle = (stateFiles: string[]): ResumeBundle => ({
+    version: 1,
+    harness: "codex",
+    driver: "codex-exec",
+    runId: "r_1",
+    stageId: "implement",
+    sessionId: "abc",
+    turns: 1,
+    cwd: "/w/repo",
+    stateFiles,
+    usage: {
+      inputTokens: 1,
+      outputTokens: 1,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+    },
+    cost: { usd: 0.01, source: "estimated" },
+  });
+
+  it("archives globbed and literal state files and restores them where the new session expects them", async () => {
+    const blobs = memoryBlobs();
+    const provider = createLocalProvider();
+    const one = await provider.create({ ttlMs: 30_000 });
+    const two = await provider.create({ ttlMs: 30_000 });
+    try {
+      await one.files.write(
+        "run/codex/sessions/2026/11/25/rollout-1-abc.jsonl",
+        new TextEncoder().encode("rollout"),
+      );
+      await one.files.write(
+        "run/codex/sessions/2026/11/25/rollout-1-other.jsonl",
+        new TextEncoder().encode("no"),
+      );
+      await one.files.write(
+        "run/codex/projects/-old-repo/abc.jsonl",
+        new TextEncoder().encode("claude"),
+      );
+      const archived = await archiveState(
+        one,
+        "run/codex",
+        bundle([
+          "sessions/**/rollout-*-abc.jsonl",
+          "projects/-old-repo/abc.jsonl",
+          "missing/abc.jsonl",
+        ]),
+        blobs,
+      );
+      if (!archived.ok) throw new Error(archived.error.message);
+      expect(archived.value.stateArchive?.mediaType).toBe(
+        "application/vnd.agentrail.harness-state+json",
+      );
+
+      const restored = await restoreState(
+        two,
+        "run/codex",
+        archived.value,
+        ["sessions/**/rollout-*-abc.jsonl", "projects/-new-repo/abc.jsonl", "missing/abc.jsonl"],
+        blobs,
+      );
+      expect(restored).toEqual({ ok: true, value: 2 });
+      const read = async (path: string) => new TextDecoder().decode(await two.files.read(path));
+      expect(await read("run/codex/sessions/2026/11/25/rollout-1-abc.jsonl")).toBe("rollout");
+      expect(await read("run/codex/projects/-new-repo/abc.jsonl")).toBe("claude");
+      await expect(
+        two.files.read("run/codex/sessions/2026/11/25/rollout-1-other.jsonl"),
+      ).rejects.toThrow();
+    } finally {
+      await one.destroy();
+      await two.destroy();
+    }
+  });
+
+  it("keeps the bundle as it is when there is nothing to archive", async () => {
+    const box = await createLocalProvider().create({ ttlMs: 30_000 });
+    try {
+      const plain = bundle(["sessions/**/rollout-*-abc.jsonl"]);
+      const archived = await archiveState(box, "run/codex", plain, memoryBlobs());
+      expect(archived).toEqual({ ok: true, value: plain });
+    } finally {
+      await box.destroy();
+    }
+  });
+});
+
+describe("sandbox spec", () => {
+  it("picks the pool's first provider the worker has and the runner accepts", () => {
+    const local = { provider: createLocalProvider(), env: { PATH: "/bin" } };
+    const docker = { provider: createLocalProvider(), env: { PATH: "/bin" } };
+    const pool = {
+      providers: [
+        { type: "e2b", isolation: "microvm" as const },
+        { type: "local", isolation: "direct" as const },
+        { type: "docker", isolation: "container" as const },
+      ],
+    };
+    expect(chooseProvider("p", pool, {}, { local, docker })).toMatchObject({
+      ok: true,
+      value: { type: "local", reach: "loopback" },
+    });
+    expect(
+      chooseProvider("p", pool, { isolation: ["container"] }, { local, docker }),
+    ).toMatchObject({
+      ok: true,
+      value: { type: "docker", reach: "docker" },
+    });
+    const none = chooseProvider("p", pool, { isolation: ["vm"] }, { local, docker });
+    expect(none.ok ? "" : none.error.message).toBe(
+      "pool p offers e2b (microvm), local (direct), docker (container); none is configured on this worker with isolation vm",
+    );
+  });
+
+  it("sets the TTL from the wall-clock limit with a margin, capped by the runner", () => {
+    expect(parseDuration("10m")).toBe(600_000);
+    expect(parseDuration("2w")).toBe(1_209_600_000);
+    expect(parseDuration("10")).toBeUndefined();
+    expect(sandboxTtl({}, undefined)).toBe(7_200_000);
+    expect(sandboxTtl({}, 30)).toBe(45 * 60_000);
+    expect(sandboxTtl({ lifetime: { ttl: "20m" } }, 30)).toBe(20 * 60_000);
+    expect(sandboxTtl({ lifetime: { ttl: "8h" } }, undefined)).toBe(8 * 3_600_000);
+  });
+
+  it("maps the runner's environment and resources", () => {
+    expect(
+      sandboxSpec({
+        runner: {
+          environment: { image: "ghcr.io/acme/runner:1" },
+          resources: { cpu: 2, memory_gb: 4, pids: 256, gpu: 1 },
+        },
+        ttlMs: 1000,
+        network: { mode: "allowlist", allow: ["127.0.0.1:7400"] },
+        labels: { a: "b" },
+      }),
+    ).toEqual({
+      ttlMs: 1000,
+      labels: { a: "b" },
+      network: { mode: "allowlist", allow: ["127.0.0.1:7400"] },
+      image: "ghcr.io/acme/runner:1",
+      resources: { cpus: 2, memoryMiB: 4096, gpu: { type: "any", count: 1 }, pids: 256 },
+    });
+  });
+
+  it("allows egress only to the proxies and the runner's hosts, and refuses what it can't enforce", () => {
+    const allow = egressAllowlist(
+      [
+        "http://host.docker.internal:7360",
+        "http://127.0.0.1:7400/s/abc/repo.git",
+        "file:///srv/repo.git",
+      ],
+      { egress: { allow: ["registry.npmjs.org"] } },
+    );
+    expect(allow).toEqual(["host.docker.internal:7360", "127.0.0.1:7400", "registry.npmjs.org"]);
+    const caps = createLocalProvider().capabilities();
+    expect(
+      defaultEgress({
+        allow,
+        providerType: "docker",
+        isolation: "container",
+        capabilities: { ...caps, egressControl: true },
+      }),
+    ).toEqual({
+      ok: true,
+      value: { mode: "allowlist", allow },
+    });
+    expect(
+      defaultEgress({ allow, providerType: "local", isolation: "direct", capabilities: caps }),
+    ).toEqual({
+      ok: true,
+      value: undefined,
+    });
+    expect(
+      defaultEgress({ allow, providerType: "ssh", isolation: "vm", capabilities: caps }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: "egress_unsupported", retryable: false },
+    });
+  });
+});
+
+describe("policy, models and messages", () => {
+  const agent = { name: "a", description: "d" };
+
+  it("builds the tool policy from the agent's tools and the stage's permissions", () => {
+    expect(permissionPolicy(agent, "read_only")).toEqual({
+      mode: "allowlist",
+      allowTools: [
+        "Read",
+        "Glob",
+        "Grep",
+        "Write(./.factory-out/**)",
+        "Edit(./.factory-out/**)",
+        "mcp__factory__ask",
+      ],
+      denyTools: [],
+      onDenied: "continue",
+    });
+    expect(
+      permissionPolicy({ ...agent, tools: { deny: ["WebFetch"] } }, "workspace_write"),
+    ).toEqual({
+      mode: "sandbox-boundary",
+      allowTools: [],
+      denyTools: ["WebFetch"],
+      onDenied: "continue",
+    });
+    expect(
+      permissionPolicy(
+        { ...agent, tools: { allow: ["Read", "Edit", "Bash(npm test)"] } },
+        "workspace_write",
+      ),
+    ).toMatchObject({
+      mode: "allowlist",
+      allowTools: [
+        "Read",
+        "Edit",
+        "Bash(npm test)",
+        "Write(./.factory-out/**)",
+        "Edit(./.factory-out/**)",
+        "mcp__factory__ask",
+      ],
+    });
+  });
+
+  it("passes the model without its vendor, and points each harness at its proxy route", () => {
+    expect(harnessModel("anthropic/claude-sonnet-5-5")).toBe("claude-sonnet-5-5");
+    expect(harnessModel("openai/*")).toBeUndefined();
+    expect(harnessModel(undefined)).toBeUndefined();
+    expect(modelBaseUrl("claude-code", "http://127.0.0.1:7360/")).toBe(
+      "http://127.0.0.1:7360/anthropic",
+    );
+    expect(modelBaseUrl("codex", "http://127.0.0.1:7360")).toBe("http://127.0.0.1:7360/openai/v1");
+  });
+
+  it("refuses output types it can't produce", () => {
+    expect(planOutputs([{ name: "spec", type: "text/spec" }])).toMatchObject({
+      ok: true,
+      value: [{ file: ".factory-out/spec.md" }],
+    });
+    expect(planOutputs([{ name: "x", type: "evidence/bundle" }])).toMatchObject({
+      ok: false,
+      error: { code: "unsupported_output" },
+    });
+    expect(
+      planOutputs([
+        { name: "a", type: "git/change" },
+        { name: "b", type: "git/change" },
+      ]),
+    ).toMatchObject({ ok: false });
+  });
+
+  it("writes the commit message from the agent's summary", () => {
+    const request = baseRequest({
+      stage: "implement",
+      baseSha: "a".repeat(40),
+      agent: { meta: agent, instructions: "x", digest: `sha256:${"0".repeat(64)}` },
+      outputs: [],
+    });
+    expect(commitMessage(request, "Fix add() to add. Added a test that fails before.")).toBe(
+      "Fix add() to add.\n\nFix add() to add. Added a test that fails before.\n\nFactory-Run: r_test1\nFactory-Stage: implement (attempt 1)\n",
+    );
+    expect(commitMessage(request, undefined)).toBe(
+      "add() subtracts instead of adding\n\nFactory-Run: r_test1\nFactory-Stage: implement (attempt 1)\n",
+    );
+    const long = commitMessage(request, `${"word ".repeat(30)}end.`);
+    expect(long.split("\n")[0]?.length).toBeLessThanOrEqual(72);
+    expect(long.split("\n")[0]?.endsWith("…")).toBe(true);
+  });
+});
+
+describe("secrets", () => {
+  it("finds credentials by name and by shape, and never returns their values", () => {
+    const guard = createSecretGuard();
+    guard.addCredential("test-token-forge-123456");
+    expect(
+      guard.checkEnv({
+        PATH: "/bin",
+        ANTHROPIC_API_KEY: "factory-proxy-placeholder",
+        NPM_TOKEN: "test-token-forge-123456",
+        MY_KEY: `ghp_${"a".repeat(36)}`,
+        GH_TOKEN: "x",
+      }),
+    ).toEqual(["GH_TOKEN", "NPM_TOKEN", "MY_KEY"]);
+    expect(guard.leaks("echo test-token-forge-123456")).toBe(true);
+    expect(guard.leaks("echo nothing")).toBe(false);
+  });
+
+  it("redacts the session URL and its secret parts, everywhere in a value", () => {
+    const guard = createSecretGuard();
+    const url = "http://127.0.0.1:7400/s/0123456789abcdef0123456789abcdef/repo.git";
+    for (const part of sessionUrlSecrets(url)) guard.addRedaction(part);
+    expect(guard.redact(`remote ${url} and 0123456789abcdef0123456789abcdef`)).toBe(
+      "remote [redacted] and [redacted]",
+    );
+    expect(redactDeep({ a: [url], b: 1 }, (t) => guard.redact(t))).toEqual({
+      a: ["[redacted]"],
+      b: 1,
+    });
+    // Redactions are not refused on the way in: a work item may mention the repository URL.
+    expect(guard.leaks(url)).toBe(false);
+  });
+});

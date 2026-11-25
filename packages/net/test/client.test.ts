@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { callerAddress, createNetClient, isStatus, isWhoIs } from "../src/index.ts";
+import {
+  callerAddress,
+  createGitProxyClient,
+  createNetClient,
+  isStatus,
+  isWhoIs,
+} from "../src/index.ts";
 
 // Golden files written by the Go tests: the shared wire contract.
 const testdata = fileURLToPath(
@@ -256,5 +262,164 @@ describe("callerAddress", () => {
     expect(callerAddress({ "factory-net-remote-addr": "100.64.0.1:5000" })).toBe("100.64.0.1:5000");
     expect(callerAddress({})).toBeUndefined();
     expect(callerAddress(new Headers())).toBeUndefined();
+  });
+});
+
+describe("git sessions over the Unix socket", () => {
+  const scope = {
+    runId: "run-1",
+    stage: { id: "implement", attempt: 1 },
+    repo: "owner/project",
+    upstream: "https://example.invalid/owner/project.git",
+    pushRefs: ["refs/heads/factory/run-1/implement"],
+    reach: "loopback" as const,
+  };
+  const remote = {
+    id: "session-1",
+    remoteUrl: "http://127.0.0.1:1234/session-1/test-session-secret",
+  };
+
+  it("sends the initial credential, refreshes it and revokes the session", async () => {
+    const expiresAt = Date.now() + 60_000;
+    const session = { ...remote, expiresAt };
+    const updated = Promise.withResolvers<void>();
+    handler = (req, body, res) => {
+      if (req.method === "POST") return reply(201, JSON.stringify(session))(req, body, res);
+      if (req.method === "PUT") updated.resolve();
+      res.writeHead(204);
+      res.end();
+    };
+    let calls = 0;
+    const client = createGitProxyClient({ socketPath });
+    const credential = async (signal: AbortSignal) => {
+      expect(signal.aborted).toBe(false);
+      calls++;
+      return {
+        ok: true as const,
+        value: {
+          token: `test-token-${calls}`,
+          expiresAt: calls === 1 ? Date.now() + 400 : expiresAt,
+        },
+      };
+    };
+    const opened = await client.open({ ...scope, expiresAt, credential });
+    expect(opened).toEqual({ ok: true, value: session });
+    await updated.promise;
+    expect(calls).toBe(2);
+    expect(seen.map((x) => [x.method, x.url])).toEqual([
+      ["POST", "/git/sessions"],
+      ["PUT", "/git/sessions/session-1/credential"],
+    ]);
+    expect(JSON.parse(seen[0]?.body ?? "")).toMatchObject({
+      ...scope,
+      expiresAt,
+      credential: { token: "test-token-1" },
+    });
+    expect(JSON.parse(seen[1]?.body ?? "")).toEqual({ token: "test-token-2", expiresAt });
+    await client.close(session.id);
+    await client.close(session.id);
+    expect(seen.slice(2).map((x) => [x.method, x.url])).toEqual([
+      ["DELETE", "/git/sessions/session-1"],
+      ["DELETE", "/git/sessions/session-1"],
+    ]);
+  });
+
+  it("aborts a pending refresh before revoking, even if the provider finishes later", async () => {
+    const started = Promise.withResolvers<AbortSignal>();
+    const token = Promise.withResolvers<{
+      ok: true;
+      value: { token: string; expiresAt: number };
+    }>();
+    const expiresAt = Date.now() + 60_000;
+    let count = 0;
+    handler = (req, body, res) =>
+      req.method === "DELETE"
+        ? res.writeHead(204).end()
+        : reply(201, JSON.stringify({ ...remote, expiresAt }))(req, body, res);
+    const client = createGitProxyClient({ socketPath });
+    const opened = await client.open({
+      ...scope,
+      expiresAt,
+      credential: async (signal) => {
+        if (++count === 1)
+          return { ok: true, value: { token: "test-token-first", expiresAt: Date.now() + 300 } };
+        started.resolve(signal);
+        return token.promise;
+      },
+    });
+    expect(opened.ok).toBe(true);
+    const signal = await started.promise;
+    await client.close(remote.id);
+    expect(signal.aborted).toBe(true);
+    token.resolve({ ok: true, value: { token: "test-token-late", expiresAt } });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(seen.map((x) => x.method)).toEqual(["POST", "DELETE"]);
+  });
+
+  it("retries a failed revocation before acknowledging close", async () => {
+    const expiresAt = Date.now() + 10_000;
+    let deletes = 0;
+    handler = (req, body, res) => {
+      if (req.method === "POST")
+        return reply(201, JSON.stringify({ ...remote, expiresAt }))(req, body, res);
+      if (++deletes === 1)
+        return reply(503, JSON.stringify({ error: { code: "unavailable", message: "try again" } }))(
+          req,
+          body,
+          res,
+        );
+      res.writeHead(204);
+      res.end();
+    };
+    const client = createGitProxyClient({ socketPath });
+    expect(
+      (
+        await client.open({
+          ...scope,
+          expiresAt,
+          credential: async () => ({ ok: true, value: { token: "test-token-local", expiresAt } }),
+        })
+      ).ok,
+    ).toBe(true);
+    await client.close(remote.id);
+    expect(deletes).toBe(2);
+  });
+
+  it("returns provider, socket and shape failures as values", async () => {
+    const client = createGitProxyClient({ socketPath });
+    const expiresAt = Date.now() + 60_000;
+    const failed = await client.open({
+      ...scope,
+      expiresAt,
+      credential: async () => {
+        throw new Error("test-token-private");
+      },
+    });
+    expect(!failed.ok && failed.error.code).toBe("credential_unavailable");
+    expect(JSON.stringify(failed)).not.toContain("test-token-private");
+    expect(seen).toHaveLength(0);
+    handler = reply(
+      400,
+      JSON.stringify({ error: { code: "bad_request", message: "invalid scope" } }),
+    );
+    const bad = await client.open({
+      ...scope,
+      expiresAt,
+      credential: async () => ({ ok: true, value: { token: "test-token-local", expiresAt } }),
+    });
+    expect(!bad.ok && bad.error.code).toBe("bad_request");
+    handler = reply(200, '[{"accepted":true}]');
+    const wrong = await client.pushes(remote.id);
+    expect(!wrong.ok && wrong.error.code).toBe("bad_response");
+    const record = {
+      ref: "refs/heads/main",
+      oldSha: "a".repeat(40),
+      newSha: "b".repeat(40),
+      at: 123,
+      accepted: false,
+      reason: "ref_not_allowed",
+    };
+    handler = reply(200, JSON.stringify([record]));
+    expect(await client.pushes(remote.id)).toEqual({ ok: true, value: [record] });
   });
 });

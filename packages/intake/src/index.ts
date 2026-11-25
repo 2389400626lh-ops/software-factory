@@ -11,8 +11,29 @@ import {
   repository,
   type Throttle,
 } from "./github.ts";
+import {
+  emptyWorkCursor,
+  type WorkCursor,
+  type WorkIntakeOptions,
+  workIntake,
+  workSources,
+} from "./work.ts";
 
+export { type Cron, nextDue, parseCron, previousDue } from "./cron.ts";
 export { type Connection, repository } from "./github.ts";
+export {
+  CRON_TYPE,
+  compileWorkSources,
+  ISSUE_TYPES,
+  type WorkSourceConfig,
+  type WorkSources,
+} from "./sources.ts";
+export type {
+  CelEvaluator,
+  RejectionNotice,
+  WorkCursor,
+  WorkIntakeOptions,
+} from "./work.ts";
 
 const maxFailures = 3;
 interface Tracked {
@@ -36,6 +57,8 @@ interface Cursor {
   host: string;
   repos: Record<string, RepoCursor>;
   throttle: Throttle;
+  /** Issue and schedule intake (1b). Absent in cursors written before it. */
+  work?: WorkCursor;
 }
 export interface PollOptions extends Connection {
   repos: readonly string[];
@@ -56,12 +79,19 @@ export interface PollOptions extends Connection {
   concurrency?: number;
   now?: () => number;
   onError: (message: string) => void;
+  /**
+   * Issue and schedule intake (Milestone 1b): sources that start agent work through the
+   * coordinator. Scanned on every `poll()`, beside the pull requests and independently of them;
+   * its progress is kept in the same cursor file.
+   */
+  work?: WorkIntakeOptions;
 }
 
 export function createPoller(options: PollOptions) {
   const repos = [...new Set(options.repos.map(repository))];
   const max = options.concurrency ?? 2;
   if (!Number.isSafeInteger(max) || max < 1) throw Error("Invalid verification concurrency");
+  const compiled = options.work ? workSources(options.work) : undefined;
   let state: Cursor = {
     version: 1,
     host: options.host,
@@ -93,6 +123,23 @@ export function createPoller(options: PollOptions) {
   const github = reader(options, state.throttle, now, signal, options.onError);
   const busy = new Map<Tracked, Promise<void>>();
   let scanning: Promise<void> | undefined;
+  let working: Promise<void> | undefined;
+  if (options.work) state.work ??= emptyWorkCursor();
+  const work =
+    options.work && compiled
+      ? workIntake({
+          options: options.work,
+          sources: compiled,
+          host: options.host,
+          get: github.get,
+          cursor: state.work ?? emptyWorkCursor(),
+          save,
+          throttled: () => state.throttle.until > now(),
+          now,
+          signal,
+          onError: options.onError,
+        })
+      : undefined;
   async function knownRunId(repo: string, pr: Tracked) {
     if (!options.source.listRuns)
       return (await options.source.hasRun(pr.runId)) ? pr.runId : undefined;
@@ -274,7 +321,17 @@ export function createPoller(options: PollOptions) {
       scanning = undefined;
       pump();
     });
-    return scanning;
+    if (!work) return scanning;
+    // Its own promise, so issue and schedule intake never delays starting PR verifications.
+    working ??= work
+      .scan()
+      .catch(() => {
+        if (!signal.aborted) options.onError("Could not save intake cursor");
+      })
+      .finally(() => {
+        working = undefined;
+      });
+    return Promise.all([scanning, working]).then(() => {});
   }
   async function idle() {
     while (busy.size) await Promise.all(busy.values());
@@ -285,6 +342,7 @@ export function createPoller(options: PollOptions) {
     async close() {
       controller.abort();
       await scanning?.catch(() => options.onError("Could not save intake cursor"));
+      await working;
       await idle();
     },
     async rerun(id: string, gates: string[]) {
@@ -301,4 +359,34 @@ export function createPoller(options: PollOptions) {
       return { ok: false as const, error: "No open pull request for this run" };
     },
   };
+}
+
+export interface WorkIntakePollOptions extends Connection, WorkIntakeOptions {
+  cursorPath: string;
+  now?: () => number;
+  onError: (message: string) => void;
+}
+
+/**
+ * Issue and schedule intake on its own, for a factory that watches no pull requests: the same
+ * lifecycle as `createPoller` (`poll()` per interval, `close()`), with its own cursor file.
+ */
+export function createWorkIntake(options: WorkIntakePollOptions) {
+  const { cursorPath, now, onError, host, baseUrl, tokenProvider, fetch, identityDescription } =
+    options;
+  const poller = createPoller({
+    host,
+    baseUrl,
+    tokenProvider,
+    ...(fetch ? { fetch } : {}),
+    ...(identityDescription ? { identityDescription } : {}),
+    ...(now ? { now } : {}),
+    cursorPath,
+    onError,
+    repos: [],
+    verify: async () => ({ ok: false, error: "no pull request intake" }),
+    source: { append: async () => [], hasRun: async () => false },
+    work: options,
+  });
+  return { poll: poller.poll, close: poller.close };
 }

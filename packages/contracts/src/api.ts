@@ -79,6 +79,8 @@ export type ActionRefusal =
   | "not_applicable"
   /** The approval already has this actor's decision, or is closed. */
   | "already_decided"
+  /** The policy doesn't offer this decision or channel, or an `edit` came without its version. */
+  | "invalid_decision"
   /** A waiver or rejection needs a written reason (at least 10 characters). */
   | "reason_required"
   /** Separation of duties: the actor is the requester, the agent or the last pusher. */

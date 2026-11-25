@@ -1,0 +1,134 @@
+/**
+ * The run domain on the durable core engine (@agentrail/core): projections, the decider, and the
+ * intents that turn recorded facts into outbox effects and timers.
+ *
+ * - `timer.set` enqueues a core timer that fires `timer.fired` at `fireAt`; `timer.canceled`
+ *   cancels it, so a canceled timer never fires. A fired timer is decided at once (`fired`).
+ * - `effect.requested` enqueues one outbox row per request (a retry is a new request with the same
+ *   idempotency key). The receiver's result comes back through `completed` as an `effect_result`
+ *   command, decided in the transaction that finishes the row: the catalog's `effect.succeeded`
+ *   or `effect.failed`, never core's private completion event.
+ * - Workers may send only `agent_outcome`, with their lease's fence.
+ */
+import { type Actor, validate } from "@agentrail/contracts";
+import type { Domain, Json } from "@agentrail/core";
+import { type DomainDeps, decideRun, type RunCommand } from "./decide.ts";
+import { foldRun, type RunView, TERMINAL } from "./state.ts";
+
+export type RunViews = { run: Json; active: Json };
+
+export const SYSTEM = {
+  intake: { kind: "system", component: "intake" },
+  coordinator: { kind: "system", component: "coordinator" },
+  scheduler: { kind: "system", component: "scheduler" },
+  verifier: { kind: "system", component: "verifier" },
+  timers: { kind: "system", component: "timers" },
+  effects: { kind: "system", component: "effects" },
+} as const satisfies Record<string, Actor>;
+
+/**
+ * The outbox row for one effect request: what the receiver needs to find it in the run, and who
+ * records its outcome (an effector's own identity under its approval; the system otherwise).
+ */
+export type EffectJob = { runId: string; idempotencyKey: string; actor: Actor };
+
+export function effectActor(p: { kind: string; effect: string; approvalId?: string }): Actor {
+  return p.kind === "effector"
+    ? { kind: "effector", name: p.effect, approvalId: p.approvalId ?? "" }
+    : SYSTEM.effects;
+}
+
+export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
+  return {
+    projections: {
+      run: {
+        perStream: true,
+        appliesTo: (e) => e.stream.startsWith("run:"),
+        initial: null,
+        reduce: (view, e) => foldRun(view as RunView | null, e) as unknown as Json,
+      },
+      active: {
+        appliesTo: (e) => e.type === "run.created" || e.type === "run.status_changed",
+        initial: [],
+        reduce(active, e) {
+          const list = active as string[];
+          const runId = (e.payload as { runId?: string }).runId;
+          if (typeof runId !== "string") return active;
+          if (e.type === "run.created") return list.includes(runId) ? active : [...list, runId];
+          const to = (e.payload as { to?: string }).to;
+          return TERMINAL.has(to as never) && list.includes(runId)
+            ? list.filter((r) => r !== runId)
+            : active;
+        },
+      },
+    },
+    decide(command, views, now) {
+      const decision = decideRun(
+        command.body as unknown as RunCommand,
+        views.run as unknown as RunView | null,
+        command.stream,
+        command.actor,
+        now,
+        deps,
+      );
+      return "facts" in decision ? decision.facts : [];
+    },
+    intents(e) {
+      if (e.type === "timer.set") {
+        const p = e.payload as { timerId: string; purpose: string; fireAt: string };
+        return {
+          timers: [
+            {
+              key: p.timerId,
+              due: Date.parse(p.fireAt),
+              event: {
+                type: "timer.fired",
+                typeVersion: 1,
+                payload: { timerId: p.timerId, purpose: p.purpose },
+              },
+            },
+          ],
+        };
+      }
+      if (e.type === "timer.canceled")
+        return { cancelTimers: [(e.payload as { timerId: string }).timerId] };
+      if (e.type === "effect.requested") {
+        const p = e.payload as {
+          runId: string;
+          idempotencyKey: string;
+          kind: string;
+          effect: string;
+          approvalId?: string;
+        };
+        const job: EffectJob = {
+          runId: p.runId,
+          idempotencyKey: p.idempotencyKey,
+          actor: effectActor(p),
+        };
+        return { effects: [{ key: `${p.idempotencyKey}@${e.id}`, request: job }] };
+      }
+      return {};
+    },
+    completed(effect, result) {
+      const job = effect.request as EffectJob;
+      return {
+        key: `effect-result:${effect.key}`,
+        stream: effect.stream,
+        actor: job.actor,
+        body: { type: "effect_result", key: job.idempotencyKey, result: result ?? null } as Json,
+      };
+    },
+    fired(e) {
+      if (e.type !== "timer.fired") return undefined;
+      const p = e.payload as { timerId: string; purpose: string };
+      return {
+        key: `fired:${e.id}`,
+        stream: e.stream,
+        actor: SYSTEM.timers,
+        body: { type: "timer_fired", timerId: p.timerId, purpose: p.purpose },
+      };
+    },
+    workerCommand: (command) => (command.body as { type?: unknown }).type === "agent_outcome",
+    accepts: (e) => validate("Event", e).ok,
+  };
+}

@@ -10,6 +10,15 @@
     "@agentrail/contracts": "workspace:*",
     "@agentrail/core": "workspace:*",
     "@agentrail/gates": "workspace:*",
-    "@agentrail/harness": "workspace:*"
+    "@agentrail/harness": "workspace:*",
+    "@agentrail/store": "workspace:*",
+    "yaml": "2.8.1"
+  },
+  "scripts": {
+    "templates": "bun scripts/templates.ts",
+    "templates:check": "bun scripts/templates.ts --check"
+  },
+  "devDependencies": {
+    "fast-check": "^4.11.0"
   }
 }

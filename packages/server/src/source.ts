@@ -13,6 +13,7 @@ import {
   type RunDetailResponse,
   type RunSummary,
   validate,
+  type WorkItemsResponse,
 } from "@agentrail/contracts";
 import { entriesOf, initialLedgerState, inWindow, reduceLedger } from "@agentrail/ledger";
 import { createProjection, type Projection } from "./projection.ts";
@@ -38,13 +39,15 @@ export interface LedgerQuery {
 export interface ReadModelSource {
   listRuns(): Promise<RunSummary[]>;
   /** Undefined when the run is unknown. */
-  getRun(id: string): Promise<RunDetailResponse | undefined>;
-  inbox(): Promise<InboxItem[]>;
+  getRun(id: string, viewer?: Principal): Promise<RunDetailResponse | undefined>;
+  inbox(viewer?: Principal): Promise<InboxItem[]>;
   /**
    * The run ledger (`@agentrail/ledger`'s projection over the same events), sorted by id, kept to
    * entries whose run finished in the window (`inWindow`: `finishedAt`, else `updatedAt`).
    */
   ledger(query?: LedgerQuery): Promise<LedgerEntry[]>;
+  listWorkItems(): Promise<WorkItemsResponse>;
+  referencesBlob(hash: string): Promise<boolean>;
   hasRun(id: string): Promise<boolean>;
   /** Events after a cursor. `unknown_event_id` when `after` is not in the log. */
   events(query: EventsQuery): Promise<EventsResult>;
@@ -116,8 +119,10 @@ export function projectionSource(options: MemorySourceOptions = {}) {
 
   const source: ReadModelSource = {
     listRuns: async () => projection.listRuns(),
-    getRun: async (id) => projection.getRun(id),
-    inbox: async () => projection.inbox(),
+    getRun: async (id, viewer) => projection.getRun(id, viewer),
+    inbox: async (viewer) => projection.inbox(viewer),
+    listWorkItems: async () => projection.listWorkItems(),
+    referencesBlob: async (hash) => projection.referencesBlob(hash),
     async ledger(query = {}) {
       entries ??= entriesOf(ledgerState);
       const all = entries;

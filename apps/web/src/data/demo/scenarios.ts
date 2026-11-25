@@ -1,0 +1,1138 @@
+/**
+ * Demo agent runs of `dev.issue-to-pr`, one for every state a person meets (Milestone 1b): triage
+ * running, a plan waiting for approval (a revision, with the plan it replaces), implementing,
+ * gates failed and sent back, waiting for review with the readiness headline, waiting for an
+ * answer, blocked on budget, merged, and reverted.
+ *
+ * Written in the API's own shapes (`RunDetailResponse`, `ApprovalView`, catalog events), not the
+ * UI's view types: the demo backend serves them through the same mapping as a real server, and
+ * the tests validate them against the v1beta1 schemas.
+ *
+ * Fake data only: the repository, people and numbers are made up.
+ */
+import type {
+  ApprovalView,
+  ArtifactView,
+  BoundArtifact,
+  CostEstimate,
+  EvidenceCard,
+  FactoryEvent,
+  GateRow,
+  GateSummary,
+  Principal,
+  QuestionView,
+  RiskTier,
+  RunStatus,
+  RunSummary,
+  StageRailItem,
+  WorkflowsResponse,
+  WorkItem,
+} from "@agentrail/contracts";
+import { BLOB_HASH } from "./blobs.ts";
+
+/** An approval as the backend stores it; the viewer's rights are worked out per request. */
+export type StoredApproval = Omit<ApprovalView, "viewer">;
+
+export type AgentRun = {
+  run: RunSummary;
+  evidence: EvidenceCard[];
+  events: FactoryEvent[];
+  workItem: WorkItem;
+  artifacts: ArtifactView[];
+  approvals: StoredApproval[];
+  question?: QuestionView;
+  estimate?: CostEstimate;
+};
+
+export const OWNER: Principal = { kind: "user", id: "u_avery", displayName: "Avery Lin" };
+export const REQUESTER: Principal = { kind: "user", id: "u_marco", displayName: "Marco Rossi" };
+export const SECOND: Principal = { kind: "user", id: "u_priya", displayName: "Priya Nair" };
+export const BOT: Principal = { kind: "bot", id: "a_factory", displayName: "factory agent" };
+
+export const REPO = "acme/web";
+export const WORKFLOW = { name: "dev.issue-to-pr", version: 8 } as const;
+export const WORKFLOW_DIGEST = `sha256:${"8d".repeat(32)}`;
+export const NODE = "demo";
+
+const MIN = 60_000;
+const iso = (t: number) => new Date(t).toISOString();
+const hex = (seed: string, length: number) => {
+  // Stable fake hex from a label, so the same scenario always gets the same hashes
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) h = Math.imul(h ^ seed.charCodeAt(i), 16777619) >>> 0;
+  let out = "";
+  for (let i = 0; out.length < length; i++) {
+    h = Math.imul(h ^ (i + 0x9e3779b9), 16777619) >>> 0;
+    h ^= h >>> 13;
+    out += (h >>> 0).toString(16).padStart(8, "0");
+  }
+  return out.slice(0, length);
+};
+export const fakeSha = (label: string) => `sha256:${hex(label, 64)}`;
+export const fakeGit = (label: string) => hex(`git:${label}`, 40);
+
+/** The demo log: every event gets the next sequence number of one node. */
+export type Log = { next: number };
+
+type Actor = FactoryEvent["actor"];
+const COORDINATOR: Actor = { kind: "system", component: "coordinator" };
+const userActor = (p: Principal): Actor => ({ kind: "user", id: p.id });
+const agentActor = (runId: string): Actor => ({ kind: "agent", runId, harness: "claude-code" });
+
+/** One catalog event. The payload's shape is checked against the schema in the tests. */
+export function event(
+  log: Log,
+  runId: string,
+  type: FactoryEvent["type"],
+  at: number,
+  actor: Actor,
+  payload: Record<string, unknown>,
+): FactoryEvent {
+  const seq = log.next++;
+  return {
+    id: `${NODE}:${seq}`,
+    node: NODE,
+    seq,
+    hlc: `${String(at).padStart(15, "0")}:${String(seq).padStart(6, "0")}:${NODE}`,
+    type,
+    typeVersion: 1,
+    stream: `run:${runId}`,
+    actor,
+    occurredAt: iso(at),
+    payload,
+  } as unknown as FactoryEvent;
+}
+
+const STAGES: { id: string; kind: StageRailItem["kind"] }[] = [
+  { id: "triage", kind: "agent" },
+  { id: "plan", kind: "agent" },
+  { id: "plan_review", kind: "approval" },
+  { id: "implement", kind: "agent" },
+  { id: "verify", kind: "gate" },
+  { id: "open_pr", kind: "effect" },
+  { id: "review", kind: "approval" },
+  { id: "merge", kind: "effect" },
+];
+
+type RailState = StageRailItem["state"];
+
+/** The stage rail: every stage up to `upTo` is done, then `state`; a low-risk run skips the plan. */
+export function rail(
+  upTo: string,
+  state: RailState,
+  opts: { skipPlan?: boolean; attempts?: Record<string, number> } = {},
+): StageRailItem[] {
+  const at = STAGES.findIndex((s) => s.id === upTo);
+  return STAGES.map((s, i) => {
+    const item: StageRailItem = {
+      id: s.id,
+      kind: s.kind,
+      state: i < at ? "done" : i === at ? state : "pending",
+    };
+    if (opts.skipPlan && (s.id === "plan" || s.id === "plan_review")) {
+      item.state = "skipped";
+      item.note = "skipped (low)";
+    }
+    const attempts = opts.attempts?.[s.id];
+    if (attempts !== undefined) item.attempts = attempts;
+    return item;
+  });
+}
+
+const GATES: { name: string; kind: GateRow["kind"]; enforcement: GateRow["enforcement"] }[] = [
+  { name: "tests", kind: "command", enforcement: "hard_mandatory" },
+  { name: "lint", kind: "command", enforcement: "hard_mandatory" },
+  { name: "typecheck", kind: "command", enforcement: "hard_mandatory" },
+  { name: "fail_to_pass", kind: "builtin.fail_to_pass", enforcement: "soft_mandatory" },
+  { name: "diff_limits", kind: "builtin.diff_limits", enforcement: "hard_mandatory" },
+  { name: "protected_paths", kind: "builtin.protected_paths", enforcement: "hard_mandatory" },
+  { name: "secret_scan", kind: "builtin.secret_scan", enforcement: "hard_mandatory" },
+  { name: "ai_review", kind: "llm_judge", enforcement: "advisory" },
+];
+
+const SUMMARY: Record<string, string> = {
+  tests: "418 passed",
+  lint: "no problems",
+  typecheck: "no errors",
+  fail_to_pass: "1 new test fails on base, passes on head",
+  diff_limits: "+41 −6 in 2 files",
+  protected_paths: "no protected files touched",
+  secret_scan: "clean",
+  ai_review: "reviewer from another vendor · no findings",
+};
+
+/** The gate rows of one change version; `over` replaces rows by gate name. */
+export function gateRows(hash: string, over: Record<string, Partial<GateRow>> = {}): GateRow[] {
+  return GATES.map((g) => ({
+    name: g.name,
+    kind: g.kind,
+    enforcement: g.enforcement,
+    state: "done" as const,
+    result: "pass" as const,
+    artifactHash: hash,
+    summary: SUMMARY[g.name] ?? "",
+    ...(g.kind === "command"
+      ? { reproduce: `bun run ${g.name === "tests" ? "test" : g.name}` }
+      : {}),
+    ...(g.kind === "llm_judge" ? { judge: { model: "openai/gpt-6.2-sol", confidence: 0.82 } } : {}),
+    ...over[g.name],
+  }));
+}
+
+/** Counts as the server folds them: an advisory gate that didn't pass, or passed with findings. */
+export function summarize(rows: readonly GateRow[]): GateSummary {
+  const s: GateSummary = {
+    total: 0,
+    passed: 0,
+    failed: 0,
+    advisory: 0,
+    inconclusive: 0,
+    error: 0,
+    waived: 0,
+    pending: 0,
+  };
+  for (const r of rows) {
+    if (r.enforcement === "shadow") continue;
+    s.total++;
+    if (r.state !== "done") s.pending++;
+    else if (r.enforcement === "advisory" && (r.result !== "pass" || (r.findings?.length ?? 0) > 0))
+      s.advisory++;
+    else if (r.result === "pass") s.passed++;
+    else if (r.result === "waived") s.waived++;
+    else if (r.result === "fail") s.failed++;
+    else if (r.result === "inconclusive") s.inconclusive++;
+    else s.error++;
+  }
+  return s;
+}
+
+const NO_GATES: GateSummary = summarize([]);
+
+export function estimateFor(risk: RiskTier, cls: string, runs = 14): CostEstimate {
+  const plan = risk === "low" ? 0 : 0.42;
+  const implement = risk === "low" ? 1.35 : 2.6;
+  const expected = +(0.09 + plan + implement).toFixed(2);
+  return {
+    usd: { low: +(expected * 0.55).toFixed(2), expected, high: +(expected * 1.9).toFixed(2) },
+    minutes:
+      risk === "low" ? { low: 6, expected: 12, high: 26 } : { low: 14, expected: 27, high: 55 },
+    basis: { kind: "history", runs, class: cls },
+    byStage: [
+      { stage: "triage", usd: 0.09, minutes: 1 },
+      ...(risk === "low" ? [] : [{ stage: "plan", usd: plan, minutes: 5 }]),
+      { stage: "implement", usd: implement, minutes: risk === "low" ? 9 : 18 },
+      { stage: "verify", usd: 0, minutes: risk === "low" ? 2 : 3 },
+    ],
+  };
+}
+
+type Spec = {
+  n: string;
+  title: string;
+  body: string;
+  issue: number;
+  cls: string;
+  risk: RiskTier;
+  /** Minutes ago the run started */
+  age: number;
+  triage: keyof typeof BLOB_HASH;
+  requester?: Principal;
+};
+
+/** What every scenario starts from: the work item, the run and a finished triage stage. */
+type Draft = AgentRun & {
+  t0: number;
+  spec: Spec;
+  emit(
+    type: FactoryEvent["type"],
+    min: number,
+    actor: Actor,
+    payload: Record<string, unknown>,
+  ): void;
+  /** stage.started with its lease, where an agent stage attempt runs */
+  start(stage: string, attempt: number, min: number): void;
+  done(stage: string, attempt: number, min: number, usd: number, outcome?: string): void;
+  status(
+    from: RunStatus,
+    to: RunStatus,
+    min: number,
+    extra?: Record<string, unknown>,
+    actor?: Actor,
+  ): void;
+};
+
+function draft(log: Log, now: number, spec: Spec): Draft {
+  const id = `r_${spec.n}`;
+  const t0 = now - spec.age * MIN;
+  const requester = spec.requester ?? REQUESTER;
+  const workItem: WorkItem = {
+    id: `w_${spec.n}`,
+    title: spec.title,
+    body: spec.body,
+    source: {
+      type: "github.issue_labeled",
+      externalId: `#${spec.issue}`,
+      url: `https://github.com/${REPO}/issues/${spec.issue}`,
+    },
+    requester,
+    domain: "software",
+    class: spec.cls,
+    riskTier: spec.risk,
+    repo: REPO,
+    labels: ["factory"],
+    createdAt: iso(t0),
+  };
+  const run: RunSummary = {
+    id,
+    workItem: {
+      id: workItem.id,
+      title: spec.title,
+      externalId: `#${spec.issue}`,
+      url: workItem.source.url as string,
+      sourceType: "github.issue_labeled",
+      domain: "software",
+    },
+    workflow: { ...WORKFLOW },
+    status: "running",
+    riskTier: spec.risk,
+    autonomyMode: "approve",
+    requester,
+    initiator: BOT,
+    stages: rail("triage", "done"),
+    gates: NO_GATES,
+    cost: { usd: 0.09 },
+    time: { activeMs: MIN, wallMs: spec.age * MIN },
+    isolation: "container",
+    pool: "laptop",
+    createdAt: iso(t0),
+    updatedAt: iso(now),
+  };
+  const d: Draft = {
+    run,
+    evidence: [],
+    events: [],
+    workItem,
+    artifacts: [],
+    approvals: [],
+    estimate: estimateFor(spec.risk, spec.cls),
+    t0,
+    spec,
+    emit(type, min, actor, payload) {
+      d.events.push(event(log, id, type, t0 + min * MIN, actor, payload));
+    },
+    start(stage, attempt, min) {
+      const leaseId = `lease_${spec.n}_${stage}_${attempt}`;
+      d.emit("stage.started", min, COORDINATOR, {
+        runId: id,
+        stage: { id: stage, attempt },
+        kind: "agent",
+        harness: "claude-code",
+        model: "anthropic/claude-sonnet-5-5",
+        pool: "laptop",
+        runner: "docker-local",
+        isolation: "container",
+        leaseId,
+      });
+      d.emit("lease.granted", min, COORDINATOR, {
+        leaseId,
+        runId: id,
+        stage: { id: stage, attempt },
+        worker: "laptop-avery",
+        pool: "laptop",
+        epoch: 1,
+        expiresAt: iso(t0 + (min + 30) * MIN),
+        heartbeatSeconds: 30,
+      });
+    },
+    done(stage, attempt, min, usd, outcome = "succeeded") {
+      d.emit("stage.completed", min, COORDINATOR, {
+        runId: id,
+        stage: { id: stage, attempt },
+        outcome,
+        usage: {
+          costUsd: usd,
+          inputTokens: Math.round(usd * 79_000),
+          outputTokens: Math.round(usd * 5_100),
+          activeMs: Math.max(1, Math.round(usd * 6)) * MIN,
+        },
+        ...(outcome === "failed"
+          ? { error: { code: "budget_exceeded", message: "The run reached its cost limit" } }
+          : {}),
+      });
+    },
+    status(from, to, min, extra = {}, actor = COORDINATOR) {
+      d.emit("run.status_changed", min, actor, { runId: id, from, to, ...extra });
+    },
+  };
+  d.emit("work_item.created", 0, COORDINATOR, { workItem });
+  d.emit("run.created", 0, COORDINATOR, {
+    runId: id,
+    workItemId: workItem.id,
+    template: { ...WORKFLOW, digest: WORKFLOW_DIGEST },
+    configDigest: fakeSha("config"),
+    initiator: BOT,
+  });
+  d.emit("timer.set", 0, COORDINATOR, {
+    timerId: `timer_${spec.n}_budget`,
+    purpose: "budget_wall_clock",
+    fireAt: iso(t0 + 120 * MIN),
+    runId: id,
+  });
+  d.status("queued", "running", 0);
+  d.start("triage", 1, 0);
+  return d;
+}
+
+/** Triage finished: its result is an artifact, and the run's class and risk are known. */
+function triaged(d: Draft): void {
+  const id = d.run.id;
+  d.done("triage", 1, 1, 0.09);
+  d.emit("work_item.classified", 1, agentActor(id), {
+    workItemId: d.workItem.id,
+    class: d.spec.cls,
+    riskTier: d.spec.risk,
+  });
+  d.emit("run.risk_classified", 1, COORDINATOR, { runId: id, tier: d.spec.risk, rule: "default" });
+  d.artifacts.push({
+    name: "triage",
+    type: "factory/triage",
+    hash: BLOB_HASH[d.spec.triage],
+    mediaType: "application/json",
+    stage: { id: "triage", attempt: 1 },
+    createdAt: iso(d.t0 + MIN),
+  });
+}
+
+function planArtifact(d: Draft, blob: keyof typeof BLOB_HASH, attempt: number, min: number) {
+  const a: ArtifactView = {
+    name: "spec",
+    type: "text/spec",
+    hash: BLOB_HASH[blob],
+    mediaType: "text/markdown",
+    stage: { id: "plan", attempt },
+    createdAt: iso(d.t0 + min * MIN),
+  };
+  d.artifacts.push(a);
+  return a;
+}
+
+function approval(
+  d: Draft,
+  stage: string,
+  n: number,
+  policy: string,
+  binds: { name: string; hash: string },
+  min: number,
+): StoredApproval {
+  const a: StoredApproval = {
+    approvalId: `ap_${d.spec.n}_${stage}_${n}`,
+    stage: { id: stage, attempt: n },
+    policy,
+    bindsTo: [binds],
+    status: "open",
+    quorum: [{ group: "owners", required: 1, approvals: 0, eligible: [OWNER, SECOND] }],
+    excluded: [d.workItem.requester, BOT],
+    decisions: [],
+    expiresAt: iso(d.t0 + (min + 7 * 24 * 60) * MIN),
+  };
+  d.approvals.push(a);
+  d.emit("approval.requested", min, COORDINATOR, {
+    runId: d.run.id,
+    stage: a.stage,
+    approvalId: a.approvalId,
+    policy,
+    bindsTo: a.bindsTo,
+    quorum: a.quorum.map((g) => ({ group: g.group, required: g.required, eligible: g.eligible })),
+    excluded: a.excluded,
+    expiresAt: a.expiresAt,
+    autonomyMode: "approve",
+  });
+  return a;
+}
+
+type ChangeOpts = {
+  attempt: number;
+  min: number;
+  pr?: number;
+  rows?: Record<string, Partial<GateRow>>;
+  readiness: NonNullable<EvidenceCard["readiness"]>;
+  history?: EvidenceCard["history"];
+  transcript?: keyof typeof BLOB_HASH;
+  /** What the agent says about its work (shown as unverified) */
+  claim?: string;
+  files?: EvidenceCard["files"];
+};
+
+/** A pushed change with its evidence card. Returns the bound artifact. */
+function change(d: Draft, o: ChangeOpts): BoundArtifact {
+  const id = d.run.id;
+  const label = `${d.spec.n}:change:${o.attempt}`;
+  const hash = fakeSha(label);
+  const headSha = fakeGit(label);
+  const baseSha = fakeGit("main");
+  const view: ArtifactView = {
+    name: "change",
+    type: "git/change",
+    hash,
+    stage: { id: "implement", attempt: o.attempt },
+    createdAt: iso(d.t0 + o.min * MIN),
+    git: { repo: REPO, ref: `refs/heads/factory/${id}/implement`, baseSha, headSha },
+  };
+  const url = o.pr ? `https://github.com/${REPO}/pull/${o.pr}` : undefined;
+  if (o.pr && url) view.pullRequest = { number: o.pr, url };
+  const previous = d.artifacts.findLast((a) => a.name === "change");
+  if (previous) previous.supersededBy = hash;
+  d.artifacts.push(view);
+  const bound: BoundArtifact = {
+    name: "change",
+    type: "git/change",
+    hash,
+    version: o.attempt,
+    label: o.pr ? `PR #${o.pr}` : `change v${o.attempt}`,
+    ...(url ? { url } : {}),
+    git: {
+      repo: REPO,
+      commit: headSha,
+      baseRef: "main",
+      baseCommit: baseSha,
+      patchId: hex(`patch:${label}`, 40),
+      ...(o.pr && url ? { pullRequest: { number: o.pr, url } } : {}),
+    },
+  };
+  const files = o.files ?? [
+    { path: "src/export/csv.ts", added: 9, removed: 4, status: "modified" as const },
+    { path: "test/export/csv.test.ts", added: 32, removed: 2, status: "modified" as const },
+  ];
+  const added = files.reduce((sum, f) => sum + f.added, 0);
+  const removed = files.reduce((sum, f) => sum + f.removed, 0);
+  const rows = gateRows(hash, {
+    diff_limits: {
+      summary: `+${added} −${removed} in ${files.length} file${files.length === 1 ? "" : "s"}`,
+    },
+    ...o.rows,
+  });
+  const card: EvidenceCard = {
+    runId: id,
+    workItem: d.run.workItem,
+    workflow: d.run.workflow,
+    riskTier: d.spec.risk,
+    approving: [bound],
+    evidenceHash: fakeSha(`${label}:evidence`),
+    verifiedAt: iso(d.t0 + (o.min + 3) * MIN),
+    verifier: { isolation: "container", pool: "laptop" },
+    gates: rows,
+    gateSummary: summarize(rows),
+    readiness: o.readiness,
+    claims: [{ text: o.claim ?? "Keeps a final row that has no line break.", verified: false }],
+    files,
+    diffStat: {
+      files: files.length,
+      added,
+      removed,
+    },
+    ...(o.history ? { history: o.history } : {}),
+    ...(o.transcript
+      ? {
+          transcript: {
+            hash: BLOB_HASH[o.transcript],
+            kind: "transcript" as const,
+            label: "implement transcript",
+            mediaType: "application/x-ndjson",
+          },
+        }
+      : {}),
+    cost: d.run.cost,
+    time: d.run.time,
+  };
+  d.evidence.unshift(card);
+  d.run.artifact = bound;
+  d.run.gates = card.gateSummary;
+  d.emit("stage.submitted", o.min, agentActor(id), {
+    runId: id,
+    stage: { id: "implement", attempt: o.attempt },
+    artifacts: [{ name: "change", hash }],
+  });
+  return bound;
+}
+
+const waiting = (owner: Principal, since: number, days = 7) => ({
+  owner,
+  since: iso(since),
+  deadline: iso(since + days * 24 * 60 * MIN),
+  onDeadline: "expires" as const,
+});
+
+const spend = (d: Draft, usd: number, activeMin: number) => {
+  d.run.cost = { usd };
+  d.run.time = { activeMs: activeMin * MIN, wallMs: d.spec.age * MIN };
+  for (const c of d.evidence) {
+    c.cost = d.run.cost;
+    c.time = d.run.time;
+  }
+};
+
+const finish = ({ t0: _t0, spec: _s, emit: _e, start: _st, done: _d, status: _x, ...run }: Draft) =>
+  run as AgentRun;
+
+/** The nine demo runs. `now` anchors every timestamp; the same `now` gives the same runs. */
+export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
+  const out: AgentRun[] = [];
+
+  // 1. Triage running
+  {
+    const d = draft(log, now, {
+      n: "a01",
+      title: "Show the last sync time on the integrations page",
+      body: "People can't tell whether an integration is stale. Show when each one last synced.",
+      issue: 1061,
+      cls: "feature",
+      risk: "low",
+      age: 1,
+      triage: "triageWebhook",
+    });
+    d.run.stages = rail("triage", "running");
+    d.run.currentStage = "triage";
+    d.run.detail = "The triage agent is reading the issue";
+    delete d.run.riskTier;
+    delete d.workItem.riskTier;
+    delete d.workItem.class;
+    d.run.cost = { usd: 0.03 };
+    out.push(finish(d));
+  }
+
+  // 2. A plan waiting for approval: the second version, after changes were requested on the first
+  {
+    const d = draft(log, now, {
+      n: "a02",
+      title: "Retry webhook deliveries with backoff",
+      body: "A webhook delivery that fails is lost. Retry it a few times before giving up, and keep a record of the ones that never arrive.",
+      issue: 1048,
+      cls: "feature",
+      risk: "medium",
+      age: 95,
+      triage: "triageWebhook",
+    });
+    const id = d.run.id;
+    triaged(d);
+    d.start("plan", 1, 2);
+    const v1 = planArtifact(d, "planWebhookV1", 1, 8);
+    d.done("plan", 1, 8, 0.38);
+    const first = approval(d, "plan_review", 1, "plan_review", { name: "spec", hash: v1.hash }, 8);
+    d.status("running", "awaiting_approval", 8, {
+      reason: "approval_requested",
+      detail: "Waiting for an approval",
+      waiting: { owner: OWNER, deadline: first.expiresAt },
+    });
+    const comment = "Don't retry forever, and don't retry a 4xx. Where do failed deliveries go?";
+    const comments = [
+      {
+        line: 13,
+        quote: "4. Keep retrying until the delivery succeeds.",
+        text: "Cap the attempts. Six is plenty.",
+      },
+      {
+        line: 12,
+        quote: "3. Retry after 30 seconds, then double the wait each time.",
+        text: "Add jitter so retries don't line up.",
+      },
+    ];
+    first.status = "changes_requested";
+    first.decisions.push({
+      actor: OWNER,
+      decision: "request_changes",
+      channel: "web",
+      comment,
+      comments,
+      at: iso(d.t0 + 40 * MIN),
+    });
+    d.emit("approval.decided", 40, userActor(OWNER), {
+      runId: id,
+      approvalId: first.approvalId,
+      decision: "request_changes",
+      bindsTo: first.bindsTo,
+      channel: "web",
+      comment,
+    });
+    d.status("awaiting_approval", "running", 40);
+    d.emit("stage.retry_scheduled", 40, COORDINATOR, {
+      runId: id,
+      stage: { id: "plan", attempt: 2 },
+      cause: "changes_requested",
+      retriesUsed: 1,
+      retriesMax: 2,
+    });
+    d.start("plan", 2, 41);
+    const v2 = planArtifact(d, "planWebhookV2", 2, 47);
+    v1.supersededBy = v2.hash;
+    d.done("plan", 2, 47, 0.29);
+    const second = approval(
+      d,
+      "plan_review",
+      2,
+      "plan_review",
+      { name: "spec", hash: v2.hash },
+      47,
+    );
+    d.status("running", "awaiting_approval", 47, {
+      reason: "approval_requested",
+      detail: "Waiting for an approval",
+      waiting: { owner: OWNER, deadline: second.expiresAt },
+    });
+    d.run.status = "awaiting_approval";
+    d.run.reason = "approval_requested";
+    d.run.detail = "The plan was revised after your comments and waits for approval";
+    d.run.waiting = waiting(OWNER, d.t0 + 47 * MIN);
+    d.run.stages = rail("plan_review", "waiting", { attempts: { plan: 2 } });
+    d.run.currentStage = "plan_review";
+    d.run.approvals = { required: 1, received: 0, eligible: [OWNER, SECOND] };
+    d.run.artifact = {
+      name: "spec",
+      type: "text/spec",
+      hash: v2.hash,
+      version: 2,
+      label: "Plan v2",
+    };
+    spend(d, 0.76, 13);
+    out.push(finish(d));
+  }
+
+  // 3. Implementing, after the plan was approved
+  {
+    const d = draft(log, now, {
+      n: "a03",
+      title: "Per-key rate limits on the public API",
+      body: "Every API key shares one limit. Give each key its own, from its plan.",
+      issue: 1052,
+      cls: "feature",
+      risk: "medium",
+      age: 38,
+      triage: "triageRateLimit",
+    });
+    triaged(d);
+    d.start("plan", 1, 2);
+    const plan = planArtifact(d, "planRateLimit", 1, 7);
+    d.done("plan", 1, 7, 0.41);
+    const a = approval(d, "plan_review", 1, "plan_review", { name: "spec", hash: plan.hash }, 7);
+    a.status = "satisfied";
+    a.quorum[0] = { ...a.quorum[0], approvals: 1 } as StoredApproval["quorum"][number];
+    a.decisions.push({
+      actor: OWNER,
+      decision: "approve",
+      channel: "web",
+      at: iso(d.t0 + 19 * MIN),
+    });
+    d.emit("approval.decided", 19, userActor(OWNER), {
+      runId: d.run.id,
+      approvalId: a.approvalId,
+      decision: "approve",
+      bindsTo: a.bindsTo,
+      channel: "web",
+    });
+    d.emit("approval.satisfied", 19, COORDINATOR, {
+      runId: d.run.id,
+      approvalId: a.approvalId,
+      bindsTo: a.bindsTo,
+    });
+    d.start("implement", 1, 20);
+    d.run.stages = rail("implement", "running");
+    d.run.currentStage = "implement";
+    d.run.detail = "The agent is implementing the approved plan";
+    d.run.artifact = {
+      name: "spec",
+      type: "text/spec",
+      hash: plan.hash,
+      version: 1,
+      label: "Plan v1",
+    };
+    spend(d, 1.34, 21);
+    out.push(finish(d));
+  }
+
+  // 4. Gates failed on the first attempt; the agent has the feedback and is on attempt 2
+  {
+    const d = draft(log, now, {
+      n: "a04",
+      title: "CSV export drops the last row",
+      body: "Exports are missing their final row when the file has no trailing newline.",
+      issue: 1039,
+      cls: "bugfix",
+      risk: "low",
+      age: 24,
+      triage: "triageCsv",
+    });
+    triaged(d);
+    d.start("implement", 1, 2);
+    change(d, {
+      attempt: 1,
+      min: 11,
+      rows: {
+        tests: {
+          result: "fail",
+          summary: "2 failed · 416 passed",
+          detail:
+            "✕ csv › keeps a quoted field that ends in a newline\n✕ csv › round-trips an empty last field",
+          findings: [
+            {
+              severity: "high",
+              message: "expected 3 rows, got 4",
+              path: "test/export/csv.test.ts",
+              line: 88,
+              test: "keeps a quoted field that ends in a newline",
+            },
+          ],
+        },
+        ai_review: { state: "pending", result: undefined, summary: undefined },
+      },
+      readiness: { state: "not_ready", headline: "Not ready: tests fail on head (2 failures)" },
+      history: [
+        {
+          attempt: 1,
+          outcome: "gate_failed",
+          summary: "tests failed: 2 failures in the CSV reader",
+          failedGates: ["tests"],
+          feedbackSent: true,
+        },
+        { attempt: 2, outcome: "running", summary: "working on the failures" },
+      ],
+      transcript: "transcriptCsv",
+    });
+    d.done("implement", 1, 11, 0.61);
+    d.emit("stage.retry_scheduled", 14, COORDINATOR, {
+      runId: d.run.id,
+      stage: { id: "implement", attempt: 2 },
+      cause: "gate_failed",
+      gate: "tests",
+      retriesUsed: 1,
+      retriesMax: 2,
+    });
+    d.start("implement", 2, 15);
+    d.run.stages = rail("implement", "running", { skipPlan: true, attempts: { implement: 2 } });
+    d.run.currentStage = "implement";
+    d.run.detail = "Sent back to the agent with the failing tests (attempt 2 of 3)";
+    spend(d, 0.93, 16);
+    out.push(finish(d));
+  }
+
+  // 5. Waiting for review: every gate passed, the draft pull request is open
+  {
+    const d = draft(log, now, {
+      n: "a05",
+      title: "Trim whitespace from invite emails",
+      body: "Invites to ' ana@example.com' fail. Trim the address before validating it.",
+      issue: 1044,
+      cls: "bugfix",
+      risk: "low",
+      age: 52,
+      triage: "triageInvite",
+    });
+    const id = d.run.id;
+    triaged(d);
+    d.start("implement", 1, 2);
+    const bound = change(d, {
+      attempt: 1,
+      min: 12,
+      pr: 1071,
+      rows: {
+        ai_review: {
+          summary: "1 finding",
+          findings: [
+            {
+              severity: "low",
+              message: "The trimmed address isn't lower-cased; other callers do both.",
+              path: "src/invites/send.ts",
+              line: 27,
+            },
+          ],
+        },
+      },
+      readiness: {
+        state: "ready",
+        headline: "Ready for review: 7 of 7 required checks passed, 1 advisory warning",
+      },
+      history: [{ attempt: 1, outcome: "passed", summary: "every mandatory gate passed" }],
+      transcript: "transcriptInvite",
+      claim: "Invite addresses are trimmed before they are validated.",
+      files: [
+        { path: "src/invites/send.ts", added: 3, removed: 1, status: "modified" },
+        { path: "test/invites/send.test.ts", added: 18, removed: 0, status: "modified" },
+      ],
+    });
+    d.done("implement", 1, 12, 0.88);
+    d.emit(
+      "effect.succeeded",
+      16,
+      { kind: "system", component: "outbox" },
+      {
+        runId: id,
+        idempotencyKey: `${id}:open_pr:1:github.open_pull_request`,
+        effect: "github.open_pull_request",
+        // No approval precedes the draft pull request, and an "effector" actor must name one
+        kind: "outbox",
+        externalUrl: bound.url,
+      },
+    );
+    const a = approval(d, "review", 1, "code_review", { name: "change", hash: bound.hash }, 16);
+    d.status("running", "awaiting_approval", 16, {
+      reason: "approval_requested",
+      detail: "Waiting for an approval",
+      waiting: { owner: OWNER, deadline: a.expiresAt },
+    });
+    d.run.status = "awaiting_approval";
+    d.run.reason = "approval_requested";
+    d.run.detail = "Every required check passed; the draft pull request waits for review";
+    d.run.waiting = waiting(OWNER, d.t0 + 16 * MIN);
+    d.run.stages = rail("review", "waiting", { skipPlan: true });
+    d.run.currentStage = "review";
+    d.run.approvals = { required: 1, received: 0, eligible: [OWNER, SECOND] };
+    d.run.lastPusher = BOT;
+    spend(d, 0.97, 11);
+    (d.evidence[0] as EvidenceCard).quorum = d.run.approvals;
+    out.push(finish(d));
+  }
+
+  // 6. Waiting for an answer: the planning agent asked the requester's team a question
+  {
+    const d = draft(log, now, {
+      n: "a06",
+      title: "Archive projects instead of deleting them",
+      body: "Deleting a project is permanent. Make it an archive that can be undone.",
+      issue: 1057,
+      cls: "feature",
+      risk: "medium",
+      age: 17,
+      triage: "triageArchive",
+    });
+    triaged(d);
+    d.start("plan", 1, 2);
+    const q: QuestionView = {
+      questionId: "q_a06_1",
+      stage: { id: "plan", attempt: 1 },
+      question: "Should archived projects still count against the plan's project limit?",
+      options: ["Yes, they count", "No, only active projects count"],
+      askedAt: iso(d.t0 + 6 * MIN),
+      owner: OWNER,
+    };
+    d.question = q;
+    d.emit("run.input_requested", 6, agentActor(d.run.id), {
+      runId: d.run.id,
+      stage: q.stage,
+      questionId: q.questionId,
+      question: q.question,
+      options: q.options,
+    });
+    d.status("running", "awaiting_input", 6, {
+      reason: "input_requested",
+      detail: "The agent asked a question",
+      waiting: { owner: OWNER, deadline: iso(d.t0 + (6 + 3 * 24 * 60) * MIN) },
+    });
+    d.run.status = "awaiting_input";
+    d.run.reason = "input_requested";
+    d.run.detail = "The agent asked a question and waits for the answer";
+    d.run.waiting = waiting(OWNER, d.t0 + 6 * MIN, 3);
+    d.run.stages = rail("plan", "waiting");
+    d.run.currentStage = "plan";
+    spend(d, 0.31, 5);
+    out.push(finish(d));
+  }
+
+  // 7. Blocked: the run reached its cost limit while implementing
+  {
+    const d = draft(log, now, {
+      n: "a07",
+      title: "Replace the date helper with Temporal",
+      body: "Swap formatDate() for Temporal everywhere and delete the helper.",
+      issue: 1033,
+      cls: "refactor",
+      risk: "low",
+      age: 71,
+      triage: "triageDates",
+    });
+    triaged(d);
+    d.start("implement", 1, 2);
+    d.done("implement", 1, 44, 5.93, "failed");
+    d.status("running", "blocked", 44, {
+      reason: "budget_exceeded",
+      detail: "The run reached its cost limit of $6.00 with the change unfinished",
+      waiting: { owner: OWNER, deadline: iso(d.t0 + (44 + 7 * 24 * 60) * MIN) },
+      blocked: {},
+    });
+    d.run.status = "blocked";
+    d.run.reason = "budget_exceeded";
+    d.run.detail = "The run reached its cost limit of $6.00 with the change unfinished";
+    d.run.blocked = { reason: "budget_exceeded" };
+    d.run.waiting = waiting(OWNER, d.t0 + 44 * MIN);
+    d.run.stages = rail("implement", "failed", { skipPlan: true });
+    d.run.currentStage = "implement";
+    d.estimate = estimateFor("low", "refactor", 3);
+    spend(d, 6.02, 42);
+    out.push(finish(d));
+  }
+
+  // 8. Merged, and 9. merged then reverted
+  for (const reverted of [false, true]) {
+    const d = draft(log, now, {
+      n: reverted ? "a09" : "a08",
+      title: reverted ? "Cache the pricing table for an hour" : "Fix the README's install flag",
+      body: reverted
+        ? "The pricing page reads the table on every request. Cache it."
+        : "The README still says --token-file. The flag is --credentials now.",
+      issue: reverted ? 1012 : 1029,
+      cls: reverted ? "bugfix" : "docs",
+      risk: "low",
+      age: reverted ? 26 * 60 : 5 * 60,
+      triage: reverted ? "triagePricing" : "triageReadme",
+    });
+    const id = d.run.id;
+    const pr = reverted ? 1066 : 1069;
+    triaged(d);
+    d.start("implement", 1, 2);
+    const bound = change(d, {
+      attempt: 1,
+      min: 9,
+      pr,
+      readiness: { state: "ready", headline: "Merged: 7 of 7 required checks passed" },
+      history: [{ attempt: 1, outcome: "passed", summary: "every mandatory gate passed" }],
+      claim: reverted
+        ? "The pricing table is read once an hour instead of on every request."
+        : "Every mention of --token-file now says --credentials.",
+      files: reverted
+        ? [{ path: "src/pricing/table.ts", added: 14, removed: 3, status: "modified" }]
+        : [{ path: "README.md", added: 4, removed: 4, status: "modified" }],
+    });
+    d.done("implement", 1, 9, 0.52);
+    const a = approval(d, "review", 1, "code_review", { name: "change", hash: bound.hash }, 13);
+    a.status = "satisfied";
+    a.quorum[0] = { ...a.quorum[0], approvals: 1 } as StoredApproval["quorum"][number];
+    a.decisions.push({
+      actor: OWNER,
+      decision: "approve",
+      channel: "web",
+      at: iso(d.t0 + 31 * MIN),
+    });
+    d.status("running", "awaiting_approval", 13, {
+      reason: "approval_requested",
+      detail: "Waiting for an approval",
+      waiting: { owner: OWNER, deadline: a.expiresAt },
+    });
+    d.emit("approval.decided", 31, userActor(OWNER), {
+      runId: id,
+      approvalId: a.approvalId,
+      decision: "approve",
+      bindsTo: a.bindsTo,
+      channel: "web",
+    });
+    d.emit("approval.satisfied", 31, COORDINATOR, {
+      runId: id,
+      approvalId: a.approvalId,
+      bindsTo: a.bindsTo,
+    });
+    d.status("awaiting_approval", "approved", 31);
+    const merger: Actor = {
+      kind: "effector",
+      name: "github.merge_pull_request",
+      approvalId: a.approvalId,
+    };
+    // Only an effector moves a run to "applying": it holds the approval it applies
+    d.status("approved", "applying", 31, {}, merger);
+    d.emit("effect.succeeded", 32, merger, {
+      runId: id,
+      idempotencyKey: `${id}:merge:1:github.merge_pull_request`,
+      effect: "github.merge_pull_request",
+      kind: "effector",
+      externalUrl: bound.url,
+    });
+    d.emit("change.resolved", 32, COORDINATOR, {
+      runId: id,
+      resolution: "merged",
+      headSha: bound.git?.commit,
+      artifactHash: bound.hash,
+      mergeSha: fakeGit(`${id}:merge`),
+      by: BOT,
+      url: bound.url,
+      observedVia: "webhook",
+    });
+    d.status("applying", "succeeded", 32, { reason: "change_merged" });
+    if (reverted)
+      d.emit("change.reverted", 9 * 60, userActor(SECOND), {
+        runId: id,
+        revertSha: fakeGit(`${id}:revert`),
+        by: SECOND,
+        url: `https://github.com/${REPO}/pull/1074`,
+        detectedBy: "observer",
+        reason: "stale_prices_after_update",
+      });
+    d.run.status = "succeeded";
+    d.run.reason = "change_merged";
+    d.run.detail = reverted
+      ? "Merged, then reverted nine hours later"
+      : "Merged by the factory bot";
+    d.run.stages = rail("merge", "done", { skipPlan: true });
+    d.run.approvals = { required: 1, received: 1, eligible: [OWNER, SECOND] };
+    d.run.lastPusher = BOT;
+    d.run.completedAt = iso(d.t0 + 32 * MIN);
+    spend(d, 0.61, 8);
+    const card = d.evidence[0] as EvidenceCard;
+    card.quorum = d.run.approvals;
+    card.approvals = [
+      {
+        by: OWNER,
+        decision: "approve",
+        at: iso(d.t0 + 31 * MIN),
+        hash: bound.hash,
+        stale: false,
+        channel: "web",
+      },
+    ];
+    out.push(finish(d));
+  }
+
+  return out;
+}
+
+/** The effective workflows of the demo factory, as GET workflows serves them. */
+export const DEMO_WORKFLOWS: WorkflowsResponse = [
+  {
+    name: WORKFLOW.name,
+    version: WORKFLOW.version,
+    digest: WORKFLOW_DIGEST,
+    description: "An issue becomes a reviewed, gated pull request, merged by the bot.",
+    source: { path: ".factory/workflows/dev.issue-to-pr.yaml", extends: "builtin:dev.issue-to-pr" },
+    stages: [
+      { id: "triage", kind: "agent", agent: "triage" },
+      { id: "plan", kind: "agent", agent: "plan", when: "run.risk != 'low'" },
+      { id: "plan_review", kind: "approval", approval: "plan_review", when: "run.risk != 'low'" },
+      {
+        id: "implement",
+        kind: "agent",
+        agent: "implement",
+        gates: [
+          "tests",
+          "lint",
+          "typecheck",
+          "fail_to_pass",
+          "diff_limits",
+          "protected_paths",
+          "secret_scan",
+          "ai_review",
+        ],
+      },
+      { id: "open_pr", kind: "effect", effector: "github.open_pull_request" },
+      { id: "review", kind: "approval", approval: "code_review" },
+      { id: "merge", kind: "effect", effector: "github.merge_pull_request" },
+    ],
+    intake: [
+      { source: "github.issue_labeled", filter: "label = factory" },
+      { source: "github.issue_assigned", filter: "assignee = the factory bot" },
+      { source: "web" },
+    ],
+  },
+  {
+    name: "verify.pull_request",
+    version: 1,
+    digest: `sha256:${"1a".repeat(32)}`,
+    description: "Run the gates on an existing pull request and report the evidence card.",
+    source: { path: "builtin:verify.pull_request" },
+    stages: [{ id: "verify", kind: "gate", gates: ["required_checks", "tests", "ai_review"] }],
+    intake: [{ source: "github.pull_request_labeled", filter: "label = factory:verify" }],
+  },
+];

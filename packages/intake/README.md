@@ -10,6 +10,26 @@ The local PR poller watches open pull requests on one GitHub host. It passes the
 - A PR disappearing from a complete listing triggers a detail read for a known verify-only run. A confirmed merge or closure appends a catalog `change.resolved` event with the final head and artifact hash. The sink's receipt key covers retries across the append-to-cursor-write window.
 - `rerun(runId, gates)` addresses an open PR through its shared verify run ID. An empty gate list reruns every gate. Accepted work runs in the background. A busy verifier returns a retryable refusal. `close()` cancels requests and waits for in-flight work before the caller closes the store.
 
+## Issues and schedules (Milestone 1b)
+
+`work` on `createPoller` (or `createWorkIntake` alone, with its own cursor file) adds intake that starts agent work through `Coordinator.submitWorkItem`, with every observation recorded through `Coordinator.recordIntake` (`intake.event_received`). It scans on each `poll()` beside the pull requests, on its own promise, so it never delays a PR verification; `close()` waits for it. Its progress lives in the same cursor file (`work`), and it shares the connection's rate-limit backoff.
+
+Sources (`WorkSourceConfig`: factory.yaml's `intake.sources`, or a workflow's own sources with `workflow` set). Other types are skipped; an unknown filter field, or a `when`/`{{ }}` template without an injected `cel` evaluator, is a configuration error and `createPoller` throws.
+
+| type | filter | matches |
+|---|---|---|
+| `github.issue_labeled` | `label` or `labels`, `repos` | an open issue with any listed label (case-insensitive) |
+| `github.issue_assigned` | `assignee` (default: `botLogin`), `repos` | an open issue assigned to it |
+| `github.issue` | both | either |
+| `schedule.cron` | `cron`, `title`, `body`, `repo`, `params` | each due time (five-field cron, UTC; `@daily` and friends) |
+
+- **Issues.** One walk of `GET /repos/{repo}/issues` per repository, sorted by update time: open issues the first time, then everything updated since the cursor, so a quiet repository costs one 304. Pull requests in the list are skipped. An observation is a new state of an issue (first seen, or its state, labels or assignees changed); each is recorded once.
+- **Admission.** The requester is whoever applied the matching label or made the assignment (the issue events API), not the issue's author. A bot requester is ignored unless `ignore_bots: false`. Otherwise their role (`GET /repos/{repo}/collaborators/{user}/permission`, `role_name`, falling back to `permission`) must reach the lowest of `requester_roles` (default `[write]`; roles rank read < triage < write < maintain < admin). With `on_rejected: notify_requester`, the injected `notifyRejected` is called after the rejection is recorded.
+- **Outcomes and reasons.** `matched` (`label_matched`, `assigned_to_bot`, `schedule_due`), `ignored` (`label_missing`, `not_assigned`, `not_labeled_or_assigned`, `no_source_matched`, `when_false`, `issue_closed`, `requester_is_bot`, `missed_due_time`), `rejected` (`requester_not_admitted`, `requester_unknown`), `duplicate` (`already_submitted`, `dedupe_key_exists`).
+- **Work items.** Title, body, requester, repository, labels, URL, `externalId` `owner/name#N`, a `deliveryId` per observation, and `dedupeKey` from `admission.dedupe_key` or `<host>/owner/name#N`. A second observation of a submitted issue is a `duplicate`; a closed issue starts nothing.
+- **Schedules.** A new schedule counts from when it is first seen. Each due time has its own `deliveryId` (`cron.<source>.<yyyymmddThhmmZ>`) and dedupe key, so a restart never fires one twice. After downtime only the latest missed due time fires; the skipped ones are recorded as one `missed_due_time`. Schedules need no GitHub requests and fire during a rate-limit wait.
+- **Crashes and failures.** Delivery ids are deterministic and the cursor marks a delivery pending before submitting it, so a resubmission after a crash is recognized as this intake's own (`matched`, not `duplicate`). A failed observation retries with exponential backoff, three attempts, like a verification; a rate limit or shutdown doesn't count as an attempt.
+
 Run the poller and CLI integration tests from the repository root.
 
 ```sh

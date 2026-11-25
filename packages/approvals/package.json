@@ -6,7 +6,11 @@
   "type": "module",
   "exports": "./src/index.ts",
   "dependencies": {
+    "@agentrail/cel": "workspace:*",
     "@agentrail/contracts": "workspace:*",
     "@agentrail/workflow": "workspace:*"
+  },
+  "devDependencies": {
+    "fast-check": "4.11.0"
   }
 }

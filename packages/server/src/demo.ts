@@ -29,11 +29,13 @@
  * task kinds, merges untouched and after edits, closed PRs, two reverts, flaky tests, and the
  * same failure fingerprints coming back.
  */
+
 import { createHash } from "node:crypto";
 import type { Actor, EventEnvelope, FactoryEvent, Principal } from "@agentrail/contracts";
 import { formatEventId } from "@agentrail/contracts";
 import { tick } from "@agentrail/core";
 import type { CatalogFact } from "./core-source.ts";
+import { demoAgent } from "./demo-agent.ts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -352,8 +354,9 @@ interface PrSpec {
 export interface DemoData {
   /** Events to seed, in log order, with their intended wall-clock times. */
   seed: CatalogFact[];
-  /** Events that finish the in-progress run, to append live a few seconds apart. */
+  /** Events to append live a few seconds apart. */
   live: Omit<CatalogFact, "at">[];
+  blobs: ReturnType<typeof demoAgent>["blobs"];
 }
 
 type Version = {
@@ -1159,8 +1162,11 @@ export function demoData(now: number, owner: Principal): DemoData {
     );
   }
 
+  const agent = demoAgent(now, owner, { coreCompatible: true });
+  seed.push(...agent.seed);
+  live.push(...agent.live);
   seed.sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
-  return { seed, live };
+  return { seed, live, blobs: agent.blobs };
 }
 
 /** Gives facts full envelopes (ids, HLCs) as one node would, for the in-memory source. */

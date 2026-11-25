@@ -1,0 +1,35 @@
+/** Harness factories over the exec drivers (packages/harness). */
+import {
+  claudeCodeProtocol,
+  codexProtocol,
+  createExecDriver,
+  type ExecDriverOptions,
+  type ExecProtocol,
+  sandboxProcessRunner,
+} from "@agentrail/harness";
+import type { HarnessFactory } from "./executor.ts";
+
+export type ExecHarnessOptions = Pick<
+  ExecDriverOptions,
+  "command" | "extraEnv" | "timing" | "clock"
+>;
+
+/** A factory that runs `protocol`'s CLI in the attempt's sandbox. */
+export function execHarness(
+  protocol: ExecProtocol,
+  options: ExecHarnessOptions = {},
+): HarnessFactory {
+  return async ({ sandbox, root }) => ({
+    ok: true,
+    value: createExecDriver({
+      protocol,
+      runner: sandboxProcessRunner(sandbox, { root }),
+      ...options,
+    }),
+  });
+}
+
+/** Claude Code and Codex through their exec drivers, by harness name. */
+export function defaultHarnesses(): Record<string, HarnessFactory> {
+  return { "claude-code": execHarness(claudeCodeProtocol()), codex: execHarness(codexProtocol()) };
+}

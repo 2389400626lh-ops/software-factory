@@ -35,6 +35,7 @@ import type {
   ApprovalChannel,
   ApprovalPolicySpec,
   ArtifactType,
+  AutonomyMode,
   Binding,
   CostEstimate,
   Decision,
@@ -334,6 +335,15 @@ export type ApprovalOpenInput = {
   policy: ApprovalPolicySpec;
   bindsTo: Binding[];
   parties: ApprovalParties;
+  /**
+   * The workflow's earned autonomy for this run (its `autonomy` block). Auto-approval needs mode
+   * `auto` and the work inside `scope`; without a scope nothing is auto-approved. Absent: never.
+   */
+  autonomy?: {
+    mode: AutonomyMode;
+    scope?: { tiers: RiskTier[]; classes?: string[] };
+    work?: { risk?: RiskTier; class?: string };
+  };
   /** What resolvers look up. Absent inputs make their resolver find nobody (then `fallback`). */
   resolverInputs: {
     /** The base revision's CODEOWNERS file, as text. */
@@ -499,7 +509,11 @@ export interface CostEstimator {
 /** A request to start work: from intake (an issue), the web app's New work item form, or cron. */
 export type WorkItemRequest = {
   source: {
-    /** `github.issue`, `web` or `cron`. */
+    /**
+     * The intake source type, a dotted name (`DottedName` in common.schema.json):
+     * `github.issue_labeled`, `github.issue_assigned`, `github.issue`, `schedule.cron`, or
+     * `factory.web` for the web app's New work item form.
+     */
     type: string;
     /** The source's own id, such as `owner/name#42`. */
     externalId?: string;

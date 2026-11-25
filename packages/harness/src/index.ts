@@ -40,6 +40,8 @@ export type {
 export { addCost, addUsage, harnessError, UNKNOWN_COST, ZERO_USAGE } from "./events.ts";
 export type { ExecDriverOptions } from "./exec-driver.ts";
 export { createExecDriver } from "./exec-driver.ts";
+export type { IsolatedLayout, IsolatedLayoutInput } from "./isolation.ts";
+export { isolatedLayout } from "./isolation.ts";
 export type { LineSplitter, ParsedLine } from "./jsonl.ts";
 export { createLineSplitter, DEFAULT_MAX_LINE_BYTES, parseJsonLine } from "./jsonl.ts";
 export { createLocalProcessRunner } from "./local-runner.ts";
@@ -69,6 +71,7 @@ export {
   claudeCodeProtocol,
   codexProtocol,
 } from "./protocols.ts";
+export type { SandboxRunnerOptions } from "./sandbox-runner.ts";
 export { sandboxProcessRunner } from "./sandbox-runner.ts";
 export type {
   LineOutcome,

@@ -1,13 +1,14 @@
 /**
- * Screens that need something API v0 doesn't serve yet (ledger, work items, workflows, review
- * queue, runners, connections) say so plainly instead of showing demo data as if it were real.
+ * Screens that need something this server doesn't serve (the ledger, work items and workflows on
+ * a verify-only server; the review queue, runners and connections everywhere for now) say so
+ * plainly instead of showing demo data as if it were real.
  */
 import { Link } from "@tanstack/react-router";
 import { EmptyState } from "@/components/ui/empty-state";
 import type { Capabilities } from "@/data/client";
 import { useFactory } from "@/data/react";
 
-type Need = keyof Pick<Capabilities, "catalog" | "ledger">;
+type Need = keyof Pick<Capabilities, "catalog" | "ledger" | "workItems" | "workflows">;
 
 export function NotAvailableYet({ title, text }: { title: string; text: string }) {
   return (
@@ -24,8 +25,11 @@ export function NotAvailableYet({ title, text }: { title: string; text: string }
 
 const WHY: Record<Need, string> = {
   ledger: "Insights read the run ledger, and this data source has none.",
-  catalog:
-    "API v0 serves runs, their gates and events only. This screen arrives with Milestone 1b.",
+  catalog: "The factory server has no read model for this screen yet.",
+  workItems:
+    "This factory server only verifies pull requests. Work items arrive when it runs agents.",
+  workflows:
+    "This factory server doesn't serve its workflows. Read them in the repository's .factory/ directory.",
 };
 
 export function gated(Screen: () => React.ReactNode, need: Need, title: string) {

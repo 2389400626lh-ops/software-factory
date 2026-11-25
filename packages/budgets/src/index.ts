@@ -1,2 +1,21 @@
-// @agentrail/budgets: filled in by its Wave 6 task (docs/phase-1/plan.md).
-export {};
+export type { PriceTable } from "@agentrail/harness";
+export type { BudgetPolicy, BudgetStatus, CostEstimator, EstimateInput } from "@agentrail/workflow";
+export {
+  assumptionForStageKind,
+  DEFAULT_STAGE_ASSUMPTIONS,
+  lookupPrice,
+  PRICE_RANGE_MULTIPLIERS,
+  type PriceEntry,
+  type PriceLookupResult,
+  priceTokens,
+  type StageAssumption,
+  UNKNOWN_STAGE_ASSUMPTION,
+} from "./assumptions.ts";
+export {
+  type CostEstimatorOptions,
+  costEstimator,
+  DEFAULT_MIN_HISTORY_RUNS,
+  type LedgerEntryWithStages,
+  type StageUsageRecord,
+} from "./estimate.ts";
+export { budgetPolicy, resolveLimitMs, resolveLimitUsd } from "./policy.ts";

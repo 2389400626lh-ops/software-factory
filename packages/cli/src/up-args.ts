@@ -11,6 +11,10 @@ export interface UpArgs {
   stateDir: string | undefined;
   webDir: string | undefined;
   demo: boolean;
+  /** Print one JSON line on stdout once the server listens (`--ready-json`). */
+  readyJson?: boolean;
+  /** Stop when this process exits (`--parent-pid`). */
+  parentPid?: number;
 }
 
 export type UpParsed = { ok: true; args: UpArgs } | { ok: false; message: string } | "help";
@@ -51,6 +55,17 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         if (inline !== undefined) return { ok: false, message: "--demo takes no value" };
         args.demo = true;
         break;
+      case "--ready-json":
+        if (inline !== undefined) return { ok: false, message: "--ready-json takes no value" };
+        args.readyJson = true;
+        break;
+      case "--parent-pid": {
+        const v = value();
+        if (v === undefined || !/^[1-9]\d{0,9}$/.test(v) || Number(v) > 2 ** 31 - 1)
+          return { ok: false, message: "--parent-pid needs a process id (a positive number)" };
+        args.parentPid = Number(v);
+        break;
+      }
       case "--port": {
         const v = value();
         if (v === undefined || !/^\d{1,5}$/.test(v) || Number(v) > 65535)
@@ -88,7 +103,7 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
 }
 
 export const UP_USAGE_LINE =
-  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--demo | --verify [--repo owner/name]... [--app slug | --github-token]]";
+  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | --verify [--repo owner/name]... [--app slug | --github-token]]";
 
 export const UP_USAGE = `up        Start the local factory: the coordinator's HTTP API and the web app on
           http://127.0.0.1:<port>, over the event store in the state directory.
@@ -103,4 +118,7 @@ up options:
   --github-token     Use GITHUB_TOKEN even when an App is stored. Requires checks:write.
   --demo             Serve demo verification runs from an in-memory store. Nothing is
                      written to the state directory.
+  --ready-json       Once listening, also print one JSON line on stdout for programs that
+                     start the factory: {"event":"ready","url":…,"port":…,"version":…}.
+  --parent-pid <pid> Shut down when process <pid> exits (for an app that supervises it).
 `;

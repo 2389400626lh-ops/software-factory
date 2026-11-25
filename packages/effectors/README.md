@@ -1,5 +1,31 @@
 # @agentrail/effectors
 
-Effectors: the only code that changes the forge, with the bot identity (Milestone 1b, P1-21).
+GitHub App writes for Milestone 1b. The coordinator registers the array returned
+by `createEffectors({ client, owner, botLogin, runBaseUrl })` by effector name.
+Supply a GitHub client backed by the App installation token provider, the
+installation's repository owner, the App's bot login (such as `factory[bot]`),
+and the Factory web app base URL. The same GitHub client serves REST and
+GraphQL.
 
-The task board is [docs/phase-1/plan.md](../../docs/phase-1/plan.md). The interfaces it implements or uses are in [packages/workflow/src/contract.ts](../workflow/src/contract.ts).
+| Effector | Parameters | Result |
+| --- | --- | --- |
+| `github.open_pull_request` | Optional `readinessHeadline`. Requires a git change. | Draft PR or existing PR for the change's branch |
+| `github.comment` | Required `body`, optional `number` defaulting to the GitHub issue or PR work item | Comment `id`, target `number`, and comment `url` |
+| `github.mark_ready` | Optional PR `number` | Ready PR |
+| `github.merge_pull_request` | Optional PR `number` and `method` (`squash` by default, `merge`, or `rebase`). Requires approval of the change. | PR with `status: "queued"` and `queueEntryId`, or `status: "merged"` and `mergeSha` |
+| `github.revert` | Optional source PR `number` | Draft revert PR for a merged PR |
+
+PR results include `number`, `url` and `headSha`. Successful results set
+`externalUrl` to the URL of the PR or comment. PR-number defaults use the
+change's branch, then the GitHub PR work item. A queue result means GitHub
+accepted the PR into the queue. The coordinator can observe the actual merge
+before starting post-merge checks.
+
+Each delivery reconciles with GitHub before writing. Comment and revert recovery
+checks the configured bot's marker. Keep the marker in the GitHub body for
+recovery. One factory instance serializes overlapping deliveries of a key.
+The outbox should keep one active writer per key across processes because GitHub
+does not offer an atomic marker lookup and create for comments and revert PRs.
+
+The shared [workflow contract](../workflow/src/contract.ts) defines the request,
+result, and approval binding.

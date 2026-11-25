@@ -34,6 +34,10 @@ export interface UpRuntime {
   defaultWebDir?: string | undefined;
   /** Who the local owner is (default: the OS user name). */
   owner?: Principal;
+  /** Whether a process is still running, for `--parent-pid` (default: `parentAlive`). */
+  isAlive?: (pid: number) => boolean;
+  /** How often `--parent-pid` checks its parent (default 1 s). */
+  parentPollMs?: number;
   /** Gap between the demo's live events (default 4 s). */
   demoLiveMs?: number;
   now?: () => number;
@@ -226,14 +230,63 @@ export async function startUp(
   }
 }
 
-/** Runs `factory up` until `rt.stop` resolves. Returns the exit code. */
+/**
+ * Whether process `pid` still runs. Signal 0 checks without sending anything; EPERM means it
+ * exists but belongs to someone else. When `pid` was our parent at the start, a changed
+ * `process.ppid` also counts as gone: the parent died and we were re-parented (to launchd), even
+ * if its pid has since been reused.
+ */
+export function parentAlive(pid: number, startedUnder: number | undefined = process.ppid): boolean {
+  if (startedUnder === pid && process.ppid !== pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: unknown } | null)?.code === "EPERM";
+  }
+}
+
+/**
+ * Resolves with a reason once process `pid` is gone, checking every `ms`. `cancel()` stops the
+ * checks (the promise then never resolves).
+ */
+export function watchParent(
+  pid: number,
+  isAlive: (pid: number) => boolean,
+  ms: number,
+): { gone: Promise<string>; cancel: () => void } {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const gone = new Promise<string>((resolve) => {
+    timer = setInterval(() => {
+      if (isAlive(pid)) return;
+      clearInterval(timer);
+      resolve(`parent process ${pid} exited`);
+    }, ms);
+  });
+  return { gone, cancel: () => clearInterval(timer) };
+}
+
+/** The line `--ready-json` prints: what a supervising program needs, and nothing else. */
+export function readyLine(s: { url: string; port: number }): string {
+  return `${JSON.stringify({ event: "ready", url: s.url, port: s.port, version: VERSION })}\n`;
+}
+
+/** Runs `factory up` until `rt.stop` resolves (or the `--parent-pid` exits). Returns the exit code. */
 export async function up(args: UpArgs, rt: UpRuntime): Promise<number> {
+  const startedUnder = process.ppid;
+  const isAlive = rt.isAlive ?? ((pid: number) => parentAlive(pid, startedUnder));
+  if (args.parentPid !== undefined && !isAlive(args.parentPid)) {
+    rt.err(`factory up: parent process ${args.parentPid} is not running\n`);
+    return 1;
+  }
   const result = await startUp(args, rt);
   if (!result.ok) {
     rt.err(`factory up: ${result.message}\n`);
     return 1;
   }
   const s = result.started;
+  // First, and one write, so a program reading stdout sees it whole before anything else.
+  if (args.readyJson) rt.out(readyLine(s));
   const lines = [
     `factory up: serving ${s.url}`,
     `  store:   ${s.storePath === ":memory:" ? "in memory (demo data; discarded on exit)" : s.storePath}`,
@@ -243,7 +296,12 @@ export async function up(args: UpArgs, rt: UpRuntime): Promise<number> {
     "Press Ctrl+C to stop.",
   ];
   rt.out(`${lines.join("\n")}\n`);
-  const signal = await rt.stop;
+  const parent =
+    args.parentPid === undefined
+      ? undefined
+      : watchParent(args.parentPid, isAlive, rt.parentPollMs ?? 1000);
+  const signal = await (parent ? Promise.race([rt.stop, parent.gone]) : rt.stop);
+  parent?.cancel();
   rt.out(`factory up: ${signal}, shutting down\n`);
   await s.close();
   rt.out("factory up: stopped\n");

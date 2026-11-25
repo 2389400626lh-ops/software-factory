@@ -94,7 +94,8 @@ export function reader(
   onError: (message: string) => void,
 ) {
   const base = new URL(connection.baseUrl.replace(/\/?$/, "/"));
-  async function get(path: string, etag?: string | null) {
+  /** One GET. `allow` lists error statuses returned to the caller instead of thrown. */
+  async function get(path: string, etag?: string | null, allow: readonly number[] = []) {
     if (throttle.until > now()) throw Error("GitHub rate limit in effect");
     const url = new URL(path, base);
     if (
@@ -146,7 +147,8 @@ export function reader(
       );
       throttle.failures++;
     } else if (response.ok || response.status === 304) throttle.failures = 0;
-    if (!response.ok && response.status !== 304) throw Error(`GitHub HTTP ${response.status}`);
+    if (!response.ok && response.status !== 304 && !(allow.includes(response.status) && !limited))
+      throw Error(`GitHub HTTP ${response.status}`);
     return response;
   }
   async function list(repo: string, previous: Record<string, Page>) {
@@ -208,5 +210,5 @@ export function reader(
       closedAt: string(pr.closed_at),
     };
   }
-  return { list, resolution };
+  return { list, resolution, get };
 }

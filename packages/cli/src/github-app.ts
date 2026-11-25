@@ -5,9 +5,9 @@ import {
   type CredentialStore,
   createAppFromManifest,
   enterpriseServer,
-  fileCredentialStore,
   type GitHubAppError,
   type GitHubHost,
+  platformCredentialStore,
   type Result,
   waitForInstallation,
 } from "@agentrail/github-app";
@@ -45,7 +45,7 @@ export const APP_USAGE =
   "factory github-app create [--org <org>] [--preset 1a|1b] [--webhook-url <url>] [--ghes <host>] [--name <name>] [--no-wait]\n  factory github-app list\n  factory github-app delete <slug>";
 export async function githubApp(argv: readonly string[], rt: Runtime): Promise<number> {
   const [cmd, ...args] = argv;
-  const store = rt.store ?? fileCredentialStore();
+  const store = rt.store ?? platformCredentialStore();
   const usage = () => {
     rt.err(APP_USAGE);
     return 2;

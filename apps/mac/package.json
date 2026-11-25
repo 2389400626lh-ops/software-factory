@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "bun scripts/dev.ts",
     "build": "bun scripts/build.ts",
+    "webkit-check": "bun scripts/webkit-check.ts",
     "spike:build": "bun spike/spike.ts build",
     "spike:measure": "bun spike/spike.ts measure"
   },
