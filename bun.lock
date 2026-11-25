@@ -57,8 +57,12 @@
       "name": "@agentrail/approvals",
       "version": "0.0.0",
       "dependencies": {
+        "@agentrail/cel": "workspace:*",
         "@agentrail/contracts": "workspace:*",
         "@agentrail/workflow": "workspace:*",
+      },
+      "devDependencies": {
+        "fast-check": "4.11.0",
       },
     },
     "packages/broker": {

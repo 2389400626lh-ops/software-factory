@@ -1,0 +1,498 @@
+import type {
+  ApprovalChannel,
+  ApprovalTimeout,
+  AutonomyMode,
+  Binding,
+  Decision,
+  ErrorInfo,
+  Exclusion,
+  Principal,
+  QuorumGroup,
+  RiskTier,
+} from "@agentrail/contracts";
+import type {
+  ApprovalDecisionInput,
+  ApprovalOpened,
+  ApprovalOpenInput,
+  ApprovalParties,
+  ApprovalPolicies,
+  ApprovalState,
+  ApprovalVerdict,
+  Result,
+} from "@agentrail/workflow";
+import { type CelPredicate, celPredicate } from "./cel.ts";
+import { durationMs } from "./duration.ts";
+import {
+  includesPrincipal,
+  principalKey,
+  samePrincipal,
+  showPrincipal,
+  uniquePrincipals,
+} from "./principal.ts";
+import { assignSeats, currentSequentialGroup, type QuorumGroupState } from "./quorum.ts";
+import { celBindings, expandRef, isResolveError, resolveApprovers } from "./resolve.ts";
+
+/** Every exclusion, the default when a policy names none. */
+export const ALL_EXCLUSIONS: readonly Exclusion[] = [
+  "requester",
+  "run_initiator",
+  "agent",
+  "last_pusher",
+];
+/** The decisions offered when a policy names none. */
+export const DEFAULT_DECISIONS: readonly Decision[] = ["approve", "request_changes", "reject"];
+/** The quorum group name used for a policy's top-level `approvers` and `count`. */
+export const DEFAULT_GROUP = "approvers";
+/** Reminders listed up front, at most. The engine re-arms past this with `nextReminder`. */
+export const MAX_REMINDERS = 100;
+
+/**
+ * What `open` knows that `ApprovalOpened` has no field for. `decide` uses these when the state
+ * carries them (the engine keeps the object `open` returned); without them it falls back to
+ * what `ApprovalOpened` records. `approval.requested` can't carry them (its payload is closed),
+ * so `reduceApproval` restores them from the policy when it is given one.
+ */
+export type ApprovalDetail = {
+  exclude?: Exclusion[];
+  decisions?: Decision[];
+  channels?: ApprovalChannel[];
+  order?: "any" | "sequential";
+  /** In `shadow` mode: what `auto` mode would have done (`approval.requested.wouldAutoApprove`). */
+  wouldAutoApprove?: boolean;
+  /** Resolution notes: unknown teams, skipped CODEOWNERS lines, CEL evaluation failures. */
+  notes?: string[];
+};
+
+export type DetailedApprovalOpened = ApprovalOpened & ApprovalDetail;
+
+/**
+ * Earned autonomy for the run, from its workflow's `autonomy` block. `ApprovalOpenInput` has no
+ * field for it yet, so the engine passes it alongside (see the README).
+ */
+export type AutonomyInput = {
+  mode: AutonomyMode;
+  /** The work that may be auto-approved. Without it nothing is. */
+  scope?: { tiers: RiskTier[]; classes?: string[] };
+  work?: { risk?: RiskTier; class?: string };
+};
+
+export type ApprovalOpenRequest = ApprovalOpenInput & { autonomy?: AutonomyInput };
+
+export type ApprovalPoliciesOptions = {
+  /** Evaluates approver `policy` and quorum `when` expressions. Defaults to `@agentrail/cel`. */
+  cel?: CelPredicate;
+};
+
+const EXCLUSION_ROLE: Record<Exclusion, keyof ApprovalParties> = {
+  requester: "requester",
+  run_initiator: "initiator",
+  agent: "agent",
+  last_pusher: "lastPusher",
+};
+
+function fail(code: string, message: string): { ok: false; error: ErrorInfo } {
+  return { ok: false, error: { code, message } };
+}
+
+/** The parties a policy excludes, each with the exclusions that name them. */
+export function excludedParties(
+  rules: readonly Exclusion[],
+  parties: ApprovalParties,
+): Map<string, { principal: Principal; why: Exclusion[] }> {
+  const out = new Map<string, { principal: Principal; why: Exclusion[] }>();
+  for (const rule of rules) {
+    const principal = parties[EXCLUSION_ROLE[rule]];
+    if (!principal) continue;
+    const key = principalKey(principal);
+    const entry = out.get(key) ?? { principal, why: [] };
+    if (!entry.why.includes(rule)) entry.why.push(rule);
+    out.set(key, entry);
+  }
+  return out;
+}
+
+/** Expiry and the reminder, escalation and expiry timers for a policy's timeout ladder. */
+export function approvalTimers(
+  timeout: ApprovalTimeout | undefined,
+  now: number,
+): Result<Pick<ApprovalOpened, "expiresAt" | "timers">> {
+  const timers: ApprovalOpened["timers"] = [];
+  if (!timeout) return { ok: true, value: { timers } };
+  const parse = (field: keyof ApprovalTimeout) => {
+    const value = timeout[field];
+    if (value === undefined) return undefined;
+    return typeof value === "string" ? durationMs(value) : null;
+  };
+  const expire = parse("expire_after");
+  const remind = parse("remind_every");
+  const escalate = parse("escalate_after");
+  if (expire === null || remind === null || escalate === null) {
+    const field =
+      expire === null ? "expire_after" : remind === null ? "remind_every" : "escalate_after";
+    return fail("invalid_policy", `timeout.${field} is not a valid duration`);
+  }
+  const expiresAt = expire === undefined ? undefined : now + expire;
+  const before = (due: number) => expiresAt === undefined || due < expiresAt;
+  if (remind !== undefined) {
+    const limit = expiresAt === undefined ? 1 : MAX_REMINDERS;
+    for (let k = 1; k <= limit && before(now + k * remind); k++)
+      timers.push({ purpose: "approval_reminder", due: now + k * remind });
+  }
+  if (escalate !== undefined && before(now + escalate))
+    timers.push({ purpose: "approval_escalation", due: now + escalate });
+  if (expiresAt !== undefined) timers.push({ purpose: "approval_expiry", due: expiresAt });
+  timers.sort((a, b) => a.due - b.due);
+  return { ok: true, value: expiresAt === undefined ? { timers } : { expiresAt, timers } };
+}
+
+/**
+ * When the next reminder is due after one fired at `firedAt`, or undefined when the ladder has
+ * no reminders or the next one would fall at or after expiry.
+ */
+export function nextReminder(
+  timeout: ApprovalTimeout | undefined,
+  firedAt: number,
+  expiresAt?: number,
+): number | undefined {
+  const every = timeout?.remind_every ? durationMs(timeout.remind_every) : null;
+  if (every === null) return undefined;
+  const due = firedAt + every;
+  return expiresAt === undefined || due < expiresAt ? due : undefined;
+}
+
+/** Whether earned autonomy lets this approval skip a person. */
+export function autonomyAllows(autonomy: AutonomyInput | undefined): boolean {
+  const scope = autonomy?.scope;
+  const work = autonomy?.work;
+  if (!scope || !work?.risk || !scope.tiers.includes(work.risk)) return false;
+  if (scope.classes && (!work.class || !scope.classes.includes(work.class))) return false;
+  return true;
+}
+
+function describe(
+  label: string,
+  found: readonly Principal[],
+  excluded: Map<string, { why: Exclusion[] }>,
+): string {
+  if (!found.length) return `${label} found nobody`;
+  const names = found.map((p) => {
+    const why = excluded.get(principalKey(p))?.why;
+    return why ? `${showPrincipal(p)} (excluded as ${why.join(" and ")})` : showPrincipal(p);
+  });
+  return `${label} found ${names.join(", ")}`;
+}
+
+type GroupResult = { state: QuorumGroupState; notes: string[] } | { error: ErrorInfo };
+
+function openGroup(
+  group: QuorumGroup,
+  input: ApprovalOpenInput,
+  excluded: Map<string, { principal: Principal; why: Exclusion[] }>,
+  cel: CelPredicate,
+): GroupResult {
+  const resolved = resolveApprovers(group.approvers, input, cel);
+  if (isResolveError(resolved)) return { error: resolved };
+  const notes = [...resolved.notes];
+  const allowed = (list: readonly Principal[]) =>
+    uniquePrincipals(list).filter((p) => !excluded.has(principalKey(p)));
+  const trail = [describe(resolved.source, resolved.principals, excluded)];
+  let eligible = allowed(resolved.principals);
+  // A resolver that leaves nobody eligible falls back to `fallback`, then to the owner.
+  if (eligible.length === 0 && group.approvers.resolver) {
+    const { fallback } = group.approvers;
+    if (fallback) {
+      const expanded = expandRef(fallback, input.resolverInputs.teams);
+      if (isResolveError(expanded)) return { error: expanded };
+      notes.push(...expanded.notes);
+      trail.push(describe(`fallback ${fallback}`, expanded.principals, excluded));
+      eligible = allowed(expanded.principals);
+    }
+    if (eligible.length === 0) {
+      const owner = input.resolverInputs.owner;
+      trail.push(describe("the factory owner", [owner], excluded));
+      eligible = allowed(owner.kind === "user" ? [owner] : []);
+    }
+  }
+  if (eligible.length < group.count)
+    return {
+      error: {
+        code: "approval_unsatisfiable",
+        message:
+          `approval policy ${input.policyName} can't be satisfied: group ${group.name} needs ` +
+          `${group.count} approver${group.count === 1 ? "" : "s"} but ${eligible.length} ` +
+          `${eligible.length === 1 ? "is" : "are"} eligible: ${trail.join("; ")}`,
+      },
+    };
+  return { state: { group: group.name, required: group.count, eligible }, notes };
+}
+
+function open(input: ApprovalOpenRequest, cel: CelPredicate): Result<DetailedApprovalOpened> {
+  const { policy } = input;
+  if (policy.quorum && policy.approvers)
+    return fail("invalid_policy", "a policy has either `approvers` or `quorum`, not both");
+  const groups: QuorumGroup[] =
+    policy.quorum ??
+    (policy.approvers
+      ? [{ name: DEFAULT_GROUP, approvers: policy.approvers, count: policy.count ?? 1 }]
+      : []);
+  if (!groups.length) return fail("invalid_policy", "a policy needs `approvers` or `quorum`");
+  const names = groups.map((g) => g.name);
+  if (new Set(names).size !== names.length)
+    return fail("invalid_policy", "quorum group names must be unique");
+  for (const g of groups)
+    if (!Number.isInteger(g.count) || g.count < 1)
+      return fail("invalid_policy", `group ${g.name} needs a count of at least 1`);
+
+  const rules = policy.exclude ?? ALL_EXCLUSIONS;
+  const excluded = excludedParties(rules, input.parties);
+  const notes: string[] = [];
+  const quorum: QuorumGroupState[] = [];
+  const bindings = celBindings(input);
+  for (const group of groups) {
+    if (group.when) {
+      const applies = cel(group.when, bindings);
+      if (!applies.ok && applies.code === "compile_error")
+        return fail(
+          "invalid_policy",
+          `group ${group.name}: when ${group.when} does not compile: ${applies.message}`,
+        );
+      if (!applies.ok)
+        // Fail closed: a condition that can't be decided keeps the group required.
+        notes.push(`group ${group.name}: when could not be evaluated, so it is required`);
+      else if (!applies.value) continue;
+    }
+    const opened = openGroup(group, input, excluded, cel);
+    if ("error" in opened) return { ok: false, error: opened.error };
+    quorum.push(opened.state);
+    notes.push(...opened.notes.map((n) => `group ${group.name}: ${n}`));
+  }
+  if (!quorum.length)
+    return fail(
+      "no_required_group",
+      `approval policy ${input.policyName}: no quorum group applies to this change`,
+    );
+
+  const everyone = uniquePrincipals(quorum.flatMap((g) => g.eligible));
+  const seats = assignSeats(quorum, everyone);
+  if (seats.filled < seats.total)
+    return fail(
+      "approval_unsatisfiable",
+      `approval policy ${input.policyName} can't be satisfied: its groups need ${seats.total} ` +
+        `distinct approvers but at most ${seats.filled} can be seated (${quorum
+          .map((g) => `${g.group}: ${g.required} of ${g.eligible.map(showPrincipal).join(", ")}`)
+          .join("; ")}). One person counts toward one group only.`,
+    );
+
+  const timing = approvalTimers(policy.timeout, input.now);
+  if (!timing.ok) return timing;
+
+  const allowed = autonomyAllows(input.autonomy);
+  const opened: DetailedApprovalOpened = {
+    quorum,
+    excluded: [...excluded.values()].map((e) => e.principal),
+    ...timing.value,
+    exclude: [...rules],
+    decisions: [...(policy.decisions ?? DEFAULT_DECISIONS)],
+    order: policy.order ?? "any",
+  };
+  if (policy.channels) opened.channels = [...policy.channels];
+  if (input.autonomy?.mode === "auto" && allowed) opened.autoApprove = true;
+  if (input.autonomy?.mode === "shadow") opened.wouldAutoApprove = allowed;
+  if (notes.length) opened.notes = notes;
+  return { ok: true, value: opened };
+}
+
+/** Bindings are equal when they name the same artifacts with the same hashes, in any order. */
+export function sameBindings(a: readonly Binding[], b: readonly Binding[]): boolean {
+  if (a.length !== b.length) return false;
+  const key = (x: Binding) => `${x.name}\u0000${x.hash}`;
+  const left = a.map(key).sort();
+  const right = b.map(key).sort();
+  return left.every((k, i) => k === right[i]);
+}
+
+const APPROVING: readonly Decision[] = ["approve", "edit"];
+const CLOSING: Partial<Record<Decision, "changes_requested" | "rejected">> = {
+  request_changes: "changes_requested",
+  reject: "rejected",
+};
+
+function refuse(
+  code: Extract<ApprovalVerdict, { accepted: false }>["code"],
+  message: string,
+): ApprovalVerdict {
+  return { accepted: false, code, message };
+}
+
+/** The approvers counted so far (approve and edit), in decision order, excluding excluded. */
+function approvers(state: ApprovalState): Principal[] {
+  return uniquePrincipals(
+    state.decisions
+      .filter((d) => APPROVING.includes(d.decision))
+      .map((d) => d.actor)
+      .filter((a) => !includesPrincipal(state.opened.excluded, a)),
+  );
+}
+
+/** Whether every group has its count from distinct, eligible, non-excluded actors. */
+export function quorumMet(state: ApprovalState): boolean {
+  const seats = assignSeats(state.opened.quorum, approvers(state));
+  return seats.filled === seats.total;
+}
+
+function exclusionsOf(
+  actor: Principal,
+  state: ApprovalState,
+  parties: ApprovalParties,
+): Exclusion[] | undefined {
+  const detail = state.opened as DetailedApprovalOpened;
+  const why = detail.exclude
+    ? excludedParties(detail.exclude, parties).get(principalKey(actor))?.why
+    : undefined;
+  if (why) return why;
+  return includesPrincipal(state.opened.excluded, actor) ? [] : undefined;
+}
+
+function decide(
+  state: ApprovalState,
+  input: ApprovalDecisionInput,
+  parties: ApprovalParties,
+): ApprovalVerdict {
+  const detail = state.opened as DetailedApprovalOpened;
+  const { actor, decision } = input;
+  if (state.status !== "open") return refuse("not_open", `the approval is ${state.status}`);
+  if (state.opened.expiresAt !== undefined && input.at >= state.opened.expiresAt)
+    return refuse("not_open", "the approval has expired");
+  if (input.approvalId !== state.approvalId)
+    return refuse("stale_binding", `the decision is for approval ${input.approvalId}`);
+  if (!sameBindings(input.bindsTo, state.bindsTo))
+    return refuse(
+      "stale_binding",
+      "the decision was made on a different version of the artifacts than the approval is bound to",
+    );
+
+  const isRequester = samePrincipal(actor, parties.requester);
+  // Phase 0 rule: the requester may withdraw their own request (reject), or answer (respond),
+  // even when separation of duties keeps them from approving. Neither can satisfy anything.
+  const requesterMay = isRequester && (decision === "reject" || decision === "respond");
+  const exclusions = exclusionsOf(actor, state, parties);
+  if (exclusions && !requesterMay)
+    return refuse(
+      "excluded",
+      `${showPrincipal(actor)} may not decide this approval` +
+        (exclusions.length ? ` (excluded as ${exclusions.join(" and ")})` : ""),
+    );
+  if (actor.kind !== "user")
+    return refuse("not_eligible", `only a person can decide; ${showPrincipal(actor)} is not one`);
+  const groups = state.opened.quorum.filter((g) => includesPrincipal(g.eligible, actor));
+  if (!groups.length && !requesterMay)
+    return refuse("not_eligible", `${showPrincipal(actor)} is not an eligible approver`);
+  if (detail.decisions && !detail.decisions.includes(decision) && decision !== "respond")
+    return refuse("not_eligible", `the policy does not offer the decision ${decision}`);
+  if (detail.channels && !detail.channels.includes(input.channel))
+    return refuse("not_eligible", `the policy does not accept decisions through ${input.channel}`);
+  if (
+    decision !== "respond" &&
+    state.decisions.some((d) => d.decision !== "respond" && samePrincipal(d.actor, actor))
+  )
+    return refuse("already_decided", `${showPrincipal(actor)} has already decided`);
+  if (CLOSING[decision] && !input.comment?.trim())
+    return refuse("comment_required", `${decision} needs a comment saying why`);
+  if (decision === "edit" && !input.editedArtifact)
+    return refuse("not_eligible", "an edit must carry the edited artifact");
+
+  let group = groups[0]?.group;
+  if (APPROVING.includes(decision)) {
+    if (detail.order === "sequential") {
+      const current = currentSequentialGroup(state.opened.quorum, approvers(state));
+      if (current && !includesPrincipal(current.eligible, actor))
+        return refuse(
+          "not_eligible",
+          `group ${current.group} decides first; ${showPrincipal(actor)} is not in it`,
+        );
+      if (current) group = current.group;
+    } else {
+      const counted = [...approvers(state), actor];
+      group = assignSeats(state.opened.quorum, counted).groupOf[counted.length - 1] ?? group;
+    }
+  }
+
+  const record: ApprovalState["decisions"][number] = {
+    actor,
+    decision,
+    channel: input.channel,
+    at: input.at,
+  };
+  if (group !== undefined) record.group = group;
+  if (input.comment !== undefined) record.comment = input.comment;
+  const next: ApprovalState = { ...state, decisions: [...state.decisions, record] };
+  const closing = CLOSING[decision];
+  if (closing) return { accepted: true, state: { ...next, status: closing }, closed: closing };
+  if (APPROVING.includes(decision) && quorumMet(next))
+    return { accepted: true, state: { ...next, status: "satisfied" }, closed: "satisfied" };
+  return { accepted: true, state: next };
+}
+
+/** The state of an approval just opened. */
+export function openedState(
+  approvalId: string,
+  bindsTo: Binding[],
+  opened: ApprovalOpened,
+): ApprovalState {
+  return { approvalId, bindsTo, opened, decisions: [], status: "open" };
+}
+
+/**
+ * The approvers an escalation adds (the timeout's `escalate_to`), after separation of duties.
+ * The engine records them on `approval.escalated`; `escalate` adds them to the state.
+ */
+export function escalationApprovers(
+  input: ApprovalOpenInput,
+  options: ApprovalPoliciesOptions = {},
+): Result<Principal[]> {
+  const to = input.policy.timeout?.escalate_to;
+  if (!to) return { ok: true, value: [] };
+  const resolved = resolveApprovers(to, input, options.cel ?? defaultCel());
+  if (isResolveError(resolved)) return { ok: false, error: resolved };
+  let found = resolved.principals;
+  if (!found.length && to.fallback) {
+    const expanded = expandRef(to.fallback, input.resolverInputs.teams);
+    if (isResolveError(expanded)) return { ok: false, error: expanded };
+    found = expanded.principals;
+  }
+  const excluded = excludedParties(input.policy.exclude ?? ALL_EXCLUSIONS, input.parties);
+  return { ok: true, value: found.filter((p) => !excluded.has(principalKey(p))) };
+}
+
+/** Adds escalated approvers to every group, never an excluded party. */
+export function escalate(state: ApprovalState, to: readonly Principal[]): ApprovalState {
+  const added = to.filter((p) => p.kind === "user" && !includesPrincipal(state.opened.excluded, p));
+  if (!added.length) return state;
+  return {
+    ...state,
+    opened: {
+      ...state.opened,
+      quorum: state.opened.quorum.map((g) => ({
+        ...g,
+        eligible: uniquePrincipals([...g.eligible, ...added]),
+      })),
+    },
+  };
+}
+
+let sharedCel: CelPredicate | undefined;
+function defaultCel(): CelPredicate {
+  sharedCel ??= celPredicate();
+  return sharedCel;
+}
+
+/** The `ApprovalPolicies` implementation. Pure: no I/O and no clock. */
+export function approvalPolicies(options: ApprovalPoliciesOptions = {}): ApprovalPolicies & {
+  open(input: ApprovalOpenRequest): Result<DetailedApprovalOpened>;
+} {
+  const cel = options.cel ?? defaultCel();
+  return {
+    open: (input) => open(input, cel),
+    decide,
+  };
+}
