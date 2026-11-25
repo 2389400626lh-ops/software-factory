@@ -2,6 +2,18 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (P1, Wave 2 contracts)
+
+- **`gate.pass_started` gains an optional `plan`**: each gate's `kind`, `enforcement` and `tier`, in
+  the order the engine considers them. Readers can show a gate with no result yet without
+  guessing its kind. Additive.
+- **`stage.skipped` gains an optional `kind`** (the skipped stage's `StageKind`). Additive.
+- **`LlmJudgeGate.enforcement` excludes `hard_mandatory`.** A judge is advisory until calibrated
+  and can be promoted to `soft_mandatory` at most (architecture plan §5.5). The judge already
+  refused a hard-mandatory gate at run time; `validate` now rejects it. Breaking for a document
+  that declared a hard-mandatory judge, which never ran. New invalid fixture
+  `gate-llm-judge-hard-mandatory`.
+
 ## Unreleased (P1-04)
 
 - **Added `ledger-entry.schema.json`** (`LedgerEntry`, a new `validate` kind): one finished run or

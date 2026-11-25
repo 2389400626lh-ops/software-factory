@@ -1,0 +1,8 @@
+# INVALID: An LLM judge made hard_mandatory. A judge is advisory until calibrated and can be promoted to soft_mandatory at most.
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: ai_review }
+spec:
+  kind: llm_judge
+  rubric: rubrics/code.md
+  enforcement: hard_mandatory

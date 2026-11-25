@@ -96,7 +96,8 @@ async function evaluate(opts: JudgeEvaluatorOptions, ctx: GateContext): Promise<
     return { result: "error", summary: `llm_judge evaluator got a ${spec.kind} gate` };
   }
   // §5.5: a judge is advisory until calibrated and can be promoted to soft_mandatory at most.
-  if (spec.enforcement === "hard_mandatory") {
+  // The schema rejects hard_mandatory; this also stops a document that skipped validation.
+  if ((spec.enforcement as string) === "hard_mandatory") {
     return {
       result: "error",
       summary: "an llm_judge gate can't be hard_mandatory; use advisory or soft_mandatory",

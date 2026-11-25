@@ -154,7 +154,9 @@ describe("llm_judge evaluator", () => {
 
   it("refuses to run as hard_mandatory, without calling a model", async () => {
     const model = createFakeJudgeModel(() => PASS);
-    const out = await judge({ model }).evaluate(ctx({ spec: { enforcement: "hard_mandatory" } }));
+    // The schema rejects this; the judge still refuses a document that skipped validation.
+    const unvalidated = { enforcement: "hard_mandatory" } as unknown as { enforcement: "advisory" };
+    const out = await judge({ model }).evaluate(ctx({ spec: unvalidated }));
     expect(out.result).toBe("error");
     expect(model.requests).toHaveLength(0);
   });

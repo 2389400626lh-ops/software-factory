@@ -1,6 +1,6 @@
 # Phase 1: solo factory, release 0.1
 
-**Status:** Wave 1 running (started 2026-11-24).
+**Status:** Wave 1 merged (2026-11-25). Wave 2 running.
 
 The goal, scope and exit criteria are in [architecture-plan §9](../architecture-plan.md#phase-1-solo-factory-release-01-8-weeks). This file is the task board. The lead (Opus 5.5) owns it: writes the shared contracts, briefs every task, reviews and merges each branch through a pull request, and runs the end-to-end checks.
 
@@ -28,6 +28,7 @@ Task agents code against these and don't edit them. Ask in your report if you ne
 
 - [`packages/gates/src/contract.ts`](../../packages/gates/src/contract.ts): `Change`, `ChangeReader`, `EvidenceSink`, `VerifierWorkspace`/`VerifierProvider`, `ResolvedGate`, `GateContext`, `GateOutcome`, `GateTier` and `GateEvaluator`. Every gate implementation is a `GateEvaluator`.
 - [`packages/contracts/src/api.ts`](../../packages/contracts/src/api.ts): HTTP API v0 between `factory up` and the web app (routes, response types, Host/Origin rules, SSE resume).
+- [`packages/verify/src/contract.ts`](../../packages/verify/src/contract.ts) (Wave 2): `VerifyPullRequest`, the one verify-a-PR function every caller shares, and the identity rules for its ids.
 - [`packages/contracts/src/envelope.ts`](../../packages/contracts/src/envelope.ts) and the v1beta1 schemas, as in Phase 0. Gate results are the existing `gate.*` catalog events; the evidence card is `evidence-card.schema.json`.
 
 ## Roster
@@ -56,13 +57,28 @@ Models are chosen per task, as in Phase 0. Every task runs in its own worktree, 
 | P1-10 | Infra follow-ups | `packages/store`, `.github/workflows`, `scripts/ci`, `docs/ci.md` | Haiku 5.5 | SQLite adapter injected by the entry point (ADR-0007); CI jobs for the Docker/SSH sandbox suite and the gateway stack, inside `CI passed` |
 | P1-11 | GitHub App setup | `packages/github-app` | Sonnet 5.5 | Manifest flow (local callback, state check, code exchange, install link) and a credential store (0600 file backend, redaction); tested against a fake |
 
-### Wave 2: Milestone 1a assembled (after Wave 1 merges)
+### Wave 2: Milestone 1a assembled (Wave 1 merged 2026-11-25)
 
-| ID | Task | Deliverable |
-|---|---|---|
-| P1-12 | `factory gate run --pr N` and the GitHub Action | CLI command; `action.yml`; verify-only matching by label or bot author in `factory.yaml`; ledger records uploaded as workflow artifacts; `factory ledger import` |
-| P1-13 | Verify mode in `factory up` | PR polling (webhook optional), a gate pass per head SHA, check run, events in the store, ledger, live UI; `factory github-app create`; the `rerun_gate` action |
-| P1-14 | Web: Insights v0 and verify runs on real data | Insights from the ledger route (API v0 gains `GET /ledger`); polish against the real server |
+**Wave 2-0 (lead), the contracts these tasks share:**
+
+- `packages/verify/src/contract.ts`: `VerifyPullRequest(target, options) → VerifyResult`, the one function `factory gate run`, the GitHub Action and `factory up` all call, and the identity rules (`workItemIdFor`, `verifyRunIdFor` in `packages/verify/src/ids.ts`) so a laptop and an Action give the same ids and imported ledger entries merge.
+- `packages/gates/src/contract.ts`: `VerifierPass.forGate` (a per-gate workspace, replacing P1-02's private map), `VerifierWorkspace.writeFile`, and `ChangeAuthor.agent` (the author's harness, vendor and model, for the judge). All optional.
+- `events.schema.json`: `gate.pass_started.plan` (each gate's kind, enforcement and tier) and `stage.skipped.kind`. `gate.schema.json`: an `llm_judge` gate can't be `hard_mandatory`.
+- `api.ts`: `GET /api/v0/ledger` (`LedgerResponse = LedgerEntry[]`, optional `from`/`to`).
+
+**Decisions:**
+
+- **Verify-only configuration is an intake source**, not a new section: `type: github.pull_request`, `filter: { labels: [...], authors: [...] }` (a PR matches on any listed label *or* any author glob), `admission: { ignore_bots: false }` (bot PRs are the point), `workflow: verify.pull-request`, a workflow whose one stage is a `gate` stage. Gates come from the workflow (inline or `.factory/gates/`), resolved with the same `extends:` rules as `factory validate`.
+- **The verify-only run lifecycle:** `queued` → `verifying` → `awaiting_approval` when the pass is satisfied (the approval is a person merging on GitHub; channel `github_review`), `blocked` (`gate_failed` or `gate_error`) when it isn't, `awaiting_input` for an inconclusive mandatory gate. A new head SHA is a new artifact version and goes back to `verifying`. `change.resolved` ends the run: merged → `succeeded`, closed → `rejected`.
+
+| ID | Task | Lane | Model | Deliverable |
+|---|---|---|---|---|
+| P1-12 | The verify pipeline, `factory gate run --pr N` and the GitHub Action | `packages/verify` (not `contract.ts`), `packages/cli/src/gate*.ts` + `ledger*.ts` and their wiring, `action/`, `examples/` (a `verify.pull-request` workflow and a verify intake source) | Opus 5.5 | `createPullRequestVerifier(deps)` implementing `VerifyPullRequest` with every gate package; the run lifecycle above as catalog events; `factory gate run` (exit code from the outcome, `--ledger-out`); `factory ledger import`; `action.yml` uploading the ledger JSONL as an artifact; a runner image with Bun and Node for dogfooding |
+| P1-13 | Verify mode in `factory up` | `packages/intake` (new: PR poller), `packages/cli/src/up*.ts` + `github-app*.ts` and their wiring | GPT-6.2 Astra | A poller that finds matching PRs and new head SHAs (ETags, rate-limit aware, `change.resolved` on merge or close) and calls an injected `VerifyPullRequest`; `factory up --verify` wiring it to P1-12's pipeline and the store; the `rerun_gate` handler; `factory github-app create|list|delete` over P1-11; one App JWT implementation |
+| P1-14 | Insights and verify runs on real data | `packages/server`, `apps/web` | Sonnet 5.5 | `GET /api/v0/ledger` from the ledger projection; the Insights screen from `@agentrail/ledger` (P1-04's name mapping); pending gate rows from `gate.pass_started.plan`; demo data that matches the engine and the lifecycle above |
+| P1-15 | Contract adoption in the gate packages | `packages/gates`, `packages/verifier`, `packages/judge` | GPT-6.2 Sol | The engine emits `plan` and uses `forGate`; the verifier implements `forGate`/`writeFile` and drops its private map; the judge prefers `ChangeAuthor.agent`; the verifier's default image question settled |
+
+P1-12 and P1-13 meet at `VerifyPullRequest`: P1-13 codes against the type with a fake and the lead wires the real one if P1-12 lands second.
 
 ### Wave 3: Milestone 1a exit (lead)
 

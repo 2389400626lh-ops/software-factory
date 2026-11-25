@@ -23,6 +23,7 @@ import type {
   EvidenceCard,
   FactoryEvent,
   InboxItem,
+  LedgerEntry,
   Principal,
   RunSummary,
 } from "./generated/index.ts";
@@ -36,6 +37,8 @@ export const API_ROUTES = {
   runs: `${API_PREFIX}/runs`,
   run: `${API_PREFIX}/runs/:id`,
   inbox: `${API_PREFIX}/inbox`,
+  /** The run ledger, for Insights. */
+  ledger: `${API_PREFIX}/ledger`,
   /** SSE: every event, in log order. */
   events: `${API_PREFIX}/events`,
   /** SSE: one run's events. */
@@ -68,6 +71,13 @@ export type RunDetailResponse = {
 
 /** GET inbox: in v0 only gate asks (inconclusive results, blocked runs). */
 export type InboxResponse = InboxItem[];
+
+/**
+ * GET ledger: every ledger entry, sorted by id (the same order `@agentrail/ledger` exports).
+ * Optional `from` and `to` query parameters (RFC 3339) keep entries whose run finished in that
+ * window. Insights are computed from these entries with `@agentrail/ledger`'s pure functions.
+ */
+export type LedgerResponse = LedgerEntry[];
 
 /**
  * POST runs/:id/actions. v0 has one action. Accepted actions answer 202 (they run

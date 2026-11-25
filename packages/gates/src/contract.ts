@@ -33,6 +33,11 @@ export type ChangeAuthor = {
   /** Forge login, such as "octocat" or "copilot-swe-agent[bot]". */
   login: string;
   kind: "user" | "bot";
+  /**
+   * The agent that wrote the change, when known: from the run's own metadata for factory runs,
+   * or from a known bot login. The judge uses it to pick a model from another vendor.
+   */
+  agent?: { harness?: string; vendor?: string; model?: string };
 };
 
 /**
@@ -106,13 +111,29 @@ export interface VerifierWorkspace {
     signal?: AbortSignal,
   ): Promise<ExecResult>;
   readFile(rev: "base" | "head", path: string): Promise<Uint8Array | null>;
+  /**
+   * Optional. Writes a file into a checkout. `builtin.fail_to_pass` needs it to put the head's
+   * new tests onto the base checkout; without it that gate returns `error`.
+   */
+  writeFile?(rev: "base" | "head", path: string, data: Uint8Array): Promise<void>;
   dispose(): Promise<void>;
+}
+
+/** What a VerifierProvider returns for one pass. */
+export interface VerifierPass extends VerifierWorkspace {
+  /**
+   * Optional. A fresh, isolated workspace for one execution-tier gate. When present, the engine
+   * calls it for every execution-tier gate, hands the result to that gate as
+   * `GateContext.workspace`, and disposes it after the gate, so gates running in parallel can't
+   * see each other's changes to a checkout. When absent, gates share the pass's workspace.
+   */
+  forGate?(gate: ResolvedGate, signal: AbortSignal): Promise<VerifierWorkspace>;
 }
 
 export type VerifierProvider = (
   change: Change,
   options: { runner?: string; signal: AbortSignal },
-) => Promise<VerifierWorkspace>;
+) => Promise<VerifierPass>;
 
 /** A gate as the engine resolved it from the workflow (`.factory/gates/*.yaml` or inline). */
 export type ResolvedGate = {
@@ -129,7 +150,7 @@ export type GateContext = {
   change: Change;
   reader: ChangeReader;
   evidence: EvidenceSink;
-  /** Present for execution-tier evaluators only. */
+  /** Present for execution-tier evaluators only: the gate's own workspace when the provider has `forGate`, else the pass's. */
   workspace?: VerifierWorkspace;
   /** Aborted on timeout or cancellation. Evaluators must stop promptly. */
   signal: AbortSignal;
