@@ -3,7 +3,7 @@
  * network): the routes intake, the effectors, the review bridge, the repo resolver and the check
  * run publisher call, with GitHub's REST and GraphQL shapes (trimmed to what they read). Pull
  * request heads follow the bare repository's branches, as GitHub's do after a push, and a merge
- * moves `main` to the approved head.
+ * moves `main` to the approved head. As on GitHub, a draft is not merged until it is marked ready.
  *
  * It extends what `packages/intake/test/issue-forge.ts` (issues, events, permissions) and
  * `@agentrail/github/testing` (check runs) record, to the write routes those fakes don't have.
@@ -164,24 +164,19 @@ export async function agentForge(options: {
   const missing = () => json({ message: "Not Found" }, 404);
 
   function graphql(body: { query: string; variables: Record<string, unknown> }) {
+    // `github.mark_ready`: a draft becomes ready for review (GitHub merges no draft).
     if (/mutation EffectMarkReady/.test(body.query)) {
-      // GitHub's markPullRequestReadyForReview: a draft becomes ready; a ready PR stays ready.
       const input = body.variables.input as { pullRequestId?: string } | undefined;
       const pr = pulls.find((p) => `PR_${p.number}` === input?.pullRequestId);
-      if (!pr) return json({ errors: [{ message: "Could not resolve to a node" }] });
+      if (!pr) return json({ errors: [{ message: "Could not resolve to a PullRequest" }] });
       pr.draft = false;
-      return json({
-        data: {
-          markPullRequestReadyForReview: {
-            pullRequest: {
-              number: pr.number,
-              url: pullUrl(pr.number),
-              headRefOid: headOf(pr),
-              isDraft: false,
-            },
-          },
-        },
-      });
+      const pullRequest = {
+        number: pr.number,
+        url: pullUrl(pr.number),
+        headRefOid: headOf(pr),
+        isDraft: false,
+      };
+      return json({ data: { markPullRequestReadyForReview: { pullRequest } } });
     }
     if (!/query EffectPullRequest/.test(body.query))
       return json({ errors: [{ message: "unsupported GraphQL operation" }] });
@@ -304,9 +299,9 @@ export async function agentForge(options: {
       if (pull[2] === "/reviews" && method === "GET")
         return tagged(reviews.get(pr.number) ?? [], conditional);
       if (pull[2] === "/merge" && method === "PUT") {
-        const head = headOf(pr);
         // GitHub refuses to merge a draft (R2a FLOW-01, R2b EFF-01: the first e2e missed that).
         if (pr.draft) return json({ message: "Pull Request is still a draft" }, 405);
+        const head = headOf(pr);
         if (body?.sha !== head) return json({ message: "Head branch was modified" }, 409);
         git(bare, ["update-ref", `refs/heads/${pr.base}`, head]);
         pr.merged = true;

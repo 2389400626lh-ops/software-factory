@@ -3,7 +3,7 @@ import { SYSTEM } from "../../src/index.ts";
 import { requester, setup } from "../fixture.ts";
 
 // FX-01: record the normal start receipt, then lose the worker before it makes the external call.
-it.skip("does not deliver the pending draft-PR effect for the first time after a successful cancellation", async () => {
+it("does not deliver the pending draft-PR effect for the first time after a successful cancellation", async () => {
   const t = await setup();
   const id = await t.submit();
   for (let i = 0; i < 20 && (await t.view(id)).current.kind !== "effect"; i++) {

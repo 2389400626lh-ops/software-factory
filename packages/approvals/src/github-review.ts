@@ -19,7 +19,10 @@ export type GitHubReview = {
 
 export type GitHubReviewContext = {
   approvalId: string;
-  /** The approval's bindings, which must include the change whose head is `change.headSha`. */
+  /**
+   * The approval's bindings: exactly the change whose head is `change.headSha`. An approval that
+   * also binds anything else (a plan, a spec) can't be decided by a GitHub review.
+   */
   bindsTo: Binding[];
   change: Pick<GitChange, "headSha">;
   /** Maps a GitHub login (lowercased) to the factory principal. Default: `user:<login>`. */
@@ -39,7 +42,8 @@ export type GitHubReviewMapping =
         | "stale_commit"
         | "no_user"
         | "bot"
-        | "unknown_state";
+        | "unknown_state"
+        | "compound_binding";
       message: string;
     };
 
@@ -88,6 +92,15 @@ export function decisionFromGitHubReview(
       kind: "ignored",
       reason: "stale_commit",
       message: `the review was submitted on ${review.commit_id ?? "an unknown commit"}, not the approved head ${context.change.headSha}`,
+    };
+  // A forge review attests to one Git head and nothing else: it can't stand for a plan or a
+  // spec the approval also binds, which GitHub never showed the reviewer.
+  if (context.bindsTo.length !== 1)
+    return {
+      kind: "ignored",
+      reason: "compound_binding",
+      message:
+        "the approval binds more than the change; a GitHub review shows only the change, so decide it in the web app",
     };
   const login = review.user.login;
   const actor = context.identities?.[login.toLowerCase()] ?? { kind: "user", id: login };

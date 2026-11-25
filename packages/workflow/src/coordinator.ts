@@ -232,9 +232,14 @@ export function createCoordinator(options: CoordinatorOptions): Coordinator {
             ? fail(again.refusal.code, again.refusal.message)
             : fail("not_applicable", "The action was refused when it was first submitted.");
         }
-        if (action.kind === "rerun_gate" && action.gate !== undefined) {
+        if (action.kind === "rerun_gate") {
+          // The new pass bypasses the cache: for the gate named, or (none named) for every gate.
           const after = await engine.view(runId);
-          if (after?.lastPassId) options.scheduler?.rerun(after.lastPassId, [action.gate]);
+          if (after?.lastPassId)
+            options.scheduler?.rerun(
+              after.lastPassId,
+              action.gate === undefined ? [] : [action.gate],
+            );
         }
         options.scheduler?.kick();
         return { ok: true, value: undefined };

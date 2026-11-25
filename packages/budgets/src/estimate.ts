@@ -69,15 +69,41 @@ function safeMul(a: number, factor: number): number {
   return Number.isFinite(prod) ? prod : a;
 }
 
-/** Duration in minutes for a finished ledger entry: active agent time when present, else wall clock. */
-function entryMinutes(entry: LedgerEntry): number {
-  const ms =
-    entry.time.agentActiveMs !== undefined &&
-    Number.isFinite(entry.time.agentActiveMs) &&
-    entry.time.agentActiveMs >= 0
-      ? entry.time.agentActiveMs
-      : nonNegFinite(entry.time.wallClockMs);
+/**
+ * A finished run's active agent minutes, the unit the time budget counts (policy.ts), or
+ * undefined when its ledger entry has none: its wall clock includes the hours it waited for
+ * people, which no budget counts, so it says nothing about the minutes a run will use.
+ */
+function entryMinutes(entry: LedgerEntry): number | undefined {
+  const ms = entry.time.agentActiveMs;
+  if (ms === undefined || !Number.isFinite(ms) || ms < 0) return undefined;
   return ms / MS_PER_MINUTE;
+}
+
+/** The minutes range over the runs that measured active time, or the stages' assumptions. */
+function minutesRange(
+  runs: readonly LedgerEntry[],
+  baselines: readonly StageBaseline[],
+): { low: number; expected: number; high: number } {
+  const measured = runs.map(entryMinutes).filter((m): m is number => m !== undefined);
+  if (measured.length > 0) return percentileRange(measured, roundMinutes);
+  return assumedRange(
+    baselines.reduce((n, b) => safeAdd(n, b.minutes), 0),
+    roundMinutes,
+  );
+}
+
+/** A list-price style range around an expected value (0.5x to 2x). */
+function assumedRange(
+  expected: number,
+  round: (v: number) => number,
+): { low: number; expected: number; high: number } {
+  return orderedRange(
+    safeMul(expected, PRICE_RANGE_MULTIPLIERS.low),
+    expected,
+    safeMul(expected, PRICE_RANGE_MULTIPLIERS.high),
+    round,
+  );
 }
 
 function entryUsd(entry: LedgerEntry): number {
@@ -308,7 +334,7 @@ export function costEstimator(options: CostEstimatorOptions = {}): CostEstimator
         );
         if (classRuns.length >= minRuns) {
           const usd = percentileRange(classRuns.map(entryUsd), roundUsd);
-          const minutes = percentileRange(classRuns.map(entryMinutes), roundMinutes);
+          const minutes = minutesRange(classRuns, baselines);
           return {
             usd,
             minutes,
@@ -320,7 +346,7 @@ export function costEstimator(options: CostEstimatorOptions = {}): CostEstimator
 
       if (finishedForWorkflow.length >= minRuns) {
         const usd = percentileRange(finishedForWorkflow.map(entryUsd), roundUsd);
-        const minutes = percentileRange(finishedForWorkflow.map(entryMinutes), roundMinutes);
+        const minutes = minutesRange(finishedForWorkflow, baselines);
         return {
           usd,
           minutes,
@@ -347,12 +373,7 @@ export function costEstimator(options: CostEstimatorOptions = {}): CostEstimator
         safeMul(expectedUsd, PRICE_RANGE_MULTIPLIERS.high),
         roundUsd,
       );
-      const minutes = orderedRange(
-        safeMul(expectedMinutes, PRICE_RANGE_MULTIPLIERS.low),
-        expectedMinutes,
-        safeMul(expectedMinutes, PRICE_RANGE_MULTIPLIERS.high),
-        roundMinutes,
-      );
+      const minutes = assumedRange(expectedMinutes, roundMinutes);
 
       return {
         usd,

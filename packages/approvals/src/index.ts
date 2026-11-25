@@ -30,6 +30,7 @@ export {
   DEFAULT_DECISIONS,
   DEFAULT_GROUP,
   type DetailedApprovalOpened,
+  effectiveExclusions,
   escalate,
   escalationApprovers,
   excludedParties,
@@ -39,7 +40,14 @@ export {
   quorumMet,
   sameBindings,
 } from "./policies.ts";
-export { includesPrincipal, principalKey, samePrincipal } from "./principal.ts";
+export {
+  accountKey,
+  includesAccount,
+  includesPrincipal,
+  principalKey,
+  sameAccount,
+  samePrincipal,
+} from "./principal.ts";
 export { assignSeats } from "./quorum.ts";
 export { type ApprovalEvent, type ReduceOptions, reduceApproval } from "./reduce.ts";
 export { resolveApprovers } from "./resolve.ts";

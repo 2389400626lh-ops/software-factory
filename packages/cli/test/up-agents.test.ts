@@ -462,6 +462,7 @@ describe("factory up --agents: an issue to a merged pull request", () => {
       "implement#1",
       "open_pr#1",
       "review#1",
+      "mark_ready#1",
       "merge#1",
       "verify_live#1",
     ]);

@@ -29,6 +29,8 @@ const GIT_SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const SLUG = /^[\w.-]+\/[\w.-]+$/;
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_OUTPUT = 256 * 1024 * 1024;
+/** How long `stats` may take when its caller gives no signal. */
+const STATS_TIMEOUT_MS = 120_000;
 
 export type GitChangeSourceOptions = {
   /**
@@ -116,12 +118,17 @@ export function parseDiff(output: string): ChangeFile[] {
     byPath.set(path, file);
   }
   // Numstat records: "<added>\t<removed>\t<path>" or, for a rename, "<added>\t<removed>\t" then
-  // the old and new paths as their own fields. Binary files count "-".
+  // the old and new paths as their own fields. Binary files count "-". Only the first two tabs
+  // separate columns: with -z a path is written as it is, tabs included.
   while (i < fields.length) {
     const record = fields[i++] as string;
     if (record === "") continue;
-    const [added, removed, inline] = record.split("\t");
-    let path = inline ?? "";
+    const first = record.indexOf("\t");
+    const second = first < 0 ? -1 : record.indexOf("\t", first + 1);
+    if (second < 0) continue;
+    const added = record.slice(0, first);
+    const removed = record.slice(first + 1, second);
+    let path = record.slice(second + 1);
     if (path === "") {
       i++; // the old path
       path = fields[i++] ?? "";
@@ -363,9 +370,17 @@ export function gitChangeSource(options: GitChangeSourceOptions): ChangeSource {
     async stats(g, signal) {
       if (check(g)) return undefined;
       try {
-        const list = await files(g, signal);
+        // Authentication is looked up only under a signal, so a caller without one gets a
+        // bounded one: an unauthenticated fetch of a private repository can't read the change.
+        const list = await files(g, signal ?? AbortSignal.timeout(STATS_TIMEOUT_MS));
+        // A rename changes both paths: risk rules and CODEOWNERS see where the file came from too.
+        const paths = new Set<string>();
+        for (const f of list) {
+          if (f.previousPath !== undefined) paths.add(f.previousPath);
+          paths.add(f.path);
+        }
         return {
-          paths: list.map((f) => f.path),
+          paths: [...paths],
           linesChanged: list.reduce((n, f) => n + f.added + f.removed, 0),
           filesChanged: list.length,
         };

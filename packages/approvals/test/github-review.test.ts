@@ -1,8 +1,12 @@
+import type { Binding } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
-import { decisionFromGitHubReview, type GitHubReview } from "../src/index.ts";
-import { bindsTo, decideAll, NOW, parties, policies, state } from "./fixture.ts";
+import { decisionFromGitHubReview, type GitHubReview, openedState } from "../src/index.ts";
+import { bindsTo as both, decideAll, NOW, opened, parties, policies } from "./fixture.ts";
 
 const head = "a".repeat(40);
+/** A GitHub review stands for the change alone (BIND-01), so the approval binds only that. */
+const bindsTo: Binding[] = [both[0] as Binding];
+const state = () => openedState("apr_1", bindsTo, opened());
 const context = { approvalId: "apr_1", bindsTo, change: { headSha: head }, receivedAt: NOW };
 const review = (over: Partial<GitHubReview> = {}): GitHubReview => ({
   id: 1,
@@ -86,6 +90,11 @@ describe("decisionFromGitHubReview", () => {
       { kind: "user", id: "bob" },
       NOW,
     ]);
+  });
+
+  it("ignores a review when the approval also binds an artifact GitHub doesn't show", () => {
+    const mapped = decisionFromGitHubReview(review(), { ...context, bindsTo: both });
+    expect(mapped).toMatchObject({ kind: "ignored", reason: "compound_binding" });
   });
 
   it("still goes through separation of duties: the requester's GitHub approval is refused", () => {

@@ -13,7 +13,7 @@ describe("P1-R2b budgets", () => {
   /** The limits `factory init` writes (packages/cli/src/init-templates.ts). */
   const limits: Limits = { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 };
 
-  it.skip("BUD-01: time a run spent waiting for a person does not use up its time budget", () => {
+  it("BUD-01: time a run spent waiting for a person does not use up its time budget", () => {
     // Triage and plan worked for 6 minutes. The owner approved the plan 2 hours later. The engine
     // asks for the status with the run's creation time just before it starts `implement`
     // (packages/workflow/src/decide.ts, startAgent).

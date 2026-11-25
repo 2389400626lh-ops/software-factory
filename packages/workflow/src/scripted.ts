@@ -365,9 +365,10 @@ export function scriptedEffectors(script: Record<string, EffectScript[]> = {}): 
             error: { code: "forge_unavailable", message: "502 from the forge" },
             retryable: true,
           };
-        // A merge acts on the pull request the run opened; anything else opens a new one.
+        // A ready mark and a merge act on the pull request the run opened; anything else opens
+        // a new one.
         const number =
-          name === "github.merge_pull_request"
+          name === "github.merge_pull_request" || name === "github.mark_ready"
             ? (opened.get(req.runId) ?? 100 + applied.size)
             : 100 + applied.size;
         if (name === "github.open_pull_request") opened.set(req.runId, number);

@@ -3,7 +3,8 @@
 # A labelled issue (or the New work item form) becomes a run: triage, a plan the requester
 # approves for medium and high risk, an implementation in a sandbox, the Milestone 1a gates with
 # failures fed back to the agent at most twice, a draft pull request, a review approval bound to
-# the exact change, a merge by the bot (through the merge queue when the base has one), and
+# the exact change, the pull request marked ready, a merge by the bot (through the merge queue
+# when the base has one), and
 # post-merge CI watched for a short window. A failure there opens a revert pull request, which
 # goes through review like any other; the ledger then watches the change for 14 days.
 #
@@ -93,6 +94,12 @@ spec:
     - id: review
       kind: approval
       policy: "{{ risk.tier == 'high' ? 'review_high' : 'review' }}"
+    # The pull request opened as a draft, and GitHub doesn't merge a draft: once the review
+    # approved this exact change, it is marked ready for the merge.
+    - id: mark_ready
+      kind: effect
+      effector: github.mark_ready
+      input: change
     - id: merge
       kind: effect
       effector: github.merge_pull_request

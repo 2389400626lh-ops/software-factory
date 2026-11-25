@@ -36,16 +36,18 @@ import type {
   ProducedArtifact,
   Result,
 } from "./contract.ts";
-import { limitsOf, type OutcomeBody, pullNumberOf, resolveAgent } from "./decide.ts";
+import { limitsOf, type OutcomeBody, pullNumberOf, resolveAgent, runBudget } from "./decide.ts";
 import { type EffectJob, effectActor, isObserveJob, type ObserveJob, SYSTEM } from "./domain.ts";
 import { gitChangeOf, runStream, type WorkflowEngine } from "./engine.ts";
 import type { ForgeObserver } from "./observe.ts";
 import {
   type Current,
   currentChange,
+  type PassRecord,
   type RunView,
   revertKeyOf,
   stageKey,
+  TERMINAL,
   windowTimerOf,
 } from "./state.ts";
 
@@ -146,6 +148,9 @@ export function createScheduler(options: SchedulerOptions) {
     const after = await engine.view(job.runId);
     const started = after?.effects[job.idempotencyKey];
     if (!after || started?.status !== "started") return { skipped: true };
+    // A run that ended (a cancel accepted) makes no new write, even for an effect started before;
+    // only its revert runs after the end.
+    if (TERMINAL.has(after.status) && started.stage.id !== "revert") return { skipped: true };
     const approval = fx.approvalId === undefined ? undefined : after.approvals[fx.approvalId];
     const change = fx.artifactHash === undefined ? undefined : gitChangeOf(after, fx.artifactHash);
     const request: EffectRequest = {
@@ -420,12 +425,7 @@ export function createScheduler(options: SchedulerOptions) {
       }
     }
     const limits = v.limits ?? limitsOf(config);
-    const status = engine.deps.budget.status(
-      limits,
-      v.usage,
-      Date.parse(v.createdAt),
-      engine.clock(),
-    );
+    const status = runBudget(v, limits, engine.deps.budget, engine.clock());
     const remaining = engine.deps.budget.remaining(limits, status);
     const own = stage.limits ?? agent.meta.limits;
     const cap = (a: number | undefined, b: number | undefined) =>
@@ -607,9 +607,32 @@ export function createScheduler(options: SchedulerOptions) {
     controller: AbortController,
   ) {
     const stream = runStream(v.runId);
-    const built = await buildRequest(v, cur, controller.signal);
-    let outcome: AgentStageOutcome;
     let lost = false;
+    const renew = async () => {
+      if (lost) return false;
+      const renewed = await core.leases.renew(fence, ttl);
+      if (!renewed.ok) {
+        // Another worker owns the attempt now: stop at once, and nothing of this one counts.
+        lost = true;
+        controller.abort();
+      }
+      return renewed.ok;
+    };
+    // Preparing the request (the repository's base, the inputs) can take a while: the lease is
+    // renewed meanwhile, and checked once more before the executor starts any work.
+    const keepAlive = setInterval(() => void renew().catch(report), heartbeatMs);
+    let built: Result<AgentStageRequest>;
+    try {
+      built = await buildRequest(v, cur, controller.signal);
+    } catch (error) {
+      // Aborted because the lease was lost: nothing of this attempt is the run's.
+      if (lost) return;
+      throw error;
+    } finally {
+      clearInterval(keepAlive);
+    }
+    if (!(await renew())) return;
+    let outcome: AgentStageOutcome;
     if (!built.ok) {
       outcome = { kind: "failed", error: built.error, retryable: true, usage: { costUsd: 0 } };
     } else {
@@ -617,11 +640,7 @@ export function createScheduler(options: SchedulerOptions) {
         outcome = await options.executor.run(built.value, {
           signal: controller.signal,
           heartbeatMs,
-          async heartbeat() {
-            const renewed = await core.leases.renew(fence, ttl);
-            if (!renewed.ok) lost = true;
-            return renewed.ok;
-          },
+          heartbeat: renew,
         });
       } catch (error) {
         outcome = {
@@ -667,8 +686,49 @@ export function createScheduler(options: SchedulerOptions) {
 
   // ── Gate passes and approvals ──────────────────────────────────────────────────────────────
 
+  /**
+   * A pass whose `gate.pass_completed` is already in the log (the worker stopped between the
+   * runner's last record and its report): its settlement comes from that record, never from a
+   * second evaluation under the same pass id. A failed pass's detailed feedback went with the
+   * worker, so the agent is told which gates failed.
+   */
+  function settlePass(v: RunView, pass: PassRecord) {
+    const outcome = pass.outcome as NonNullable<PassRecord["outcome"]>;
+    const done = (async () => {
+      let feedback: string | undefined;
+      if (outcome === "failed") {
+        const failed = Object.entries(pass.results)
+          .filter(([, r]) => r.result === "fail" || r.result === "error")
+          .map(([gate]) => gate);
+        const change = gitChangeOf(v, pass.artifactHash);
+        const text = `${failed.length > 0 ? failed.join(", ") : "A gate"} failed on ${change?.git.headSha.slice(0, 12) ?? "the change"}. The verifier's detailed report wasn't kept across a restart of the factory: run the checks to see the failures.`;
+        feedback = await engine.options.blobs.put(text, "text/markdown");
+      }
+      await engine.handle({
+        key: `pass-finished:${pass.passId}`,
+        stream: runStream(v.runId),
+        actor: SYSTEM.verifier,
+        body: {
+          type: "gate_pass_finished",
+          passId: pass.passId,
+          outcome,
+          ...(feedback ? { feedback: { hash: feedback } } : {}),
+        },
+      });
+      rerun.delete(pass.passId);
+    })()
+      .catch(report)
+      .finally(() => {
+        passes.delete(pass.passId);
+        kick();
+      });
+    passes.set(pass.passId, { controller: new AbortController(), done, runId: v.runId });
+    return true;
+  }
+
   function startPass(v: RunView, passId: string) {
     const pass = v.passes[passId];
+    if (pass?.outcome !== undefined) return settlePass(v, pass);
     const config = engine.config(v.configDigest);
     const change = gitChangeOf(v, pass?.artifactHash);
     if (!pass || !config || !change) return false;
@@ -676,7 +736,9 @@ export function createScheduler(options: SchedulerOptions) {
     const gates =
       stage && (stage.kind === "agent" || stage.kind === "gate") ? (stage.gates ?? []) : [];
     const controller = new AbortController();
-    const extra = rerun.get(passId);
+    // A person's rerun bypasses the cache: the gates they named, or all of them. The pass's
+    // trigger is in the log, so a rerun the scheduler lost (a restart) runs every gate fresh.
+    const extra = rerun.get(passId) ?? (pass.trigger === "rerun_gate" ? [] : undefined);
     const done = (async () => {
       const result = await options.gates.run(
         {
