@@ -137,7 +137,7 @@ export interface SandboxProvider {
 }
 
 export class SandboxError extends Error {
-  readonly code: "invalid" | "unsupported" | "unavailable" | "closed" | "limit";
+  readonly code: "invalid" | "unsupported" | "unavailable" | "closed" | "limit" | "timeout";
 
   constructor(code: SandboxError["code"], message: string) {
     super(message);

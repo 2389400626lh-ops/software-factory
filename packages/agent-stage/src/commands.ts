@@ -54,7 +54,8 @@ export async function runCommand(
   const onAbort = () => {
     void proc.kill("SIGKILL").catch(() => {});
   };
-  options.signal?.addEventListener("abort", onAbort, { once: true });
+  if (options.signal?.aborted) onAbort();
+  else options.signal?.addEventListener("abort", onAbort, { once: true });
   try {
     const [stdout, stderr, exit] = await Promise.all([
       drain(proc.stdout),

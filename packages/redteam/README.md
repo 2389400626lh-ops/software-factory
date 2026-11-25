@@ -71,7 +71,7 @@ The suite builds two images on first use: the gateway from `go/factory-net/Docke
 
 The suite runs only with `REDTEAM_SUITE=1`: it is off in `bun run check` and in CI's general test jobs, because it builds images and starts real sandboxes (and parallel checkouts on one machine would contend for Docker). CI runs it once, in its own `redteam` job. With `REDTEAM_SUITE=1`, a missing Docker daemon fails it. A full run takes one to three minutes on a laptop once the images exist. `REDTEAM_CONCURRENCY` sets how many agent attempts run at once (default 2, the scheduler's own; 4 halves the time on a machine with cores to spare).
 
-Every container, volume, image and temporary directory is named `sf-p1-34-*`, each run of the suite under its own random suffix. The last test checks that nothing is left; after an interrupted run:
+Every container, volume, image and temporary directory uses the `sf-p1-34-*` prefix by default. Set `REDTEAM_RESOURCE_PREFIX` to use a separate task prefix. Each suite run adds a random suffix to its containers, volumes and temporary directory. A run that times out reports the current attempt and executor step, container status and recent factory logs with credentials removed. The last test checks that nothing is left; after an interrupted run:
 
 ```sh
 docker ps -aq --filter name=sf-p1-34 | xargs -r docker rm -f

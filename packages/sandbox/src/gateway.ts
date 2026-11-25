@@ -74,7 +74,7 @@ async function startConfigured(name: string, config: object) {
     const fail = () => reject(new SandboxError("unavailable", "Gateway did not become ready"));
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      fail();
+      reject(new SandboxError("timeout", "Gateway readiness timed out"));
     }, 60_000);
     let output = "";
     child.once("error", () => {
@@ -145,7 +145,7 @@ export async function removeGatewayVolume(name: string) {
       await docker(["volume", "rm", "--force", name]);
       return;
     } catch (error) {
-      if (attempt >= 60) throw error;
+      if ((error instanceof SandboxError && error.code === "timeout") || attempt >= 60) throw error;
       await delay(250);
     }
   }
