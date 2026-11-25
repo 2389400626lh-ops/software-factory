@@ -311,6 +311,7 @@
         "@agentrail/judge": "workspace:*",
         "@agentrail/sandbox": "workspace:*",
         "@agentrail/verifier": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
       },
       "devDependencies": {
         "@agentrail/ledger": "workspace:*",
