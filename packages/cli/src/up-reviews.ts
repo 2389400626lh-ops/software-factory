@@ -14,6 +14,12 @@
  * person, on the approval's exact head commit), and hands the decision to the coordinator, whose
  * decider checks eligibility, separation of duties and the bindings like any other decision.
  *
+ * - Only each reviewer's current position counts: their latest review that took one (approved,
+ *   changes requested or dismissed; a comment takes none). An approval the same person has since
+ *   replaced with a changes request, or that was dismissed, is never forwarded. Within one poll
+ *   changes requests go first, so a stale approval can't close the quorum over them.
+ * - Every page of the review list is read on every poll, each with its own ETag: an unchanged
+ *   first page doesn't hide a review on a later one.
  * - The act key is `github-review:<repo>#<pr>:<review id>`, so a review seen again (after a
  *   restart) lands once.
  * - The channel is not a field of `RunActionRequest`, so a browser can't claim it: it travels as
@@ -67,6 +73,10 @@ export function pullRequestOf(view: RunView): { number: number; url: string } | 
   return undefined;
 }
 
+/** The `rel="next"` page of a paged GitHub list, from its Link header. */
+const nextLink = (response: Response) =>
+  response.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
+
 function parseReviews(data: unknown): GitHubReview[] {
   if (!Array.isArray(data)) throw Error("Invalid review list");
   return data.filter(
@@ -78,32 +88,59 @@ function parseReviews(data: unknown): GitHubReview[] {
   );
 }
 
+const SUBSTANTIVE = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
+
+/**
+ * Each reviewer's current position on the pull request: their latest review that took one
+ * (`APPROVED`, `CHANGES_REQUESTED` or `DISMISSED`; a comment or a pending review takes none), as
+ * GitHub itself counts them. Changes requests come first, then by review id.
+ */
+export function currentPositions(reviews: readonly GitHubReview[]): GitHubReview[] {
+  const latest = new Map<string, GitHubReview>();
+  for (const review of [...reviews].sort((a, b) => a.id - b.id)) {
+    if (!SUBSTANTIVE.has(review.state.toUpperCase())) continue;
+    const who = review.user ? `user:${review.user.login.toLowerCase()}` : `review:${review.id}`;
+    latest.set(who, review);
+  }
+  const rank = (r: GitHubReview) => (r.state.toUpperCase() === "CHANGES_REQUESTED" ? 0 : 1);
+  return [...latest.values()].sort((a, b) => rank(a) - rank(b) || a.id - b.id);
+}
+
 export function createReviewBridge(options: ReviewBridgeOptions) {
   const now = options.now ?? Date.now;
   const act: ActWithChannel = (...a) =>
     (options.coordinator as unknown as { act: ActWithChannel }).act(...a);
   /** Reviews decided or ignored, by act key. */
   const done = new Set<string>();
-  /** ETag and reviews per first page, by PR. */
-  const cache = new Map<string, { etag: string | null; reviews: GitHubReview[] }>();
+  /** Each page of a review list as last read: its ETag, its reviews and the next page's link. */
+  const cache = new Map<
+    string,
+    { etag: string | null; reviews: GitHubReview[]; next: string | undefined }
+  >();
 
+  async function page(path: string) {
+    const cached = cache.get(path);
+    const response = await options.get(path, cached?.etag);
+    if (response.status === 304 && cached) return cached;
+    const entry = {
+      etag: response.headers.get("etag"),
+      reviews: parseReviews(await response.json()),
+      next: nextLink(response),
+    };
+    cache.set(path, entry);
+    return entry;
+  }
+
+  /** Every review on the pull request: each page validated on its own, through the last. */
   async function reviewsOf(slug: string, number: number): Promise<GitHubReview[]> {
-    const first = `repos/${slug}/pulls/${number}/reviews?per_page=100`;
-    const cached = cache.get(first);
-    const response = await options.get(first, cached?.etag);
-    let reviews: GitHubReview[];
-    if (response.status === 304 && cached) reviews = cached.reviews;
-    else {
-      reviews = parseReviews(await response.json());
-      let next = response.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
-      for (let pages = 1; next && pages < 30; pages++) {
-        const more = await options.get(next);
-        reviews.push(...parseReviews(await more.json()));
-        next = more.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
-      }
-      cache.set(first, { etag: response.headers.get("etag"), reviews });
+    const reviews: GitHubReview[] = [];
+    let next: string | undefined = `repos/${slug}/pulls/${number}/reviews?per_page=100`;
+    for (let pages = 0; next && pages < 30; pages++) {
+      const read = await page(next);
+      reviews.push(...read.reviews);
+      next = read.next;
     }
-    return [...reviews].sort((a, b) => a.id - b.id);
+    return reviews;
   }
 
   async function pollRun(runId: string): Promise<number> {
@@ -117,7 +154,12 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
     if (!change || !pull) return 0;
     const slug = change.git.repo;
     let decided = 0;
-    for (const review of await reviewsOf(slug, pull.number)) {
+    const reviews = await reviewsOf(slug, pull.number);
+    const current = currentPositions(reviews);
+    // A review its author has since replaced (or a comment) never decides anything.
+    for (const review of reviews)
+      if (!current.includes(review)) done.add(`github-review:${slug}#${pull.number}:${review.id}`);
+    for (const review of current) {
       const key = `github-review:${slug}#${pull.number}:${review.id}`;
       if (done.has(key)) continue;
       const mapped = decisionFromGitHubReview(review, {
@@ -204,8 +246,6 @@ const isObject = (v: unknown): v is Json =>
 const text = (v: unknown) => (typeof v === "string" && v !== "" ? v : undefined);
 const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const sha = (v: unknown) => (typeof v === "string" && SHA.test(v) ? v : undefined);
-const nextLink = (response: Response) =>
-  response.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
 const failure = (message: string): Result<never> => ({
   ok: false,
   error: { code: "forge_read_failed", message },

@@ -7,10 +7,13 @@
  * written, even by the store's own open (its migration and lock), and `factory up` can keep
  * running. The copy is deleted afterwards.
  *
- * A run stream with no stored projection at all was written by another writer: a verify-only run
+ * A run stream with no stored projection at all can be another writer's: a verify-only run
  * (`factory up --verify`, `factory gate run`) records catalog events through the server's
- * pass-through domain, which keeps no run projection. Such runs are listed as unprojected and
- * don't fail the check.
+ * pass-through domain, which keeps no run projection. The workflow engine's own fold tells the
+ * two apart: it builds a row only from a workflow run's events (`work_item.created` in the run's
+ * stream comes first), and folds a verify-only stream to nothing. A stream the fold makes a row
+ * for, with no stored row, lost its projection: a mismatch. Only the others are listed as
+ * unprojected, and don't fail the check.
  */
 import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -113,7 +116,11 @@ export async function replayOpenStore(store: EventStore, display: string): Promi
   for (const runId of verdict.differing) {
     const stream = `run:${runId}`;
     const stored = (await engine.core.projections(stream)).run;
-    if (stored === null || stored === undefined) {
+    const replayed = rows[stream];
+    if (
+      (stored === null || stored === undefined) &&
+      (replayed === null || replayed === undefined)
+    ) {
       unprojected.push(runId);
       continue;
     }

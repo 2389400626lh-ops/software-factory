@@ -12,7 +12,7 @@ async function waitingReview() {
 }
 
 // REV-01: both positions are visible in one response. Observe which decision the bridge forwards.
-it.skip("uses the reviewer's latest substantive position on the current head", async () => {
+it("uses the reviewer's latest substantive position on the current head", async () => {
   const { t, review } = await waitingReview();
   const decisions: string[] = [];
   const bridge = createReviewBridge({
@@ -35,7 +35,7 @@ it.skip("uses the reviewer's latest substantive position on the current head", a
 });
 
 // REV-02: a quiet first page has its own ETag; the last page can still gain a review.
-it.skip("rechecks the last review page after a 304 on the first page", async () => {
+it("rechecks the last review page after a 304 on the first page", async () => {
   const { t, review } = await waitingReview();
   let secondPoll = false;
   const next = "https://forge.example/page2";
