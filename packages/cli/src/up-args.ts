@@ -6,6 +6,7 @@ export interface UpArgs {
   verify?: boolean;
   /** Run agent work (issues, schedules, the New work item form) through the workflow engine. */
   agents?: boolean;
+  maxAgents?: number;
   /** Allow the local sandbox provider: agents run on this machine without isolation. */
   devUnsafeLocalSandbox?: boolean;
   /** Path to a JSON price table (USD per million tokens by model id or vendor/prefix*). */
@@ -45,6 +46,13 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         if (inline !== undefined) return { ok: false, message: "--agents takes no value" };
         args.agents = true;
         break;
+      case "--max-agents": {
+        const v = value();
+        if (!v || !/^[1-9]\d*$/.test(v) || !Number.isSafeInteger(Number(v)))
+          return { ok: false, message: "--max-agents needs a positive whole number" };
+        args.maxAgents = Number(v);
+        break;
+      }
       case "--dev-unsafe-local-sandbox":
         if (inline !== undefined)
           return { ok: false, message: "--dev-unsafe-local-sandbox takes no value" };
@@ -138,7 +146,7 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
 }
 
 export const UP_USAGE_LINE =
-  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--owner <login>] [--prices <file>] [--dev-unsafe-local-sandbox]] [--repo owner/name]... [--app slug | --github-token]]";
+  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--max-agents <n>] [--owner <login>] [--prices <file>] [--dev-unsafe-local-sandbox]] [--repo owner/name]... [--app slug | --github-token]]";
 
 export const UP_USAGE = `up        Start the local factory: the coordinator's HTTP API and the web app on
           http://127.0.0.1:<port>, over the event store in the state directory.
@@ -154,6 +162,7 @@ up options:
                      runs of the factory's workflows (dev.issue-to-pr). Starts the workflow engine,
                      the model proxy (keys from ANTHROPIC_API_KEY / OPENAI_API_KEY) and the git
                      proxy (factory-net). Combines with --verify.
+  --max-agents <n>   Maximum concurrent agent runs across pools (default 2).
   --prices <file>    JSON price table mapping model ids or vendor/prefix* to USD per million
                      tokens (enables max_cost_usd caps in the model proxy and list-price
                      estimates). Without a price for a model, runs keep the token cap.

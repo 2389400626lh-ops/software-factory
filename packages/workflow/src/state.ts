@@ -177,6 +177,7 @@ export type Current =
       kind: "agent";
       stage: StageInstance;
       phase: "ready" | "leased";
+      pool?: string;
       lease?: LeaseRecord;
       feedback?: Feedback;
       answer?: Answer;
@@ -364,7 +365,9 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       if (p.reason === "guide" && p.detail !== undefined) s.lastGuidance = p.detail;
       if (p.reason === "time_budget_renewed")
         s.timeAllowance = { from: s.usage.length, at: e.occurredAt };
-      if (p.to === "verifying" && p.stage) {
+      if (p.to === "queued" && p.reason === "waiting_for_agent_slot" && p.stage) {
+        s.current = { kind: "agent", stage: p.stage, phase: "ready" };
+      } else if (p.to === "verifying" && p.stage) {
         const key = stageKey(p.stage);
         const n = (s.passCount[key] ?? 0) + 1;
         s.passCount[key] = n;
@@ -461,6 +464,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           kind: "agent",
           stage: p.stage,
           phase: "ready",
+          ...(p.pool ? { pool: p.pool } : {}),
           ...(pending.feedback ? { feedback: pending.feedback } : {}),
           ...(pending.answer ? { answer: pending.answer } : {}),
           ...(resume === undefined ? {} : { resume }),

@@ -457,7 +457,14 @@ function status(m: M, to: RunStatus, extra: StatusExtra = {}) {
   const from = m.s.status;
   if (TERMINAL.has(from)) return;
   // A new gate pass (or live pass) starts in the status it is already in.
-  if (from === to && to !== "verifying" && to !== "verifying_live" && !WAITING.has(to)) return;
+  if (
+    from === to &&
+    to !== "queued" &&
+    to !== "verifying" &&
+    to !== "verifying_live" &&
+    !WAITING.has(to)
+  )
+    return;
   // A wait's deadline (or a merge queue's, or a rollback's) ends with the status it bounds.
   if (m.s.waitTimer !== undefined)
     emit(m, "timer.canceled", { timerId: m.s.waitTimer, reason: "wait_ended" });
@@ -715,18 +722,10 @@ function startAgent(m: M, stage: AgentStage, attempt: number): "started" | "bloc
     );
     return "blocked";
   }
-  const r = resolveAgent(m.s, m.config, m.deps, stage);
-  status(m, "running", { reason: "stage_started", stage: instance });
-  emit(m, "stage.started", {
-    runId: m.s.runId,
+  status(m, "queued", {
+    reason: "waiting_for_agent_slot",
+    detail: "Waiting for a free agent slot.",
     stage: instance,
-    kind: "agent",
-    ...(r.profile === undefined ? {} : { profile: r.profile }),
-    harness: r.harness,
-    ...(r.model === undefined ? {} : { model: r.model }),
-    pool: r.pool,
-    runner: r.runner,
-    ...(r.isolation === undefined ? {} : { isolation: r.isolation }),
   });
   return "started";
 }
@@ -2465,7 +2464,7 @@ function act(
             epoch: cur.lease.epoch,
             reason: "canceled",
           });
-        stageCompleted(m, cur.stage, "canceled");
+        if (s.status !== "queued") stageCompleted(m, cur.stage, "canceled");
       }
       status(m, "canceled", {
         reason: "canceled",
@@ -2643,12 +2642,22 @@ export function decideRun(
           if (!old || old.leaseId !== body.replaces) break;
           emit(m, "lease.expired", { leaseId: old.leaseId, runId: m.s.runId, epoch: old.epoch });
         }
-        const pool = resolveAgent(
-          m.s,
-          m.config,
-          m.deps,
-          stageDef(m, body.stage.id) as AgentStage,
-        ).pool;
+        const r = resolveAgent(m.s, m.config, m.deps, stageDef(m, body.stage.id) as AgentStage);
+        const pool = cur.pool ?? r.pool;
+        if (m.s.status === "queued") {
+          status(m, "running", { reason: "stage_started", stage: body.stage });
+          emit(m, "stage.started", {
+            runId: m.s.runId,
+            stage: body.stage,
+            kind: "agent",
+            ...(r.profile === undefined ? {} : { profile: r.profile }),
+            harness: r.harness,
+            ...(r.model === undefined ? {} : { model: r.model }),
+            pool,
+            runner: r.runner,
+            ...(r.isolation === undefined ? {} : { isolation: r.isolation }),
+          });
+        }
         emit(m, "lease.granted", {
           leaseId: body.leaseId,
           runId: m.s.runId,

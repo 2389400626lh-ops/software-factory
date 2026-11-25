@@ -65,6 +65,15 @@ describe("factory up --agents: arguments", () => {
       expect(parseUpArgs(bad), bad.join(" ")).toMatchObject({ ok: false });
   });
 
+  it("parses the global agent cap as a positive, safe integer", () => {
+    expect(parseUpArgs(["--agents", "--max-agents", "3"])).toMatchObject({
+      args: { maxAgents: 3 },
+    });
+    expect(parseUpArgs(["--max-agents=1"])).toMatchObject({ args: { maxAgents: 1 } });
+    for (const n of ["0", "-1", "1.5", "Infinity", "9007199254740992", ""])
+      expect(parseUpArgs(["--agents", `--max-agents=${n}`])).toMatchObject({ ok: false });
+  });
+
   it("names a worker id that is a valid node id", () => {
     expect(workerId()).toMatch(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/);
     expect(workerId()).not.toBe(workerId());

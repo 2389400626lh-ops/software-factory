@@ -530,7 +530,8 @@ describe("leases and crashes", () => {
     const statuses = ofType(await t.events(runA), "run.status_changed").map(
       (e) => `${e.payload.to}:${e.payload.reason ?? ""}`,
     );
-    expect(statuses.slice(0, 3)).toEqual([
+    expect(statuses.slice(0, 4)).toEqual([
+      "queued:waiting_for_agent_slot",
       "running:stage_started",
       "stalled:lease_expired",
       "running:lease_reclaimed",
