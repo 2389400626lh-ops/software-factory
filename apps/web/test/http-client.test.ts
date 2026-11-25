@@ -14,6 +14,7 @@ import {
 } from "../src/data/http-client.ts";
 import { selectClient } from "../src/data/select.ts";
 import type { Backoff } from "../src/data/sse.ts";
+import { decisionInput } from "../src/model/decisions.ts";
 import type { RunEvent } from "../src/model/events.ts";
 import {
   exampleDetail,
@@ -364,7 +365,7 @@ describe("agent runs: reads", () => {
   it("lists agent runs and reads one with its approvals, artifacts, question and estimate", async () => {
     const { c } = agentClient();
     const runs = await c.listRuns();
-    expect(runs.filter((r) => r.id.startsWith("r_a")).length).toBe(15);
+    expect(runs.filter((r) => r.id.startsWith("r_a")).length).toBe(17);
     const plan = await c.getRun("r_a02");
     expect(plan?.approvalViews?.at(-1)).toMatchObject({
       status: "open",
@@ -404,6 +405,7 @@ describe("agent runs: reads", () => {
     const run = await c.getRun("r_a05");
     expect(run?.approvalViews?.at(-1)?.viewer).toEqual({
       canDecide: false,
+      canWithdraw: true,
       refusal: "separation_of_duties",
     });
     const row = (await c.listInbox()).find((i) => i.runId === "r_a05");
@@ -441,6 +443,25 @@ describe("agent runs: decisions", () => {
     });
     expect(hit?.headers["idempotency-key"]).toBe("key-1");
     expect(agent.detail("r_a05", AVERY)?.run.status).toBe("approved");
+  });
+
+  it("sends requester withdrawal as a rejection bound to the open approval", async () => {
+    const { c, server } = agentClient();
+    const runId = "r_a17";
+    const a = await approvalOf(c, runId);
+    expect(a.viewer.canWithdraw).toBe(true);
+    const comment = "Rollout postponed until next week";
+    expect(await c.decide(decisionInput(runId, a, { decision: "reject", comment }))).toMatchObject({
+      ok: true,
+    });
+    expect(server.hits.at(-1)?.body).toEqual({
+      kind: "decide",
+      approvalId: a.approvalId,
+      bindsTo: a.bindsTo,
+      decision: "reject",
+      comment,
+    });
+    expect((await c.getRun(runId))?.state).toBe("rejected");
   });
 
   it("sends the comment and the plan's line comments when asking for changes", async () => {
@@ -705,7 +726,7 @@ describe("work items, the estimate and workflows", () => {
   it("lists work items with their runs", async () => {
     const { c } = agentClient();
     const rows = await c.listWorkItems();
-    expect(rows.length).toBe(15);
+    expect(rows.length).toBe(17);
     expect(rows[0]).toMatchObject({ workItem: { id: "w_a01" }, runIds: ["r_a01"] });
   });
 
@@ -718,7 +739,7 @@ describe("work items, the estimate and workflows", () => {
       class: "feature",
     });
     expect(server.hits.at(-1)).toMatchObject({ method: "POST", route: "estimate", body: request });
-    expect(agent.workItems().length).toBe(15);
+    expect(agent.workItems().length).toBe(17);
     const made = await c.createWorkItem(request);
     expect(made).toEqual({
       ok: true,

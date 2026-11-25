@@ -48,6 +48,7 @@ describe("DecisionControls", () => {
     availability: approvalAvailability(a, CAN),
     subject: "this exact version",
     bindsTo: a.bindsTo,
+    rules: a.rules,
     onDecide: () => {},
     ...over,
   });
@@ -88,6 +89,52 @@ describe("DecisionControls", () => {
     expect(out).toContain("Why are you rejecting it?");
     expect(out).toContain("at least 10 characters");
     expect(button(out, "Reject and end the run")).toContain("disabled");
+  });
+
+  it("opens a reason form before approving under a reason-required policy", () => {
+    const out = html(
+      createElement(
+        DecisionControls,
+        props(
+          {
+            ...approvalFor(),
+            rules: { reason: true, decisions: ["approve"] },
+          },
+          { initial: "approve" },
+        ),
+      ),
+    );
+    expect(out).toContain('data-form="approve"');
+    expect(out).toContain("at least 10 characters");
+    expect(button(out, "Submit approval")).toContain("disabled");
+    expect(out).not.toContain(">Reject");
+    expect(out).not.toContain(">Request changes");
+  });
+
+  it("explains when the policy accepts decisions through GitHub only", () => {
+    const out = html(
+      createElement(
+        DecisionControls,
+        props({
+          ...approvalFor(),
+          rules: { channels: ["github_review"] },
+        }),
+      ),
+    );
+    expect(out).toContain("GitHub review");
+    expect(out).not.toContain("<button");
+  });
+
+  it("offers the requester withdrawal with a written reason", () => {
+    const out = html(
+      createElement(
+        DecisionControls,
+        props(approvalFor(REQUESTER), { canWithdraw: true, initial: "withdraw" }),
+      ),
+    );
+    expect(button(out, "Withdraw request")).not.toContain("disabled");
+    expect(out).toContain("Why are you withdrawing");
+    expect(button(out, "Confirm withdrawal")).toContain("disabled");
   });
 
   it("counts the plan's line comments that will go with a request for changes", () => {

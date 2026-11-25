@@ -86,7 +86,16 @@ function ServerApprovals({ run, approvals }: { run: RunDetail; approvals: Approv
                 </span>
                 <span className="sf-muted">
                   {" "}
-                  · may approve: {g.eligible.join(", ") || "nobody"}
+                  · may approve:{" "}
+                  {a.quorum
+                    .find((q) => q.group === g.group)
+                    ?.eligible.map((p) => {
+                      const escalated = run.escalatedApprovers?.[a.approvalId]?.includes(
+                        p.id.toLowerCase(),
+                      );
+                      return `${p.displayName ?? p.id}${escalated ? " (escalated)" : ""}`;
+                    })
+                    .join(", ") || "nobody"}
                 </span>
               </div>
             ))}

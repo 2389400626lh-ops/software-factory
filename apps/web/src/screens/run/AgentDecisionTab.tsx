@@ -29,6 +29,7 @@ import {
   isPlanApproval,
   MIN_REASON,
   mayAnswer,
+  mayWithdraw,
   openApprovalOf,
 } from "@/model/decisions";
 import { blockedActions, noRetryReason, phaseOf } from "@/model/phase";
@@ -106,7 +107,9 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
         draft.decision === "approve"
           ? "Approved"
           : draft.decision === "reject"
-            ? "Rejected"
+            ? approval.viewer.canWithdraw
+              ? "Request withdrawn"
+              : "Rejected"
             : "Sent back to the agent",
       );
     else toast.error("Not recorded", { description: r.error });
@@ -181,7 +184,10 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
             </div>
           )}
           <DecisionControls
+            key={approval.approvalId}
             availability={approvalAvailability(approval, caps)}
+            rules={approval.rules}
+            canWithdraw={mayWithdraw(approval, caps)}
             subject="this exact version"
             bindsTo={approval.bindsTo}
             busy={busy}

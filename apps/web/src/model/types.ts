@@ -22,6 +22,7 @@ import type {
   GateFinding as ContractGateFinding,
   GateKind as ContractGateKind,
   GateResult as ContractGateResult,
+  InboxItem as ContractInboxItem,
   RiskTier as ContractRiskTier,
   StageKind as ContractStageKind,
   CostEstimate,
@@ -452,6 +453,8 @@ export type RunDetail = RunSummary & {
   artifactViews?: ArtifactView[];
   /** Every approval the run opened, oldest first, with what the viewer may do; the open one is last */
   approvalViews?: ApprovalView[];
+  /** Reviewer IDs added by escalation, keyed by approval ID. */
+  escalatedApprovers?: Record<string, string[]>;
   /** The estimate made before the run started */
   estimate?: CostEstimate;
   /** The readiness headline of the current evidence card */
@@ -523,6 +526,8 @@ export type InboxItem = {
   agentMinutes: number;
   /** Who must act; "Mine" filters on this */
   assigneeIds: string[];
+  /** The server identifies this approval as actionable for the current viewer. */
+  mine?: boolean;
   /** Current artifact hash, the one an approval would bind to */
   artifactHash?: string;
   quorum?: { have: number; need: number; group: string };
@@ -538,7 +543,13 @@ export type InboxItem = {
    * The approval a decision from this row lands on, with the exact bindings shown (agent runs).
    * `plan` is true when it binds a plan (`text/spec`), which is reviewed on its own screen.
    */
-  approval?: { approvalId: string; policy: string; bindsTo: Binding[]; plan: boolean };
+  approval?: {
+    approvalId: string;
+    policy: string;
+    bindsTo: Binding[];
+    plan: boolean;
+    friction?: Extract<ContractInboxItem, { kind: "approval" }>["approval"]["friction"];
+  };
   /** The server's buttons for the row; a `disabledReason` says why the viewer can't use one */
   actions?: InboxAction[];
   /** Ordering inside a section: older first */

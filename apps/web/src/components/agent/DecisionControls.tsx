@@ -1,51 +1,66 @@
-/**
- * Approve, request changes or reject one approval. It says what the decision binds to (the exact
- * hashes on screen), asks for the comment a request for changes or a rejection needs, and when
- * the viewer can't decide it says why, in the server's words.
- */
-import type { Binding, PlanComment } from "@agentrail/contracts";
+import type { ApprovalView, Binding, PlanComment } from "@agentrail/contracts";
 import { useState } from "react";
 import {
   type Availability,
   type DecisionDraft,
   MIN_REASON,
   validateDecision,
+  webChannelRestriction,
+  webDecisions,
 } from "../../model/decisions.ts";
 import type { Decision } from "../../model/types.ts";
 import { Button } from "../ui/button.tsx";
 import { TextArea } from "../ui/text-area.tsx";
 import { ReasonInput } from "./ReasonInput.tsx";
 
+type Choice = Decision | "withdraw";
+
 export type DecisionControlsProps = {
   availability: Availability;
-  /** What is being decided, in a few words: "the plan (version 2)" */
+  rules?: ApprovalView["rules"];
+  canWithdraw?: boolean;
+  /** What is being decided, in a few words */
   subject: string;
   bindsTo: readonly Binding[];
-  /** Plan review: line comments that go with a request for changes */
   comments?: readonly PlanComment[];
-  /** The form that starts open (tests, and "Request changes" from elsewhere) */
-  initial?: Exclude<Decision, "approve"> | null;
+  initial?: Choice | null;
   busy?: boolean;
   onDecide: (draft: DecisionDraft) => void;
 };
 
 const shortHash = (h: string) => (h.includes(":") ? (h.split(":")[1] ?? h) : h).slice(0, 10);
 
-const FORM: Record<Exclude<Decision, "approve">, { label: string; hint: string; send: string }> = {
+const FORM: Record<Choice, { action: string; label: string; hint: string; send: string }> = {
+  approve: {
+    action: "Approve",
+    label: "Why are you approving it?",
+    hint: "Your reason is recorded with the approval.",
+    send: "Submit approval",
+  },
   request_changes: {
+    action: "Request changes",
     label: "What should change?",
     hint: "Goes to the agent, which works on a new version. This decision stays in the audit trail.",
     send: "Send back to the agent",
   },
   reject: {
+    action: "Reject",
     label: "Why are you rejecting it?",
     hint: "Ends the run. Nothing is merged.",
     send: "Reject and end the run",
+  },
+  withdraw: {
+    action: "Withdraw request",
+    label: "Why are you withdrawing the request?",
+    hint: "Ends the run and records your reason.",
+    send: "Confirm withdrawal",
   },
 };
 
 export function DecisionControls({
   availability,
+  rules,
+  canWithdraw,
   subject,
   bindsTo,
   comments = [],
@@ -53,17 +68,34 @@ export function DecisionControls({
   busy = false,
   onDecide,
 }: DecisionControlsProps) {
-  const [open, setOpen] = useState<Exclude<Decision, "approve"> | null>(initial);
+  const [open, setOpen] = useState<Choice | null>(initial);
   const [comment, setComment] = useState("");
-  const off = !availability.enabled || busy;
-  const draft = (decision: Decision): DecisionDraft => ({
-    decision,
+  const channel = webChannelRestriction(rules?.channels);
+  const choices: Choice[] = webDecisions(rules).map((id) =>
+    id === "reject" && canWithdraw ? "withdraw" : id,
+  );
+  const enabled = (choice: Choice) => choice === "withdraw" || availability.enabled;
+  const draft = (choice: Choice): DecisionDraft => ({
+    decision: choice === "withdraw" ? "reject" : choice,
     comment,
-    comments: decision === "request_changes" ? [...comments] : [],
+    comments: choice === "request_changes" ? [...comments] : [],
   });
-  const check = open ? validateDecision(draft(open)) : undefined;
+  const active = open && !channel && choices.includes(open) && enabled(open) ? open : null;
+  const check = active ? validateDecision(draft(active), rules) : undefined;
+  const show = (choice: Choice) => {
+    if (choice === "approve" && !rules?.reason) {
+      onDecide({ decision: "approve", comment: "", comments: [] });
+      return;
+    }
+    setComment("");
+    setOpen(open === choice ? null : choice);
+  };
+
   return (
-    <div className="sf-decide" data-can-decide={availability.enabled}>
+    <div
+      className="sf-decide"
+      data-can-decide={availability.enabled && !channel && choices.length > 0}
+    >
       <p className="sf-decide__binds">
         Your decision binds to {subject}:{" "}
         {bindsTo.map((b) => (
@@ -73,67 +105,65 @@ export function DecisionControls({
         ))}
         <span className="sf-muted"> If it changes before you decide, the decision is refused.</span>
       </p>
-      {!availability.enabled && (
+      {(channel || !availability.enabled || choices.length === 0) && (
         <p className="sf-decide__why sf-s" data-s="waiting" role="note">
-          You can't decide this: {availability.reason}
+          {channel ??
+            (choices.length === 0
+              ? "This approval offers no decisions in the web app."
+              : !availability.enabled && `You can't decide this: ${availability.reason}`)}
         </p>
       )}
-      <div className="sf-row-actions">
-        <Button
-          variant="primary"
-          disabled={off}
-          onClick={() => onDecide({ decision: "approve", comment: "", comments: [] })}
-        >
-          Approve
-        </Button>
-        <Button
-          variant="secondary"
-          disabled={off}
-          aria-expanded={open === "request_changes"}
-          onClick={() => setOpen(open === "request_changes" ? null : "request_changes")}
-        >
-          Request changes
-          {comments.length > 0
-            ? ` (${comments.length} line comment${comments.length === 1 ? "" : "s"})`
-            : ""}
-        </Button>
-        <Button
-          variant="ghost"
-          disabled={off}
-          aria-expanded={open === "reject"}
-          onClick={() => setOpen(open === "reject" ? null : "reject")}
-        >
-          Reject
-        </Button>
-      </div>
-      {open && availability.enabled && (
-        <div className="sf-decide__form" data-form={open}>
-          {open === "reject" ? (
-            // The contract's rule, shown before anything is sent (reason_required)
-            <ReasonInput
-              label={FORM.reject.label}
-              hint={FORM.reject.hint}
-              value={comment}
-              onChange={setComment}
-              min={MIN_REASON}
-            />
-          ) : (
+      {!channel && choices.length > 0 && (
+        <div className="sf-row-actions">
+          {choices.map((choice) => (
+            <Button
+              key={choice}
+              variant={
+                choice === "approve"
+                  ? "primary"
+                  : choice === "request_changes"
+                    ? "secondary"
+                    : "ghost"
+              }
+              disabled={busy || !enabled(choice)}
+              aria-expanded={choice === "approve" && !rules?.reason ? undefined : active === choice}
+              onClick={() => show(choice)}
+            >
+              {FORM[choice].action}
+              {choice === "request_changes" && comments.length > 0
+                ? ` (${comments.length} line comment${comments.length === 1 ? "" : "s"})`
+                : ""}
+            </Button>
+          ))}
+        </div>
+      )}
+      {active && (
+        <div className="sf-decide__form" data-form={active}>
+          {active === "request_changes" && !rules?.reason ? (
             <TextArea
-              label={FORM[open].label}
-              hint={check && !check.enabled ? check.reason : FORM[open].hint}
+              label={FORM[active].label}
+              hint={check && !check.enabled ? check.reason : FORM[active].hint}
               value={comment}
               onChange={(e) => setComment(e.target.value)}
               minRows={3}
               data-autofocus
             />
+          ) : (
+            <ReasonInput
+              label={FORM[active].label}
+              hint={FORM[active].hint}
+              value={comment}
+              onChange={setComment}
+              min={MIN_REASON}
+            />
           )}
           <div className="sf-row-actions">
             <Button
-              variant={open === "reject" ? "destructive" : "primary"}
+              variant={active === "reject" || active === "withdraw" ? "destructive" : "primary"}
               disabled={busy || !check?.enabled}
-              onClick={() => onDecide(draft(open))}
+              onClick={() => onDecide(draft(active))}
             >
-              {FORM[open].send}
+              {FORM[active].send}
             </Button>
             <Button variant="ghost" onClick={() => setOpen(null)}>
               Cancel

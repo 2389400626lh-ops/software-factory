@@ -55,6 +55,7 @@ export type AgentRun = {
 export const OWNER: Principal = { kind: "user", id: "u_avery", displayName: "Avery Lin" };
 export const REQUESTER: Principal = { kind: "user", id: "u_marco", displayName: "Marco Rossi" };
 export const SECOND: Principal = { kind: "user", id: "u_priya", displayName: "Priya Nair" };
+export const ESCALATED: Principal = { kind: "user", id: "u_jun", displayName: "Jun Kato" };
 export const BOT: Principal = { kind: "bot", id: "a_factory", displayName: "factory agent" };
 
 export const REPO = "acme/web";
@@ -119,6 +120,7 @@ const STAGES: { id: string; kind: StageRailItem["kind"] }[] = [
   { id: "verify", kind: "gate" },
   { id: "open_pr", kind: "effect" },
   { id: "review", kind: "approval" },
+  { id: "mark_ready", kind: "effect" },
   { id: "merge", kind: "effect" },
   { id: "verify_live", kind: "verify_live" },
 ];
@@ -443,6 +445,7 @@ function approval(
   policy: string,
   binds: { name: string; hash: string },
   min: number,
+  options: Pick<Partial<StoredApproval>, "rules" | "quorum"> = {},
 ): StoredApproval {
   const a: StoredApproval = {
     approvalId: `ap_${d.spec.n}_${stage}_${n}`,
@@ -454,6 +457,7 @@ function approval(
     excluded: [d.workItem.requester, BOT],
     decisions: [],
     expiresAt: iso(d.t0 + (min + 7 * 24 * 60) * MIN),
+    ...options,
   };
   d.approvals.push(a);
   d.emit("approval.requested", min, COORDINATOR, {
@@ -734,7 +738,109 @@ function liveRow(d: Draft, bound: BoundArtifact, row: Partial<GateRow>) {
   d.run.gates = card.gateSummary;
 }
 
-/** The demo runs (fifteen). `now` anchors every timestamp; the same `now` gives the same runs. */
+/** An invite change waiting on a review of its draft pull request. */
+function waitingForReview(d: Draft): AgentRun {
+  const id = d.run.id;
+  triaged(d);
+  d.start("implement", 1, 2);
+  const bound = change(d, {
+    attempt: 1,
+    min: 12,
+    pr: d.spec.issue + 27,
+    rows: {
+      ai_review: {
+        summary: "1 finding",
+        findings: [
+          {
+            severity: "low",
+            message: "The trimmed address isn't lower-cased; other callers do both.",
+            path: "src/invites/send.ts",
+            line: 27,
+          },
+        ],
+      },
+    },
+    readiness: {
+      state: "ready",
+      headline: "Ready for review: 7 of 7 required checks passed, 1 advisory warning",
+    },
+    history: [{ attempt: 1, outcome: "passed", summary: "every mandatory gate passed" }],
+    transcript: "transcriptInvite",
+    claim: "Invite addresses are trimmed before they are validated.",
+    files: [
+      { path: "src/invites/send.ts", added: 3, removed: 1, status: "modified" },
+      { path: "test/invites/send.test.ts", added: 18, removed: 0, status: "modified" },
+    ],
+  });
+  d.done("implement", 1, 12, 0.88);
+  d.emit(
+    "effect.succeeded",
+    16,
+    { kind: "system", component: "outbox" },
+    {
+      runId: id,
+      idempotencyKey: `${id}:open_pr:1:github.open_pull_request`,
+      effect: "github.open_pull_request",
+      // No approval precedes the draft pull request, and an "effector" actor must name one
+      kind: "outbox",
+      externalUrl: bound.url,
+    },
+  );
+  const high = d.spec.risk === "high";
+  const own = d.workItem.requester.id === OWNER.id;
+  const reviewer = own ? SECOND : OWNER;
+  const a = approval(
+    d,
+    "review",
+    1,
+    high ? "review_high" : "code_review",
+    { name: "change", hash: bound.hash },
+    16,
+    {
+      quorum: [
+        {
+          group: "owners",
+          required: high ? 2 : 1,
+          approvals: 0,
+          eligible: own ? [SECOND] : [OWNER, SECOND],
+        },
+      ],
+      ...(high
+        ? { rules: { reason: true, channels: ["web"], decisions: ["approve", "reject"] } }
+        : {}),
+    },
+  );
+  d.status("running", "awaiting_approval", 16, {
+    reason: "approval_requested",
+    detail: "Waiting for an approval",
+    waiting: { owner: reviewer, deadline: a.expiresAt },
+  });
+  if (own) {
+    d.emit("approval.escalated", 16 + 3 * 24 * 60, COORDINATOR, {
+      runId: id,
+      approvalId: a.approvalId,
+      to: [ESCALATED],
+    });
+    a.quorum[0]?.eligible.push(ESCALATED);
+  }
+  d.run.status = "awaiting_approval";
+  d.run.reason = "approval_requested";
+  d.run.detail = "Every required check passed; the draft pull request waits for review";
+  d.run.waiting = waiting(reviewer, d.t0 + 16 * MIN);
+  d.run.stages = rail("review", "waiting", { skipPlan: !high });
+  d.run.currentStage = "review";
+  d.run.approvals = {
+    required: high ? 2 : 1,
+    received: 0,
+    eligible: a.quorum.flatMap((g) => g.eligible),
+  };
+  d.run.lastPusher = BOT;
+  spend(d, 0.97, 11);
+  (d.evidence[0] as EvidenceCard).quorum = d.run.approvals;
+  return finish(d);
+}
+
+/** `now` anchors every timestamp in the demo. */
 export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
   const out: AgentRun[] = [];
 
@@ -974,81 +1080,20 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
   }
 
   // 5. Waiting for review: every gate passed, the draft pull request is open
-  {
-    const d = draft(log, now, {
-      n: "a05",
-      title: "Trim whitespace from invite emails",
-      body: "Invites to ' ana@example.com' fail. Trim the address before validating it.",
-      issue: 1044,
-      cls: "bugfix",
-      risk: "low",
-      age: 52,
-      triage: "triageInvite",
-    });
-    const id = d.run.id;
-    triaged(d);
-    d.start("implement", 1, 2);
-    const bound = change(d, {
-      attempt: 1,
-      min: 12,
-      pr: 1071,
-      rows: {
-        ai_review: {
-          summary: "1 finding",
-          findings: [
-            {
-              severity: "low",
-              message: "The trimmed address isn't lower-cased; other callers do both.",
-              path: "src/invites/send.ts",
-              line: 27,
-            },
-          ],
-        },
-      },
-      readiness: {
-        state: "ready",
-        headline: "Ready for review: 7 of 7 required checks passed, 1 advisory warning",
-      },
-      history: [{ attempt: 1, outcome: "passed", summary: "every mandatory gate passed" }],
-      transcript: "transcriptInvite",
-      claim: "Invite addresses are trimmed before they are validated.",
-      files: [
-        { path: "src/invites/send.ts", added: 3, removed: 1, status: "modified" },
-        { path: "test/invites/send.test.ts", added: 18, removed: 0, status: "modified" },
-      ],
-    });
-    d.done("implement", 1, 12, 0.88);
-    d.emit(
-      "effect.succeeded",
-      16,
-      { kind: "system", component: "outbox" },
-      {
-        runId: id,
-        idempotencyKey: `${id}:open_pr:1:github.open_pull_request`,
-        effect: "github.open_pull_request",
-        // No approval precedes the draft pull request, and an "effector" actor must name one
-        kind: "outbox",
-        externalUrl: bound.url,
-      },
-    );
-    const a = approval(d, "review", 1, "code_review", { name: "change", hash: bound.hash }, 16);
-    d.status("running", "awaiting_approval", 16, {
-      reason: "approval_requested",
-      detail: "Waiting for an approval",
-      waiting: { owner: OWNER, deadline: a.expiresAt },
-    });
-    d.run.status = "awaiting_approval";
-    d.run.reason = "approval_requested";
-    d.run.detail = "Every required check passed; the draft pull request waits for review";
-    d.run.waiting = waiting(OWNER, d.t0 + 16 * MIN);
-    d.run.stages = rail("review", "waiting", { skipPlan: true });
-    d.run.currentStage = "review";
-    d.run.approvals = { required: 1, received: 0, eligible: [OWNER, SECOND] };
-    d.run.lastPusher = BOT;
-    spend(d, 0.97, 11);
-    (d.evidence[0] as EvidenceCard).quorum = d.run.approvals;
-    out.push(finish(d));
-  }
+  out.push(
+    waitingForReview(
+      draft(log, now, {
+        n: "a05",
+        title: "Trim whitespace from invite emails",
+        body: "Invites to ' ana@example.com' fail. Trim the address before validating it.",
+        issue: 1044,
+        cls: "bugfix",
+        risk: "low",
+        age: 52,
+        triage: "triageInvite",
+      }),
+    ),
+  );
 
   // 6. Waiting for an answer: the planning agent asked the requester's team a question
   {
@@ -1602,6 +1647,34 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
     out.push(finish(d));
   }
 
+  out.push(
+    waitingForReview(
+      draft(log, now, {
+        n: "a16",
+        title: "Normalize invite addresses for the identity migration",
+        body: "Review invite email normalization before it is enabled for all tenants.",
+        issue: 1063,
+        cls: "bugfix",
+        risk: "high",
+        age: 85,
+        triage: "triageInvite",
+      }),
+    ),
+    waitingForReview(
+      draft(log, now, {
+        n: "a17",
+        title: "Trim invite addresses on the legacy path",
+        body: "Apply the same whitespace handling to legacy invitations.",
+        issue: 1053,
+        cls: "bugfix",
+        risk: "low",
+        age: 4 * 24 * 60,
+        triage: "triageInvite",
+        requester: OWNER,
+      }),
+    ),
+  );
+
   return out;
 }
 
@@ -1634,6 +1707,7 @@ export const DEMO_WORKFLOWS: WorkflowsResponse = [
       },
       { id: "open_pr", kind: "effect", effector: "github.open_pull_request" },
       { id: "review", kind: "approval", approval: "code_review" },
+      { id: "mark_ready", kind: "effect", effector: "github.mark_ready" },
       { id: "merge", kind: "effect", effector: "github.merge_pull_request" },
       { id: "verify_live", kind: "verify_live", gates: ["post_merge_ci"] },
     ],

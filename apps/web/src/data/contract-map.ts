@@ -1094,7 +1094,20 @@ export function toRunDetail(
   if (question) detail.question = question;
   if (res.workItem) detail.request = res.workItem;
   if (res.artifacts) detail.artifactViews = res.artifacts;
-  if (res.approvals) detail.approvalViews = res.approvals;
+  if (res.approvals) {
+    detail.approvalViews = res.approvals;
+    const escalated = new Map<string, Set<string>>();
+    for (const e of res.events) {
+      if (e.type !== "approval.escalated") continue;
+      const ids = escalated.get(e.payload.approvalId) ?? new Set<string>();
+      for (const p of e.payload.to) if (p.kind === "user") ids.add(p.id.toLowerCase());
+      escalated.set(e.payload.approvalId, ids);
+    }
+    if (escalated.size)
+      detail.escalatedApprovers = Object.fromEntries(
+        [...escalated].map(([id, ids]) => [id, [...ids]]),
+      );
+  }
   if (res.estimate) detail.estimate = res.estimate;
   if (card?.readiness) detail.readiness = card.readiness;
   if (res.transcripts) {
@@ -1199,6 +1212,7 @@ export function toInboxItem(item: ContractInboxItem): InboxItem {
     };
     if (a.ladder?.escalateAt) out.escalateAt = ms(a.ladder.escalateAt);
     if (a.ladder?.expireAt) out.expireAt = ms(a.ladder.expireAt);
+    if (item.mine) out.mine = true;
     out.approval = {
       approvalId: a.approvalId,
       policy: a.policy,
@@ -1206,6 +1220,7 @@ export function toInboxItem(item: ContractInboxItem): InboxItem {
       // approval's own bindings and refuses a decision made on anything else
       bindsTo: a.approving.map((b) => ({ name: b.name, hash: b.hash })),
       plan: a.approving.some((b) => b.type === PLAN_TYPE),
+      ...(a.friction ? { friction: a.friction } : {}),
     };
   } else if ("stale" in item) {
     const s = item.stale;
