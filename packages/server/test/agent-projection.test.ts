@@ -59,6 +59,63 @@ describe("agent runs", () => {
     expect(validate("InboxItem", inbox[0]).ok).toBe(true);
   });
 
+  it("shows a queued merge in the runs list until the forge resolves it", async () => {
+    const runId = DEMO_AGENT_RUN;
+    const fact = {
+      stream: `run:${runId}`,
+      at: NOW,
+      actor: {
+        kind: "effector" as const,
+        name: "github.merge_pull_request",
+        approvalId: "demo-change-review",
+      },
+      typeVersion: 1 as const,
+    };
+    const source = memorySource(recording());
+    source.append(
+      toEvents(
+        [
+          {
+            ...fact,
+            type: "run.status_changed",
+            payload: { runId, from: "approved", to: "applying", reason: "effect_started" },
+          },
+          {
+            ...fact,
+            type: "effect.succeeded",
+            payload: {
+              runId,
+              effect: "github.merge_pull_request",
+              kind: "effector",
+              idempotencyKey: `${runId}:merge:1:github.merge_pull_request`,
+              result: { status: "queued", number: 936 },
+            },
+          },
+        ],
+        "merge",
+      ),
+    );
+    expect((await source.listRuns())[0]).toMatchObject({
+      status: "applying",
+      reason: "merge_queued",
+      detail: "Pull request #936 is waiting in the merge queue.",
+    });
+    source.append(
+      toEvents(
+        [
+          {
+            ...fact,
+            actor: { kind: "system", component: "observer" },
+            type: "change.resolved",
+            payload: { runId, resolution: "merged", headSha: "a".repeat(40), observedVia: "poll" },
+          },
+        ],
+        "resolution",
+      ),
+    );
+    expect((await source.listRuns())[0]?.reason).toBe("effect_started");
+  });
+
   it("never lists or serves an agent's resume bundle", async () => {
     const { seed, live } = demoAgent(NOW, OWNER);
     const facts = [...seed, ...live.map((fact, i) => ({ ...fact, at: NOW + i * 1000 }))];

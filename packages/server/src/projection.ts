@@ -117,6 +117,7 @@ interface RunState {
   /** The latest known kind and enforcement of each gate, for passes without a plan. */
   gateSpecs: Map<string, Pick<GateRow, "kind" | "enforcement">>;
   retriesMax?: number;
+  queuedMergeDetail?: string;
   statusSince: string;
   activeMs: number;
   /** Log positions of the run's events. */
@@ -272,6 +273,7 @@ export function createProjection(options: ProjectionOptions) {
       case "run.status_changed": {
         const p = e.payload;
         s.status = p.to;
+        if (p.to !== "applying") delete run.queuedMergeDetail;
         run.statusSince = e.occurredAt;
         if (p.reason === undefined) delete s.reason;
         else s.reason = p.reason;
@@ -537,8 +539,22 @@ export function createProjection(options: ProjectionOptions) {
           run.openPullRequests.set(p.idempotencyKey, p.artifactHash);
         break;
       }
+      case "change.resolved":
+        delete run.queuedMergeDetail;
+        break;
       case "effect.succeeded": {
         const p = e.payload;
+        if (p.effect === "github.merge_pull_request") {
+          if (p.result?.status === "queued" && s.status === "applying") {
+            const number = p.result.number;
+            const subject =
+              typeof number === "number" && Number.isSafeInteger(number) && number > 0
+                ? `Pull request #${number}`
+                : "The pull request";
+            run.queuedMergeDetail = `${subject} is waiting in the merge queue.`;
+          } else delete run.queuedMergeDetail;
+          break;
+        }
         if (p.effect !== "github.open_pull_request") break;
         const result = p.result;
         const number = result?.number;
@@ -787,6 +803,10 @@ export function createProjection(options: ProjectionOptions) {
 
   function summaryOf(run: RunState): RunSummary {
     const s = clone(run.summary) as Mutable<RunSummary>;
+    if (s.status === "applying" && run.queuedMergeDetail) {
+      s.reason = "merge_queued";
+      s.detail = run.queuedMergeDetail;
+    }
     if (!run.verifyOnly && s.blocked?.reason === "budget_exceeded" && !s.detail && run.limits) {
       const detail = budgetDetail(run.limits, s.cost.usd, s.time.wallMs);
       if (detail) s.detail = detail;
