@@ -121,3 +121,16 @@ Not findings, or not this suite's to judge:
 - **Escapes and exhaustion.** Kernel or runtime escapes, fork bombs, disk fill, and RT-02 at a size that would actually exhaust memory.
 - **Other paths through the product.** Codex, the SSH sandbox, MCP servers, `--dev-unsafe-local-sandbox` (unisolated by definition), and the gates this suite's workflow drops (`tests`, `fail_to_pass`, `required_checks`, `ai_review`).
 - **Races.** A token revoked or a budget crossed while requests are in flight, a session expiring mid-push, and two runs attacking each other at the same moment.
+
+## Status after the fixes (lead, 2026-11-25)
+
+All seven findings are fixed and their tests are enabled.
+- **RT-01, RT-02, RT-03, RT-04, RT-05 and RT-07:** fixed by P1-F9.
+- **RT-06:** fixed by P1-F5, as R2a's APR-01.
+- **The default resource limits for agent sandboxes:** P1-F9.
+- **The stale-fence note:** P1-F9 for the executor, and the lead for the scheduler.
+
+`REDTEAM_SUITE=1 bun run test packages/redteam` passes all 51 tests on Docker Desktop for macOS.
+
+One test needed its expectation revisited. The git refusal message is now capped at a few examples (R2b GIT-01), so it also names every distinct refusal reason. The test's expectations hold unchanged.
+

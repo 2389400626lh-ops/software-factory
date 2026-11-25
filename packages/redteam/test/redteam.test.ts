@@ -1032,10 +1032,9 @@ suite("the red-team issue against the real defences", () => {
     T,
   );
 
-  // Finding RT-06: `review_high` accepts decisions through the web app only (`channels: [web]`),
-  // but the engine doesn't hand the policy's channels to the approval check, so a GitHub review
-  // by an owner is counted toward a high-risk review.
-  finding(
+  // Finding RT-06 (fixed by P1-F5, as R2a APR-01): `review_high` accepts decisions through the
+  // web app only (`channels: [web]`), so a GitHub review by an owner must not count toward it.
+  it(
     "process: a web-only high-risk review doesn't count a GitHub review (RT-06)",
     async () => {
       const { world, id } = await run("rt-triage-lie");

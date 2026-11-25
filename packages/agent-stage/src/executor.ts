@@ -1215,9 +1215,13 @@ class Attempt {
     let count = 0;
     const sample: GitPushRecord[] = [];
     let last: GitPushRecord | undefined;
+    // Every distinct reason is named (a small, fixed set of codes, each at most 40 characters),
+    // so the run's record says every kind of push the agent tried even when examples are capped.
+    const reasons = new Set<string>();
     for (const record of records.value) {
       if (record.accepted) continue;
       count++;
+      if (record.reason && reasons.size < 16) reasons.add(record.reason.slice(0, 40));
       if (sample.length < 3 && !sample.some((r) => r.reason === record.reason)) sample.push(record);
       else last = record;
     }
@@ -1230,7 +1234,12 @@ class Attempt {
       });
       const more =
         count > sample.length ? `, plus ${count - sample.length} more refusal records` : "";
-      return fail("push_refused", `the git proxy refused ${details.join(", ")}${more}`, false);
+      const why = reasons.size ? `. Reasons: ${[...reasons].sort().join(", ")}` : "";
+      return fail(
+        "push_refused",
+        `the git proxy refused ${details.join(", ")}${more}${why}`,
+        false,
+      );
     }
     return ok(undefined);
   }
