@@ -624,6 +624,10 @@ export function createScheduler(options: SchedulerOptions) {
     let built: Result<AgentStageRequest>;
     try {
       built = await buildRequest(v, cur, controller.signal);
+    } catch (error) {
+      // Aborted because the lease was lost: nothing of this attempt is the run's.
+      if (lost) return;
+      throw error;
     } finally {
       clearInterval(keepAlive);
     }
