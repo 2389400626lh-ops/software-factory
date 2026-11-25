@@ -13,6 +13,7 @@ export const REFUSAL_TEXT: Record<ActionRefusal, string> = {
     "This changed since you loaded it. Reload and look at the current version before deciding",
   not_applicable: "The run isn't in a state where this applies any more",
   already_decided: "This approval already has your decision, or it is closed",
+  invalid_decision: "This approval doesn't accept that decision here",
   reason_required: "Write a reason first (at least 10 characters)",
   separation_of_duties:
     "Separation of duties: the requester, the agent and the last pusher can't decide this",

@@ -657,7 +657,7 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
         id: `w_${n}`,
         title: request.title.trim(),
         ...(request.body?.trim() ? { body: request.body.trim() } : {}),
-        source: { type: "web.request" },
+        source: { type: "factory.web" },
         requester,
         domain: "software",
         repo,
@@ -672,7 +672,7 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
           workItem: {
             id: workItem.id,
             title: workItem.title,
-            sourceType: "web.request",
+            sourceType: "factory.web",
             domain: "software",
           },
           workflow: { name: request.workflow ?? WORKFLOW.name, version: WORKFLOW.version },
