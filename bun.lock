@@ -118,6 +118,20 @@
         "fast-check": "^4.3.0",
       },
     },
+    "packages/intake": {
+      "name": "@agentrail/intake",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/github": "workspace:*",
+        "@agentrail/server": "workspace:*",
+        "@agentrail/verify": "workspace:*",
+      },
+      "devDependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/github-app": "workspace:*",
+        "@agentrail/store": "workspace:*",
+      },
+    },
     "packages/judge": {
       "name": "@agentrail/judge",
       "version": "0.0.0",
@@ -267,6 +281,8 @@
     "@agentrail/github-app": ["@agentrail/github-app@workspace:packages/github-app"],
 
     "@agentrail/harness": ["@agentrail/harness@workspace:packages/harness"],
+
+    "@agentrail/intake": ["@agentrail/intake@workspace:packages/intake"],
 
     "@agentrail/judge": ["@agentrail/judge@workspace:packages/judge"],
 

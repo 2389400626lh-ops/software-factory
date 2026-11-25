@@ -3,6 +3,9 @@
 export const DEFAULT_PORT = 7347;
 
 export interface UpArgs {
+  verify?: boolean;
+  repos?: string[];
+  app?: string;
   port: number;
   stateDir: string | undefined;
   webDir: string | undefined;
@@ -21,6 +24,24 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
       case "-h":
       case "--help":
         return "help";
+      case "--verify":
+        if (inline !== undefined) return { ok: false, message: "--verify takes no value" };
+        args.verify = true;
+        break;
+      case "--repo": {
+        const v = value();
+        if (!v || !/^[\w.-]+\/[\w.-]+$/.test(v))
+          return { ok: false, message: "--repo needs owner/name" };
+        args.repos ??= [];
+        args.repos.push(v);
+        break;
+      }
+      case "--app": {
+        const v = value();
+        if (!v || v.startsWith("-")) return { ok: false, message: "--app needs a slug" };
+        args.app = v;
+        break;
+      }
       case "--demo":
         if (inline !== undefined) return { ok: false, message: "--demo takes no value" };
         args.demo = true;
@@ -54,11 +75,14 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         };
     }
   }
+  if ((args.repos || args.app) && !args.verify)
+    return { ok: false, message: "--repo and --app require --verify" };
+  if (args.demo && args.verify) return { ok: false, message: "Choose --demo or --verify" };
   return { ok: true, args };
 }
 
 export const UP_USAGE_LINE =
-  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--demo]";
+  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--demo | --verify [--repo owner/name]... [--app slug]]";
 
 export const UP_USAGE = `up        Start the local factory: the coordinator's HTTP API and the web app on
           http://127.0.0.1:<port>, over the event store in the state directory.
@@ -69,6 +93,7 @@ up options:
   --state-dir <dir>  Where the event store lives (default: .factory-local/ next to the
                      nearest .factory/ at or above the current directory, else in it).
   --web-dir <dir>    The built web app (default: apps/web/dist of this checkout).
+  --verify           Poll pull requests. --repo owner/name is repeatable; --app selects a stored App.
   --demo             Serve demo verification runs from an in-memory store. Nothing is
                      written to the state directory.
 `;

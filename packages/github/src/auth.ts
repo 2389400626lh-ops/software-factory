@@ -1,4 +1,4 @@
-import { createPrivateKey } from "node:crypto";
+import { secret, signAppJwt } from "@agentrail/github-app";
 import {
   createGitHubClient,
   failure,
@@ -17,31 +17,13 @@ export interface AppOptions extends TransportOptions {
 }
 export function appTokenProvider(options: AppOptions): TokenProvider {
   const now = options.now ?? Date.now;
-  let key: Promise<CryptoKey> | undefined;
+  const privateKey = secret(options.privateKeyPem);
   let cached: { token: string; expires: number } | undefined;
   const jwt: TokenProvider = {
     async getToken() {
       try {
-        // WebCrypto imports PKCS#8. Normalize both supported PEM containers before signing.
-        key ??= crypto.subtle.importKey(
-          "pkcs8",
-          createPrivateKey(options.privateKeyPem).export({ format: "der", type: "pkcs8" }),
-          { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-          false,
-          ["sign"],
-        );
-        const seconds = Math.floor(now() / 1000);
-        const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-        const data =
-          encode({ alg: "RS256", typ: "JWT" }) +
-          "." +
-          encode({ iat: seconds - 60, exp: seconds + 540, iss: String(options.appId) });
-        const signature = await crypto.subtle.sign(
-          "RSASSA-PKCS1-v1_5",
-          await key,
-          new TextEncoder().encode(data),
-        );
-        return success(`${data}.${Buffer.from(signature).toString("base64url")}`);
+        const signed = await signAppJwt({ privateKey, issuer: options.appId, now: now() });
+        return signed.ok ? success(signed.value.expose()) : failure(signed.error.message);
       } catch {
         return failure("Unable to sign GitHub App JWT");
       }
