@@ -42,9 +42,11 @@ export function engine<C extends Json, S extends Views>(
       if (!validEnvelope(preview) || !accepted(preview)) throw new TypeError("Invalid timer event");
       await tx.enqueue({ kind: "timer", key, due, body: encode({ ...origin, event }) });
     }
+    for (const key of intents?.cancelTimers ?? []) await tx.finish("timer", key);
   }
   function accepted(e: EventEnvelope) {
-    if (e.type !== "effect.succeeded" && e.type !== "effect.result_invalid")
+    // A domain that records effect outcomes itself owns every event type, these included.
+    if (domain.completed || (e.type !== "effect.succeeded" && e.type !== "effect.result_invalid"))
       return domain.accepts(e);
     const payload = e.payload;
     return (
@@ -64,11 +66,14 @@ export function engine<C extends Json, S extends Views>(
     actor: Actor,
     correlationId?: string,
     cause?: EventId,
+    // A decision's events carry the time the decision was made, not a later reading.
+    now = clock(),
   ) {
-    const now = clock();
     const seq = ((await tx.latest(node))?.seq ?? 0) + 1;
+    const { causationId: own, ...body } = fact;
+    const causationId = own ?? cause;
     const event: EventEnvelope = {
-      ...fact,
+      ...body,
       stream,
       actor,
       seq,
@@ -76,7 +81,7 @@ export function engine<C extends Json, S extends Views>(
       id: formatEventId(node, seq),
       hlc: tick(node, now, await tx.get("clock", "hlc")),
       occurredAt: new Date(now).toISOString(),
-      ...(cause === undefined ? {} : { causationId: cause }),
+      ...(causationId === undefined ? {} : { causationId }),
       ...(correlationId === undefined ? {} : { correlationId }),
     };
     return JSON.parse(encode(event)) as EventEnvelope;
@@ -104,14 +109,27 @@ export function engine<C extends Json, S extends Views>(
           return { ok: false, error: "key-conflict" } as const;
         return { ok: true, ids: receipt.ids } as const;
       }
-      const ids: EventId[] = [];
-      for (const fact of domain.decide(cmd, await state(tx, cmd.stream), now))
-        ids.push(
-          await emit(tx, await makeEvent(tx, fact, cmd.stream, cmd.actor, cmd.correlationId)),
-        );
+      const ids = await decideAndAppend(tx, cmd, now);
       await tx.put("receipt", cmd.key, JSON.stringify({ command: cmd, ids }));
       return { ok: true, ids } as const;
     });
+  }
+  /** Decides a command against the stream's current rows and appends its events at `now`. */
+  async function decideAndAppend(
+    tx: StoreTransaction,
+    cmd: Command<C>,
+    now: number,
+    cause?: EventId,
+  ) {
+    const ids: EventId[] = [];
+    for (const fact of domain.decide(cmd, await state(tx, cmd.stream), now))
+      ids.push(
+        await emit(
+          tx,
+          await makeEvent(tx, fact, cmd.stream, cmd.actor, cmd.correlationId, cause, now),
+        ),
+      );
+    return ids;
   }
   return {
     leases: leases(store, clock),
@@ -154,16 +172,19 @@ export function engine<C extends Json, S extends Views>(
     replay: () => transaction(projections.replay),
     fireTimer() {
       return transaction(async (tx) => {
-        const row = await tx.next("timer", clock());
+        const now = clock();
+        const row = await tx.next("timer", now);
         if (!row) return false;
         const { event, cause, stream, correlationId } = JSON.parse(row.body);
-        const fact = await makeEvent(tx, event, stream, component, correlationId, cause);
+        const fact = await makeEvent(tx, event, stream, component, correlationId, cause, now);
         if (!validEnvelope(fact) || !accepted(fact)) {
           await tx.failTimer(row.key);
           return true;
         }
         await append(tx, fact, true);
         await tx.finish("timer", row.key);
+        const reaction = domain.fired?.(fact);
+        if (reaction) await decideAndAppend(tx, JSON.parse(encode(reaction)), now, fact.id);
         return true;
       });
     },
@@ -181,6 +202,23 @@ export function engine<C extends Json, S extends Views>(
         result = await deliver(structuredClone(job));
       } catch {
         return { status: "retry", key: job.key } as const;
+      }
+      if (domain.completed) {
+        let valid: Json | undefined;
+        try {
+          valid = JSON.parse(encode(result));
+        } catch {
+          valid = undefined;
+        }
+        const reaction = domain.completed(structuredClone(job), valid);
+        return transaction(async (tx) => {
+          if (!(await tx.finish("effect", job.key))) return { status: "already-recorded" } as const;
+          if (reaction) await decideAndAppend(tx, JSON.parse(encode(reaction)), clock(), job.cause);
+          return {
+            status: valid === undefined ? "invalid-result" : "recorded",
+            key: job.key,
+          } as const;
+        });
       }
       let completion: Fact;
       try {

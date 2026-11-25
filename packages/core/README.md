@@ -24,6 +24,12 @@ The coordinator calls `dispatch(deliver, visibilityMs)` repeatedly. Each call cl
 
 Call `fireTimer()` until it returns false, and poll again as time advances. The engine validates timer facts at enqueue. If a later validator rejects a due fact, the poll marks its row failed and returns true so polling continues. Timer deadlines use Unix milliseconds. Timer and effect result events carry the source stream, causation ID and correlation ID when present. Lease deadlines are checked on worker operations, independent of polling.
 
+## Domain hooks
+
+A decision's events carry the clock reading the decision was made with, so a deadline checked while deciding is the one recorded. A fact may name its `causationId`; without one, timer and effect events name what caused them, as before.
+
+A domain that records effect outcomes in its own events defines `completed(effect, result)`: it returns a command, decided against the stream's rows in the transaction that finishes the outbox row (`result` is undefined when the receiver returned something JSON can't carry). The engine then writes no `effect.succeeded` or `effect.result_invalid` of its own, and every event type, those names included, goes through the domain's `accepts`. `fired(event)` does the same for a timer's event: the returned command is decided in the transaction that appends it. `intents` may return `cancelTimers`, keys of pending timers that will then never fire. `leases.release(fence)` gives a current lease back, so the stream can be claimed at once. The workflow engine (`@agentrail/workflow`) uses all of them; the toy domain and the runs domain use none, and behave as before.
+
 ## Worker leases
 
 `leases.claim(stream, holder, ttlMs)` returns a lease with a monotonically increasing per-stream epoch and coordinator generation. `leases.renew(lease, ttlMs)` extends a current lease. A worker always needs the current epoch, generation and holder for its stream. Coordinator commands can proceed during a worker lease and after expiry. Validation happens under the same writer lock as the decision. An observed expiry permanently retires that epoch. A clock reading before the most recent grant or renewal also retires that lease. New grants use the current wall time. `leases.promote()` increments the store's generation and invalidates all existing leases in that store. Scheduler completions are coordinator operations. A fence protects local command commits. An external resource needs its own fence check for worker writes to that resource.

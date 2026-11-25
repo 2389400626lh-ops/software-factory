@@ -5,6 +5,8 @@ export interface Fact {
   type: string;
   typeVersion: number;
   payload: Json;
+  /** The event that directly caused this one. Defaults to the trigger, when there is one. */
+  causationId?: EventId;
 }
 export interface Command<C extends Json> {
   key: string;
@@ -29,7 +31,18 @@ export interface Domain<C extends Json, S extends Views> {
   intents?(event: EventEnvelope): {
     effects?: readonly { key: string; request: Json }[];
     timers?: readonly { key: string; due: number; event: Fact }[];
+    /** Keys of pending timers that are no longer needed. They never fire. */
+    cancelTimers?: readonly string[];
   };
+  /**
+   * Turns an effect's result into a command, decided in the transaction that records the
+   * result. `result` is undefined when the receiver returned something JSON can't carry. With
+   * this hook the engine writes no `effect.succeeded`/`effect.result_invalid` of its own: the
+   * domain records the outcome in its own events (the catalog's `effect.*`).
+   */
+  completed?(effect: Readonly<Effect>, result: Json | undefined): Command<C> | undefined;
+  /** Called after a timer's event is appended. A returned command is decided in that transaction. */
+  fired?(event: EventEnvelope): Command<C> | undefined;
   /** Explicit allowlists for worker-originated commands and replicated events. */
   workerCommand?(command: Readonly<Command<C>>): boolean;
   acceptsPeer?(event: EventEnvelope): boolean;

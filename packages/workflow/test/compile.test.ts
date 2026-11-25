@@ -1,0 +1,300 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  applyOverlay,
+  compileFactory,
+  configBytes,
+  configDigestOf,
+  type FactoryDocument,
+  hashBytes,
+  parseConfig,
+  type RunConfig,
+  readFactoryDir,
+} from "../src/index.ts";
+import { compileWith, factoryYaml, loadAgent, runnerYaml } from "./fixture.ts";
+
+const wf = (file: string, data: Record<string, unknown>): FactoryDocument => ({
+  file,
+  data: { apiVersion: "factory/v1beta1", kind: "WorkflowTemplate", ...data },
+});
+
+describe("compileFactory", () => {
+  it("compiles the built-in dev.issue-to-pr with everything its stages use", async () => {
+    const factory = await compileWith();
+    const w = factory.get("dev.issue-to-pr");
+    expect(w?.pin).toMatchObject({ name: "dev.issue-to-pr", version: 1 });
+    expect(w?.pin.digest).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(w?.source.file).toBe("builtin:dev.issue-to-pr@1");
+    expect(Object.keys(w?.agents ?? {}).sort()).toEqual(["implement", "plan", "triage"]);
+    expect(Object.keys(w?.gates ?? {})).toEqual([
+      "protected_paths",
+      "diff_limits",
+      "secret_scan",
+      "tests",
+      "fail_to_pass",
+      "required_checks",
+      "ai_review",
+    ]);
+    expect(Object.keys(w?.approvals ?? {}).sort()).toEqual([
+      "plan_review",
+      "review",
+      "review_high",
+    ]);
+    expect(Object.keys(w?.runners ?? {})).toEqual(["default"]);
+    expect(Object.keys(w?.pools ?? {})).toEqual(["local"]);
+    expect(factory.intake).toEqual([
+      {
+        id: "issues",
+        type: "github.issue",
+        workflow: "dev.issue-to-pr",
+        filter: { label: "factory" },
+      },
+    ]);
+    // Same input, same digests.
+    const again = (await compileWith()).get("dev.issue-to-pr");
+    expect(again?.pin.digest).toBe(w?.pin.digest);
+    expect(again?.configDigest).toBe(w?.configDigest);
+  });
+
+  it("applies a repository overlay by extends, and pins the merged definition", async () => {
+    const factory = await compileWith([
+      wf(".factory/workflows/web.yaml", {
+        metadata: { name: "web.issue-to-pr", version: 3 },
+        extends: "dev.issue-to-pr@1",
+        spec: {
+          gates: {
+            tests: { run: "pnpm test --run" },
+            visual: { kind: "external_check", name: "chromatic", enforcement: "soft_mandatory" },
+          },
+          stages: [{ id: "implement", gates: { add: ["visual"], remove: ["ai_review"] } }],
+          approvals: { review: { timeout: { expire_after: "3d" } } },
+        },
+      }),
+    ]);
+    const web = factory.get("web.issue-to-pr");
+    const base = factory.get("dev.issue-to-pr");
+    expect(web?.source).toEqual({
+      file: ".factory/workflows/web.yaml",
+      extends: "dev.issue-to-pr@1",
+    });
+    const implement = web?.definition.spec.stages.find((s) => s.id === "implement");
+    expect(implement && "gates" in implement ? implement.gates : []).toEqual([
+      "protected_paths",
+      "diff_limits",
+      "secret_scan",
+      "tests",
+      "fail_to_pass",
+      "required_checks",
+      "visual",
+    ]);
+    expect(web?.gates.tests).toMatchObject({
+      kind: "command",
+      run: "pnpm test --run",
+      enforcement: "hard_mandatory",
+    });
+    expect(web?.approvals.review?.timeout).toMatchObject({
+      expire_after: "3d",
+      remind_every: "1d",
+    });
+    expect(web?.pin.digest).not.toBe(base?.pin.digest);
+  });
+
+  it("resolves gates and approval policies from their own files", async () => {
+    const factory = await compileWith([
+      {
+        file: ".factory/gates/secret_scan.yaml",
+        data: {
+          apiVersion: "factory/v1beta1",
+          kind: "Gate",
+          metadata: { name: "lint" },
+          spec: { kind: "command", run: "bun run lint", enforcement: "soft_mandatory" },
+        },
+      },
+      {
+        file: ".factory/approvals/quick.yaml",
+        data: {
+          apiVersion: "factory/v1beta1",
+          kind: "ApprovalPolicy",
+          metadata: { name: "quick" },
+          spec: { approvers: { static: ["user:owner"] }, binds_to: "change" },
+        },
+      },
+      wf(".factory/workflows/small.yaml", {
+        metadata: { name: "small", version: 1 },
+        spec: {
+          artifacts: { change: { type: "git/change" } },
+          stages: [
+            {
+              id: "implement",
+              kind: "agent",
+              agent: "coder",
+              outputs: ["change"],
+              gates: ["lint"],
+            },
+            { id: "review", kind: "approval", policy: "quick" },
+          ],
+        },
+      }),
+    ]);
+    const small = factory.get("small");
+    expect(small?.gates.lint).toMatchObject({ run: "bun run lint" });
+    expect(small?.approvals.quick?.approvers).toEqual({ static: ["user:owner"] });
+    expect(Object.keys(small?.agents ?? {})).toEqual(["coder"]);
+  });
+
+  it("names the file and the path of every problem", async () => {
+    const result = await compileFactory(
+      [
+        factoryYaml(),
+        runnerYaml,
+        wf(".factory/workflows/broken.yaml", {
+          metadata: { name: "broken", version: 1 },
+          spec: {
+            artifacts: { change: { type: "git/change" } },
+            stages: [
+              {
+                id: "implement",
+                kind: "agent",
+                agent: "ghost",
+                outputs: ["change", "notes"],
+                gates: ["nope"],
+              },
+              { id: "review", kind: "approval", policy: "missing", when: "risk.tier ==" },
+            ],
+          },
+        }),
+        wf(".factory/workflows/orphan.yaml", {
+          metadata: { name: "orphan", version: 1 },
+          extends: "nothing@1",
+          spec: {},
+        }),
+        {
+          file: ".factory/runners/bad.yaml",
+          data: {
+            apiVersion: "factory/v1beta1",
+            kind: "Runner",
+            metadata: { name: "Bad Name" },
+            spec: {},
+          },
+        },
+      ],
+      {
+        loadAgent: (name) =>
+          name === "ghost"
+            ? { ok: false, error: { code: "not_found", message: "no agents/ghost.md" } }
+            : loadAgent(name),
+      },
+    );
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    const found = result.error.map((e) => [e.file, e.path, e.code]);
+    expect(found).toEqual(
+      expect.arrayContaining([
+        [".factory/workflows/broken.yaml", "/spec/stages/0/outputs/1", "unknown-artifact"],
+        [".factory/workflows/broken.yaml", "/spec/stages/0/gates/0", "unknown-gate"],
+        [".factory/workflows/broken.yaml", "/spec/stages/0/agent", "unknown-agent"],
+        [".factory/workflows/broken.yaml", "/spec/stages/1/policy", "unknown-approval"],
+        [".factory/workflows/broken.yaml", "/spec/stages/1/when", "cel"],
+        [".factory/workflows/orphan.yaml", "/extends", "extends-unresolved"],
+        [".factory/runners/bad.yaml", "/metadata/name", "schema"],
+      ]),
+    );
+    expect(result.error.find((e) => e.code === "unknown-agent")?.message).toContain(
+      "no agents/ghost.md",
+    );
+  });
+
+  it("refuses stage kinds the 1b engine doesn't run, and a missing runner", async () => {
+    const result = await compileFactory(
+      [
+        factoryYaml({ defaults: {} }),
+        wf(".factory/workflows/loop.yaml", {
+          metadata: { name: "loopy", version: 1 },
+          spec: {
+            artifacts: { change: { type: "git/change" } },
+            stages: [
+              { id: "implement", kind: "agent", outputs: ["change"] },
+              { id: "pause", kind: "wait", for: "1h" },
+            ],
+          },
+        }),
+      ],
+      { loadAgent, builtins: false },
+    );
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.map((e) => [e.path, e.code])).toEqual(
+      expect.arrayContaining([
+        ["/spec/stages/0/id", "no-runner"],
+        ["/spec/stages/1/kind", "unsupported-stage"],
+      ]),
+    );
+  });
+
+  it("stores a configuration as bytes whose hash is its digest", async () => {
+    const w = (await compileWith()).get("dev.issue-to-pr");
+    if (!w) throw new Error("no workflow");
+    const { configDigest, ...config } = w;
+    const bytes = configBytes(config as RunConfig);
+    expect(hashBytes(bytes)).toBe(configDigest);
+    expect(configDigestOf(config as RunConfig)).toBe(configDigest);
+    expect(parseConfig(bytes, configDigest)).toEqual(w);
+    expect(parseConfig(`${bytes} `, configDigest)).toBeUndefined();
+  });
+
+  it("reads a .factory directory's YAML documents", () => {
+    const root = mkdtempSync(join(tmpdir(), "sf-p1-18-"));
+    try {
+      mkdirSync(join(root, "runners"));
+      mkdirSync(join(root, "agents"));
+      writeFileSync(
+        join(root, "factory.yaml"),
+        "apiVersion: factory/v1beta1\nkind: Factory\nmetadata: { name: x }\nspec: { pools: {}, routing: [] }\n",
+      );
+      writeFileSync(
+        join(root, "runners", "default.yaml"),
+        "apiVersion: factory/v1beta1\nkind: Runner\nmetadata: { name: default }\nspec: {}\n",
+      );
+      writeFileSync(join(root, "agents", "triage.md"), "---\nname: triage\n---\n");
+      const read = readFactoryDir(root);
+      expect(read.ok && read.value.map((d) => d.file)).toEqual([
+        ".factory/factory.yaml",
+        ".factory/runners/default.yaml",
+      ]);
+      writeFileSync(join(root, "runners", "bad.yaml"), "a: [");
+      const bad = readFactoryDir(root);
+      expect(bad.ok).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the moved extends merge", () => {
+  it("merges stages by id, lists with add/remove, and maps by key", () => {
+    const problems: string[] = [];
+    const merged = applyOverlay(
+      {
+        stages: [{ id: "a", kind: "agent", gates: ["x", "y"] }],
+        gates: { x: { kind: "command", run: "1" } },
+      },
+      {
+        stages: [{ id: "a", gates: { remove: ["y", "z"], add: ["x"] } }, { id: "b" }],
+        gates: { x: { run: "2" }, n: {} },
+      },
+      (p) => problems.push(p.code),
+    );
+    expect(merged).toEqual({
+      stages: [{ id: "a", kind: "agent", gates: ["x"] }, { id: "b" }],
+      gates: { x: { kind: "command", run: "2" }, n: {} },
+    });
+    expect(problems).toEqual([
+      "overlay-remove-missing",
+      "overlay-add-duplicate",
+      "overlay-incomplete",
+      "overlay-incomplete",
+    ]);
+  });
+});
