@@ -11,6 +11,13 @@ export {
   watchInbox,
 } from "./inbox.ts";
 export { type LogFile, logFile } from "./log-file.ts";
+export {
+  type NotificationRouter,
+  type NotificationRouterOptions,
+  notificationRouter,
+  type SavedTarget,
+  safePath,
+} from "./notifications.ts";
 export { engineLine, menuTitle, type Notice, noticeFor, notificationFor } from "./present.ts";
 export { type SseMessage, sseParser } from "./sse.ts";
 export {

@@ -28,6 +28,7 @@ import {
   type Notice,
   noticeFor,
   notificationFor,
+  notificationRouter,
   parseDeepLink,
   superviseEngine,
   URL_SCHEME,
@@ -209,6 +210,8 @@ function writeStatus(title: string) {
           lastNotification: lastNotification ?? null,
           lastOpened: lastOpened ?? null,
           notificationClicks: clickable,
+          notificationTarget: notifications.target ?? null,
+          notificationClicked: notifications.clicks,
         },
         null,
         2,
@@ -301,22 +304,41 @@ async function switchEngine() {
 // ---- notifications ----------------------------------------------------------------------
 
 // One notification at a time: a click can't say which notification it was (notification-click.ts),
-// so it opens what the latest one is about.
-let clickTarget: string | undefined;
+// so it opens what the latest one is about (../../../src/notifications.ts). The target is saved,
+// so a click on a notification left in Notification Center by an earlier run, which relaunches
+// the app, still opens its run.
+const notificationPath = join(support, "notification.json");
+const notifications = notificationRouter({
+  show: (n) =>
+    Utils.showNotification({
+      title: n.title,
+      body: n.body,
+      ...(n.subtitle ? { subtitle: n.subtitle } : {}),
+    }),
+  clearDelivered: clearDeliveredNotifications,
+  open: (path) => openPath(path),
+  save: (target) => {
+    try {
+      writeFileSync(notificationPath, JSON.stringify(target));
+    } catch {}
+  },
+  saved: (() => {
+    try {
+      return JSON.parse(readFileSync(notificationPath, "utf8")) as unknown;
+    } catch {
+      return undefined;
+    }
+  })(),
+});
 const clickable = installNotificationClick(() => {
-  log.write(`[app] notification clicked → ${clickTarget ?? "/"}`);
-  openPath(clickTarget ?? "/");
+  const path = notifications.clicked();
+  log.write(`[app] notification clicked → ${path}`);
+  writeStatus(menuTitle(status, count));
 });
 log.write(`[app] notification clicks ${clickable ? "handled" : "not handled"}`);
 
 function post(n: Notice) {
-  clearDeliveredNotifications();
-  clickTarget = n.path;
-  Utils.showNotification({
-    title: n.title,
-    body: n.body,
-    ...(n.subtitle ? { subtitle: n.subtitle } : {}),
-  });
+  notifications.post(n);
   lastNotification = {
     title: n.title,
     subtitle: n.subtitle,
