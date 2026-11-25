@@ -144,7 +144,11 @@ describe("simulatePass (property)", () => {
           const given = Object.fromEntries(
             gates.map((g, i) => [
               g.gate,
-              { result: rs[i] as "pass", summary: "s", durationMs: 10 * (i + 1) },
+              {
+                result: rs[i] as "pass" | "fail" | "error" | "inconclusive",
+                summary: "s",
+                durationMs: 10 * (i + 1),
+              },
             ]),
           );
           const sim = simulatePass(gates, given);

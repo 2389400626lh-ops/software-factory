@@ -37,6 +37,19 @@ export function kindLabel(kind: GateEvidence["kind"]): string {
   }
 }
 
+const ENDED: ReadonlySet<string> = new Set([
+  "succeeded",
+  "rejected",
+  "failed",
+  "canceled",
+  "expired",
+  "no_op",
+  "rolled_back",
+]);
+
+/** A result for people: "not_run" reads "not run". */
+export const resultLabel = (result: GateEvidence["result"]): string => result.replace(/_/g, " ");
+
 const TIER: Record<GateEvidence["enforcement"], string> = {
   shadow: "shadow: recorded only",
   advisory: "advisory: shown, blocks auto-approval",
@@ -187,7 +200,9 @@ export function GatesTab({ run }: { run: RunDetail }) {
   if (!hash) return <p className="sf-muted">No artifact, so no gates yet.</p>;
   const current = currentEvidence(run.evidence, hash);
   const older = run.evidence.filter((e) => e.artifactHash !== hash);
-  const canRerun = client.capabilities.actions.has("rerun_gate");
+  // A verify-only run that ended (its PR was merged or closed) has nothing left to re-verify.
+  const ended = run.verifyOnly === true && ENDED.has(run.state);
+  const canRerun = client.capabilities.actions.has("rerun_gate") && !ended;
   const canWaiveAtAll = client.capabilities.actions.has("waive");
   const showCard =
     run.verifyOnly === true || run.evidenceHash !== undefined || run.verifier !== undefined;
@@ -233,14 +248,18 @@ export function GatesTab({ run }: { run: RunDetail }) {
                 action={
                   <StateBadge
                     state={(e.findings?.length ?? 0) > 0 && s === "pass" ? "waiting" : s}
-                    label={e.result}
+                    label={resultLabel(e.result)}
                   />
                 }
                 titleAs="h3"
               />
               <CardContent>
-                <p>
-                  {e.summary}
+                <p
+                  {...(e.result === "not_run"
+                    ? { "data-not-run": e.gate, className: "sf-muted" }
+                    : {})}
+                >
+                  {e.result === "not_run" ? (e.detail ?? e.summary) : e.summary}
                   {e.flaky && (
                     <>
                       {" "}
@@ -259,7 +278,7 @@ export function GatesTab({ run }: { run: RunDetail }) {
                   )}
                 </p>
                 {e.findings && e.findings.length > 0 && <Findings findings={e.findings} />}
-                {e.detail && (
+                {e.detail && e.result !== "not_run" && (
                   <CodeBlock code={e.detail} language="bash" copyable wrap maxHeight={160} />
                 )}
                 {e.reproduce && (
@@ -322,7 +341,8 @@ export function GatesTab({ run }: { run: RunDetail }) {
           <ul>
             {older.map((e) => (
               <li key={`${e.artifactHash}:${e.gate}`}>
-                <code>{short(e.artifactHash)}</code> <code>{e.gate}</code>: {e.result} · {e.summary}
+                <code>{short(e.artifactHash)}</code> <code>{e.gate}</code>: {resultLabel(e.result)}{" "}
+                · {e.summary}
               </li>
             ))}
           </ul>

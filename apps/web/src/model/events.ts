@@ -63,7 +63,8 @@ export function summarizeGates(
     const ok = e.result === "pass" || e.result === "waived";
     if (ok) passed++;
     if (e.enforcement === "advisory") {
-      if (!ok && e.result !== "pending" && e.result !== "running") advisoryFindings++;
+      if (!ok && e.result !== "pending" && e.result !== "running" && e.result !== "not_run")
+        advisoryFindings++;
       else if (ok && (e.findings?.length ?? 0) > 0) advisoryFindings++;
     } else if (e.result === "fail" || e.result === "error") failing++;
   }

@@ -9,12 +9,12 @@ The coordinator's HTTP API v0 and the server behind `factory up` (P1-05). It imp
 | `app.ts` | `createApp(options)`: every API v0 route, Host/Origin checks, security headers, static web app |
 | `source.ts` | The `ReadModelSource` interface; `memorySource(events)` for tests and demo data |
 | `core-source.ts` | `coreSource(store)`: a source over packages/core's event log in packages/store, plus `append(facts)` |
-| `projection.ts` | Folds catalog `FactoryEvent`s into `RunSummary`, `EvidenceCard[]` and `InboxItem[]` |
+| `projection.ts` | Folds catalog `FactoryEvent`s into `RunSummary`, `EvidenceCard[]` and `InboxItem[]`; the ledger comes from `@agentrail/ledger`'s reducer over the same events (`source.ts`) |
 | `sse.ts` | Server-sent events with resume, keepalives, backpressure and shutdown |
 | `static.ts` | Serves a built web app directory with an SPA fallback |
 | `serve.ts`, `serve-node.ts`, `serve-bun.ts` | The socket: `@hono/node-server` on Node, `Bun.serve` on Bun. The entry point picks one (ADR-0007) |
 | `server.ts` | `startServer(options)`: app plus socket, with clean `close()` |
-| `demo.ts` | `demoData(now, owner)`: five verify-only runs as catalog events, for `factory up --demo` |
+| `demo.ts` | `demoData(now, owner)`: five open verify-only runs and four weeks of resolved ones, as catalog events, for `factory up --demo`; `simulatePass` keeps every demo pass to the engine's rules |
 
 ```ts
 import { coreSource, startServer } from "@agentrail/server";
@@ -43,7 +43,7 @@ bun packages/cli/src/bin.ts up --demo            # Bun; or: node packages/cli/sr
 - `--port <n>`: default **7347** on 127.0.0.1; `--port 0` picks a free one. A taken port exits 1 with a message that says so.
 - `--state-dir <dir>`: default **`.factory-local/`** beside the nearest `.factory/` at or above the current directory (else in it). The store is `factory.sqlite` there. The directory is created `0700` with a `.gitignore` of `*`, so it is never committed. A second `factory up` on the same store exits 1 (SQLite holds an exclusive lock).
 - `--web-dir <dir>`: default `apps/web/dist` of this checkout. Without a built web app it still starts, says how to build it, and serves the API.
-- `--demo`: an **in-memory** store seeded with five verify-only runs (`demo.ts`); nothing touches the state directory. The in-progress run finishes over the next ~25 s, one event every 4 s, so live updates show over SSE.
+- `--demo`: an **in-memory** store seeded with verify-only runs (`demo.ts`, below); nothing touches the state directory. The in-progress run finishes over the next ~30 s, one event every 4 s, so live updates show over SSE.
 
 The compiled binary (`bun run --cwd packages/cli build`) runs `up` as well; it finds no web app by default (its source path is virtual), so pass `--web-dir`.
 
@@ -58,11 +58,12 @@ All under `/api/v0` (`API_ROUTES` in the contract). JSON bodies; errors are `{ o
 | `GET runs` | `RunSummary[]`, newest first (by `createdAt`, then log order) |
 | `GET runs/:id` | `{ run, evidence, events }`; 404 when unknown or not a run id |
 | `GET inbox` | `InboxItem[]`: `blocked` runs and `inconclusive` gate results, oldest first |
+| `GET ledger` | `LedgerEntry[]` from `@agentrail/ledger`'s projection of the log, sorted by id. Optional `from` (inclusive) and `to` (exclusive), RFC 3339, keep entries whose run finished in that window (`finishedAt`, else `updatedAt`: the ledger's `inWindow`); anything else is a 400 |
 | `GET events` | SSE: every event in log order |
 | `GET runs/:id/events` | SSE: that run's events; 404 when unknown |
 | `POST runs/:id/actions` | `{ kind: "rerun_gate", gate? }` → 202 `{ ok: true }`; 400 bad body, 404 unknown run, 413 over 16 KiB, 415 not JSON, 501 when no handler is injected (Wave 1) |
 
-Unknown `/api/...` paths answer a JSON 404; a known path with the wrong method answers 405 with `Allow`. `GET runs`, `GET runs/:id` and `GET inbox` carry `x-factory-event-head`: the newest event id when the read began. Resuming a stream from it never skips an event, though it may replay one the body already reflects.
+Unknown `/api/...` paths answer a JSON 404; a known path with the wrong method answers 405 with `Allow`. `GET runs`, `GET runs/:id`, `GET inbox` and `GET ledger` carry `x-factory-event-head`: the newest event id when the read began. Resuming a stream from it never skips an event, though it may replay one the body already reflects.
 
 ## Server-sent events
 
@@ -91,9 +92,21 @@ packages/core today has the durable log (gapless per-node ids, HLCs, receipts) a
 How the fold derives each read model, and its gaps:
 
 - **RunSummary**: from `run.created` (+ the `work_item.created` it names), `run.status_changed` (status, reason, detail, waiting, blocked, completedAt), `run.risk_classified`, `stage.*` (the rail, in order first seen, since the workflow definition is not in the log), `stage.completed` usage (cost, active time), `artifact.recorded` and the gate events. `gates` counts the current artifact's latest results; `advisory` counts advisory and shadow gates that did not pass.
-- **EvidenceCard**: one per artifact hash, newest first. Rows come from `gate.pass_started` (pending) and `gate.result_recorded`, then `gate.waived` and `gate.inconclusive_resolved`. `history` summarizes earlier versions. `evidenceHash` is the SHA-256 of the card's canonical rows (there is no evidence bundle yet). `claims`, `files` and `diffStat` stay empty: no catalog event carries them.
+- **EvidenceCard**: one per artifact hash, newest first. Rows come from `gate.pass_started` (pending) and `gate.result_recorded`, then `gate.waived` and `gate.inconclusive_resolved`. A pending row's `kind` and `enforcement` come from `gate.pass_started.plan`; for a pass without a plan (events from before Wave 2), from the gate's last known result in the run, else a guess (`command`, `hard_mandatory`). When `gate.pass_completed` arrives, rows still without a result were **not run**: the engine stopped after a tier with a mandatory failure, or the judge waited for mandatory gates. They keep `state: "pending"` (the schema has no "not run" state) with `summary: "Not run"` and the engine's reason in `detail` ("Not run: the pass stopped at protected_paths."), and count toward `total` but not `pending`. A new pass on the same version clears the marks. `history` summarizes earlier versions. `evidenceHash` is the SHA-256 of the card's canonical rows (there is no evidence bundle yet). `claims`, `files` and `diffStat` stay empty: no catalog event carries them.
 - **InboxItem**: v0 only: `blocked` for a blocked run, `inconclusive` for each non-shadow inconclusive result on the current artifact. The owner is the run's `waiting.owner`, else the local owner.
-- `gate.pass_started` lists gate names only, so a pending row's `kind` and `enforcement` are guesses (`command`, `hard_mandatory`) until its result arrives. A skipped stage's `kind` is `agent` unless an earlier `stage.started` named it.
+- **Ledger**: `projectionSource` also folds every event with `@agentrail/ledger`'s `reduceLedger` and serves `entriesOf` (cached until the next event). The server reimplements nothing of the ledger.
+- A skipped stage's `kind` comes from `stage.skipped.kind`, else an earlier `stage.started`, else `agent`.
+
+## Demo data
+
+`demoData(now, owner)` follows the gate engine (`packages/gates`, `runGatePass`) and the verify-only lifecycle (docs/phase-1/plan.md, Wave 2 decisions):
+
+- Gates run in tiers (static → execution → external → judge); a started tier finishes; the pass stops after the first tier with a mandatory gate that did not pass, so no later tier records a result. `simulatePass` decides which gates run, the outcome and `stoppedAt`, the way `decideOutcome` does (fail before error before inconclusive). An error is retried once and recorded once (`execution: 2`); every result that is not a pass has a fingerprint; every `gate.pass_started` has a `plan`.
+- `queued` → `verifying` → `awaiting_approval` (satisfied: waiting for a person to merge on GitHub) | `blocked` (`gate_failed`, `gate_error`) | `awaiting_input` (an inconclusive mandatory gate). A new head SHA is a new artifact version, a new stage attempt and back to `verifying`. `change.resolved` (merged or closed, `observedVia: "poll"`) ends the run: `succeeded` with reason `change_merged`, `rejected` with `change_closed`.
+- Open runs: #913 (failed `fail_to_pass`, then passed: awaiting a merge), #917 (protected path: blocked), #921 (soft-mandatory judge inconclusive: awaiting input), #902 (verifier image missing: blocked, `gate_error`), #925 (verifying; finishes live).
+- History: 28 resolved PRs over four weeks across five task kinds (labels `bug`, `dependencies`, `documentation`, `enhancement`, `refactor`), from Claude Code, Codex, Renovate and two people: merges untouched and after more pushes, closed PRs, two reverts (`change.reverted`), a flaky checkout test, and failures that recur (`tests:billing/ratelimit.test.ts:resets_window` in four runs). Judge spend is the stage's `usage.costUsd`.
+
+`test/demo.test.ts` checks these rules against the events themselves (not against `simulatePass`), plus a fast-check property of `simulatePass` against the rules restated.
 
 ## Tests
 
@@ -102,4 +115,4 @@ bun run test packages/server packages/cli/test/up.test.ts   # Vitest on Node
 bun test packages/server packages/cli/test/up.test.ts       # Bun
 ```
 
-Route-by-route contract tests type bodies against `api.ts`; every demo event and every read model the demo produces validates against the v1beta1 schemas.
+Route-by-route contract tests type bodies against `api.ts`; `GET ledger` must equal `projectLedger` over the same events and every entry validates as `LedgerEntry`; every demo event and every read model the demo produces validates against the v1beta1 schemas.

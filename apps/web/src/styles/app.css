@@ -623,6 +623,16 @@ h3 {
   color: var(--sf-muted);
   margin: 0;
 }
+.sf-run__forge {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: var(--sf-radius);
+  background: var(--sf-tray);
+  color: var(--sf-ink);
+  border: 1px solid var(--sf-border);
+  width: fit-content;
+  max-width: 100%;
+}
 .sf-run__head .sf-rail {
   margin-top: 6px;
 }

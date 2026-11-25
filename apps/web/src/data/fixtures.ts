@@ -4,8 +4,8 @@
  *
  * Fake data only: names, hashes and numbers are made up.
  */
+import type { LedgerEntry, LedgerGate, LedgerOutcomeValue } from "@agentrail/contracts";
 import { summarizeGates } from "../model/events.ts";
-import type { LedgerOutcome, Outcome } from "../model/insights.ts";
 import type {
   ApprovalPolicy,
   ArtifactRef,
@@ -31,7 +31,8 @@ export type Fixtures = {
   me: string;
   people: Principal[];
   runs: RunDetail[];
-  ledger: LedgerOutcome[];
+  /** Eight weeks of ledger entries, in the shape GET /api/v0/ledger serves */
+  ledger: LedgerEntry[];
   now: number;
 };
 
@@ -1852,51 +1853,140 @@ function filler(ctx: Ctx, i: number): RunDetail {
 /* ------------------------------------------------------------------ ledger */
 
 const KINDS = ["bugfix", "deps", "docs", "feature", "perf", "test"] as const;
+const WEEK_MS = 7 * 24 * 3600_000;
+const DIGEST = `sha256:${"7e".repeat(32)}`;
 
-function ledger(rng: Rng, weeks: number): LedgerOutcome[] {
-  const rows: LedgerOutcome[] = [];
+/** Failures that recur, so the fixture Insights has fingerprints and flaky tests to list. */
+const FIXTURE_FAILURES: { gate: string; kind: LedgerGate["kind"]; fingerprint: string }[] = [
+  { gate: "tests", kind: "command", fingerprint: "tests:billing/invoice.test.ts:rounds_half_up" },
+  {
+    gate: "fail_to_pass",
+    kind: "builtin.fail_to_pass",
+    fingerprint: "fail_to_pass:passes_on_base",
+  },
+  { gate: "diff_limits", kind: "builtin.diff_limits", fingerprint: "diff_limits:over_400_lines" },
+];
+
+const gateRow = (
+  gate: string,
+  kind: LedgerGate["kind"],
+  over: Partial<LedgerGate> = {},
+): LedgerGate => ({
+  gate,
+  kind,
+  enforcement: "hard_mandatory",
+  result: "pass",
+  executions: 1,
+  failures: 0,
+  fingerprints: [],
+  flaky: false,
+  ...over,
+});
+
+/**
+ * Ledger entries for the agent runs of the last `weeks` weeks (`dev.issue-to-pr`, `perf.optimize`),
+ * valid against ledger-entry.schema.json. Week `weeks` is the one ending at `now`.
+ */
+function ledger(rng: Rng, weeks: number, now: number): LedgerEntry[] {
+  const rows: LedgerEntry[] = [];
   for (let w = 1; w <= weeks; w++) {
     const n = rng.int(18, 30);
     for (let i = 0; i < n; i++) {
       const taskKind = rng.pick(KINDS);
       const autoShare = taskKind === "deps" || taskKind === "docs" ? 0.15 + w * 0.06 : 0;
-      const approvedBy: LedgerOutcome["approvedBy"] = rng.chance(0.08)
+      const decidedBy: LedgerEntry["outcome"]["decidedBy"] = rng.chance(0.08)
         ? "none"
         : rng.chance(autoShare)
           ? "auto"
           : "human";
       const r = rng.next();
-      const outcome: Outcome =
-        approvedBy === "none"
+      const value: LedgerOutcomeValue =
+        decidedBy === "none"
           ? rng.chance(0.5)
-            ? "closed"
-            : "no_op"
+            ? "rejected"
+            : "abandoned"
           : r < 0.62
-            ? "merged_untouched"
+            ? "accepted_untouched"
             : r < 0.88
-              ? "merged_after_edits"
+              ? "accepted_after_edits"
               : r < 0.95
-                ? "closed"
+                ? "rejected"
                 : "reverted";
       const costBase = { bugfix: 3.2, deps: 0.6, docs: 0.4, feature: 7.5, perf: 14, test: 2.1 }[
         taskKind
       ];
+      const usd = +(costBase * (0.5 + rng.next())).toFixed(2);
+      const latencyMin = decidedBy === "human" ? Math.round(20 + rng.next() * 300 - w * 12) : 0;
+      const reviewMin = decidedBy === "human" ? rng.int(2, 25) : 0;
+      const failure = rng.chance(0.2) ? rng.pick(FIXTURE_FAILURES) : undefined;
+      const flaky = rng.chance(0.1);
+      const agentMs = rng.int(6, 40) * 60_000;
+      const wallMs = agentMs + Math.max(0, latencyMin) * 60_000 + rng.int(5, 60) * 60_000;
+      const finished = now - (weeks - w) * WEEK_MS - Math.round(((i + 0.5) / n) * WEEK_MS);
+      const id = `L${w}x${i}`;
+      const at = new Date(finished).toISOString();
+      const gates: LedgerGate[] = [
+        gateRow("protected_paths", "builtin.protected_paths"),
+        gateRow("tests", "command", {
+          ...(flaky ? { flaky: true, flakyTests: ["web/e2e/checkout.spec.ts"] } : {}),
+        }),
+      ];
+      if (failure) {
+        const row = gates.find((g) => g.gate === failure.gate);
+        const failed = {
+          executions: 2,
+          failures: 1,
+          fingerprints: [{ fingerprint: failure.fingerprint, count: 1 }],
+        };
+        if (row) Object.assign(row, failed);
+        else gates.push(gateRow(failure.gate, failure.kind, failed));
+        gates.sort((a, b) => (a.gate < b.gate ? -1 : 1));
+      }
       rows.push({
-        runId: `L${w}-${i}`,
-        template: taskKind === "perf" ? "perf.optimize" : "dev.issue-to-pr",
-        taskKind,
-        week: w,
-        costUsd: +(costBase * (0.5 + rng.next())).toFixed(2),
-        outcome,
-        approvedBy,
-        ...(approvedBy === "human"
-          ? { approvalLatencyMin: Math.round(20 + rng.next() * 300 - w * 12) }
-          : {}),
-        reviewMinutes: approvedBy === "human" ? rng.int(2, 25) : 0,
+        id: `le_${id}`,
+        version: 12,
+        runId: `r_${id}`,
+        workItem: { id: `w_${id}`, title: `${taskKind} task ${w}.${i}` },
+        workflow: {
+          name: taskKind === "perf" ? "perf.optimize" : "dev.issue-to-pr",
+          version: 1,
+          digest: DIGEST,
+        },
+        taskKind: { value: taskKind, basis: "work_item_class" },
+        source: { kind: "harness", harness: "claude-code", models: ["anthropic/claude-opus-5-5"] },
+        outcome: {
+          value,
+          basis:
+            value === "reverted"
+              ? "change_reverted"
+              : value === "abandoned"
+                ? "run_status"
+                : decidedBy === "none"
+                  ? "change_closed"
+                  : "approval",
+          determinedAt: at,
+          edits: value === "accepted_after_edits" ? 1 : 0,
+          decidedBy,
+          ...(value === "reverted" ? { acceptedAs: "accepted_untouched" as const } : {}),
+          ...(value === "abandoned" ? { reason: "no_op" } : {}),
+        },
+        gates,
+        attempts: { agent: failure ? 2 : 1, gatePasses: failure ? 2 : 1, retries: failure ? 1 : 0 },
+        cost: { usd, byModel: [{ model: "anthropic/claude-opus-5-5", usd }] },
+        time: {
+          agentActiveMs: agentMs,
+          wallClockMs: wallMs,
+          ...(decidedBy === "human" ? { approvalLatencyMs: Math.max(1, latencyMin) * 60_000 } : {}),
+          ...(reviewMin > 0 ? { humanReviewMs: reviewMin * 60_000 } : {}),
+        },
+        createdAt: new Date(finished - wallMs).toISOString(),
+        finishedAt: at,
+        updatedAt: at,
+        provenance: { kind: "coordinator", node: "fixtures" },
       });
     }
   }
-  return rows;
+  return rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
 /* ------------------------------------------------------------------ entry point */
@@ -1924,5 +2014,5 @@ export function generateFixtures(opts: FixtureOptions = {}): Fixtures {
   ];
   const fillers = opts.fillers ?? 14;
   for (let i = 0; i < fillers; i++) runs.push(filler(ctx, i));
-  return { me: "u_avery", people: PEOPLE, runs, ledger: ledger(rng, opts.weeks ?? 8), now };
+  return { me: "u_avery", people: PEOPLE, runs, ledger: ledger(rng, opts.weeks ?? 8, now), now };
 }

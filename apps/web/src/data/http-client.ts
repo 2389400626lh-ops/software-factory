@@ -12,6 +12,7 @@ import type {
   FactoryEvent,
   HealthResponse,
   InboxResponse,
+  LedgerResponse,
   MeResponse,
   RunActionRequest,
   RunActionResponse,
@@ -57,6 +58,7 @@ export const ROUTES = {
   runs: "/api/v0/runs",
   run: "/api/v0/runs/:id",
   inbox: "/api/v0/inbox",
+  ledger: "/api/v0/ledger",
   events: "/api/v0/events",
   runEvents: "/api/v0/runs/:id/events",
   runActions: "/api/v0/runs/:id/actions",
@@ -69,7 +71,7 @@ export const V0_CAPABILITIES: Capabilities = {
   bulkApprove: false,
   actions: new Set<RunAction["kind"]>(["rerun_gate"]),
   people: false,
-  ledger: false,
+  ledger: true,
   catalog: false,
 };
 
@@ -133,6 +135,20 @@ const isRunDetailResponse = (v: unknown): v is RunDetailResponse =>
   isObject(v) && isRunSummaryLike(v.run) && Array.isArray(v.evidence) && Array.isArray(v.events);
 const isInboxResponse = (v: unknown): v is InboxResponse =>
   Array.isArray(v) && v.every((i) => isObject(i) && typeof i.id === "string" && isObject(i.run));
+const isLedgerResponse = (v: unknown): v is LedgerResponse =>
+  Array.isArray(v) &&
+  v.every(
+    (e) =>
+      isObject(e) &&
+      typeof e.id === "string" &&
+      typeof e.runId === "string" &&
+      isObject(e.outcome) &&
+      typeof e.outcome.value === "string" &&
+      isObject(e.taskKind) &&
+      isObject(e.cost) &&
+      isObject(e.time) &&
+      Array.isArray(e.gates),
+  );
 const isHealthResponse = (v: unknown): v is HealthResponse =>
   isObject(v) && v.ok === true && typeof v.version === "string" && v.mode === "local";
 const isPrincipal = (v: unknown): v is MeResponse =>
@@ -271,7 +287,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
         throw e;
       }
     },
-    listLedger: async () => [],
+    listLedger: () => getJson(opts.fetch, url(ROUTES.ledger), isLedgerResponse),
     subscribe: (listener) => follow(ROUTES.events, "", listener),
     subscribeRun: (runId, listener) => follow(withId(ROUTES.runEvents, runId), runId, listener),
     async recordDiffViewed(runId, hash) {

@@ -6,9 +6,9 @@
  * Screens only ever talk to this interface, and ask `capabilities` before offering a control the
  * current client can't carry out.
  */
+import type { LedgerEntry } from "@agentrail/contracts";
 import type { ApprovalBlocker, Channel } from "../model/approval.ts";
 import type { RunEvent } from "../model/events.ts";
-import type { LedgerOutcome } from "../model/insights.ts";
 import type { Decision, InboxItem, Principal, RunDetail, RunSummary } from "../model/types.ts";
 
 export type Result<T = undefined> =
@@ -52,7 +52,7 @@ export type Capabilities = {
   actions: ReadonlySet<RunAction["kind"]>;
   /** Everyone in the factory, for names and the approver lists */
   people: boolean;
-  /** Ledger outcomes for Insights */
+  /** The run ledger, for Insights (API v0: GET ledger) */
   ledger: boolean;
   /** Screens that have no read model yet: work items, workflows, review queue, runners, connections */
   catalog: boolean;
@@ -99,7 +99,8 @@ export interface FactoryClient {
   listInbox(): Promise<InboxItem[]>;
   listRuns(): Promise<RunSummary[]>;
   getRun(id: string): Promise<RunDetail | null>;
-  listLedger(): Promise<LedgerOutcome[]>;
+  /** Run ledger entries, sorted by id, as GET /api/v0/ledger serves them */
+  listLedger(): Promise<LedgerEntry[]>;
   /** Every run event, for the Inbox, the board and the running-now pill */
   subscribe(listener: (event: RunEvent) => void): Unsubscribe;
   /** Events of one run, for the run detail screen */

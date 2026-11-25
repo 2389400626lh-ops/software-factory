@@ -3,6 +3,8 @@
  * when an event arrives ("event, then refetch", over SSE or the fixtures' timer). Reloads are
  * coalesced: a burst of events while a load is in flight causes one more load, not one per event.
  */
+
+import type { LedgerEntry } from "@agentrail/contracts";
 import {
   createContext,
   type ReactNode,
@@ -15,7 +17,6 @@ import {
   useSyncExternalStore,
 } from "react";
 import type { RunEvent } from "@/model/events";
-import type { LedgerOutcome } from "@/model/insights";
 import type { InboxItem, Principal, RunDetail, RunSummary } from "@/model/types";
 import type { ConnectionState, FactoryClient, Unsubscribe } from "./client.ts";
 import type { FixtureControls } from "./fixture-client.ts";
@@ -163,9 +164,10 @@ export function useDiffViewed(id: string): Live<string[]> {
   return useLive(() => client.diffViewed(id), sub, `viewed:${id}`);
 }
 
-export function useLedger(): Live<LedgerOutcome[]> {
+/** The run ledger; reloaded when events arrive, since a finishing run adds or changes an entry. */
+export function useLedger(): Live<LedgerEntry[]> {
   const { client } = useFactory();
-  const sub = useCallback(() => () => {}, []);
+  const sub = useCallback((cb: (e: RunEvent) => void) => client.subscribe(cb), [client]);
   return useLive(() => client.listLedger(), sub, "ledger");
 }
 

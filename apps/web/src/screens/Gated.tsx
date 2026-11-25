@@ -23,8 +23,7 @@ export function NotAvailableYet({ title, text }: { title: string; text: string }
 }
 
 const WHY: Record<Need, string> = {
-  ledger:
-    "Insights read the run ledger, which arrives with API v0's ledger route (Milestone 1a, Wave 2).",
+  ledger: "Insights read the run ledger, and this data source has none.",
   catalog:
     "API v0 serves runs, their gates and events only. This screen arrives with Milestone 1b.",
 };
