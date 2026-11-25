@@ -195,7 +195,7 @@ describe("resume state", () => {
     try {
       await one.files.write(
         "run/codex/sessions/2026/11/25/rollout-1-abc.jsonl",
-        new TextEncoder().encode(JSON.stringify({ remote, tokens: [token, token] })),
+        new TextEncoder().encode(JSON.stringify({ remote, tokens: [token, `line\n${token}`] })),
       );
       await one.files.write(
         "run/codex/sessions/2026/11/25/rollout-1-other.jsonl",
@@ -221,6 +221,15 @@ describe("resume state", () => {
         "application/vnd.agentrail.harness-state+json",
       );
 
+      const stored = await blobs.get(archived.value.stateArchive?.hash ?? "");
+      if (!stored) throw Error("Expected a resume archive");
+      const archive = JSON.parse(new TextDecoder().decode(stored.content)) as {
+        files: { content: string }[];
+      };
+      for (const file of archive.files) {
+        const text = Buffer.from(file.content, "base64").toString();
+        expect(text.includes(token) || text.includes(remote)).toBe(false);
+      }
       const restored = await restoreState(
         two,
         "run/codex",
@@ -232,7 +241,7 @@ describe("resume state", () => {
       const read = async (path: string) => new TextDecoder().decode(await two.files.read(path));
       expect(JSON.parse(await read("run/codex/sessions/2026/11/25/rollout-1-abc.jsonl"))).toEqual({
         remote: "[redacted]",
-        tokens: ["[redacted]", "[redacted]"],
+        tokens: ["[redacted]", "line\n[redacted]"],
       });
       expect(await read("run/codex/projects/-new-repo/abc.jsonl")).toBe("claude");
       await expect(
