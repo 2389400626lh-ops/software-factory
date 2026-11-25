@@ -404,13 +404,21 @@ function decide(
   let group = groups[0]?.group;
   if (APPROVING.includes(decision)) {
     if (detail.order === "sequential") {
-      const current = currentSequentialGroup(state.opened.quorum, approvers(state));
-      if (current && !includesPrincipal(current.eligible, actor))
-        return refuse(
-          "not_eligible",
-          `group ${current.group} decides first; ${showPrincipal(actor)} is not in it`,
-        );
-      if (current) group = current.group;
+      // An approval counts while it helps fill the groups up to the current one. Seats are
+      // re-matched each time, so someone who approved early can move to a later group.
+      const counted = approvers(state);
+      const current = currentSequentialGroup(state.opened.quorum, counted);
+      if (current) {
+        const prefix = state.opened.quorum.slice(0, state.opened.quorum.indexOf(current) + 1);
+        const before = assignSeats(prefix, counted).filled;
+        const after = assignSeats(prefix, [...counted, actor]);
+        if (after.filled <= before)
+          return refuse(
+            "not_eligible",
+            `group ${current.group} decides first; ${showPrincipal(actor)} can't help fill it`,
+          );
+        group = after.groupOf[counted.length] ?? group;
+      }
     } else {
       const counted = [...approvers(state), actor];
       group = assignSeats(state.opened.quorum, counted).groupOf[counted.length - 1] ?? group;
