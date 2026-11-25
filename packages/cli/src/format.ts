@@ -29,6 +29,26 @@ export function formatHuman(report: ValidationReport): string {
   return `${lines.join("\n")}\n`;
 }
 
+/**
+ * One problem as `--json` prints it. Every problem has the same keys in the same order, with
+ * `null` where a key doesn't apply, so a tool can read them without checking which exist.
+ * `params` is the exception: only `schema` problems have it.
+ */
+export function problemJson(p: Problem): Record<string, unknown> {
+  return {
+    severity: p.severity,
+    code: p.code,
+    message: p.message,
+    hint: p.hint ?? null,
+    file: p.file,
+    line: p.line,
+    column: p.column,
+    pointer: p.pointer ?? null,
+    keyword: p.keyword ?? null,
+    ...(p.params === undefined ? {} : { params: p.params }),
+  };
+}
+
 export function formatJson(report: ValidationReport): string {
-  return `${JSON.stringify(report, null, 2)}\n`;
+  return `${JSON.stringify({ ...report, problems: report.problems.map(problemJson) }, null, 2)}\n`;
 }

@@ -1,0 +1,513 @@
+/**
+ * `factory explain <workflow | run id>`: every effective value of a workflow, and which layer and
+ * file set it (architecture plan §3.3).
+ *
+ * A workflow's values come from more places than its own file:
+ *
+ * | Section | Values | Set by |
+ * |---|---|---|
+ * | workflow | metadata, artifacts, risk rules, params, … | the workflow, or a template it extends |
+ * | intake | the sources that start it | factory.yaml |
+ * | defaults | permissions, limits, runner, harness, model | factory.yaml, overridden field by field by the workflow |
+ * | stages | each stage's fields, and the runner it ends up with | the workflow or a base; a default |
+ * | gates | each gate the stages name | the workflow's `gates` first, else `.factory/gates/<name>.yaml`; the engine's default timeout |
+ * | approvals | each policy the stages name | the workflow's `approvals` first, else `.factory/approvals/` |
+ * | runners, profiles | each one named | its file |
+ * | run | a run's parameters | the run |
+ *
+ * Offline, the layers above the repository (pack defaults, team policy) aren't visible; the
+ * output says so rather than guessing.
+ *
+ * Given a run id, the run's `run.created` event names the workflow version and the digests it was
+ * pinned to. The values printed are the working tree's, so the explanation says whether they are
+ * still the ones the run started with.
+ */
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { DEFAULT_GATE_TIMEOUT_MS, digestOf } from "@agentrail/gates";
+import { resolveVerifyPlan } from "@agentrail/verify";
+import {
+  type EffectiveConfig,
+  type EffectiveDoc,
+  effectiveConfig,
+  type Leaf,
+  type LeafValue,
+  type Origin,
+  type Role,
+} from "./effective.ts";
+import { EXPLAIN_EXIT, type ExplainArgs, RUN_ID } from "./explain-args.ts";
+import { loadFactoryConfig } from "./gate-config.ts";
+import { allEvents, openLog, type StoreRuntime } from "./ledger.ts";
+import type { DocumentKind, Seams } from "./seams.ts";
+import { defaultStateDir } from "./up.ts";
+import { hasTemplate, isRec, type Rec, str } from "./util.ts";
+import { findFactoryDir, loadWorkspace } from "./workspace.ts";
+
+export type Section =
+  | "workflow"
+  | "intake"
+  | "defaults"
+  | "stages"
+  | "gates"
+  | "approvals"
+  | "runners"
+  | "profiles"
+  | "run";
+
+export interface ExplainedValue {
+  section: Section;
+  /** Readable path inside the section, such as `tests.run` or `implement.runner`. */
+  path: string;
+  value: LeafValue;
+  origin: Origin;
+  /** Set when the value isn't written at this path but inherited, such as `defaults.runner`. */
+  inheritedFrom: string | null;
+}
+
+export interface RunPin {
+  id: string;
+  template: { name: string; version: number; digest: string };
+  configDigest: string;
+  /** Whether the working tree's workflow still has the digest the run is pinned to. */
+  workflowUnchanged: boolean;
+  /** The same for the whole configuration digest; null when it can't be computed offline. */
+  configUnchanged: boolean | null;
+}
+
+export interface Explanation {
+  workflow: { name: string; version: string | null; file: string };
+  /** Root first: the templates the workflow extends, then the workflow. */
+  chain: Array<{ file: string; source: string; role: "own" | "base" }>;
+  /** False when a base template isn't available, so its values are missing. */
+  complete: boolean;
+  /** Digest of the workflow's effective spec, and of everything a verification runs under. */
+  digests: { workflow: string; config: string | null };
+  run: RunPin | null;
+  values: ExplainedValue[];
+  notes: string[];
+}
+
+export interface ExplainRuntime extends StoreRuntime {
+  seams?: Seams;
+}
+
+const ENGINE_DEFAULT: Origin = {
+  layer: "engine",
+  role: "default",
+  file: null,
+  line: null,
+  column: null,
+  source: null,
+};
+
+const stripPrefix = (key: string, prefix: string) =>
+  key === prefix ? "" : key.startsWith(`${prefix}.`) ? key.slice(prefix.length + 1) : key;
+
+const join2 = (a: string, b: string) => (b === "" ? a : b.startsWith("[") ? `${a}${b}` : `${a}.${b}`);
+
+/** A leaf's key under `spec.<section>`, or undefined when it sits elsewhere. */
+function under(leaf: Leaf, ...path: string[]): string | undefined {
+  if (path.some((seg, i) => leaf.path[i] !== seg)) return undefined;
+  const prefix = path.join(".");
+  return leaf.key === prefix || leaf.key.startsWith(`${prefix}.`) || leaf.key.startsWith(`${prefix}[`)
+    ? leaf.key.slice(prefix.length).replace(/^\./, "")
+    : undefined;
+}
+
+const itemPath = (leaf: Leaf, path: string) => (leaf.item ? path : path);
+
+function findWorkflow(config: EffectiveConfig, ref: string): EffectiveDoc | undefined {
+  const [name, version] = ref.split("@");
+  return config.docs
+    .filter(
+      (d) =>
+        d.kind === "WorkflowTemplate" &&
+        d.name === name &&
+        (version === undefined || d.version === version),
+    )
+    .sort((a, b) => Number(b.version ?? 0) - Number(a.version ?? 0))[0];
+}
+
+/** The explanation of one workflow, from a loaded configuration. No output, no store. */
+export function explainWorkflow(config: EffectiveConfig, wf: EffectiveDoc): Explanation {
+  const values: ExplainedValue[] = [];
+  const notes: string[] = [];
+  const add = (
+    section: Section,
+    path: string,
+    value: LeafValue,
+    origin: Origin,
+    inheritedFrom: string | null = null,
+  ) => values.push({ section, path, value, origin, inheritedFrom });
+  const spec = isRec(wf.value.spec) ? wf.value.spec : {};
+  const doc = (kind: DocumentKind, name: string) =>
+    config.docs.find((d) => d.kind === kind && d.name === name);
+  /** Another document's `spec` leaves, as values of `section` under `name`. */
+  const addFile = (section: Section, role: Role, file: EffectiveDoc) => {
+    for (const leaf of file.leaves) {
+      const rest = under(leaf, "spec");
+      if (rest === undefined) continue;
+      add(section, join2(file.name, rest), leaf.value, { ...leaf.origin, role });
+    }
+  };
+
+  if (!wf.complete)
+    notes.push(
+      `${wf.name} extends a template that isn't in .factory/workflows (pack templates aren't available offline), so the values that template sets are missing here.`,
+    );
+  notes.push(
+    "Layers above the repository (pack defaults, team policy on the coordinator) aren't visible offline; a team-policy floor can still tighten a value shown here.",
+  );
+
+  // workflow: everything in the workflow's own document that no other section shows.
+  const elsewhere = ["stages", "gates", "approvals", "defaults"];
+  for (const leaf of wf.leaves) {
+    if (leaf.path[0] === "spec" && elsewhere.includes(String(leaf.path[1]))) continue;
+    add("workflow", itemPath(leaf, leaf.key), leaf.value, leaf.origin);
+  }
+
+  // intake: the factory.yaml sources that start this workflow.
+  const factory = config.docs.find((d) => d.kind === "Factory");
+  const factorySpec = factory && isRec(factory.value.spec) ? factory.value.spec : {};
+  const intake = isRec(factorySpec.intake) ? factorySpec.intake : {};
+  const sources = Array.isArray(intake.sources) ? intake.sources : [];
+  const mine = new Set<number>();
+  sources.forEach((source, i) => {
+    const ref = isRec(source) ? str(source.workflow) : undefined;
+    if (ref === undefined) return;
+    const [name, version] = ref.split("@");
+    if (name === wf.name && (version === undefined || version === wf.version)) mine.add(i);
+  });
+  for (const leaf of factory?.leaves ?? []) {
+    const p = leaf.path;
+    if (p[0] !== "spec" || p[1] !== "intake") continue;
+    if (p[2] === "sources" && !mine.has(p[3] as number)) continue;
+    if (p[2] === "admission" && mine.size === 0) continue;
+    add("intake", stripPrefix(leaf.key, "spec.intake"), leaf.value, {
+      ...leaf.origin,
+      role: "factory",
+    });
+  }
+  if (factory && mine.size === 0)
+    notes.push(`No intake source in ${factory.file} starts ${wf.name}.`);
+
+  // defaults: factory.yaml's, overridden field by field by the workflow's.
+  const defaults = new Map<string, { value: LeafValue; origin: Origin; item: boolean }>();
+  const defaultLists = new Set<string>();
+  for (const [source, role] of [
+    [factory, "factory"],
+    [wf, undefined],
+  ] as const) {
+    const fresh = new Set<string>();
+    for (const leaf of source?.leaves ?? []) {
+      const rest = under(leaf, "spec", "defaults");
+      if (rest === undefined) continue;
+      // A list is replaced whole, not merged item by item.
+      if (leaf.item && defaultLists.has(rest) && !fresh.has(rest))
+        for (const key of [...defaults.keys()])
+          if (key.startsWith(`${rest}=`)) defaults.delete(key);
+      if (leaf.item) {
+        defaultLists.add(rest);
+        fresh.add(rest);
+      }
+      defaults.set(leaf.item ? `${rest}=${JSON.stringify(leaf.value)}` : rest, {
+        value: leaf.value,
+        origin: role === undefined ? leaf.origin : { ...leaf.origin, role },
+        item: leaf.item,
+      });
+    }
+  }
+  for (const [key, d] of defaults) add("defaults", d.item ? key.replace(/=.*$/s, "") : key, d.value, d.origin);
+  const defaultRunner = defaults.get("runner");
+
+  // stages: every field, and the runner a stage inherits when it names none.
+  const stages = Array.isArray(spec.stages) ? spec.stages.filter(isRec) : [];
+  for (const leaf of wf.leaves) {
+    const rest = under(leaf, "spec", "stages");
+    if (rest !== undefined) add("stages", rest.replace(/^\[([^\]]+)\]/, "$1"), leaf.value, leaf.origin);
+  }
+  const RUNS_IN_A_SANDBOX = new Set(["agent", "gate", "verify_live"]);
+  for (const stage of stages) {
+    const id = String(stage.id ?? "?");
+    if (stage.runner === undefined && defaultRunner && RUNS_IN_A_SANDBOX.has(String(stage.kind)))
+      add("stages", `${id}.runner`, defaultRunner.value, defaultRunner.origin, "defaults.runner");
+  }
+
+  // gates: the workflow's own first, then .factory/gates/<name>.yaml.
+  const inlineGates = isRec(spec.gates) ? spec.gates : {};
+  const gateNames = new Set<string>(Object.keys(inlineGates));
+  for (const stage of stages)
+    for (const g of Array.isArray(stage.gates) ? stage.gates : [])
+      if (typeof g === "string" && !hasTemplate(g)) gateNames.add(g);
+  const runnerNames = new Set<string>();
+  const noteRunner = (v: unknown) => {
+    if (typeof v === "string" && v !== "" && !hasTemplate(v)) runnerNames.add(v);
+  };
+  if (defaultRunner) noteRunner(defaultRunner.value);
+  for (const stage of stages) noteRunner(stage.runner);
+  for (const name of gateNames) {
+    const inline = inlineGates[name];
+    const file = doc("Gate", name);
+    let gateSpec: Rec | undefined;
+    if (isRec(inline)) {
+      gateSpec = inline;
+      for (const leaf of wf.leaves) {
+        const rest = under(leaf, "spec", "gates", name);
+        if (rest !== undefined) add("gates", join2(name, rest), leaf.value, leaf.origin);
+      }
+      if (file)
+        notes.push(
+          `Gate ${name} is defined in the workflow and in ${file.file}; the workflow's definition wins and the file is not used.`,
+        );
+    } else if (file) {
+      gateSpec = isRec(file.value.spec) ? file.value.spec : {};
+      addFile("gates", "gate", file);
+    } else {
+      notes.push(
+        `Gate ${name} is named by a stage but defined nowhere (run \`factory validate\`).`,
+      );
+      continue;
+    }
+    if (gateSpec.timeout === undefined)
+      add("gates", `${name}.timeout`, `${DEFAULT_GATE_TIMEOUT_MS / 60_000}m`, ENGINE_DEFAULT);
+    noteRunner(gateSpec.runner);
+  }
+
+  // approvals: the workflow's own first, then .factory/approvals/<name>.yaml.
+  const inlineApprovals = isRec(spec.approvals) ? spec.approvals : {};
+  const approvalNames = new Set<string>(Object.keys(inlineApprovals));
+  for (const stage of stages)
+    for (const field of ["approval", "policy"] as const) {
+      const v = stage[field];
+      if (typeof v !== "string") continue;
+      if (hasTemplate(v))
+        notes.push(`Stage ${String(stage.id)} picks its approval policy when it runs: ${v}`);
+      else approvalNames.add(v);
+    }
+  for (const name of approvalNames) {
+    if (isRec(inlineApprovals[name])) {
+      for (const leaf of wf.leaves) {
+        const rest = under(leaf, "spec", "approvals", name);
+        if (rest !== undefined) add("approvals", join2(name, rest), leaf.value, leaf.origin);
+      }
+      continue;
+    }
+    const file = doc("ApprovalPolicy", name);
+    if (file) addFile("approvals", "approval", file);
+    else
+      notes.push(
+        `Approval policy ${name} is named by a stage but defined nowhere (run \`factory validate\`).`,
+      );
+  }
+
+  // runners and profiles: the files named.
+  for (const name of runnerNames) {
+    const file = doc("Runner", name);
+    if (file) addFile("runners", "runner", file);
+    else notes.push(`Runner ${name} is named but .factory/runners/ has no such runner.`);
+  }
+  const profileNames = new Set<string>();
+  const defaultProfile = isRec(spec.defaults) ? spec.defaults.profile : undefined;
+  for (const v of [defaultProfile, ...stages.map((s) => s.profile)]) {
+    if (typeof v !== "string") continue;
+    if (!hasTemplate(v)) profileNames.add(v);
+  }
+  for (const stage of stages)
+    if (typeof stage.profile === "string" && hasTemplate(stage.profile))
+      notes.push(`Stage ${String(stage.id)} picks its profile when it runs: ${stage.profile}`);
+  for (const name of profileNames) {
+    const file = doc("TaskProfile", name);
+    if (file) addFile("profiles", "profile", file);
+    else notes.push(`Profile ${name} is named but .factory/profiles/ has no such profile.`);
+  }
+
+  return {
+    workflow: { name: wf.name, version: wf.version, file: wf.file },
+    chain: wf.chain,
+    complete: wf.complete,
+    digests: { workflow: "", config: null },
+    run: null,
+    values,
+    notes,
+  };
+}
+
+const ROLE_WORDS: Record<Role, string> = {
+  own: "workflow",
+  base: "base",
+  factory: "factory.yaml",
+  gate: "gate file",
+  approval: "approval file",
+  runner: "runner file",
+  profile: "profile file",
+  default: "engine default",
+  params: "run parameters",
+};
+
+function originLabel(o: Origin): string {
+  const what = o.role === "base" && o.source ? `base ${o.source}` : ROLE_WORDS[o.role];
+  if (o.file === null) return what;
+  return `${what}  ${o.file}${o.line === null ? "" : `:${o.line}:${o.column ?? 1}`}`;
+}
+
+const SECTIONS: Section[] = [
+  "run",
+  "workflow",
+  "intake",
+  "defaults",
+  "stages",
+  "gates",
+  "approvals",
+  "runners",
+  "profiles",
+];
+
+export function formatExplanation(e: Explanation): string {
+  const lines: string[] = [];
+  const label = e.workflow.version === null ? e.workflow.name : `${e.workflow.name}@${e.workflow.version}`;
+  lines.push(`factory explain: workflow ${label}  ${e.workflow.file}`);
+  if (e.chain.length > 1)
+    lines.push(`extends: ${e.chain.map((c) => `${c.source} (${c.file})`).join(" → ")}`);
+  lines.push(`workflow digest: ${e.digests.workflow}`);
+  if (e.digests.config !== null) lines.push(`config digest:   ${e.digests.config}`);
+  if (e.run) {
+    const r = e.run;
+    lines.push("");
+    lines.push(
+      `run ${r.id}: pinned to ${r.template.name}@${r.template.version} (${r.template.digest})`,
+    );
+    lines.push(
+      r.workflowUnchanged
+        ? r.configUnchanged === false
+          ? "  The workflow is unchanged since the run started, but a gate or runner it uses has changed: the values below are not all the run's."
+          : "  The configuration is unchanged since the run started: the values below are the run's."
+        : "  The workflow has changed since the run started. The run keeps the version it started with; the values below are the working tree's, not the run's.",
+    );
+  }
+  const width = Math.min(
+    64,
+    e.values.reduce((w, v) => Math.max(w, v.path.length + JSON.stringify(v.value).length + 3), 0),
+  );
+  for (const section of SECTIONS) {
+    const rows = e.values.filter((v) => v.section === section);
+    if (rows.length === 0) continue;
+    lines.push("");
+    lines.push(section);
+    for (const v of rows) {
+      const left = `${v.path} = ${JSON.stringify(v.value)}`;
+      const via = v.inheritedFrom === null ? "" : `  (from ${v.inheritedFrom})`;
+      lines.push(`  ${left.padEnd(width)}  ${originLabel(v.origin)}${via}`);
+    }
+  }
+  if (e.notes.length > 0) {
+    lines.push("");
+    for (const note of e.notes) lines.push(`note: ${note}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export async function explain(args: ExplainArgs, rt: ExplainRuntime): Promise<number> {
+  const found = findFactoryDir(args.dir, rt.cwd);
+  if (!found.ok) {
+    rt.err(`factory: ${found.error}\n`);
+    return EXPLAIN_EXIT.notFound;
+  }
+  const config = effectiveConfig(loadWorkspace(found.root));
+  let ref = args.subject;
+  let pin: Omit<RunPin, "workflowUnchanged" | "configUnchanged"> | undefined;
+  let params: Rec | undefined;
+
+  if (RUN_ID.test(args.subject)) {
+    const dir = args.stateDir ? resolve(rt.cwd, args.stateDir) : defaultStateDir(rt.cwd);
+    // Opening a store creates it; a run can only be in one that already exists.
+    if (!existsSync(join(dir, "factory.sqlite"))) {
+      rt.err(
+        `factory: no event store in ${dir}; a run is explained from the store \`factory up\` or \`factory gate run --state-dir\` wrote (pass --state-dir)\n`,
+      );
+      return EXPLAIN_EXIT.error;
+    }
+    let log: Awaited<ReturnType<typeof openLog>>;
+    try {
+      log = await openLog(rt, dir);
+    } catch (error) {
+      rt.err(`factory: cannot open the event store in ${dir}: ${String(error)}\n`);
+      return EXPLAIN_EXIT.error;
+    }
+    try {
+      for (const event of await allEvents(log.source)) {
+        if (event.type !== "run.created" || event.payload.runId !== args.subject) continue;
+        pin = {
+          id: event.payload.runId,
+          template: event.payload.template,
+          configDigest: event.payload.configDigest,
+        };
+        params = isRec(event.payload.params) ? event.payload.params : undefined;
+      }
+    } finally {
+      await log.close();
+    }
+    if (!pin) {
+      rt.err(`factory: no run ${args.subject} in ${dir}\n`);
+      return EXPLAIN_EXIT.notFound;
+    }
+    ref = `${pin.template.name}@${pin.template.version}`;
+  }
+
+  const wf = findWorkflow(config, ref);
+  if (!wf) {
+    const names = config.docs
+      .filter((d) => d.kind === "WorkflowTemplate")
+      .map((d) => (d.version === null ? d.name : `${d.name}@${d.version}`));
+    rt.err(
+      `factory: no workflow ${ref} in ${config.ws.rootDisplay}/workflows${
+        pin ? ` (run ${pin.id} is pinned to it; it has been removed or renamed since)` : ""
+      }. Workflows: ${names.join(", ") || "none"}\n`,
+    );
+    return EXPLAIN_EXIT.notFound;
+  }
+
+  const explanation = explainWorkflow(config, wf);
+  explanation.digests.workflow = await digestOf(wf.value.spec);
+  // The configuration digest covers the workflow, its gates and its runners. It is defined for
+  // workflows the verify pipeline runs: one gate stage, in a directory that validates.
+  const loaded = loadFactoryConfig(found.root, rt.seams);
+  if (loaded.ok && loaded.config) {
+    const resolved = await resolveVerifyPlan(
+      loaded.config,
+      wf.version === null ? wf.name : `${wf.name}@${wf.version}`,
+    );
+    if (resolved.ok) explanation.digests.config = resolved.plan.configDigest;
+  } else if (!loaded.ok)
+    explanation.notes.push(`${config.ws.rootDisplay}/ does not validate: run \`factory validate\`.`);
+
+  if (pin) {
+    explanation.run = {
+      ...pin,
+      workflowUnchanged: explanation.digests.workflow === pin.template.digest,
+      configUnchanged:
+        explanation.digests.config === null ? null : explanation.digests.config === pin.configDigest,
+    };
+    const runOrigin: Origin = {
+      layer: "run",
+      role: "params",
+      file: null,
+      line: null,
+      column: null,
+      source: pin.id,
+    };
+    for (const [key, value] of Object.entries(params ?? {}))
+      explanation.values.unshift({
+        section: "run",
+        path: `params.${key}`,
+        value:
+          value === null || ["string", "number", "boolean"].includes(typeof value)
+            ? (value as LeafValue)
+            : JSON.stringify(value),
+        origin: runOrigin,
+        inheritedFrom: null,
+      });
+  }
+
+  rt.out(args.json ? `${JSON.stringify(explanation, null, 2)}\n` : formatExplanation(explanation));
+  return EXPLAIN_EXIT.ok;
+}

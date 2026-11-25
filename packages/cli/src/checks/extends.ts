@@ -25,12 +25,13 @@ export function parseExtends(s: string): ExtendsRef | undefined {
   return { name: m[1] as string, version: m[2] };
 }
 
-function versionOf(e: DocEntry): string | undefined {
+export function versionOf(e: DocEntry): string | undefined {
   const v = isRec(e.data) && isRec(e.data.metadata) ? e.data.metadata.version : undefined;
   return typeof v === "number" || typeof v === "string" ? String(v) : undefined;
 }
 
-function findBase(ws: Workspace, ref: ExtendsRef): DocEntry | undefined {
+/** The template an `extends:` names: that version, or the highest one when none is given. */
+export function findBase(ws: Workspace, ref: ExtendsRef): DocEntry | undefined {
   const matches = entriesOf(ws, "WorkflowTemplate").filter(
     (e) => e.name === ref.name && (ref.version === undefined || versionOf(e) === ref.version),
   );
@@ -134,7 +135,7 @@ function deepMerge(base: unknown, over: unknown): unknown {
 }
 
 /** An overlay value for a list field: `{ add: [...], remove: [...] }`. */
-function isListOp(v: unknown): v is { add?: unknown; remove?: unknown } {
+export function isListOp(v: unknown): v is { add?: unknown; remove?: unknown } {
   if (!isRec(v)) return false;
   const keys = Object.keys(v);
   return keys.length > 0 && keys.every((k) => k === "add" || k === "remove");

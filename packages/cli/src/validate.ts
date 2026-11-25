@@ -6,6 +6,7 @@ import { checkNames } from "./checks/names.ts";
 import { checkReferences } from "./checks/references.ts";
 import { checkSchema } from "./checks/schema.ts";
 import { checkStageIds } from "./checks/stages.ts";
+import { hintFor } from "./hints.ts";
 import { finalizeProblems, type Problem } from "./problems.ts";
 import { Reporter } from "./report.ts";
 import type { Kind, Seams } from "./seams.ts";
@@ -70,13 +71,18 @@ export function validateFactory(options: ValidateOptions): ValidationReport {
       ok: false,
       root: options.dir ?? ".",
       files: [],
-      problems: [problem],
+      problems: [withHint(problem)],
       summary: { errors: 1, warnings: 0, files: 0 },
       seams: describeSeams(seams),
     };
   }
 
   return check(loadWorkspace(found.root), seams);
+}
+
+function withHint(p: Problem): Problem {
+  const hint = hintFor(p);
+  return hint === undefined ? p : { ...p, hint };
 }
 
 function check(ws: Workspace, seams: Seams): ValidationReport {
@@ -121,7 +127,7 @@ function check(ws: Workspace, seams: Seams): ValidationReport {
     checkCel(e, kind, seams.cel, world, r);
   }
 
-  const final = finalizeProblems(problems);
+  const final = finalizeProblems(problems).map(withHint);
   const errors = final.filter((p) => p.severity === "error").length;
   const warnings = final.length - errors;
   return {
