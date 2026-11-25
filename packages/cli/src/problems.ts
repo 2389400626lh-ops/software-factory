@@ -16,6 +16,8 @@ export interface Problem {
   keyword?: string;
   /** For `schema` problems: the keyword's details, such as `{ missingProperty: "policy" }`. */
   params?: Readonly<Record<string, unknown>>;
+  /** What to change to fix it, in one sentence (see hints.ts). */
+  hint?: string;
 }
 
 export function compareProblems(a: Problem, b: Problem): number {
