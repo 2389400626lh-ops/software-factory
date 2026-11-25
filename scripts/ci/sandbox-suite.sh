@@ -2,7 +2,7 @@
 # Hook (P0-06, P0-17): the Docker and SSH sandbox conformance suite.
 #
 # Delegates to packages/sandbox/fixtures/check.sh. That script starts an sshd container
-# on 127.0.0.1:57122, makes a throwaway Ed25519 key and pins the server host key, then runs
+# on an ephemeral 127.0.0.1 port, makes a throwaway Ed25519 key and pins the server host key, then runs
 # `bun run check` with the Docker and SSH suites enabled. It is slow (about 100 s).
 #
 # check.sh skips with exit 0 when Docker is missing. That is right on a laptop and wrong in

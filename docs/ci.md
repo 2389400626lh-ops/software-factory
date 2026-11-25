@@ -55,7 +55,7 @@ Locally, a hook whose code exists but whose input is missing (no `SF_TEST_POSTGR
 
 To narrow this later, add a changed-paths step to `detect` and gate both jobs on it, keeping `push` to `main` unconditional. Skipped jobs count as passed in `CI passed`, so a gate would not break branch protection.
 
-Both suites bind fixed ports and fixed container names on `127.0.0.1`: `57122` (sshd) for the sandbox suite, `59000`–`59041` for the gateway, and containers named `sf-p0-17-*` and `sf-p0-08-*`. Each job runs on its own runner, so there is no clash in CI. `bun run ci` runs them one after the other, and it must: the gateway's mutation check edits broker source while the sandbox suite reads it.
+The sandbox suite publishes its sshd fixture on an ephemeral `127.0.0.1` port (P1-29; it passes the port to the tests as `SANDBOX_SSH_PORT`). The gateway suite binds fixed ports `59000`–`59041`. Containers are named `sf-p0-17-*` and `sf-p0-08-*`, all on `127.0.0.1`. Each job runs on its own runner, so there is no clash in CI. `bun run ci` runs them one after the other, and it must: the gateway's mutation check edits broker source while the sandbox suite reads it.
 
 ### Adding a hook
 
