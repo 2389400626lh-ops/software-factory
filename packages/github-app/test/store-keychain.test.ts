@@ -33,9 +33,9 @@ function fakeSecurity() {
     const o: { s?: string; a?: string; w?: string; keychain?: string } = {};
     for (let i = 1; i < tokens.length; i++) {
       const t = tokens[i] as string;
-      if (t === "-s" || t === "-a") o[t.slice(1) as "s" | "a"] = tokens[++i];
+      if (t === "-s" || t === "-a") o[t.slice(1) as "s" | "a"] = tokens[++i] ?? "";
       // find's -w is "print the password"; add's takes the password.
-      else if (t === "-w" && tokens[0] === "add-generic-password") o.w = tokens[++i];
+      else if (t === "-w" && tokens[0] === "add-generic-password") o.w = tokens[++i] ?? "";
       else if (t === "-U" || t === "-w") continue;
       else o.keychain = t;
     }
