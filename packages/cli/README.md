@@ -219,6 +219,24 @@ Details (routes, SSE resume, Host/Origin checks, static serving): [packages/serv
 
 Starts the local server and polls pull requests every 30 seconds, verifying each new head (`@agentrail/intake`, `@agentrail/verify`). Repeat `--repo owner/name` to choose repositories; without `--repo` it reads `filter.repos` from the `github.pull_request` intake sources in the nearest `.factory/factory.yaml`. It authenticates as a stored GitHub App when one exists (`--app <slug>` picks one when there are several); `--github-token` uses `GITHUB_TOKEN` instead. At startup it prints which identity it uses and whether that identity can write the "Factory gates" check run. The poller resumes from the state directory after a restart. The web app's "Re-run" button re-verifies through the same pipeline.
 
+### `factory up --agents`
+
+Runs agent work in the same process: a labelled issue, a `schedule.cron` source or the web app's New work item form becomes a run of the factory's workflows (the built-in `dev.issue-to-pr`, or the repository's overlay of it). The wiring is `src/up-agents.ts`; its header lists every piece and where it comes from.
+
+```sh
+export ANTHROPIC_API_KEY=…        # read by the model proxy only; never written or passed to a sandbox
+bun packages/cli/src/bin.ts up --agents --owner <your-github-login> --dev-unsafe-local-sandbox
+```
+
+| Flag | |
+|---|---|
+| `--agents` | Starts the workflow engine, scheduler and coordinator over the event store; the model proxy on `127.0.0.1` (one `sfrun_` token per run, with the run's budget, revoked when the run ends); `factory-net git-proxy` as a supervised subprocess (`FACTORY_NET_BIN`, else `go/factory-net/bin/factory-net`, else `PATH`); the agent stage executor (Claude Code and Codex); the GitHub effectors with the App's bot login; issue and schedule intake (rejections answered with a comment); GitHub reviews on the bound head as approval decisions; OTLP spans when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Combines with `--verify` |
+| `--owner <login>` | Your GitHub login, so the labels you apply, your GitHub reviews and your web-app decisions are one person. Without it the owner is your OS user name |
+| `--dev-unsafe-local-sandbox` | Development only. Agents run on this machine **without isolation**, as you, with your files and network. Docker sandboxes need the egress gateway (a per-run network that reaches only the two proxies), which this build doesn't have, so without this flag a pool of Docker or local providers is refused at startup |
+| `--repo`, `--app`, `--github-token` | As for `--verify`. Repositories default to `filter.repos` of the issue intake sources; all must belong to the App installation's owner |
+
+Gates run in the 1a verifier (`@agentrail/verify`'s `createGatePassRunner`): the pushed change is read with local git, each `gate.*` event is recorded through the engine, waivers and resolutions in the run's log count, and a failed pass goes back to the agent as structured feedback. The pass is published as the "Factory gates" check run once the draft pull request exists. Blobs (plans, triage results, transcripts, gate evidence) live in `<state-dir>/evidence/`.
+
 ## `factory github-app`
 
 - `factory github-app create [--org <org>] [--preset 1a|1b] [--webhook-url <url>] [--ghes <host>] [--name <name>] [--no-wait]` opens GitHub's App registration page, saves the credentials locally (`@agentrail/github-app`), and prints the install link. By default it then waits for the installation and saves its id; `--no-wait` returns after printing the link.

@@ -1,0 +1,772 @@
+/**
+ * `factory up --agents`: the Milestone 1b pieces in one process, so a labelled issue becomes a
+ * run of `dev.issue-to-pr` (triage, a plan approved for medium and high risk, an implementation
+ * in a sandbox, the 1a gates with failures fed back, a draft pull request, review, merge), with
+ * the owner deciding in the web app.
+ *
+ * | Piece | From |
+ * |---|---|
+ * | workflows, from `.factory/` | `compileFactory` (@agentrail/workflow), agents from `.factory/agents/` or the defaults |
+ * | engine, scheduler, coordinator | @agentrail/workflow over the event store `factory up` already opened |
+ * | approvals, budget, estimate | `approvalPolicies` (@agentrail/approvals), `budgetPolicy`, `costEstimator` (@agentrail/budgets) |
+ * | agent stages | `createAgentStageExecutor` per attempt (up-executor.ts) over an egress lane (up-sandboxes.ts) |
+ * | model proxy | @agentrail/model-proxy on 127.0.0.1, one `sfrun_` token per run (up-model-proxy.ts) |
+ * | git proxy | `factory-net git-proxy`, supervised (up-git-proxy.ts) |
+ * | gate passes, blobs, check runs | `createGatePassRunner`, `directoryBlobStore`, `createAgentCheckPublisher` (@agentrail/verify) |
+ * | effectors | `createEffectors` (@agentrail/effectors), with the App's bot login and the web app's URL |
+ * | intake | `createWorkIntake` (@agentrail/intake): issue and schedule sources |
+ * | GitHub reviews | up-reviews.ts, into `Coordinator.act` |
+ * | telemetry | up-telemetry.ts, when an OTLP endpoint is set |
+ *
+ * `prepareAgents` builds everything and checks what can be checked before anything starts (the
+ * configuration compiles, a pool can run agents, a GitHub identity, factory-net). `start(url)`
+ * starts the loops once the server listens; `close()` stops them in reverse order: intake and
+ * reviews, then the scheduler (which hands running attempts back), then the proxies.
+ */
+import { hostname } from "node:os";
+import { join } from "node:path";
+import {
+  type AgentStageDeps,
+  createGitSkillFetcher,
+  DEFAULT_AGENTS,
+  defaultAgentsFactoryDir,
+  type HarnessFactory,
+  loadAgent,
+  type SkillFetcher,
+} from "@agentrail/agent-stage";
+import { approvalPolicies } from "@agentrail/approvals";
+import { budgetPolicy, costEstimator } from "@agentrail/budgets";
+import { compile as compileCel, evaluate as evaluateCel, fromValue } from "@agentrail/cel";
+import type {
+  Admission,
+  FactoryEvent,
+  Limits,
+  Principal,
+  RunActionRequest,
+  WorkflowsResponse,
+} from "@agentrail/contracts";
+import { createEffectors } from "@agentrail/effectors";
+import { createGitHubClient, type GitHubClient } from "@agentrail/github";
+import type { CredentialStore } from "@agentrail/github-app";
+import {
+  type Connection,
+  createWorkIntake,
+  type RejectionNotice,
+  reader,
+  repository,
+  type WorkSourceConfig,
+} from "@agentrail/intake";
+import type { Price } from "@agentrail/model-proxy";
+import type { SandboxProvider } from "@agentrail/sandbox";
+import type { CoreSource } from "@agentrail/server";
+import type { EventStore } from "@agentrail/store";
+import {
+  buildEvaluators,
+  createAgentCheckPublisher,
+  createGatePassRunner,
+  directoryBlobStore,
+  type GitAuth,
+  gitChangeSource,
+  type JudgeAccess,
+  type VerifierSettings,
+} from "@agentrail/verify";
+import {
+  type AgentStageRequest,
+  type BlobStore,
+  type CompiledFactory,
+  type CompiledWorkflow,
+  type Coordinator,
+  compileFactory,
+  createCoordinator,
+  createScheduler,
+  type Effector,
+  type FactoryDocument,
+  type GitProxy,
+  type LoadAgent,
+  type Result,
+  readFactoryDir,
+  type SchedulerOptions,
+  workflowEngine,
+} from "@agentrail/workflow";
+import { gitAuthFor, judgeFrom } from "./gate.ts";
+import type { UpArgs } from "./up-args.ts";
+import { laneExecutor } from "./up-executor.ts";
+import { FACTORY_NET_MISSING, findFactoryNet, superviseGitProxy } from "./up-git-proxy.ts";
+import {
+  type BotIdentity,
+  botIdentity,
+  repoResolver,
+  repositoryOwner,
+  resolverInputs,
+} from "./up-github.ts";
+import { type ModelProxy, startModelProxy } from "./up-model-proxy.ts";
+import { createReviewBridge } from "./up-reviews.ts";
+import { type AgentSandboxes, agentSandboxes, poolRefusal } from "./up-sandboxes.ts";
+import { runTelemetry } from "./up-telemetry.ts";
+import { upConnection } from "./up-verify.ts";
+
+/** What tests (and later adapters) can replace. Everything has a production default. */
+export interface AgentsRuntime {
+  /** The GitHub connection. Default: the stored App (or GITHUB_TOKEN with --github-token). */
+  connection?: Connection;
+  credentials?: CredentialStore;
+  /** The bot the factory acts as. Default: the App's `<slug>[bot]`, or the token's user. */
+  bot?: BotIdentity;
+  env?: Record<string, string | undefined>;
+  /** Replaces the supervised factory-net git proxy. */
+  gitProxy?: GitProxy;
+  /** The upstream credential the git proxy adds. Default: the connection's installation token. */
+  gitCredential?: AgentStageDeps["gitCredential"];
+  /** Model proxy prices (enables dollar caps) and an upstream fetch (tests). */
+  prices?: Record<string, Price>;
+  modelFetch?: typeof fetch;
+  /** The Docker egress gateway's sandboxes (P1-30). */
+  gateway?: AgentSandboxes;
+  localProvider?: SandboxProvider;
+  harnesses?: (request: AgentStageRequest) => Readonly<Record<string, HarnessFactory>>;
+  skills?: SkillFetcher;
+  /** Where gates and the change source fetch a repository. Default `https://<host>/<slug>.git`. */
+  cloneUrl?: (repo: string) => string;
+  gitAuth?: GitAuth;
+  resolveRepo?: SchedulerOptions["resolveRepo"];
+  /** The verifier sandbox for execution gates. Default: Docker. */
+  verifier?: VerifierSettings;
+  judge?: JudgeAccess;
+  /** Intake and GitHub review polling (default 30 s). */
+  intervalMs?: number;
+  /** The scheduler's idle poll and the run watcher (default 1 s). */
+  pollMs?: number;
+  leaseTtlMs?: number;
+  heartbeatMs?: number;
+  maxConcurrent?: number;
+  telemetryFetch?: typeof fetch;
+  now?: () => number;
+}
+
+/** The coordinator the server calls; `fallback` takes actions on runs the engine doesn't know. */
+export type RoutedCoordinator = Coordinator & {
+  fallback?: (runId: string, action: RunActionRequest) => Promise<Result<void>>;
+};
+
+export type AgentsStarted = {
+  coordinator: RoutedCoordinator;
+  blobs: BlobStore;
+  workflows: () => WorkflowsResponse;
+  factory: CompiledFactory;
+  modelProxy: ModelProxy;
+  engine: ReturnType<typeof workflowEngine>;
+  scheduler: ReturnType<typeof createScheduler>;
+  /** One intake scan and one review pass now (tests; the loops do this on their own). */
+  pollOnce(): Promise<void>;
+  /** Starts the loops. `url` is the web app's base URL, for pull request bodies and check runs. */
+  start(url: string): void;
+  close(): Promise<void>;
+};
+
+const fail = (message: string): never => {
+  throw new Error(message);
+};
+
+/** Agents from `.factory/agents/`, else the defaults the factory ships. */
+export function agentLoader(factoryDir: string): LoadAgent {
+  return async (name) => {
+    const own = await loadAgent(factoryDir, name);
+    if (own.ok) return own;
+    if (
+      own.error.code === "agent_not_found" &&
+      (DEFAULT_AGENTS as readonly string[]).includes(name)
+    )
+      return loadAgent(defaultAgentsFactoryDir(), name);
+    return {
+      ok: false,
+      error: {
+        code: own.error.code,
+        message: own.error.problems.map((p) => p.message).join("; ") || own.error.code,
+      },
+    };
+  };
+}
+
+/** The effectors' names and approval needs, without a client (for compile and the engine). */
+const EFFECTOR_SHAPES = createEffectors({
+  client: createGitHubClient({
+    baseUrl: "https://github.invalid",
+    tokenProvider: { readOnly: true, getToken: async () => ({ ok: true, value: "" }) },
+  }),
+  owner: "none",
+  botLogin: "none",
+  runBaseUrl: "http://127.0.0.1",
+}).map((e) => ({ name: e.name, requiresApproval: e.requiresApproval }));
+
+/** The workflows view (`GET workflows`) from the compiled factory. */
+export function workflowsResponse(factory: CompiledFactory): WorkflowsResponse {
+  return factory.workflows.map((w) => ({
+    name: w.pin.name,
+    version: w.pin.version,
+    digest: w.pin.digest,
+    ...(w.definition.metadata.description === undefined
+      ? {}
+      : { description: w.definition.metadata.description }),
+    source: { path: w.source.file, ...(w.source.extends ? { extends: w.source.extends } : {}) },
+    stages: w.definition.spec.stages.map((s) => ({
+      id: s.id,
+      kind: s.kind,
+      ...(s.when === undefined ? {} : { when: s.when }),
+      ...(s.kind === "agent" ? { agent: s.agent ?? s.id } : {}),
+      ...((s.kind === "agent" || s.kind === "gate") && s.gates ? { gates: s.gates } : {}),
+      ...(s.kind === "approval" ? { approval: s.policy } : {}),
+      ...(s.kind === "effect" ? { effector: s.effector } : {}),
+    })),
+    intake: factory.intake
+      .filter((i) => i.workflow.split("@")[0] === w.pin.name)
+      .map((i) => ({
+        source: i.type,
+        ...(i.filter ? { filter: JSON.stringify(i.filter) } : {}),
+      })),
+  }));
+}
+
+/** CEL for intake `when` and dedupe-key templates, declaring each binding by its value. */
+function intakeCel(expression: string, bindings: Record<string, unknown>) {
+  const variables = Object.fromEntries(Object.entries(bindings).map(([k, v]) => [k, fromValue(v)]));
+  const compiled = compileCel(expression, { variables } as never);
+  if (!compiled.ok) return { ok: false as const, error: compiled.errors[0]?.message ?? "invalid" };
+  const result = evaluateCel(compiled.program, bindings);
+  return result.ok
+    ? { ok: true as const, value: result.value }
+    : { ok: false as const, error: result.error.message };
+}
+
+const REJECTION: Record<string, string> = {
+  requester_not_admitted:
+    "The factory didn't start work on this issue: whoever labels or assigns an issue for the factory needs write access to the repository.",
+  requester_unknown:
+    "The factory didn't start work on this issue: it couldn't tell who labelled or assigned it.",
+};
+
+/** The run's own limits: the workflow's defaults over the factory's. */
+function limitsOf(config: CompiledWorkflow | undefined): Limits {
+  return {
+    ...(config?.factoryDefaults.limits ?? {}),
+    ...(config?.definition.spec.defaults?.limits ?? {}),
+  };
+}
+
+export async function prepareAgents(input: {
+  args: UpArgs;
+  /** The directory holding `.factory/`. */
+  root: string;
+  stateDir: string;
+  store: EventStore;
+  source: CoreSource;
+  owner: Principal;
+  version: string;
+  rt: AgentsRuntime;
+  warn: (message: string) => void;
+}): Promise<AgentsStarted> {
+  const { args, rt, source, owner, warn } = input;
+  const env = rt.env ?? process.env;
+  const now = rt.now ?? Date.now;
+
+  // 1. Configuration: .factory/ compiled, with its agents.
+  const factoryDir = join(input.root, ".factory");
+  const docs = readFactoryDir(factoryDir);
+  if (!docs.ok)
+    return fail(
+      `cannot read ${factoryDir}: ${docs.error.map((e) => `${e.file}: ${e.message}`).join("; ")}`,
+    );
+  const documents: FactoryDocument[] = docs.value;
+  const compiled = await compileFactory(documents, {
+    loadAgent: agentLoader(factoryDir),
+    effectors: EFFECTOR_SHAPES.map((e) => e.name),
+  });
+  if (!compiled.ok)
+    return fail(
+      `.factory/ doesn't compile:\n${compiled.error.map((e) => `  ${e.file}${e.path ? ` ${e.path}` : ""}: ${e.message}`).join("\n")}`,
+    );
+  const factory = compiled.value;
+  const factoryDoc = documents.find(
+    (d) => (d.data as { kind?: unknown } | null)?.kind === "Factory",
+  )?.data as
+    | { spec?: { intake?: { sources?: WorkSourceConfig[]; admission?: Admission } } }
+    | undefined;
+  const intakeSources: WorkSourceConfig[] = [
+    ...(factoryDoc?.spec?.intake?.sources ?? []),
+    ...factory.workflows.flatMap((w) =>
+      (w.definition.spec.intake?.sources ?? []).map((s) => ({
+        ...(s as WorkSourceConfig),
+        workflow: w.pin.name,
+      })),
+    ),
+  ];
+
+  // 2. Where agents may run.
+  const sandboxes = agentSandboxes({
+    devLocal: args.devUnsafeLocalSandbox === true,
+    ...(rt.gateway ? { gateway: rt.gateway } : {}),
+    env,
+    ...(rt.localProvider ? { localProvider: rt.localProvider } : {}),
+  });
+  const pools = new Map<string, CompiledWorkflow["pools"][string]>();
+  for (const w of factory.workflows)
+    if (w.definition.spec.stages.some((s) => s.kind === "agent"))
+      for (const [name, spec] of Object.entries(w.pools)) pools.set(name, spec);
+  const refusals = [...pools].map(([name, spec]) =>
+    poolRefusal(name, spec, sandboxes, { devLocal: args.devUnsafeLocalSandbox === true }),
+  );
+  if (pools.size > 0 && refusals.every((r) => r !== undefined))
+    fail(`no pool can run agents here:\n${refusals.map((r) => `  ${r}`).join("\n")}`);
+  for (const r of refusals) if (r) warn(r);
+  if (args.devUnsafeLocalSandbox)
+    warn(
+      "--dev-unsafe-local-sandbox: agents run on this machine without isolation, as you, with your files and network. Use it only for development.",
+    );
+
+  // 3. GitHub: the connection, the bot, the repositories.
+  const connection =
+    rt.connection ??
+    (await upConnection(args.app, rt.credentials, env.GITHUB_TOKEN, args.githubToken));
+  const github: GitHubClient = createGitHubClient({
+    baseUrl: connection.baseUrl,
+    tokenProvider: connection.tokenProvider,
+    ...(connection.fetch ? { fetch: connection.fetch } : {}),
+  });
+  const host = connection.host;
+  const web = host === "github.com" ? "https://github.com" : `https://${host}`;
+  const bot = rt.bot ?? (await defaultBot(github, args, rt));
+  const repos = [
+    ...new Set(
+      [
+        ...(args.repos ?? []),
+        ...intakeSources.flatMap((s) => {
+          const listed = s.filter?.repos;
+          return Array.isArray(listed) ? listed : [];
+        }),
+      ].map(repository),
+    ),
+  ];
+  const owned = repositoryOwner(repos);
+  if (!owned.ok) fail(owned.error.message);
+  const repoOwner = (owned as { value: string }).value;
+
+  // 4. Storage and the change source.
+  const blobs = directoryBlobStore(join(input.stateDir, "evidence"));
+  const gitAuth = rt.gitAuth ?? gitAuthFor(connection.tokenProvider, web);
+  const cloneUrl = rt.cloneUrl ?? ((slug: string) => `${web}/${slug}.git`);
+  const changes = gitChangeSource({
+    cloneUrl,
+    gitAuth,
+    cacheDir: join(input.stateDir, "changes"),
+    author: { login: bot.login, kind: "bot" },
+  });
+
+  // 5. The proxies. factory-net first: without it no agent can clone.
+  let gitProxy = rt.gitProxy;
+  let supervised: Awaited<ReturnType<typeof superviseGitProxy>> | undefined;
+  if (!gitProxy) {
+    const binary = findFactoryNet(env);
+    if (!binary) fail(FACTORY_NET_MISSING);
+    supervised = await superviseGitProxy({ binary: binary as string, onLog: warn });
+    if (!supervised.ok) fail(`the git proxy didn't start: ${supervised.error.message}`);
+    gitProxy = (supervised as Extract<typeof supervised, { ok: true }>).value.proxy;
+  }
+  const modelProxy = await startModelProxy({
+    env,
+    ...(rt.prices ? { prices: rt.prices } : {}),
+    ...(rt.modelFetch ? { fetch: rt.modelFetch } : {}),
+    now,
+  });
+  if (modelProxy.providers.length === 0)
+    warn(
+      "no model API key in the environment (ANTHROPIC_API_KEY or OPENAI_API_KEY): agent stages will fail at their first model call",
+    );
+
+  // 6. Effectors, built once the web app's URL is known.
+  let baseUrl = "http://127.0.0.1";
+  let built: Effector[] | undefined;
+  const real = () =>
+    (built ??= createEffectors({
+      client: github,
+      owner: repoOwner,
+      botLogin: bot.login,
+      runBaseUrl: baseUrl,
+    }));
+  const checks = createAgentCheckPublisher({
+    github,
+    runEvents: (runId) => runEvents(source, runId),
+    changes,
+    detailsUrl: (runId) => `${baseUrl}/runs/${encodeURIComponent(runId)}`,
+    isolation: rt.verifier?.isolation === "local" ? "direct" : "container",
+  });
+  const effectors: Effector[] = EFFECTOR_SHAPES.map((shape) => ({
+    ...shape,
+    async apply(request, signal) {
+      const effector = real().find((e) => e.name === shape.name);
+      if (!effector)
+        return {
+          ok: false,
+          error: { code: "unknown_effector", message: shape.name },
+          retryable: false,
+        };
+      const result = await effector.apply(request, signal);
+      // The 1a check run attaches to the PR once it exists.
+      if (shape.name === "github.open_pull_request" && result.ok) {
+        const r = result.result as { number?: unknown; url?: unknown };
+        // The PR is open whatever happens to the check run: never let it fail the effect.
+        if (typeof r.number === "number" && typeof r.url === "string") {
+          const published = await checks
+            .publish(
+              request.runId,
+              { pull: { number: r.number, url: r.url }, workItem: request.workItem },
+              AbortSignal.timeout(120_000),
+            )
+            .catch((error: unknown) => ({
+              ok: false as const,
+              error: { message: error instanceof Error ? error.message : String(error) },
+            }));
+          if (!published.ok) warn(`check run for ${request.runId}: ${published.error.message}`);
+        }
+      }
+      return result;
+    },
+  }));
+
+  // 7. The engine.
+  const notify = () => void source.sync().catch(() => undefined);
+  const store: EventStore = {
+    async transaction(work) {
+      const result = await input.store.transaction(work);
+      notify();
+      return result;
+    },
+    close: () => input.store.close(),
+  };
+  const engine = workflowEngine({
+    store,
+    node: "workflow",
+    blobs,
+    approvals: approvalPolicies(),
+    budget: budgetPolicy(),
+    effectors,
+    identity: { owner, agent: bot.principal, overrideActors: [owner] },
+    describeChange: (git) => changes.stats(git),
+    clock: now,
+  });
+
+  // 8. Gate passes, agent stages, the scheduler, the coordinator.
+  const judge = rt.judge ?? judgeFrom(env);
+  if (typeof judge === "string") warn(`${judge}; gate passes run without the judge`);
+  const gates = createGatePassRunner({
+    changes,
+    async plan(runId, stage) {
+      const view = await engine.view(runId);
+      if (!view || !(await engine.loadConfig(view.configDigest)))
+        return {
+          ok: false,
+          error: { code: "config_missing", message: "the run's configuration isn't stored" },
+        };
+      const config = engine.config(view.configDigest) as CompiledWorkflow;
+      const def = config.definition.spec.stages.find((s) => s.id === stage.id);
+      const runner =
+        (def && "runner" in def && typeof def.runner === "string" ? def.runner : undefined) ??
+        config.definition.spec.defaults?.runner ??
+        config.factoryDefaults.runner;
+      return {
+        ok: true,
+        value: { gates: config.gates, runners: config.runners, ...(runner ? { runner } : {}) },
+      };
+    },
+    runEvents: (runId) => runEvents(source, runId),
+    record: (runId, facts) => engine.recordGateEvents(runId, facts),
+    blobs,
+    evaluators: buildEvaluators({
+      github,
+      ...(judge && typeof judge !== "string" ? { judge } : {}),
+    }),
+    verifier: rt.verifier ?? { isolation: "docker", gitAuth },
+    checks,
+    now,
+    onWarning: warn,
+  });
+  const executor = laneExecutor({
+    sandboxes,
+    tokens: modelProxy.tokens,
+    modelProxyUrl: modelProxy.url,
+    async runLimits(runId) {
+      const view = await engine.view(runId);
+      return limitsOf(view ? engine.config(view.configDigest) : undefined);
+    },
+    deps: {
+      gitProxy: gitProxy as GitProxy,
+      gitCredential:
+        rt.gitCredential ??
+        (async (_repo, signal) => {
+          const token = await connection.tokenProvider.getToken(signal);
+          return token.ok
+            ? { ok: true, value: { token: token.value, expiresAt: now() + 30 * 60_000 } }
+            : {
+                ok: false,
+                error: { code: "credential_unavailable", message: "no installation token" },
+              };
+        }),
+      blobs,
+      skills: rt.skills ?? createGitSkillFetcher(),
+      botIdentity: bot.git,
+      clock: now,
+    },
+    ...(rt.harnesses ? { harnesses: rt.harnesses } : {}),
+  });
+  const scheduler = createScheduler({
+    engine,
+    executor,
+    gates,
+    effectors,
+    resolveRepo: rt.resolveRepo ?? repoResolver(github, host),
+    resolverInputs: resolverInputs(changes),
+    workerId: workerId(),
+    ...(rt.leaseTtlMs === undefined ? {} : { leaseTtlMs: rt.leaseTtlMs }),
+    // lease.granted records whole seconds, at least one.
+    ...(rt.heartbeatMs === undefined ? {} : { heartbeatMs: Math.max(1000, rt.heartbeatMs) }),
+    ...(rt.maxConcurrent === undefined ? {} : { maxConcurrent: rt.maxConcurrent }),
+    pollMs: rt.pollMs ?? 1000,
+    onError: (error) =>
+      warn(`scheduler: ${error instanceof Error ? error.message : String(error)}`),
+  });
+  const coordinator = createCoordinator({
+    engine,
+    factory,
+    estimator: costEstimator(),
+    history: () => source.ledger(),
+    scheduler,
+  });
+
+  // 9. Intake: issues and schedules into the coordinator; rejections as a comment.
+  const intakeStop = new AbortController();
+  const comment = effectors.find((e) => e.name === "github.comment") as Effector;
+  const stopProxies = async () => {
+    await modelProxy.close();
+    if (supervised?.ok) await supervised.value.close();
+  };
+  let intake: ReturnType<typeof createWorkIntake>;
+  try {
+    intake = createWorkIntake({
+      ...connection,
+      cursorPath: join(input.stateDir, `work-intake-${encodeURIComponent(host)}.json`),
+      now,
+      onError: warn,
+      coordinator,
+      sources: intakeSources,
+      ...(factoryDoc?.spec?.intake?.admission
+        ? { admission: factoryDoc.spec.intake.admission }
+        : {}),
+      repos,
+      botLogin: bot.login,
+      cel: intakeCel,
+      async notifyRejected(notice: RejectionNotice) {
+        const result = await comment.apply(
+          {
+            runId: "intake",
+            stage: { id: "intake", attempt: 1 },
+            idempotencyKey: `intake:${notice.deliveryId}`
+              .replace(/[\s<>]/g, "_")
+              .replace(/-{2,}/g, "-"),
+            effect: "github.comment",
+            workItem: {
+              id: "w_intake",
+              title: `Issue #${notice.number}`,
+              source: { type: "github.issue", externalId: `#${notice.number}`, url: notice.url },
+              requester: { kind: "user", id: notice.requester ?? "unknown" },
+              domain: "software",
+              repo: notice.repo,
+              createdAt: new Date(now()).toISOString(),
+            },
+            params: {
+              number: notice.number,
+              body:
+                REJECTION[notice.reason] ??
+                `The factory didn't start work on this issue (${notice.reason}).`,
+            },
+          },
+          intakeStop.signal,
+        );
+        if (!result.ok) throw new Error(result.error.message);
+      },
+    });
+  } catch (error) {
+    // An intake source the poller can't use: stop what already started, then report it.
+    await stopProxies();
+    return fail(`intake: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  // 10. GitHub reviews into approvals.
+  const reviews = createReviewBridge({
+    get: reader(connection, { until: 0, failures: 0 }, now, intakeStop.signal, warn).get,
+    runs: engine,
+    coordinator,
+    identities: { [owner.id.toLowerCase()]: owner },
+    now,
+    onWarning: warn,
+  });
+
+  const telemetry = runTelemetry({
+    env,
+    runEvents: (runId) => runEvents(source, runId),
+    version: input.version,
+    ...(rt.telemetryFetch ? { fetch: rt.telemetryFetch } : {}),
+    onWarning: warn,
+  });
+
+  // 11. Loops.
+  const stop = new AbortController();
+  let schedulerRun: Promise<void> | undefined;
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  let previous = new Set<string>();
+  async function watchRuns() {
+    const active = new Set(await engine.active());
+    const ended = [...previous].filter((r) => !active.has(r));
+    previous = active;
+    modelProxy.tokens.revokeEnded(active);
+    await telemetry.runsEnded(ended);
+  }
+  function every(ms: number, work: () => Promise<unknown>) {
+    let running = false;
+    const loop = async () => {
+      if (stop.signal.aborted) return;
+      if (!running) {
+        running = true;
+        try {
+          await work();
+        } catch (error) {
+          warn(error instanceof Error ? error.message : String(error));
+        } finally {
+          running = false;
+        }
+      }
+      if (!stop.signal.aborted) timers.push(setTimeout(loop, ms));
+    };
+    void loop();
+  }
+  async function pollAll() {
+    await intake.poll();
+    await reviews.poll();
+  }
+  /** A scan that starts now: one already in flight is waited for first. */
+  async function pollOnce() {
+    await intake.poll();
+    await pollAll();
+  }
+  let closing: Promise<void> | undefined;
+
+  return {
+    coordinator: routed(coordinator, engine),
+    blobs,
+    workflows: () => workflowsResponse(factory),
+    factory,
+    modelProxy,
+    engine,
+    scheduler,
+    pollOnce,
+    start(url) {
+      baseUrl = url;
+      schedulerRun = scheduler.run(stop.signal);
+      every(rt.intervalMs ?? 30_000, pollAll);
+      every(rt.pollMs ?? 1000, watchRuns);
+    },
+    close() {
+      closing ??= (async () => {
+        stop.abort();
+        intakeStop.abort();
+        for (const t of timers) clearTimeout(t);
+        await intake.close().catch(() => undefined);
+        await schedulerRun;
+        await watchRuns().catch(() => undefined);
+        await sandboxes.close?.();
+        await stopProxies();
+        await telemetry.close();
+      })();
+      return closing;
+    },
+  };
+}
+
+/** The bot: the App's `<slug>[bot]`, or, for a token, its user. */
+async function defaultBot(
+  github: GitHubClient,
+  args: UpArgs,
+  rt: AgentsRuntime,
+): Promise<BotIdentity> {
+  const signal = AbortSignal.timeout(30_000);
+  if (!args.githubToken) {
+    const store =
+      rt.credentials ?? (await import("@agentrail/github-app")).platformCredentialStore();
+    const listed = await store.list();
+    if (listed.ok) {
+      const apps = listed.value.apps.filter((a) => args.app === undefined || a.slug === args.app);
+      if (apps.length === 1 && apps[0]) return botIdentity(github, apps[0].slug, signal);
+    }
+  }
+  const user = await github.request(
+    "user",
+    (v) => {
+      const login = (v as { login?: unknown } | null)?.login;
+      if (typeof login !== "string") throw Error("not a user");
+      return login;
+    },
+    { signal },
+  );
+  if (!user.ok) return fail(`cannot tell who the factory acts as: ${user.error.message}`);
+  return {
+    login: user.value,
+    principal: { kind: "bot", id: user.value, displayName: user.value },
+    git: { name: user.value, email: `${user.value}@users.noreply.github.com` },
+  };
+}
+
+/** This process as a lease holder: a valid node id (`NodeId`), unique per process. */
+export function workerId(): string {
+  const host =
+    hostname()
+      .replace(/[^A-Za-z0-9_.-]/g, "-")
+      .replace(/^[^A-Za-z0-9]+/, "") || "host";
+  return `${host.slice(0, 40)}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
+}
+
+/** Every event of a run, in log order. */
+export async function runEvents(source: CoreSource, runId: string): Promise<FactoryEvent[]> {
+  await source.sync();
+  const out: FactoryEvent[] = [];
+  let after: FactoryEvent["id"] | undefined;
+  for (;;) {
+    const page = await source.events({ runId, limit: 500, ...(after ? { after } : {}) });
+    if (!page.ok) return out;
+    out.push(...page.events);
+    if (page.events.length < 500) return out;
+    after = page.events.at(-1)?.id;
+  }
+}
+
+/**
+ * The coordinator the server calls. Actions on a run the engine doesn't know (a verify-only run
+ * of `--verify`) go to `fallback`, which today handles `rerun_gate`.
+ */
+function routed(
+  coordinator: Coordinator,
+  engine: ReturnType<typeof workflowEngine>,
+): RoutedCoordinator {
+  const out: RoutedCoordinator = {
+    submitWorkItem: (r) => coordinator.submitWorkItem(r),
+    recordIntake: (p) => coordinator.recordIntake(p),
+    estimate: (r) => coordinator.estimate(r),
+    async act(runId, action, actor, key, ...rest: unknown[]) {
+      if (out.fallback && (await engine.view(runId)) === null) return out.fallback(runId, action);
+      return (coordinator.act as (...a: unknown[]) => Promise<Result<void>>)(
+        runId,
+        action,
+        actor,
+        key,
+        ...rest,
+      );
+    },
+  };
+  return out;
+}

@@ -20,7 +20,7 @@ import {
 } from "./work.ts";
 
 export { type Cron, nextDue, parseCron, previousDue } from "./cron.ts";
-export { type Connection, repository } from "./github.ts";
+export { type Connection, reader, repository, type Throttle } from "./github.ts";
 export {
   CRON_TYPE,
   compileWorkSources,

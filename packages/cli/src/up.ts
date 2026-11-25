@@ -16,12 +16,14 @@ import {
 } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
 import { VERSION } from "./main.ts";
+import { type AgentsRuntime, type AgentsStarted, prepareAgents } from "./up-agents.ts";
 import type { UpArgs } from "./up-args.ts";
-
 import { prepareVerify, type VerifyRuntime } from "./up-verify.ts";
 
 export interface UpRuntime {
   verification?: VerifyRuntime;
+  /** Replaceable pieces of `--agents` (tests, the egress gateway). */
+  agents?: AgentsRuntime;
   serve: Serve;
   /** Opens (or creates) a SQLite event store; ":memory:" for a throwaway one. */
   openStore: (path: string) => Promise<EventStore>;
@@ -52,6 +54,8 @@ export interface UpStarted {
   server: RunningServer;
   /** Resolves when every demo live event has been appended. */
   demoDone: Promise<void>;
+  /** `--agents`: the engine, scheduler and proxies. */
+  agents: AgentsStarted | undefined;
   close(): Promise<void>;
 }
 
@@ -102,7 +106,9 @@ export async function startUp(
   args: UpArgs,
   rt: UpRuntime,
 ): Promise<{ ok: true; started: UpStarted } | { ok: false; message: string }> {
-  const owner = rt.owner ?? ownerFromOs();
+  const owner: Principal = args.owner
+    ? { kind: "user", id: args.owner, displayName: args.owner }
+    : (rt.owner ?? ownerFromOs());
   const now = rt.now ?? Date.now;
 
   // Web app.
@@ -139,10 +145,12 @@ export async function startUp(
   let server: RunningServer | undefined;
   let liveTimer: ReturnType<typeof setTimeout> | undefined;
   let verification: Awaited<ReturnType<typeof prepareVerify>> | undefined;
+  let agents: AgentsStarted | undefined;
   let stopped = false;
   const cleanup = async () => {
     stopped = true;
     if (liveTimer) clearTimeout(liveTimer);
+    await agents?.close();
     await verification?.close();
     await server?.close();
     await source?.close();
@@ -151,6 +159,37 @@ export async function startUp(
 
   try {
     source = await coreSource(store, { node: args.demo ? "demo" : "local", owner });
+    const warn = (message: string) => rt.err(`factory up: ${message}\n`);
+    if (args.agents) {
+      const root = dirname(defaultStateDir(rt.cwd));
+      if (!isDir(join(root, ".factory"))) {
+        await cleanup();
+        return {
+          ok: false,
+          message: `--agents needs a .factory/ directory at or above ${rt.cwd} (factory init writes one)`,
+        };
+      }
+      if (!args.owner)
+        warn(
+          `your actions in the web app are recorded as user:${owner.id}; pass --owner <your GitHub login> so your labels and reviews on GitHub count as the same person`,
+        );
+      try {
+        agents = await prepareAgents({
+          args,
+          root,
+          stateDir: dirname(storePath),
+          store,
+          source,
+          owner,
+          version: VERSION,
+          rt: rt.agents ?? {},
+          warn,
+        });
+      } catch (error) {
+        await cleanup();
+        return { ok: false, message: String((error as Error)?.message ?? error) };
+      }
+    }
     if (args.verify)
       verification = await prepareVerify(
         args,
@@ -186,8 +225,20 @@ export async function startUp(
       });
     }
     try {
+      if (agents && verification) {
+        const actions = verification.actions;
+        agents.coordinator.fallback = async (id, request) => {
+          const result = await actions(id, request);
+          return result.ok
+            ? { ok: true, value: undefined }
+            : { ok: false, error: { code: "not_applicable", message: result.error } };
+        };
+      }
       server = await startServer({
         actions: verification?.actions,
+        ...(agents
+          ? { coordinator: agents.coordinator, blobs: agents.blobs, workflows: agents.workflows }
+          : {}),
         serve: rt.serve,
         source,
         version: VERSION,
@@ -206,6 +257,7 @@ export async function startUp(
       throw error;
     }
     verification?.start();
+    agents?.start(server.url);
     const s = server;
     let closing: Promise<void> | undefined;
     return {
@@ -218,6 +270,7 @@ export async function startUp(
         source,
         server: s,
         demoDone,
+        agents,
         close: () => {
           closing ??= cleanup();
           return closing;
@@ -290,6 +343,11 @@ export async function up(args: UpArgs, rt: UpRuntime): Promise<number> {
   const lines = [
     `factory up: serving ${s.url}`,
     `  store:   ${s.storePath === ":memory:" ? "in memory (demo data; discarded on exit)" : s.storePath}`,
+    ...(s.agents
+      ? [
+          `  agents:  ${s.agents.factory.workflows.map((w) => `${w.pin.name}@${w.pin.version}`).join(", ")}; model proxy ${s.agents.modelProxy.url} (${s.agents.modelProxy.providers.join(", ") || "no keys"})`,
+        ]
+      : []),
     s.webDir
       ? `  web app: ${s.webDir}`
       : "  web app: not built. Run `bun run web:build` in the repository (or pass --web-dir); the API works without it.",
