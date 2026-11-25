@@ -20,6 +20,23 @@ describe("verify identity rules", () => {
     expect(new Set(ids).size).toBe(3);
   });
 
+  it("gives each open period its own run, and keeps the first period's id (VER-05)", async () => {
+    const first = await verifyRunIdFor("github.com", "acme/web", 913);
+    expect(await verifyRunIdFor("github.com", "acme/web", 913, 0)).toBe(first);
+    // The documented rule, written out: r_ + 32 hex of sha256("<host>/<owner>/<name>#<n>@<k>").
+    const bytes = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode("github.com/acme/web#913@1"),
+    );
+    const hex = [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const reopened = await verifyRunIdFor("GitHub.com", "Acme/Web", 913, 1);
+    expect(reopened).toBe(`r_${hex.slice(0, 32)}`);
+    expect(
+      new Set([first, reopened, await verifyRunIdFor("github.com", "acme/web", 913, 2)]).size,
+    ).toBe(3);
+    await expect(verifyRunIdFor("github.com", "acme/web", 913, -1)).rejects.toThrow(RangeError);
+  });
+
   it("produces ids the schemas accept", async () => {
     const runId = await verifyRunIdFor("github.com", "acme/web", 1);
     const event = {

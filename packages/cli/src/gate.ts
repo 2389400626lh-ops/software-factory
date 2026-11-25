@@ -21,7 +21,6 @@ import {
   appTokenProvider,
   createGitHubClient,
   type GitHubClient,
-  readPullRequest,
   renderEvidenceCard,
   type TokenProvider,
 } from "@agentrail/github";
@@ -34,8 +33,8 @@ import {
   directoryEvidenceSink,
   type GitAuth,
   type JudgeAccess,
-  runStateOf,
   sourceVerifyLog,
+  type VerifyOutcome,
   type VerifyResult,
   verifyRunIdFor,
 } from "@agentrail/verify";
@@ -263,6 +262,8 @@ export async function gateRun(args: GateRunArgs, rt: GateRuntime): Promise<numbe
   }
   try {
     const cards: EvidenceCard[] = [];
+    // The pass behind the card: the new one, or the earlier one an already verified head reuses.
+    let shown: Extract<VerifyOutcome, { status: "verified" }> | undefined;
     const verify = createPullRequestVerifier({
       github,
       host,
@@ -281,25 +282,25 @@ export async function gateRun(args: GateRunArgs, rt: GateRuntime): Promise<numbe
       ...(rt.githubPollMs === undefined ? {} : { githubPollMs: rt.githubPollMs }),
       ...(provenance?.url ? { detailsUrl: () => provenance.url } : {}),
       onWarning: (text) => rt.err(`factory: warning: ${text}\n`),
-      onEvidenceCard: (card) => cards.push(card),
+      onEvidenceCard: (card, outcome) => {
+        cards.push(card);
+        shown = outcome;
+      },
     });
     const result = await verify(
       { repo, number: args.pr, ...(args.headSha ? { headSha: args.headSha } : {}) },
       { signal, ...(args.rerun ? { rerun: [] } : {}) },
     );
 
-    // The exit code; an already verified head keeps its earlier outcome's.
-    const runId = await verifyRunIdFor(host, repo, args.pr);
+    // The exit code; an already verified head keeps its earlier outcome's. The run is the one
+    // the pipeline used (a reopened PR's is not the first period's).
+    const runId = shown?.runId ?? (await verifyRunIdFor(host, repo, args.pr));
     let code: number = GATE_EXIT.error;
     if (result.ok && result.value.status === "verified") code = exitCodeOf(result.value.outcome);
     else if (result.ok && result.value.status === "skipped") {
       code = GATE_EXIT.satisfied;
-      if (result.value.reason === "already_verified") {
-        const state = runStateOf(await sourceVerifyLog(log.source).runEvents(runId));
-        const head = await readPullRequest(github, repo, args.pr, signal);
-        const earlier = head.ok ? state.verified.get(head.value.change.artifactHash) : undefined;
-        code = earlier === undefined ? GATE_EXIT.error : exitCodeOf(earlier);
-      }
+      if (result.value.reason === "already_verified")
+        code = shown === undefined ? GATE_EXIT.error : exitCodeOf(shown.outcome);
     }
 
     if (args.json) rt.out(`${JSON.stringify(result)}\n`);

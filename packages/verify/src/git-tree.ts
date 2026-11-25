@@ -50,6 +50,9 @@ function gitEnv(home: string): NodeJS.ProcessEnv {
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_TERMINAL_PROMPT: "0",
     GIT_PROTOCOL_FROM_USER: "0",
+    // A local clone's `refs/replace/*` could make the base SHA name other bytes on a laptop than
+    // in a fresh Action checkout (R1 finding GIT-01). Read the objects themselves.
+    GIT_NO_REPLACE_OBJECTS: "1",
   };
 }
 

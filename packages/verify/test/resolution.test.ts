@@ -119,4 +119,61 @@ describe("resolvePullRequest", () => {
     expect(out.ok && out.value.status).toBe("no_run");
     expect(log.events).toEqual([]);
   });
+
+  it("ends the open period's run of a reopened PR, by the timeline's count or this store's", async () => {
+    const head = await repo.commit({ "src/app.txt": "two\n" });
+    const gh = await fakeGitHub(repo, [
+      await fakePull(repo, { number: 8, base, head, labels: ["factory:verify"] }),
+    ]);
+    try {
+      const log = memoryVerifyLog("test");
+      const verify = createPullRequestVerifier({
+        github: gh.client(),
+        loadConfig: baseConfigLoader(parseFactoryDir),
+        log,
+        verifier: { isolation: "local" },
+      });
+      const signal = () => AbortSignal.timeout(60_000);
+      const close = { repo: SLUG, number: 8, headSha: head, observedVia: "poll" } as const;
+      await verify({ repo: SLUG, number: 8 }, { signal: signal() });
+      const first = await resolvePullRequest(log, { ...close, resolution: "closed" });
+      expect(first).toMatchObject({ ok: true, value: { to: "rejected" } });
+
+      gh.reopen(8);
+      const second = await verify({ repo: SLUG, number: 8 }, { signal: signal() });
+      const reopened = await verifyRunIdFor("github.com", SLUG, 8, 1);
+      expect(second).toMatchObject({ ok: true, value: { status: "verified", runId: reopened } });
+      // Without a count, the last period this store has a run for: the reopened one.
+      const merged = await resolvePullRequest(log, { ...close, resolution: "merged" });
+      expect(merged).toMatchObject({ ok: true, value: { runId: reopened, to: "succeeded" } });
+      // With the timeline's count, the same run, already ended.
+      expect(
+        await resolvePullRequest(log, { ...close, resolution: "merged" }, { reopens: 1 }),
+      ).toMatchObject({ ok: true, value: { runId: reopened, to: "unchanged" } });
+      expect(runStateOf(log.events.filter((e) => e.stream === `run:${reopened}`)).status).toBe(
+        "succeeded",
+      );
+    } finally {
+      await gh.close();
+    }
+  });
+
+  it("doesn't try to write a second resolution when another observer reported it (VER-04)", async () => {
+    const { log, head } = await verifiedRun();
+    const keys: string[] = [];
+    const watched = {
+      runEvents: log.runEvents,
+      async append(facts: Parameters<typeof log.append>[0]) {
+        keys.push(...facts.map((f) => f.key));
+        await log.append(facts);
+      },
+    };
+    const merged = { repo: SLUG, number: 7, resolution: "merged", headSha: head } as const;
+    await resolvePullRequest(watched, { ...merged, observedVia: "poll" });
+    expect(keys).toHaveLength(2);
+    const again = await resolvePullRequest(watched, { ...merged, observedVia: "webhook" });
+    expect(again).toMatchObject({ ok: true, value: { to: "unchanged" } });
+    expect(keys).toHaveLength(2);
+    expect(log.events.filter((e) => e.type === "change.resolved")).toHaveLength(1);
+  });
 });
