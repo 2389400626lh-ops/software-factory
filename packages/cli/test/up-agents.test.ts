@@ -53,6 +53,7 @@ spec:
       - id: issues
         type: github.issue_labeled
         filter: { label: factory, repos: [${SLUG}] }
+        admission: { on_rejected: notify_requester }
         workflow: acme.issue-to-pr
   pools:
     dev: { providers: [{ type: local, isolation: direct }] }
@@ -124,25 +125,33 @@ type Setup = {
   warnings: string[];
 };
 
-async function setup(dir: string, implement: string): Promise<Setup> {
-  const forge = await agentForge({
-    dir,
-    slug: SLUG,
-    bot: BOT,
-    files: {
-      "README.md": "# widget\n",
-      "src/math.js": "export const add = (a, b) => a - b;\n",
-      "test/math.test.js": "import { add } from '../src/math.js';\n",
-      CODEOWNERS: `* @${REVIEWER}\n`,
-    },
-  });
+async function setup(
+  dir: string,
+  implement: string,
+  options: { slowTriage?: boolean; forge?: AgentForge; proxy?: FakeGitProxy } = {},
+): Promise<Setup> {
+  const forge =
+    options.forge ??
+    (await agentForge({
+      dir,
+      slug: SLUG,
+      bot: BOT,
+      files: {
+        "README.md": "# widget\n",
+        "src/math.js": "export const add = (a, b) => a - b;\n",
+        "test/math.test.js": "import { add } from '../src/math.js';\n",
+        CODEOWNERS: `* @${REVIEWER}\n`,
+      },
+    }));
   forge.grant(OWNER, "write");
-  const proxy = await startFakeGitProxy(forge.bare);
+  const proxy = options.proxy ?? (await startFakeGitProxy(forge.bare));
   const verifier = fakeVerifier(forge.bare);
   const harness = {
     triage: await fakeHarness({
       dir,
       sessionId: CLAUDE_SIMPLE,
+      // Slow enough to stop the factory in the middle of the attempt.
+      ...(options.slowTriage ? { knobs: { FAKE_HARNESS_DELAY_MS: "2000" } } : {}),
       turns: [
         {
           prompt: HEADINGS.workItem,
@@ -172,14 +181,15 @@ async function setup(dir: string, implement: string): Promise<Setup> {
     }),
   };
   const checkout = join(dir, "checkout");
-  for (const [path, text] of Object.entries({
-    "factory.yaml": FACTORY_YAML,
-    "runners/default.yaml": RUNNER_YAML,
-    "workflows/acme.yaml": WORKFLOW_YAML,
-  })) {
-    await mkdir(dirname(join(checkout, ".factory", path)), { recursive: true });
-    await writeFile(join(checkout, ".factory", path), text);
-  }
+  if (!options.forge)
+    for (const [path, text] of Object.entries({
+      "factory.yaml": FACTORY_YAML,
+      "runners/default.yaml": RUNNER_YAML,
+      "workflows/acme.yaml": WORKFLOW_YAML,
+    })) {
+      await mkdir(dirname(join(checkout, ".factory", path)), { recursive: true });
+      await writeFile(join(checkout, ".factory", path), text);
+    }
   const warnings: string[] = [];
   const rt: UpRuntime = {
     serve: serveNode,
@@ -368,6 +378,20 @@ describe("factory up --agents: an issue to a merged pull request", () => {
   it("triage, plan approved over HTTP, implement, gates, draft PR, GitHub review, merge", async () => {
     s = await setup(dir, FIX);
     const runId = await labelAndStart(s);
+    // Someone without write access labels an issue: no run, and the bot says why on the issue.
+    const stranger = s.forge.issue({
+      title: "Please add multiply()",
+      body: "It would be handy.",
+      label: "factory",
+      actor: "stranger",
+    });
+    await s.started.agents?.pollOnce();
+    expect(await api<RunsResponse>(s, API_ROUTES.runs)).toHaveLength(1);
+    const notice = s.forge.comments.get(stranger.number) ?? [];
+    expect(notice).toHaveLength(1);
+    expect(notice[0]?.body).toMatch(
+      /^<!-- factory:effect intake:issue\.[a-f0-9]+ -->\n\n.*write access/s,
+    );
     await approvePlan(s, runId);
     const done = await reviewAndMerge(s, runId);
 
@@ -498,5 +522,40 @@ describe("factory up --agents: an issue to a merged pull request", () => {
     // Only the satisfied pass is on the PR (the PR opened after it).
     expect(s.forge.checks.map((c) => c.conclusion)).toEqual(["success"]);
     for (const e of await allEvents(s)) expect(validate("Event", e).ok, e.type).toBe(true);
+  }, 180_000);
+
+  it("stops with an attempt in flight, hands it back, and picks it up after a restart", async () => {
+    s = await setup(dir, FIX, { slowTriage: true });
+    const runId = await labelAndStart(s);
+    await until(s, runId, (d) => d.events.some((e) => e.type === "lease.granted"), "a lease");
+    const stopping = Date.now();
+    await s.started.close();
+    expect(Date.now() - stopping).toBeLessThan(30_000);
+    // The attempt went back to the run, and nothing the sandbox held is left running.
+    const store = await openSqlite(
+      sqliteOpen,
+      join(dir, "checkout", ".factory-local", "factory.sqlite"),
+    );
+    const { coreSource } = await import("@agentrail/server");
+    const reader = await coreSource(store, { node: "reader" });
+    const page = await reader.events({ runId, limit: 1000 });
+    const types = page.ok ? page.events.map((e) => e.type) : [];
+    await reader.close();
+    await store.close();
+    expect(types).toContain("lease.released");
+    expect(types).not.toContain("stage.completed");
+    expect(s.proxy.opened.length).toBe(s.proxy.closed.size);
+
+    // The same state directory, a fresh process: the run carries on to the plan review.
+    const { forge, proxy } = s;
+    s = await setup(dir, FIX, { forge, proxy });
+    const d = await until(
+      s,
+      runId,
+      (x) => openApproval(x, "plan_review") !== undefined,
+      "the plan review",
+    );
+    const triage = d.events.filter((e) => e.type === "lease.granted").length;
+    expect(triage).toBeGreaterThanOrEqual(3);
   }, 180_000);
 });
