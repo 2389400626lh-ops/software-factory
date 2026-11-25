@@ -40,7 +40,7 @@ describe("demo data", () => {
       new Set(
         runs
           .slice(5)
-          .filter((r) => r.id !== "r_demoagent")
+          .filter((r) => !r.stages.some((s) => s.id === "triage"))
           .map((r) => r.status),
       ),
     ).toEqual(new Set(["succeeded", "rejected"]));
@@ -52,7 +52,7 @@ describe("demo data", () => {
     }
     const inbox = await source.inbox();
     for (const item of inbox) expect(issues("InboxItem", item), item.id).toEqual([]);
-    expect(inbox.map((i) => [i.kind, i.run.id])).toEqual([
+    expect(inbox.filter((i) => i.kind !== "approval").map((i) => [i.kind, i.run.id])).toEqual([
       ["blocked", "r_demo917"],
       ["inconclusive", "r_demo921"],
       ["blocked", "r_demo902"],

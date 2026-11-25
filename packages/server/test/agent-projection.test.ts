@@ -31,6 +31,8 @@ describe("agent runs", () => {
       ["verify", "done"],
       ["open_pr", "done"],
       ["review", "waiting"],
+      ["mark_ready", "pending"],
+      ["merge", "pending"],
     ]);
     expect(detail?.artifacts?.map(({ name }) => name)).toEqual(["triage", "spec", "change"]);
     expect(detail?.artifacts?.at(-1)).toMatchObject({

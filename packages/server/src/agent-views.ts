@@ -8,14 +8,13 @@ import type {
   Principal,
   QuorumProgress,
 } from "@agentrail/contracts";
+import { accountKey, sameAccount, samePrincipal } from "../../approvals/src/principal.ts";
+import { assignSeats, currentSequentialGroup } from "../../approvals/src/quorum.ts";
 import { isRecord } from "./requests.ts";
 
 export type ApprovalState = {
   view: Omit<ApprovalView, "viewer" | "rules">;
   requestedAt: string;
-  groups: Map<string, string | undefined>;
-  /** People `approval.escalated` added to every group, in the order they were added. */
-  escalated: Principal[];
 };
 
 /**
@@ -72,16 +71,11 @@ export function viewRules(rules: PolicyRules): NonNullable<ApprovalView["rules"]
   };
 }
 
-export const samePrincipal = (a: Principal, b: Principal) => a.kind === b.kind && a.id === b.id;
-
-/** The engine's account identity: a user and a bot with the same login are one account. */
-const accountKey = (p: Principal) =>
-  `${p.kind === "user" || p.kind === "bot" ? "account" : p.kind}:${p.id.toLowerCase()}`;
-export const sameAccount = (a: Principal, b: Principal) => accountKey(a) === accountKey(b);
+export { samePrincipal } from "../../approvals/src/principal.ts";
 
 function eligibleIn(approval: ApprovalState, group: string, person: Principal) {
   return (
-    !approval.view.excluded.some((p) => samePrincipal(p, person)) &&
+    !approval.view.excluded.some((p) => sameAccount(p, person)) &&
     approval.view.quorum.some(
       (q) => q.group === group && q.eligible.some((p) => samePrincipal(p, person)),
     )
@@ -103,10 +97,28 @@ export function escalateApproval(approval: ApprovalState, to: readonly Principal
   const barred = new Set(approval.view.excluded.map(accountKey));
   const added = to.filter((p) => p.kind === "user" && !barred.has(accountKey(p)));
   for (const p of added) {
-    if (!approval.escalated.some((x) => samePrincipal(x, p))) approval.escalated.push(p);
     for (const q of approval.view.quorum)
       if (!q.eligible.some((x) => samePrincipal(x, p))) q.eligible.push(p);
   }
+}
+
+function approvingActors(view: Pick<ApprovalView, "decisions">) {
+  return view.decisions
+    .filter((d) => d.decision === "approve" || d.decision === "edit")
+    .map((d) => d.actor);
+}
+
+export function mayApproveInOrder(
+  view: Pick<ApprovalView, "quorum" | "decisions">,
+  viewer: Principal,
+  rules: PolicyRules | undefined,
+) {
+  if (rules?.order !== "sequential") return true;
+  const actors = approvingActors(view);
+  const current = currentSequentialGroup(view.quorum, actors);
+  if (!current) return true;
+  const prefix = view.quorum.slice(0, view.quorum.indexOf(current) + 1);
+  return assignSeats(prefix, [...actors, viewer]).filled > assignSeats(prefix, actors).filled;
 }
 
 export function approvalView(
@@ -121,33 +133,21 @@ export function approvalView(
     view.status === "open" && view.expiresAt && Date.parse(view.expiresAt) <= now
       ? "expired"
       : view.status;
-  const counts = new Map<string, number>();
-  for (const decision of view.decisions) {
-    if (decision.decision !== "approve" && decision.decision !== "edit") continue;
-    const actor = decision.actor;
-    // Older events did not name a group. Credit the first eligible group in quorum order.
-    const group =
-      approval.groups.get(actor.id) ??
-      view.quorum.find((q) => eligibleIn(approval, q.group, actor))?.group;
-    if (group !== undefined && eligibleIn(approval, group, actor))
-      counts.set(group, (counts.get(group) ?? 0) + 1);
-  }
+  const counts = assignSeats(view.quorum, approvingActors(view)).perGroup;
   const quorum = view.quorum.map((q) => ({
     ...q,
     eligible: [...q.eligible],
     approvals: counts.get(q.group) ?? 0,
   }));
-  const excluded = view.excluded.some((p) => samePrincipal(p, viewer));
+  const excluded = view.excluded.some((p) => sameAccount(p, viewer));
   const eligible = quorum.some((q) => eligibleIn(approval, q.group, viewer));
   const decided = hasDecision(approval, viewer);
   // The engine refuses a decision through a channel the policy doesn't accept, and one it doesn't
   // offer (`invalid_decision`), before separation of duties.
   const web = !rules?.channels || rules.channels.includes("web");
   const offered = rules ? rules.decisions.filter((d) => WEB_DECISIONS.has(d)) : DEFAULT_DECISIONS;
-  // Sequential quorum: only the first group still short of its count is being asked.
-  const current =
-    rules?.order === "sequential" ? quorum.find((q) => q.approvals < q.required) : undefined;
-  const asked = !current || eligibleIn(approval, current.group, viewer);
+  // Sequence constrains approvals. An eligible reviewer can still reject or request changes.
+  const asked = offered.some((d) => d !== "approve") || mayApproveInOrder(view, viewer, rules);
   const rights: ApprovalView["viewer"] =
     status === "invalidated"
       ? { canDecide: false, refusal: "stale_binding" }

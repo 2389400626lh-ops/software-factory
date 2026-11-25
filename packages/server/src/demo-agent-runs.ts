@@ -185,7 +185,14 @@ function runUpToReview(
     add(
       20,
       "approval.decided",
-      { runId, approvalId, bindsTo: [plan], decision: "approve", channel: "web", group: "requester" },
+      {
+        runId,
+        approvalId,
+        bindsTo: [plan],
+        decision: "approve",
+        channel: "web",
+        group: "requester",
+      },
       { kind: "user", id: spec.requester.id },
     );
     add(20, "approval.satisfied", { runId, approvalId, bindsTo: [plan] });
@@ -200,7 +207,10 @@ function runUpToReview(
 
   add(minute, "stage.started", { runId, stage: stage("implement"), kind: "agent" });
   const headSha = textHash(`${runId}:head`).slice(7, 47);
-  const pullRequest = { number: spec.number + 500, url: `https://github.com/${repo}/pull/${spec.number + 500}` };
+  const pullRequest = {
+    number: spec.number + 500,
+    url: `https://github.com/${repo}/pull/${spec.number + 500}`,
+  };
   const change = artifact(minute + 3, "change", "git/change", "implement", {
     git: {
       repo,
@@ -211,7 +221,12 @@ function runUpToReview(
     },
   });
   agentStage(minute + 3, "implement", change, 0.3);
-  const pass = { runId, stage: stage("verify"), passId: `${runId}-pass`, artifactHash: change.hash };
+  const pass = {
+    runId,
+    stage: stage("verify"),
+    passId: `${runId}-pass`,
+    artifactHash: change.hash,
+  };
   add(minute + 3, "run.status_changed", {
     runId,
     from: "running",

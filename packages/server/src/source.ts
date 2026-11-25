@@ -61,10 +61,9 @@ export interface ReadModelSource {
   subscribe(onAppend: () => void): () => void;
   /**
    * Where approval policies come from (the pinned configurations' `approvals`), for
-   * `ApprovalView.rules` and the viewer's rights. Replaces any earlier book and loads the
-   * configurations of the runs already known. Optional: a source without it shows no rules.
+   * `ApprovalView.rules` and the viewer's rights. Replaces any earlier book. Configurations are loaded on read. Optional: a source without it shows no rules.
    */
-  usePolicies?(book: PolicyBook): Promise<void>;
+  usePolicies?(book: PolicyBook): void;
 }
 
 export interface MemorySourceOptions {
@@ -133,21 +132,22 @@ export function projectionSource(options: MemorySourceOptions = {}) {
     return added;
   }
 
-  /** Loads the pinned configurations named by `digests` into the current book, if it can. */
-  async function prime(digests: Iterable<string>) {
-    const current = book;
-    if (!current?.prime) return;
-    await Promise.all([...new Set(digests)].map((digest) => current.prime?.(digest)));
-  }
-
   const source: ReadModelSource = {
-    async usePolicies(next) {
+    usePolicies(next) {
       book = next;
-      await prime(projection.configDigests());
     },
     listRuns: async () => projection.listRuns(),
-    getRun: async (id, viewer) => projection.getRun(id, viewer),
-    inbox: async (viewer) => projection.inbox(viewer),
+    async getRun(id, viewer) {
+      const digest = projection.approvalConfigDigest(id);
+      if (digest) await book?.prime?.(digest);
+      return projection.getRun(id, viewer);
+    },
+    async inbox(viewer) {
+      const current = book;
+      if (current?.prime)
+        await Promise.all(projection.inboxConfigDigests().map((digest) => current.prime?.(digest)));
+      return projection.inbox(viewer);
+    },
     listWorkItems: async () => projection.listWorkItems(),
     referencesBlob: async (hash) => projection.referencesBlob(hash),
     async ledger(query = {}) {
@@ -175,7 +175,7 @@ export function projectionSource(options: MemorySourceOptions = {}) {
       return () => listeners.delete(onAppend);
     },
   };
-  return { source, append, prime, size: () => projection.size() };
+  return { source, append, size: () => projection.size() };
 }
 
 /** An in-memory source built from a FactoryEvent sequence. `append` adds more, live. */

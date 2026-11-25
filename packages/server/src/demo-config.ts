@@ -7,7 +7,7 @@
  */
 import { createHash } from "node:crypto";
 
-const approvals = {
+export const DEMO_APPROVALS = {
   plan_review: {
     approvers: { resolver: "requester" },
     count: 1,
@@ -34,7 +34,7 @@ const approvals = {
   },
 };
 
-export const DEMO_CONFIG_TEXT = JSON.stringify({ approvals });
+const DEMO_CONFIG_TEXT = JSON.stringify({ approvals: DEMO_APPROVALS });
 export const DEMO_CONFIG_DIGEST = `sha256:${createHash("sha256").update(DEMO_CONFIG_TEXT).digest("hex")}`;
 export const DEMO_CONFIG_BLOB = {
   content: new TextEncoder().encode(DEMO_CONFIG_TEXT),

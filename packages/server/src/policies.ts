@@ -19,8 +19,8 @@ export function approvalsOfConfig(
   bytes: Uint8Array | string,
   digest: string,
 ): Approvals | undefined {
+  if (`sha256:${createHash("sha256").update(bytes).digest("hex")}` !== digest) return undefined;
   const text = typeof bytes === "string" ? bytes : new TextDecoder().decode(bytes);
-  if (`sha256:${createHash("sha256").update(text).digest("hex")}` !== digest) return undefined;
   try {
     const config: unknown = JSON.parse(text);
     return isRecord(config) && isRecord(config.approvals) ? config.approvals : undefined;
@@ -32,9 +32,9 @@ export function approvalsOfConfig(
 /**
  * A policy book over a blob store: `prime` reads a configuration once and keeps its policies
  * (pinned configurations never change). A configuration not found yet is looked up again on the
- * next `prime`. At most `max` configurations are kept, the oldest dropped first.
+ * next `prime`.
  */
-export function blobPolicies(blobs: BlobReader, max = 64): Required<PolicyBook> {
+export function blobPolicies(blobs: BlobReader): Required<PolicyBook> {
   const known = new Map<string, Approvals>();
   const loading = new Map<string, Promise<void>>();
   return {
@@ -50,10 +50,6 @@ export function blobPolicies(blobs: BlobReader, max = 64): Required<PolicyBook> 
               const approvals = blob ? approvalsOfConfig(blob.content, digest) : undefined;
               if (!approvals) return;
               known.set(digest, approvals);
-              for (const oldest of known.keys()) {
-                if (known.size <= max) break;
-                known.delete(oldest);
-              }
             },
             () => undefined,
           )

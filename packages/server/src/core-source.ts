@@ -88,8 +88,6 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
           if (validate("Event", event).ok) events.push(event as FactoryEvent);
           else skipped++;
         }
-        // A new run's pinned configuration is loaded before its approvals are read.
-        await inner.prime(events.flatMap((e) => (e.type === "run.created" ? [e.payload.configDigest] : [])));
         added += inner.append(events);
         if (page.length < 256) break;
       }
