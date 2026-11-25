@@ -9,6 +9,13 @@ import {
 } from "@agentrail/harness";
 import type { HarnessFactory } from "./executor.ts";
 
+/** Factory defaults used both for the harness command and the run's model grant. */
+export function defaultHarnessModel(harness: string): string | undefined {
+  if (harness === "claude-code") return "anthropic/claude-sonnet-5-5";
+  if (harness === "codex") return "openai/gpt-6.2";
+  return undefined;
+}
+
 export type ExecHarnessOptions = Pick<
   ExecDriverOptions,
   "command" | "extraEnv" | "timing" | "clock"

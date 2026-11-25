@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { MODEL_PROXY_PLACEHOLDER_KEY } from "@agentrail/harness";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
-import type { AgentStageRequest, RunView } from "@agentrail/workflow";
+import type { AgentStageRequest, CompiledWorkflow, RunView } from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startUp, type UpRuntime } from "../src/up.ts";
 import { agentLoader, workerId } from "../src/up-agents.ts";
@@ -134,7 +134,7 @@ describe("model proxy and run tokens", () => {
       env: { ANTHROPIC_API_KEY: "test-token-real-key" },
       fetch: upstream as unknown as typeof fetch,
     });
-    const token = await proxy.tokens.tokenFor("r_lane", {});
+    const token = await proxy.tokens.tokenFor("r_lane", {}, ["anthropic/claude-sonnet-5-5"]);
     const lane = await keySwapForwarder(proxy.url, token);
     try {
       const send = (key: string) =>
@@ -294,6 +294,10 @@ describe("agent sandboxes: the egress seam", () => {
 });
 
 describe("laneExecutor", () => {
+  const workflow = {
+    definition: { spec: { stages: [] } },
+    gates: {},
+  } as unknown as CompiledWorkflow;
   const request = {
     runId: "r_lane",
     stage: { id: "triage", attempt: 1 },
@@ -320,7 +324,7 @@ describe("laneExecutor", () => {
       sandboxes: refusing,
       tokens,
       modelProxyUrl: "http://127.0.0.1:1",
-      runLimits: async () => ({ max_cost_usd: 3 }),
+      runConfig: async () => ({ limits: { max_cost_usd: 3 }, workflow }),
       deps: {} as never,
     });
     expect(await executor.run(request, hooks)).toMatchObject({
@@ -328,7 +332,7 @@ describe("laneExecutor", () => {
       retryable: false,
       error: { code: "no_sandbox_provider" },
     });
-    expect(tokens.tokenFor).toHaveBeenCalledWith("r_lane", { max_cost_usd: 3 });
+    expect(tokens.tokenFor).toHaveBeenCalledWith("r_lane", { max_cost_usd: 3 }, []);
     tokens.tokenFor.mockRejectedValueOnce(new Error("run r_lane has ended"));
     expect(await executor.run(request, hooks)).toMatchObject({
       kind: "failed",
@@ -354,7 +358,7 @@ describe("laneExecutor", () => {
         revokeAll: () => {},
       },
       modelProxyUrl: "http://127.0.0.1:1",
-      runLimits: async () => ({}),
+      runConfig: async () => ({ limits: {}, workflow }),
       deps: {} as never,
       harnesses: () => ({}),
     });

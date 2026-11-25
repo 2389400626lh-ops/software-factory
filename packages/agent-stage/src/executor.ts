@@ -54,6 +54,7 @@ import {
   REPO_DIR,
   remoteTip,
 } from "./git.ts";
+import { defaultHarnessModel } from "./harnesses.ts";
 import { gitChangeHash, questionIdFor, sha256Ref } from "./hash.ts";
 import {
   checkQuestion,
@@ -808,7 +809,7 @@ class Attempt {
       );
     }
     const maxTurns = minDefined(request.limits.maxTurns, request.agent.meta.max_turns);
-    const model = harnessModel(request.model);
+    const model = harnessModel(request.model ?? defaultHarnessModel(request.harness));
     const limits: NonNullable<SessionSpec["limits"]> = {
       ...(maxTurns !== undefined ? { maxTurns } : {}),
       ...(request.limits.maxCostUsd !== undefined

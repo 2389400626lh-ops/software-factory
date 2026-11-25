@@ -14,8 +14,14 @@ import {
   type HarnessFactory,
 } from "@agentrail/agent-stage";
 import type { Limits } from "@agentrail/contracts";
-import type { AgentStageExecutor, AgentStageOutcome, AgentStageRequest } from "@agentrail/workflow";
-import type { RunTokens } from "./up-model-proxy.ts";
+import type { CatalogEntry } from "@agentrail/judge";
+import type {
+  AgentStageExecutor,
+  AgentStageOutcome,
+  AgentStageRequest,
+  CompiledWorkflow,
+} from "@agentrail/workflow";
+import { type RunTokens, workflowModels } from "./up-model-proxy.ts";
 import type { AgentSandboxes } from "./up-sandboxes.ts";
 
 export type LaneExecutorOptions = {
@@ -24,7 +30,8 @@ export type LaneExecutorOptions = {
   /** The model proxy on loopback. */
   modelProxyUrl: string;
   /** The run's own limits (the workflow's and the factory's defaults), for its token's budget. */
-  runLimits(runId: string): Promise<Limits>;
+  runConfig(runId: string): Promise<{ limits: Limits; workflow: CompiledWorkflow }>;
+  judgeCatalog?: readonly CatalogEntry[];
   /** Everything the executor needs that doesn't depend on the lane. */
   deps: Omit<AgentStageDeps, "sandboxes" | "modelProxyUrl" | "egress" | "harnesses">;
   /** Harness drivers for an attempt. Default: Claude Code and Codex (`defaultHarnesses`). */
@@ -44,10 +51,8 @@ export function laneExecutor(options: LaneExecutorOptions): AgentStageExecutor {
     async run(request, hooks) {
       let token: string;
       try {
-        token = await options.tokens.tokenFor(
-          request.runId,
-          await options.runLimits(request.runId),
-        );
+        const { limits, workflow } = await options.runConfig(request.runId);
+        token = await options.tokens.tokenFor(request.runId, limits, workflowModels(workflow, options.judgeCatalog));
       } catch (error) {
         return failed(
           "model_proxy_token",

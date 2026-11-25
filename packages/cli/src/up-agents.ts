@@ -388,6 +388,7 @@ export async function prepareAgents(input: {
   }
   const modelProxy = await startModelProxy({
     env,
+    log: warn,
     ...(rt.prices ? { prices: rt.prices } : {}),
     ...(rt.modelFetch ? { fetch: rt.modelFetch } : {}),
     now,
@@ -508,10 +509,15 @@ export async function prepareAgents(input: {
     sandboxes,
     tokens: modelProxy.tokens,
     modelProxyUrl: modelProxy.url,
-    async runLimits(runId) {
+    ...(judge && typeof judge !== "string" ? { judgeCatalog: judge.catalog } : {}),
+    async runConfig(runId) {
       const view = await engine.view(runId);
       // What run.created recorded; a run from before Wave 8 reads its pinned configuration.
-      return view?.limits ?? limitsOf(view ? engine.config(view.configDigest) : undefined);
+      if (!view || !(await engine.loadConfig(view.configDigest)))
+        throw new Error("missing pinned workflow");
+      const workflow = engine.config(view.configDigest);
+      if (!workflow) throw new Error("missing pinned workflow");
+      return { limits: view.limits ?? limitsOf(workflow), workflow };
     },
     deps: {
       gitProxy: gitProxy as GitProxy,

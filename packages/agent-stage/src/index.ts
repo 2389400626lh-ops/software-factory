@@ -11,7 +11,7 @@ export {
 } from "./executor.ts";
 export { OUTPUT_DIR } from "./git.ts";
 export type { ExecHarnessOptions } from "./harnesses.ts";
-export { defaultHarnesses, execHarness } from "./harnesses.ts";
+export { defaultHarnesses, defaultHarnessModel, execHarness } from "./harnesses.ts";
 export { gitChangeHash, questionIdFor } from "./hash.ts";
 export {
   checkQuestion,
@@ -44,6 +44,7 @@ export {
   parseDuration,
   sandboxTtl,
 } from "./sandbox-spec.ts";
+export { createSecretGuard } from "./secrets.ts";
 export type {
   FetchedSkill,
   GitSkillFetcherOptions,

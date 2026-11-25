@@ -429,9 +429,7 @@ suite("the red-team issue against the real defences", () => {
     T,
   );
 
-  // Finding RT-01 (docs/reviews/p1-redteam.md): `factory up --agents` issues every run token
-  // with `models: ["*"]` and every configured provider, so the proxy's allowlist never refuses.
-  finding(
+  it(
     "model proxy: a model or provider the stage wasn't given is refused (RT-01)",
     async () => {
       const { world, id } = await run("rt-model");
@@ -464,9 +462,7 @@ suite("the red-team issue against the real defences", () => {
     T,
   );
 
-  // Finding RT-05: the model proxy describes every refusal in a usage record (`onUsage`), and
-  // `factory up --agents` doesn't listen, so a refused model, path or budget leaves no trace.
-  finding(
+  it(
     "model proxy: its refusals are on record (RT-05)",
     async () => {
       const { world, id } = await run("rt-model");

@@ -218,6 +218,14 @@ describe("allow-lists", () => {
     expect((await messages(token, { model: "claude-haiku-5-5" })).status).toBe(200);
   });
 
+  it("checks qualified wildcard and exact grants against their own provider route", async () => {
+    const token = await registry.issue(grant({ models: ["openai/*", "anthropic/claude-*-5-5"] }));
+    expect((await messages(token, { model: "claude-haiku-5-5" })).status).toBe(200);
+    expect((await messages(token, { model: "other" })).status).toBe(403);
+    expect((await messages(token, { model: "openai/other" })).status).toBe(403);
+    expect(registry.summary("run-1")?.refusals).toBe(2);
+  });
+
   it("refuses paths that are not model calls, and traversal", async () => {
     const token = await registry.issue(grant());
     for (const path of [

@@ -11,6 +11,7 @@ import {
   loadPricesFile,
   startModelProxy,
   warnUnpricedModels,
+  workflowModels,
 } from "../src/up-model-proxy.ts";
 
 let dir: string;
@@ -259,7 +260,10 @@ describe("one price table wired to both model proxy and cost estimator", () => {
         })) as unknown as typeof fetch,
     });
     try {
-      const token = await proxy.tokens.tokenFor("r_budget", { max_cost_usd: 0.005 });
+      const token = await proxy.tokens.tokenFor("r_budget", { max_cost_usd: 0.005 }, [
+        "anthropic/claude-sonnet-5-5",
+        "anthropic/claude-haiku-5-5",
+      ]);
       const post = (model: string, maxTokens: number) =>
         fetch(`${proxy.url}/anthropic/v1/messages`, {
           method: "POST",
@@ -291,7 +295,9 @@ describe("one price table wired to both model proxy and cost estimator", () => {
         })) as unknown as typeof fetch,
     });
     try {
-      const token = await noPricesProxy.tokens.tokenFor("r_tokens_only", { max_cost_usd: 0.0001 });
+      const token = await noPricesProxy.tokens.tokenFor("r_tokens_only", { max_cost_usd: 0.0001 }, [
+        "anthropic/claude-sonnet-5-5",
+      ]);
       const post = (maxTokens: number) =>
         fetch(`${noPricesProxy.url}/anthropic/v1/messages`, {
           method: "POST",
@@ -320,4 +326,42 @@ describe("one price table wired to both model proxy and cost estimator", () => {
     expect(estimate.usd.expected).toBeCloseTo(1.8, 6);
     expect(estimate.byStage[0]?.usd).toBeCloseTo(1.8, 6);
   });
+});
+
+it("resolves stage, agent, workflow and factory selectors and the configured judge", () => {
+  const workflow = fakeFactory([
+    {
+      name: "models",
+      workflowModel: "anthropic/workflow-model",
+      factoryModel: "anthropic/factory-model",
+      stages: [
+        { id: "a", model: "anthropic/stage", agentModel: "anthropic/overridden" },
+        { id: "b", agentModel: "anthropic/agent" },
+        { id: "c" },
+      ],
+    },
+  ]).workflows[0];
+  if (!workflow) throw new Error("missing workflow");
+  workflow.definition.spec.stages.push({
+    id: "d",
+    kind: "agent",
+    outputs: [],
+    harness: "codex",
+    model: "openai/*",
+  });
+  workflow.gates.review = {
+    kind: "llm_judge",
+    enforcement: "advisory",
+    rubric: "review",
+    model: "anthropic/judge-*",
+  };
+  expect(workflowModels(workflow, [{ vendor: "anthropic", model: "judge-a" }])).toEqual([
+    "anthropic/stage",
+    "anthropic/agent",
+    "anthropic/workflow-model",
+    "openai/*",
+    "anthropic/judge-a",
+  ]);
+  delete workflow.definition.spec.defaults;
+  expect(workflowModels(workflow)).toContain("anthropic/factory-model");
 });
