@@ -2,8 +2,11 @@ export * from "./builtin/index.ts";
 export {
   type CacheAwareEvaluator,
   type CachedGateResult,
+  type CacheInputs,
   type CachePolicy,
+  cacheInputsOf,
   cachePolicyOf,
+  changeInputsDigest,
   createMemoryGateCache,
   type GateCache,
   type GateCacheKey,
@@ -34,7 +37,15 @@ export {
   passFingerprint,
 } from "./fingerprint.ts";
 export { firstMatch, type Glob, type GlobParse, parseGlob, parseGlobs } from "./glob.ts";
-export { canonicalJson, definitionDigest, digestOf, sha256Hex, toSha256Ref } from "./hash.ts";
+export {
+  canonicalJson,
+  definitionDigest,
+  digestOf,
+  digestOfSync,
+  sha256Hex,
+  sha256HexSync,
+  toSha256Ref,
+} from "./hash.ts";
 export { DEFAULT_LIMITS, normalizeOutcome } from "./normalize.ts";
 export { DEFAULT_GATE_TIMEOUT_MS, type ResolveGateResult, resolveGate } from "./resolve.ts";
 export type * from "./types.ts";

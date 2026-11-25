@@ -14,6 +14,7 @@ import {
   passFingerprint,
   resolveGate,
   sha256Hex,
+  sha256HexSync,
   toSha256Ref,
 } from "../src/index.ts";
 import { capText, oneLine } from "../src/text.ts";
@@ -31,6 +32,32 @@ describe("sha256Hex", () => {
     expect(await sha256Hex("é")).toBe(
       "4a99557e4033c3539de2eb65472017cad5f9557f7a0625a09f1c3f6e2ba69c4c",
     );
+  });
+});
+
+describe("sha256HexSync", () => {
+  it("matches the published test vectors, including the 448-bit padding boundary", () => {
+    expect(sha256HexSync("")).toBe(
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    );
+    expect(sha256HexSync("abc")).toBe(
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    );
+    expect(sha256HexSync("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")).toBe(
+      "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+    );
+  });
+  it("agrees with WebCrypto on any text and length", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.string({ unit: "grapheme", maxLength: 300 }), async (text) => {
+        expect(sha256HexSync(text)).toBe(await sha256Hex(text));
+      }),
+      { numRuns: 300 },
+    );
+    for (let n = 0; n < 200; n++) {
+      const text = "x".repeat(n);
+      expect(sha256HexSync(text)).toBe(await sha256Hex(text));
+    }
   });
 });
 

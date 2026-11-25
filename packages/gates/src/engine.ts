@@ -12,7 +12,13 @@ import type {
   GatePassStartedPayload,
   GateResultRecordedPayload,
 } from "@agentrail/contracts";
-import { type CachedGateResult, cachePolicyOf, type GateCacheKey } from "./cache.ts";
+import {
+  type CachedGateResult,
+  cacheInputsOf,
+  cachePolicyOf,
+  changeInputsDigest,
+  type GateCacheKey,
+} from "./cache.ts";
 import type {
   GateContext,
   GateEvaluator,
@@ -208,6 +214,7 @@ export async function runGatePass(
   const warnings: string[] = [];
   const decisions = decisionsFor(input, artifactHash, gates, warnings);
   const baseSha = GIT_SHA.test(change.base.sha) ? change.base.sha : undefined;
+  const inputsDigest = changeInputsDigest(change);
   const startedMs = clock.now();
   const timestamp = () => new Date(clock.now()).toISOString();
 
@@ -501,6 +508,8 @@ export async function runGatePass(
       definitionDigest: planned.definitionDigest,
       artifactHash,
       baseSha: change.base.sha,
+      // A policy that read the title must run again when the title changes (GATE-01).
+      ...(evaluator && cacheInputsOf(evaluator) === "change" ? { inputsDigest } : {}),
     };
 
     let outcome: GateOutcome | undefined;

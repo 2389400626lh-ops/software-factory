@@ -20,6 +20,7 @@ import {
   fixtureRepo,
   SLUG,
   TOKEN,
+  timelineFetch,
 } from "../../verify/test/support.ts";
 import { parseArgs } from "../src/args.ts";
 import { type GateRuntime, gateRun, repoFromRemote } from "../src/gate.ts";
@@ -62,6 +63,8 @@ function runtime(apiUrl: string, extra: Partial<GateRuntime> = {}) {
     out: (t) => out.push(t),
     err: (t) => err.push(t),
     env: { GITHUB_TOKEN: TOKEN, GITHUB_API_URL: apiUrl },
+    // The fake GitHub has no issue timeline; serve one with no reopens.
+    fetch: timelineFetch(new Map()),
     ...extra,
   };
   return { rt, out, err, text: () => out.join(""), errors: () => err.join("") };

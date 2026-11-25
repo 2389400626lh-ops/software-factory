@@ -91,7 +91,7 @@ function verifier(
     verify(target, { signal: AbortSignal.timeout(10_000), ...(rerun ? { rerun } : {}) });
 }
 
-it.skip("VER-01: retry settles a durably completed pass after interrupted finalization", async () => {
+it("VER-01: retry settles a durably completed pass after interrupted finalization", async () => {
   const interrupted = verifier(undefined, {
     log: {
       runEvents: log.runEvents,
@@ -107,7 +107,7 @@ it.skip("VER-01: retry settles a durably completed pass after interrupted finali
   expect(runStateOf(await log.runEvents(runId)).status).toBe("awaiting_approval");
 });
 
-it.skip("VER-01: retry completes the existing check after an unavailable forge recovers", async () => {
+it("VER-01: retry completes the existing check after an unavailable forge recovers", async () => {
   forge.inject({ path: "/repos/acme/widgets/check-runs/1", method: "PATCH", status: 503 });
   await verifier()();
   expect(seed.checks?.map((c) => c.status)).toEqual(["in_progress"]);
@@ -115,7 +115,7 @@ it.skip("VER-01: retry completes the existing check after an unavailable forge r
   expect(seed.checks?.map((c) => c.status)).toEqual(["completed"]);
 });
 
-it.skip("VER-02: an interrupted first append can resume on a later clock tick", async () => {
+it("VER-02: an interrupted first append can resume on a later clock tick", async () => {
   const before = Date.UTC(2026, 10, 24);
   const interrupted = verifier(undefined, {
     now: () => before,
@@ -133,7 +133,7 @@ it.skip("VER-02: an interrupted first append can resume on a later clock tick", 
   expect(retry).toMatchObject({ ok: true, value: { status: "verified" } });
 });
 
-it.skip("VER-03: returning to a previous head updates the run to that head's outcome", async () => {
+it("VER-03: returning to a previous head updates the run to that head's outcome", async () => {
   const first = { ...pr.head };
   const extraFile = { filename: "CHANGES.md", status: "added", additions: 1, deletions: 0 };
   pr.files.push(extraFile);
@@ -148,7 +148,7 @@ it.skip("VER-03: returning to a previous head updates the run to that head's out
   expect(runStateOf(await log.runEvents(runId)).status).toBe("blocked");
 });
 
-it.skip("VER-04: two observers can acknowledge one merge against production receipts", async () => {
+it("VER-04: two observers can acknowledge one merge against production receipts", async () => {
   expect(await verifier()()).toMatchObject({ value: { outcome: "satisfied" } });
   const merged = { resolution: "merged", headSha: pr.head.sha } as const;
   expect((await resolveRun(log, runId, { ...merged, observedVia: "poll" })).ok).toBe(true);
@@ -157,7 +157,7 @@ it.skip("VER-04: two observers can acknowledge one merge against production rece
   expect((await log.runEvents(runId)).filter((e) => e.type === "change.resolved")).toHaveLength(1);
 });
 
-it.skip("VER-05: an open PR with a new head can be verified after a recorded close", async () => {
+it("VER-05: an open PR with a new head can be verified after a recorded close", async () => {
   const run = verifier();
   expect(await run()).toMatchObject({ value: { outcome: "satisfied" } });
   expect(
@@ -174,7 +174,7 @@ it.skip("VER-05: an open PR with a new head can be verified after a recorded clo
   });
 });
 
-it.skip("VER-07: overlapping requests get distinct attempts, a coalesced result, or an explicit busy response", async () => {
+it("VER-07: overlapping requests get distinct attempts, a coalesced result, or an explicit busy response", async () => {
   const barrier = Promise.withResolvers<void>();
   let arrivals = 0;
   const concurrent: VerifyLog = {
@@ -219,7 +219,7 @@ it.skip("LED-02: a merge at a different SHA counts the unseen edit when only hea
   expect(entry?.outcome.value).toBe("accepted_after_edits");
 });
 
-it.skip("GATE-01: a corrected work-item title invalidates a cached policy on a targeted rerun", async () => {
+it("GATE-01: a corrected work-item title invalidates a cached policy on a targeted rerun", async () => {
   const run = verifier({
     size: sizeGate,
     title: {
@@ -233,7 +233,7 @@ it.skip("GATE-01: a corrected work-item title invalidates a cached policy on a t
   expect(await run(["size"])).toMatchObject({ value: { outcome: "satisfied" } });
 });
 
-it.skip("CARD-01: the check and the server identify the same evidence on a failed gate", async () => {
+it("CARD-01: the check and the server identify the same evidence on a failed gate", async () => {
   let card: EvidenceCard | undefined;
   pr.files.push({ filename: "CHANGELOG.md", status: "modified", additions: 1, deletions: 0 });
   expect(
@@ -249,7 +249,7 @@ it.skip("CARD-01: the check and the server identify the same evidence on a faile
   expect(detail?.evidence[0]?.evidenceHash).toBe(card.evidenceHash);
 });
 
-it.skip("CARD-02: an inconclusive advisory judge leaves the PR check nonblocking", async () => {
+it("CARD-02: an inconclusive advisory judge leaves the PR check nonblocking", async () => {
   seed.contents = { [pr.base.sha]: { ".factory/rubrics/review.md": "Review readability." } };
   pr.diff = "A short documentation edit.";
   const judge = createFakeJudgeModel(() => ({

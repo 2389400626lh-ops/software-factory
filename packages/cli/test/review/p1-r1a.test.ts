@@ -19,7 +19,7 @@ it.skip("CLI-01: the token selected by up can publish a check on the configured 
   }
 });
 
-it.skip("JDG-01: the judge built from CLI configuration evaluates its pass_when", async () => {
+it("JDG-01: the judge built from CLI configuration evaluates its pass_when", async () => {
   const access = judgeFrom({
     FACTORY_JUDGE_PROXY_URL: "https://proxy.example.test",
     FACTORY_JUDGE_PROXY_TOKEN: "test-token-r1a",

@@ -10,12 +10,25 @@ async function digest32(text: string): Promise<string> {
 const key = (host: string, repo: string, number: number) =>
   `${host.toLowerCase()}/${repo.toLowerCase()}#${number}`;
 
-/** `w_<32 hex>`: the work item for a pull request. */
+/** `w_<32 hex>`: the work item for a pull request. One for every open period. */
 export async function workItemIdFor(host: string, repo: string, number: number): Promise<string> {
   return `w_${await digest32(key(host, repo, number))}`;
 }
 
-/** `r_<32 hex>`: the one verify-only run for a pull request. */
-export async function verifyRunIdFor(host: string, repo: string, number: number): Promise<string> {
-  return `r_${await digest32(key(host, repo, number))}`;
+/**
+ * `r_<32 hex>`: the verify-only run for one open period of a pull request. `reopens` is the
+ * number of `reopened` events on the PR's timeline when the run starts: 0 for the first period,
+ * whose id is the same digest as the work item's, and k ≥ 1 after the k-th reopen, digested as
+ * `<key>@<k>` (contract.ts, VER-05 and INR-03).
+ */
+export async function verifyRunIdFor(
+  host: string,
+  repo: string,
+  number: number,
+  reopens = 0,
+): Promise<string> {
+  if (!Number.isSafeInteger(reopens) || reopens < 0)
+    throw new RangeError(`reopens must be a whole number ≥ 0, not ${reopens}`);
+  const base = key(host, repo, number);
+  return `r_${await digest32(reopens === 0 ? base : `${base}@${reopens}`)}`;
 }

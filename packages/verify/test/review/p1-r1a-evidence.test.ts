@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { directoryEvidenceSink } from "../../src/index.ts";
 
-it.skip("EVD-01: an interrupted write cannot be acknowledged as complete content-addressed evidence", async () => {
+it("EVD-01: an interrupted write cannot be acknowledged as complete content-addressed evidence", async () => {
   const dir = await mkdtemp(join(tmpdir(), "sf-p1-r1a-evidence-"));
   try {
     const content = "unit test output\n";

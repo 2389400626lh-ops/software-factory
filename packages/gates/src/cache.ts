@@ -1,8 +1,12 @@
 /**
  * The gate result cache (§5.5): results are keyed by (gate definition digest, artifact hash,
- * base SHA), so an unchanged combination is never re-run.
+ * base SHA), so an unchanged combination is never re-run. For an evaluator that can read the
+ * change's mutable metadata (title, body, labels, author, the work item), the key also holds a
+ * digest of that metadata: the artifact hash covers the commits, not a title a maintainer
+ * corrects or a label someone adds (R1 finding GATE-01).
  */
-import type { GateEvaluator, GateOutcome, GateTier } from "./contract.ts";
+import type { Change, GateEvaluator, GateOutcome, GateTier } from "./contract.ts";
+import { digestOfSync } from "./hash.ts";
 
 export type GateCacheKey = {
   /** `sha256:<hex>` of the gate's spec. */
@@ -11,6 +15,11 @@ export type GateCacheKey = {
   artifactHash: string;
   /** The change's base commit. */
   baseSha: string;
+  /**
+   * `changeInputsDigest(change)`, for evaluators whose `cacheInputsOf` is "change". Absent for
+   * evaluators that read only the artifact.
+   */
+  inputsDigest?: string;
 };
 
 export type CachedGateResult = {
@@ -41,10 +50,23 @@ export interface GateCache {
 export type CachePolicy = "always" | "pass_only" | "never";
 
 /**
- * An evaluator may say how its results cache by carrying a `cache` property. The gate contract
- * doesn't have the field yet, so it is optional and read structurally.
+ * What an evaluator's result may depend on, besides its definition:
+ *
+ * - "change": the artifact and the change's mutable metadata (title, body, labels, author, the
+ *   work item). Right for anything that reads `ctx.change` beyond its commits and files.
+ * - "artifact": only the artifact version (commits and files). Right for the execution tier,
+ *   whose sandbox sees the checkouts and nothing else.
  */
-export type CacheAwareEvaluator = GateEvaluator & { readonly cache?: CachePolicy };
+export type CacheInputs = "artifact" | "change";
+
+/**
+ * An evaluator may say how its results cache by carrying `cache` and `cacheInputs` properties.
+ * The gate contract doesn't have the fields yet, so they are optional and read structurally.
+ */
+export type CacheAwareEvaluator = GateEvaluator & {
+  readonly cache?: CachePolicy;
+  readonly cacheInputs?: CacheInputs;
+};
 
 const TIER_DEFAULT: Record<GateTier, CachePolicy> = {
   static: "always",
@@ -62,8 +84,37 @@ export function cachePolicyOf(evaluator: GateEvaluator): CachePolicy {
     : TIER_DEFAULT[evaluator.tier];
 }
 
+const TIER_INPUTS: Record<GateTier, CacheInputs> = {
+  static: "change",
+  // The verifier sandbox gets the base and head checkouts, never the PR's metadata.
+  execution: "artifact",
+  external: "change",
+  judge: "change",
+};
+
+/** The evaluator's own `cacheInputs`, or the default for its tier. */
+export function cacheInputsOf(evaluator: GateEvaluator): CacheInputs {
+  const own = (evaluator as CacheAwareEvaluator).cacheInputs;
+  return own === "artifact" || own === "change" ? own : TIER_INPUTS[evaluator.tier];
+}
+
+/**
+ * `sha256:<hex>` of what evaluators can read on a change that its artifact hash doesn't cover:
+ * the pull request's title, body and draft flag, the work item, the author and the labels. Two
+ * passes over the same artifact with different metadata get different digests.
+ */
+export function changeInputsDigest(change: Change): string {
+  const pr = change.pullRequest;
+  return digestOfSync({
+    pullRequest: pr ? { title: pr.title, body: pr.body, draft: pr.draft } : null,
+    workItem: change.workItem ?? null,
+    author: change.author,
+    labels: change.labels,
+  });
+}
+
 const keyText = (key: GateCacheKey) =>
-  `${key.definitionDigest}\n${key.artifactHash}\n${key.baseSha}`;
+  `${key.definitionDigest}\n${key.artifactHash}\n${key.baseSha}\n${key.inputsDigest ?? ""}`;
 
 /**
  * An in-memory cache for one process. Entries are copied in and out, so callers can't change a
