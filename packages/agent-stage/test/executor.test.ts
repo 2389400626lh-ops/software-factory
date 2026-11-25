@@ -1601,3 +1601,286 @@ describe("questions via .factory-out/question.json", () => {
     expectCleanedUp();
   });
 });
+
+describe("attempt timeouts", () => {
+  function hang<T>(): Promise<T> {
+    return new Promise(() => {});
+  }
+
+  const bounds = { ioMs: 500, cleanupMs: 500, turnMs: 500 };
+
+  const withSkill = (): AgentStageRequest => {
+    const request = triageRequest();
+    return {
+      ...request,
+      agent: {
+        ...request.agent,
+        meta: {
+          ...request.agent.meta,
+          skills: [`https://github.com/acme/skills#demo@${"a".repeat(40)}`],
+        },
+      },
+    };
+  };
+
+  test("bounds a sandbox provider that never creates the box", async () => {
+    const fake = await triageHarness();
+    const local = deps(fake.factory).sandboxes.local;
+    if (!local) throw Error("Local sandbox fixture missing");
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        timeouts: bounds,
+        sandboxes: { local: { ...local, provider: { ...provider, create: hang } } },
+      }),
+    );
+    const outcome = await executor.run(triageRequest(), hooks());
+    expect(outcome).toMatchObject({
+      kind: "failed",
+      retryable: true,
+      error: {
+        code: "sandbox_timeout",
+        message: expect.stringContaining("create sandbox"),
+      },
+    });
+    expect(proxy.closed.size).toBe(1);
+  });
+
+  test("bounds a git session that never opens", async () => {
+    const fake = await triageHarness();
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        timeouts: bounds,
+        gitProxy: { ...proxy, open: hang },
+      }),
+    );
+    expect(await executor.run(triageRequest(), hooks())).toMatchObject({
+      kind: "failed",
+      retryable: true,
+      error: { code: "git_proxy_timeout" },
+    });
+    expect(provider.boxes).toHaveLength(0);
+  });
+
+  test("bounds a harness turn that never produces a result", async () => {
+    const fake = await triageHarness();
+    const executor = createAgentStageExecutor(
+      deps(
+        async (ctx) => {
+          const built = await fake.factory(ctx);
+          if (!built.ok) return built;
+          return {
+            ok: true,
+            value: {
+              ...built.value,
+              async start(spec) {
+                const started = await built.value.start(spec);
+                if (!started.ok) return started;
+                const session = started.value;
+                return {
+                  ok: true,
+                  value: {
+                    ...session,
+                    sendTurn: () => ({
+                      ok: true,
+                      value: {
+                        turn: 1,
+                        events: (async function* () {
+                          yield await hang<never>();
+                        })(),
+                        result: hang(),
+                      },
+                    }),
+                  },
+                };
+              },
+            },
+          };
+        },
+        { timeouts: { turnMs: 50 } },
+      ),
+    );
+    expect(await executor.run(triageRequest(), hooks())).toMatchObject({
+      kind: "failed",
+      retryable: true,
+      error: { code: "turn_timeout", message: expect.stringContaining("turn 1") },
+    });
+    expectCleanedUp();
+  });
+
+  test("the total watchdog reports the stalled step and aborts the dependency", async () => {
+    const fake = await triageHarness();
+    let signal: AbortSignal | undefined;
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        timeouts: { attemptMarginMs: 50, ioMs: 30_000 },
+        skills: {
+          fetch(_skill, received) {
+            signal = received;
+            return hang();
+          },
+        },
+      }),
+    );
+    const request = { ...withSkill(), limits: { maxMinutes: 0 } };
+    expect(await executor.run(request, hooks())).toMatchObject({
+      kind: "failed",
+      retryable: true,
+      error: { code: "attempt_timeout", message: expect.stringContaining("fetch skills") },
+    });
+    expect(signal?.aborted).toBe(true);
+  });
+
+  test("bounds loading a blob that never returns", async () => {
+    const fake = await triageHarness();
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        timeouts: bounds,
+        blobs: { ...blobs, get: hang },
+      }),
+    );
+    const request = triageRequest({
+      inputs: [{ name: "plan", type: "text/spec", hash: "sha256:plan" }],
+    });
+    expect(await executor.run(request, hooks())).toMatchObject({
+      kind: "failed",
+      retryable: true,
+      error: { code: "blob_store_timeout" },
+    });
+  });
+
+  test("bounds a skills fetch that never returns", async () => {
+    const fake = await triageHarness();
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        timeouts: bounds,
+        skills: { fetch: hang },
+      }),
+    );
+    expect(await executor.run(withSkill(), hooks())).toMatchObject({
+      kind: "failed",
+      retryable: true,
+      error: { code: "skill_fetch_timeout" },
+    });
+  });
+
+  test("bounds a sandbox command whose output never closes", async () => {
+    const fake = await triageHarness();
+    const local = deps(fake.factory).sandboxes.local;
+    if (!local) throw Error("Local sandbox fixture missing");
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        timeouts: { ioMs: 1500 },
+        sandboxes: {
+          local: {
+            ...local,
+            provider: {
+              ...provider,
+              async create(spec) {
+                const box = await provider.create(spec);
+                const wrapped: typeof box = Object.create(box);
+                wrapped.exec = async () => ({
+                  stdout: (async function* () {
+                    yield await hang<never>();
+                  })(),
+                  stderr: (async function* () {
+                    yield new Uint8Array();
+                  })(),
+                  exit: Promise.resolve({ reason: "exit", code: 0 }),
+                  kill: async () => {},
+                });
+                return wrapped;
+              },
+            },
+          },
+        },
+      }),
+    );
+    expect(await executor.run(triageRequest(), hooks())).toMatchObject({
+      kind: "failed",
+      retryable: true,
+      error: { code: "sandbox_timeout", message: expect.stringContaining("prepare workspace") },
+    });
+    expectCleanedUp();
+  });
+
+  test("bounds reading the agent's outputs", async () => {
+    const fake = await triageHarness();
+    const local = deps(fake.factory).sandboxes.local;
+    if (!local) throw Error("Local sandbox fixture missing");
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        timeouts: { ioMs: 4000 },
+        sandboxes: {
+          local: {
+            ...local,
+            provider: {
+              ...provider,
+              async create(spec) {
+                const box = await provider.create(spec);
+                const wrapped: typeof box = Object.create(box);
+                Object.defineProperty(wrapped, "files", { value: { ...box.files, read: hang } });
+                return wrapped;
+              },
+            },
+          },
+        },
+      }),
+    );
+    expect(await executor.run(triageRequest(), hooks())).toMatchObject({
+      kind: "failed",
+      retryable: true,
+      error: { code: "sandbox_timeout", message: expect.stringContaining("collect outputs") },
+    });
+    expectCleanedUp();
+  });
+
+  test("bounds writing an output blob", async () => {
+    const fake = await triageHarness();
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        timeouts: { ioMs: 4000 },
+        blobs: { ...blobs, put: hang },
+      }),
+    );
+    expect(await executor.run(triageRequest(), hooks())).toMatchObject({
+      kind: "failed",
+      retryable: true,
+      error: { code: "blob_store_timeout", message: expect.stringContaining("store outputs") },
+    });
+    expectCleanedUp();
+  });
+
+  test("bounds sandbox cleanup and still closes the git session", async () => {
+    const fake = await triageHarness();
+    const local = deps(fake.factory).sandboxes.local;
+    if (!local) throw Error("Local sandbox fixture missing");
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        timeouts: { cleanupMs: 500 },
+        sandboxes: {
+          local: {
+            ...local,
+            provider: {
+              ...provider,
+              async create(spec) {
+                const box = await provider.create(spec);
+                const wrapped: typeof box = Object.create(box);
+                wrapped.destroy = async () => {
+                  await box.destroy();
+                  return hang();
+                };
+                return wrapped;
+              },
+            },
+          },
+        },
+      }),
+    );
+    expect(await executor.run(triageRequest(), hooks())).toMatchObject({
+      kind: "failed",
+      retryable: true,
+      error: { code: "cleanup_timeout" },
+    });
+    expectCleanedUp();
+  });
+});

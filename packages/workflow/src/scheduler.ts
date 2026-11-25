@@ -104,6 +104,44 @@ type Running = {
   pool: string;
 };
 
+const AGENT_IO_TIMEOUT_MS = 120_000;
+
+class AgentIOTimeout extends Error {
+  readonly code: string;
+
+  constructor(code: string, step: string) {
+    super(`Timed out during ${step}`);
+    this.code = code;
+  }
+}
+
+/** Repository and artifact I/O around the executor also occupies the leased slot. */
+async function agentIO<T>(
+  code: string,
+  step: string,
+  signal: AbortSignal,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  signal.throwIfAborted();
+  const timeout = new AbortController();
+  const combined = AbortSignal.any([signal, timeout.signal]);
+  const timer = setTimeout(
+    () => timeout.abort(new AgentIOTimeout(code, step)),
+    AGENT_IO_TIMEOUT_MS,
+  );
+  let aborted: (() => void) | undefined;
+  try {
+    const stopped = new Promise<never>((_, reject) => {
+      aborted = () => reject(combined.reason);
+      combined.addEventListener("abort", aborted, { once: true });
+    });
+    return await Promise.race([stopped, work(combined)]);
+  } finally {
+    clearTimeout(timer);
+    if (aborted) combined.removeEventListener("abort", aborted);
+  }
+}
+
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export function createScheduler(options: SchedulerOptions) {
@@ -369,9 +407,11 @@ export function createScheduler(options: SchedulerOptions) {
 
   // ── Agent stages ───────────────────────────────────────────────────────────────────────────
 
-  async function text(hash: string | undefined): Promise<string | undefined> {
+  async function text(hash: string | undefined, signal: AbortSignal): Promise<string | undefined> {
     if (hash === undefined) return undefined;
-    const blob = await engine.options.blobs.get(hash);
+    const blob = await agentIO("blob_store_timeout", "read attempt inputs", signal, () =>
+      engine.options.blobs.get(hash),
+    );
     return blob ? new TextDecoder().decode(blob.content) : undefined;
   }
 
@@ -405,7 +445,10 @@ export function createScheduler(options: SchedulerOptions) {
         ok: false,
         error: { code: "no_repo", message: "the work item names no repository" },
       };
-    const repo = await options.resolveRepo(v.workItem.repo, signal);
+    const slug = v.workItem.repo;
+    const repo = await agentIO("repo_timeout", "resolve repository", signal, (bounded) =>
+      options.resolveRepo(slug, bounded),
+    );
     if (!repo.ok) return repo;
     const decls = config.definition.spec.artifacts ?? {};
     const inputs: ProducedArtifact[] = [];
@@ -436,7 +479,7 @@ export function createScheduler(options: SchedulerOptions) {
     let feedback: AgentStageRequest["feedback"];
     const previous = cur.feedback ?? v.reviewFeedback?.[stage.id];
     if (previous) {
-      const body = previous.text ?? (await text(previous.hash));
+      const body = previous.text ?? (await text(previous.hash, signal));
       feedback = {
         cause: previous.cause,
         text: body ?? `The previous attempt was sent back (${previous.cause}).`,
@@ -444,7 +487,7 @@ export function createScheduler(options: SchedulerOptions) {
       };
     }
     let resume: AgentStageRequest["resume"];
-    const bundle = await text(cur.resume);
+    const bundle = await text(cur.resume, signal);
     if (bundle !== undefined) {
       try {
         resume = JSON.parse(bundle);
@@ -674,7 +717,13 @@ export function createScheduler(options: SchedulerOptions) {
     } catch (error) {
       // Aborted because the lease was lost: nothing of this attempt is the run's.
       if (lost) return;
-      throw error;
+      built = {
+        ok: false,
+        error: {
+          code: error instanceof AgentIOTimeout ? error.code : "request_failed",
+          message: errorText(error),
+        },
+      };
     } finally {
       clearInterval(keepAlive);
     }
@@ -717,7 +766,27 @@ export function createScheduler(options: SchedulerOptions) {
     const finalizing = setInterval(() => void renew().catch(report), heartbeatMs);
     let reported: Awaited<ReturnType<typeof engine.handle>>;
     try {
-      const { body, change } = await toBody(outcome);
+      let settlement: Awaited<ReturnType<typeof toBody>>;
+      try {
+        settlement = await agentIO(
+          "outcome_timeout",
+          "prepare attempt outcome",
+          controller.signal,
+          () => toBody(outcome),
+        );
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (!(error instanceof AgentIOTimeout)) throw error;
+        settlement = {
+          body: {
+            kind: "failed",
+            error: { code: error.code, message: error.message },
+            retryable: true,
+            usage: outcome.usage,
+          },
+        };
+      }
+      const { body, change } = settlement;
       reported = await engine.handle(
         {
           key: `outcome:${leaseId}`,
@@ -735,9 +804,9 @@ export function createScheduler(options: SchedulerOptions) {
       );
     } finally {
       clearInterval(finalizing);
+      await core.leases.release(fence);
     }
     if (!reported.ok) report(new Error(`outcome for ${leaseId} not recorded: ${reported.error}`));
-    await core.leases.release(fence);
   }
 
   // ── Gate passes and approvals ──────────────────────────────────────────────────────────────

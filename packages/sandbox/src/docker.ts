@@ -14,7 +14,7 @@ import {
 } from "./gateway.ts";
 import { noCapabilities, SandboxError, type SandboxProvider, type SandboxSpec } from "./index.ts";
 import { positiveNumber, referenceProvider, unsupported } from "./reference.ts";
-import { capture } from "./transport.ts";
+import { capture, TRANSPORT_TIMEOUT_MS } from "./transport.ts";
 
 /** Baseline flags. A provider with a resolver also advertises secretInjection. */
 export const dockerCapabilities = Object.freeze({ ...noCapabilities, egressControl: true });
@@ -84,11 +84,18 @@ export function createDockerProvider(options: {
             ["run", "--storage-opt", `size=${Math.ceil(quota * 1024)}M`, ...args.slice(1)],
             {
               env: { PATH: process.env.PATH, HOME: process.env.HOME },
+              timeout: TRANSPORT_TIMEOUT_MS,
+              killSignal: "SIGKILL",
             },
           );
           return;
         } catch (error) {
-          const { code, stderr } = error as { code?: number; stderr?: string };
+          const { code, killed, stderr } = error as {
+            code?: number;
+            killed?: boolean;
+            stderr?: string;
+          };
+          if (killed) throw new SandboxError("timeout", "Starting the Docker sandbox timed out");
           if (code !== 125 || !unsupportedQuota.test(stderr ?? "")) {
             throw new SandboxError(
               "unavailable",
@@ -152,7 +159,8 @@ export function createDockerProvider(options: {
       try {
         await capture(docker(["rm", "--force", container]));
         return;
-      } catch {
+      } catch (error) {
+        if (error instanceof SandboxError && error.code === "timeout") throw error;
         const found = await capture(docker(["ps", "-a", "-q", "--filter", filter]));
         if (!found.length) return;
         // A stopped --rm container is already being removed by Docker, and `rm --force` fails
