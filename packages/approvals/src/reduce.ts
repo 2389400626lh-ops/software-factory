@@ -13,10 +13,10 @@ import type {
 } from "@agentrail/contracts";
 import type { ApprovalState } from "@agentrail/workflow";
 import {
-  ALL_EXCLUSIONS,
   approvalTimers,
   DEFAULT_DECISIONS,
   type DetailedApprovalOpened,
+  effectiveExclusions,
   escalate,
 } from "./policies.ts";
 
@@ -43,7 +43,7 @@ export type ApprovalEvent =
 export type ReduceOptions = {
   /**
    * The policy the approval was opened under. `approval.requested` can't record the policy's
-   * exclusions, offered decisions, channels, order or timers; with the policy the fold restores
+   * exclusions, offered decisions, channels, order, requirements or timers; with the policy the fold restores
    * them, so `decide` enforces the same rules on a replayed state as on a fresh one.
    */
   policy?: ApprovalPolicySpec;
@@ -71,10 +71,11 @@ function requested(
   if (p.expiresAt !== undefined) opened.expiresAt = time(p.expiresAt);
   if (p.wouldAutoApprove !== undefined) opened.wouldAutoApprove = p.wouldAutoApprove;
   if (policy) {
-    opened.exclude = [...(policy.exclude ?? ALL_EXCLUSIONS)];
+    opened.exclude = effectiveExclusions(policy.exclude);
     opened.decisions = [...(policy.decisions ?? DEFAULT_DECISIONS)];
     opened.order = policy.order ?? "any";
     if (policy.channels) opened.channels = [...policy.channels];
+    if (policy.require) opened.require = { ...policy.require };
     const timing = approvalTimers(policy.timeout, time(event.occurredAt));
     if (timing.ok) opened.timers = timing.value.timers;
   }

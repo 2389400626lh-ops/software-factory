@@ -170,4 +170,42 @@ describe("reduceApproval", () => {
       code: "not_eligible",
     });
   });
+
+  it("restores a required reason from the policy", () => {
+    const policy: ApprovalPolicySpec = {
+      binds_to: ["change", "evidence"],
+      approvers: { static: ["user:bob", "user:carol"] },
+      require: { reason: true },
+    };
+    const replayed = reduceApproval([requested()], { policy });
+    if (!replayed) throw Error("no state");
+    expect(policies.decide(replayed, decision("bob"), parties)).toMatchObject({
+      accepted: false,
+      code: "comment_required",
+    });
+  });
+});
+
+describe("escalation", () => {
+  it("resolves escalate_to without the excluded parties or the factory's own account", () => {
+    const r = policies.escalation({
+      runId: "run_1",
+      stage: { id: "review", attempt: 1 },
+      approvalId: "apr_1",
+      policyName: "review",
+      policy: {
+        binds_to: "change",
+        approvers: { static: ["user:bob"] },
+        timeout: {
+          escalate_after: "1h",
+          escalate_to: { static: ["user:alice", "user:dana", "user:factory-bot"] },
+        },
+      },
+      bindsTo,
+      parties,
+      resolverInputs: { owner: user("owner") },
+      now: NOW,
+    });
+    expect(r).toEqual({ ok: true, value: [user("dana")] });
+  });
 });

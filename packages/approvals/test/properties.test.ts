@@ -2,7 +2,13 @@ import type { Binding, Exclusion, Principal, QuorumGroup } from "@agentrail/cont
 import type { ApprovalParties, ApprovalState } from "@agentrail/workflow";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { excludedParties, includesPrincipal, openedState, principalKey } from "../src/index.ts";
+import {
+  accountKey,
+  excludedParties,
+  includesPrincipal,
+  openedState,
+  principalKey,
+} from "../src/index.ts";
 import { bindsTo, decision, hash, input, NOW, policies, user } from "./fixture.ts";
 
 const POOL = ["ann", "ben", "cat", "dan", "eve", "fay"];
@@ -85,12 +91,12 @@ describe("separation of duties and quorum", () => {
         const eligibleAnywhere = (p: Principal) =>
           state?.opened.quorum.some((g) => includesPrincipal(g.eligible, p)) ?? false;
         for (const g of state.opened.quorum)
-          for (const p of g.eligible) expect(excluded.has(principalKey(p))).toBe(false);
+          for (const p of g.eligible) expect(excluded.has(accountKey(p))).toBe(false);
         const counted: Principal[] = [];
         for (const [i, actor] of s.actors.entries()) {
           const verdict = policies.decide(state, decision(actor, { at: NOW + i }), s.parties);
           if (!verdict.accepted) continue;
-          expect(excluded.has(principalKey(actor))).toBe(false);
+          expect(excluded.has(accountKey(actor))).toBe(false);
           expect(eligibleAnywhere(actor)).toBe(true);
           expect(counted.some((c) => principalKey(c) === principalKey(actor))).toBe(false);
           counted.push(actor);

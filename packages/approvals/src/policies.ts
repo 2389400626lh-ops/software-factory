@@ -1,5 +1,6 @@
 import type {
   ApprovalChannel,
+  ApprovalRequirements,
   ApprovalTimeout,
   AutonomyMode,
   Binding,
@@ -23,8 +24,9 @@ import type {
 import { type CelPredicate, celPredicate } from "./cel.ts";
 import { durationMs } from "./duration.ts";
 import {
+  accountKey,
+  includesAccount,
   includesPrincipal,
-  principalKey,
   samePrincipal,
   showPrincipal,
   uniquePrincipals,
@@ -57,6 +59,8 @@ export type ApprovalDetail = {
   decisions?: Decision[];
   channels?: ApprovalChannel[];
   order?: "any" | "sequential";
+  /** Friction the approver goes through: `reason` makes `approve` and `edit` need a comment. */
+  require?: ApprovalRequirements;
   /** In `shadow` mode: what `auto` mode would have done (`approval.requested.wouldAutoApprove`). */
   wouldAutoApprove?: boolean;
   /** Resolution notes: unknown teams, skipped CODEOWNERS lines, CEL evaluation failures. */
@@ -94,16 +98,28 @@ function fail(code: string, message: string): { ok: false; error: ErrorInfo } {
   return { ok: false, error: { code, message } };
 }
 
-/** The parties a policy excludes, each with the exclusions that name them. */
+/**
+ * The exclusions that apply: the policy's, and always `agent`. The factory's own identity never
+ * approves, whatever a policy (or a solo overlay) says.
+ */
+export function effectiveExclusions(rules: readonly Exclusion[] | undefined): Exclusion[] {
+  const list = [...(rules ?? ALL_EXCLUSIONS)];
+  return list.includes("agent") ? list : [...list, "agent"];
+}
+
+/**
+ * The parties a policy excludes, each with the exclusions that name them, keyed by account
+ * (`accountKey`): a person and a bot with one login are one party.
+ */
 export function excludedParties(
   rules: readonly Exclusion[],
   parties: ApprovalParties,
 ): Map<string, { principal: Principal; why: Exclusion[] }> {
   const out = new Map<string, { principal: Principal; why: Exclusion[] }>();
-  for (const rule of rules) {
+  for (const rule of effectiveExclusions(rules)) {
     const principal = parties[EXCLUSION_ROLE[rule]];
     if (!principal) continue;
-    const key = principalKey(principal);
+    const key = accountKey(principal);
     const entry = out.get(key) ?? { principal, why: [] };
     if (!entry.why.includes(rule)) entry.why.push(rule);
     out.set(key, entry);
@@ -176,7 +192,7 @@ function describe(
 ): string {
   if (!found.length) return `${label} found nobody`;
   const names = found.map((p) => {
-    const why = excluded.get(principalKey(p))?.why;
+    const why = excluded.get(accountKey(p))?.why;
     return why ? `${showPrincipal(p)} (excluded as ${why.join(" and ")})` : showPrincipal(p);
   });
   return `${label} found ${names.join(", ")}`;
@@ -194,7 +210,7 @@ function openGroup(
   if (isResolveError(resolved)) return { error: resolved };
   const notes = [...resolved.notes];
   const allowed = (list: readonly Principal[]) =>
-    uniquePrincipals(list).filter((p) => !excluded.has(principalKey(p)));
+    uniquePrincipals(list).filter((p) => !excluded.has(accountKey(p)));
   const trail = [describe(resolved.source, resolved.principals, excluded)];
   let eligible = allowed(resolved.principals);
   // A resolver that leaves nobody eligible falls back to `fallback`, then to the owner.
@@ -243,7 +259,7 @@ function open(input: ApprovalOpenRequest, cel: CelPredicate): Result<DetailedApp
     if (!Number.isInteger(g.count) || g.count < 1)
       return fail("invalid_policy", `group ${g.name} needs a count of at least 1`);
 
-  const rules = policy.exclude ?? ALL_EXCLUSIONS;
+  const rules = effectiveExclusions(policy.exclude);
   const excluded = excludedParties(rules, input.parties);
   const notes: string[] = [];
   const quorum: QuorumGroupState[] = [];
@@ -296,6 +312,7 @@ function open(input: ApprovalOpenRequest, cel: CelPredicate): Result<DetailedApp
     order: policy.order ?? "any",
   };
   if (policy.channels) opened.channels = [...policy.channels];
+  if (policy.require) opened.require = { ...policy.require };
   if (input.autonomy?.mode === "auto" && allowed) opened.autoApprove = true;
   if (input.autonomy?.mode === "shadow") opened.wouldAutoApprove = allowed;
   if (notes.length) opened.notes = notes;
@@ -330,7 +347,7 @@ function approvers(state: ApprovalState): Principal[] {
     state.decisions
       .filter((d) => APPROVING.includes(d.decision))
       .map((d) => d.actor)
-      .filter((a) => !includesPrincipal(state.opened.excluded, a)),
+      .filter((a) => !includesAccount(state.opened.excluded, a)),
   );
 }
 
@@ -346,11 +363,10 @@ function exclusionsOf(
   parties: ApprovalParties,
 ): Exclusion[] | undefined {
   const detail = state.opened as DetailedApprovalOpened;
-  const why = detail.exclude
-    ? excludedParties(detail.exclude, parties).get(principalKey(actor))?.why
-    : undefined;
+  // Without the policy's list (a state built from the event alone), the agent is still excluded.
+  const why = excludedParties(detail.exclude ?? ["agent"], parties).get(accountKey(actor))?.why;
   if (why) return why;
-  return includesPrincipal(state.opened.excluded, actor) ? [] : undefined;
+  return includesAccount(state.opened.excluded, actor) ? [] : undefined;
 }
 
 function decide(
@@ -398,6 +414,8 @@ function decide(
     return refuse("already_decided", `${showPrincipal(actor)} has already decided`);
   if (CLOSING[decision] && !input.comment?.trim())
     return refuse("comment_required", `${decision} needs a comment saying why`);
+  if (detail.require?.reason && APPROVING.includes(decision) && !input.comment?.trim())
+    return refuse("comment_required", `the policy needs a written reason to ${decision}`);
   if (decision === "edit" && !input.editedArtifact)
     return refuse("not_eligible", "an edit must carry the edited artifact");
 
@@ -468,13 +486,16 @@ export function escalationApprovers(
     if (isResolveError(expanded)) return { ok: false, error: expanded };
     found = expanded.principals;
   }
-  const excluded = excludedParties(input.policy.exclude ?? ALL_EXCLUSIONS, input.parties);
-  return { ok: true, value: found.filter((p) => !excluded.has(principalKey(p))) };
+  const excluded = excludedParties(effectiveExclusions(input.policy.exclude), input.parties);
+  return {
+    ok: true,
+    value: uniquePrincipals(found).filter((p) => p.kind === "user" && !excluded.has(accountKey(p))),
+  };
 }
 
 /** Adds escalated approvers to every group, never an excluded party. */
 export function escalate(state: ApprovalState, to: readonly Principal[]): ApprovalState {
-  const added = to.filter((p) => p.kind === "user" && !includesPrincipal(state.opened.excluded, p));
+  const added = to.filter((p) => p.kind === "user" && !includesAccount(state.opened.excluded, p));
   if (!added.length) return state;
   return {
     ...state,
@@ -494,13 +515,19 @@ function defaultCel(): CelPredicate {
   return sharedCel;
 }
 
-/** The `ApprovalPolicies` implementation. Pure: no I/O and no clock. */
+/**
+ * The `ApprovalPolicies` implementation. Pure: no I/O and no clock. Beyond the contract it
+ * resolves a timeout's `escalate_to` (`escalation`), which the engine calls when the escalation
+ * timer fires.
+ */
 export function approvalPolicies(options: ApprovalPoliciesOptions = {}): ApprovalPolicies & {
   open(input: ApprovalOpenRequest): Result<DetailedApprovalOpened>;
+  escalation(input: ApprovalOpenInput): Result<Principal[]>;
 } {
   const cel = options.cel ?? defaultCel();
   return {
     open: (input) => open(input, cel),
     decide,
+    escalation: (input) => escalationApprovers(input, { cel }),
   };
 }
