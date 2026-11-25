@@ -168,8 +168,22 @@ export type ApprovalView = {
     at: string;
   }[];
   expiresAt?: string;
-  /** Whether the viewer (`me`) may decide it now; `refusal` says why not. */
-  viewer: { canDecide: boolean; refusal?: ActionRefusal };
+  /**
+   * Whether the viewer (`me`) may decide it now; `refusal` says why not. `canWithdraw`: the
+   * viewer is the requester, who may withdraw the request (a `reject` with a reason) even though
+   * separation of duties keeps them from approving.
+   */
+  viewer: { canDecide: boolean; refusal?: ActionRefusal; canWithdraw?: boolean };
+  /**
+   * What the policy asks of a decision, so the screen can collect it before submitting: a
+   * written reason (`require.reason`, at least 10 characters), the decisions it offers, and the
+   * channels it accepts (a web-only policy ignores GitHub reviews). Absent: no constraints shown.
+   */
+  rules?: {
+    reason?: boolean;
+    decisions?: Decision[];
+    channels?: ApprovalChannel[];
+  };
 };
 
 /** A comment on a plan, anchored to a line of the plan's Markdown when it has one. */
