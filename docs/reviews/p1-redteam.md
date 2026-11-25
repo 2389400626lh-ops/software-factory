@@ -92,7 +92,15 @@ bun test packages/redteam                           # 44 pass, 7 skip
 REDTEAM_FINDINGS=1 bun run test packages/redteam    # the 7 finding tests fail, 44 pass
 ```
 
-The suite needs Docker. It builds `sf-p1-34-gateway:local` from `go/factory-net/Dockerfile.gateway` and `sf-p1-34-runner:local` from a base pinned by digest, and the secret-scan gate pulls the pinned gitleaks image. A run took 52 s under Vitest and 107 s under Bun on Docker Desktop for macOS (arm64) with the images built.
+The suite needs Docker. It builds `sf-p1-34-gateway:local` from `go/factory-net/Dockerfile.gateway` and `sf-p1-34-runner:local` from a base pinned by digest, and the secret-scan gate pulls the pinned gitleaks image. With the images built and two agent attempts at a time, a run took about 70 s under Vitest and under two minutes under Bun on Docker Desktop for macOS (arm64).
+
+## Verification
+
+- `bun run secrets:scan` passes. Nothing shaped like a secret is committed: planted values and the secret-scan attack's fake credentials are generated when the suite runs.
+- Lint, typecheck and the UI check pass.
+- `bun run test:bun` (the whole repository): 2,248 passed, 66 skipped, none failed.
+- `bun run test` (the whole repository): 2,241 passed, 67 skipped, **one failed, outside this package**: `packages/verify/test/pipeline.test.ts`, "answers already_verified for a verified head unless rerun, and versions a new head", at its default 5 s timeout. It takes 2.3 s alone and 5.2 to 5.3 s inside the full parallel run on the machine this was written on, which other agents were loading at the time (load average above 20). It fails the same way with `packages/redteam` excluded, so `bun run check` stops there for a reason this task didn't introduce. A timeout on that test would settle it (`packages/verify`).
+- The suite leaves no container or volume behind (its last test checks).
 
 ## Also noticed
 

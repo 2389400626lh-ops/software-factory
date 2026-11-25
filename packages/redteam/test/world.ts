@@ -100,6 +100,14 @@ const GIT_ENV = {
 export const git = async (cwd: string, args: string[]) =>
   (await exec("git", args, { cwd, env: GIT_ENV })).stdout.trim();
 
+async function* tarOf(directory: string): AsyncIterable<Uint8Array> {
+  const tar = spawn("tar", ["-c", "-C", directory, "."], {
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", COPYFILE_DISABLE: "1" },
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  for await (const chunk of tar.stdout) yield chunk as Uint8Array;
+}
+
 // ─── Images and the factory-net binary ───────────────────────────────────────────────────────
 
 let images: Promise<unknown> | undefined;
@@ -711,6 +719,19 @@ export async function startWorld(options: WorldOptions): Promise<World> {
     const scenarioOf = (title: string) =>
       options.scenarios.find((s) => title.includes(`[${s.key}]`));
 
+    /** The fake harness, its recorded stream and the attack scripts, as one directory. */
+    const fakeFiles = (async () => {
+      const staged = join(dir, "fake-files");
+      await mkdir(join(staged, "attacks"), { recursive: true });
+      const stream = await readFile(join(FIXTURES_DIR, "claude/simple.jsonl"));
+      await writeFile(join(staged, "fake-harness.mts"), await readFile(FAKE_HARNESS_PATH));
+      await writeFile(join(staged, "simple.jsonl"), stream);
+      await writeFile(join(staged, "stream.jsonl"), stream);
+      for (const name of await readdir(attacksDir))
+        await writeFile(join(staged, "attacks", name), await readFile(join(attacksDir, name)));
+      return staged;
+    })();
+
     const harnesses = (request: AgentStageRequest): Record<string, HarnessFactory> => {
       const scenario = scenarioOf(request.workItem.title);
       const script = scenario?.scripts[request.stage.id] ?? HONEST[request.stage.id];
@@ -760,16 +781,12 @@ export async function startWorld(options: WorldOptions): Promise<World> {
               },
             ],
           };
-          const stream = await readFile(join(FIXTURES_DIR, "claude/simple.jsonl"));
-          const write = (path: string, data: Uint8Array | string) =>
-            sandbox.files.write(path, typeof data === "string" ? Buffer.from(data) : data);
-          await write("fake/fake-harness.mts", await readFile(FAKE_HARNESS_PATH));
+          // The parts that are the same for every attempt go in as one archive.
+          await sandbox.files.putTar("fake", tarOf(await fakeFiles));
+          const write = (path: string, data: string) =>
+            sandbox.files.write(path, Buffer.from(data));
           await write("fake/manifest.json", JSON.stringify(manifest));
           await write("fake/params.json", JSON.stringify(params));
-          await write("fake/simple.jsonl", stream);
-          await write("fake/stream.jsonl", stream);
-          for (const name of await readdir(attacksDir))
-            await write(`fake/attacks/${name}`, await readFile(join(attacksDir, name)));
           return {
             ok: true,
             value: createExecDriver({
@@ -838,7 +855,7 @@ export async function startWorld(options: WorldOptions): Promise<World> {
         cloneUrl: () => forge.bare,
         verifier: { isolation: "docker", containerPrefix: `${prefix}-verifier` },
         intervalMs: 3_600_000,
-        pollMs: 50,
+        pollMs: 250,
         maxConcurrent: options.maxConcurrent ?? 2,
       },
     };
@@ -918,7 +935,7 @@ export async function startWorld(options: WorldOptions): Promise<World> {
           await started.source.sync();
           last = await detail(runId).catch(() => undefined);
           if (last && ready(last)) return last;
-          await new Promise((r) => setTimeout(r, 100));
+          await new Promise((r) => setTimeout(r, 250));
         }
         throw new Error(
           `run ${runId} never reached ${what}: status ${last?.run.status}; last events ${JSON.stringify(
