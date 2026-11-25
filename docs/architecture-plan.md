@@ -1,6 +1,6 @@
 # Software factory: architecture and build plan
 
-**Status:** proposal for review · **Date:** 2026-11-21 · **Revision 3:** 2026-11-24, after Phase 0
+**Status:** proposal for review · **Date:** 2026-11-21 · **Revision 3:** 2026-11-24, after Phase 0 · **Revision 4:** 2026-11-25
 
 **Revision 3** records what Phase 0 decided and corrected. The decisions live in [`docs/decisions/`](decisions/) and the summary in the [Phase 0 report](phase-0/report.md). Where an older sketch below disagrees, these win:
 
@@ -11,6 +11,11 @@
 - **Stack (§5.11):** see the updated Runtime and Policy rows.
 - **CEL is strict, so the YAML sketches follow it:** no mixing of int and double (`1.0 + params.min_effect`, `/ 2.0`); `loop` is a reserved word, so a loop stage is read by its stage id (`search.best`); strings compare alphabetically, so name the levels (`confidence in ['medium', 'high']`). Artifacts that expressions read declare a `schema`, and the work item's risk field is `work.riskTier`.
 
+
+**Revision 4** (2026-11-25, owner request) adds:
+
+- **A Mac app (§5.10, Milestone 1c).** A native macOS shell around the same web UI: menu-bar presence with the "Needs you" count, native notifications, a managed `factory up` that starts at login, Keychain for credentials, deep links, and a signed, notarized, auto-updating build. One UI codebase; the shell is chosen by a spike (ADR-0010). The §7.2 "avoid" row is about T3 Code's desktop code, not about having a desktop app.
+- **Factory as code, at Warp parity (§3.3, §8).** Besides what §3.3 already plans: agents defined as Markdown files (settings in front matter, instructions in the body), editor completion from the published schemas, a "Factory config" check on PRs that touch `.factory/`, and a skill that lets coding agents author and validate the configuration.
 
 **Revision 2** adds:
 
@@ -426,6 +431,14 @@ spec:
 5. Merge. The change applies atomically. Runs already in flight keep the version they started with.
 
 `factory explain <run>` shows which layer set each effective value for that run.
+
+**Factory as code, compared with Warp** (Revision 4). Warp Factories define a factory as a file tree rooted at `factory.yaml`, with agents and automations as Markdown files (front matter plus a prompt body), atomic apply with a last-valid fallback, a config check on PRs, published schemas for editor completion, and a skill so a coding agent can edit the definition ([warp_parity_baseline.md](../research_notes/Software%20factory%20architecture%20plan/warp_parity_baseline.md)). We match each, offline:
+
+- **Agents as Markdown:** `.factory/agents/<name>.md`, with the harness, model, profile and permissions in front matter and the instructions in the body. Agent stages refer to one by name. Validated like every other document (Milestone 1b, with the workflow interpreter).
+- **Editor completion:** `factory init` writes the JSON Schemas into the repo and the editor mapping, so completion and validation work in VS Code and JetBrains with no network.
+- **A "Factory config" check** on every PR that touches `.factory/`: `factory validate` plus `factory plan`'s diff of the effective configuration, posted as a check run.
+- **Agent-authorable:** a skill (and, in Phase 2, factory MCP tools) that lets Claude Code or Codex edit `.factory/` and run `factory validate --json` until it passes.
+- **Apply:** merging to the default branch applies the change atomically; an invalid configuration never applies, so the last valid one stays in force; runs keep the version they started with.
 
 ---
 
@@ -1273,7 +1286,7 @@ triage ✓ ─ plan (skipped: low) ─ implement ✓ (2 attempts) ─ verify ✓
 | MCP | Official MCP SDK auth providers; agentgateway; our broker |
 | Identity | Hosted: OIDC/SAML through an SSO vendor. Peers: tailnet `WhoIs` plus factory device keys. Solo: local owner |
 | Observability | OpenTelemetry spans per run, stage and tool call (GenAI conventions). Optional export to Langfuse |
-| Distribution | Homebrew or a curl installer for the compiled `factory` binary plus `factory-net`. `npx factory` for people who already have Node. A Docker Compose bundle for coordinator + gateway + optional ARR, and a Helm chart for the hosted service and for customers' Kubernetes |
+| Distribution | A signed, notarized Mac app (Milestone 1c) that bundles the engine. Homebrew or a curl installer for the compiled `factory` binary plus `factory-net`. `npx factory` for people who already have Node. A Docker Compose bundle for coordinator + gateway + optional ARR, and a Helm chart for the hosted service and for customers' Kubernetes |
 
 ### 5.12 Self-improvement loop
 
@@ -1499,7 +1512,7 @@ Read at commit `f9b19a7` (2026-11-21). MIT license, about 70k stars, version 0.1
 | Linked environments, `packages/tailscale`, `packages/ssh` | **Copy the design** | Peer and SSH patterns (§5.9) | — |
 | Web UI components (diff panel, timeline rows, approval/input panels, connection supervisor) | **Adapt selectively** | Run detail screens | M per component |
 | SQLite persistence and the 116 migrations | **Avoid** | The schema is chat-shaped, and hosted mode needs Postgres | — |
-| Electron desktop, Expo mobile, T3 Connect relay | **Avoid** | — | — |
+| Electron desktop, Expo mobile, T3 Connect relay | **Avoid** (their code; our own Mac app is §5.10, Milestone 1c) | — | — |
 
 **Risks**
 
@@ -1627,6 +1640,13 @@ The durations assume about three engineers through Phase 2 and four to five afte
 - Run ledger and Insights v0: acceptance and cost per kind of task.
 - Works on PRs from _any_ agent, matched by label or bot author.
 - Runs from `factory up` on a laptop, or as a GitHub Action (`factory gate run --pr N`) with ledger records uploaded as artifacts and importable later.
+
+**Milestone 1c, the Mac app** (Revision 4; runs alongside 1b)
+
+- A native macOS shell around the same web UI, chosen by a spike (ADR-0010): Electrobun (Bun main process, the system WebKit, small) or Electron (proven, bundles Chromium). Tauri is out because it means writing Rust; a Swift shell is the fallback if neither meets the bar.
+- Menu-bar icon with the "Needs you" count; native notifications for approvals, questions and blocked runs; a window hosting the web UI; deep links to a run.
+- Runs and supervises `factory up` (start at login, restart on crash, logs); GitHub App credentials in the Keychain.
+- Signed with a Developer ID, notarized, auto-updating; a DMG download.
 
 **Milestone 1b, solo vertical slice**
 
