@@ -94,10 +94,9 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
 
   async function pollRun(runId: string): Promise<number> {
     const view = await options.runs.view(runId);
-    if (!view || view.current.kind !== "approval" || view.current.approvalId === undefined)
-      return 0;
+    if (view?.current.kind !== "approval" || view.current.approvalId === undefined) return 0;
     const approval = view.approvals[view.current.approvalId];
-    if (!approval || approval.status !== "open") return 0;
+    if (approval?.status !== "open") return 0;
     const bound = approval.bindsTo.find((b) => view.artifacts[b.name]?.type === "git/change");
     const change = bound ? gitChangeOf(view, bound.hash) : undefined;
     const pull = pullRequestOf(view);
