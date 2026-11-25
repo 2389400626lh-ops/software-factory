@@ -41,6 +41,18 @@ export function createDockerProvider(options: {
   untrusted?: boolean;
 }): SandboxProvider {
   const docker = (args: readonly string[]) => ({ command: "docker", args });
+  // Docker refuses `--cpus` above the host's CPU count (a GitHub runner for a private repository
+  // has 2), so a runner's request is capped at what the Docker host has. Asked once; if Docker
+  // can't say, the request is passed through as given.
+  let hostCpus: Promise<number | undefined> | undefined;
+  const dockerHostCpus = () =>
+    (hostCpus ??= capture(docker(["info", "--format", "{{.NCPU}}"])).then(
+      (out) => {
+        const n = Number.parseInt(out.toString("utf8").trim(), 10);
+        return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+      },
+      () => undefined,
+    ));
   const prefix = options.containerNamePrefix ?? "sf-p0-06";
   let startup: Promise<void> | undefined;
 
@@ -123,7 +135,10 @@ export function createDockerProvider(options: {
       if (spec.network?.mode === "deny-all") args.push("--network", "none");
       if (spec.resources?.cpus !== undefined) {
         positiveNumber(spec.resources.cpus, "cpus", false);
-        args.push("--cpus", String(spec.resources.cpus));
+        const available = await dockerHostCpus();
+        const cpus =
+          available === undefined ? spec.resources.cpus : Math.min(spec.resources.cpus, available);
+        args.push("--cpus", String(cpus));
       }
       if (spec.resources?.memoryMiB !== undefined) {
         positiveNumber(spec.resources.memoryMiB, "memoryMiB");
