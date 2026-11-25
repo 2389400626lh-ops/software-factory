@@ -33,6 +33,7 @@ describe("the low-risk path", () => {
       "open_pr",
       "review",
       "merge",
+      "verify_live",
     ]);
     expect(ofType(events, "run.risk_classified").map((e) => e.payload.tier)).toEqual([
       "low",
@@ -84,6 +85,7 @@ describe("the low-risk path", () => {
       ["open_pr", "done"],
       ["review", "done"],
       ["merge", "done"],
+      ["verify_live", "done"],
     ]);
     expect(detail?.run.cost.usd).toBeCloseTo(0.5);
   });
@@ -169,6 +171,7 @@ describe("medium risk", () => {
       "open_pr",
       "review",
       "merge",
+      "verify_live",
     ]);
     expect(ofType(events, "run.risk_classified").map((e) => e.payload)).toEqual([
       { runId, tier: "low", rule: "default" },

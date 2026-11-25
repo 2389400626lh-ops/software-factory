@@ -104,6 +104,9 @@ function nameOf(data: unknown): string | undefined {
     : undefined;
 }
 
+/** The gate kinds a `verify_live` stage can watch: checks the forge reports on a commit. */
+export const LIVE_GATE_KINDS: readonly string[] = ["builtin.required_checks", "external_check"];
+
 /** A sample work item, for type-checking expressions at compile time. */
 const SAMPLE_WORK: WorkItem = {
   id: "w_compile",
@@ -310,7 +313,7 @@ async function compileOne(
   // Stage ids are unique (expanded approval stages included).
   const seen = new Set<string>();
   stages.forEach((s, i) => {
-    if (["fanout", "loop", "spawn", "wait", "verify_live"].includes(s.kind))
+    if (["fanout", "loop", "spawn", "wait"].includes(s.kind))
       ctx.err(
         at(i, "kind"),
         "unsupported-stage",
@@ -442,7 +445,23 @@ async function compileOne(
       for (const [j, g] of (stage.preconditions ?? []).entries())
         gate(g, at(i, "preconditions", j));
     } else if (stage.kind === "verify_live") {
-      for (const [j, g] of stage.gates.entries()) gate(g, at(i, "gates", j));
+      for (const [j, g] of stage.gates.entries()) {
+        gate(g, at(i, "gates", j));
+        // Live gates read the forge's checks on the commit that landed (P1-33).
+        const kind = gates[g]?.kind;
+        if (kind !== undefined && !LIVE_GATE_KINDS.includes(kind))
+          ctx.err(
+            at(i, "gates", j),
+            "unsupported-live-gate",
+            `gate ${g} is ${kind}; verify_live watches builtin.required_checks and external_check gates`,
+          );
+      }
+      if (!stages.slice(0, i).some((s) => s.kind === "effect"))
+        ctx.err(
+          at(i, "kind"),
+          "verify-live-first",
+          `stage ${stage.id} watches a merged change, so an effect stage must come before it`,
+        );
     }
   }
   // Every task profile is a candidate for a stage that names none (its `match` picks it).

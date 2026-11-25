@@ -8,6 +8,7 @@ export * from "./domain.ts";
 export * from "./engine.ts";
 export * from "./factory-dir.ts";
 export * from "./memory-store.ts";
+export * from "./observe.ts";
 export * from "./overlay.ts";
 export * from "./replay.ts";
 export * from "./scheduler.ts";

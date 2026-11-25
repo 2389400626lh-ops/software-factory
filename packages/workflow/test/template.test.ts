@@ -25,8 +25,9 @@ describe("the built-in dev.issue-to-pr template", () => {
       "open_pr:effect",
       "review:approval",
       "merge:effect",
+      "verify_live:verify_live",
     ]);
-    const [triage, plan, planReview, implement, openPr, review, merge] = stages;
+    const [triage, plan, planReview, implement, openPr, review, merge, live] = stages;
     expect(triage?.kind === "agent" && triage.outputs).toEqual(["triage"]);
     expect(plan?.when).toBe("risk.tier != 'low'");
     expect(plan?.kind === "agent" && plan.outputs).toEqual(["spec"]);
@@ -53,6 +54,17 @@ describe("the built-in dev.issue-to-pr template", () => {
       "last_pusher",
     ]);
     expect(merge?.kind === "effect" && merge.effector).toBe("github.merge_pull_request");
+    // After the merge: post-merge CI for a short window, advisory until a repository names its
+    // checks; a mandatory failure rolls back through a revert pull request.
+    expect(live?.kind === "verify_live" && [live.gates, live.window, live.on_fail]).toEqual([
+      ["post_merge_ci"],
+      "30m",
+      "rollback",
+    ]);
+    expect(template.spec.gates?.post_merge_ci).toMatchObject({
+      kind: "builtin.required_checks",
+      enforcement: "advisory",
+    });
     expect(template.spec.artifacts?.change?.type).toBe("git/change");
     expect(template.spec.artifacts?.triage?.type).toBe("factory/triage");
     expect(template.spec.artifacts?.spec?.type).toBe("text/spec");

@@ -220,6 +220,11 @@ export function outcomeOf(run: RunFacts): LedgerOutcome {
             ...common,
           };
     default:
+      // A change the effector applied stays applied, whatever happened after (a live gate that
+      // failed and a revert that was closed, then a cancel): accepted, until a revert says not.
+      if (run.applied) {
+        return { value: acceptedAs, basis: "effect_applied", ...at(run.applied), ...common };
+      }
       // failed, expired, canceled, no_op: the run ended without a decision on its result.
       return {
         value: "abandoned",

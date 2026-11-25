@@ -170,7 +170,17 @@ export type Current =
     }
   | { kind: "gates"; stage: StageInstance; passId: string }
   | { kind: "approval"; stage: StageInstance; approvalId?: string }
-  | { kind: "effect"; stage: StageInstance; key?: string }
+  | {
+      kind: "effect";
+      stage: StageInstance;
+      key?: string;
+      /** The merge joined the merge queue: the run waits for the queue to merge it. */
+      queued?: { since: string; number?: number };
+    }
+  /** `verify_live` is watching its gates on the commit that landed (`verifying_live`). */
+  | { kind: "live"; stage: StageInstance; passId: string }
+  /** A live gate failed: the revert pull request is open for review (`rolling_back`). */
+  | { kind: "rollback"; stage: StageInstance }
   | {
       kind: "question";
       stage: StageInstance;
@@ -231,7 +241,31 @@ export type RunView = {
   timers: Record<string, TimerRecord>;
   timerSeq: number;
   usage: Usage[];
+  /** The change landed on its base branch: by the merge effector, or by the merge queue. */
+  merged?: MergedChange;
+  /** The landed change was reverted (`change.reverted`). */
+  reverted?: { at: string; sha?: string; detectedBy: string };
+  /** The revert watch: the end of its window, and how many searches it has scheduled. */
+  revertWatch?: { until: string; tries: number };
 };
+
+export type MergedChange = {
+  /** The commit on the base branch. */
+  sha: string;
+  /** The change's head commit it merged. */
+  headSha: string;
+  at: string;
+  /** The `git/change` version the merge applied, when known. */
+  changeHash?: string;
+  /** The pull request. */
+  number?: number;
+  url?: string;
+};
+
+/** The idempotency key of a run's revert: a person's `revert` and a rollback share it. */
+export const revertKeyOf = (runId: string) => `${runId}:revert:1:github.revert`;
+/** The timer that closes a `verify_live` pass's window. */
+export const windowTimerOf = (passId: string) => `${passId}:window`;
 
 export const stageKey = (s: StageInstance) => `${s.id}#${s.attempt}`;
 const same = (a: StageInstance | undefined, b: StageInstance | undefined) =>
@@ -326,6 +360,23 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           ...(p.blocked?.gate === undefined ? {} : { gate: p.blocked.gate }),
           ...(s.lastPassId === undefined ? {} : { passId: s.lastPassId }),
         };
+      } else if (p.to === "verifying_live" && p.stage) {
+        // A live pass over the change that landed, opened with the stage (verify_live).
+        const key = stageKey(p.stage);
+        const n = (s.passCount[key] ?? 0) + 1;
+        s.passCount[key] = n;
+        const passId = passIdFor(s.runId, p.stage, n);
+        s.passes[passId] = {
+          passId,
+          stage: p.stage,
+          artifactHash: s.merged?.changeHash ?? currentChange(s)?.hash ?? "",
+          trigger: p.reason ?? "stage_started",
+          results: {},
+        };
+        s.lastPassId = passId;
+        s.current = { kind: "live", stage: p.stage, passId };
+      } else if (p.to === "rolling_back" && p.stage) {
+        s.current = { kind: "rollback", stage: p.stage };
       } else if (p.to === "awaiting_input" && p.reason === "gate_inconclusive" && p.stage) {
         s.current = { kind: "inconclusive", stage: p.stage, passId: s.lastPassId ?? "" };
       } else if (TERMINAL.has(p.to)) {
@@ -335,6 +386,25 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
     }
     case "run.risk_classified":
       s.risk = { tier: e.payload.tier, rule: e.payload.rule };
+      break;
+    case "change.resolved": {
+      const p = e.payload;
+      if (p.resolution === "merged" && p.mergeSha !== undefined)
+        s.merged = {
+          sha: p.mergeSha,
+          headSha: p.headSha,
+          at: e.occurredAt,
+          ...(p.artifactHash === undefined ? {} : { changeHash: p.artifactHash }),
+          ...(p.url === undefined ? {} : { url: p.url }),
+        };
+      break;
+    }
+    case "change.reverted":
+      s.reverted ??= {
+        at: e.occurredAt,
+        detectedBy: e.payload.detectedBy,
+        ...(e.payload.revertSha === undefined ? {} : { sha: e.payload.revertSha }),
+      };
       break;
     case "work_item.classified":
       if (e.payload.class !== undefined) s.workClass = e.payload.class;
@@ -611,6 +681,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         fx.status = "succeeded";
         if (e.payload.result !== undefined) fx.result = e.payload.result;
         if (e.payload.externalUrl !== undefined) fx.externalUrl = e.payload.externalUrl;
+        if (fx.effect === "github.merge_pull_request") merge(s, fx, e.occurredAt);
       }
       break;
     }
@@ -637,6 +708,11 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       if (p.purpose === "wait" || p.purpose === "input_expiry") {
         if (p.approvalId === undefined && !p.timerId.includes(":retry:")) s.waitTimer = p.timerId;
       }
+      if (p.purpose === "revert_watch")
+        s.revertWatch = {
+          until: s.revertWatch?.until ?? p.fireAt,
+          tries: (s.revertWatch?.tries ?? 0) + 1,
+        };
       break;
     }
     case "timer.fired":
@@ -650,6 +726,34 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       break;
   }
   return s;
+}
+
+/**
+ * A merge effect's result: queued (the run waits for the queue), or merged (the change landed).
+ * The effector reports `{ number, url, headSha, status, mergeSha }`; older or scripted ones
+ * `{ merged: true, sha }`.
+ */
+function merge(s: RunView, fx: EffectRecord, at: string) {
+  const r = fx.result ?? {};
+  const str = (v: unknown) => (typeof v === "string" && v !== "" ? v : undefined);
+  const number = typeof r.number === "number" ? r.number : undefined;
+  if (r.status === "queued") {
+    if (s.current.kind === "effect" && s.current.key === fx.key)
+      s.current.queued = { since: at, ...(number === undefined ? {} : { number }) };
+    return;
+  }
+  const sha = str(r.mergeSha) ?? str(r.sha);
+  if (sha === undefined) return;
+  const change = s.versions.find((v) => v.hash === fx.artifactHash);
+  const url = str(r.url);
+  s.merged = {
+    sha,
+    headSha: str(r.headSha) ?? change?.git?.commit ?? sha,
+    at,
+    ...(fx.artifactHash === undefined ? {} : { changeHash: fx.artifactHash }),
+    ...(number === undefined ? {} : { number }),
+    ...(url === undefined ? {} : { url }),
+  };
 }
 
 /** The first fold step: `run.created` after `work_item.created` fills in the pinned config. */

@@ -619,10 +619,12 @@ export function createProjection(options: ProjectionOptions) {
             artifactHash: p.artifactHash,
           });
         }
-        if (!run.verifyOnly) run.stageKinds.set(p.stage.id, "gate");
+        // A live pass (verify_live, trigger post_effect) belongs to its own stage kind.
+        const kind = p.trigger === "post_effect" ? "verify_live" : "gate";
+        if (!run.verifyOnly) run.stageKinds.set(p.stage.id, kind);
         const item = rail(run, p.stage.id);
         if (!run.verifyOnly) {
-          item.kind = "gate";
+          item.kind = kind;
           item.attempts = p.stage.attempt;
           item.state = "running";
           s.currentStage = p.stage.id;

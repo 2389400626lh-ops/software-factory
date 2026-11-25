@@ -317,7 +317,8 @@ export function scriptedGates(
   };
 }
 
-export type EffectScript = "ok" | "fail" | "retryable";
+/** `queued`: a merge joins the merge queue (`status: "queued"`), as GitHub's does with one. */
+export type EffectScript = "ok" | "fail" | "retryable" | "queued";
 
 export type ScriptedEffectors = Effector[] & {
   /** Every call, in order (a redelivery included). */
@@ -339,6 +340,8 @@ export function scriptedEffectors(script: Record<string, EffectScript[]> = {}): 
   const calls: EffectRequest[] = [];
   const applied = new Map<string, EffectResult>();
   const tries = new Map<string, number>();
+  /** The pull request each run opened, by run id. */
+  const opened = new Map<string, number>();
   const list = Object.entries(APPROVAL).map(
     ([name, requiresApproval]): Effector => ({
       name,
@@ -362,18 +365,29 @@ export function scriptedEffectors(script: Record<string, EffectScript[]> = {}): 
             error: { code: "forge_unavailable", message: "502 from the forge" },
             retryable: true,
           };
-        const number = 100 + applied.size;
+        // A merge acts on the pull request the run opened; anything else opens a new one.
+        const number =
+          name === "github.merge_pull_request"
+            ? (opened.get(req.runId) ?? 100 + applied.size)
+            : 100 + applied.size;
+        if (name === "github.open_pull_request") opened.set(req.runId, number);
+        const url = `https://github.example/${req.workItem.repo ?? "acme/app"}/pull/${number}`;
+        const pull = { number, url, headSha: req.change?.git.headSha ?? "" };
+        // The merge effector's shape: the pull request, then `merged` with the commit that landed
+        // on the base, or `queued` when the base has a merge queue.
         const result: EffectResult = {
           ok: true,
           result:
-            name === "github.merge_pull_request"
-              ? { merged: true, sha: req.change?.git.headSha ?? "" }
-              : {
-                  number,
-                  url: `https://github.example/${req.workItem.repo ?? "acme/app"}/pull/${number}`,
-                  headSha: req.change?.git.headSha ?? "",
-                },
-          externalUrl: `https://github.example/${req.workItem.repo ?? "acme/app"}/pull/${number}`,
+            name !== "github.merge_pull_request"
+              ? pull
+              : step === "queued"
+                ? { ...pull, status: "queued", queueEntryId: `MQE_${number}` }
+                : {
+                    ...pull,
+                    status: "merged",
+                    mergeSha: sha256Hex(`merge:${req.idempotencyKey}`).slice(0, 40),
+                  },
+          externalUrl: url,
         };
         applied.set(req.idempotencyKey, result);
         return result;

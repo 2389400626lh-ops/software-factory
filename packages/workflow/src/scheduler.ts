@@ -9,7 +9,13 @@
  *    the run stream) and runs through the `AgentStageExecutor` with heartbeats; an attempt whose
  *    lease expired (a crashed worker) is claimed again and re-run, with the last exported resume
  *    bundle; a gate pass runs through the `GatePassRunner`; an approval stage is opened with its
- *    resolver inputs; work for an attempt that is no longer current (a cancel) is aborted.
+ *    resolver inputs; work for an attempt that is no longer current (a cancel) is aborted;
+ * 4. after the merge, looks at the forge through the `ForgeObserver` (observe.ts), at most once
+ *    per `observeMs` per subject, in the background: a merge in the merge queue until the queue
+ *    merges it (out of the queue counts only when seen twice in a row), each `verify_live` gate
+ *    until it has a result, and a rollback's revert pull request until it merges or closes. Only
+ *    news is recorded. The revert watch runs when its timer fires, through the outbox
+ *    (domain.ts), so it works on a run that ended.
  *
  * Agent stages and gate passes run in the background and report when they finish. `run(signal)`
  * loops until the signal aborts, then stops every attempt, hands its lease back (so the next
@@ -30,10 +36,18 @@ import type {
   ProducedArtifact,
   Result,
 } from "./contract.ts";
-import { limitsOf, type OutcomeBody, resolveAgent } from "./decide.ts";
-import { type EffectJob, effectActor, SYSTEM } from "./domain.ts";
+import { limitsOf, type OutcomeBody, pullNumberOf, resolveAgent } from "./decide.ts";
+import { type EffectJob, effectActor, isObserveJob, type ObserveJob, SYSTEM } from "./domain.ts";
 import { gitChangeOf, runStream, type WorkflowEngine } from "./engine.ts";
-import { type Current, currentChange, type RunView, stageKey } from "./state.ts";
+import type { ForgeObserver } from "./observe.ts";
+import {
+  type Current,
+  currentChange,
+  type RunView,
+  revertKeyOf,
+  stageKey,
+  windowTimerOf,
+} from "./state.ts";
 
 export type RepoInfo = { cloneUrl: string; baseRef: string; baseSha: string };
 
@@ -49,6 +63,14 @@ export type SchedulerOptions = {
     run: RunView,
     stage: StageInstance,
   ): Promise<{ codeowners?: string; teams?: Record<string, Principal[]> }>;
+  /**
+   * Reads the forge after the merge: the merge queue, `verify_live`'s checks, the revert pull
+   * request and the revert watch. Without one, a live gate records an `error` at once, a queued
+   * merge waits until its deadline, and the revert watch finds nothing.
+   */
+  observer?: ForgeObserver;
+  /** How often one subject (a queued merge, a live gate, a revert PR) is looked at. Default 30 s. */
+  observeMs?: number;
   /** This scheduler's worker id, the lease holder. Unique per process. */
   workerId: string;
   leaseTtlMs?: number;
@@ -84,6 +106,13 @@ export function createScheduler(options: SchedulerOptions) {
   >();
   const opening = new Set<string>();
   const rerun = new Map<string, string[]>();
+  const observeMs = options.observeMs ?? 30_000;
+  /** Looks at the forge in flight, by subject, and when each subject was last looked at. */
+  const observing = new Map<string, Promise<void>>();
+  const looked = new Map<string, number>();
+  /** Consecutive looks that found a queued merge out of its queue, by merge effect key. */
+  const outOfQueue = new Map<string, number>();
+  const observeStop = new AbortController();
   let stopping = false;
   let wake: (() => void) | undefined;
   const report = (e: unknown) => options.onError?.(e);
@@ -95,6 +124,7 @@ export function createScheduler(options: SchedulerOptions) {
   // ── Effects ────────────────────────────────────────────────────────────────────────────────
 
   async function deliver(effect: Effect): Promise<Json> {
+    if (isObserveJob(effect.request)) return searchForRevert(effect.request);
     const job = effect.request as EffectJob;
     const v = await engine.prepare(job.runId);
     const fx = v?.effects[job.idempotencyKey];
@@ -141,6 +171,171 @@ export function createScheduler(options: SchedulerOptions) {
       };
     }
     return JSON.parse(JSON.stringify(result)) as Json;
+  }
+
+  // ── After the merge ────────────────────────────────────────────────────────────────────────
+
+  /** The revert watch's search, when its window closed (the outbox delivers it). */
+  async function searchForRevert(job: ObserveJob): Promise<Json> {
+    const v = await engine.prepare(job.runId);
+    const merged = v?.merged;
+    if (!v || !merged || !v.revertWatch) return { ok: true, found: null };
+    if (!options.observer)
+      return {
+        ok: false,
+        error: { code: "no_observer", message: "no forge observer is configured" },
+        retryable: false,
+      };
+    const change = gitChangeOf(v, merged.changeHash) ?? gitChangeOf(v);
+    const repo = change?.git.repo ?? v.workItem.repo;
+    if (!repo)
+      return {
+        ok: false,
+        error: { code: "no_repo", message: "the run names no repository" },
+        retryable: false,
+      };
+    const number = merged.number ?? pullNumberOf(v);
+    const found = await options.observer
+      .findRevert(
+        {
+          repo,
+          baseRef: change?.git.baseRef ?? "main",
+          mergeSha: merged.sha,
+          headSha: merged.headSha,
+          ...(number === undefined ? {} : { pullRequest: number }),
+          since: Date.parse(merged.at),
+          until: Date.parse(v.revertWatch.until),
+        },
+        observeStop.signal,
+      )
+      .catch((error: unknown) => ({
+        ok: false as const,
+        error: { code: "observer_threw", message: errorText(error) },
+      }));
+    if (!found.ok) return { ok: false, error: found.error, retryable: true } as unknown as Json;
+    return JSON.parse(JSON.stringify({ ok: true, found: found.value })) as Json;
+  }
+
+  /** Starts a look at the forge for `subject` unless one is in flight or it was looked at lately. */
+  function look(subject: string, work: () => Promise<void>): boolean {
+    if (observing.has(subject)) return false;
+    const last = looked.get(subject);
+    if (last !== undefined && engine.clock() - last < observeMs) return false;
+    looked.set(subject, engine.clock());
+    const done = work()
+      .catch(report)
+      .finally(() => {
+        observing.delete(subject);
+        kick();
+      });
+    observing.set(subject, done);
+    return true;
+  }
+
+  function observeRun(v: RunView): boolean {
+    const cur = v.current;
+    const observer = options.observer;
+    const stream = runStream(v.runId);
+    const signal = observeStop.signal;
+    if (cur.kind === "effect" && cur.queued && cur.key) {
+      const key = cur.key;
+      const fx = v.effects[key];
+      const change = gitChangeOf(v, fx?.artifactHash);
+      const number = cur.queued.number ?? pullNumberOf(v);
+      if (!observer || !change || number === undefined) return false;
+      return look(`merge:${key}`, async () => {
+        const r = await observer.pullRequest(
+          { repo: change.git.repo, number, headSha: change.git.headSha },
+          signal,
+        );
+        if (!r.ok) return;
+        const pull = r.value;
+        if (pull.state === "open") {
+          if (pull.queued !== false) {
+            outOfQueue.delete(key);
+            return;
+          }
+          // Out of the queue on two looks in a row, so a merge in progress isn't taken for a drop.
+          const seen = (outOfQueue.get(key) ?? 0) + 1;
+          outOfQueue.set(key, seen);
+          if (seen < 2) return;
+        }
+        outOfQueue.delete(key);
+        await engine.handle({
+          key: `observed:${key}:${pull.state}`,
+          stream,
+          actor: SYSTEM.scheduler,
+          body: { type: "observed", subject: "merge", key, pull } as unknown as Json,
+        });
+      });
+    }
+    if (cur.kind === "live") {
+      const pass = v.passes[cur.passId];
+      const config = engine.config(v.configDigest);
+      const merged = v.merged;
+      const change = gitChangeOf(v, merged?.changeHash) ?? gitChangeOf(v);
+      const window = v.timers[windowTimerOf(cur.passId)];
+      if (!pass) return false;
+      let did = false;
+      for (const gate of pass.gates ?? []) {
+        if (pass.results[gate] !== undefined) continue;
+        const spec = config?.gates[gate];
+        const record = (result: "pass" | "fail" | "error", summary: string) =>
+          engine.handle({
+            key: `live:${cur.passId}:${gate}`,
+            stream,
+            actor: SYSTEM.verifier,
+            body: { type: "live_result", passId: cur.passId, gate, result, summary },
+          });
+        did =
+          look(`live:${cur.passId}:${gate}`, async () => {
+            if (!observer || !spec || !merged || !change) {
+              await record(
+                "error",
+                !observer
+                  ? "No forge observer is configured, so the checks after the merge can't be read."
+                  : `${gate} can't be checked: the run has no merged change or gate definition.`,
+              );
+              return;
+            }
+            const r = await observer.liveCheck(
+              {
+                runId: v.runId,
+                stage: pass.stage,
+                gate,
+                spec,
+                repo: change.git.repo,
+                baseRef: change.git.baseRef,
+                sha: merged.sha,
+                since: Date.parse(merged.at),
+                until: window ? Date.parse(window.fireAt) : engine.clock(),
+              },
+              signal,
+            );
+            if (!r.ok || r.value.result === "pending") return;
+            await record(r.value.result, r.value.summary);
+          }) || did;
+      }
+      return did;
+    }
+    if (cur.kind === "rollback") {
+      const key = revertKeyOf(v.runId);
+      const fx = v.effects[key];
+      const number = fx?.status === "succeeded" ? fx.result?.number : undefined;
+      const repo = gitChangeOf(v)?.git.repo ?? v.workItem.repo;
+      if (!observer || typeof number !== "number" || !repo) return false;
+      return look(`revert:${v.runId}`, async () => {
+        const r = await observer.pullRequest({ repo, number }, signal);
+        if (!r.ok || r.value.state === "open") return;
+        await engine.handle({
+          key: `observed:${key}:${r.value.state}`,
+          stream,
+          actor: SYSTEM.scheduler,
+          body: { type: "observed", subject: "revert", key, pull: r.value } as unknown as Json,
+        });
+      });
+    }
+    return false;
   }
 
   // ── Agent stages ───────────────────────────────────────────────────────────────────────────
@@ -584,7 +779,7 @@ export function createScheduler(options: SchedulerOptions) {
         if (startPass(v, cur.passId)) did = true;
       } else if (cur.kind === "approval" && cur.approvalId === undefined) {
         if (await openApproval(v, cur.stage)) did = true;
-      }
+      } else if (observeRun(v)) did = true;
     }
     // Work on runs that ended, and gate passes the run has moved past, stops.
     for (const running of agents.values()) {
@@ -602,7 +797,11 @@ export function createScheduler(options: SchedulerOptions) {
   }
 
   function inFlight(): Promise<void>[] {
-    return [...[...agents.values()].map((a) => a.done), ...[...passes.values()].map((p) => p.done)];
+    return [
+      ...[...agents.values()].map((a) => a.done),
+      ...[...passes.values()].map((p) => p.done),
+      ...observing.values(),
+    ];
   }
 
   return {
@@ -612,7 +811,7 @@ export function createScheduler(options: SchedulerOptions) {
     rerun(passId: string, gates: string[]) {
       rerun.set(passId, gates);
     },
-    inFlight: () => agents.size + passes.size,
+    inFlight: () => agents.size + passes.size + observing.size,
     /** Ticks until nothing is left to do and no work is in flight (tests, simulate). */
     async drain(maxRounds = 10_000) {
       for (let i = 0; i < maxRounds; i++) {
@@ -648,6 +847,7 @@ export function createScheduler(options: SchedulerOptions) {
       stopping = true;
       for (const a of agents.values()) a.controller.abort();
       for (const p of passes.values()) p.controller.abort();
+      observeStop.abort();
       await Promise.allSettled(inFlight());
     },
   };

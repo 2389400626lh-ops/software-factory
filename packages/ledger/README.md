@@ -71,6 +71,7 @@ a verify-only run) a completed gate pass. Agent runs still in progress have none
 | final `rolled_back` | `reverted` | `run_status` |
 | final `rejected` after a `reject` decision or an approval that expired as rejected | `rejected` | `approval` |
 | final `rejected` otherwise | `rejected` | `run_status` |
+| final `failed`, `canceled`, `expired` after an effector's `effect.succeeded` (the change landed, then the run ended another way) | accepted | `effect_applied` |
 | final `failed`, `canceled`, `expired`, `no_op` | `abandoned` (`reason` = the status) | `run_status` |
 | none of these | `pending` | `none` |
 

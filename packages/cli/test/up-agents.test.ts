@@ -219,6 +219,9 @@ async function setup(
       verifier: { provider: verifier, isolation: "local" },
       intervalMs: 3_600_000,
       pollMs: 25,
+      // After the merge: look often, and don't wait for CI this forge doesn't have.
+      observeMs: 25,
+      liveGraceMs: 0,
     },
   };
   const result = await startUp(
@@ -407,6 +410,7 @@ describe("factory up --agents: an issue to a merged pull request", () => {
       "open_pr#1",
       "review#1",
       "merge#1",
+      "verify_live#1",
     ]);
     // Risk from triage, the plan approved in the web app, the change approved on GitHub.
     expect(done.events.find((e) => e.type === "run.risk_classified")?.payload).toMatchObject({
@@ -434,9 +438,42 @@ describe("factory up --agents: an issue to a merged pull request", () => {
       `refs/heads/factory/${runId}/implement`,
     ]);
 
-    // One gate pass, satisfied, published as the check run on the PR's head.
+    // One gate pass, satisfied, published as the check run on the PR's head; then the live pass
+    // on the merge commit, read back from GitHub (no CI here beyond the factory's own check).
     const passes = done.events.filter((e) => e.type === "gate.pass_completed");
-    expect(passes.map((e) => (e.payload as { outcome: string }).outcome)).toEqual(["satisfied"]);
+    expect(passes.map((e) => (e.payload as { outcome: string }).outcome)).toEqual([
+      "satisfied",
+      "satisfied",
+    ]);
+    const live = done.events.filter(
+      (e) =>
+        e.type === "gate.result_recorded" &&
+        (e.payload as { gate: string }).gate === "post_merge_ci",
+    );
+    expect(live.map((e) => e.payload)).toEqual([
+      expect.objectContaining({
+        result: "pass",
+        enforcement: "advisory",
+        baseSha: s.forge.refSha("refs/heads/main"),
+        summary: expect.stringMatching(/^No checks ran on [a-f0-9]{7}/),
+      }),
+    ]);
+    expect(
+      s.forge.requests.some((r) =>
+        r.path.startsWith(
+          `/repos/${SLUG}/commits/${s?.forge.refSha("refs/heads/main")}/check-runs`,
+        ),
+      ),
+    ).toBe(true);
+    // The change is watched for reverts for 14 days, and the run detail carries its budgets.
+    expect(
+      done.events.some(
+        (e) =>
+          e.type === "timer.set" && (e.payload as { purpose: string }).purpose === "revert_watch",
+      ),
+    ).toBe(true);
+    expect(done.limits).toEqual({ maxCostUsd: 15, maxMinutes: 60, maxGateRetries: 2 });
+    expect(done.events[0]?.type).toBe("work_item.created");
     expect(s.forge.checks, JSON.stringify(s.warnings)).toHaveLength(1);
     expect(s.forge.checks[0]).toMatchObject({
       name: "Factory gates",
@@ -494,7 +531,11 @@ describe("factory up --agents: an issue to a merged pull request", () => {
     await approvePlan(s, runId);
     const done = await reviewAndMerge(s, runId);
 
-    const passes = done.events.filter((e) => e.type === "gate.pass_completed");
+    const passes = done.events.filter(
+      (e) =>
+        e.type === "gate.pass_completed" &&
+        (e.payload as { stage: { id: string } }).stage.id === "implement",
+    );
     expect(passes.map((e) => (e.payload as { outcome: string }).outcome)).toEqual([
       "failed",
       "satisfied",

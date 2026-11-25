@@ -45,6 +45,7 @@ describe("simulate", () => {
       "open_pr#2",
       "review#2",
       "merge#1",
+      "verify_live#1",
     ]);
     expect(result.actions.map((a) => `${a.kind}:${a.stage}`)).toEqual([
       "approve:plan_review",

@@ -41,10 +41,11 @@ import type {
   TemplatePin,
   TimerPurpose,
   Usage,
+  VerifyLiveStage,
   WorkItem,
 } from "@agentrail/contracts";
 import type { Fact, Json } from "@agentrail/core";
-import { gitChangeHash } from "./canonical.ts";
+import { digestOf, gitChangeHash } from "./canonical.ts";
 import {
   type ChangeStats,
   classify,
@@ -64,6 +65,8 @@ import type {
   ProducedArtifact,
   TriageResult,
 } from "./contract.ts";
+import type { PullState, RevertFound } from "./observe.ts";
+import { durationMs } from "./simple.ts";
 import {
   type ApprovalRecord,
   type Current,
@@ -74,8 +77,10 @@ import {
   type LineComment,
   type PassRecord,
   type RunView,
+  revertKeyOf,
   TERMINAL,
   TRANSCRIPT_TYPE,
+  windowTimerOf,
 } from "./state.ts";
 
 // ─── Commands ─────────────────────────────────────────────────────────────────────────────────
@@ -168,6 +173,29 @@ export type RunCommand =
         teams?: Record<string, Principal[]>;
       };
     }
+  /**
+   * What the scheduler saw of a pull request: the merge it queued (`merge`, keyed by the merge
+   * effect) or the revert it opened (`revert`). Sent only when there is news: merged, closed, or
+   * out of the queue.
+   */
+  | { type: "observed"; subject: "merge" | "revert"; key: string; pull: PullState }
+  /** A `verify_live` gate's result on the commit that landed. */
+  | {
+      type: "live_result";
+      passId: string;
+      gate: string;
+      result: "pass" | "fail" | "error";
+      summary: string;
+    }
+  /** The revert watch's search, through the outbox when its timer fired. */
+  | {
+      type: "revert_watch_result";
+      timerId: string;
+      result:
+        | { ok: true; found: RevertFound | null }
+        | { ok: false; error: ErrorInfo; retryable: boolean }
+        | null;
+    }
   | { type: "effect_started"; key: string }
   | { type: "effect_result"; key: string; result: EffectResultBody | { skipped: true } | null }
   | { type: "timer_fired"; timerId: string; purpose: TimerPurpose }
@@ -200,6 +228,10 @@ export type DomainDeps = {
   waitMs?: number;
   /** Retryable effect failures: how many tries in all, and the first backoff. */
   effectRetries?: { max: number; backoffMs: number };
+  /** How long a queued merge may wait for its merge queue before the run blocks. Default 24 h. */
+  mergeQueueMs?: number;
+  /** How long after the merge the revert watch looks for a revert. Default 14 days. */
+  revertWatchMs?: number;
 };
 
 export type Refusal = { code: string; message: string };
@@ -356,14 +388,29 @@ type StatusExtra = {
 function status(m: M, to: RunStatus, extra: StatusExtra = {}) {
   const from = m.s.status;
   if (TERMINAL.has(from)) return;
-  if (from === to && to !== "verifying" && !WAITING.has(to)) return;
-  if (m.s.waitTimer !== undefined && WAITING.has(from))
+  // A new gate pass (or live pass) starts in the status it is already in.
+  if (from === to && to !== "verifying" && to !== "verifying_live" && !WAITING.has(to)) return;
+  // A wait's deadline (or a merge queue's, or a rollback's) ends with the status it bounds.
+  if (m.s.waitTimer !== undefined)
     emit(m, "timer.canceled", { timerId: m.s.waitTimer, reason: "wait_ended" });
   emit(m, "run.status_changed", { runId: m.s.runId, from, to, ...extra });
   if (TERMINAL.has(to)) {
     for (const t of Object.values(m.s.timers))
       if (t.open) emit(m, "timer.canceled", { timerId: t.timerId, reason: "run_ended" });
+    watchForRevert(m);
   }
+}
+
+/**
+ * A run that landed its change ends, but the change is watched for 14 days: when the window
+ * closes, a search of the base branch decides whether it was reverted (`change.reverted`,
+ * detected by `revert_watch`). The ledger's outcome follows.
+ */
+function watchForRevert(m: M) {
+  const merged = m.s.merged;
+  if (!merged || m.s.reverted || m.s.revertWatch || m.s.status === "rolled_back") return;
+  const until = Date.parse(merged.at) + (m.deps.revertWatchMs ?? 14 * DAY);
+  setTimer(m, `${m.s.runId}:revert_watch:1`, "revert_watch", until);
 }
 
 function setTimer(
@@ -523,6 +570,8 @@ function enter(
       }
       status(m, "verifying", { reason: "submitted", stage: instance });
       return "started";
+    case "verify_live":
+      return startLive(m, stage, attempt);
     default:
       block(m, "policy_denied", `Stage kind ${stage.kind} isn't supported yet.`, {
         stage: instance,
@@ -1037,7 +1086,7 @@ function firstGate(m: M, pass: PassRecord, results: readonly string[]): string |
 
 function passSatisfied(m: M, pass: PassRecord) {
   const st = stageDef(m, pass.stage.id);
-  if (st?.kind === "gate") stageCompleted(m, pass.stage, "succeeded");
+  if (st?.kind === "gate" || st?.kind === "verify_live") stageCompleted(m, pass.stage, "succeeded");
   advance(m, pass.stage.id);
 }
 
@@ -1140,6 +1189,369 @@ function reconsider(m: M, pass: PassRecord) {
   if (results.some((r) => r === "inconclusive")) return;
   const gate = firstGate(m, pass, ["fail", "error"]) ?? order[0] ?? "gates";
   if (m.s.status !== "blocked") passFailed(m, pass, gate, `resolved:${gate}`);
+}
+
+// ─── After the merge: verify_live, rollback, the merge queue ─────────────────────────────────
+
+/** A verify_live stage's window when it sets none. */
+const LIVE_WINDOW_MS = 30 * 60_000;
+
+/**
+ * Starts watching the live gates on the commit that landed: `verifying_live`, a pass over the
+ * merged change (`gate.pass_started`, trigger `post_effect`) and the window's timer. The
+ * scheduler reports each gate's result; the window's end fails a gate still without one.
+ */
+function startLive(m: M, stage: VerifyLiveStage, attempt: number): "started" | "blocked" {
+  const instance = { id: stage.id, attempt };
+  const merged = m.s.merged;
+  if (!merged) {
+    block(m, "policy_denied", `Stage ${stage.id} watches a merged change, and nothing merged.`, {
+      stage: instance,
+    });
+    return "blocked";
+  }
+  status(m, "verifying_live", {
+    reason: "stage_started",
+    detail: `Watching ${stage.gates.join(", ")} on ${merged.sha.slice(0, 12)}.`,
+    stage: instance,
+  });
+  emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "verify_live" });
+  const cur = m.s.current as Extract<Current, { kind: "live" }>;
+  const pass = m.s.passes[cur.passId] as PassRecord;
+  emit(m, "gate.pass_started", {
+    runId: m.s.runId,
+    stage: instance,
+    passId: pass.passId,
+    trigger: "post_effect",
+    artifactHash: pass.artifactHash,
+    gates: stage.gates,
+    plan: stage.gates.map((g) => ({
+      gate: g,
+      kind: m.config.gates[g]?.kind ?? "builtin.required_checks",
+      enforcement: m.config.gates[g]?.enforcement ?? "hard_mandatory",
+      tier: "external",
+    })),
+  });
+  const window = durationMs(stage.window) ?? LIVE_WINDOW_MS;
+  setTimer(m, windowTimerOf(pass.passId), "verify_live_window", m.now + window, {
+    stage: instance,
+  });
+  return "started";
+}
+
+function recordLive(
+  m: M,
+  pass: PassRecord,
+  gate: string,
+  result: "pass" | "fail" | "error",
+  summary: string,
+) {
+  const spec = m.config.gates[gate];
+  emit(m, "gate.result_recorded", {
+    runId: m.s.runId,
+    stage: pass.stage,
+    passId: pass.passId,
+    gate,
+    kind: spec?.kind ?? "builtin.required_checks",
+    enforcement: spec?.enforcement ?? "hard_mandatory",
+    result,
+    artifactHash: pass.artifactHash,
+    ...(m.s.merged ? { baseSha: m.s.merged.sha } : {}),
+    definitionDigest: digestOf(spec ?? { gate }),
+    cached: false,
+    execution: 1,
+    evidence: [],
+    summary: summary.slice(0, 500) || `${gate}: ${result}`,
+    ...(result === "fail" ? { fingerprint: `${gate}:${m.s.merged?.sha ?? "live"}` } : {}),
+  });
+}
+
+function onLiveResult(m: M, cmd: Extract<RunCommand, { type: "live_result" }>) {
+  const cur = m.s.current;
+  if (cur.kind !== "live" || cur.passId !== cmd.passId) return;
+  const pass = m.s.passes[cmd.passId] as PassRecord;
+  if (!(pass.gates ?? []).includes(cmd.gate) || pass.results[cmd.gate] !== undefined) return;
+  recordLive(m, pass, cmd.gate, cmd.result, cmd.summary);
+  settleLive(m, cmd.passId);
+}
+
+/** The window closed: a gate still without a result fails (a check that never arrives fails). */
+function windowClosed(m: M, timerId: string) {
+  const cur = m.s.current;
+  if (cur.kind !== "live" || windowTimerOf(cur.passId) !== timerId) return;
+  const pass = m.s.passes[cur.passId] as PassRecord;
+  const stage = stageDef(m, pass.stage.id) as VerifyLiveStage | undefined;
+  for (const gate of pass.gates ?? [])
+    if (pass.results[gate] === undefined)
+      recordLive(
+        m,
+        m.s.passes[cur.passId] as PassRecord,
+        gate,
+        "fail",
+        `No result before the ${stage?.window ?? "30m"} window closed.`,
+      );
+  settleLive(m, cur.passId);
+}
+
+/**
+ * Once every live gate has a result: satisfied goes on (the window's timer is canceled); a
+ * mandatory failure rolls back or blocks, as the stage's `on_fail` says; a mandatory gate that
+ * couldn't be read blocks as `gate_error` (a broken check never reverts a merge).
+ */
+function settleLive(m: M, passId: string) {
+  const pass = m.s.passes[passId] as PassRecord;
+  if ((pass.gates ?? []).some((g) => pass.results[g] === undefined)) return;
+  const timer = m.s.timers[windowTimerOf(passId)];
+  if (timer?.open) emit(m, "timer.canceled", { timerId: timer.timerId, reason: "settled" });
+  const failed = firstGate(m, pass, ["fail"]);
+  const broken = failed === undefined ? firstGate(m, pass, ["error"]) : undefined;
+  emit(m, "gate.pass_completed", {
+    runId: m.s.runId,
+    stage: pass.stage,
+    passId,
+    artifactHash: pass.artifactHash,
+    outcome: failed ? "failed" : broken ? "error" : "satisfied",
+    ...((failed ?? broken) ? { stoppedAt: failed ?? broken } : {}),
+  });
+  const after = m.s.passes[passId] as PassRecord;
+  if (failed) return liveFailed(m, after, failed);
+  if (broken) {
+    stageCompleted(m, after.stage, "failed", undefined, {
+      code: "gate_error",
+      message: `${broken} couldn't be checked after the merge.`,
+    });
+    return block(m, "gate_error", `${broken} couldn't be checked after the merge.`, {
+      stage: after.stage,
+      blocked: { gate: broken },
+    });
+  }
+  stageCompleted(m, after.stage, "succeeded");
+  advance(m, after.stage.id);
+}
+
+function liveFailed(m: M, pass: PassRecord, gate: string) {
+  const stage = stageDef(m, pass.stage.id) as VerifyLiveStage | undefined;
+  stageCompleted(m, pass.stage, "failed", undefined, {
+    code: "verify_live_failed",
+    message: `${gate} failed after the merge.`,
+  });
+  if (stage?.on_fail === "block")
+    return block(m, "gate_failed", `${gate} failed after the merge.`, {
+      stage: pass.stage,
+      blocked: { gate, retriesUsed: 0 },
+    });
+  rollback(m, pass.stage, gate);
+}
+
+/** The first mandatory live gate that failed in the latest live pass. */
+function failedLiveGate(m: M): string | undefined {
+  const pass = m.s.lastPassId === undefined ? undefined : m.s.passes[m.s.lastPassId];
+  return pass ? (firstGate(m, pass, ["fail"]) ?? firstGate(m, pass, ["error"])) : undefined;
+}
+
+/**
+ * `rolling_back`: the revert pull request is opened (`github.revert`, the run's one revert), and
+ * it is a new review: people review and merge it on the forge like any pull request. The run is
+ * `rolled_back` when it merges, and blocks if it is closed, can't be opened, or nobody merges it
+ * before the wait's deadline.
+ */
+function rollback(m: M, stage: StageInstance, gate: string) {
+  status(m, "rolling_back", {
+    reason: "verify_live_failed",
+    detail: `${gate} failed after the merge: a revert pull request is opened for review.`,
+    stage,
+  });
+  const earlier = m.s.effects[revertKeyOf(m.s.runId)];
+  if (earlier?.status === "failed" && !earlier.retryable)
+    return block(
+      m,
+      "gate_failed",
+      `${gate} failed after the merge, and the revert pull request couldn't be opened.`,
+      { stage, blocked: { gate, retriesUsed: 0 } },
+    );
+  if (!earlier) requestRevert(m, `${gate} failed after the merge.`);
+  setTimer(m, `${m.s.runId}:rollback:${stage.attempt}`, "wait", m.now + waitMs(m), { stage });
+}
+
+/** The run's revert: a person's `revert` action, or a rollback. One per run. */
+function requestRevert(m: M, reason: string) {
+  const merge = Object.values(m.s.effects).find(
+    (fx) => fx.effect === "github.merge_pull_request" && fx.status === "succeeded",
+  );
+  const requires = m.deps.effectors.requiresApproval("github.revert") === true;
+  const approvalId = requires ? merge?.approvalId : undefined;
+  const hash = merge?.artifactHash ?? m.s.merged?.changeHash;
+  const number = m.s.merged?.number ?? pullNumberOf(m.s);
+  emit(m, "effect.requested", {
+    runId: m.s.runId,
+    stage: { id: "revert", attempt: 1 },
+    idempotencyKey: revertKeyOf(m.s.runId),
+    effect: "github.revert",
+    kind: approvalId ? "effector" : "outbox",
+    ...(approvalId ? { approvalId } : {}),
+    ...(hash === undefined ? {} : { artifactHash: hash }),
+    params: {
+      reason,
+      ...(number === undefined ? {} : { number }),
+      ...(merge?.result ? { pullRequest: merge.result } : {}),
+    },
+  });
+}
+
+/** The pull request the run opened, from its effects. */
+export function pullNumberOf(view: RunView): number | undefined {
+  for (const fx of Object.values(view.effects)) {
+    if (fx.effect !== "github.open_pull_request" || fx.status !== "succeeded") continue;
+    const n = fx.result?.number;
+    if (typeof n === "number") return n;
+  }
+  return undefined;
+}
+
+function onObserved(m: M, cmd: Extract<RunCommand, { type: "observed" }>) {
+  if (cmd.subject === "merge") return mergeObserved(m, cmd.key, cmd.pull);
+  return revertObserved(m, cmd.key, cmd.pull);
+}
+
+/** The merge queue's verdict on a merge the effector queued. */
+function mergeObserved(m: M, key: string, pull: PullState) {
+  const cur = m.s.current;
+  if (cur.kind !== "effect" || cur.key !== key || !cur.queued) return;
+  const fx = m.s.effects[key] as EffectRecord;
+  const change = m.s.versions.find((v) => v.hash === fx.artifactHash);
+  const approved = change?.git?.commit;
+  const n =
+    cur.queued.number === undefined ? "The pull request" : `Pull request #${cur.queued.number}`;
+  const resolved = (resolution: "merged" | "closed") =>
+    emit(m, "change.resolved", {
+      runId: m.s.runId,
+      resolution,
+      headSha: pull.headSha,
+      ...(change && pull.headSha === approved ? { artifactHash: change.hash } : {}),
+      ...(resolution === "merged" && pull.mergeSha ? { mergeSha: pull.mergeSha } : {}),
+      ...(pull.by ? { by: pull.by } : {}),
+      ...(pull.url ? { url: pull.url } : {}),
+      observedVia: "poll",
+    });
+  const stop = (code: string, reason: string, detail: string) => {
+    stageCompleted(m, fx.stage, "failed", undefined, { code, message: detail.slice(0, 500) });
+    block(m, reason, detail, { stage: fx.stage });
+  };
+  if (pull.state === "open") {
+    if (pull.queued !== false) return;
+    // policy_denied: the catalog's `conflict` names another run, which a dropped merge has none of.
+    return stop(
+      "dequeued",
+      "policy_denied",
+      `${n} left the merge queue without merging (a failing merge-group check or a conflict). Fix it on the forge, then retry the merge.`,
+    );
+  }
+  if (pull.state === "closed") {
+    resolved("closed");
+    return stop("closed", "policy_denied", `${n} was closed before the merge queue merged it.`);
+  }
+  resolved("merged");
+  if (pull.headSha !== approved)
+    return stop(
+      "head_moved",
+      "policy_denied",
+      `${n} merged at ${pull.headSha.slice(0, 12)}, not the approved head ${(approved ?? "?").slice(0, 12)}.`,
+    );
+  if (!pull.mergeSha)
+    return stop(
+      "no_merge_commit",
+      "policy_denied",
+      `${n} merged, but the forge gave no merge commit.`,
+    );
+  stageCompleted(m, fx.stage, "succeeded");
+  advance(m, fx.stage.id);
+}
+
+function queueTimedOut(m: M, timerId: string) {
+  const cur = m.s.current;
+  const t = m.s.timers[timerId];
+  if (cur.kind !== "effect" || !cur.queued || !t?.stage || !sameStage(cur.stage, t.stage)) return;
+  const hours = Math.round((m.deps.mergeQueueMs ?? DAY) / 3_600_000);
+  stageCompleted(m, cur.stage, "failed", undefined, {
+    code: "merge_queue_timeout",
+    message: `Still in the merge queue after ${hours} h.`,
+  });
+  block(m, "policy_denied", `The pull request is still in the merge queue after ${hours} h.`, {
+    stage: cur.stage,
+  });
+}
+
+/** What happened to the revert pull request a rollback opened. */
+function revertObserved(m: M, key: string, pull: PullState) {
+  const cur = m.s.current;
+  const fx = m.s.effects[key];
+  if (cur.kind !== "rollback" || key !== revertKeyOf(m.s.runId) || fx?.status !== "succeeded")
+    return;
+  if (pull.state === "open") return;
+  const gate = failedLiveGate(m) ?? "verify_live";
+  const n = typeof fx.result?.number === "number" ? `#${fx.result.number}` : "";
+  if (pull.state === "merged") {
+    emit(m, "change.reverted", {
+      runId: m.s.runId,
+      ...(pull.mergeSha ? { revertSha: pull.mergeSha } : {}),
+      ...(pull.by ? { by: pull.by } : {}),
+      ...(pull.url ? { url: pull.url } : {}),
+      detectedBy: "observer",
+      reason: "verify_live_failed",
+    });
+    return status(m, "rolled_back", {
+      reason: "reverted",
+      detail: `The revert pull request ${n} merged after ${gate} failed.`.replace("  ", " "),
+    });
+  }
+  block(
+    m,
+    "gate_failed",
+    `The revert pull request ${n} was closed without merging; ${gate} still fails on the merged change.`.replace(
+      "  ",
+      " ",
+    ),
+    { stage: cur.stage, blocked: { gate, retriesUsed: 0 } },
+  );
+}
+
+function rollbackTimedOut(m: M, timerId: string) {
+  const cur = m.s.current;
+  const t = m.s.timers[timerId];
+  if (cur.kind !== "rollback" || !t?.stage || !sameStage(cur.stage, t.stage)) return;
+  const gate = failedLiveGate(m) ?? "verify_live";
+  block(
+    m,
+    "gate_failed",
+    `Nobody merged the revert pull request before its deadline; ${gate} still fails on the merged change.`,
+    { stage: cur.stage, blocked: { gate, retriesUsed: 0 } },
+  );
+}
+
+/** The revert watch's search: a revert found is recorded; a failed search is tried again. */
+function onRevertWatch(m: M, cmd: Extract<RunCommand, { type: "revert_watch_result" }>) {
+  const watch = m.s.revertWatch;
+  if (!watch || m.s.reverted) return;
+  const r = cmd.result;
+  if (r?.ok) {
+    if (r.found)
+      emit(m, "change.reverted", {
+        runId: m.s.runId,
+        revertSha: r.found.sha,
+        ...(r.found.by ? { by: r.found.by } : {}),
+        ...(r.found.url ? { url: r.found.url } : {}),
+        detectedBy: "revert_watch",
+      });
+    return;
+  }
+  if (r !== null && !r.retryable) return;
+  if (watch.tries >= 5) return;
+  setTimer(
+    m,
+    `${m.s.runId}:revert_watch:${watch.tries + 1}`,
+    "revert_watch",
+    m.now + 3_600_000 * 2 ** (watch.tries - 1),
+  );
 }
 
 // ─── Approvals ────────────────────────────────────────────────────────────────────────────────
@@ -1473,6 +1885,15 @@ function effectResult(m: M, cmd: Extract<RunCommand, { type: "effect_result" }>)
       ...(r.externalUrl === undefined ? {} : { externalUrl: r.externalUrl }),
     });
     if (current) {
+      // The merge joined the merge queue: the stage ends when the queue merges it (observed).
+      const cur = m.s.current;
+      if (cur.kind === "effect" && cur.queued) {
+        const wait = m.deps.mergeQueueMs ?? DAY;
+        setTimer(m, `${m.s.runId}:queue:${fx.stage.attempt}`, "wait", m.now + wait, {
+          stage: fx.stage,
+        });
+        return;
+      }
       stageCompleted(m, fx.stage, "succeeded");
       advance(m, fx.stage.id);
     }
@@ -1510,6 +1931,21 @@ function effectResult(m: M, cmd: Extract<RunCommand, { type: "effect_result" }>)
       detail: `${fx.effect}: ${error.message}`.slice(0, 500),
       stage: fx.stage,
     });
+    return;
+  }
+  // A rollback whose revert couldn't be opened: the merged change still fails its live gate.
+  const cur = m.s.current;
+  if (cur.kind === "rollback" && cmd.key === revertKeyOf(m.s.runId)) {
+    const gate = failedLiveGate(m) ?? "verify_live";
+    block(
+      m,
+      "gate_failed",
+      `${gate} failed after the merge, and the revert pull request couldn't be opened: ${error.message}`.slice(
+        0,
+        500,
+      ),
+      { stage: cur.stage, blocked: { gate, retriesUsed: 0 } },
+    );
   }
 }
 
@@ -1539,6 +1975,12 @@ function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
       requestAgain(m, fx);
     return;
   }
+  if (t.purpose === "verify_live_window") return windowClosed(m, t.timerId);
+  // The search itself goes through the outbox (domain.ts); its result is decided on its own.
+  if (t.purpose === "revert_watch") return;
+  const phase = /:(queue|rollback):\d+$/.exec(cmd.timerId);
+  if (phase?.[1] === "queue") return queueTimedOut(m, t.timerId);
+  if (phase?.[1] === "rollback") return rollbackTimedOut(m, t.timerId);
   if (t.approvalId !== undefined) {
     const a = m.s.approvals[t.approvalId];
     if (a?.status !== "open") return;
@@ -1659,6 +2101,12 @@ function act(m: M, action: RunActionRequest, actor: Principal, channel?: Approva
       const cur = s.current;
       if (cur.kind !== "blocked") refuse("not_applicable", "Retry applies to a blocked run.");
       const b = cur as Extract<Current, { kind: "blocked" }>;
+      // After the merge: watch the live gates again (a new window), the merged change as it is.
+      const live = b.stage === undefined ? undefined : stageDef(m, b.stage.id);
+      if (live?.kind === "verify_live") {
+        enter(m, live, (m.s.attempts[live.id] ?? 0) + 1);
+        return;
+      }
       if (b.reason === "gate_failed")
         refuse(
           "not_applicable",
@@ -1687,6 +2135,11 @@ function act(m: M, action: RunActionRequest, actor: Principal, channel?: Approva
       const cur = s.current;
       if (cur.kind !== "blocked" && cur.kind !== "inconclusive")
         refuse("not_applicable", "Gates are re-run on a blocked run or an inconclusive result.");
+      const blockedAt = "stage" in cur && cur.stage ? stageDef(m, cur.stage.id) : undefined;
+      if (blockedAt?.kind === "verify_live") {
+        enter(m, blockedAt, (m.s.attempts[blockedAt.id] ?? 0) + 1);
+        return;
+      }
       return startPassAgain(m, "rerun_gate");
     }
     case "cancel": {
@@ -1781,26 +2234,12 @@ function act(m: M, action: RunActionRequest, actor: Principal, channel?: Approva
       requireSteerer(m, actor);
       if (action.reason.trim().length < 10)
         refuse("reason_required", "A revert needs a reason of at least 10 characters.");
-      const merged = Object.values(s.effects).find(
-        (fx) => fx.effect === "github.merge_pull_request" && fx.status === "succeeded",
-      );
-      if (!merged) refuse("not_applicable", "Nothing this run merged can be reverted.");
-      const fx = merged as EffectRecord;
-      const key = `${s.runId}:revert:1:github.revert`;
-      if (s.effects[key]) refuse("already_decided", "A revert was already requested.");
-      const requires = m.deps.effectors.requiresApproval("github.revert");
-      if (requires === undefined)
+      if (!s.merged) refuse("not_applicable", "Nothing this run merged can be reverted.");
+      if (s.effects[revertKeyOf(s.runId)])
+        refuse("already_decided", "A revert was already requested.");
+      if (m.deps.effectors.requiresApproval("github.revert") === undefined)
         refuse("not_applicable", "The github.revert effector isn't installed.");
-      emit(m, "effect.requested", {
-        runId: s.runId,
-        stage: { id: "revert", attempt: 1 },
-        idempotencyKey: key,
-        effect: "github.revert",
-        kind: requires && fx.approvalId ? "effector" : "outbox",
-        ...(requires && fx.approvalId ? { approvalId: fx.approvalId } : {}),
-        ...(fx.artifactHash === undefined ? {} : { artifactHash: fx.artifactHash }),
-        params: { reason: action.reason.trim(), ...(fx.result ? { pullRequest: fx.result } : {}) },
-      });
+      requestRevert(m, action.reason.trim());
       return;
     }
   }
@@ -1977,6 +2416,15 @@ export function decideRun(
         break;
       case "open_approval":
         if (m.s && !TERMINAL.has(m.s.status)) openApproval(m, body);
+        break;
+      case "observed":
+        if (m.s && !TERMINAL.has(m.s.status)) onObserved(m, body);
+        break;
+      case "live_result":
+        if (m.s && !TERMINAL.has(m.s.status)) onLiveResult(m, body);
+        break;
+      case "revert_watch_result":
+        if (m.s) onRevertWatch(m, body);
         break;
       case "effect_started":
         if (m.s) effectStarted(m, body.key);
