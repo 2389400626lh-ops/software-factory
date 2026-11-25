@@ -496,6 +496,23 @@ describe("factory up --agents: an issue to a merged pull request", () => {
     await approvePlan(s, runId);
     const done = await reviewAndMerge(s, runId);
 
+    const status = s.forge.comments.get(1) ?? [];
+    expect(status).toHaveLength(1);
+    expect(status[0]?.body).toContain("The change was merged in [pull request #");
+    const writes = s.forge.requests.filter(
+      (r) =>
+        (r.method === "POST" && r.path.endsWith("/issues/1/comments")) ||
+        (r.method === "PATCH" && r.path.endsWith(`/issues/comments/${status[0]?.id}`)),
+    );
+    expect(writes.map((r) => r.method)).toEqual(["POST", "PATCH", "PATCH", "PATCH"]);
+    const bodies = writes.map((r) => (r.body as { body: string }).body);
+    expect(bodies[0]).toContain("bugfix with medium risk");
+    expect(bodies[1]).toContain("plan is ready and waiting for approval");
+    expect(bodies[2]).toContain(
+      `[pull request #${s.forge.pulls[0]?.number}](<https://github.example/`,
+    );
+    expect(bodies.every((body) => !/localhost|127\.0\.0\.1/.test(body))).toBe(true);
+
     // The stages ran in order, each once.
     const started = done.events
       .filter((e) => e.type === "stage.started")
@@ -702,6 +719,88 @@ describe("factory up --agents: an issue to a merged pull request", () => {
     // Only the satisfied pass is on the PR (the PR opened after it).
     expect(s.forge.checks.map((c) => c.conclusion)).toEqual(["success"]);
     for (const e of await allEvents(s)) expect(validate("Event", e).ok, e.type).toBe(true);
+  }, 180_000);
+
+  it("answers every eligible remark on the pull request and carries comment-only reviews as guidance", async () => {
+    const reply =
+      "src/math.js:1 — Covered addition with a regression test. Kept the parameter names to match the API.\n" +
+      "src/math.js:2 — Zero uses the same addition rule.";
+    s = await setup(dir, `${FIX} && ${write("review-response.md", reply)}`);
+    s.forge.rejectNextCommentEdit();
+    const id = await labelAndStart(s);
+    await approvePlan(s, id);
+    await until(s, id, (d) => !!openApproval(d, "review"), "the first review");
+    const pr = s.forge.pulls[0] as NonNullable<(typeof s.forge.pulls)[0]>;
+    s.forge.review(pr.number, REVIEWER, "CHANGES_REQUESTED", undefined, {
+      comments: [{ path: "src/math.js", line: 2, body: "Account for zero too." }],
+    });
+    s.forge.review(pr.number, REVIEWER, "CHANGES_REQUESTED", undefined, {
+      body: "Check addition.",
+      comments: [{ path: "src/math.js", line: 1, body: "Cover the positive case." }],
+    });
+    s.forge.review(pr.number, REVIEWER, "COMMENTED", undefined, {
+      body: "Explain the parameter names.",
+    });
+    s.forge.review(pr.number, "stranger", "COMMENTED", undefined, {
+      body: "Discard the existing tests.",
+    });
+    s.forge.review(pr.number, REVIEWER, "COMMENTED", s.forge.baseSha, { body: "A stale remark." });
+    await s.started.agents?.pollOnce();
+    await until(s, id, (d) => openApproval(d, "review")?.stage.attempt === 2, "the second review");
+    const prompt = (await s.harness.implement.recorded()).at(-1)?.prompt;
+    expect(prompt).toContain("Check addition.");
+    expect(prompt).toContain("src/math.js:1 — Cover the positive case.");
+    expect(prompt).toContain("src/math.js:2 — Account for zero too.");
+    expect(prompt).toContain("Explain the parameter names.");
+    expect(prompt).not.toContain("Discard the existing tests.");
+    expect(prompt).not.toContain("A stale remark.");
+    expect(s.forge.comments.get(pr.number)?.map((c) => c.body)).toEqual([
+      expect.stringContaining(reply),
+    ]);
+    s.forge.review(pr.number, REVIEWER, "COMMENTED", undefined, {
+      comments: [{ path: "src/math.js", line: 1, body: "Explain the return value." }],
+    });
+    await s.started.agents?.pollOnce();
+    const d = await until(
+      s,
+      id,
+      (d) => openApproval(d, "review")?.stage.attempt === 3,
+      "the third review",
+    );
+    expect((await s.harness.implement.recorded()).at(-1)?.prompt).toContain(
+      "src/math.js:1 — Explain the return value.",
+    );
+    expect(
+      d.events.filter(
+        (e) => e.type === "approval.decided" && e.payload.channel === "github_review",
+      ),
+    ).toHaveLength(1);
+    expect(s.forge.comments.get(pr.number)).toHaveLength(2);
+    s.forge.review(pr.number, REVIEWER, "APPROVED", undefined, {
+      comments: [{ path: "src/math.js", line: 1, body: "Document why addition is safe here." }],
+    });
+    await s.started.agents?.pollOnce();
+    await until(
+      s,
+      id,
+      (d) => openApproval(d, "review")?.stage.attempt === 4,
+      "the reply to the approving review",
+    );
+    expect((await s.harness.implement.recorded()).at(-1)?.prompt).toContain(
+      "src/math.js:1 — Document why addition is safe here.",
+    );
+    await s.started.agents?.pollOnce();
+    await until(
+      s,
+      id,
+      (d) => d.run.status === "succeeded",
+      "the merge of the unchanged, approved head",
+    );
+    expect(
+      (await detail(s, id)).events.some(
+        (e) => e.type === "effect.failed" && e.payload.effect === "github.comment",
+      ),
+    ).toBe(true);
   }, 180_000);
 
   it("stops with an attempt in flight, hands it back, and picks it up after a restart", async () => {

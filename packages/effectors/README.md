@@ -15,6 +15,8 @@ GraphQL.
 | `github.merge_pull_request` | Optional PR `number` and `method` (`squash` by default, `merge`, or `rebase`). Requires approval of the change. | PR with `status: "queued"` and `queueEntryId`, or `status: "merged"` and `mergeSha` |
 | `github.revert` | Source `pullRequest.number` (preferred) or `number`, and optional `reason` for the body | Draft revert PR for a merged PR |
 
+With `mode: "update_in_place"`, `github.comment` uses a stable marker for the run and a positive integer `revision`. It creates the comment on first delivery and edits the bot's existing comment on subsequent revisions. Redelivering an older revision preserves the newer status.
+
 PR results include `number`, `url` and `headSha`. Successful results set
 `externalUrl` to the URL of the PR or comment. PR-number defaults use the
 change's branch, then the GitHub PR work item. A queue result means GitHub

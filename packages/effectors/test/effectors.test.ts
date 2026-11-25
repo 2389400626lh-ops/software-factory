@@ -278,6 +278,41 @@ ${ownMarker}`,
     fake.done();
   });
 
+  it("creates one marked status and edits only the bot's copy, even on late redelivery", async () => {
+    const effect = "github.comment";
+    const list = `${comments}?per_page=100`;
+    const url = `https://github.example/${slug}/issues/5#issuecomment-17`;
+    const fields = (revision: number, body: string) => ({
+      idempotencyKey: `${runId}:issue-status:${revision}:github.comment`,
+      params: { mode: "update_in_place", revision, body },
+    });
+    const body = (revision: number, text: string) =>
+      `<!-- factory:status ${runId} -->\n\n<!-- factory:revision ${revision} -->\n\n${text}`;
+    const first = { id: 17, body: body(1, "Triaged."), html_url: url, user: { login: botLogin } };
+    const second = { ...first, body: body(2, "Merged.") };
+    const fake = recorded([
+      { path: list, response: [{ ...first, id: 16, user: { login: "other" } }] },
+      { path: comments, method: "POST", request: { body: first.body }, response: first },
+      { path: list, response: [first] },
+      {
+        path: `${path}/issues/comments/17`,
+        method: "PATCH",
+        request: { body: second.body },
+        response: second,
+      },
+      { path: list, response: [second] },
+    ]);
+    await Promise.all([
+      fake.apply(effect, fields(1, "Triaged.")),
+      fake.apply(effect, fields(2, "Merged.")),
+    ]);
+    expect(await fake.apply(effect, fields(1, "Triaged."))).toMatchObject({
+      ok: true,
+      result: { id: 17 },
+    });
+    fake.done();
+  });
+
   it("serializes overlapping deliveries of a pull request comment", async () => {
     const effect = "github.comment";
     const endpoint = `${path}/issues/8/comments`;

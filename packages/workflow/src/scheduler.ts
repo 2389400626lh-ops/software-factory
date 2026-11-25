@@ -36,14 +36,24 @@ import type {
   ProducedArtifact,
   Result,
 } from "./contract.ts";
-import { limitsOf, type OutcomeBody, pullNumberOf, resolveAgent, runBudget } from "./decide.ts";
+import {
+  limitsOf,
+  type OutcomeBody,
+  pullNumberOf,
+  resolveAgent,
+  reviewOutput,
+  runBudget,
+} from "./decide.ts";
 import { type EffectJob, effectActor, isObserveJob, type ObserveJob, SYSTEM } from "./domain.ts";
 import { gitChangeOf, runStream, type WorkflowEngine } from "./engine.ts";
 import type { ForgeObserver } from "./observe.ts";
 import {
   type Current,
   currentChange,
+  isIssueStatus,
+  isReviewResponse,
   type PassRecord,
+  REVIEW_RESPONSE_BYTES,
   type RunView,
   revertKeyOf,
   stageKey,
@@ -91,6 +101,7 @@ type Running = {
   runId: string;
   stage: StageInstance;
   done: Promise<void>;
+  pool: string;
 };
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -150,7 +161,12 @@ export function createScheduler(options: SchedulerOptions) {
     if (!after || started?.status !== "started") return { skipped: true };
     // A run that ended (a cancel accepted) makes no new write, even for an effect started before;
     // only its revert runs after the end.
-    if (TERMINAL.has(after.status) && started.stage.id !== "revert") return { skipped: true };
+    if (
+      TERMINAL.has(after.status) &&
+      started.stage.id !== "revert" &&
+      !isIssueStatus(started, after.runId)
+    )
+      return { skipped: true };
     const approval = fx.approvalId === undefined ? undefined : after.approvals[fx.approvalId];
     const change = fx.artifactHash === undefined ? undefined : gitChangeOf(after, fx.artifactHash);
     const request: EffectRequest = {
@@ -167,6 +183,14 @@ export function createScheduler(options: SchedulerOptions) {
     };
     let result: EffectResult;
     try {
+      if (isReviewResponse(fx, v.runId)) {
+        const hash = fx.params?.responseHash;
+        const blob = typeof hash === "string" ? await engine.options.blobs.get(hash) : undefined;
+        if (!blob?.content.byteLength || blob.content.byteLength > REVIEW_RESPONSE_BYTES)
+          throw Error("The review response is missing or exceeds the size limit.");
+        const body = new TextDecoder("utf-8", { fatal: true }).decode(blob.content);
+        request.params = { number: fx.params?.number, body };
+      }
       result = await effector.apply(request, new AbortController().signal);
     } catch (error) {
       result = {
@@ -366,13 +390,14 @@ export function createScheduler(options: SchedulerOptions) {
     const r = resolveAgent(v, config, engine.deps, stage as AgentStage);
     const agent = config.agents[r.agentName];
     const runner = config.runners[r.runner];
-    const pool = config.pools[r.pool];
+    const poolName = cur.pool ?? r.pool;
+    const pool = config.pools[poolName];
     if (!agent || !runner || !pool)
       return {
         ok: false,
         error: {
           code: "config_missing",
-          message: `agent ${r.agentName}, runner ${r.runner} or pool ${r.pool} is missing`,
+          message: `agent ${r.agentName}, runner ${r.runner} or pool ${poolName} is missing`,
         },
       };
     if (!v.workItem.repo)
@@ -402,17 +427,20 @@ export function createScheduler(options: SchedulerOptions) {
       name,
       type: decls[name]?.type ?? "unknown/unknown",
     }));
+    const response = reviewOutput(v, stage, config);
+    if (response && !stage.outputs.includes(response.name)) outputs.push(response);
     const pushRef =
       outputs.some((o) => o.type === "git/change") && r.permissions === "workspace_write"
         ? `refs/heads/factory/${v.runId}/${stage.id}`
         : undefined;
     let feedback: AgentStageRequest["feedback"];
-    if (cur.feedback) {
-      const body = cur.feedback.text ?? (await text(cur.feedback.hash));
+    const previous = cur.feedback ?? v.reviewFeedback?.[stage.id];
+    if (previous) {
+      const body = previous.text ?? (await text(previous.hash));
       feedback = {
-        cause: cur.feedback.cause,
-        text: body ?? `The previous attempt was sent back (${cur.feedback.cause}).`,
-        ...(cur.feedback.hash === undefined ? {} : { hash: cur.feedback.hash }),
+        cause: previous.cause,
+        text: body ?? `The previous attempt was sent back (${previous.cause}).`,
+        ...(previous.hash === undefined ? {} : { hash: previous.hash }),
       };
     }
     let resume: AgentStageRequest["resume"];
@@ -448,7 +476,7 @@ export function createScheduler(options: SchedulerOptions) {
           ? { profile: { name: r.profile, spec: profileSpec } }
           : {}),
         runner: { name: r.runner, spec: runner },
-        pool: { name: r.pool, spec: pool },
+        pool: { name: poolName, spec: pool },
         workItem: v.workItem,
         repo: { slug: v.workItem.repo, ...repo.value },
         ...(pushRef === undefined ? {} : { pushRef }),
@@ -515,6 +543,24 @@ export function createScheduler(options: SchedulerOptions) {
     return { lease, fence };
   }
 
+  /** Use the same pinned pool the lease and sandbox request will use, including on recovery. */
+  function agentPool(v: RunView, cur: Extract<Current, { kind: "agent" }>) {
+    const config = engine.config(v.configDigest);
+    const stage = config?.definition.spec.stages.find((s) => s.id === cur.stage.id);
+    if (!config || stage?.kind !== "agent") throw Error("Agent stage configuration is missing");
+    const name = cur.pool ?? resolveAgent(v, config, engine.deps, stage).pool;
+    return { name, limit: config.pools[name]?.max_concurrent_runs };
+  }
+
+  function hasSlot(v: RunView, cur: Extract<Current, { kind: "agent" }>) {
+    if (agents.size >= maxConcurrent) return false;
+    const pool = agentPool(v, cur);
+    return (
+      pool.limit === undefined ||
+      [...agents.values()].filter((a) => a.pool === pool.name).length < pool.limit
+    );
+  }
+
   async function startAgent(v: RunView, cur: Extract<Current, { kind: "agent" }>) {
     const claimed = await claim(v.runId);
     if (!claimed) return false;
@@ -542,10 +588,10 @@ export function createScheduler(options: SchedulerOptions) {
     const now = fresh?.current;
     if (
       !stalled.ok ||
-      agents.size >= maxConcurrent ||
       now?.kind !== "agent" ||
       now.phase !== "ready" ||
-      stageKey(now.stage) !== stageKey(cur.stage)
+      stageKey(now.stage) !== stageKey(cur.stage) ||
+      !hasSlot(fresh as RunView, now)
     ) {
       await core.leases.release(claimed.fence);
       return stalled.ok;
@@ -584,6 +630,7 @@ export function createScheduler(options: SchedulerOptions) {
     const running: Running = {
       controller,
       runId: v.runId,
+      pool: agentPool(v, cur).name,
       stage: cur.stage,
       done: Promise.resolve(),
     };
@@ -813,7 +860,17 @@ export function createScheduler(options: SchedulerOptions) {
 
   // ── One round ──────────────────────────────────────────────────────────────────────────────
 
-  async function tick(): Promise<boolean> {
+  // A manual tick and the polling loop can overlap. Share the admission round so both
+  // global and pool capacity stay reserved while a lease is being acquired.
+  let round: Promise<boolean> | undefined;
+  function tick(): Promise<boolean> {
+    round ??= runRound().finally(() => {
+      round = undefined;
+    });
+    return round;
+  }
+
+  async function runRound(): Promise<boolean> {
     let did = false;
     const active = await engine.active();
     for (const runId of active) await engine.prepare(runId);
@@ -843,7 +900,7 @@ export function createScheduler(options: SchedulerOptions) {
           if (await reclaim(v, cur)) did = true;
           continue;
         }
-        if (agents.size >= maxConcurrent) continue;
+        if (!hasSlot(v, cur)) continue;
         if (await startAgent(v, cur)) did = true;
       } else if (cur.kind === "gates") {
         if (passes.has(cur.passId)) continue;

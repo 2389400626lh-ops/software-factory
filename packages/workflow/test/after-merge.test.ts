@@ -147,6 +147,7 @@ describe("verify_live", () => {
     await t.drain();
     v = await t.view(runId);
     expect(v.status).toBe("rolled_back");
+    expect(t.effectors.calls.at(-1)?.params.body).toContain("was reverted.");
     const events = await t.events(runId);
     expect(statuses(events).slice(-3)).toEqual([
       "verifying_live:stage_started",

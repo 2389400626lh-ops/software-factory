@@ -569,7 +569,7 @@ export async function prepareAgents(input: {
     ...(rt.leaseTtlMs === undefined ? {} : { leaseTtlMs: rt.leaseTtlMs }),
     // lease.granted records whole seconds, at least one.
     ...(rt.heartbeatMs === undefined ? {} : { heartbeatMs: Math.max(1000, rt.heartbeatMs) }),
-    ...(rt.maxConcurrent === undefined ? {} : { maxConcurrent: rt.maxConcurrent }),
+    maxConcurrent: args.maxAgents ?? rt.maxConcurrent ?? 2,
     pollMs: rt.pollMs ?? 1000,
     onError: (error) =>
       warn(`scheduler: ${error instanceof Error ? error.message : String(error)}`),

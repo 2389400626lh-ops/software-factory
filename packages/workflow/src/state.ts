@@ -52,14 +52,24 @@ export const TRANSCRIPT_TYPE = "harness/transcript";
 export type LineComment = { text: string; line?: number; quote?: string };
 
 /** What an agent is shown for a decision: the comment, then each line comment. */
-export function feedbackText(comment: string | undefined, comments: readonly LineComment[] = []) {
+export function feedbackText(
+  comment: string | undefined,
+  comments: readonly LineComment[] = [],
+  channel?: ApprovalDecidedPayload["channel"],
+) {
   const lines = comments.map((c) => {
+    if (channel === "github_review" && c.quote?.startsWith("File: "))
+      return `${c.quote.slice(6)}${c.line === undefined ? "" : `:${c.line}`} — ${c.text}`;
     const at = c.line === undefined ? "" : `Line ${c.line}`;
     const quote = c.quote === undefined ? "" : ` ("${c.quote}")`;
     return at === "" && quote === "" ? c.text : `${at}${quote}: ${c.text}`.trimStart();
   });
   return [comment?.trim(), ...lines].filter((x): x is string => !!x).join("\n");
 }
+
+/** A review response is a conditional output of the agent that produced the reviewed change. */
+export const REVIEW_RESPONSE = { name: "review_response", type: "text/review_response" } as const;
+export const REVIEW_RESPONSE_BYTES = 48 * 1024;
 
 export type Feedback = {
   cause: "gate_failed" | "changes_requested" | "guidance";
@@ -118,6 +128,7 @@ export type ApprovalRecord = {
     comments?: LineComment[];
     at: string;
   }[];
+  guidance?: string[];
   auto?: boolean;
 };
 
@@ -137,6 +148,22 @@ export type EffectRecord = {
   error?: { code: string; message: string };
   retryable?: boolean;
 };
+
+export function isReviewResponse(fx: EffectRecord, runId: string) {
+  return (
+    fx.kind === "outbox" &&
+    fx.effect === "github.comment" &&
+    fx.key === `${runId}:review-response-${fx.stage.id}:${fx.stage.attempt}:github.comment`
+  );
+}
+
+export function isIssueStatus(fx: EffectRecord, runId: string) {
+  return (
+    fx.kind === "outbox" &&
+    fx.effect === "github.comment" &&
+    fx.key === `${runId}:issue-status:${fx.stage.attempt}:github.comment`
+  );
+}
 
 export type TimerRecord = {
   timerId: string;
@@ -162,6 +189,7 @@ export type Current =
       kind: "agent";
       stage: StageInstance;
       phase: "ready" | "leased";
+      pool?: string;
       lease?: LeaseRecord;
       feedback?: Feedback;
       answer?: Answer;
@@ -196,6 +224,7 @@ export type Current =
 export type RunView = {
   runId: string;
   lastEventId: string;
+  issueStatusRevision?: number;
   workItem: WorkItem;
   template: { name: string; version: number; digest: string };
   configDigest: string;
@@ -228,6 +257,8 @@ export type RunView = {
   /** The latest resume bundle per stage id, by blob hash. */
   sessions: Record<string, string>;
   /** Inputs waiting for a stage's next attempt. */
+  /** Review remarks still owed a response, including across questions or interrupted attempts. */
+  reviewFeedback?: Record<string, Feedback>;
   pending: Record<string, { feedback?: Feedback; answer?: Answer }>;
   lastComment?: string;
   lastGuidance?: string;
@@ -339,10 +370,16 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       s.status = p.to;
       if (p.reason === undefined) delete s.reason;
       else s.reason = p.reason;
+      if (p.reason === "review_guidance" && p.detail && s.current.kind === "approval") {
+        const a = s.approvals[s.current.approvalId ?? ""];
+        if (a) a.guidance = [...(a.guidance ?? []), p.detail];
+      }
       if (p.reason === "guide" && p.detail !== undefined) s.lastGuidance = p.detail;
       if (p.reason === "time_budget_renewed")
         s.timeAllowance = { from: s.usage.length, at: e.occurredAt };
-      if (p.to === "verifying" && p.stage) {
+      if (p.to === "queued" && p.reason === "waiting_for_agent_slot" && p.stage) {
+        s.current = { kind: "agent", stage: p.stage, phase: "ready" };
+      } else if (p.to === "verifying" && p.stage) {
         const key = stageKey(p.stage);
         const n = (s.passCount[key] ?? 0) + 1;
         s.passCount[key] = n;
@@ -439,6 +476,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           kind: "agent",
           stage: p.stage,
           phase: "ready",
+          ...(p.pool ? { pool: p.pool } : {}),
           ...(pending.feedback ? { feedback: pending.feedback } : {}),
           ...(pending.answer ? { answer: pending.answer } : {}),
           ...(resume === undefined ? {} : { resume }),
@@ -491,8 +529,31 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       } else {
         s.errorRetries[id] = (s.errorRetries[id] ?? 0) + 1;
       }
+      if (
+        (p.cause === "changes_requested" || p.cause === "guidance") &&
+        s.current.kind === "approval"
+      ) {
+        const approval = s.approvals[s.current.approvalId ?? ""];
+        if (approval?.bindsTo.some((b) => s.artifacts[b.name]?.type === "git/change")) {
+          const remarks = [
+            ...(approval.guidance ?? []),
+            ...approval.decisions
+              .filter((d) => d.decision === "request_changes")
+              .map((d) => feedbackText(d.comment, d.comments, d.channel)),
+          ].join("\n");
+          if (remarks) {
+            const feedback = { cause: p.cause, text: remarks };
+            s.pending[id] = { feedback };
+            s.reviewFeedback ??= {};
+            s.reviewFeedback[id] = feedback;
+          }
+        }
+      }
       break;
     }
+    case "stage.submitted":
+      if (s.reviewFeedback) delete s.reviewFeedback[e.payload.stage.id];
+      break;
     case "artifact.recorded": {
       const m: ArtifactManifest = e.payload.manifest;
       const record: ArtifactRecord = {
@@ -635,7 +696,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           at: e.occurredAt,
         });
       if (p.comment !== undefined || (p.comments?.length ?? 0) > 0)
-        s.lastComment = feedbackText(p.comment, p.comments);
+        s.lastComment = feedbackText(p.comment, p.comments, p.channel);
       if (a && p.decision === "request_changes") a.status = "changes_requested";
       if (a && p.decision === "reject") a.status = "rejected";
       break;
@@ -692,7 +753,9 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         status: "requested",
         tries: (before?.tries ?? 0) + 1,
       };
-      if (s.current.kind === "effect" && same(s.current.stage, p.stage))
+      if (isIssueStatus(s.effects[p.idempotencyKey] as EffectRecord, s.runId))
+        s.issueStatusRevision = p.stage.attempt;
+      else if (s.current.kind === "effect" && same(s.current.stage, p.stage))
         s.current.key = p.idempotencyKey;
       break;
     }
@@ -809,6 +872,21 @@ export function foldRun(view: RunView | null, envelope: EventEnvelope): RunView 
 
 export function isTerminal(view: RunView | null): boolean {
   return view !== null && TERMINAL.has(view.status);
+}
+
+/** The most recently opened pull request. A closed PR may have been replaced on a later attempt. */
+export function latestPull(view: RunView): { number: number; url?: string } | undefined {
+  const result = Object.values(view.effects).findLast(
+    (fx) =>
+      fx.effect === "github.open_pull_request" &&
+      fx.status === "succeeded" &&
+      typeof fx.result?.number === "number",
+  )?.result;
+  if (typeof result?.number === "number")
+    return {
+      number: result.number,
+      ...(typeof result.url === "string" ? { url: result.url } : {}),
+    };
 }
 
 /** The current change artifact (the newest `git/change`), if any. */

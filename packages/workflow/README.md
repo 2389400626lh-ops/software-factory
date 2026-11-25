@@ -58,7 +58,8 @@ Choices the catalog left open:
 - A harness session to resume is stored in the blob store; its hash is `stage.completed.resume` (and `run.input_requested.resume` for a question). Logs from before Wave 8 recorded it as an `artifact.recorded` of type `harness/resume` named `session`; the fold still reads those (`test/fields.test.ts` replays one), and they are never one of the run's named artifacts.
 - An attempt's transcript is recorded as an `artifact.recorded` of type `harness/transcript` named `transcript`, restricted (the catalog has no transcript field on `stage.completed`). It isn't a named artifact either; the server lists it as the stage's transcript.
 - `run.created.limits` are the workflow's defaults over the factory's; the decider and the scheduler read them back (a run from before Wave 8 reads its pinned configuration).
-- Guidance text rides in the `run.status_changed` detail (reason `guide`); a change request's comment is the approval decision's `comment`, its line comments `comments`. The next attempt's feedback is the comment, then each line comment (`Line 3 ("quote"): text`).
+- Change requests record the review body in `approval.decided.comment` and inline remarks in `comments`. For GitHub reviews the line is numeric and the quote carries the file path prefixed by `File: `. The agent sees the location as `path:line`. Comment-only reviews by eligible people contribute guidance on the same head. The bridge collects the remarks before starting one new attempt.
+- GitHub issue runs request an outbox comment for triage, pending plans, questions, gate blocks, pull requests and final outcomes. Each transition has its own idempotency key and a revision of the same bot-owned comment. A failed status write records an effect failure and the workflow continues.
 - Effect outcomes for effector-kind effects carry the effector's actor, as the catalog requires; outbox effects the system's.
 
 ### Guards
@@ -76,7 +77,7 @@ Ported from the retired `packages/runs` (Phase 0's machine) onto catalog events,
 - Every waiting status names an owner and a deadline, and a timer ends it (`expired`) unless the wait ends first (the timer is canceled, so it never fires).
 - Budgets: a stage doesn't start once the run reached a limit (`budget_exceeded`, owned by the requester), and an attempt that stops at its budget blocks the same way. Time is the agents' active time (`Usage.activeMs`), never waits for people. `retry` on a run over its time budget grants a fresh allowance (`run.status_changed` reason `time_budget_renewed`, whose actor granted it; the time budget counts from there); a run over its cost budget stays blocked.
 - Risk after implement: a change whose paths and size couldn't be read is not an empty diff. Every risk rule that reads `change` counts as matching (CEL sees no `change`; `classify` fails closed), so the run gets the stricter review.
-- Cancel waits for an outward write whose outcome isn't recorded (an effect `started`): it is refused until the effect finishes, and a run that ended never delivers a new write (only its revert).
+- Cancel waits for an outward write whose outcome isn't recorded (an effect `started`): it is refused until the effect finishes, and an ended run can still publish its issue status and deliver its revert.
 - A gate pass whose `gate.pass_completed` is already in the log (the worker stopped before reporting) settles from that record, never from a second evaluation under the same pass id. `rerun_gate` without a gate re-runs every gate fresh (`rerun: []`); the named gate must be one of the pass's.
 - A question's options are trimmed, blanks and repeats dropped, and kept only when at least two remain.
 
@@ -115,6 +116,8 @@ From a blocked `verify_live`, `retry` or `rerun_gate` watches again with a new p
 
 `createScheduler(...)` runs everything in one process. Each `tick()`: fire due timers; dispatch outbox effects (`effect_started` under the effector's actor, then `Effector.apply`, the result decided as it is recorded; retryable failures retry with a backoff, three tries in all) and the revert watch's searches; then walk the active runs, looking at the forge after the merge (above) at most once per `observeMs` per subject, in the background. An agent attempt without a worker gets core's worker lease on the run stream and runs through the `AgentStageExecutor` with `hooks.heartbeat` renewing the lease; the outcome is reported with the fence. An attempt whose lease expired (a crashed worker) is claimed again and re-run, with the last exported resume bundle (`lease.expired`, `lease.granted`); a report from the old worker fails the fence. Gate passes run through the `GatePassRunner`; approval stages open with `resolverInputs` (and the change's paths). Work for an attempt or a pass the run moved past is aborted. `run(signal)` loops until the signal aborts, then stops every attempt and hands its lease back (`lease.released`, `handed_over`) so the next start runs it at once.
 
+Agent stages wait in `queued` with reason `waiting_for_agent_slot` until the scheduler grants a lease. A pool's `max_concurrent_runs` and the scheduler-wide `factory up --agents --max-agents <n>` limit both apply. The global default is two. Only active agent time consumes the run's time budget.
+
 ## The coordinator
 
 `createCoordinator(...)` implements `Coordinator`: `submitWorkItem` (the request's workflow, else the intake mapping for the source type, else `dev.issue-to-pr`; params checked against the workflow's; dedupe by key; a retried delivery is the same command), `recordIntake`, `act` (refusals come back as errors whose `code` is an `ActionRefusal`; a retried key lands once) and `estimate` (the workflow's stages and the ledger history to the `CostEstimator`).
@@ -141,8 +144,6 @@ scheduler.run(signal);
 - Lease renewals aren't recorded (`lease.renewed` would be one event per heartbeat). A run whose worker died shows `running` until its lease expires and a scheduler sees it (then `stalled`, see above).
 - The revert watch searches once, when its 14 days end; `rolling_back` has the wait deadline but isn't a waiting status in the catalog, so it has no owner.
 - `AgentStageOutcome.notes` aren't recorded: no catalog event carries them yet.
-- Pools' `max_concurrent_runs` isn't enforced; the scheduler has one `maxConcurrent`.
-- Decisions arrive through `act` with the `web` channel; GitHub reviews need a channel on the action (see the report).
 - A named `rerun_gate` list lives in the scheduler's memory until the pass runs; after a restart the pass's trigger (`rerun_gate`, in the log) re-runs every gate fresh instead.
 - The scheduler renews an attempt's lease while it prepares the request and checks it once more before the executor starts; a lost lease aborts the attempt and nothing of it is reported.
 - A revert's retry timer on a run that already ended needs no configuration, so it works after a restart; a final run's other timers are canceled when it ends.

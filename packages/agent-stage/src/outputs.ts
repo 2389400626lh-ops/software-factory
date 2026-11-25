@@ -11,7 +11,7 @@
  * 3. The stage's declared outputs.
  */
 import type { Identifier, RiskTier } from "@agentrail/contracts";
-import type { TriageResult } from "@agentrail/workflow";
+import { REVIEW_RESPONSE, REVIEW_RESPONSE_BYTES, type TriageResult } from "@agentrail/workflow";
 import { fail, ok, type Step } from "./errors.ts";
 import { OUTPUT_DIR } from "./git.ts";
 
@@ -24,6 +24,7 @@ export type PlannedOutput = {
   /** Relative to the checkout. Absent for `git/change`. */
   file?: string;
   mediaType?: string;
+  maxBytes?: number;
 };
 
 /** Written by the agent when it needs an answer from the requester before continuing. */
@@ -74,7 +75,11 @@ export function planOutputs(
         name,
         type,
         kind: "text",
-        file: `${OUTPUT_DIR}/${name}.md`,
+        file:
+          type === REVIEW_RESPONSE.type
+            ? `${OUTPUT_DIR}/review-response.md`
+            : `${OUTPUT_DIR}/${name}.md`,
+        ...(type === REVIEW_RESPONSE.type ? { maxBytes: REVIEW_RESPONSE_BYTES } : {}),
         mediaType: TEXT_MEDIA_TYPE,
       });
     } else {
