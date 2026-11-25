@@ -27,9 +27,13 @@ if (!hasGo)
         });
       }
       const socketPath = join(dir, "git.sock");
-      const child = spawn(binary, ["git-proxy", "--socket", socketPath, "--git-port", "0"], {
-        stdio: ["ignore", "ignore", "pipe"],
-      });
+      const child = spawn(
+        binary,
+        ["git-proxy", "--exit-on-stdin-close", "--socket", socketPath, "--git-port", "0"],
+        {
+          stdio: ["pipe", "ignore", "pipe"],
+        },
+      );
       let logs = "";
       child.stderr.on("data", (chunk) => {
         logs += chunk.toString();
@@ -82,6 +86,13 @@ if (!hasGo)
         expect(
           logs.includes("test-token") || logs.includes(remoteUrl.split("/").at(-1) ?? remoteUrl),
         ).toBe(false);
+        // Losing the supervisor closes its pipe even when it cannot run cleanup.
+        child.stdin.end();
+        const exit = await Promise.race([
+          exited,
+          new Promise((resolve) => setTimeout(() => resolve("still running"), 3000).unref()),
+        ]);
+        expect(exit).toBe(0);
       } finally {
         upstream.closeAllConnections();
         await new Promise<void>((resolve) => upstream.close(() => resolve()));

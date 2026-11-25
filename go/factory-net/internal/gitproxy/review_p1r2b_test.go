@@ -1,10 +1,8 @@
 package gitproxy
 
-// P1-R2b review proofs (docs/reviews/p1-r2b-codex-gemini-code.md). Each test is
-// skipped. Remove its t.Skip line to see it fail on the commented assertion.
-
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,7 +12,6 @@ import (
 
 // GIT-01: a sandbox can make the proxy keep an unlimited number of push records.
 func TestReviewP1R2bPushRecordsAreBounded(t *testing.T) {
-	t.Skip("GIT-01: push records grow without a limit")
 	p := proxy(t, 0)
 	s := open(t, p, request("http://127.0.0.1:9"))
 	var body bytes.Buffer
@@ -42,8 +39,8 @@ func TestReviewP1R2bPushRecordsAreBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Got 50000 after 50 requests of 77 KiB each. Nothing stops request 50,001.
-	// The limit here is a placeholder for whatever cap is chosen.
-	if len(records) > 10_000 {
+	// After the detailed record limit, one summary accounts for every omitted update.
+	if len(records) != maxPushRecords+1 || records[maxPushRecords].Reason != fmt.Sprintf("record_limit: %d updates omitted", requests*1000-maxPushRecords) {
 		t.Fatalf("the session holds %d push records after %d refused requests", len(records), requests)
 	}
 }
@@ -51,7 +48,6 @@ func TestReviewP1R2bPushRecordsAreBounded(t *testing.T) {
 // GIT-02: an accepted push is recorded as unconfirmed when the forge answers
 // with report-status-v2 option lines, which the proxy itself offers upstream.
 func TestReviewP1R2bStatusV2Options(t *testing.T) {
-	t.Skip("GIT-02: report-status-v2 option lines turn an accepted push into upstream_error")
 	old, head := strings.Repeat("0", 40), strings.Repeat("1", 40)
 	var status bytes.Buffer
 	writePacket(&status, "unpack ok\n")

@@ -96,8 +96,16 @@ export async function superviseGitProxy(
   function launch(): ChildProcess {
     const proc = spawn(
       options.binary,
-      ["git-proxy", "--socket", socketPath, "--git-port", "0", ...(options.args ?? [])],
-      { stdio: ["ignore", "ignore", "pipe"] },
+      [
+        "git-proxy",
+        "--exit-on-stdin-close",
+        "--socket",
+        socketPath,
+        "--git-port",
+        "0",
+        ...(options.args ?? []),
+      ],
+      { stdio: ["pipe", "ignore", "pipe"] },
     );
     let buffer = "";
     proc.stderr?.setEncoding("utf8");

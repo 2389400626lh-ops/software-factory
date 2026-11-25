@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -68,16 +69,18 @@ type attempt struct {
 // registry lock. Canceling ctx also interrupts in-flight upstream requests.
 type session struct {
 	// Serialize pushes for this session so evidence follows upstream update order.
-	receiveMu  sync.Mutex
-	ctx        context.Context
-	cancel     context.CancelFunc
-	upstream   string
-	refs       []string
-	reach      string
-	secret     string
-	remote     Remote
-	credential Credential
-	pushes     []Push
+	receiveMu     sync.Mutex
+	ctx           context.Context
+	cancel        context.CancelFunc
+	upstream      string
+	refs          []string
+	reach         string
+	secret        string
+	remote        Remote
+	credential    Credential
+	pushes        []Push
+	dropped       uint64
+	lastDroppedAt int64
 }
 type registry struct {
 	mu       sync.Mutex
@@ -199,6 +202,25 @@ func (p *Proxy) Update(id string, c Credential) error {
 	return nil
 }
 
+// Keep one extra summary when the detailed evidence budget is exhausted.
+// validRef and oid bound field lengths; clone fields so short values do not
+// retain the entire 64 KiB packet (including its capability list).
+const maxPushRecords = 256
+
+func (s *session) record(updates []Push) {
+	for _, entry := range updates {
+		if len(s.pushes) >= maxPushRecords {
+			s.dropped++
+			s.lastDroppedAt = entry.At
+			continue
+		}
+		entry.Ref = strings.Clone(entry.Ref)
+		entry.OldSHA = strings.Clone(entry.OldSHA)
+		entry.NewSHA = strings.Clone(entry.NewSHA)
+		s.pushes = append(s.pushes, entry)
+	}
+}
+
 func (p *Proxy) Pushes(id string) ([]Push, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -206,7 +228,11 @@ func (p *Proxy) Pushes(id string) ([]Push, error) {
 	if s == nil {
 		return nil, ErrMissing
 	}
-	return append([]Push{}, s.pushes...), nil
+	records := append([]Push{}, s.pushes...)
+	if s.dropped > 0 {
+		records = append(records, Push{Ref: "[omitted]", At: s.lastDroppedAt, Reason: fmt.Sprintf("record_limit: %d updates omitted", s.dropped)})
+	}
+	return records, nil
 }
 
 func (p *Proxy) Revoke(id string) {

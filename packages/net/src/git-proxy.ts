@@ -213,9 +213,11 @@ export function createGitProxyClient(options: NetClientOptions): GitProxy {
       while (true) {
         const result = await call("DELETE", sessionPath(id));
         if (result.ok || result.error.code === "not_found") break;
-        const remaining = (watch?.expiresAt ?? Infinity) - Date.now();
+        // Without a local watch there is no known expiry. Make one bounded DELETE.
+        if (!watch) break;
+        const remaining = watch.expiresAt - Date.now();
         if (remaining <= 0) break;
-        await new Promise((resolve) => setTimeout(resolve, Math.min(remaining, 1000)));
+        await new Promise((resolve) => setTimeout(resolve, Math.min(remaining, 1000)).unref());
       }
       if (watches.get(id) === watch) watches.delete(id);
     },

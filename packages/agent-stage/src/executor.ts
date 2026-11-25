@@ -1134,13 +1134,20 @@ class Attempt {
         `can't read the session's pushes: ${records.error.message}`,
         true,
       );
-    const refused = records.value.filter((r) => !r.accepted);
-    if (refused.length > 0) {
-      return fail(
-        "push_refused",
-        `the git proxy refused ${refused.map((r) => `a push to ${r.ref}${r.reason ? ` (${r.reason})` : ""}`).join(", ")}`,
-        false,
-      );
+    let count = 0;
+    const sample: string[] = [];
+    for (const record of records.value) {
+      if (record.accepted) continue;
+      count++;
+      if (sample.length < 4) {
+        const reason = record.reason ? ` (${record.reason.slice(0, 120)})` : "";
+        sample.push(`a push to ${record.ref.slice(0, 180)}${reason}`);
+      }
+    }
+    if (count) {
+      const more =
+        count > sample.length ? `, plus ${count - sample.length} more refusal records` : "";
+      return fail("push_refused", `the git proxy refused ${sample.join(", ")}${more}`, false);
     }
     return ok(undefined);
   }
