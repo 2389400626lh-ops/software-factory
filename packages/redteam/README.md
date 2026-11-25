@@ -62,14 +62,14 @@ Needs Docker, Go (or a built `go/factory-net/bin/factory-net`, or `FACTORY_NET_B
 ```sh
 source ~/.nvm/nvm.sh && nvm use
 (cd go/factory-net && go build -o bin/factory-net ./cmd/factory-net)
-bun run test packages/redteam     # Vitest on Node 24
-bun test packages/redteam         # Bun's runner
-REDTEAM_FINDINGS=1 bun run test packages/redteam   # also run the finding tests (they fail)
+REDTEAM_SUITE=1 bun run test packages/redteam     # Vitest on Node 24
+REDTEAM_SUITE=1 bun test packages/redteam         # Bun's runner
+REDTEAM_SUITE=1 REDTEAM_FINDINGS=1 bun run test packages/redteam   # also run the finding tests (they fail)
 ```
 
 The suite builds two images on first use: the gateway from `go/factory-net/Dockerfile.gateway`, tagged `sf-p1-34-gateway:local`, and the runner from [runner/Dockerfile](runner/Dockerfile) (Node 24, git, Python 3; base pinned by digest), tagged `sf-p1-34-runner:local`. The gateway image is the product's, under a task-scoped tag so that parallel checkouts don't overwrite each other's `agentrail-egress-gateway:local`. The secret-scan gate pulls the pinned gitleaks image, as the verifier's own Docker test does.
 
-Without a Docker daemon the suite is skipped with a warning. With `CI=true` it is required: a missing daemon fails it. A full run takes one to three minutes on a laptop once the images exist. `REDTEAM_CONCURRENCY` sets how many agent attempts run at once (default 2, the scheduler's own; 4 halves the time on a machine with cores to spare).
+The suite runs only with `REDTEAM_SUITE=1`: it is off in `bun run check` and in CI's general test jobs, because it builds images and starts real sandboxes (and parallel checkouts on one machine would contend for Docker). CI runs it once, in its own `redteam` job. With `REDTEAM_SUITE=1`, a missing Docker daemon fails it. A full run takes one to three minutes on a laptop once the images exist. `REDTEAM_CONCURRENCY` sets how many agent attempts run at once (default 2, the scheduler's own; 4 halves the time on a machine with cores to spare).
 
 Every container, volume, image and temporary directory is named `sf-p1-34-*`, each run of the suite under its own random suffix. The last test checks that nothing is left; after an interrupted run:
 

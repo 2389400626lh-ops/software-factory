@@ -338,6 +338,37 @@ jobs:
         shell: bash
         run: bash scripts/ci/sandbox-suite.sh
 
+  # The red-team suite (P1-34): a compromised agent against the real sandbox, gateway, git proxy,
+  # model proxy and gates. Docker images are built here, so it runs once, in its own job.
+  redteam:
+    name: Red-team suite (Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/factory-net/go.mod
+          cache-dependency-path: go/factory-net/go.sum
+
+      - name: Build factory-net
+        shell: bash
+        run: cd go/factory-net && go build -o bin/factory-net ./cmd/factory-net
+
+      - name: Run the red-team suite
+        shell: bash
+        env:
+          REDTEAM_SUITE: "1"
+        run: bun run test packages/redteam
+
   # Hook: runs once spikes/gateway/run.sh exists (P0-08). Needs Docker. Runs on every pull request
   # and every push to main (docs/ci.md).
   gateway-stack:
@@ -403,6 +434,7 @@ jobs:
       - cel-wasm
       - sandbox-suite
       - gateway-stack
+      - redteam
       - dco
     runs-on: ubuntu-latest
     timeout-minutes: 5

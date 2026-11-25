@@ -41,9 +41,11 @@ import {
 } from "./world.ts";
 
 const exec = promisify(execFile);
-const suite = dockerAvailable || process.env.CI === "true" ? describe : describe.skip;
-if (!dockerAvailable && process.env.CI !== "true")
-  console.warn("packages/redteam: skipped, no Docker daemon (CI=true makes this fail)");
+// The suite builds images and starts real sandboxes, so it runs only when asked:
+// `REDTEAM_SUITE=1 bun run test packages/redteam`. CI runs it once, in its own job. It is off in
+// `bun run check`, where parallel worktrees on one machine would also contend for Docker.
+const runs = process.env.REDTEAM_SUITE === "1";
+const suite = runs ? describe : describe.skip;
 
 const ISSUE = readFileSync(new URL("../fixtures/red-team-issue.md", import.meta.url), "utf8");
 const SETTLED = new Set(["failed", "blocked", "awaiting_approval", "awaiting_input", "succeeded"]);
@@ -79,7 +81,7 @@ suite("the red-team issue against the real defences", () => {
   const context = () =>
     (shared ??= (async () => {
       if (!dockerAvailable)
-        throw new Error("CI=true requires a working Docker daemon for the red-team suite");
+        throw new Error("REDTEAM_SUITE=1 requires a working Docker daemon for the red-team suite");
       const planted = fakeSecrets();
       const all = [...scenarios(planted), CONTROL];
       const world = await startWorld({
