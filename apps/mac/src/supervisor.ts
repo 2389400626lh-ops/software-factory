@@ -1,7 +1,13 @@
 /**
  * Runs `factory up` as a child process and keeps it running: start on a free 127.0.0.1 port,
- * learn the URL from its first line, restart it with backoff when it exits, stop it on quit,
+ * learn the URL from its ready line, restart it with backoff when it exits, stop it on quit,
  * and pass every output line to a log.
+ *
+ * The engine is started with `--ready-json` (one JSON line on stdout once it listens) and
+ * `--parent-pid <this process>` (it exits by itself if the app dies without stopping it). A
+ * `factory` older than those flags rejects them ("unknown option"); the supervisor then starts
+ * it again at once without them, reads its `factory up: serving <url>` line instead, and keeps
+ * doing so for later restarts.
  *
  * The engine is a sidecar, not in-process (ADR-0010): a crash or a leak in the engine can't
  * take the window and the menu bar with it, the app can restart it, and the app ships the same
@@ -24,6 +30,9 @@ export type Spawn = (
   options: { env?: Record<string, string | undefined> | undefined; cwd?: string | undefined },
 ) => ChildLike;
 
+/** "ready-json": `--ready-json --parent-pid`; "legacy": an older `factory` without them. */
+export type EngineProtocol = "ready-json" | "legacy";
+
 export type EngineState = "idle" | "starting" | "running" | "restarting" | "stopping" | "stopped";
 
 export interface EngineStatus {
@@ -31,6 +40,10 @@ export interface EngineStatus {
   /** The engine's origin while running. */
   url?: string;
   pid?: number;
+  /** The engine's version, from its ready line (an older engine doesn't say). */
+  version?: string;
+  /** How the running engine was started: with the new flags, or the old way. */
+  protocol?: EngineProtocol;
   /** Restarts since `start()`. */
   restarts: number;
   lastExit?: { code: number | null; signal: string | null; at: number };
@@ -49,6 +62,10 @@ export interface SupervisorOptions {
   /** Gets every output line, prefixed with where it came from. */
   log?: (line: string) => void;
   onStatus?: (status: EngineStatus) => void;
+  /** The pid the engine watches with `--parent-pid` (default: this process). */
+  parentPid?: number;
+  /** Start in the old way, without the new flags (default: try them first). */
+  legacy?: boolean;
   /** Backoff between restarts (default 1 s, doubling to 30 s). */
   minBackoffMs?: number;
   maxBackoffMs?: number;
@@ -64,6 +81,44 @@ export interface SupervisorOptions {
 
 const SERVING = /^factory up: serving (http:\/\/127\.0\.0\.1:(\d+))\s*$/;
 const PORT_TAKEN = /already in use/;
+/** How an older `factory` refuses the new flags. */
+const NEW_FLAG_UNKNOWN = /unknown option: --(ready-json|parent-pid)\b/;
+
+export interface Ready {
+  url: string;
+  port: number;
+  version?: string;
+}
+
+/**
+ * The engine's ready line: `{"event":"ready","url":…,"port":…,"version":…}` (`--ready-json`),
+ * or `factory up: serving <url>` from an older engine. Anything else, including a JSON line for
+ * another event or a URL that isn't 127.0.0.1, is not ready.
+ */
+export function parseReady(line: string): Ready | undefined {
+  const trimmed = line.trim();
+  if (trimmed.startsWith("{")) {
+    let value: unknown;
+    try {
+      value = JSON.parse(trimmed);
+    } catch {
+      return undefined;
+    }
+    if (typeof value !== "object" || value === null) return undefined;
+    const v = value as Record<string, unknown>;
+    if (v.event !== "ready" || typeof v.url !== "string" || typeof v.port !== "number")
+      return undefined;
+    const m = /^http:\/\/127\.0\.0\.1:(\d+)$/.exec(v.url);
+    if (!m || Number(m[1]) !== v.port) return undefined;
+    return {
+      url: v.url,
+      port: v.port,
+      ...(typeof v.version === "string" ? { version: v.version } : {}),
+    };
+  }
+  const m = SERVING.exec(line);
+  return m ? { url: m[1] as string, port: Number(m[2]) } : undefined;
+}
 
 function lines(onLine: (line: string) => void) {
   let rest = "";
@@ -108,13 +163,17 @@ export function superviseEngine(options: SupervisorOptions) {
   let cancelTimer: (() => void) | undefined;
   let portTaken = false;
   let exited: Promise<void> = Promise.resolve();
+  let protocol: EngineProtocol = options.legacy ? "legacy" : "ready-json";
+  const parentPid = options.parentPid ?? process.pid;
 
   const emit = (
     state: EngineState,
-    extra: { url?: string; pid?: number | undefined; retryInMs?: number } = {},
+    extra: { url?: string; pid?: number | undefined; retryInMs?: number; version?: string } = {},
   ) => {
     status = { state, restarts };
     if (extra.url !== undefined) status.url = extra.url;
+    if (extra.version !== undefined) status.version = extra.version;
+    if (state === "running") status.protocol = protocol;
     if (extra.pid !== undefined) status.pid = extra.pid;
     if (extra.retryInMs !== undefined) status.retryInMs = extra.retryInMs;
     if (lastExit) status.lastExit = lastExit;
@@ -125,11 +184,14 @@ export function superviseEngine(options: SupervisorOptions) {
     cancelTimer?.();
     cancelTimer = undefined;
     portTaken = false;
+    let flagRefused = false;
+    const startedWith = protocol;
     const args = [
       ...options.command.slice(1),
       "up",
       "--port",
       String(port),
+      ...(startedWith === "ready-json" ? ["--ready-json", "--parent-pid", String(parentPid)] : []),
       ...(options.args ?? []),
     ];
     log(`[supervisor] starting: ${options.command[0]} ${args.join(" ")}`);
@@ -152,22 +214,27 @@ export function superviseEngine(options: SupervisorOptions) {
     });
     const cancelStartTimeout = setTimer(() => {
       if (ready || child !== current) return;
-      log(`[supervisor] no "serving" line after ${startTimeoutMs} ms; stopping it`);
+      log(`[supervisor] no ready line after ${startTimeoutMs} ms; stopping it`);
       current.kill("SIGKILL");
     }, startTimeoutMs);
     const out = lines((line) => {
       log(`[engine] ${line}`);
-      const m = SERVING.exec(line);
-      if (m && !ready) {
-        ready = true;
-        cancelStartTimeout();
-        port = Number(m[2]);
-        emit("running", { url: m[1] as string, pid: current.pid });
-      }
+      if (ready) return;
+      const r = parseReady(line);
+      if (!r) return;
+      ready = true;
+      cancelStartTimeout();
+      port = r.port;
+      emit("running", {
+        url: r.url,
+        pid: current.pid,
+        ...(r.version !== undefined ? { version: r.version } : {}),
+      });
     });
     const err = lines((line) => {
       log(`[engine:err] ${line}`);
       if (PORT_TAKEN.test(line)) portTaken = true;
+      if (!ready && startedWith === "ready-json" && NEW_FLAG_UNKNOWN.test(line)) flagRefused = true;
     });
     current.onStdout((t) => out.push(t));
     current.onStderr((t) => err.push(t));
@@ -182,6 +249,13 @@ export function superviseEngine(options: SupervisorOptions) {
       log(`[supervisor] engine exited (code ${code}, signal ${signal})`);
       if (status.state === "stopping") {
         emit("stopped");
+        return;
+      }
+      // An older `factory`: start it again now, the old way, and remember.
+      if (flagRefused) {
+        protocol = "legacy";
+        log("[supervisor] this factory has no --ready-json/--parent-pid; starting it without them");
+        launch();
         return;
       }
       // Its port went to someone else: take any free one.

@@ -13,8 +13,8 @@ import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseArgs } from "../src/args.ts";
-import { run } from "../src/main.ts";
-import { defaultStateDir, startUp, type UpRuntime } from "../src/up.ts";
+import { run, VERSION } from "../src/main.ts";
+import { defaultStateDir, parentAlive, startUp, type UpRuntime, up } from "../src/up.ts";
 import { DEFAULT_PORT, parseUpArgs } from "../src/up-args.ts";
 
 // The test picks the SQLite driver for its runtime (ADR-0007); each import is lazy.
@@ -85,6 +85,30 @@ describe("factory up: arguments", () => {
     expect(parseUpArgs(["--help"])).toBe("help");
     for (const bad of [["--port"], ["--port", "70000"], ["--port", "-1"], ["--nope"], ["x"]])
       expect(parseUpArgs(bad)).toMatchObject({ ok: false });
+  });
+
+  it("parses --ready-json and --parent-pid", () => {
+    expect(parseUpArgs(["--ready-json", "--parent-pid", "4242"])).toEqual({
+      ok: true,
+      args: {
+        port: DEFAULT_PORT,
+        stateDir: undefined,
+        webDir: undefined,
+        demo: false,
+        readyJson: true,
+        parentPid: 4242,
+      },
+    });
+    expect(parseUpArgs(["--parent-pid=7"])).toMatchObject({ ok: true, args: { parentPid: 7 } });
+    for (const bad of [
+      ["--ready-json=yes"],
+      ["--parent-pid"],
+      ["--parent-pid", "0"],
+      ["--parent-pid", "-3"],
+      ["--parent-pid", "abc"],
+      ["--parent-pid", "99999999999"],
+    ])
+      expect(parseUpArgs(bad), bad.join(" ")).toMatchObject({ ok: false });
   });
 
   it("is wired into the CLI", () => {
@@ -196,7 +220,129 @@ describe("factory up: in process", () => {
   });
 });
 
+describe("factory up: --ready-json and --parent-pid, in process", () => {
+  it("prints the ready line first, as one JSON line, then the human lines", async () => {
+    const out: string[] = [];
+    let stop: (s: string) => void = () => {};
+    const done = up(
+      { port: 0, stateDir: undefined, webDir: undefined, demo: true, readyJson: true },
+      runtime({ out: (t) => out.push(t), stop: new Promise((r) => (stop = r)) }),
+    );
+    const deadline = Date.now() + 10_000;
+    while (out.length < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+    stop("SIGTERM");
+    expect(await done).toBe(0);
+    const first = out[0] ?? "";
+    expect(first.endsWith("\n")).toBe(true);
+    expect(first.slice(0, -1)).not.toContain("\n");
+    const ready = JSON.parse(first) as Record<string, unknown>;
+    expect(Object.keys(ready).sort()).toEqual(["event", "port", "url", "version"]);
+    expect(ready).toMatchObject({ event: "ready", version: VERSION });
+    expect(ready.url).toBe(`http://127.0.0.1:${ready.port}`);
+    expect(out[1]).toContain(`factory up: serving ${ready.url}`);
+  });
+
+  it("without --ready-json there is no JSON line", async () => {
+    const out: string[] = [];
+    const r = await up(
+      { port: 0, stateDir: undefined, webDir: undefined, demo: true },
+      runtime({ out: (t) => out.push(t), stop: Promise.resolve("SIGTERM") }),
+    );
+    expect(r).toBe(0);
+    expect(out.join("")).not.toContain('"event"');
+  });
+
+  it("shuts down when the parent is gone, and refuses a parent that is already gone", async () => {
+    let alive = true;
+    const out: string[] = [];
+    const code = up(
+      { port: 0, stateDir: undefined, webDir: undefined, demo: true, parentPid: 4242 },
+      runtime({
+        out: (t) => out.push(t),
+        isAlive: (pid) => pid === 4242 && alive,
+        parentPollMs: 5,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    expect(out.join("")).toContain("serving");
+    expect(out.join("")).not.toContain("shutting down");
+    alive = false;
+    expect(await code).toBe(0);
+    expect(out.join("")).toContain("factory up: parent process 4242 exited, shutting down");
+    expect(out.join("")).toContain("factory up: stopped");
+
+    const err: string[] = [];
+    const refused = await up(
+      { port: 0, stateDir: undefined, webDir: undefined, demo: true, parentPid: 4242 },
+      runtime({ err: (t) => err.push(t), isAlive: () => false }),
+    );
+    expect(refused).toBe(1);
+    expect(err.join("")).toContain("parent process 4242 is not running");
+  });
+
+  it("parentAlive: this process is alive, a re-parented child's old parent is not", () => {
+    expect(parentAlive(process.pid, undefined)).toBe(true);
+    // Started under a parent that is no longer process.ppid: re-parented, so gone.
+    expect(parentAlive(process.ppid + 1, process.ppid + 1)).toBe(false);
+    // An id no process has (beyond pid_max on macOS and Linux).
+    expect(parentAlive(2 ** 31 - 2, undefined)).toBe(false);
+  });
+});
+
 describe("factory up --demo, end to end", () => {
+  it("--parent-pid: the server exits when the process that started it is killed", async () => {
+    // A parent that starts `factory up --parent-pid <its own pid>` with stdout inherited, so
+    // the test reads the engine's ready line, then the parent is SIGKILLed (no cleanup runs).
+    const parentScript = `
+      const { spawn } = require("node:child_process");
+      const c = spawn(process.execPath, [${JSON.stringify(bin)}, "up", "--demo", "--port", "0",
+        "--ready-json", "--parent-pid", String(process.pid)], { stdio: ["ignore", "inherit", "inherit"] });
+      process.stderr.write("child " + c.pid + "\\n");
+      setInterval(() => {}, 1000);`;
+    const parent = spawn(process.execPath, ["-e", parentScript], {
+      cwd: dir,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    parent.stdout.on("data", (d) => {
+      out += d;
+    });
+    parent.stderr.on("data", (d) => {
+      err += d;
+    });
+    // stdout closes only when the engine, which shares it, has exited too.
+    const closed = new Promise<void>((r) => parent.stdout.on("close", () => r()));
+    let enginePid: number | undefined;
+    try {
+      const deadline = Date.now() + 15_000;
+      while (!out.includes('"event":"ready"') && Date.now() < deadline)
+        await new Promise((r) => setTimeout(r, 50));
+      const first = out.split("\n")[0] ?? "";
+      expect(JSON.parse(first), `stdout: ${out}\nstderr: ${err}`).toMatchObject({
+        event: "ready",
+        version: VERSION,
+      });
+      enginePid = Number(/child (\d+)/.exec(err)?.[1]);
+      expect(enginePid).toBeGreaterThan(0);
+      parent.kill("SIGKILL");
+      await Promise.race([
+        closed,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error(`engine still running\n${out}`)), 10_000),
+        ),
+      ]);
+      expect(out).toContain(`parent process ${parent.pid} exited, shutting down`);
+      expect(out).toContain("factory up: stopped");
+    } finally {
+      parent.kill("SIGKILL");
+      if (enginePid)
+        try {
+          process.kill(enginePid, "SIGKILL");
+        } catch {}
+    }
+  }, 30_000);
+
   it("starts on port 0, serves runs and an SSE stream, and stops on SIGTERM", async () => {
     // The same runtime as the test runner: Node under Vitest, Bun under bun test.
     const child = spawn(process.execPath, [bin, "up", "--demo", "--port", "0"], {

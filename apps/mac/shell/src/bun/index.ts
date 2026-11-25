@@ -3,7 +3,8 @@
  * apps/mac/src and is tested there; this file wires it to the window, the menu bar, notifications
  * and deep links.
  *
- * - Starts `factory up` on a free 127.0.0.1 port and supervises it (../../../src/supervisor.ts).
+ * - Starts `factory up --ready-json --parent-pid <this pid>` on a free 127.0.0.1 port and
+ *   supervises it (../../../src/supervisor.ts; an older `factory` is started without the flags).
  * - Shows the web UI that engine serves in one window.
  * - Keeps a "Needs you" count in the menu bar from GET inbox + the event stream.
  * - Posts a notification for each new item; clicking it opens that run.
@@ -27,11 +28,14 @@ import {
   type Notice,
   noticeFor,
   notificationFor,
+  notificationRouter,
   parseDeepLink,
+  reconcileLoginItem,
   superviseEngine,
   URL_SCHEME,
   watchInbox,
 } from "../../../src/index.ts";
+import { loginItem } from "./login-item.ts";
 import { clearDeliveredNotifications, installNotificationClick } from "./notification-click.ts";
 
 // Identity from the build (electrobun.config.ts): a dev build is co.agentrail.factory.dev with
@@ -58,7 +62,11 @@ log.write(`[app] ${APP_NAME} starting (pid ${process.pid})`);
 // ---- settings ---------------------------------------------------------------------------
 
 const settingsPath = join(support, "settings.json");
-type Settings = { demo?: boolean };
+/**
+ * `demo`: serve demo data. `launchAtLogin`: register the app as a login item (SMAppService);
+ * untested until the app is signed, so it has no menu item yet (login-item.ts).
+ */
+type Settings = { demo?: boolean; launchAtLogin?: boolean };
 function readSettings(): Settings {
   try {
     return JSON.parse(readFileSync(settingsPath, "utf8")) as Settings;
@@ -68,6 +76,16 @@ function readSettings(): Settings {
 }
 const settings = readSettings();
 let demo = process.env.AGENTRAIL_DEMO === "1" || settings.demo === true;
+
+// Launch at login: only touched when the setting exists, so an unsigned build (every build
+// until the Developer ID) never registers or removes a login item by accident.
+if (settings.launchAtLogin !== undefined && !DEV) {
+  const api = loginItem();
+  const outcome = api
+    ? reconcileLoginItem(settings.launchAtLogin === true, api)
+    : { action: "failed", error: "SMAppService is not available" };
+  log.write(`[app] launch at login (${settings.launchAtLogin}): ${JSON.stringify(outcome)}`);
+}
 
 // ---- the engine -------------------------------------------------------------------------
 
@@ -107,7 +125,11 @@ function locateEngine(): { command: string[]; webDir?: string; source: string } 
 const engine = locateEngine();
 log.write(`[app] engine: ${engine.command.join(" ")} (${engine.source})`);
 
-/** A `factory up` left behind by a crashed app holds the store's lock: stop it first. */
+/**
+ * A `factory up` left behind by a crashed app holds the store's lock: stop it first. A current
+ * engine exits by itself within a second of the app dying (`--parent-pid`, passed by the
+ * supervisor); this covers an older `factory` that the supervisor starts without that flag.
+ */
 const pidFile = join(support, "engine.pid");
 function stopLeftover() {
   try {
@@ -204,6 +226,8 @@ function writeStatus(title: string) {
           lastNotification: lastNotification ?? null,
           lastOpened: lastOpened ?? null,
           notificationClicks: clickable,
+          notificationTarget: notifications.target ?? null,
+          notificationClicked: notifications.clicks,
         },
         null,
         2,
@@ -296,22 +320,41 @@ async function switchEngine() {
 // ---- notifications ----------------------------------------------------------------------
 
 // One notification at a time: a click can't say which notification it was (notification-click.ts),
-// so it opens what the latest one is about.
-let clickTarget: string | undefined;
+// so it opens what the latest one is about (../../../src/notifications.ts). The target is saved,
+// so a click on a notification left in Notification Center by an earlier run, which relaunches
+// the app, still opens its run.
+const notificationPath = join(support, "notification.json");
+const notifications = notificationRouter({
+  show: (n) =>
+    Utils.showNotification({
+      title: n.title,
+      body: n.body,
+      ...(n.subtitle ? { subtitle: n.subtitle } : {}),
+    }),
+  clearDelivered: clearDeliveredNotifications,
+  open: (path) => openPath(path),
+  save: (target) => {
+    try {
+      writeFileSync(notificationPath, JSON.stringify(target));
+    } catch {}
+  },
+  saved: (() => {
+    try {
+      return JSON.parse(readFileSync(notificationPath, "utf8")) as unknown;
+    } catch {
+      return undefined;
+    }
+  })(),
+});
 const clickable = installNotificationClick(() => {
-  log.write(`[app] notification clicked → ${clickTarget ?? "/"}`);
-  openPath(clickTarget ?? "/");
+  const path = notifications.clicked();
+  log.write(`[app] notification clicked → ${path}`);
+  writeStatus(menuTitle(status, count));
 });
 log.write(`[app] notification clicks ${clickable ? "handled" : "not handled"}`);
 
 function post(n: Notice) {
-  clearDeliveredNotifications();
-  clickTarget = n.path;
-  Utils.showNotification({
-    title: n.title,
-    body: n.body,
-    ...(n.subtitle ? { subtitle: n.subtitle } : {}),
-  });
+  notifications.post(n);
   lastNotification = {
     title: n.title,
     subtitle: n.subtitle,
