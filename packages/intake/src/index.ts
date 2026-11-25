@@ -38,6 +38,11 @@ export interface PollOptions extends Connection {
   cursorPath: string;
   verify: VerifyPullRequest;
   source: Pick<CoreSource, "append" | "hasRun">;
+  /**
+   * Records a merge or close and ends the run (`@agentrail/verify`'s `resolveRun`). Without it,
+   * the poller appends `change.resolved` alone and the run keeps its status.
+   */
+  resolveRun?: (runId: string, payload: Record<string, unknown>) => Promise<void>;
   concurrency?: number;
   now?: () => number;
   onError: (message: string) => void;
@@ -202,7 +207,9 @@ export function createPoller(options: PollOptions) {
       for (const fact of Object.values(pending)) {
         if (signal.aborted) break;
         try {
-          await options.source.append([fact]);
+          const payload = fact.payload as Record<string, unknown> & { runId: string };
+          if (options.resolveRun) await options.resolveRun(payload.runId, payload);
+          else await options.source.append([fact]);
           delete pending[fact.key];
           delivered = true;
         } catch {

@@ -51,7 +51,7 @@ export type VerifierSettings = {
   isolation?: "docker" | "local";
   /** Authorization for the host-side Git fetch of base and head. Never enters the sandbox. */
   gitAuth?: GitAuth;
-  /** Docker container names start with this (default "factory-verifier"). */
+  /** Docker container names start with this (default "agentrail-verifier"). */
   containerPrefix?: string;
   /** A verified gitleaks executable, needed by secret_scan with local isolation. */
   gitleaksPath?: string;
@@ -121,11 +121,13 @@ export function buildVerifier(input: {
     },
     ...(settings.gitAuth ? { gitAuth: settings.gitAuth } : {}),
     ...(settings.gitleaksPath ? { gitleaksPath: settings.gitleaksPath } : {}),
+    // One name for every container the verifier starts (sandboxes and the gitleaks helper).
+    namePrefix: settings.containerPrefix ?? "agentrail-verifier",
     ...(isolation === "docker"
       ? {
           sandboxProvider: createDockerProvider({
             image: DEFAULT_VERIFIER_IMAGE,
-            containerNamePrefix: settings.containerPrefix ?? "factory-verifier",
+            containerNamePrefix: settings.containerPrefix ?? "agentrail-verifier",
           }),
         }
       : {}),

@@ -27,5 +27,12 @@ export {
   type VerifyLog,
 } from "./log.ts";
 export { createPullRequestVerifier, type PullRequestVerifierDeps } from "./pipeline.ts";
+export {
+  type PullRequestResolution,
+  type ResolveOutcome,
+  type RunResolution,
+  resolvePullRequest,
+  resolveRun,
+} from "./resolution.ts";
 export { type ResolveResult, resolveVerifyPlan, type VerifyPlan } from "./resolve.ts";
 export { FINAL, type RunState, runStateOf } from "./state.ts";

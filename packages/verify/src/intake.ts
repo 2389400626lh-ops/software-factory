@@ -5,6 +5,10 @@
  * - `filter: { labels: [...], authors: [...] }`. A PR matches on **any** listed label (case does
  *   not matter, as on GitHub) **or** any author glob (`*` and `?`; logins compared without case).
  *   A source with neither list matches every PR.
+ * - `filter.repos` (optional, "owner/name", case-insensitive) limits a source to those
+ *   repositories. It is a precondition, not another way to match: a PR from a listed repository
+ *   still needs a label or an author to match. `factory up --verify` also reads it to know which
+ *   repositories to poll.
  * - Admission is per source, over the `intake.admission` defaults. `ignore_bots` defaults to true,
  *   so a source for agent PRs says `ignore_bots: false`.
  * - `requester_roles` is not checked for pull requests: verifying reads the PR and writes only a
@@ -35,7 +39,7 @@ export type IntakeMatch =
       detail: string;
     };
 
-const FILTER_KEYS = new Set(["labels", "authors"]);
+const FILTER_KEYS = new Set(["labels", "authors", "repos"]);
 
 /** `*` matches any run of characters, `?` one; everything else is literal. */
 export function loginGlob(pattern: string): RegExp {
@@ -49,7 +53,9 @@ function strings(value: unknown): string[] | undefined {
   return Array.isArray(value) && value.every((v) => typeof v === "string") ? value : undefined;
 }
 
-type Filter = { ok: true; labels: string[]; authors: string[] } | { ok: false; why: string };
+type Filter =
+  | { ok: true; labels: string[]; authors: string[]; repos: string[] }
+  | { ok: false; why: string };
 
 function readFilter(source: FactoryIntakeSource): Filter {
   if (source.when !== undefined)
@@ -60,12 +66,22 @@ function readFilter(source: FactoryIntakeSource): Filter {
     return { ok: false, why: `its filter has unknown fields (${unknown.join(", ")})` };
   const labels = filter.labels === undefined ? [] : strings(filter.labels);
   const authors = filter.authors === undefined ? [] : strings(filter.authors);
-  if (!labels || !authors)
-    return { ok: false, why: "filter.labels and filter.authors must be lists of strings" };
-  return { ok: true, labels, authors };
+  const repos = filter.repos === undefined ? [] : strings(filter.repos);
+  if (!labels || !authors || !repos)
+    return {
+      ok: false,
+      why: "filter.labels, filter.authors and filter.repos must be lists of strings",
+    };
+  return { ok: true, labels, authors, repos };
 }
 
-function matchFilter(filter: { labels: string[]; authors: string[] }, change: Change) {
+function matchFilter(
+  filter: { labels: string[]; authors: string[]; repos: string[] },
+  change: Change,
+) {
+  const slug = change.repo.slug.toLowerCase();
+  if (filter.repos.length > 0 && !filter.repos.some((r) => r.toLowerCase() === slug))
+    return undefined;
   if (filter.labels.length === 0 && filter.authors.length === 0) return "a source with no filter";
   const have = new Set(change.labels.map((l) => l.toLowerCase()));
   const label = filter.labels.find((l) => have.has(l.toLowerCase()));

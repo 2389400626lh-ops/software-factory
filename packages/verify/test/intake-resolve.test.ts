@@ -106,6 +106,25 @@ describe("matchPullRequest", () => {
     });
   });
 
+  it("limits a source to filter.repos, which is a precondition, not a match", () => {
+    const f = factory([
+      source({ filter: { repos: ["Acme/Widgets"], labels: ["factory:verify"] } }),
+    ]);
+    expect(matchPullRequest(f, change({ labels: ["factory:verify"] })).matched).toBe(true);
+    // Listed repository, no label: no match.
+    expect(matchPullRequest(f, change()).matched).toBe(false);
+    // Label, unlisted repository: no match.
+    const elsewhere = change({
+      labels: ["factory:verify"],
+      repo: { slug: "acme/other", url: "/tmp/none" },
+    });
+    expect(matchPullRequest(f, elsewhere).matched).toBe(false);
+    // repos must be a list of strings.
+    const bad = factory([source({ filter: { repos: "acme/widgets", labels: ["x"] } })]);
+    const result = matchPullRequest(bad, change({ labels: ["x"] }));
+    expect(!result.matched && result.detail).toContain("filter.repos");
+  });
+
   it("matches every PR when a source has no filter", () => {
     expect(matchPullRequest(factory([source()]), change()).matched).toBe(true);
   });

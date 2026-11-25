@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { appTokenProvider, staticToken } from "@agentrail/github";
+import { appTokenProvider, createGitHubClient, staticToken } from "@agentrail/github";
 import {
   type CredentialStore,
   fileCredentialStore,
@@ -9,8 +9,18 @@ import {
 } from "@agentrail/github-app";
 import { type Connection, createPoller, repository } from "@agentrail/intake";
 import type { CoreSource } from "@agentrail/server";
-import type { VerifyPullRequest } from "@agentrail/verify";
+import {
+  baseConfigLoader,
+  createPullRequestVerifier,
+  directoryEvidenceSink,
+  type RunResolution,
+  resolveRun,
+  sourceVerifyLog,
+  type VerifyPullRequest,
+} from "@agentrail/verify";
 import { parse } from "yaml";
+import { gitAuthFor, judgeFrom } from "./gate.ts";
+import { loadFactoryConfig } from "./gate-config.ts";
 import { selectApp, unwrap } from "./github-app.ts";
 import type { UpArgs } from "./up-args.ts";
 
@@ -65,6 +75,38 @@ function configuredRepos(root: string) {
     throw Error("Set filter.repos on a github.pull_request source or pass --repo owner/name");
   return repos;
 }
+/**
+ * The real verify pipeline (P1-12) for `factory up --verify`: the same construction as
+ * `factory gate run`, with events in the server's store and evidence in the state directory.
+ * `.factory/` is read at each PR's base commit, fetched with the connection's credentials.
+ */
+function pipelineVerifier(
+  connection: Connection,
+  source: CoreSource,
+  stateDir: string,
+  warn: (message: string) => void,
+): VerifyPullRequest {
+  const github = createGitHubClient({
+    baseUrl: connection.baseUrl,
+    tokenProvider: connection.tokenProvider,
+  });
+  const serverUrl =
+    connection.host === "github.com" ? "https://github.com" : `https://${connection.host}`;
+  const gitAuth = gitAuthFor(connection.tokenProvider, serverUrl);
+  const judge = judgeFrom(process.env);
+  if (typeof judge === "string") warn(`${judge}; verifying without the judge`);
+  return createPullRequestVerifier({
+    github,
+    host: connection.host,
+    loadConfig: baseConfigLoader((dir) => loadFactoryConfig(dir), { gitAuth }),
+    log: sourceVerifyLog(source),
+    verifier: { isolation: "docker", gitAuth },
+    evidence: directoryEvidenceSink(join(stateDir, "evidence")),
+    ...(judge && typeof judge !== "string" ? { judge } : {}),
+    onWarning: warn,
+  });
+}
+
 export async function prepareVerify(
   args: UpArgs,
   configRoot: string,
@@ -75,17 +117,19 @@ export async function prepareVerify(
 ) {
   const repos = args.repos?.length ? args.repos : configuredRepos(configRoot);
   const connection = rt.connection ?? (await upConnection(args.app, rt.credentials));
-  // P1-12 integration point: construct createPullRequestVerifier with the connection and source here.
   const verify =
-    rt.makeVerifier?.(connection, source) ??
-    (async () => ({ ok: false as const, error: "verify pipeline not wired" }));
-  if (!rt.makeVerifier) warn("verify pipeline not wired");
+    rt.makeVerifier?.(connection, source) ?? pipelineVerifier(connection, source, stateDir, warn);
   const poller = createPoller({
     ...connection,
     repos,
     cursorPath: join(stateDir, `intake-${encodeURIComponent(connection.host)}.json`),
     verify,
     source,
+    // A merge or close ends the run (merged → succeeded, closed → rejected), recorded once.
+    resolveRun: async (runId, payload) => {
+      const result = await resolveRun(sourceVerifyLog(source), runId, payload as RunResolution);
+      if (!result.ok) throw new Error(result.error);
+    },
     onError: warn,
   });
   let timer: ReturnType<typeof setTimeout> | undefined;

@@ -50,7 +50,7 @@ export interface GateRuntime extends StoreRuntime {
   env: Readonly<Record<string, string | undefined>>;
   /** Stored GitHub Apps, for when GITHUB_TOKEN is unset. */
   credentials?: () => CredentialStore | Promise<CredentialStore>;
-  /** Docker container names start with this (default "factory-verifier"). */
+  /** Docker container names start with this (default "agentrail-verifier"). */
   containerPrefix?: string;
   signal?: AbortSignal;
   /** How often external-check gates poll GitHub (default 5 s). */
@@ -135,7 +135,7 @@ async function authFor(
 }
 
 /** Git credentials for the host-side fetches, sent only to the forge's own origin. */
-function gitAuthFor(tokens: TokenProvider, serverUrl: string): GitAuth {
+export function gitAuthFor(tokens: TokenProvider, serverUrl: string): GitAuth {
   const origin = new URL(serverUrl).origin;
   return async (url, signal) => {
     if (url.origin !== origin) return undefined;
@@ -147,7 +147,7 @@ function gitAuthFor(tokens: TokenProvider, serverUrl: string): GitAuth {
 }
 
 /** The judge, only when model-proxy access and a model catalog are both configured. */
-function judgeFrom(env: GateRuntime["env"]): JudgeAccess | string | undefined {
+export function judgeFrom(env: GateRuntime["env"]): JudgeAccess | string | undefined {
   const url = env.FACTORY_JUDGE_PROXY_URL;
   const token = env.FACTORY_JUDGE_PROXY_TOKEN;
   const catalog = env.FACTORY_JUDGE_CATALOG;
