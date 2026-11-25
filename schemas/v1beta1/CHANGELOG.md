@@ -12,6 +12,8 @@ Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before t
 - **`AgentStageBody.agent`** (optional `Name`): the agent a stage runs. Omitted: the agent named
   after the stage id. The stage's own `harness`, `model`, `permissions` and `limits` override the
   agent's. Additive.
+- **`StagePatch.agent`** (Wave 7, P1-28): an overlay can point an inherited agent stage at another
+  agent without restating the stage. Additive.
 - **`EvidenceCard.readiness`** (optional `{ state, headline }`): the one line a reviewer reads
   first, derived from the gates, approvals and artifact versions (architecture plan §8, from the
   LightSprint comparison). `state` is `ready`, `not_ready` or `pending`. Additive.

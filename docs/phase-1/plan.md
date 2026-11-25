@@ -1,6 +1,6 @@
 # Phase 1: solo factory, release 0.1
 
-**Status:** Milestone 1a merged (2026-11-25); its live check waits for the owner. Milestone 1b: Wave 5 (contracts) merged; Wave 6 (ten building blocks) integrated on `phase-1/wave-6`. Next is Wave 7, wiring them into `factory up`.
+**Status:** Milestone 1a merged (2026-11-25); its live check waits for the owner. Milestone 1b: Waves 5 (contracts) and 6 (building blocks) merged; Wave 7 (assembly: `factory up --agents`, the Docker egress gateway, questions, init for agents) integrated on `phase-1/wave-7`. Next is the first live agent run, which needs the owner.
 
 The goal, scope and exit criteria are in [architecture-plan §9](../architecture-plan.md#phase-1-solo-factory-release-01-8-weeks). This file is the task board. The lead (Opus 5.5) owns it: writes the shared contracts, briefs every task, reviews and merges each branch through a pull request, and runs the end-to-end checks.
 
@@ -120,7 +120,9 @@ Agents do the work. A labelled issue (or the New work item form) becomes a run o
 
 #### Wave 7: assembly
 
-- **Lead:** wire the engine, executors, git proxy, effectors, approvals, intake and server into `factory up`; the `GatePassRunner` over the 1a pipeline; the `BlobStore`.
+- **P1-32 (Opus 5.5, delegated from the lead):** wire the engine, executors, git proxy, effectors, approvals, intake and server into `factory up --agents`; the `GatePassRunner` over the 1a pipeline; the `BlobStore`.
+- **P1-30 (GPT-6.2 Astra):** the Docker egress gateway and the run-token swap (ADR-0011).
+- **P1-31 (Gemini 4 Neon):** agent questions through `.factory-out/question.json`.
 - **P1-28 (Sonnet 5.5):** `factory init` writes the default workflow and agents and creates the GitHub App; `factory validate` checks agents; `simulate` and `replay` commands.
 - **P1-29 (GPT-6.2 Sol):** Codex and the SSH sandbox through the whole loop on recorded data.
 - **First-loop checkpoint (needs the owner):** the live checks (ADR-0001 L1–L6, ADR-0002 C1–C4), then one real Claude Code run on a labelled issue in this repo, ending in a pull request.
@@ -320,3 +322,72 @@ All ten tasks ran in parallel from the Wave 5 commit, each in its own worktree, 
 
 *Cleanup:*
 - Retire `packages/runs` (the ported guards are listed in the workflow README).
+
+### Wave 7: assembly (merged into `phase-1/wave-7`, 2026-11-25)
+
+**Lead decisions:**
+- **Questions are an output file** (`.factory-out/question.json`), not an MCP server. The engine already ends an attempt on a question, the agent stage already collects outputs from files, and a file needs no route out of the sandbox.
+- **Docker egress and the run-token swap are one task** (P1-30, ADR-0011).
+- **P1-32 does the wiring** as a delegate, so the lead keeps context for review and integration.
+- **P1-29** (Codex and SSH through the whole loop) follows Wave 7.
+
+**Tasks:**
+- **P1-28** (Sonnet 5.5): see its row.
+  - The default agents are embedded in a generated module.
+  - `factory init` writes the agent workflow: issue intake on the label `factory`; a `dev.issue-to-pr` v2 overlay extending the built-in v1, with the detected gates; the three agents.
+  - `validate` checks agents and compiles workflows.
+  - `simulate` and `replay` (on a copy of the store).
+- **P1-30** (GPT-6.2 Astra), ADR-0011 (accepted, go):
+  - The sandbox runs with `--network none`. A read-only volume holds one Unix socket per allowed `host:port`, and the runner's Python relays loopback ports to them, so **an agent runner image needs Python 3.12+**.
+  - A 6.6 MB gateway accepts only plain GET and POST requests for each socket's destination, and swaps the placeholder key for the run token. The token is passed on stdin, never in a file, the environment or the logs.
+  - Leftovers from dead workers are reaped.
+- **P1-31** (Gemini 4 Neon):
+  - A question is validated, then wins over other outputs; a write stage pushes its work before asking. One follow-up turn fixes an invalid file.
+  - The answer is quoted in a dynamic fence as the requester's words.
+  - `ResumeBundle.pendingQuestion` carries the question to the next attempt.
+- **P1-32** (Opus 5.5): `factory up --agents` runs, in one process:
+  - the engine and scheduler, with the real approvals, budgets and effectors;
+  - the model proxy, with one `sfrun_` token per run, revoked at the end;
+  - factory-net's git proxy, supervised;
+  - the agent stage per attempt, through an injectable sandbox seam;
+  - issue and schedule intake, with rejection comments;
+  - a GitHub review bridge, keyed `github-review:<repo>#<pr>:<id>`;
+  - telemetry;
+  - in `packages/verify`, the `GatePassRunner` (local git change source, 1a verifier, gate events through the engine, waivers honoured, feedback blobs), the `BlobStore`, and the agent check-run publisher.
+  
+  The end-to-end test runs a labelled issue to a merge on recorded data, with a gate-failure variant and a mid-attempt restart.
+
+**Lead integration changes:**
+- The agent stage passes the run's model binding (`model-proxy:<runId>`) as a secret binding when egress is restricted. It refuses a restricting provider that has no resolver. Git reach defaults to `loopback`.
+- `factory up --agents` runs Docker pools through the gateway (`up-docker-gateway.ts`). Tokens are kept in memory and handed out only for the model proxy's exact address. A missing gateway image is refused with the command that builds it.
+- `Coordinator.act(…, via?: { channel })`: GitHub reviews are recorded as `github_review`. Only trusted code passes `via`; the HTTP API never does.
+- The scheduler's lease heartbeat is at least 1 s.
+- Default agents load from the embedded copy.
+- **Solo approvals:** `factory init`'s overlay lets the owner review (it excludes only the agent and its pusher, and high risk needs one approver). The built-in template keeps the team rules.
+- `StagePatch.agent`.
+- The ADR-0011 index row.
+
+**Open items** (from the reports):
+- **Merge queue:** a merge through a merge queue returns `queued`, and the run is marked `succeeded` before the real merge.
+- **Server:** `RunDetailResponse.events` leaves out `work_item.created` (its payload has no `runId`).
+- **Model proxy:** a price table, so it can enforce each run's `max_cost_usd` (today only a 50M-token cap per run).
+- **Overlay merge:** `{ add, remove }` works only on stage fields, not on approval policies.
+- **Additive schema asks still open:**
+  - `limits` and `estimate` on `run.created`;
+  - `comments` on `approval.decided`;
+  - a `resume` hash on `stage.completed` and `run.input_requested`;
+  - `"triage"` as a `run.risk_classified.rule`;
+  - per-stage cost on `LedgerEntry`;
+  - `notes` on `AgentStageOutcome`;
+  - an optional `question` on `AgentStageRequest.answer`.
+- **Cleanup:** retire `packages/runs`.
+
+**The first live run needs from the owner:**
+- [ ] Approval for live Claude Code runs on the owner's account.
+- [ ] `ANTHROPIC_API_KEY` in the environment of `factory up`. It is never written anywhere.
+- [ ] A GitHub App with contents, pull requests, issues and checks write, installed on the test repository: `factory github-app create --org agentrail-co --preset 1b`.
+- [ ] Docker running, plus:
+  - the gateway image: `docker build -f go/factory-net/Dockerfile.gateway -t agentrail-egress-gateway:local go/factory-net`;
+  - a runner image with the repository's toolchain, git, Python 3.12+ and the `claude` CLI.
+- [ ] `.factory/` with the agent workflow (`factory init` on a test repository, or added to this repository's verify-only `.factory/`).
+- [ ] Branch protection that lets the App merge.

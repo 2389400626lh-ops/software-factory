@@ -27,7 +27,7 @@ import {
   type SessionSpec,
   type TurnResult,
 } from "@agentrail/harness";
-import type { EgressPolicy, Sandbox } from "@agentrail/sandbox";
+import type { EgressPolicy, Sandbox, SandboxSpec } from "@agentrail/sandbox";
 import type {
   AgentStageExecutor,
   AgentStageHooks,
@@ -52,13 +52,16 @@ import {
   push,
   REPO_DIR,
 } from "./git.ts";
-import { gitChangeHash, sha256Ref } from "./hash.ts";
+import { gitChangeHash, questionIdFor, sha256Ref } from "./hash.ts";
 import {
+  checkQuestion,
   checkTriage,
   MAX_OUTPUT_BYTES,
   NO_OP_FILE,
   type PlannedOutput,
   planOutputs,
+  QUESTION_FILE,
+  type QuestionOutput,
   triageJson,
 } from "./outputs.ts";
 import { permissionPolicy } from "./permissions.ts";
@@ -69,6 +72,7 @@ import {
   MAX_INPUT_CHARS,
   type PromptContext,
   type PromptInput,
+  questionFollowUpPrompt,
   resumePrompt,
 } from "./prompt.ts";
 import { archiveState, restoreState } from "./resume-state.ts";
@@ -78,6 +82,7 @@ import {
   defaultEgress,
   type EgressInput,
   egressAllowlist,
+  modelBindings,
   type SandboxEntry,
   sandboxSpec,
   sandboxTtl,
@@ -396,7 +401,16 @@ class Attempt {
       capabilities: provider.entry.provider.capabilities(),
     });
     if (!egress.ok) return this.failed(egress.error);
-    const created = await this.createSandbox(provider.entry, ttlMs, egress.value);
+    const bindings = modelBindings({
+      runId: request.runId,
+      modelProxyUrl,
+      network: egress.value,
+      isolation: provider.isolation,
+      capabilities: provider.entry.provider.capabilities(),
+      providerType: provider.type,
+    });
+    if (!bindings.ok) return this.failed(bindings.error);
+    const created = await this.createSandbox(provider.entry, ttlMs, egress.value, bindings.value);
     if (this.reason) return this.stopped();
     if (!created.ok) return this.failed(created.error);
     const sandbox = created.value;
@@ -574,12 +588,14 @@ class Attempt {
     entry: SandboxEntry,
     ttlMs: number,
     network: EgressPolicy | undefined,
+    secretBindings?: SandboxSpec["secretBindings"],
   ): Promise<Step<Sandbox>> {
     const { request } = this;
     const spec = sandboxSpec({
       runner: request.runner.spec,
       ttlMs,
       network,
+      ...(secretBindings ? { secretBindings } : {}),
       labels: {
         "io.agentrail.run": request.runId,
         "io.agentrail.stage": request.stage.id,
@@ -688,7 +704,10 @@ class Attempt {
       baseSha: request.repo.baseSha,
       ...(request.pushRef ? { pushRef: request.pushRef } : {}),
       branch: branchName(request),
-      continuePrevious: request.resume !== undefined || request.feedback !== undefined,
+      continuePrevious:
+        request.resume !== undefined ||
+        request.feedback !== undefined ||
+        request.answer !== undefined,
     });
     if (!checked.ok) return checked;
     this.checkedOut = checked.value;
@@ -880,6 +899,7 @@ class Attempt {
     const maxTurns = minDefined(request.limits.maxTurns, request.agent.meta.max_turns);
     let prompt = firstPrompt;
     let followUps = 0;
+    let questionFollowUps = 0;
     let sent = 0;
     for (;;) {
       const turn = await this.runTurn(prompt);
@@ -909,10 +929,49 @@ class Attempt {
       }
       if (result.result !== undefined)
         this.summary = this.guard.redact(result.result.trim()).slice(0, 4000);
-      if (result.question) return this.question(result.question);
+      if (result.question) {
+        const options = questionOptions(this.events, result.question.questionId);
+        return this.question({ ...result.question, ...(options ? { options } : {}) });
+      }
 
       const collected = await this.collect();
       if (!collected.ok) return this.failedWithEvidence(collected.error, true);
+      if (collected.value.question) {
+        const asked = collected.value.question;
+        return this.question({
+          questionId: questionIdFor({
+            runId: request.runId,
+            stage: request.stage,
+            question: asked.question,
+          }),
+          text: asked.question,
+          ...(asked.options ? { options: asked.options } : {}),
+        });
+      }
+      if (collected.value.questionProblems && collected.value.questionProblems.length > 0) {
+        const overBudget =
+          request.limits.maxCostUsd !== undefined &&
+          this.usage().costUsd >= request.limits.maxCostUsd;
+        if (overBudget) return this.budgetExceeded();
+        if (
+          questionFollowUps >= Math.min(1, maxFollowUps) ||
+          followUps >= maxFollowUps ||
+          (maxTurns !== undefined && sent >= maxTurns)
+        ) {
+          return this.failedWithEvidence(
+            {
+              code: "question_invalid",
+              message: `the agent wrote an invalid question in ${QUESTION_FILE}: ${collected.value.questionProblems.join("; ")}`,
+              retryable: false,
+            },
+            true,
+          );
+        }
+        questionFollowUps += 1;
+        followUps += 1;
+        prompt = questionFollowUpPrompt(collected.value.questionProblems);
+        continue;
+      }
       if (collected.value.problems.length === 0) return this.finish(collected.value);
 
       const overBudget =
@@ -949,6 +1008,46 @@ class Attempt {
   async collect(): Promise<Step<Collected>> {
     const problems: string[] = [];
     const contents: Collected["contents"] = [];
+    // Precedence: question.json > no-op.md > stage outputs.
+    const questionBytes = await this.readOutput(QUESTION_FILE);
+    if (questionBytes !== undefined) {
+      if (questionBytes.byteLength > MAX_OUTPUT_BYTES) {
+        return ok({
+          problems: [],
+          contents: [],
+          questionProblems: [`\`${QUESTION_FILE}\` is larger than ${MAX_OUTPUT_BYTES} bytes.`],
+        });
+      }
+      let text: string;
+      try {
+        text = this.guard.redact(new TextDecoder("utf-8", { fatal: true }).decode(questionBytes));
+      } catch {
+        return ok({
+          problems: [],
+          contents: [],
+          questionProblems: [`\`${QUESTION_FILE}\` is not UTF-8 text.`],
+        });
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch (error) {
+        return ok({
+          problems: [],
+          contents: [],
+          questionProblems: [`\`${QUESTION_FILE}\` is not valid JSON (${messageOf(error)}).`],
+        });
+      }
+      const checked = checkQuestion(parsed);
+      if (!checked.ok) {
+        return ok({
+          problems: [],
+          contents: [],
+          questionProblems: checked.problems.map((p) => `\`${QUESTION_FILE}\`: ${p}.`),
+        });
+      }
+      return ok({ problems: [], contents: [], question: checked.value });
+    }
     const noOpBytes = await this.readOutput(NO_OP_FILE);
     const noOp = noOpBytes ? this.guard.redact(new TextDecoder().decode(noOpBytes)).trim() : "";
     if (noOp) return ok({ problems: [], contents: [], noOp: noOp.slice(0, 4000) });
@@ -1093,26 +1192,39 @@ class Attempt {
     return saved.ok ? ok(undefined) : saved;
   }
 
-  async question(asked: { questionId: string; text: string }): Promise<AgentStageOutcome> {
+  async question(asked: {
+    questionId: string;
+    text: string;
+    options?: string[];
+  }): Promise<AgentStageOutcome> {
     const refused = await this.refusedPushes();
     if (!refused.ok) return this.failedWithEvidence(refused.error);
     const saved = await this.saveWork();
     if (this.halt.signal.aborted) return { kind: "canceled", usage: this.usage() };
     if (!saved.ok) return this.failedWithEvidence(saved.error);
-    const resume = await this.resumeBundle();
-    if (!resume) {
+    const baseResume = await this.resumeBundle();
+    if (!baseResume) {
       return this.failedWithEvidence({
         code: "resume_unavailable",
         message: "the agent asked a question but its session can't be exported",
         retryable: true,
       });
     }
-    const options = questionOptions(this.events, asked.questionId);
+    const question = this.guard.redact(asked.text);
+    const options = asked.options?.map((o) => this.guard.redact(o));
+    const resume: ResumeBundle = {
+      ...baseResume,
+      pendingQuestion: {
+        questionId: asked.questionId,
+        text: question,
+        ...(options ? { options } : {}),
+      },
+    };
     const transcript = await this.transcript();
     return {
       kind: "question",
       questionId: asked.questionId,
-      question: this.guard.redact(asked.text),
+      question,
       ...(options ? { options } : {}),
       usage: this.usage(),
       resume,
@@ -1206,6 +1318,8 @@ type Collected = {
   problems: string[];
   contents: { output: PlannedOutput; content: string }[];
   noOp?: string;
+  question?: QuestionOutput;
+  questionProblems?: string[];
 };
 
 function branchName(request: AgentStageRequest): string {

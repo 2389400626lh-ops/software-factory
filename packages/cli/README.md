@@ -8,14 +8,35 @@ source checkout, substitute `bun packages/cli/src/bin.ts` for `factory`.
 Run `factory init --dry-run` to preview the files for this repository. The CLI detects
 Node package managers (including Bun), Python and Go projects, their check commands,
 and devcontainer settings. `factory init` writes the workflows, gate definitions,
-runner, and editor support, reports each file and validates the result. Review the
-runner image and its installed dependencies before running gates in a sandbox.
+runner, agents and editor support, reports each file, then validates and compiles the
+result. Review the runner image and its installed dependencies before running gates or
+agents in a sandbox.
 
-Use `factory init --verify-only` for PR verification. Its intake matches a PR with the
-`factory:verify` label or a listed bot author and selects a single gate-stage workflow.
-The full starter also includes issue intake and an implementation workflow. Existing
-files are preserved unless you supply `--force`. Both modes accept a project directory,
-`--json` for automation and `--no-editor` to omit workspace settings.
+By default it sets up the agent workflow, Milestone 1b's path from a labelled issue to a
+merged pull request:
+
+- `factory.yaml` gets an issue intake source (`github.issue_labeled`, label `factory`,
+  admission `requester_roles: [write]`, bots ignored, a comment when an issue isn't
+  admitted), the pull-request source of verify-only mode, the Docker pool, the default
+  runner, the `claude-code` harness and default limits and budgets.
+- `workflows/dev.issue-to-pr.yaml` is a small overlay that `extends: dev.issue-to-pr@1`,
+  the built-in template: the implement stage's gate list (the static gates, then `tests`,
+  `typecheck` and `lint` for the commands it found, then `fail_to_pass`) and the policy
+  file added to `protected_paths`. `required_checks` and `ai_review` are left out with a
+  note, since they need the repository's CI check names and a judge model. The overlay is
+  version 2, so it doesn't shadow the version 1 it extends and is the one a run picks.
+- `agents/triage.md`, `plan.md` and `implement.md`: the default agents, from the copies
+  embedded in `@agentrail/agent-stage`, so the compiled binary needs no files on disk.
+
+It prints the next steps: `factory simulate`, `factory github-app create`, then
+`factory up`, then label an issue.
+
+Use `factory init --verify-only` for PR verification only. Its intake matches a PR with
+the `factory:verify` label or a listed bot author and selects a single gate-stage
+workflow; it writes no agents. Existing files are never changed unless you supply
+`--force`: each is reported as skipped, and the missing ones are still written, so
+running `factory init` again restores a deleted agent. Both modes accept a project
+directory, `--json` for automation and `--no-editor` to omit workspace settings.
 
 ## `factory schemas`
 
@@ -97,14 +118,16 @@ workflows/x.yaml:9:13  error  "open-pr" doesn't match "^[a-z][a-z0-9_]{0,62}$" (
 | Each file against its schema (via the seam)                                                                                                                                              | `schema`, `unknown-kind`, `kind-mismatch`                                                                                                                                    |
 | `metadata.name` unique per kind (workflows: name@version); the file name is exactly `metadata.name` (warning)                                                                            | `duplicate-name`, `name-filename-mismatch`                                                                                                                                   |
 | Stage ids unique within a workflow                                                                                                                                                       | `duplicate-stage-id`                                                                                                                                                         |
-| `extends:` resolves to a template in `.factory/workflows`, with no cycle                                                                                                                 | `extends-invalid`, `extends-cycle`, `extends-unresolved` (warning)                                                                                                           |
+| `extends:` resolves to a template in `.factory/workflows` or a built-in one (`dev.issue-to-pr@1`), with no cycle                                                                         | `extends-invalid`, `extends-cycle`, `extends-unresolved` (warning)                                                                                                           |
 | Overlays apply cleanly: new gates and stages carry a `kind`; `{ add, remove }` list edits only remove what exists and add what doesn't                                                   | `overlay-incomplete`, `overlay-remove-missing`, `overlay-add-duplicate`                                                                                                      |
 | References resolve: stage → gate / approval policy / profile / runner / `feedback_to` stage, gate → rubric file, runner and routing → pool, `factory.yaml` → workflow / profile / runner | `unknown-gate`, `unknown-approval`, `unknown-profile`, `unknown-runner`, `unknown-stage`, `unknown-workflow`, `unknown-pool`, `missing-rubric`, `unknown-artifact` (warning) |
 | Every CEL expression, type-checked against the variables in scope where it sits (see "CEL scopes")                                                                                       | `cel-error`, `cel-not-type-checked` (warning, stub only)                                                                                                                     |
+| Agents (a factory with `agents/` or a workflow extending a built-in): every `agents/*.md` parses with the engine's loader (front matter against `agent.schema.json`, `name` equal to the file name, instructions present), and every agent stage's agent (`agent:`, or the stage id) exists | `agent-front-matter`, `agent-invalid`, `agent-name-mismatch`, `agent-unreadable`, `unknown-agent` |
+| Then, with no errors so far, the workflows compile with the engine's `compileFactory`, so what the engine would refuse is reported too (an agent's task profile, a stage kind 1b doesn't run, an `extends:` it can't resolve) | `compile-<code>`, such as `compile-unknown-profile`, `compile-extends-unresolved`                                                                                            |
 | YAML in a directory the validator doesn't read                                                                                                                                           | `unrecognized-file` (warning)                                                                                                                                                |
 | No `.factory/`, no `factory.yaml`                                                                                                                                                        | `no-factory-dir`, `missing-factory-yaml`                                                                                                                                     |
 
-Files are read from `factory.yaml` and `workflows/`, `gates/`, `approvals/`, `profiles/`, `runners/` and `pools/` (any depth). Gates and approval policies can also be defined inline in a workflow's `spec.gates` and `spec.approvals`, as in the plan's §3.2 sketch. References resolve against the workflow's effective (merged) definition plus the standalone files.
+Files are read from `factory.yaml` and `workflows/`, `gates/`, `approvals/`, `profiles/`, `runners/` and `pools/` (any depth), and agents from `agents/*.md`. Gates and approval policies can also be defined inline in a workflow's `spec.gates` and `spec.approvals`, as in the plan's §3.2 sketch. References resolve against the workflow's effective (merged) definition plus the standalone files.
 
 Two more layouts are read, because `examples/` uses them:
 
@@ -118,6 +141,60 @@ Two more layouts are read, because `examples/` uses them:
 Values containing `{{ ... }}` are templates: their references can only be resolved at run time, so they are skipped, but the expression inside is type-checked.
 
 Where each reference and CEL field lives is one table apiece: `SITES` in `src/checks/references.ts` and `FIELDS` in `src/checks/cel.ts`.
+
+## `factory simulate`
+
+```sh
+factory simulate --title "Fix the parser"                 # the default: low risk, everything passes
+factory simulate --title "Add a flag" --scenario s.yaml   # what happens, scripted
+factory simulate --title "Rotate keys" --labels factory:high-risk --json
+```
+
+Compiles `.factory/`, builds a work item from `--title`, `--body`, `--labels` and `--repo`,
+and walks the workflow with the engine's `simulate` (`@agentrail/workflow`): the real
+engine, scheduler and coordinator over an in-memory log with a fake clock. A scenario
+stands in for everything outside the engine. It prints the stages in the order they would
+run (skipped ones in parentheses, with the reason), what each scripted person did, the
+outcome and every catalog event a real run would record, then whether the log replays to
+the same run. Nothing runs and nothing is written. The workflow is `--workflow`, else the
+one `factory.yaml`'s issue intake source starts, else `dev.issue-to-pr`.
+
+A scenario file is YAML; every part is optional:
+
+```yaml
+triage: { risk: medium, class: feature, summary: "Adds a flag." }   # what the triage agent answers
+gates:                       # one entry per gate pass, in order (each implement attempt runs one)
+  - { outcome: failed, gate: tests, fingerprint: test-a }
+  - satisfied                # or failed, error, inconclusive, broken
+approvals:                   # per approval stage id, one decision per time it opens
+  plan_review: [approve]
+  review: [{ decision: request_changes, comment: "Add a test." }, approve]
+agents: { implement: [submit, { question: "Which file?" }] }   # per agent stage, per attempt
+answers: ["src/cli.ts"]      # answers to the agents' questions, in order
+effects: { github.merge_pull_request: [retryable, ok] }        # per effector, per try
+change: { paths: [src/cli.ts], lines_changed: 40, files_changed: 1 }  # what risk rules see
+```
+
+Exit codes: 0 simulated (whatever the run's outcome), 1 `.factory/` doesn't validate or
+compile or the workflow doesn't exist, 2 usage or an invalid scenario.
+
+## `factory replay`
+
+`factory replay [dir] [--state-dir <dir>] [--json]` folds the event log of a state
+directory (default: the `factory up` one, `.factory-local/` next to the nearest
+`.factory/`) from scratch with the engine's `replayStore`, and compares every run's
+projection with the stored one. A run that differs is reported with the first value that
+does (`r_…  differs at /status: stored "failed", replayed "succeeded"`), as is a stored row
+with no events behind it and the list of active runs.
+
+It never writes the store: it copies `factory.sqlite` (and its journal) to a temporary
+directory and opens the copy, because opening a store runs its migration and takes its
+lock. So it also works while `factory up` runs. A run stream with no stored projection at
+all was written without the workflow engine (verify-only runs keep none); it is listed and
+doesn't fail the check.
+
+Exit codes: 0 every projection matches, 1 one or more differ, 2 usage, 3 the store is
+missing or can't be read.
 
 ## `factory up`
 
@@ -141,6 +218,24 @@ Details (routes, SSE resume, Host/Origin checks, static serving): [packages/serv
 ### `factory up --verify`
 
 Starts the local server and polls pull requests every 30 seconds, verifying each new head (`@agentrail/intake`, `@agentrail/verify`). Repeat `--repo owner/name` to choose repositories; without `--repo` it reads `filter.repos` from the `github.pull_request` intake sources in the nearest `.factory/factory.yaml`. It authenticates as a stored GitHub App when one exists (`--app <slug>` picks one when there are several); `--github-token` uses `GITHUB_TOKEN` instead. At startup it prints which identity it uses and whether that identity can write the "Factory gates" check run. The poller resumes from the state directory after a restart. The web app's "Re-run" button re-verifies through the same pipeline.
+
+### `factory up --agents`
+
+Runs agent work in the same process: a labelled issue, a `schedule.cron` source or the web app's New work item form becomes a run of the factory's workflows (the built-in `dev.issue-to-pr`, or the repository's overlay of it). The wiring is `src/up-agents.ts`; its header lists every piece and where it comes from.
+
+```sh
+export ANTHROPIC_API_KEY=…        # read by the model proxy only; never written or passed to a sandbox
+bun packages/cli/src/bin.ts up --agents --owner <your-github-login> --dev-unsafe-local-sandbox
+```
+
+| Flag | |
+|---|---|
+| `--agents` | Starts the workflow engine, scheduler and coordinator over the event store; the model proxy on `127.0.0.1` (one `sfrun_` token per run, with the run's budget, revoked when the run ends); `factory-net git-proxy` as a supervised subprocess (`FACTORY_NET_BIN`, else `go/factory-net/bin/factory-net`, else `PATH`); the agent stage executor (Claude Code and Codex); the GitHub effectors with the App's bot login; issue and schedule intake (rejections answered with a comment); GitHub reviews on the bound head as approval decisions; OTLP spans when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Combines with `--verify` |
+| `--owner <login>` | Your GitHub login, so the labels you apply, your GitHub reviews and your web-app decisions are one person. Without it the owner is your OS user name |
+| `--dev-unsafe-local-sandbox` | Development only. Agents run on this machine **without isolation**, as you, with your files and network. Docker sandboxes need the egress gateway (a per-run network that reaches only the two proxies), which this build doesn't have, so without this flag a pool of Docker or local providers is refused at startup |
+| `--repo`, `--app`, `--github-token` | As for `--verify`. Repositories default to `filter.repos` of the issue intake sources; all must belong to the App installation's owner |
+
+Gates run in the 1a verifier (`@agentrail/verify`'s `createGatePassRunner`): the pushed change is read with local git, each `gate.*` event is recorded through the engine, waivers and resolutions in the run's log count, and a failed pass goes back to the agent as structured feedback. The pass is published as the "Factory gates" check run once the draft pull request exists. Blobs (plans, triage results, transcripts, gate evidence) live in `<state-dir>/evidence/`.
 
 ## `factory github-app`
 
@@ -222,6 +317,9 @@ Which fields hold CEL is the `FIELDS` table in `src/checks/cel.ts`. `test/cel-fi
 - `test/invalid-fixtures.test.ts`: every fixture in `schemas/v1beta1/fixtures/invalid` is rejected, and the output has its `.expect.json` keyword at the position of its pointer (`file:line:col`, worked out independently from the YAML). The logic is in `test/invalid-fixtures.ts`, shared with the smoke script.
 - `test/seams.test.ts`: swapping the seams, the stubs, single-file mode, JSON-pointer-to-line mapping, exit codes, upward search of `.factory`.
 - `test/schema-messages.test.ts`, `test/cel-fields.test.ts`: message rewriting, and the CEL field table against the schemas.
+- `test/init.test.ts`: `factory init` on Bun, npm, Python, Go and empty repositories, both modes; the agent workflow also compiles with `compileFactory`.
+- `test/agents.test.ts`: agent files and agent stages in `validate`, and the compile pass.
+- `test/simulate.test.ts`, `test/replay.test.ts`: `simulate` with and without a scenario; `replay` on SQLite and in-memory stores the engine wrote, as written and tampered.
 - Both run under Vitest (Node 24) and `bun test`, via the root `bun run check`.
 
 Fixtures are excluded from Biome by `packages/cli/biome.json`, since some are broken YAML on purpose.
@@ -243,7 +341,7 @@ On macOS the build script signs the binary again with an ad-hoc signature (`code
 Decided here to keep going; please confirm or correct.
 
 1. **Approval policies in `.factory/approvals/*.yaml`.** The plan's §3.1 layout has no such directory (its approvals are inline under `spec.approvals`), but P0-01's schemas and examples have both. Both are supported.
-2. **Pack templates are invisible offline.** `extends: dev.issue-to-pr@7` resolves only against `.factory/workflows/` (and, for a nested overlay `.factory/`, the one around it). Packs are pinned in `factory.lock` and installed elsewhere. An unresolved base is a warning (`extends-unresolved`), and for that workflow the references that could come from the base (gates, approvals, stages, artifacts) are not checked. Profile and runner references still are.
+2. **Pack templates are invisible offline.** `extends: dev.issue-to-pr@7` resolves only against `.factory/workflows/` (and, for a nested overlay `.factory/`, the one around it), plus the templates built into the engine (`dev.issue-to-pr@1`, unless the repository defines that name and version). `factory explain` attributes a built-in value to `builtin:dev.issue-to-pr@1` with a line in the embedded copy, not the template's YAML source. Packs are pinned in `factory.lock` and installed elsewhere. An unresolved base is a warning (`extends-unresolved`), and for that workflow the references that could come from the base (gates, approvals, stages, artifacts) are not checked. Profile and runner references still are.
 3. **Overlay edits.** An overlay stage with the same `id` as a base stage patches it (maps merge, scalars and plain lists replace). `{ add: [...], remove: [...] }` edits a list. A stage with a new `id` is appended. There is no syntax to delete a whole stage or gate.
 4. **Team-policy floors (§3.3, "validate rejects a repo config that loosens a floor")** are not checked. Floors live on the coordinator, which `validate` doesn't talk to. They need a floor file as input; Phase 2.
 5. **CEL scopes are this package's reading of the plan** (table above). In particular: risk rules see every declared artifact; a shared gate or approval policy sees only what every workflow and stage that uses it provides; `run`, `change`, `event` and `approver` are hand-declared in `@agentrail/cel`'s `builtinVariables`, since no schema describes them; the gate result shapes (`gateResultVariables`) cover `builtin.bench_compare` and `llm_judge` only.

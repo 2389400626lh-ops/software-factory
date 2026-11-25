@@ -16,7 +16,11 @@ export type SandboxEntry = {
    * at least, as they are inside the box. Never credentials.
    */
   env: Readonly<Record<string, string>>;
-  /** How the box reaches the git proxy. Default: `docker` for type `docker`, else `loopback`. */
+  /**
+   * How the box reaches the git proxy. Default `loopback`: the Docker provider relays the box's
+   * loopback ports to the host proxies through its egress gateway (ADR-0011), so a loopback git
+   * session URL works unchanged on Linux and macOS.
+   */
   reach?: "loopback" | "docker";
   /** The model proxy as this provider's boxes see it. Default: the executor's `modelProxyUrl`. */
   modelProxyUrl?: string;
@@ -45,7 +49,7 @@ export function chooseProvider(
       type: candidate.type,
       isolation: candidate.isolation,
       entry,
-      reach: entry.reach ?? (candidate.type === "docker" ? "docker" : "loopback"),
+      reach: entry.reach ?? "loopback",
     });
   }
   const types = pool.providers.map((p) => `${p.type} (${p.isolation})`).join(", ") || "none";
@@ -123,11 +127,47 @@ export function defaultEgress(input: EgressInput): Step<EgressPolicy | undefined
   );
 }
 
+/**
+ * The name of the run's model-proxy binding in `SandboxSpec.secretBindings`. The worker's
+ * `resolveSecret` maps it to the run's `sfrun_` token, which the egress gateway puts in place of
+ * the harness's placeholder key outside the box (ADR-0011).
+ */
+export function modelBindingName(runId: string): string {
+  return `model-proxy:${runId}`;
+}
+
+/**
+ * The model proxy's binding, when the provider adds credentials outside the box. A provider
+ * that restricts egress but can't add them leaves the box unable to authenticate: refused.
+ */
+export function modelBindings(input: {
+  runId: string;
+  modelProxyUrl: string;
+  network: EgressPolicy | undefined;
+  isolation: IsolationTier;
+  capabilities: SandboxCapabilities;
+  providerType: string;
+}): Step<SandboxSpec["secretBindings"]> {
+  if (input.network?.mode !== "allowlist") return ok(undefined);
+  const host = hostPattern(input.modelProxyUrl);
+  if (!input.capabilities.secretInjection) {
+    if (input.isolation === "direct") return ok(undefined);
+    return fail(
+      "model_key_unavailable",
+      `the ${input.providerType} provider can't add the run's model key outside the sandbox (no secret resolver configured)`,
+      false,
+    );
+  }
+  if (!host) return fail("model_key_unavailable", "the model proxy URL has no host", false);
+  return ok([{ name: modelBindingName(input.runId), host }]);
+}
+
 export function sandboxSpec(input: {
   runner: RunnerSpec;
   ttlMs: number;
   network: EgressPolicy | undefined;
   labels: Record<string, string>;
+  secretBindings?: SandboxSpec["secretBindings"];
 }): SandboxSpec {
   const { runner } = input;
   const spec: SandboxSpec & { resources?: { pids?: number } } = {
@@ -135,6 +175,7 @@ export function sandboxSpec(input: {
     labels: input.labels,
   };
   if (input.network) spec.network = input.network;
+  if (input.secretBindings?.length) spec.secretBindings = input.secretBindings;
   if (runner.environment?.image) spec.image = runner.environment.image;
   if (runner.environment?.devcontainer) spec.devcontainer = runner.environment.devcontainer;
   const r = runner.resources;

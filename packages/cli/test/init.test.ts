@@ -1,16 +1,19 @@
 /**
  * `factory init` on fixture repositories (Bun, npm, Python, Go, nothing recognizable): what it
- * writes, that it never overwrites without `--force`, and that the result validates and is a
- * configuration the verify pipeline can run.
+ * writes, that it never overwrites without `--force`, that the result validates and is a
+ * configuration the verify pipeline can run, and (without `--verify-only`) that the agent
+ * workflow compiles with the engine's `compile`.
  */
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
+import { DEFAULT_AGENT_FILES, loadAgent } from "@agentrail/agent-stage";
 import { resolveVerifyPlan } from "@agentrail/verify";
+import { compileFactory, readFactoryDir } from "@agentrail/workflow";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseArgs } from "../src/args.ts";
 import { loadFactoryConfig } from "../src/gate-config.ts";
 import { factoryName, githubSlug } from "../src/init.ts";
-import { run } from "../src/main.ts";
+import { run, runAsync } from "../src/main.ts";
 import {
   BUN_REPO,
   DEVCONTAINER,
@@ -37,6 +40,17 @@ afterEach(() => {
 const NO_REMOTE = () => undefined;
 const init = (repo: TempRepo, ...flags: string[]) =>
   run(["init", ...flags], { cwd: repo.dir, remoteUrl: NO_REMOTE });
+/** What the binary runs: init, then the compile pass on what it wrote. */
+const initFull = (repo: TempRepo, ...flags: string[]) =>
+  runAsync(["init", ...flags], { cwd: repo.dir, remoteUrl: NO_REMOTE });
+
+/** Compiles a repository's .factory/ the way the engine does: agents from .factory/agents/. */
+async function compileRepo(repo: TempRepo) {
+  const dir = join(repo.dir, ".factory");
+  const docs = readFactoryDir(dir);
+  if (!docs.ok) throw new Error(JSON.stringify(docs.error));
+  return compileFactory(docs.value, { loadAgent: (name) => loadAgent(dir, name) });
+}
 
 function tree(dir: string): string[] {
   const out: string[] = [];
@@ -69,13 +83,13 @@ describe("factory init", () => {
       it(`${name}, ${mode}: writes a configuration that validates with no warnings`, async () => {
         const repo = repoOf(files);
         const flags = mode === "full" ? [] : [mode];
-        const out = init(repo, ...flags);
+        const out = await initFull(repo, ...flags);
         expect(out.stderr).toBe("");
         expect(out.code).toBe(0);
         expect(out.stdout).toContain("factory validate: ok. 0 errors, 0 warnings");
 
         // What it says it wrote is what `validate` then reads, on its own.
-        const checked = run(["validate", "--json"], { cwd: repo.dir });
+        const checked = await runAsync(["validate", "--json"], { cwd: repo.dir });
         const report = JSON.parse(checked.stdout);
         expect(report.problems).toEqual([]);
         expect(report.ok).toBe(true);
@@ -94,7 +108,43 @@ describe("factory init", () => {
 
         const has = (path: string) => existsSync(join(repo.dir, ".factory", path));
         expect(has("workflows/dev.issue-to-pr.yaml")).toBe(mode === "full");
-        expect(has("profiles/implement.yaml")).toBe(mode === "full");
+        for (const agent of ["triage", "plan", "implement"])
+          expect(has(`agents/${agent}.md`)).toBe(mode === "full");
+        if (mode !== "full") return;
+
+        // The agent workflow compiles as the engine compiles it: the overlay on the built-in
+        // template, with this repository's gates on implement, and the three agents.
+        const compiled = await compileRepo(repo);
+        if (!compiled.ok) throw new Error(JSON.stringify(compiled.error, null, 2));
+        const dev = compiled.value.get("dev.issue-to-pr");
+        expect(dev?.pin.version).toBe(2);
+        expect(dev?.source).toEqual({
+          file: ".factory/workflows/dev.issue-to-pr.yaml",
+          extends: "dev.issue-to-pr@1",
+        });
+        expect(Object.keys(dev?.agents ?? {}).sort()).toEqual(["implement", "plan", "triage"]);
+        const implement = dev?.definition.spec.stages.find((s) => s.id === "implement");
+        const gates = implement && "gates" in implement ? (implement.gates ?? []) : [];
+        expect(gates.slice(0, 3)).toEqual(["protected_paths", "diff_limits", "secret_scan"]);
+        expect(gates).not.toContain("required_checks");
+        expect(gates).not.toContain("ai_review");
+        for (const g of gates) expect(dev?.gates[g]).toBeDefined();
+        expect(dev?.gates.protected_paths).toMatchObject({
+          paths_file: "policy/protected-paths.txt",
+        });
+        // Solo mode: the owner labels the issue and reviews the change, so the reviews exclude
+        // only the agent and its pusher, and high risk needs one approver.
+        const approvals = dev?.definition.spec.approvals ?? {};
+        expect(approvals.review?.exclude).toEqual(["agent", "last_pusher"]);
+        expect(approvals.review_high).toMatchObject({
+          count: 1,
+          exclude: ["agent", "last_pusher"],
+        });
+        expect(approvals.plan_review?.exclude).toEqual(["agent"]);
+        // Issues labelled `factory` start it.
+        expect(compiled.value.intake).toContainEqual(
+          expect.objectContaining({ type: "github.issue_labeled", workflow: "dev.issue-to-pr" }),
+        );
       });
     }
   }
@@ -157,15 +207,90 @@ describe("factory init", () => {
     );
   });
 
-  it("writes the full mode's issue intake, workflow and profile", () => {
+  it("writes the issue intake, an overlay on dev.issue-to-pr@1 and the default agents", async () => {
     const repo = repoOf(GO_REPO);
-    expect(init(repo).code).toBe(0);
+    const out = await runAsync(["init"], {
+      cwd: repo.dir,
+      remoteUrl: () => "https://github.com/acme/api.git",
+    });
+    expect(out.code).toBe(0);
+    expect(tree(join(repo.dir, ".factory")).filter((f) => !f.startsWith(".schemas/"))).toEqual([
+      "agents/implement.md",
+      "agents/plan.md",
+      "agents/triage.md",
+      "factory.yaml",
+      "gates/diff_limits.yaml",
+      "gates/fail_to_pass.yaml",
+      "gates/lint.yaml",
+      "gates/protected_paths.yaml",
+      "gates/secret_scan.yaml",
+      "gates/tests.yaml",
+      "gates/typecheck.yaml",
+      "policy/protected-paths.txt",
+      "runners/default.yaml",
+      "workflows/dev.issue-to-pr.yaml",
+      "workflows/verify.pull-request.yaml",
+    ]);
     const factory = read(repo, ".factory/factory.yaml");
     expect(factory).toContain("type: github.issue_labeled");
+    expect(factory).toContain("label: factory");
+    expect(factory).toContain('repos: ["acme/api"]');
+    expect(factory).toContain("admission: { requester_roles: [write], ignore_bots: true");
     expect(factory).toContain("workflow: dev.issue-to-pr");
     expect(factory).toContain("type: github.pull_request");
-    expect(read(repo, ".factory/workflows/dev.issue-to-pr.yaml")).toContain("profile: implement");
+    expect(factory).toContain("harness: claude-code");
+    expect(factory).toContain("limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }");
+    const dev = read(repo, ".factory/workflows/dev.issue-to-pr.yaml");
+    expect(dev).toContain("extends: dev.issue-to-pr@1");
+    expect(dev).toContain("version: 2");
+    expect(dev).toContain("        - tests\n        - typecheck\n        - lint\n");
     expect(read(repo, ".factory/runners/default.yaml")).toContain('test: "go test ./..."');
+    // The agents are the embedded defaults, byte for byte.
+    for (const [name, text] of Object.entries(DEFAULT_AGENT_FILES))
+      expect(read(repo, `.factory/agents/${name}.md`)).toBe(text);
+    for (const path of [".factory/agents/triage.md", ".factory/workflows/dev.issue-to-pr.yaml"])
+      expect(out.stdout).toContain(`  created   ${path}\n`);
+    // The next steps: the GitHub App, then factory up.
+    expect(out.stdout).toContain("`factory github-app create`");
+    expect(out.stdout).toContain("`factory up`");
+    expect(out.stdout).toContain("Label an issue `factory`");
+    expect(out.stdout.indexOf("factory github-app create")).toBeLessThan(
+      out.stdout.indexOf("Start the factory: `factory up`"),
+    );
+  });
+
+  it("never overwrites an edited agent without --force, and restores a deleted one", async () => {
+    const repo = repoOf(PYTHON_REPO);
+    expect((await initFull(repo)).code).toBe(0);
+    const triage = join(repo.dir, ".factory/agents/triage.md");
+    const edited = readFileSync(triage, "utf8").replace("max_turns: 30", "max_turns: 12");
+    writeFileSync(triage, edited);
+    repo.remove(".factory/agents/plan.md");
+
+    const again = await initFull(repo);
+    expect(again.code).toBe(0);
+    expect(readFileSync(triage, "utf8")).toBe(edited);
+    expect(again.stdout).toContain(
+      "  skipped   .factory/agents/triage.md (exists; --force overwrites it)",
+    );
+    expect(again.stdout).toContain("  created   .factory/agents/plan.md");
+    expect(again.stdout).toContain("  unchanged .factory/agents/implement.md");
+
+    const forced = await initFull(repo, "--force");
+    expect(forced.code).toBe(0);
+    expect(forced.stdout).toContain("  updated   .factory/agents/triage.md");
+    expect(readFileSync(triage, "utf8")).toBe(DEFAULT_AGENT_FILES.triage);
+  });
+
+  it("--verify-only writes no agent workflow and no agents", () => {
+    const repo = repoOf(PYTHON_REPO);
+    const out = init(repo, "--verify-only");
+    expect(out.code).toBe(0);
+    expect(existsSync(join(repo.dir, ".factory/agents"))).toBe(false);
+    expect(existsSync(join(repo.dir, ".factory/workflows/dev.issue-to-pr.yaml"))).toBe(false);
+    expect(read(repo, ".factory/factory.yaml")).not.toContain("github.issue_labeled");
+    expect(out.stdout).toContain("`factory up --verify`");
+    expect(out.stdout).not.toContain("Label an issue");
   });
 
   it("writes only the static gates when it finds no commands, and says what to add", () => {
@@ -287,9 +412,8 @@ describe("factory init", () => {
     expect(firstLine(".factory/workflows/dev.issue-to-pr.yaml")).toBe(
       "# yaml-language-server: $schema=../.schemas/workflow-template.schema.json",
     );
-    expect(firstLine(".factory/profiles/implement.yaml")).toBe(
-      "# yaml-language-server: $schema=../.schemas/task-profile.schema.json",
-    );
+    // Agents are Markdown with front matter; no modeline.
+    expect(firstLine(".factory/agents/implement.md")).toBe("---");
     expect(firstLine(".factory/runners/default.yaml")).toBe(
       "# yaml-language-server: $schema=../.schemas/runner.schema.json",
     );

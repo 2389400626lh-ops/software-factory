@@ -24,6 +24,16 @@ import {
 } from "./ledger-args.ts";
 import { PLAN_USAGE, PLAN_USAGE_LINE, type PlanArgs, parsePlanArgs } from "./plan-args.ts";
 import { isRecordKind, KINDS, type Kind, RECORD_KINDS } from "./seams.ts";
+import {
+  parseReplayArgs,
+  parseSimulateArgs,
+  REPLAY_USAGE,
+  REPLAY_USAGE_LINE,
+  type ReplayArgs,
+  SIMULATE_USAGE,
+  SIMULATE_USAGE_LINE,
+  type SimulateArgs,
+} from "./simulate-args.ts";
 import { parseUpArgs, UP_USAGE, UP_USAGE_LINE, type UpArgs } from "./up-args.ts";
 
 export type Parsed =
@@ -33,6 +43,8 @@ export type Parsed =
   | { command: "schemas"; args: SchemasArgs }
   | { command: "plan"; args: PlanArgs }
   | { command: "explain"; args: ExplainArgs }
+  | { command: "simulate"; args: SimulateArgs }
+  | { command: "replay"; args: ReplayArgs }
   | { command: "up"; args: UpArgs }
   | { command: "gate"; args: GateRunArgs }
   | { command: "ledger"; args: LedgerImportArgs }
@@ -100,6 +112,20 @@ export function parseArgs(argv: readonly string[]): Parsed {
       ? { command: "explain", args: explain.args }
       : { command: "error", message: explain.message };
   }
+  if (command === "simulate") {
+    const simulate = parseSimulateArgs(args);
+    if (simulate === "help") return { command: "help" };
+    return simulate.ok
+      ? { command: "simulate", args: simulate.args }
+      : { command: "error", message: simulate.message };
+  }
+  if (command === "replay") {
+    const replay = parseReplayArgs(args);
+    if (replay === "help") return { command: "help" };
+    return replay.ok
+      ? { command: "replay", args: replay.args }
+      : { command: "error", message: replay.message };
+  }
   if (command !== "validate") {
     return { command: "error", message: `unknown command: ${command}` };
   }
@@ -134,6 +160,8 @@ Usage:
   ${INIT_USAGE_LINE}
   ${PLAN_USAGE_LINE}
   ${EXPLAIN_USAGE_LINE}
+  ${SIMULATE_USAGE_LINE}
+  ${REPLAY_USAGE_LINE}
   ${SCHEMAS_USAGE_LINE}
   ${UP_USAGE_LINE}
   ${APP_USAGE}
@@ -141,6 +169,10 @@ Usage:
   ${LEDGER_USAGE_LINE}
 
 validate  Check .factory/ offline: schemas, references, extends chains and CEL expressions.
+          For a factory that runs agents (one with .factory/agents/, or a workflow that extends
+          the built-in dev.issue-to-pr), also every agent file (front matter against the schema,
+          \`name\` equal to the file name, instructions present), that every agent stage names an
+          agent that exists, and then the workflows compile as the engine compiles them.
           dir is a project directory or a .factory directory; without it, the nearest
           .factory at or above the current directory is used.
           Given one YAML file, check just that file. Its kind comes from --kind or its
@@ -160,6 +192,8 @@ errors, 2 when the command line is wrong.
 ${INIT_USAGE}
 ${PLAN_USAGE}
 ${EXPLAIN_USAGE}
+${SIMULATE_USAGE}
+${REPLAY_USAGE}
 ${SCHEMAS_USAGE}
 ${UP_USAGE}
 ${GATE_USAGE}

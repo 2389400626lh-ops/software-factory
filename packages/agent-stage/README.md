@@ -50,20 +50,23 @@ The prompt tells the agent where each output goes, relative to the checkout:
 | `factory/triage` | `.factory-out/<name>.json`: one object with `class`, `risk`, `summary` and optionally `duplicateOf`, `question`, `profile`; nothing else |
 | `text/*` (`text/spec`) | `.factory-out/<name>.md` |
 | `git/change` | the checkout itself; the agent may commit, never push |
+| question for the requester | `.factory-out/question.json`: `{ "question": "…", "options": ["…"] }` (`question` required, non-empty, ≤ 2,000 characters; `options` optional, 2–6 non-empty strings of ≤ 200 characters each; no other fields) → `question` |
 | nothing to do | `.factory-out/no-op.md`, its reason → `no_op` |
 
-A question goes through the harness's ask tool (`mcp__factory__ask`). It returns `question` with a resume bundle; for a workspace-write stage the work so far is pushed to the push ref first, so the resumed attempt continues from it.
+**Precedence when several files exist:** `.factory-out/question.json` wins over `.factory-out/no-op.md`, and any stage outputs written alongside a question are ignored (the next attempt redoes them with the requester's answer). `.factory-out/no-op.md` wins over stage outputs.
+
+A question returns `question` with a stable `questionId` (derived from the run, stage attempt and question text), usage, the transcript, and a resume bundle (carrying the asked question so the next attempt quotes it alongside the requester's answer as untrusted input, never as factory instructions). For a `workspace_write` stage, the work so far is pushed to the push ref first, so the resumed attempt continues from it. An invalid `.factory-out/question.json` gets one follow-up turn to fix it; if it is still invalid, the attempt fails with `question_invalid` (`retryable: false`). The harness's MCP ask tool (`mcp__factory__ask`) route also remains supported for later.
 
 ## Outcomes
 
 | Outcome | When |
 | --- | --- |
 | `submitted` | Every output produced; a change is pushed and confirmed. Carries the summary, the transcript and a resume bundle |
-| `question` | The agent called the ask tool |
+| `question` | The agent wrote a valid `.factory-out/question.json` (or called the harness ask tool) |
 | `no_op` | The agent wrote `.factory-out/no-op.md` |
 | `budget_exceeded` | The harness hit `--max-turns` or `--max-budget-usd`, the attempt's cost was spent before a follow-up, or the wall clock ran out. Work so far is pushed |
 | `failed`, retryable | Sandbox, git proxy, blob store or harness trouble (crash, stall, rate limit, API error) |
-| `failed`, not retryable | Invalid requests, outputs still invalid after the follow-ups, a push the proxy refused (any ref outside the session's), a credential in the env, a throw (`internal_error`) |
+| `failed`, not retryable | Invalid requests, outputs still invalid after the follow-ups, `.factory-out/question.json` still invalid after one follow-up (`question_invalid`), a push the proxy refused (any ref outside the session's), a credential in the env, a throw (`internal_error`) |
 | `canceled` | `hooks.signal` aborted or the lease was lost |
 
 `usage` counts this attempt only: a resumed session's earlier turns are subtracted. Cost the harness can't report and no price table covers counts as 0.

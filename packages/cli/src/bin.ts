@@ -8,9 +8,10 @@ import { explain } from "./explain.ts";
 import { gateRun } from "./gate.ts";
 import { githubApp } from "./github-app.ts";
 import { ledgerImport } from "./ledger.ts";
-import { run } from "./main.ts";
+import { run, runAsync } from "./main.ts";
 import { plan } from "./plan.ts";
 import { checkoutWebDir, up } from "./up.ts";
+import { dockerGatewaySandboxes } from "./up-docker-gateway.ts";
 
 const argv = process.argv.slice(2);
 const parsed = parseArgs(argv);
@@ -82,7 +83,23 @@ if (parsed.command === "gate" || parsed.command === "ledger") {
     err: (text) => process.stderr.write(text),
     stop,
     defaultWebDir: checkoutWebDir(),
+    // Docker agent sandboxes go through the egress gateway (ADR-0011).
+    agents: { gateway: dockerGatewaySandboxes() },
   });
+} else if (
+  parsed.command === "validate" ||
+  parsed.command === "init" ||
+  parsed.command === "simulate" ||
+  parsed.command === "replay"
+) {
+  const outcome = await runAsync(argv, {
+    cwd: process.cwd(),
+    // Only replay reads a store, so the driver loads when it is asked for.
+    openStore: async (path: string) => openSqlite(await sqlite(), path),
+  });
+  if (outcome.stdout) process.stdout.write(outcome.stdout);
+  if (outcome.stderr) process.stderr.write(outcome.stderr);
+  process.exitCode = outcome.code;
 } else if (parsed.command === "github-app") {
   process.exitCode = await githubApp(parsed.argv, { out: console.log, err: console.error });
 } else {

@@ -734,6 +734,9 @@
         "when": {
           "$ref": "common.schema.json#/$defs/Cel"
         },
+        "agent": {
+          "$ref": "common.schema.json#/$defs/Name"
+        },
         "description": {
           "type": "string",
           "minLength": 1

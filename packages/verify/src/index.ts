@@ -1,3 +1,4 @@
+export { blobEvidenceSink, directoryBlobStore, UNKNOWN_MEDIA_TYPE } from "./blobs.ts";
 export {
   buildEvidenceCard,
   type CardInput,
@@ -20,6 +21,23 @@ export {
   type VerifierSettings,
 } from "./evaluators.ts";
 export { directoryEvidenceSink, memoryEvidenceSink } from "./evidence.ts";
+export {
+  type AgentCheckPublisher,
+  type AgentCheckPublisherDeps,
+  agentRunFacts,
+  createAgentCheckPublisher,
+  createGatePassRunner,
+  type GatePassRunnerDeps,
+  type GatePlan,
+  type PullRequestRef,
+} from "./gate-runner.ts";
+export {
+  type ChangeReadRequest,
+  type ChangeSource,
+  type GitChangeSourceOptions,
+  gitChangeSource,
+  parseDiff,
+} from "./git-change.ts";
 export {
   baseConfigLoader,
   type FactoryTree,
