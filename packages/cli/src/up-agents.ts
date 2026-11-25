@@ -416,7 +416,7 @@ export async function prepareAgents(input: {
         if (typeof r.number === "number" && typeof r.url === "string") {
           const published = await checks.publish(
             request.runId,
-            { pull: { number: r.number, url: r.url } },
+            { pull: { number: r.number, url: r.url }, workItem: request.workItem },
             AbortSignal.timeout(120_000),
           );
           if (!published.ok) warn(`check run for ${request.runId}: ${published.error.message}`);
@@ -518,9 +518,10 @@ export async function prepareAgents(input: {
     effectors,
     resolveRepo: rt.resolveRepo ?? repoResolver(github, host),
     resolverInputs: resolverInputs(changes),
-    workerId: `${hostname()}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`,
+    workerId: workerId(),
     ...(rt.leaseTtlMs === undefined ? {} : { leaseTtlMs: rt.leaseTtlMs }),
-    ...(rt.heartbeatMs === undefined ? {} : { heartbeatMs: rt.heartbeatMs }),
+    // lease.granted records whole seconds, at least one.
+    ...(rt.heartbeatMs === undefined ? {} : { heartbeatMs: Math.max(1000, rt.heartbeatMs) }),
     ...(rt.maxConcurrent === undefined ? {} : { maxConcurrent: rt.maxConcurrent }),
     pollMs: rt.pollMs ?? 1000,
     onError: (error) =>
@@ -627,9 +628,14 @@ export async function prepareAgents(input: {
     };
     void loop();
   }
-  async function pollOnce() {
+  async function pollAll() {
     await intake.poll();
     await reviews.poll();
+  }
+  /** A scan that starts now: one already in flight is waited for first. */
+  async function pollOnce() {
+    await intake.poll();
+    await pollAll();
   }
   let closing: Promise<void> | undefined;
 
@@ -645,7 +651,7 @@ export async function prepareAgents(input: {
     start(url) {
       baseUrl = url;
       schedulerRun = scheduler.run(stop.signal);
-      every(rt.intervalMs ?? 30_000, pollOnce);
+      every(rt.intervalMs ?? 30_000, pollAll);
       every(rt.pollMs ?? 1000, watchRuns);
     },
     close() {
@@ -697,6 +703,15 @@ async function defaultBot(
     principal: { kind: "bot", id: user.value, displayName: user.value },
     git: { name: user.value, email: `${user.value}@users.noreply.github.com` },
   };
+}
+
+/** This process as a lease holder: a valid node id (`NodeId`), unique per process. */
+export function workerId(): string {
+  const host =
+    hostname()
+      .replace(/[^A-Za-z0-9_.-]/g, "-")
+      .replace(/^[^A-Za-z0-9]+/, "") || "host";
+  return `${host.slice(0, 40)}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
 }
 
 /** Every event of a run, in log order. */

@@ -180,7 +180,11 @@ export function createGatePassRunner(deps: GatePassRunnerDeps): GatePassRunner {
       );
     const summary = result.summary;
     if (deps.checks) {
-      const published = await deps.checks.publish(request.runId, {}, signal);
+      const published = await deps.checks.publish(
+        request.runId,
+        { workItem: request.workItem },
+        signal,
+      );
       if (!published.ok) warn(`check run for ${request.runId}: ${published.error.message}`);
     }
     const feedback = buildFeedback(summary);
@@ -217,7 +221,7 @@ export interface AgentCheckPublisher {
    */
   publish(
     runId: string,
-    options: { pull?: PullRequestRef },
+    options: { pull?: PullRequestRef; workItem?: WorkItem },
     signal: AbortSignal,
   ): Promise<Result<{ checkRunId?: number }>>;
 }
@@ -305,7 +309,9 @@ export function createAgentCheckPublisher(deps: AgentCheckPublisherDeps): AgentC
       const events = await deps.runEvents(runId);
       const facts = agentRunFacts(events);
       const pull = options.pull ?? facts.pull;
-      const { current, pass, workItem, workflow } = facts;
+      // A run's per-run event query may leave out `work_item.created` (no runId in its payload).
+      const workItem = options.workItem ?? facts.workItem;
+      const { current, pass, workflow } = facts;
       if (!pull || !current || !pass?.outcome || !pass.at || !workItem || !workflow)
         return { ok: true, value: {} };
       const g = current.git;
