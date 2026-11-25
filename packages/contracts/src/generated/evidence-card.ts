@@ -45,6 +45,23 @@ export type EvidenceCard = {
   };
   gates: GateRow[];
   gateSummary: GateSummary;
+  /**
+   * One line a reviewer reads first: whether the change is ready for a decision, and the main
+   * reason if not. Derived from the gates, approvals and artifact versions; never set by the
+   * agent.
+   */
+  readiness?: {
+    /**
+     * 'ready': every mandatory gate passed on the current version and only a decision is left.
+     * 'not_ready': something must change first. 'pending': gates are still running.
+     */
+    state: "ready" | "not_ready" | "pending";
+    /**
+     * Such as 'Ready for review: 7 of 7 required checks passed, 1 advisory warning' or 'Not ready:
+     * tests fail on head (2 failures)'.
+     */
+    headline: string;
+  };
   /** What the agent says about its work. Not verified by any gate. */
   claims: AgentClaim[];
   files?: FileChange[];

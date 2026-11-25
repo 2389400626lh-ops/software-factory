@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/factory/v1beta1/agent.schema.json",
+  "title": "Agent",
+  "description": "The front matter of an agent written in Markdown, `.factory/agents/<name>.md`. The Markdown after the front matter is the agent's instructions. An agent stage names its agent in 'agent', or gets the one named after the stage id. Values set on the stage override the agent's, and the agent's override the workflow's defaults.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "description"],
+  "properties": {
+    "name": {
+      "description": "Equals the file name without '.md'.",
+      "$ref": "common.schema.json#/$defs/Name"
+    },
+    "description": {
+      "description": "One line, shown in the web app and in `factory explain`.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "harness": {
+      "$ref": "common.schema.json#/$defs/Harness"
+    },
+    "model": {
+      "$ref": "common.schema.json#/$defs/ModelSelector"
+    },
+    "permissions": {
+      "$ref": "common.schema.json#/$defs/Permissions"
+    },
+    "profile": {
+      "description": "The TaskProfile the agent uses when the stage names none.",
+      "$ref": "common.schema.json#/$defs/ProfileRef"
+    },
+    "tools": {
+      "description": "The harness tools the agent may use, in Claude Code's permission-rule syntax, such as 'Read' or 'Bash(git diff *)'. A harness without per-tool rules (Codex) maps them to its nearest settings and records what it could not honor. Omitted: the harness defaults for the agent's permissions.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "deny": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        }
+      }
+    },
+    "skills": {
+      "description": "Text skills loaded into the agent's sandbox from a git catalog, each as '<https repository URL>#<directory>@<full commit>'. Pinned to a commit and fetched before the sandbox starts.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^https://\\S+#[^@\\s]+@(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+      },
+      "uniqueItems": true
+    },
+    "limits": {
+      "$ref": "common.schema.json#/$defs/Limits"
+    },
+    "max_turns": {
+      "description": "The most turns one attempt may take, follow-ups included.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+    }
+  }
+}

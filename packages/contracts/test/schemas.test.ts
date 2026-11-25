@@ -33,6 +33,7 @@ const defs = (name: string): Json => {
 /** Schemas whose property names are config keys (snake_case) or record fields (camelCase). */
 const CONFIG = [
   "factory",
+  "agent",
   "workflow-template",
   "stage",
   "gate",
@@ -88,7 +89,7 @@ describe("schema files", () => {
 
   it("compile under Ajv strict mode for every kind", () => {
     const kinds = schemas.flatMap((entry) => (entry.kind ? [entry.kind] : []));
-    expect(kinds).toHaveLength(16);
+    expect(kinds).toHaveLength(17);
     for (const kind of kinds) {
       expect(schemaIdFor(kind)).toContain(SCHEMA_BASE_URL);
       expect(validate(kind, null).ok).toBe(false);

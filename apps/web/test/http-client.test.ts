@@ -81,7 +81,13 @@ describe("routes", () => {
       if (path === API_ROUTES.events) used.add("events");
       if (path === API_ROUTES.runEvents.replace(":id", VERIFY_ID)) used.add("runEvents");
     }
-    expect([...used].sort()).toEqual(Object.keys(API_ROUTES).sort());
+    // Milestone 1b routes the client doesn't call yet. P1-25 adds the calls and empties this list.
+    const notYetCalled = new Set(["workItems", "estimate", "workflows", "blob"]);
+    expect([...used].sort()).toEqual(
+      Object.keys(API_ROUTES)
+        .filter((route) => !notYetCalled.has(route))
+        .sort(),
+    );
     off1();
     off2();
   });

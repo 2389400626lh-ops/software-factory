@@ -14,6 +14,7 @@ import type {
   Limits,
   ListPatch,
   ModelSelector,
+  Name,
   OutputRef,
   Permissions,
   ProfileRef,
@@ -57,6 +58,11 @@ export type StageCommon = {
 
 /** What an agent gets and produces. */
 export type AgentStageBody = {
+  /**
+   * The agent, `.factory/agents/<agent>.md` (agent.schema.json). Omitted: the agent named after
+   * the stage id. The stage's own harness, model, permissions and limits override the agent's.
+   */
+  agent?: Name;
   /**
    * The TaskProfile that picks the agent's resources. When omitted, the first profile whose
    * 'match' fits the work item is used.

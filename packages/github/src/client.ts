@@ -34,7 +34,7 @@ export interface TransportOptions {
   maxRetryDelayMs?: number;
 }
 export interface RequestOptions {
-  method?: "GET" | "POST" | "PATCH";
+  method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
   body?: unknown;
   accept?: string;
   signal?: AbortSignal;
