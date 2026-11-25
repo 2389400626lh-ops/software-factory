@@ -1,0 +1,110 @@
+import type { ActionRefusal, RunActionRequest, WorkItemCreateRequest } from "@agentrail/contracts";
+
+const IDENTIFIER = /^[a-z][a-z0-9_]{0,62}$/;
+const NAME = /^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$/;
+const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+export const SHA256 = /^sha256:[a-f0-9]{64}$/;
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const text = (value: unknown): value is string =>
+  typeof value === "string" && value.trim().length > 0;
+const matches = (pattern: RegExp) => (value: unknown) =>
+  typeof value === "string" && pattern.exec(value)?.[0] === value;
+const optional = (check: (value: unknown) => boolean) => (value: unknown) =>
+  value === undefined || check(value);
+
+type Fields = Record<string, (value: unknown) => boolean>;
+function validateFields(body: Record<string, unknown>, fields: Fields): string | undefined {
+  for (const key of Object.keys(body))
+    if (!Object.hasOwn(fields, key)) return `unexpected field: ${key}`;
+  for (const [key, check] of Object.entries(fields))
+    if (!check(Object.hasOwn(body, key) ? body[key] : undefined)) return `invalid field: ${key}`;
+}
+
+function bindingList(value: unknown) {
+  if (!Array.isArray(value) || value.length === 0) return false;
+  const names = new Set<string>();
+  for (const item of value) {
+    if (
+      !isRecord(item) ||
+      validateFields(item, { name: matches(IDENTIFIER), hash: matches(SHA256) })
+    )
+      return false;
+    const name = item.name as string;
+    if (names.has(name)) return false;
+    names.add(name);
+  }
+  return true;
+}
+
+const commentFields: Fields = {
+  text,
+  line: optional((value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 1),
+  quote: optional((value) => typeof value === "string"),
+};
+const gateBinding = { gate: matches(IDENTIFIER), artifactHash: matches(SHA256), reason: text };
+const actionFields: Record<RunActionRequest["kind"], Fields> = {
+  rerun_gate: { gate: optional(matches(IDENTIFIER)) },
+  decide: {
+    approvalId: matches(ID),
+    decision: (value) => value === "approve" || value === "request_changes" || value === "reject",
+    bindsTo: bindingList,
+    comment: optional(text),
+    comments: optional(
+      (value) =>
+        Array.isArray(value) &&
+        value.every((item) => isRecord(item) && !validateFields(item, commentFields)),
+    ),
+  },
+  answer: { questionId: matches(ID), text },
+  guide: { message: text },
+  retry: {},
+  cancel: { reason: optional(text) },
+  waive_gate: gateBinding,
+  resolve_gate: { ...gateBinding, pass: (value) => typeof value === "boolean" },
+  revert: { reason: text },
+};
+
+/** Validates the wire shape. The coordinator checks decision policy and can refuse with a code. */
+export function parseAction(body: unknown): RunActionRequest | string {
+  if (!isRecord(body)) return "request body must be a JSON object";
+  const { kind, ...rest } = body;
+  if (typeof kind !== "string" || !Object.hasOwn(actionFields, kind))
+    return `unknown action kind: ${JSON.stringify(kind)}`;
+  return (
+    validateFields(rest, actionFields[kind as RunActionRequest["kind"]]) ??
+    (body as RunActionRequest)
+  );
+}
+
+const formFields: Fields = {
+  title: text,
+  body: optional((value) => typeof value === "string"),
+  repo: optional(matches(REPO)),
+  workflow: optional(matches(NAME)),
+  labels: optional(
+    (value) => Array.isArray(value) && value.every(text) && new Set(value).size === value.length,
+  ),
+  params: optional(isRecord),
+};
+
+export function parseWorkItem(body: unknown): WorkItemCreateRequest | string {
+  if (!isRecord(body)) return "request body must be a JSON object";
+  return validateFields(body, formFields) ?? (body as WorkItemCreateRequest);
+}
+
+const refusals: ReadonlySet<string> = new Set<ActionRefusal>([
+  "not_eligible",
+  "stale_binding",
+  "not_applicable",
+  "already_decided",
+  "reason_required",
+  "separation_of_duties",
+]);
+export function isRefusal(code: string): code is ActionRefusal {
+  return refusals.has(code);
+}

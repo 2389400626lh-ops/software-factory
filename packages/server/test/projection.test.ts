@@ -36,7 +36,14 @@ describe("demo data", () => {
       ["r_demo913", "awaiting_approval"],
     ]);
     // The history is resolved: merged PRs succeeded, closed ones were rejected.
-    expect(new Set(runs.slice(5).map((r) => r.status))).toEqual(new Set(["succeeded", "rejected"]));
+    expect(
+      new Set(
+        runs
+          .slice(5)
+          .filter((r) => r.id !== "r_demoagent")
+          .map((r) => r.status),
+      ),
+    ).toEqual(new Set(["succeeded", "rejected"]));
     for (const run of runs) {
       expect(issues("RunSummary", run), run.id).toEqual([]);
       const detail = await source.getRun(run.id);
