@@ -322,10 +322,13 @@ runSuite(
             trigger: "verify_only",
             change: py.change,
             gates: [
-              { ...gateContext(failToPass).gate, name: "tests" },
+              // 90 s, not the harness's 30 s: this checks behaviour, and a 2-CPU CI runner
+              // needs the room to start and remove several containers per gate.
+              { ...gateContext(failToPass).gate, name: "tests", timeoutMs: 90_000 },
               {
                 ...gateContext({ kind: "builtin.secret_scan", enforcement: "hard_mandatory" }).gate,
                 name: "secrets",
+                timeoutMs: 90_000,
               },
             ],
           },

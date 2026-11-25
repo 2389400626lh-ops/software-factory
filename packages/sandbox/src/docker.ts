@@ -84,19 +84,25 @@ export function createDockerProvider(options: {
   }
 
   async function remove(container: string, filter: string) {
-    // A stopped --rm container is already being removed by Docker, and `rm --force` fails while
-    // that runs. Removing a large writable layer (a checkout with node_modules) can take seconds
-    // on a small CI runner, so keep waiting, with growing gaps, for up to a minute.
-    const deadline = Date.now() + 60_000;
-    for (let wait = 100; ; wait = Math.min(wait * 2, 2_000)) {
+    for (let attempt = 0; attempt < 5; attempt++) {
       try {
         await capture(docker(["rm", "--force", container]));
         return;
       } catch {
         const found = await capture(docker(["ps", "-a", "-q", "--filter", filter]));
         if (!found.length) return;
-        if (Date.now() + wait > deadline) break;
-        await delay(wait);
+        // A stopped --rm container is already being removed by Docker, and `rm --force` fails
+        // while that runs. Removing a large writable layer can take seconds on a small CI runner;
+        // Docker finishes it on its own, so don't wait for it (waiting counted against the gate's
+        // time and made gates time out).
+        const state = await capture(
+          docker(["inspect", "--format", "{{.State.Status}}", container]),
+        ).then(
+          (out) => out.toString("utf8").trim(),
+          () => "",
+        );
+        if (state === "" || state === "removing") return;
+        await delay(100);
       }
     }
     throw new SandboxError("unavailable", "Could not remove sandbox container");
