@@ -43,6 +43,24 @@
         "yaml": "2.9.1",
       },
     },
+    "packages/agent-stage": {
+      "name": "@agentrail/agent-stage",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/harness": "workspace:*",
+        "@agentrail/sandbox": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+    },
+    "packages/approvals": {
+      "name": "@agentrail/approvals",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+    },
     "packages/broker": {
       "name": "@agentrail/broker",
       "version": "0.0.0",
@@ -51,6 +69,15 @@
       },
       "devDependencies": {
         "fast-check": "4.11.0",
+      },
+    },
+    "packages/budgets": {
+      "name": "@agentrail/budgets",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/ledger": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
       },
     },
     "packages/cel": {
@@ -103,6 +130,15 @@
         "@types/pg": "^8.15.5",
         "fast-check": "^4.3.0",
         "pg": "^8.16.3",
+      },
+    },
+    "packages/effectors": {
+      "name": "@agentrail/effectors",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/github": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
       },
     },
     "packages/gates": {
@@ -229,6 +265,13 @@
         "@types/pg": "^8.15.5",
       },
     },
+    "packages/telemetry": {
+      "name": "@agentrail/telemetry",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+      },
+    },
     "packages/verifier": {
       "name": "@agentrail/verifier",
       "version": "0.0.0",
@@ -258,6 +301,17 @@
         "@agentrail/server": "workspace:*",
         "@agentrail/store": "workspace:*",
         "yaml": "2.8.1",
+      },
+    },
+    "packages/workflow": {
+      "name": "@agentrail/workflow",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/cel": "workspace:*",
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/core": "workspace:*",
+        "@agentrail/gates": "workspace:*",
+        "@agentrail/harness": "workspace:*",
       },
     },
     "spikes/gateway": {
@@ -298,7 +352,13 @@
     },
   },
   "packages": {
+    "@agentrail/agent-stage": ["@agentrail/agent-stage@workspace:packages/agent-stage"],
+
+    "@agentrail/approvals": ["@agentrail/approvals@workspace:packages/approvals"],
+
     "@agentrail/broker": ["@agentrail/broker@workspace:packages/broker"],
+
+    "@agentrail/budgets": ["@agentrail/budgets@workspace:packages/budgets"],
 
     "@agentrail/cel": ["@agentrail/cel@workspace:packages/cel"],
 
@@ -307,6 +367,8 @@
     "@agentrail/contracts": ["@agentrail/contracts@workspace:packages/contracts"],
 
     "@agentrail/core": ["@agentrail/core@workspace:packages/core"],
+
+    "@agentrail/effectors": ["@agentrail/effectors@workspace:packages/effectors"],
 
     "@agentrail/gates": ["@agentrail/gates@workspace:packages/gates"],
 
@@ -344,11 +406,15 @@
 
     "@agentrail/store": ["@agentrail/store@workspace:packages/store"],
 
+    "@agentrail/telemetry": ["@agentrail/telemetry@workspace:packages/telemetry"],
+
     "@agentrail/verifier": ["@agentrail/verifier@workspace:packages/verifier"],
 
     "@agentrail/verify": ["@agentrail/verify@workspace:packages/verify"],
 
     "@agentrail/web": ["@agentrail/web@workspace:apps/web"],
+
+    "@agentrail/workflow": ["@agentrail/workflow@workspace:packages/workflow"],
 
     "@balena/dockerignore": ["@balena/dockerignore@1.0.2", "", {}, "sha512-wMue2Sy4GAVTk6Ic4tJVcnfdau+gx2EnG7S+uAEe+TWJFqE4YoWN4/H8MSLj4eYJKxGg26lZwboEniNiNwZQ6Q=="],
 

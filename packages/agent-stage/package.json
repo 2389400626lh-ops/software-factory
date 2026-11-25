@@ -1,0 +1,14 @@
+{
+  "name": "@agentrail/agent-stage",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@agentrail/contracts": "workspace:*",
+    "@agentrail/harness": "workspace:*",
+    "@agentrail/sandbox": "workspace:*",
+    "@agentrail/workflow": "workspace:*"
+  }
+}

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { RunActionRequest } from "@agentrail/contracts";
 import { appTokenProvider, createGitHubClient } from "@agentrail/github";
 import {
   type CredentialStore,
@@ -160,8 +161,14 @@ export async function prepareVerify(
   }
   return {
     start: () => void tick(),
-    actions: (id: string, request: { gate?: string }) =>
-      poller.rerun(id, request.gate ? [request.gate] : []),
+    actions: (id: string, request: RunActionRequest) =>
+      request.kind === "rerun_gate"
+        ? poller.rerun(id, request.gate ? [request.gate] : [])
+        : Promise.resolve({
+            ok: false as const,
+            error: `a verify-only factory has no handler for ${request.kind}`,
+            status: 501,
+          }),
     async close() {
       closed = true;
       clearTimeout(timer);

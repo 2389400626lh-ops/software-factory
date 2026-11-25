@@ -66,6 +66,10 @@ export const ROUTES = {
   events: "/api/v0/events",
   runEvents: "/api/v0/runs/:id/events",
   runActions: "/api/v0/runs/:id/actions",
+  workItems: "/api/v0/work-items",
+  estimate: "/api/v0/estimate",
+  workflows: "/api/v0/workflows",
+  blob: "/api/v0/blobs/:hash",
 } as const;
 
 const withId = (route: string, id: string) => route.replace(":id", encodeURIComponent(id));

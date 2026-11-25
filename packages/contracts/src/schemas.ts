@@ -11,6 +11,7 @@
 import type { ErrorObject, ValidateFunction } from "ajv";
 import Ajv2020 from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
+import agentSchema from "../../../schemas/v1beta1/agent.schema.json" with { type: "json" };
 import approvalPolicySchema from "../../../schemas/v1beta1/approval-policy.schema.json" with {
   type: "json",
 };
@@ -46,6 +47,7 @@ import workflowTemplateSchema from "../../../schemas/v1beta1/workflow-template.s
 };
 import type { EventEnvelope } from "./envelope.ts";
 import type {
+  Agent,
   ApprovalPolicy,
   ArtifactManifest,
   EvidenceCard,
@@ -108,6 +110,7 @@ export interface SchemaTypes {
   RunSummary: RunSummary;
   EvidenceCard: EvidenceCard;
   LedgerEntry: LedgerEntry;
+  Agent: Agent;
 }
 
 export type SchemaKind = keyof SchemaTypes;
@@ -157,6 +160,7 @@ const SCHEMAS: readonly SchemaEntry[] = [
   entry("run-summary", runSummarySchema, "RunSummary"),
   entry("evidence-card", evidenceCardSchema, "EvidenceCard"),
   entry("ledger-entry", ledgerEntrySchema, "LedgerEntry"),
+  entry("agent", agentSchema, "Agent"),
 ];
 
 const DOCUMENT_KINDS: ReadonlySet<string> = new Set<DocumentKind>([

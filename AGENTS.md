@@ -27,7 +27,7 @@ bun run format     # Biome, writes fixes
 ## Rules for task agents
 
 1. **Stay in your lane.** Change only the directories your task owns (listed in your brief). If you need a change elsewhere, describe it in your final report; the lead agent makes it.
-2. **Never edit the shared contracts** unless your task owns them: `packages/contracts/src/envelope.ts`, `packages/contracts/src/api.ts`, `packages/gates/src/contract.ts` and `packages/verify/src/contract.ts`. If you need a change, say so in your report.
+2. **Never edit the shared contracts** unless your task owns them: `packages/contracts/src/envelope.ts`, `packages/contracts/src/api.ts`, `packages/gates/src/contract.ts`, `packages/verify/src/contract.ts` and `packages/workflow/src/contract.ts`, plus the v1beta1 schemas under `schemas/`. If you need a change, say so in your report.
 3. **Don't hand-merge `bun.lock`.** The lead regenerates it after merging branches.
 4. **Docker:** name containers, networks and volumes `sf-p<phase>-<task>-*` (for example `sf-p1-02-verifier`), bind only to `127.0.0.1`, and use only your task's port range (Phase 1 tests bind port 0). Tear everything down when you finish (`docker compose down -v`).
 5. **No secrets** in files, logs, commits, fixtures or test output. Use obviously fake values (`test-token-…`). If a task truly needs a real credential, stop and say so in your report.

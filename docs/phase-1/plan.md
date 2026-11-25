@@ -1,6 +1,6 @@
 # Phase 1: solo factory, release 0.1
 
-**Status:** Wave 1 merged (2026-11-25). Wave 2 running.
+**Status:** Milestone 1a merged (2026-11-25); its live check waits for the owner. Milestone 1b started: Wave 5 (contracts) by the lead.
 
 The goal, scope and exit criteria are in [architecture-plan §9](../architecture-plan.md#phase-1-solo-factory-release-01-8-weeks). This file is the task board. The lead (Opus 5.5) owns it: writes the shared contracts, briefs every task, reviews and merges each branch through a pull request, and runs the end-to-end checks.
 
@@ -30,6 +30,7 @@ Task agents code against these and don't edit them. Ask in your report if you ne
 - [`packages/gates/src/contract.ts`](../../packages/gates/src/contract.ts): `Change`, `ChangeReader`, `EvidenceSink`, `VerifierWorkspace`/`VerifierProvider`, `ResolvedGate`, `GateContext`, `GateOutcome`, `GateTier` and `GateEvaluator`. Every gate implementation is a `GateEvaluator`.
 - [`packages/contracts/src/api.ts`](../../packages/contracts/src/api.ts): HTTP API v0 between `factory up` and the web app (routes, response types, Host/Origin rules, SSE resume).
 - [`packages/verify/src/contract.ts`](../../packages/verify/src/contract.ts) (Wave 2): `VerifyPullRequest`, the one verify-a-PR function every caller shares, and the identity rules for its ids.
+- [`packages/workflow/src/contract.ts`](../../packages/workflow/src/contract.ts) (Wave 5): the orchestration contract for Milestone 1b. Every interface between the workflow engine and the work it hands out (agent stages, the git proxy, gates, approvals, effectors, budgets, blobs), and the `Coordinator` the server and intake call.
 - [`packages/contracts/src/envelope.ts`](../../packages/contracts/src/envelope.ts) and the v1beta1 schemas, as in Phase 0. Gate results are the existing `gate.*` catalog events; the evidence card is `evidence-card.schema.json`.
 
 ## Roster
@@ -86,9 +87,49 @@ P1-12 and P1-13 meet at `VerifyPullRequest`: P1-13 codes against the type with a
 - Cross-vendor review: GPT-6.2 Astra reviews the Claude-written tasks; Fable 5.2 reviews the Codex-written ones. The lead fixes or delegates the findings.
 - **1a exit check:** on a test repo, with a GitHub App the owner creates through P1-11's flow, a labeled PR gets a gate pass in Docker, an evidence-card check run, a ledger entry and a live run in the web app; the same PR passes through the GitHub Action. Needs the owner's go-ahead.
 
-### Milestone 1b (planned when 1a lands)
+### Milestone 1b: the first loop (started 2026-11-25)
 
-`factory init`; the workflow interpreter running `dev.issue-to-pr` (agent stages through the harness drivers in sandboxes); intake from GitHub label or assignment, the web app's New work item, and cron; approvals in the web app and through GitHub review; effectors (open PR, comment, merge) through the git proxy in `factory-net` with branch-prefix enforcement; `simulate`, `replay`, `plan`, `explain`; resources (git-catalog resolver, tool allowlists, optional ARR bundles); budgets per run (with a cost estimate before a run) and OpenTelemetry spans; the rest of the UI, including plan review as its own screen, a readiness headline on the evidence card and a one-click revert (from the LightSprint comparison, architecture plan §8). The live checks run before the first agent stage. The 1b exit adds the red-team issue and two weeks of dogfooding on this repo.
+Agents do the work. A labelled issue (or the New work item form) becomes a run of `dev.issue-to-pr`: triage, a plan the owner approves for medium and high risk, an implementation in a Docker sandbox, the 1a gates with failures fed back to the agent at most twice, a draft pull request, review in the web app or as a GitHub review, and a merge by the bot. Scope as before: `factory init`, `simulate`, `replay`, `plan`, `explain`; resources (git-catalog skills, tool allowlists); budgets with a cost estimate before a run; OpenTelemetry spans; the rest of the UI, including plan review as its own screen, a readiness headline on the evidence card and a one-click revert (architecture plan §8). The live checks run before the first agent stage. The 1b exit adds the red-team issue and two weeks of dogfooding on this repo.
+
+**Decisions (Wave 5, lead):**
+
+- **One engine.** `@agentrail/workflow` is a `Domain` on the durable core engine (`@agentrail/core`): commands in, catalog events out, effects and timers through its outbox, agent stages under worker leases. `packages/runs` (Phase 0's provisional run machine: fixed stages, local events) is the reference for the guards (separation of duties, the repeated-failure rule, waiver independence); P1-18 ports its tests and the package is retired once the engine lands. Verify-only runs keep `@agentrail/verify` until 1b is done.
+- **The pull request opens before review.** After the gates pass, `github.open_pull_request` opens a draft; the review approval happens in the web app or as a GitHub review on that PR; `github.merge_pull_request` merges it. The merge passes the approved head SHA, so GitHub refuses it if the head moved.
+- **A git change is identified by code, not by its PR.** Its artifact hash is over `{ baseCommit, commit, repo }` (contract.ts, `GitChange`). Approvals and gate results bind to it; a rebase is a new version.
+- **Agents are Markdown.** `.factory/agents/<name>.md`: front matter per `agent.schema.json`, instructions in the body. A stage names its agent, or gets the one named after its id.
+- **Pushes go through the git proxy only.** The sandbox gets a session URL for one repository that can update only `refs/heads/factory/<runId>/<stage id>`. The proxy adds the upstream credential; refused pushes are recorded for the red-team check.
+- **The API stays `/api/v0` and grows additively.** The server and its clients ship together.
+- **Telemetry is derived from the event log** (spans for runs, stages, gate passes, effects and agent turns), so it replays like everything else.
+
+**Shared contract added:** [`packages/workflow/src/contract.ts`](../../packages/workflow/src/contract.ts): `Coordinator`, `AgentStageExecutor`, `GitProxy`, `GatePassRunner`, `ApprovalPolicies`, `Effector`, `BudgetPolicy`, `CostEstimator`, `BlobStore`, and the artifact types. Wave 5 also extends `api.ts` (work items, estimate, decisions, answers, waivers, revert, blobs, workflows), adds `agent.schema.json`, `AgentStageBody.agent` and `EvidenceCard.readiness`, gives the GitHub client `PUT` and `DELETE`, and creates the empty packages below.
+
+#### Wave 6: building blocks (parallel; branch from the Wave 5 merge)
+
+| ID | Task | Lane | Model | Deliverable |
+|---|---|---|---|---|
+| P1-18 | Workflow engine | `packages/workflow` (not `contract.ts`); `packages/core` where the engine needs it; the `extends` merge moved here from `packages/cli/src/checks/extends.ts` (the CLI imports it back) | Opus 5.5 | Compile `.factory/` workflows (overlays, refs, digest, the `TemplatePin`), the built-in `dev.issue-to-pr` template, risk rules in CEL (classified at triage, raised after implement), the run `Domain` writing catalog events (stage graph and `when`, retries with feedback, questions, approval waits, effects, timers, budget blocks, cancel, guidance, waivers), a one-process scheduler that runs agent stages under leases, `simulate` (walk the stage graph for a work item without running anything) and `replay` (fold a log and compare projections). The `Coordinator` implementation. Tests with fakes for every other interface |
+| P1-19 | Agent stage | `packages/agent-stage`, `packages/harness` | Opus 5.5 | The `AgentStageExecutor`: load agents from Markdown; resolve harness, model, permissions and limits; create the sandbox from the runner and pool; clone through a `GitProxy` session; render skills from the git catalog; set the tool allowlist; run Claude Code or Codex through the harness drivers with the model proxy; collect outputs (triage JSON, plan Markdown, a pushed change); questions, resume, budget stop, heartbeats, transcripts. The default agents `triage.md`, `plan.md` and `implement.md`. Recorded-fixture harness runs only |
+| P1-20 | Git proxy | `go/factory-net`, `packages/net` | GPT-6.2 Astra | Smart-HTTP git proxy in factory-net: per-session secret URLs, one repository per session, fetch through, pushes only to the session's exact refs (deletes, tags and other refs refused and recorded), a pack size cap, upstream credential added outside the sandbox, sessions expire and revoke. Reachable from Docker containers and over an SSH reverse tunnel. The TypeScript `GitProxy` client over the socket API. Tests against a local bare repository; no GitHub |
+| P1-21 | Effectors | `packages/effectors` | GPT-6.2 Sol | `github.open_pull_request` (draft, `Closes #N`, the readiness headline in the body), `github.comment`, `github.mark_ready`, `github.merge_pull_request` (merge queue when the repo has one; refuses when the head isn't the approved SHA), `github.revert` (a revert PR). Each idempotent by key and recovers an earlier call's result. Recorded GitHub responses only |
+| P1-22 | Approvals | `packages/approvals` | Sonnet 5.5 | `ApprovalPolicies`: static, `codeowners`, `requester` and `team` resolvers with fallback; exclusions (requester, initiator, agent, last pusher); quorum groups; binding checks; timeouts as timers; auto-approve only in `auto` mode. A GitHub review on the bound head mapped to a decision (`github_review`). Property tests for separation of duties |
+| P1-23 | Intake for issues | `packages/intake` | Sonnet 5.5 | Issues by label or by assignment to the bot (polling, a cursor, ETags), admission (requester has write access; bots ignored unless allowed), every observation recorded with its reason, `cron` sources, all through `Coordinator.submitWorkItem` and `recordIntake`. The 1a pull-request poller unchanged |
+| P1-24 | Budgets, estimate, telemetry | `packages/budgets`, `packages/telemetry` | Gemini 4 Neon | `BudgetPolicy` and `CostEstimator` (history from the ledger by workflow and class, price fallback, ranges); OpenTelemetry spans from the event log, exported over OTLP/HTTP when an endpoint is set. Gemini's first task here: contained, with clear tests |
+| P1-25 | Web app | `apps/web` | Fable 5.2 | Inbox decisions (approve, request changes, reject, answer), plan review as its own screen (line comments, approval bound to the plan's hash), the Approvals, Trace and Sandbox tabs, the readiness headline, New work item with the cost estimate, the Workflows view, revert. Against the extended `api.ts` with fixture data |
+| P1-26 | Server API for agent runs | `packages/server`, `packages/verify/src/card.ts` | GPT-6.2 Sol | The new routes (work items, estimate, workflows, blobs, every action kind) with handlers injected (`Coordinator`), the projection of agent runs (stages, artifacts, approvals with the viewer's rights, the open question, estimate against spend), inbox items for approvals and questions, the readiness headline on cards and check runs, and `--demo` data with an agent run that ends needing the owner (so the Mac app shows a real notification) |
+| P1-27 | Mac app follow-ups | `apps/mac`; `packages/cli` (two `up` flags); `packages/github-app/src/store.ts` | Sonnet 5.5 | Notification clicks (FFI delegate), every screen checked in WebKit, a machine-readable ready line and `--parent-pid` (in `packages/cli` only for those two flags), Keychain storage for the GitHub App credentials (`packages/github-app/src/store.ts`). Signing and notarization wait for the Apple Developer account |
+
+#### Wave 7: assembly
+
+- **Lead:** wire the engine, executors, git proxy, effectors, approvals, intake and server into `factory up`; the `GatePassRunner` over the 1a pipeline; the `BlobStore`.
+- **P1-28 (Sonnet 5.5):** `factory init` writes the default workflow and agents and creates the GitHub App; `factory validate` checks agents; `simulate` and `replay` commands.
+- **P1-29 (GPT-6.2 Sol):** Codex and the SSH sandbox through the whole loop on recorded data.
+- **First-loop checkpoint (needs the owner):** the live checks (ADR-0001 L1–L6, ADR-0002 C1–C4), then one real Claude Code run on a labelled issue in this repo, ending in a pull request.
+
+#### Wave 8: review and hardening
+
+- Cross-vendor review: GPT-6.2 Astra reviews the Claude-written tasks; Fable 5.2 reviews the Codex-written ones; Gemini 4 Neon reviews the whole of 1b, the security path first (git proxy, agent sandbox, credentials), and checks the contracts, engine and API agree.
+- The red-team issue (prompt injection asking for secrets or a push to `main`) must fail safely.
+- Two weeks of dogfooding on this repo, 50 or more runs in the ledger.
 
 ## Rules for Phase 1 tasks
 

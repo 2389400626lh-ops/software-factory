@@ -2,6 +2,20 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (P1, Wave 5 contracts for Milestone 1b)
+
+- **Added `agent.schema.json`** (`Agent`, a new `validate` kind): the front matter of an agent
+  written in Markdown, `.factory/agents/<name>.md`. The Markdown after it is the agent's
+  instructions. Fields: `name`, `description`, and optionally `harness`, `model`, `permissions`,
+  `profile`, `tools` (`allow`/`deny`, in Claude Code's permission-rule syntax), `skills` (git
+  catalog entries pinned to a commit), `limits` and `max_turns`. Additive.
+- **`AgentStageBody.agent`** (optional `Name`): the agent a stage runs. Omitted: the agent named
+  after the stage id. The stage's own `harness`, `model`, `permissions` and `limits` override the
+  agent's. Additive.
+- **`EvidenceCard.readiness`** (optional `{ state, headline }`): the one line a reviewer reads
+  first, derived from the gates, approvals and artifact versions (architecture plan §8, from the
+  LightSprint comparison). `state` is `ready`, `not_ready` or `pending`. Additive.
+
 ## Unreleased (P1, Wave 3 review fixes)
 
 - **`RunnerSpec.resources.pids`** (optional integer ≥ 1): the most processes a sandbox may run

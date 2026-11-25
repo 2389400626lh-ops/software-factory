@@ -68,6 +68,25 @@
     "gateSummary": {
       "$ref": "run-summary.schema.json#/$defs/GateSummary"
     },
+    "readiness": {
+      "description": "One line a reviewer reads first: whether the change is ready for a decision, and the main reason if not. Derived from the gates, approvals and artifact versions; never set by the agent.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "headline"],
+      "properties": {
+        "state": {
+          "description": "'ready': every mandatory gate passed on the current version and only a decision is left. 'not_ready': something must change first. 'pending': gates are still running.",
+          "type": "string",
+          "enum": ["ready", "not_ready", "pending"]
+        },
+        "headline": {
+          "description": "Such as 'Ready for review: 7 of 7 required checks passed, 1 advisory warning' or 'Not ready: tests fail on head (2 failures)'.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      }
+    },
     "claims": {
       "description": "What the agent says about its work. Not verified by any gate.",
       "type": "array",
