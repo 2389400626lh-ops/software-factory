@@ -6,7 +6,7 @@ import { type CommandGroup, CommandMenu } from "@/components/ui/command-menu";
 import { toast } from "@/components/ui/toaster";
 import { useFactory, useMe, usePeople, useRuns } from "@/data/react";
 import { usePrefs } from "@/theme/prefs";
-import { NAV_ITEMS, type NavPath } from "./Shell";
+import { type NavPath, navItems } from "./Shell";
 
 export function CommandPalette({
   onClose,
@@ -19,7 +19,7 @@ export function CommandPalette({
   const runs = useRuns();
   const people = usePeople();
   const me = useMe();
-  const { controls } = useFactory();
+  const { client, controls } = useFactory();
   const { toggleTheme, scope, setScope } = usePrefs();
 
   useEffect(() => {
@@ -43,7 +43,11 @@ export function CommandPalette({
       {
         id: "go",
         label: "Go to",
-        commands: NAV_ITEMS.map((n) => ({ id: `go:${n.to}`, label: n.label, keywords: n.to })),
+        commands: navItems(client.capabilities).map((n) => ({
+          id: `go:${n.to}`,
+          label: n.label,
+          keywords: n.to,
+        })),
       },
       {
         id: "runs",
@@ -67,6 +71,16 @@ export function CommandPalette({
             keywords: "stale interdiff",
           },
           { id: "sim:r_d41a", label: "Simulate: plan changes for the RDS bump", keywords: "stale" },
+          {
+            id: "rebase-clean:r_8f2c",
+            label: "Simulate: #482 rebased onto main, applied cleanly",
+            keywords: "rebase carry over patch-id",
+          },
+          {
+            id: "rebase-conflict:r_8f2c",
+            label: "Simulate: #482 rebased onto main with conflicts",
+            keywords: "rebase stale patch-id",
+          },
           ...[...people.values()]
             .filter((p) => p.kind === "user" && p.id !== me.id)
             .map((p) => ({
@@ -78,7 +92,7 @@ export function CommandPalette({
       });
     }
     return g;
-  }, [runs.data, people, me.id, controls, scope]);
+  }, [runs.data, people, me.id, controls, scope, client.capabilities]);
 
   const run = (id: string) => {
     const [kind, arg] = id.split(/:(.*)/s) as [string, string | undefined];
@@ -90,6 +104,15 @@ export function CommandPalette({
       controls.simulateNewVersion(arg);
       toast.info("New artifact version pushed", {
         description: "Approvals on the old hash are struck out; gates re-run.",
+      });
+    }
+    if ((kind === "rebase-clean" || kind === "rebase-conflict") && arg && controls) {
+      const clean = kind === "rebase-clean";
+      controls.simulateRebase(arg, clean);
+      toast.info(clean ? "Rebased cleanly" : "Rebased with conflicts", {
+        description: clean
+          ? "Same patch-id, clean rebase: approvals carry over; gates re-run on the new base."
+          : "The rebase needed conflict resolution: approvals are struck out, even with the same patch-id.",
       });
     }
     if (kind === "as" && arg && controls) {

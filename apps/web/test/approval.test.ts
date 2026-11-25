@@ -3,12 +3,15 @@ import { describe, expect, it } from "vitest";
 import {
   type ApprovalInput,
   bindingOf,
+  carriesOver,
   checkApproval,
   exclusionFor,
+  explainBinding,
   frictionFor,
   hardBlockers,
   latestDecisions,
   mandatoryGatesPass,
+  nextArtifact,
   quorumStatus,
   staleApprovers,
 } from "../src/model/approval.ts";
@@ -28,40 +31,105 @@ const codes = (i: ApprovalInput) => {
   return c.ok ? [] : c.blockers.map((b) => b.code);
 };
 
-describe("approval binding", () => {
+describe("approval binding (§5.5 Rebases and approvals: the server's rule)", () => {
+  const v1 = artifact({ hash: HASH, patchId: "p1", version: 1 });
+  const rebased = (clean: boolean, patchId = "p1") =>
+    nextArtifact(
+      v1,
+      artifact({ hash: HASH2, patchId, version: 2, rebase: { fromHash: HASH, clean } }),
+    );
+
   it("is current for the same hash", () => {
     expect(bindingOf(approval(), artifact())).toBe("current");
   });
 
-  it("goes stale when the hash changes and the patch changes", () => {
-    expect(bindingOf(approval(), artifact({ hash: HASH2, patchId: "p2" }))).toBe("stale");
+  it("carries over a rebase that applied cleanly and kept the patch-id", () => {
+    const v2 = rebased(true);
+    expect(v2.carriedFrom).toEqual([HASH]);
+    expect(bindingOf(approval(), v2)).toBe("carried_over");
+    expect(explainBinding(approval(), v2)).toMatch(/applied cleanly/);
   });
 
-  it("carries over a clean rebase with the same patch-id", () => {
-    expect(bindingOf(approval(), artifact({ hash: HASH2, patchId: "p1" }))).toBe("carried_over");
+  it("goes stale when the rebase needed conflict resolution, even with the same patch-id", () => {
+    const v2 = rebased(false, "p1");
+    expect(v2.carriedFrom).toBeUndefined();
+    expect(bindingOf(approval(), v2)).toBe("stale");
+    expect(explainBinding(approval(), v2)).toMatch(/didn't apply cleanly/);
+  });
+
+  it("goes stale when a clean rebase changed the patch-id", () => {
+    const v2 = rebased(true, "p2");
+    expect(bindingOf(approval(), v2)).toBe("stale");
+    expect(explainBinding(approval(), v2)).toMatch(/patch-id changed/);
+  });
+
+  it("goes stale on a matching patch-id that isn't a rebase (the old UI rule carried it over)", () => {
+    const v2 = nextArtifact(v1, artifact({ hash: HASH2, patchId: "p1", version: 2 }));
+    expect(bindingOf(approval(), v2)).toBe("stale");
   });
 
   it("goes stale without a patch-id to compare", () => {
-    expect(
-      bindingOf(approval({ patchId: undefined }), artifact({ hash: HASH2, patchId: undefined })),
-    ).toBe("stale");
+    const v2 = nextArtifact(
+      artifact({ patchId: undefined }),
+      artifact({
+        hash: HASH2,
+        patchId: undefined,
+        version: 2,
+        rebase: { fromHash: HASH, clean: true },
+      }),
+    );
+    expect(bindingOf(approval(), v2)).toBe("stale");
   });
 
-  it("property: any new hash with a different patch-id strikes the approval out", () => {
+  it("chains through several clean rebases, and a dirty one breaks the chain", () => {
+    const HASH3 = `sha256:${"c".repeat(64)}`;
+    const v2 = rebased(true);
+    const v3 = nextArtifact(
+      v2,
+      artifact({
+        hash: HASH3,
+        patchId: "p1",
+        version: 3,
+        rebase: { fromHash: HASH2, clean: true },
+      }),
+    );
+    expect(v3.carriedFrom).toEqual([HASH, HASH2]);
+    expect(bindingOf(approval(), v3)).toBe("carried_over");
+    const v3dirty = nextArtifact(
+      v2,
+      artifact({
+        hash: HASH3,
+        patchId: "p1",
+        version: 3,
+        rebase: { fromHash: HASH2, clean: false },
+      }),
+    );
+    expect(bindingOf(approval(), v3dirty)).toBe("stale");
+  });
+
+  it("property: carry-over needs a clean rebase of the previous hash with the same patch-id", () => {
     fc.assert(
       fc.property(
         fc.string({ minLength: 1 }),
         fc.string({ minLength: 1 }),
-        fc.string(),
-        fc.string(),
-        (h1, h2, p1, p2) => {
-          fc.pre(h1 !== h2 && p1 !== p2);
-          expect(bindingOf({ artifactHash: h1, patchId: p1 }, { hash: h2, patchId: p2 })).toBe(
-            "stale",
-          );
-          expect(bindingOf({ artifactHash: h1, patchId: p1 }, { hash: h1, patchId: p2 })).toBe(
-            "current",
-          );
+        fc.option(fc.string({ minLength: 1 }), { nil: undefined }),
+        fc.option(fc.string({ minLength: 1 }), { nil: undefined }),
+        fc.option(fc.boolean(), { nil: undefined }),
+        (h1, h2, p1, p2, clean) => {
+          fc.pre(h1 !== h2);
+          const prev = { type: "git/pull_request", hash: h1, patchId: p1, version: 1 };
+          const next = nextArtifact(prev, {
+            type: "git/pull_request",
+            hash: h2,
+            patchId: p2,
+            version: 2,
+            ...(clean === undefined ? {} : { rebase: { fromHash: h1, clean } }),
+          });
+          const expected =
+            clean === true && p1 !== undefined && p1 === p2 ? "carried_over" : "stale";
+          expect(bindingOf({ artifactHash: h1 }, next)).toBe(expected);
+          expect(carriesOver(prev, next)).toBe(expected === "carried_over");
+          expect(bindingOf({ artifactHash: h2 }, next)).toBe("current");
         },
       ),
     );
@@ -70,7 +138,7 @@ describe("approval binding", () => {
   it("lists people whose approval went stale", () => {
     const approvals = [
       approval({ approverId: "u_a" }),
-      approval({ id: "ap2", approverId: "u_b", artifactHash: HASH2, patchId: "p2" }),
+      approval({ id: "ap2", approverId: "u_b", artifactHash: HASH2 }),
     ];
     expect(staleApprovers(approvals, artifact({ hash: HASH2, patchId: "p2" }))).toEqual(["u_a"]);
   });
@@ -199,8 +267,8 @@ describe("quorum", () => {
     const a = artifact({ hash: HASH2, patchId: "p2" });
     const approvals = [
       approval({ approverId: "u_a" }), // stale: old hash and patch
-      approval({ id: "ap2", approverId: "u_req", artifactHash: HASH2, patchId: "p2" }), // requester
-      approval({ id: "ap3", approverId: "u_z", artifactHash: HASH2, patchId: "p2" }), // not eligible
+      approval({ id: "ap2", approverId: "u_req", artifactHash: HASH2 }), // requester
+      approval({ id: "ap3", approverId: "u_z", artifactHash: HASH2 }), // not eligible
     ];
     expect(quorumStatus(run({ artifact: a }), policy(), approvals, a, people).have).toBe(0);
   });

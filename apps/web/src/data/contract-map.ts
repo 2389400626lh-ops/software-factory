@@ -1,0 +1,861 @@
+/**
+ * Mapping from the contract read models (API v0, `@agentrail/contracts`) onto the UI's view types.
+ *
+ * The UI already uses the generated types where they mean the same thing (risk tier, run status,
+ * stage rail, gate kind, findings, evidence links, file changes). What is mapped here are the view
+ * types the screens are built on: ids instead of embedded principals, epoch ms instead of RFC 3339,
+ * one flat gate list across artifact versions, and timeline entries instead of raw events.
+ * apps/web/README.md ("UI types kept") lists each one and why it stays.
+ *
+ * Pure functions, no I/O. Every function takes the contract type exactly as API v0 sends it.
+ */
+import type {
+  ApprovalChannel,
+  BoundArtifact,
+  ApprovalRecord as ContractApprovalRecord,
+  AttemptSummary as ContractAttemptSummary,
+  Decision as ContractDecision,
+  InboxItem as ContractInboxItem,
+  Principal as ContractPrincipal,
+  RunSummary as ContractRunSummary,
+  EventType,
+  EvidenceCard,
+  FactoryEvent,
+  FanoutBranchRow,
+  FanoutView,
+  GateRow,
+  GateSummary,
+  QuorumProgress,
+  RunDetailResponse,
+  StageRailItem,
+} from "@agentrail/contracts";
+import type { RunEvent } from "../model/events.ts";
+import type {
+  ApprovalPolicy,
+  ApprovalRecord,
+  ArtifactRef,
+  AttemptSummary,
+  BlockedInfo,
+  BlockedReason,
+  Candidate,
+  CandidateStatus,
+  Decision,
+  Domain,
+  FanoutState,
+  GateEvidence,
+  InboxItem,
+  InboxSection,
+  Principal,
+  Question,
+  RunDetail,
+  RunSummary,
+  TimelineEntry,
+  TimelineKind,
+} from "../model/types.ts";
+
+/** Epoch ms from an RFC 3339 timestamp; 0 when it is missing or unreadable. */
+export const ms = (t: string | undefined): number => {
+  if (t === undefined) return 0;
+  const n = Date.parse(t);
+  return Number.isNaN(n) ? 0 : n;
+};
+
+const MINUTE = 60_000;
+
+/* ------------------------------------------------------------------ principals */
+
+/**
+ * People and agents. The contract has four kinds; the UI needs to know only whether someone is a
+ * person who could approve: bots and the system count as agents, and a team stays a "user" so it
+ * can own an Inbox row.
+ */
+export function toPrincipal(p: ContractPrincipal): Principal {
+  const name = p.displayName ?? p.id;
+  return {
+    id: p.id,
+    name,
+    kind: p.kind === "bot" || p.kind === "system" ? "agent" : "user",
+    handle: (p.displayName?.split(" ")[0] ?? p.id).toLowerCase(),
+  };
+}
+
+/** Every principal a run summary names, for the people map. */
+export function principalsOf(run: ContractRunSummary): ContractPrincipal[] {
+  return [
+    run.requester,
+    run.initiator,
+    run.lastPusher,
+    run.waiting?.owner,
+    ...(run.approvals?.eligible ?? []),
+  ].filter((p): p is ContractPrincipal => p !== undefined);
+}
+
+/* ------------------------------------------------------------------ run summary */
+
+const DOMAINS: ReadonlySet<string> = new Set(["software", "perf", "sre", "devops", "pm", "meta"]);
+
+const domainOf = (run: ContractRunSummary): Domain => {
+  const d = run.workItem.domain ?? run.workflow.name.split(".")[0];
+  return d !== undefined && DOMAINS.has(d) ? (d as Domain) : "software";
+};
+
+/** Counts for list rows: the UI folds failed and error together as "failing". */
+export const toGateCounts = (g: GateSummary | undefined): RunSummary["gates"] =>
+  g === undefined
+    ? { passed: 0, total: 0, advisoryFindings: 0, failing: 0 }
+    : {
+        passed: g.passed + g.waived,
+        total: g.total,
+        advisoryFindings: g.advisory,
+        failing: g.failed + g.error,
+      };
+
+const BLOCKED_REASONS: ReadonlySet<string> = new Set<BlockedReason>([
+  "gate_failed",
+  "gate_error",
+  "needs_connection",
+  "budget_exceeded",
+  "no_capacity",
+  "waiting_on_dependency",
+  "policy_denied",
+  "conflict",
+]);
+
+const isBlockedReason = (r: string | undefined): r is BlockedReason =>
+  r !== undefined && BLOCKED_REASONS.has(r);
+
+function blockedOf(run: ContractRunSummary): BlockedInfo | undefined {
+  if (run.blocked === undefined) return undefined;
+  const b = run.blocked;
+  const parts = [
+    run.detail,
+    b.gate && `gate ${b.gate}`,
+    b.retries && `retries ${b.retries.used}/${b.retries.max}`,
+    b.connection && `connection ${b.connection}`,
+    b.pool && `pool ${b.pool}`,
+    b.dependsOn && `waits on ${b.dependsOn}`,
+    b.conflictsWith && `conflicts with ${b.conflictsWith}`,
+  ].filter((x): x is string => typeof x === "string" && x.length > 0);
+  return {
+    reason: b.reason,
+    ownerId: run.waiting?.owner.id ?? "",
+    detail: parts.join(" · ") || b.reason,
+  };
+}
+
+/** Kinds of stage that only a run with an agent or a person in the loop has. */
+const NOT_VERIFY_ONLY: ReadonlySet<string> = new Set(["agent", "approval", "fanout", "loop"]);
+
+/**
+ * A verify-only run checks an existing change: no agent stage and no approval stage (§9, 1a).
+ * With the run's events, a `gate.pass_started` with trigger `verify_only` also says so.
+ */
+export function isVerifyOnly(
+  stages: readonly StageRailItem[],
+  events: readonly FactoryEvent[] = [],
+): boolean {
+  if (events.some((e) => e.type === "gate.pass_started" && e.payload.trigger === "verify_only"))
+    return true;
+  return stages.length > 0 && stages.every((s) => !NOT_VERIFY_ONLY.has(s.kind));
+}
+
+export function toRunSummary(run: ContractRunSummary): RunSummary {
+  const requester = run.requester ?? run.initiator;
+  const out: RunSummary = {
+    id: run.id,
+    template: { name: run.workflow.name, version: run.workflow.version },
+    domain: domainOf(run),
+    title: run.workItem.title,
+    workItem: {
+      id: run.workItem.id,
+      source: run.workItem.sourceType ?? "",
+      ref: run.workItem.externalId ?? run.workItem.id,
+    },
+    state: run.status,
+    requesterId: requester?.id ?? "system",
+    startedById: run.initiator?.id ?? requester?.id ?? "system",
+    stages: run.stages,
+    gates: toGateCounts(run.gates),
+    costUsd: run.cost.usd,
+    agentMinutes: Math.round(run.time.activeMs / MINUTE),
+    wallMinutes: Math.round(run.time.wallMs / MINUTE),
+    startedAt: ms(run.createdAt),
+    updatedAt: ms(run.updatedAt),
+    autonomy: run.autonomyMode ?? "approve",
+  };
+  const blocked = blockedOf(run);
+  if (blocked) out.blocked = blocked;
+  if (run.riskTier) out.risk = run.riskTier;
+  if (run.lastPusher) out.lastPusherId = run.lastPusher.id;
+  if (run.parentRunId) out.parentRunId = run.parentRunId;
+  if (run.artifact) out.artifactHash = run.artifact.hash;
+  if (run.approvals?.eligible) out.eligibleApproverIds = run.approvals.eligible.map((p) => p.id);
+  if (isVerifyOnly(run.stages)) out.verifyOnly = true;
+  return out;
+}
+
+/* ------------------------------------------------------------------ artifacts and gates */
+
+export function toArtifactRef(a: BoundArtifact): ArtifactRef {
+  const out: ArtifactRef = { type: a.type, hash: a.hash, version: a.version ?? 1 };
+  if (a.label) out.label = a.label;
+  if (a.url) out.url = a.url;
+  const git = a.git;
+  if (git) {
+    if (git.patchId) out.patchId = git.patchId;
+    if (git.repo) out.repo = git.repo;
+    if (git.pullRequest) {
+      out.pr = { number: git.pullRequest.number, headSha: git.commit };
+      if (git.pullRequest.url) out.pr.url = git.pullRequest.url;
+    }
+    if (git.baseRef && git.baseCommit) out.base = { ref: git.baseRef, sha: git.baseCommit };
+  }
+  return out;
+}
+
+/** One gate row: a pending or running gate takes its state as its result. */
+export function toGateEvidence(row: GateRow): GateEvidence {
+  const out: GateEvidence = {
+    gate: row.name,
+    kind: row.kind,
+    enforcement: row.enforcement,
+    result: row.state === "done" ? (row.result ?? "error") : row.state,
+    summary: row.summary ?? (row.state === "done" ? (row.result ?? "") : row.state),
+    artifactHash: row.artifactHash,
+  };
+  if (row.detail) out.detail = row.detail;
+  if (row.reproduce) out.reproduce = row.reproduce;
+  if (row.findings) out.findings = row.findings;
+  if (row.evidence) out.evidence = row.evidence;
+  if (row.durationMs !== undefined) out.durationMs = row.durationMs;
+  if (row.flaky) out.flaky = true;
+  if (row.cached) out.cached = true;
+  if (row.judge) out.judge = row.judge;
+  if (row.waiver) out.waiver = { by: row.waiver.by.id, reason: row.waiver.reason };
+  return out;
+}
+
+/** Every card's gate rows, newest card first, one row per (gate, artifact hash). */
+export function flattenEvidence(cards: readonly EvidenceCard[]): GateEvidence[] {
+  const seen = new Set<string>();
+  const out: GateEvidence[] = [];
+  for (const card of cards) {
+    for (const row of card.gates) {
+      const key = `${row.name}@${row.artifactHash}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(toGateEvidence(row));
+    }
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ approvals */
+
+/** The UI shows three decisions. An edit or a response asks for something other than approval. */
+const DECISION: Record<ContractDecision, Decision> = {
+  approve: "approve",
+  reject: "reject",
+  request_changes: "request_changes",
+  edit: "request_changes",
+  respond: "request_changes",
+};
+
+const CHANNEL: Record<ApprovalChannel, ApprovalRecord["channel"]> = {
+  web: "web",
+  github_review: "github",
+  slack: "slack",
+  teams: "slack",
+  mobile_push: "mobile",
+};
+
+export function toApprovalRecord(a: ContractApprovalRecord, i: number): ApprovalRecord {
+  const out: ApprovalRecord = {
+    id: `${a.by.id}:${a.hash}:${i}`,
+    approverId: a.by.id,
+    decision: DECISION[a.decision],
+    artifactHash: a.hash,
+    at: ms(a.at),
+    channel: a.channel ? CHANNEL[a.channel] : "web",
+  };
+  if (a.comment) out.reason = a.comment;
+  return out;
+}
+
+/**
+ * The earlier hashes whose approvals the server carried over to `current`: the chain of
+ * `approval.carried_over` events ending at it, plus any decision the server still counts
+ * (`stale: false`) on another hash. The server's word is final (§5.5).
+ */
+export function carriedFromOf(
+  current: string,
+  events: readonly FactoryEvent[],
+  approvals: readonly ContractApprovalRecord[],
+): string[] {
+  const back = new Map<string, string>();
+  for (const e of events)
+    if (e.type === "approval.carried_over") back.set(e.payload.to.hash, e.payload.from.hash);
+  const out: string[] = [];
+  let h = back.get(current);
+  while (h !== undefined && !out.includes(h) && h !== current) {
+    out.unshift(h);
+    h = back.get(h);
+  }
+  for (const a of approvals)
+    if (!a.stale && a.hash !== current && !out.includes(a.hash)) out.push(a.hash);
+  return out;
+}
+
+function policyOf(q: QuorumProgress | undefined): ApprovalPolicy | undefined {
+  if (q === undefined) return undefined;
+  const group = q.groups?.[0];
+  return {
+    groupLabel: group?.label ?? group?.group ?? "approvers",
+    eligible: (q.eligible ?? []).map((p) => p.id),
+    required: q.required,
+    exclude: ["requester", "run_starter", "agent", "last_pusher"],
+  };
+}
+
+const ATTEMPT_OUTCOME: Record<ContractAttemptSummary["outcome"], AttemptSummary["outcome"]> = {
+  passed: "passed",
+  gate_failed: "failed_gates",
+  changes_requested: "changes_requested",
+  error: "error",
+  running: "running",
+  canceled: "canceled",
+};
+
+export function toAttempt(a: ContractAttemptSummary): AttemptSummary {
+  const out: AttemptSummary = {
+    n: a.attempt,
+    outcome: ATTEMPT_OUTCOME[a.outcome],
+    summary: a.summary,
+  };
+  if (a.failedGates) out.failedGates = a.failedGates;
+  if (a.feedbackSent) out.feedbackSent = true;
+  return out;
+}
+
+/* ------------------------------------------------------------------ fanout */
+
+const BRANCH_STATUS: Record<FanoutBranchRow["state"], CandidateStatus> = {
+  queued: "queued",
+  running: "running",
+  candidate: "passed",
+  kept: "kept",
+  dropped: "passed",
+  disqualified: "disqualified",
+  failed: "disqualified",
+  canceled: "disqualified",
+};
+
+export function toFanout(f: FanoutView, runStartedAt: number): FanoutState {
+  const candidates: Candidate[] = f.branches.map((b) => {
+    const c: Candidate = {
+      id: b.branch,
+      generation: b.iteration ?? f.iteration ?? 1,
+      idea: b.summary ?? b.branch,
+      status: BRANCH_STATUS[b.state],
+      gatesPassed: b.gates.passed,
+      gatesTotal: b.gates.total,
+      diffLines: b.diffLines ?? 0,
+      costUsd: b.cost?.usd ?? 0,
+    };
+    if (b.score) {
+      c.speedup = b.score.value;
+      if (b.score.plusMinus !== undefined) c.ci = b.score.plusMinus;
+    }
+    if (b.failedGate)
+      c.disqualifiedBy = { gate: b.failedGate.name, reason: b.failedGate.detail ?? "" };
+    if (b.worker) c.runner = b.worker;
+    if (b.startedAt) c.startMs = ms(b.startedAt) - runStartedAt;
+    if (b.endedAt) c.endMs = ms(b.endedAt) - runStartedAt;
+    return c;
+  });
+  return {
+    generation: f.iteration ?? 1,
+    maxGenerations: f.maxIterations ?? f.iteration ?? 1,
+    width: f.width,
+    baselineNoisePct: +((f.baseline?.noise ?? 0) * 100).toFixed(2),
+    minEffectPct: +((f.baseline?.minEffect ?? 0) * 100).toFixed(2),
+    guard: f.guards?.join("; ") ?? "",
+    candidates,
+    blackboard: f.blackboard.map((n) => ({
+      id: n.id,
+      candidateId: n.branch,
+      text: n.text,
+      at: ms(n.at),
+    })),
+    selection: f.next ?? f.strategy ?? "",
+  };
+}
+
+/* ------------------------------------------------------------------ events */
+
+/** The run an event belongs to: its payload's runId, or a `run:<id>` stream. */
+export function runIdOf(e: FactoryEvent): string {
+  const p = e.payload as { runId?: unknown };
+  if (typeof p.runId === "string") return p.runId;
+  return e.stream.startsWith("run:") ? e.stream.slice(4) : "";
+}
+
+function actorOf(e: FactoryEvent, people?: ReadonlyMap<string, Principal>): string {
+  const a = e.actor;
+  switch (a.kind) {
+    case "user":
+      return people?.get(a.id)?.name ?? a.id;
+    case "agent":
+      return a.harness;
+    case "system":
+      return a.component;
+    case "effector":
+      return a.name;
+  }
+}
+
+type Narrative = { kind: TimelineKind; text: string; detail?: string };
+
+const stage = (s: { id: string; attempt: number }) =>
+  s.attempt > 1 ? `${s.id} (attempt ${s.attempt})` : s.id;
+const hashShort = (h: string) => {
+  const hex = h.includes(":") ? (h.split(":")[1] ?? h) : h;
+  return hex.slice(0, 7);
+};
+
+/** Every catalog event type `narrate` has a sentence for; a test checks it against the schema. */
+export const NARRATED_EVENT_TYPES = [
+  "intake.event_received",
+  "work_item.created",
+  "work_item.classified",
+  "run.created",
+  "run.status_changed",
+  "run.risk_classified",
+  "run.input_requested",
+  "run.input_received",
+  "stage.started",
+  "stage.skipped",
+  "stage.submitted",
+  "stage.completed",
+  "stage.retry_scheduled",
+  "gate.pass_started",
+  "gate.result_recorded",
+  "gate.waived",
+  "gate.inconclusive_resolved",
+  "gate.pass_completed",
+  "approval.requested",
+  "approval.decided",
+  "approval.auto_approved",
+  "approval.satisfied",
+  "approval.invalidated",
+  "approval.carried_over",
+  "approval.reminder_sent",
+  "approval.escalated",
+  "approval.expired",
+  "artifact.recorded",
+  "artifact.tombstoned",
+  "effect.requested",
+  "effect.started",
+  "effect.succeeded",
+  "effect.failed",
+  "lease.granted",
+  "lease.renewed",
+  "lease.released",
+  "lease.expired",
+  "lease.conflict_detected",
+  "coordinator.epoch_bumped",
+  "timer.set",
+  "timer.fired",
+  "timer.canceled",
+  "fanout.started",
+  "fanout.branch_completed",
+  "fanout.selected",
+  "fanout.integrated",
+  "loop.iteration_started",
+  "loop.completed",
+  "blackboard.note_appended",
+] as const satisfies readonly EventType[];
+
+/** Fails the typecheck if the catalog gains a type the list above lacks. */
+type Unlisted = Exclude<EventType, (typeof NARRATED_EVENT_TYPES)[number]>;
+const allListed: [Unlisted] extends [never] ? true : Unlisted = true;
+void allListed;
+
+/**
+ * One sentence per catalog event, for the Timeline. The switch is exhaustive over the catalog, so a
+ * new event type fails the typecheck here until it has a sentence.
+ */
+export function narrate(e: FactoryEvent): Narrative {
+  switch (e.type) {
+    case "intake.event_received":
+      return {
+        kind: "system",
+        text: `Intake ${e.payload.outcome}: ${e.payload.sourceType}${e.payload.externalId ? ` ${e.payload.externalId}` : ""}`,
+        detail: e.payload.reason,
+      };
+    case "work_item.created":
+      return { kind: "system", text: `Work item created: ${e.payload.workItem.title}` };
+    case "work_item.classified":
+      return {
+        kind: "system",
+        text: `Work item classified${e.payload.riskTier ? ` as ${e.payload.riskTier} risk` : ""}`,
+        ...(e.payload.class ? { detail: e.payload.class } : {}),
+      };
+    case "run.created":
+      return {
+        kind: "system",
+        text: `Run created from ${e.payload.template.name} v${e.payload.template.version}`,
+      };
+    case "run.status_changed":
+      return {
+        kind: "system",
+        text: `Run is ${e.payload.to.replace(/_/g, " ")}${e.payload.reason ? `: ${e.payload.reason}` : ""}`,
+        ...(e.payload.detail ? { detail: e.payload.detail } : {}),
+      };
+    case "run.risk_classified":
+      return { kind: "system", text: `Risk classified as ${e.payload.tier}` };
+    case "run.input_requested":
+      return { kind: "agent", text: "Asked a question", detail: e.payload.question };
+    case "run.input_received":
+      return { kind: "human", text: "Answered the question", detail: e.payload.answer };
+    case "stage.started":
+      return { kind: "stage", text: `${stage(e.payload.stage)} started` };
+    case "stage.skipped":
+      return { kind: "stage", text: `${stage(e.payload.stage)} skipped`, detail: e.payload.reason };
+    case "stage.submitted":
+      return {
+        kind: "agent",
+        text: `${stage(e.payload.stage)} submitted ${e.payload.artifacts.map((a) => a.name).join(", ")}`,
+      };
+    case "stage.completed":
+      return {
+        kind: "stage",
+        text: `${stage(e.payload.stage)} ${e.payload.outcome}`,
+        ...(e.payload.error ? { detail: e.payload.error.message } : {}),
+      };
+    case "stage.retry_scheduled":
+      return {
+        kind: "system",
+        text: `Retry ${e.payload.retriesUsed}/${e.payload.retriesMax} scheduled: ${e.payload.cause}${e.payload.gate ? ` (${e.payload.gate})` : ""}`,
+      };
+    case "gate.pass_started":
+      return {
+        kind: "gate",
+        text: `Gate pass started (${e.payload.trigger.replace(/_/g, " ")}) on ${hashShort(e.payload.artifactHash)}`,
+        detail: e.payload.gates.join(", "),
+      };
+    case "gate.result_recorded":
+      return {
+        kind: "gate",
+        text: `${e.payload.gate}: ${e.payload.result}${e.payload.cached ? " (cached)" : ""}${e.payload.flaky ? " · flaky" : ""}`,
+        ...(e.payload.summary ? { detail: e.payload.summary } : {}),
+      };
+    case "gate.waived":
+      return { kind: "human", text: `Waived ${e.payload.gate}`, detail: e.payload.reason };
+    case "gate.inconclusive_resolved":
+      return {
+        kind: "human",
+        text: `Resolved ${e.payload.gate} as ${e.payload.resolution}`,
+        detail: e.payload.reason,
+      };
+    case "gate.pass_completed":
+      return {
+        kind: "gate",
+        text: `Gate pass ${e.payload.outcome}${e.payload.stoppedAt ? `: stopped at ${e.payload.stoppedAt}` : ""}`,
+      };
+    case "approval.requested":
+      return { kind: "approval", text: `Approval requested (${e.payload.policy})` };
+    case "approval.decided":
+      return {
+        kind: "approval",
+        text: `${e.payload.decision.replace(/_/g, " ")} on ${e.payload.bindsTo.map((b) => hashShort(b.hash)).join(", ")}`,
+        ...(e.payload.comment ? { detail: e.payload.comment } : {}),
+      };
+    case "approval.auto_approved":
+      return {
+        kind: "approval",
+        text: `Auto-approved by ${e.payload.policy}${e.payload.sampledForAudit ? " (sampled for audit)" : ""}`,
+      };
+    case "approval.satisfied":
+      return { kind: "approval", text: "Approval policy met" };
+    case "approval.invalidated":
+      return {
+        kind: "approval",
+        text: `Approvals on ${hashShort(e.payload.stale.hash)} no longer count`,
+        detail: e.payload.cause === "base_changed" ? "the base changed" : "a new version",
+      };
+    case "approval.carried_over":
+      return {
+        kind: "approval",
+        text: `Approvals carried over from ${hashShort(e.payload.from.hash)} to ${hashShort(e.payload.to.hash)}`,
+        detail: "the rebase applied cleanly and the patch-id is unchanged; gates re-run",
+      };
+    case "approval.reminder_sent":
+      return { kind: "system", text: "Reminded the approvers" };
+    case "approval.escalated":
+      return {
+        kind: "system",
+        text: `Escalated to ${e.payload.to.map((p) => p.displayName ?? p.id).join(", ")}`,
+      };
+    case "approval.expired":
+      return { kind: "system", text: `Approval ${e.payload.outcome}` };
+    case "artifact.recorded":
+      return {
+        kind: "agent",
+        text: `Artifact recorded: ${e.payload.manifest.name ?? e.payload.manifest.type}`,
+      };
+    case "artifact.tombstoned":
+      return { kind: "system", text: `Artifact bytes deleted (${e.payload.reason})` };
+    case "effect.requested":
+      return { kind: "effect", text: `${e.payload.effect} requested` };
+    case "effect.started":
+      return { kind: "effect", text: `${e.payload.effect} started` };
+    case "effect.succeeded":
+      return {
+        kind: "effect",
+        text: `${e.payload.effect} succeeded`,
+        ...(e.payload.externalUrl ? { detail: e.payload.externalUrl } : {}),
+      };
+    case "effect.failed":
+      return {
+        kind: "effect",
+        text: `${e.payload.effect} failed`,
+        detail: e.payload.error.message,
+      };
+    case "lease.granted":
+      return {
+        kind: "system",
+        text: `Lease granted to ${e.payload.worker} (pool ${e.payload.pool})`,
+      };
+    case "lease.renewed":
+      return { kind: "system", text: "Lease renewed" };
+    case "lease.released":
+      return { kind: "system", text: `Lease released (${e.payload.reason})` };
+    case "lease.expired":
+      return { kind: "system", text: "Lease expired" };
+    case "lease.conflict_detected":
+      return { kind: "system", text: "Lease conflict: the work ran twice; both results are kept" };
+    case "coordinator.epoch_bumped":
+      return { kind: "system", text: `Coordinator epoch ${e.payload.epoch}` };
+    case "timer.set":
+      return { kind: "system", text: `Timer set: ${e.payload.purpose.replace(/_/g, " ")}` };
+    case "timer.fired":
+      return { kind: "system", text: `Timer fired: ${e.payload.purpose.replace(/_/g, " ")}` };
+    case "timer.canceled":
+      return { kind: "system", text: "Timer canceled" };
+    case "fanout.started":
+      return { kind: "stage", text: `Fanout started with ${e.payload.branches.length} branches` };
+    case "fanout.branch_completed":
+      return {
+        kind: "stage",
+        text: `Branch ${e.payload.branch}: ${e.payload.outcome}`,
+        ...(e.payload.summary ? { detail: e.payload.summary } : {}),
+      };
+    case "fanout.selected":
+      return {
+        kind: "stage",
+        text: `Selected ${e.payload.kept.map((k) => k.branch).join(", ") || "nothing"} (${e.payload.strategy})`,
+      };
+    case "fanout.integrated":
+      return { kind: "stage", text: `Branches integrated: ${e.payload.outcome}` };
+    case "loop.iteration_started":
+      return { kind: "stage", text: `Iteration ${e.payload.iteration} started` };
+    case "loop.completed":
+      return {
+        kind: "stage",
+        text: `Loop stopped after ${e.payload.iterations} iterations (${e.payload.stoppedBy.replace(/_/g, " ")})`,
+      };
+    case "blackboard.note_appended":
+      return { kind: "agent", text: `Note from ${e.payload.branch}`, detail: e.payload.text };
+  }
+}
+
+export function toTimelineEntry(
+  e: FactoryEvent,
+  people?: ReadonlyMap<string, Principal>,
+): TimelineEntry {
+  const n = narrate(e);
+  const out: TimelineEntry = {
+    id: e.id,
+    at: ms(e.occurredAt),
+    kind: n.kind,
+    actor: actorOf(e, people),
+    text: n.text,
+    event: e.type,
+  };
+  if (n.detail) out.detail = n.detail;
+  return out;
+}
+
+/** The open question, if the agent asked one that hasn't been answered. */
+function openQuestion(events: readonly FactoryEvent[]): Question | undefined {
+  const answered = new Set<string>();
+  for (const e of events) if (e.type === "run.input_received") answered.add(e.payload.questionId);
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e?.type === "run.input_requested" && !answered.has(e.payload.questionId))
+      return { text: e.payload.question, askedAt: ms(e.occurredAt), askedBy: e.payload.stage.id };
+  }
+  return undefined;
+}
+
+/**
+ * A live event as the UI's subscribers receive it. Status changes and gate results keep their
+ * meaning; everything else arrives as a timeline line (subscribers refetch the snapshot anyway).
+ */
+export function toRunEvent(e: FactoryEvent, people?: ReadonlyMap<string, Principal>): RunEvent {
+  const runId = runIdOf(e);
+  const at = ms(e.occurredAt);
+  if (e.type === "run.status_changed") {
+    const p = e.payload;
+    const blocked: BlockedInfo | undefined =
+      p.to === "blocked" && isBlockedReason(p.reason)
+        ? { reason: p.reason, ownerId: p.waiting?.owner.id ?? "", detail: p.detail ?? p.reason }
+        : undefined;
+    return { type: "run.state_changed", runId, at, state: p.to, ...(blocked ? { blocked } : {}) };
+  }
+  if (e.type === "gate.result_recorded") {
+    const p = e.payload;
+    const card: GateEvidence = {
+      gate: p.gate,
+      kind: p.kind,
+      enforcement: p.enforcement,
+      result: p.result,
+      summary: p.summary ?? p.result,
+      artifactHash: p.artifactHash,
+    };
+    if (p.durationMs !== undefined) card.durationMs = p.durationMs;
+    if (p.flaky) card.flaky = true;
+    if (p.cached) card.cached = true;
+    if (p.findings) card.findings = p.findings;
+    if (p.evidence.length > 0) card.evidence = p.evidence;
+    if (p.judge) card.judge = p.judge;
+    return { type: "gate.result", runId, at, card };
+  }
+  return { type: "timeline.appended", runId, at, entry: toTimelineEntry(e, people) };
+}
+
+/* ------------------------------------------------------------------ run detail */
+
+export function toRunDetail(
+  res: RunDetailResponse,
+  people?: ReadonlyMap<string, Principal>,
+): RunDetail {
+  const summary = toRunSummary(res.run);
+  const card = res.evidence[0];
+  const bound =
+    res.run.artifact ??
+    card?.approving.find((a) => a.type !== "evidence/bundle") ??
+    card?.approving[0];
+  const detail: RunDetail = {
+    ...summary,
+    evidence: flattenEvidence(res.evidence),
+    claims: (card?.claims ?? []).map((c) => ({ text: c.text })),
+    files: card?.files ?? [],
+    attempts: (card?.history ?? []).map(toAttempt),
+    approvals: (card?.approvals ?? []).map(toApprovalRecord),
+    timeline: res.events.map((e) => toTimelineEntry(e, people)),
+  };
+  if (bound) {
+    const artifact = toArtifactRef(bound);
+    const carried = carriedFromOf(artifact.hash, res.events, card?.approvals ?? []);
+    if (carried.length > 0) {
+      artifact.carriedFrom = carried;
+      const last = carried[carried.length - 1];
+      if (last !== undefined) artifact.rebase = { fromHash: last, clean: true };
+    }
+    detail.artifact = artifact;
+    detail.artifactHash = artifact.hash;
+  }
+  const policy = policyOf(card?.quorum ?? res.run.approvals);
+  if (policy) detail.policy = policy;
+  if (card?.diffStat) detail.diffStat = card.diffStat;
+  if (card?.verifier) {
+    detail.verifier = { isolation: card.verifier.isolation };
+    if (card.verifier.pool) detail.verifier.pool = card.verifier.pool;
+  }
+  if (card) detail.evidenceHash = card.evidenceHash;
+  if (card?.verifiedAt) detail.verifiedAt = ms(card.verifiedAt);
+  const attachments = [
+    ...(card?.attachments ?? []),
+    ...(card?.transcript ? [card.transcript] : []),
+  ];
+  if (attachments.length > 0) detail.attachments = attachments;
+  if (res.run.fanout) detail.fanout = toFanout(res.run.fanout, summary.startedAt);
+  const question = openQuestion(res.events);
+  if (question) detail.question = question;
+  if (isVerifyOnly(res.run.stages, res.events)) detail.verifyOnly = true;
+  return detail;
+}
+
+/* ------------------------------------------------------------------ inbox */
+
+const SECTION: Record<ContractInboxItem["kind"], InboxSection> = {
+  approval: "approvals",
+  returned: "approvals",
+  stale_approval: "stale",
+  question: "questions",
+  override_request: "overrides",
+  inconclusive: "inconclusive",
+  blocked: "blocked",
+};
+
+export function toInboxItem(item: ContractInboxItem): InboxItem {
+  const out: InboxItem = {
+    id: item.id,
+    section: SECTION[item.kind],
+    runId: item.run.id,
+    title: item.title,
+    template: { name: item.workflow.name, version: item.workflow.version },
+    state: item.run.status,
+    stages: item.stages,
+    gates: toGateCounts(item.gates),
+    costUsd: item.cost?.usd ?? 0,
+    agentMinutes: Math.round((item.time?.activeMs ?? 0) / MINUTE),
+    assigneeIds: (item.assignees ?? [item.owner]).map((p) => p.id),
+    since: ms(item.since),
+    why: item.why,
+  };
+  if (item.riskTier) out.risk = item.riskTier;
+  if (item.deadline?.action === "escalates") out.escalateAt = ms(item.deadline.at);
+  if (item.deadline?.action === "expires") out.expireAt = ms(item.deadline.at);
+  if ("approval" in item) {
+    const a = item.approval;
+    const first = a.approving.find((b) => b.type !== "evidence/bundle") ?? a.approving[0];
+    if (first) out.artifactHash = first.hash;
+    const group = a.quorum.groups?.[0];
+    out.quorum = {
+      have: a.quorum.received,
+      need: a.quorum.required,
+      group: group?.label ?? group?.group ?? a.policy,
+    };
+    if (a.ladder?.escalateAt) out.escalateAt = ms(a.ladder.escalateAt);
+    if (a.ladder?.expireAt) out.expireAt = ms(a.ladder.expireAt);
+  } else if ("stale" in item) {
+    const s = item.stale;
+    out.artifactHash = s.currentHash;
+    out.interdiff = {
+      fromHash: s.previousHash,
+      toHash: s.currentHash,
+      added: s.interdiff?.added ?? 0,
+      removed: s.interdiff?.removed ?? 0,
+      files: s.interdiff?.files ?? 0,
+      why: s.cause === "base_changed" ? "the base changed" : "a new version was pushed",
+    };
+  } else if ("question" in item) {
+    out.question = {
+      text: item.question.text,
+      askedAt: ms(item.question.askedAt),
+      askedBy: item.question.stageId ?? item.owner.id,
+    };
+  } else if ("gate" in item) {
+    out.gate = { ...item.gate };
+    out.artifactHash = item.gate.artifactHash;
+  } else if ("blocked" in item) {
+    const b = item.blocked;
+    out.blocked = { reason: b.reason, ownerId: item.owner.id, detail: item.why };
+  } else if ("returned" in item) {
+    out.artifactHash = item.returned.currentHash;
+  }
+  return out;
+}

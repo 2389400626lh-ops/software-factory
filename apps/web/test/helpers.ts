@@ -3,7 +3,7 @@ import type {
   ApprovalPolicy,
   ApprovalRecord,
   ArtifactRef,
-  EvidenceCard,
+  GateEvidence,
   Principal,
   RunDetail,
 } from "../src/model/types.ts";
@@ -66,7 +66,7 @@ export const policy = (over: Partial<ApprovalPolicy> = {}): ApprovalPolicy => ({
   ...over,
 });
 
-export const gatesFor = (hash: string, result: EvidenceCard["result"] = "pass"): EvidenceCard[] => [
+export const gatesFor = (hash: string, result: GateEvidence["result"] = "pass"): GateEvidence[] => [
   {
     gate: "tests",
     kind: "command",
@@ -77,7 +77,7 @@ export const gatesFor = (hash: string, result: EvidenceCard["result"] = "pass"):
   },
   {
     gate: "fail_to_pass",
-    kind: "builtin",
+    kind: "builtin.fail_to_pass",
     enforcement: "soft_mandatory",
     result: "pass",
     summary: "",
@@ -98,7 +98,6 @@ export const approval = (over: Partial<ApprovalRecord> = {}): ApprovalRecord => 
   approverId: "u_a",
   decision: "approve",
   artifactHash: HASH,
-  patchId: "p1",
   at: NOW,
   channel: "web",
   ...over,

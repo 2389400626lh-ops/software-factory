@@ -1,50 +1,38 @@
 /**
- * View-model types for the UI prototype.
+ * View-model types for the UI.
  *
- * These are local stand-ins for the read models P0-01 is defining in `packages/contracts`
- * (Inbox item, run summary, evidence card). They follow docs/architecture-plan.md §2 and §5.10.
- * When P0-01's generated types land, swap these for imports and adapt the fields listed under
- * "Assumed read-model fields" in apps/web/README.md.
+ * Where a type means exactly what a generated read-model type in `@agentrail/contracts` means, it
+ * is that type (risk tier, run status, blocked reason, stage rail, gate kind and enforcement,
+ * findings, evidence links, file changes, diff stats). The rest are view types the screens are
+ * built on; `data/contract-map.ts` maps API v0 read models onto them, and apps/web/README.md
+ * ("UI types kept") says why each one stays.
  *
- * Plain data only: no functions, no classes, JSON-serialisable, so the same shapes can come
- * over the Phase 1 HTTP API and server-sent events.
+ * Plain data only: no functions, no classes, JSON-serialisable.
  */
+import type {
+  AutonomyMode,
+  BlockedReason as ContractBlockedReason,
+  DiffStat as ContractDiffStat,
+  Enforcement as ContractEnforcement,
+  EvidenceLink as ContractEvidenceLink,
+  FileChange as ContractFileChange,
+  GateFinding as ContractGateFinding,
+  GateKind as ContractGateKind,
+  GateResult as ContractGateResult,
+  RiskTier as ContractRiskTier,
+  StageKind as ContractStageKind,
+  IsolationTier,
+  RunStatus,
+  StageRailItem,
+} from "@agentrail/contracts";
 
-export type RiskTier = "low" | "medium" | "high";
+export type RiskTier = ContractRiskTier;
 
-/** §2.4: the main path, side states and final states. */
-export type RunState =
-  | "queued"
-  | "provisioning"
-  | "running"
-  | "verifying"
-  | "awaiting_approval"
-  | "approved"
-  | "applying"
-  | "verifying_live"
-  | "succeeded"
-  | "awaiting_input"
-  | "paused"
-  | "stalled"
-  | "blocked"
-  | "rolling_back"
-  | "no_op"
-  | "rejected"
-  | "failed"
-  | "expired"
-  | "canceled"
-  | "rolled_back";
+/** §2.4: the main path, side states and final states (the contract's RunStatus). */
+export type RunState = RunStatus;
 
 /** §2.4 blocked reasons. Each has an owner shown in the Inbox. */
-export type BlockedReason =
-  | "gate_failed"
-  | "gate_error"
-  | "needs_connection"
-  | "budget_exceeded"
-  | "no_capacity"
-  | "waiting_on_dependency"
-  | "policy_denied"
-  | "conflict";
+export type BlockedReason = ContractBlockedReason;
 
 /** The UI's own vocabulary of states; every screen colors by these, never by raw run state. */
 export type SemanticState =
@@ -60,6 +48,11 @@ export type Domain = "software" | "perf" | "sre" | "devops" | "pm" | "meta";
 
 export type TemplateRef = { name: string; version: number };
 
+/**
+ * A person or agent as the screens show them. Kept apart from the contract's Principal, which has
+ * no handle and four kinds: the UI only needs to know whether someone is a person who could
+ * approve ("user") or not ("agent": bots, agents and the system).
+ */
 export type Principal = {
   id: string;
   name: string;
@@ -68,39 +61,42 @@ export type Principal = {
   handle: string;
 };
 
-/** §2.2 */
-export type GateKind = "command" | "builtin" | "policy" | "external_check" | "llm_judge";
-export type Enforcement = "shadow" | "advisory" | "soft_mandatory" | "hard_mandatory";
+/** §2.2: 'command', 'policy', 'external_check', 'llm_judge' or 'builtin.<name>'. */
+export type GateKind = ContractGateKind;
+export type Enforcement = ContractEnforcement;
 /** §2.2 results plus the two live states a gate has before it has a result. */
-export type GateResult =
-  | "pass"
-  | "fail"
-  | "inconclusive"
-  | "error"
-  | "waived"
-  | "pending"
-  | "running";
+export type GateResult = ContractGateResult | "pending" | "running";
+export type GateFinding = ContractGateFinding;
+export type EvidenceLink = ContractEvidenceLink;
 
 /**
- * Evidence card (read model): one gate's result on one artifact version.
- * Verified in a fresh verifier sandbox (§5.5), never in the agent's box.
+ * One gate's result on one artifact version: the contract's GateRow, flattened so a gate that is
+ * still pending or running has a result too. Verified in a fresh verifier sandbox (§5.5), never in
+ * the agent's box.
  */
-export type EvidenceCard = {
+export type GateEvidence = {
   gate: string;
   kind: GateKind;
   enforcement: Enforcement;
   result: GateResult;
   /** One line, e.g. "412 passed · 0 flaky" */
   summary: string;
-  /** Longer evidence: a log excerpt, failing test names, the reproduce command */
+  /** Longer evidence: a log excerpt or the failing test names */
   detail?: string;
-  /** Advisory findings, e.g. from the LLM judge */
-  findings?: string[];
+  /** The command that reproduces the result */
+  reproduce?: string;
+  /** Findings, e.g. from the LLM judge or a scanner */
+  findings?: GateFinding[];
+  /** Logs, JUnit reports, check runs and other evidence in the blob store */
+  evidence?: EvidenceLink[];
   /** The artifact version this result belongs to; results for older hashes don't count */
   artifactHash: string;
   durationMs?: number;
   /** A test failed then passed on an automatic rerun (§5.5) */
   flaky?: boolean;
+  /** Reused from an earlier identical pass (same gate definition, artifact and base) */
+  cached?: boolean;
+  judge?: { model: string; confidence?: number };
   /** Set when result is "waived" */
   waiver?: { by: string; reason: string };
 };
@@ -110,22 +106,33 @@ export type ArtifactRef = {
   type: string;
   /** sha256 of the artifact content */
   hash: string;
-  /** `git patch-id` of the change; a clean rebase keeps it, so the approval carries over (§5.5) */
+  /** `git patch-id` of the change. A rebase that applied cleanly keeps it (§5.5) */
   patchId?: string;
-  pr?: { number: number; headSha: string };
+  pr?: { number: number; headSha: string; url?: string };
   base?: { ref: string; sha: string };
+  repo?: string;
+  /** e.g. "PR #913" */
+  label?: string;
+  url?: string;
   /** 1-based version counter for this run's artifact */
   version: number;
+  /** Set when this version came from rebasing an earlier one onto a new base */
+  rebase?: { fromHash: string; clean: boolean };
+  /**
+   * Earlier versions whose approvals still count for this one: each step was a rebase that applied
+   * cleanly and kept the patch-id (§5.5). Filled in by `nextArtifact()` or, over the API, by the
+   * server's `approval.carried_over` events and its `stale` flags.
+   */
+  carriedFrom?: string[];
 };
 
-export type FileChange = {
-  path: string;
-  added: number;
-  removed: number;
-  /** Unified diff body for this file (without the ---/+++ header) */
+/** A changed file: the contract's FileChange plus, in the fixtures, a diff excerpt. */
+export type FileChange = ContractFileChange & {
+  /** Unified diff body for this file (without the ---/+++ header). API v0 doesn't carry it */
   diff?: string;
-  protected?: boolean;
 };
+
+export type DiffStat = ContractDiffStat;
 
 /** An agent's own statement about its work. Always shown as unverified. */
 export type AgentClaim = { text: string };
@@ -138,7 +145,6 @@ export type ApprovalRecord = {
   decision: Decision;
   /** The artifact hash this decision was made on */
   artifactHash: string;
-  patchId?: string;
   at: number;
   reason?: string;
   channel: "web" | "slack" | "github" | "mobile";
@@ -161,31 +167,16 @@ export type ApprovalPolicy = {
   expireAt?: number;
 };
 
-export type StageKind =
-  | "agent"
-  | "gate"
-  | "approval"
-  | "effect"
-  | "verify_live"
-  | "spawn"
-  | "wait"
-  | "fanout"
-  | "loop";
+export type StageKind = ContractStageKind;
 
-export type StageState = "done" | "running" | "waiting" | "pending" | "skipped" | "failed";
+export type StageState = StageRailItem["state"];
 
-export type StageSummary = {
-  id: string;
-  kind: StageKind;
-  state: StageState;
-  /** e.g. "skipped (low)" or "×2" */
-  note?: string;
-  attempts?: number;
-};
+/** One dot on the stage rail: exactly the contract's StageRailItem. */
+export type StageSummary = StageRailItem;
 
 export type AttemptSummary = {
   n: number;
-  outcome: "passed" | "failed_gates" | "running" | "canceled";
+  outcome: "passed" | "failed_gates" | "changes_requested" | "error" | "running" | "canceled";
   failedGates?: string[];
   summary: string;
   feedbackSent?: boolean;
@@ -282,7 +273,8 @@ export type RunSummary = {
   workItem: { id: string; source: string; ref: string };
   state: RunState;
   blocked?: BlockedInfo;
-  risk: RiskTier;
+  /** Absent until the run is classified; verify-only runs may never be */
+  risk?: RiskTier;
   requesterId: string;
   startedById: string;
   lastPusherId?: string;
@@ -293,8 +285,14 @@ export type RunSummary = {
   wallMinutes: number;
   startedAt: number;
   updatedAt: number;
-  autonomy: "approve" | "shadow" | "auto";
+  autonomy: AutonomyMode;
   parentRunId?: string;
+  /**
+   * The run only verifies an existing change (a PR from any agent or person): no agent stage and
+   * no approval stage. Gates, Artifact and Timeline apply; Decision, Approvals, Sandbox and Trace
+   * don't (§9 Milestone 1a).
+   */
+  verifyOnly?: boolean;
   /** Current artifact hash, so list views can check approval freshness without the detail */
   artifactHash?: string;
   /** Who may approve (from the policy), so list views can check bulk approval without the detail */
@@ -315,7 +313,7 @@ export type InterdiffSummary = {
 export type RunDetail = RunSummary & {
   artifact?: ArtifactRef;
   /** Results for the current and earlier artifact versions; the UI shows the current ones */
-  evidence: EvidenceCard[];
+  evidence: GateEvidence[];
   claims: AgentClaim[];
   files: FileChange[];
   attempts: AttemptSummary[];
@@ -336,12 +334,37 @@ export type RunDetail = RunSummary & {
     citations: string[];
   }[];
   sandbox?: { runner: string; pool: string; lease: string; heldBy: "agent" | "human" | "none" };
+  /** Files, lines added and removed for the current version */
+  diffStat?: DiffStat;
+  /** Where the gates ran (never the agent's sandbox), from the evidence card */
+  verifier?: { isolation: IsolationTier; pool?: string };
+  /** The content-addressed evidence bundle the current card was rendered from */
+  evidenceHash?: string;
+  verifiedAt?: number;
+  /** Card-level evidence: check runs, reports, screenshots */
+  attachments?: EvidenceLink[];
 };
 
-export type InboxSection = "approvals" | "stale" | "questions" | "blocked";
+export type InboxSection =
+  | "approvals"
+  | "stale"
+  | "questions"
+  | "overrides"
+  | "inconclusive"
+  | "blocked";
+
+/** The gate an override request or an inconclusive result is about. */
+export type GateAsk = {
+  name: string;
+  enforcement: Enforcement;
+  result: GateResult;
+  summary: string;
+  artifactHash: string;
+};
 
 /**
- * Inbox item (read model): one row in "Needs you". Derived from runs by deriveInbox().
+ * Inbox item (view): one row in "Needs you". The fixtures derive it from runs with deriveInbox();
+ * over the API it is mapped from the server's InboxItem read model.
  */
 export type InboxItem = {
   /** `${section}:${runId}` */
@@ -350,7 +373,7 @@ export type InboxItem = {
   runId: string;
   title: string;
   template: TemplateRef;
-  risk: RiskTier;
+  risk?: RiskTier;
   state: RunState;
   stages: StageSummary[];
   gates: RunSummary["gates"];
@@ -366,6 +389,9 @@ export type InboxItem = {
   blocked?: BlockedInfo;
   question?: Question;
   interdiff?: InterdiffSummary;
+  gate?: GateAsk;
+  /** Why it needs someone, in plain language (from the server's Inbox read model) */
+  why?: string;
   /** Ordering inside a section: older first */
   since: number;
 };

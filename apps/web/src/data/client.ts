@@ -1,9 +1,10 @@
 /**
  * The data seam between the UI and the factory.
  *
- * The prototype uses createFixtureClient(); Phase 1 implements the same interface over the
- * coordinator's HTTP API, with subscribe() and subscribeRun() fed by server-sent events.
- * Screens only ever talk to this interface.
+ * Two implementations: createFixtureClient() over seeded demo data, and createHttpClient() over
+ * HTTP API v0 (`factory up`), with subscribe() and subscribeRun() fed by server-sent events.
+ * Screens only ever talk to this interface, and ask `capabilities` before offering a control the
+ * current client can't carry out.
  */
 import type { ApprovalBlocker, Channel } from "../model/approval.ts";
 import type { RunEvent } from "../model/events.ts";
@@ -39,7 +40,59 @@ export type RunAction =
   | { kind: "cancel" }
   | { kind: "retry" };
 
+/** Where the data comes from: the demo fixtures or a running `factory up`. */
+export type DataSource = "fixtures" | "api";
+
+/** What this client can do. API v0 is read-mostly; v1 (Milestone 1b) adds decisions. */
+export type Capabilities = {
+  /** Approve, request changes, reject */
+  decide: boolean;
+  bulkApprove: boolean;
+  /** Run actions this client accepts */
+  actions: ReadonlySet<RunAction["kind"]>;
+  /** Everyone in the factory, for names and the approver lists */
+  people: boolean;
+  /** Ledger outcomes for Insights */
+  ledger: boolean;
+  /** Screens that have no read model yet: work items, workflows, review queue, runners, connections */
+  catalog: boolean;
+};
+
+export const ALL_ACTIONS: ReadonlySet<RunAction["kind"]> = new Set<RunAction["kind"]>([
+  "answer",
+  "guide",
+  "take_over",
+  "rerun_gate",
+  "reroute",
+  "connect",
+  "waive",
+  "pause",
+  "resume",
+  "cancel",
+  "retry",
+]);
+
+export const FULL_CAPABILITIES: Capabilities = {
+  decide: true,
+  bulkApprove: true,
+  actions: ALL_ACTIONS,
+  people: true,
+  ledger: true,
+  catalog: true,
+};
+
+/** The live stream's health, for the "live · synced" footer and the shell. */
+export type ConnectionState = "connecting" | "live" | "reconnecting" | "offline";
+
+/** The error text of every method API v0 doesn't have. */
+export const NOT_AVAILABLE = "Not available yet: API v0 is verify-only (decisions arrive in v1)";
+
 export interface FactoryClient {
+  readonly source: DataSource;
+  readonly capabilities: Capabilities;
+  /** The live stream's health; fixtures are always live */
+  connection(): ConnectionState;
+  subscribeConnection(listener: (state: ConnectionState) => void): Unsubscribe;
   /** The signed-in person */
   me(): Principal;
   listPeople(): Promise<Principal[]>;
