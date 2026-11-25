@@ -86,7 +86,7 @@ The App is always **private** (`public: false`): only the owning account can ins
 
 Credentials stay on the coordinator's machine. They are never copied into a sandbox: the git proxy and the effectors use them from outside (§5.6).
 
-**An OS keychain backend, later.** `CredentialStore` is four methods: `put`, `get`, `list`, `delete`. A keychain backend (macOS Keychain, the Secret Service API on Linux, Windows Credential Manager) would store the three secrets as keychain items named `agentrail-github-app:<host>/<slug>:<field>`, and keep the non-secret metadata in the same JSON files without the secret fields. It would plug in wherever a `CredentialStore` is accepted. It isn't built: it needs a native helper or a per-OS CLI (`security`, `secret-tool`), and both need a twin adapter per runtime.
+**The macOS Keychain (P1-27).** On macOS, `factory` uses `platformCredentialStore()`, which is `keychainCredentialStore()`: the non-secret metadata stays in the JSON file (mode 0600) and the three secrets go into one Keychain item, service `agentrail-github-app:<host>/<slug>`, split into `secrets`, `secrets.1`, … when long. They are written through `/usr/bin/security -i` on stdin, so they never appear on a command line, and an older file that still holds secrets is moved into the Keychain the first time it is read. The item trusts `/usr/bin/security`, so any process running as the same user can read it while the keychain is unlocked: the gain over a file is encryption while locked and no plain copy on disk. Elsewhere `platformCredentialStore()` is the file store. Linux (Secret Service) and Windows (Credential Manager) backends aren't built.
 
 ## Revoking
 

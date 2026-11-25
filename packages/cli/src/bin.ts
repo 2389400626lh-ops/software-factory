@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { fileCredentialStore } from "@agentrail/github-app";
+import { platformCredentialStore } from "@agentrail/github-app";
 import { serveBun } from "@agentrail/server/serve-bun";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
@@ -36,7 +36,7 @@ if (parsed.command === "gate" || parsed.command === "ledger") {
     process.exitCode = await gateRun(parsed.args, {
       ...io,
       env: process.env,
-      credentials: () => fileCredentialStore(),
+      credentials: () => platformCredentialStore(),
       signal: abort.signal,
     });
   } else process.exitCode = await ledgerImport(parsed.args, io);
