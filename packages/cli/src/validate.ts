@@ -4,7 +4,12 @@ import { loadAgent } from "@agentrail/agent-stage";
 import { type CompileError, compileFactory, type FactoryDocument } from "@agentrail/workflow";
 import { agentFiles, agentsApply, checkAgentFiles, checkAgentReferences } from "./checks/agents.ts";
 import { checkCel } from "./checks/cel.ts";
-import { builtinEntries, extendsBuiltin, resolveExtends } from "./checks/extends.ts";
+import {
+  builtinEntries,
+  type Effective,
+  extendsBuiltin,
+  resolveExtends,
+} from "./checks/extends.ts";
 import { checkNames } from "./checks/names.ts";
 import { checkReferences } from "./checks/references.ts";
 import { checkSchema } from "./checks/schema.ts";
@@ -13,7 +18,7 @@ import { hintFor } from "./hints.ts";
 import { finalizeProblems, type Problem } from "./problems.ts";
 import { Reporter } from "./report.ts";
 import { KINDS, type Kind, type Seams } from "./seams.ts";
-import { isRec } from "./util.ts";
+import { isRec, type Rec } from "./util.ts";
 import {
   at,
   type DocEntry,
@@ -202,10 +207,53 @@ function decodePointer(pointer: string): Array<string | number> {
     .map((s) => (/^\d+$/.test(s) ? Number(s) : s));
 }
 
+/**
+ * The stage ids of a workflow as `compile` numbers them: after `extends:`, with an agent stage's
+ * inline `approval:` expanded into a stage right after it.
+ */
+function compiledStageIds(effective: Effective | undefined): string[] {
+  const stages = Array.isArray(effective?.spec.stages) ? effective.spec.stages : [];
+  return stages.flatMap((s) => {
+    const id = isRec(s) && typeof s.id === "string" ? s.id : "";
+    return isRec(s) && s.kind === "agent" && s.approval !== undefined
+      ? [id, `${id}_approval`]
+      : [id];
+  });
+}
+
+/**
+ * A compile pointer in the document's own terms. `compile` points into the merged workflow; an
+ * overlay's own `spec.stages` hold only the stages it patches, so `/spec/stages/<i>/…` is mapped
+ * to that stage in the overlay, or to `extends` when the stage comes from the base.
+ */
+function ownPath(
+  entry: DocEntry,
+  path: Array<string | number>,
+  effective: Effective | undefined,
+): Array<string | number> {
+  const data = isRec(entry.data) ? entry.data : {};
+  if (data.extends === undefined || path[0] !== "spec" || path[1] !== "stages") return path;
+  if (typeof path[2] !== "number") return path;
+  const id = compiledStageIds(effective)[path[2]];
+  const own = isRec(data.spec) && Array.isArray(data.spec.stages) ? data.spec.stages : [];
+  const i = own.findIndex((s) => isRec(s) && s.id === id);
+  if (i === -1) return ["extends"];
+  const rest = path.slice(3);
+  // A field the overlay doesn't set comes from the base: point at the stage's id.
+  const field = rest[0];
+  const declared = isRec(own[i]) && typeof field === "string" && field in (own[i] as Rec);
+  return ["spec", "stages", i, ...(declared ? rest : ["id"])];
+}
+
 /** A compile error as a problem, with the line and column when the file is the workspace's. */
-export function compileProblem(ws: Workspace, error: CompileError): Problem {
+export function compileProblem(
+  ws: Workspace,
+  error: CompileError,
+  effective?: Map<DocEntry, Effective>,
+): Problem {
   const entry = ws.entries.find((e) => e.file === error.file);
-  const pos = entry ? at(entry, decodePointer(error.path)) : undefined;
+  const path = decodePointer(error.path);
+  const pos = entry ? at(entry, ownPath(entry, path, effective?.get(entry))) : undefined;
   return {
     severity: "error",
     code: `compile-${error.code}`,
@@ -216,6 +264,23 @@ export function compileProblem(ws: Workspace, error: CompileError): Problem {
     ...(error.path === "" ? {} : { pointer: error.path }),
     hint: COMPILE_HINT,
   };
+}
+
+/**
+ * Compile errors as problems. The built-in template is compiled as a workflow of its own, so a
+ * problem it shares with a repository workflow (an agent's missing profile, say) is reported once,
+ * on the repository's file.
+ */
+export function compileProblems(ws: Workspace, errors: CompileError[]): Problem[] {
+  const quiet = new Map(ws.entries.map((e) => [e, new Reporter([])] as const));
+  const effective = resolveExtends(ws, quiet);
+  const problems = errors.map((e) => compileProblem(ws, e, effective));
+  const repo = new Set(
+    problems.filter((p) => !p.file.startsWith("builtin:")).map((p) => `${p.code}\n${p.message}`),
+  );
+  return problems.filter(
+    (p) => !p.file.startsWith("builtin:") || !repo.has(`${p.code}\n${p.message}`),
+  );
 }
 
 /**
@@ -233,6 +298,6 @@ export async function validateAndCompile(options: ValidateOptions): Promise<Vali
   if (!agentsApply(ws)) return checked;
   const compiled = await compileWorkspace(ws);
   if (compiled.ok) return checked;
-  const problems = [...checked.problems, ...compiled.error.map((e) => compileProblem(ws, e))];
+  const problems = [...checked.problems, ...compileProblems(ws, compiled.error)];
   return report(ws, problems, options.seams, checked.files);
 }

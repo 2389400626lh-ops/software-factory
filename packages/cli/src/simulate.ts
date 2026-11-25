@@ -27,7 +27,7 @@ import type { CommandRuntime } from "./schemas-cmd.ts";
 import type { Seams } from "./seams.ts";
 import type { SimulateArgs } from "./simulate-args.ts";
 import { isRec } from "./util.ts";
-import { compileProblem, compileWorkspace, validateAndCompile } from "./validate.ts";
+import { compileProblems, compileWorkspace, validateAndCompile } from "./validate.ts";
 import { entriesOf, findFactoryDir, loadWorkspace } from "./workspace.ts";
 
 export interface SimulateRuntime extends CommandRuntime {
@@ -273,7 +273,7 @@ export async function simulateCommand(args: SimulateArgs, rt: SimulateRuntime): 
       formatHuman({
         ...report,
         ok: false,
-        problems: compiled.error.map((e) => compileProblem(ws, e)),
+        problems: compileProblems(ws, compiled.error),
         summary: { ...report.summary, errors: compiled.error.length, warnings: 0 },
       }),
     );
