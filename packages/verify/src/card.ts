@@ -171,8 +171,10 @@ export function evidenceRows(
   throw new Error(`pass ${passId} has not completed in this log`);
 }
 
-/** The card's counts. Shadow gates are recorded only, so they are in no count, as in the engine. */
-export function summaryOfRows(rows: readonly GateRow[]): GateSummary {
+/** Shared evidence counts. Shadow rows are informational and stay out of the counts.
+ * Unrun gates count toward the total, and only gates still expected to run count as pending.
+ */
+export function summaryOfRows(rows: Iterable<GateRow>): GateSummary {
   const s: GateSummary = {
     total: 0,
     passed: 0,
@@ -186,8 +188,11 @@ export function summaryOfRows(rows: readonly GateRow[]): GateSummary {
   for (const row of rows) {
     if (row.enforcement === "shadow") continue;
     s.total++;
-    if (row.state !== "done" || row.result === undefined) s.pending++;
-    else if (row.result === "pass") s.passed++;
+    if (row.state !== "done" || row.result === undefined) {
+      if (row.summary !== "Not run") s.pending++;
+      continue;
+    }
+    if (row.result === "pass") s.passed++;
     else if (row.result === "waived") s.waived++;
     else if (row.enforcement === "advisory") s.advisory++;
     else if (row.result === "error") s.error++;

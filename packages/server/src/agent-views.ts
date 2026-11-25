@@ -26,35 +26,46 @@ function eligibleIn(approval: ApprovalState, group: string, person: Principal) {
 }
 
 function hasDecision(approval: ApprovalState, person: Principal) {
-  return approval.view.decisions.some((d) => samePrincipal(d.actor, person));
+  return approval.view.decisions.some(
+    (d) => d.decision !== "respond" && samePrincipal(d.actor, person),
+  );
 }
 
-export function approvalView(approval: ApprovalState, viewer: Principal): ApprovalView {
+export function approvalView(
+  approval: ApprovalState,
+  viewer: Principal,
+  now: number,
+): ApprovalView {
   const view = approval.view;
-  const quorum = view.quorum.map((q) => ({
-    ...q,
-    approvals: view.decisions.filter((d) => {
-      const group = approval.groups.get(d.actor.id);
-      return (
-        (d.decision === "approve" || d.decision === "edit") &&
-        (group === undefined || group === q.group) &&
-        eligibleIn(approval, q.group, d.actor)
-      );
-    }).length,
-  }));
+  const status =
+    view.status === "open" && view.expiresAt && Date.parse(view.expiresAt) <= now
+      ? "expired"
+      : view.status;
+  const counts = new Map<string, number>();
+  for (const decision of view.decisions) {
+    if (decision.decision !== "approve" && decision.decision !== "edit") continue;
+    const actor = decision.actor;
+    // Older events did not name a group. Credit the first eligible group in quorum order.
+    const group =
+      approval.groups.get(actor.id) ??
+      view.quorum.find((q) => eligibleIn(approval, q.group, actor))?.group;
+    if (group !== undefined && eligibleIn(approval, group, actor))
+      counts.set(group, (counts.get(group) ?? 0) + 1);
+  }
+  const quorum = view.quorum.map((q) => ({ ...q, approvals: counts.get(q.group) ?? 0 }));
   const excluded = view.excluded.some((p) => samePrincipal(p, viewer));
   const eligible = quorum.some((q) => eligibleIn(approval, q.group, viewer));
   const rights: ApprovalView["viewer"] =
-    view.status === "invalidated"
+    status === "invalidated"
       ? { canDecide: false, refusal: "stale_binding" }
-      : view.status !== "open" || hasDecision(approval, viewer)
+      : status !== "open" || hasDecision(approval, viewer)
         ? { canDecide: false, refusal: "already_decided" }
         : excluded
           ? { canDecide: false, refusal: "separation_of_duties" }
           : eligible && viewer.kind === "user"
             ? { canDecide: true }
             : { canDecide: false, refusal: "not_eligible" };
-  return { ...view, quorum, viewer: rights };
+  return { ...view, status, quorum, viewer: rights };
 }
 
 export function quorumProgress(approval: ApprovalState, view: ApprovalView): QuorumProgress {

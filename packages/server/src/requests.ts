@@ -97,14 +97,16 @@ export function parseWorkItem(body: unknown): WorkItemCreateRequest | string {
   return validateFields(body, formFields) ?? (body as WorkItemCreateRequest);
 }
 
-const refusals: ReadonlySet<string> = new Set<ActionRefusal>([
-  "not_eligible",
-  "stale_binding",
-  "not_applicable",
-  "already_decided",
-  "reason_required",
-  "separation_of_duties",
-]);
+const refusals = {
+  not_eligible: true,
+  stale_binding: true,
+  not_applicable: true,
+  already_decided: true,
+  invalid_decision: true,
+  reason_required: true,
+  separation_of_duties: true,
+} satisfies Record<ActionRefusal, true>;
+
 export function isRefusal(code: string): code is ActionRefusal {
-  return refusals.has(code);
+  return Object.hasOwn(refusals, code);
 }
