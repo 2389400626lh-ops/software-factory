@@ -61,10 +61,9 @@ To see one fail, change `it.skip(` to `it(` on that test. To see all of them fai
 
 ```sh
 source ~/.nvm/nvm.sh && nvm use
-R="packages/verifier/test/review packages/github/test/review packages/intake/test/review packages/cel/test/review"
 sed -i '' 's/it\.skip(/it(/' packages/*/test/review/p1-r1b-*.test.ts
-bun run test $R    # Node: 20 failed
-bun test $R        # Bun: 20 fail
+bun run test packages/verifier/test/review packages/github/test/review packages/intake/test/review packages/cel/test/review   # Node: 20 failed
+bun test packages/verifier/test/review packages/github/test/review packages/intake/test/review packages/cel/test/review       # Bun: 20 fail
 git checkout packages/*/test/review
 ```
 
