@@ -102,6 +102,7 @@
         "@agentrail/server": "workspace:*",
         "@agentrail/store": "workspace:*",
         "@agentrail/verify": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
         "yaml": "2.8.1",
       },
     },
