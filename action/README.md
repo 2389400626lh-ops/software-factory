@@ -10,3 +10,16 @@ Inputs: `pr` (default: the triggering PR), `token` (default: `github.token`), `i
 The pipeline, the configuration a repository adds, the exit codes and the security rules are in [`packages/verify/README.md`](../packages/verify/README.md).
 
 Lint: `actionlint action/examples/factory-gates.yml` (it also checks the inputs against `action.yml`).
+
+## Factory config check
+
+Copy `examples/factory-config.yml` into `.github/workflows/` to review changes under
+`.factory/`. In another repository, point the action reference at a full commit SHA
+of the software-factory repository. The job checks out the PR base, installs that
+trusted CLI, and fetches the proposed commit as Git objects. Keep the base checkout
+throughout the job. The CLI validates the proposed configuration, compares it with
+the base, and posts the diff and validation annotations as **Factory config** on
+the proposed commit. The report is also available in the job summary.
+
+To reproduce the check offline with both commits available locally, run
+`factory plan --base <base-sha> --head <head-sha>`.
