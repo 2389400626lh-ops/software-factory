@@ -186,12 +186,16 @@ describe("resume state", () => {
   it("archives globbed and literal state files and restores them where the new session expects them", async () => {
     const blobs = memoryBlobs();
     const provider = createLocalProvider();
+    const guard = createSecretGuard();
+    const remote = "http://127.0.0.1:1234/id/test-session-capability";
+    const token = `ghp_${"x".repeat(36)}`;
+    for (const value of sessionUrlSecrets(remote)) guard.addRedaction(value);
     const one = await provider.create({ ttlMs: 30_000 });
     const two = await provider.create({ ttlMs: 30_000 });
     try {
       await one.files.write(
         "run/codex/sessions/2026/11/25/rollout-1-abc.jsonl",
-        new TextEncoder().encode("rollout"),
+        new TextEncoder().encode(JSON.stringify({ remote, tokens: [token, `line\n${token}`] })),
       );
       await one.files.write(
         "run/codex/sessions/2026/11/25/rollout-1-other.jsonl",
@@ -210,12 +214,22 @@ describe("resume state", () => {
           "missing/abc.jsonl",
         ]),
         blobs,
+        guard.redact,
       );
       if (!archived.ok) throw new Error(archived.error.message);
       expect(archived.value.stateArchive?.mediaType).toBe(
         "application/vnd.agentrail.harness-state+json",
       );
 
+      const stored = await blobs.get(archived.value.stateArchive?.hash ?? "");
+      if (!stored) throw Error("Expected a resume archive");
+      const archive = JSON.parse(new TextDecoder().decode(stored.content)) as {
+        files: { content: string }[];
+      };
+      for (const file of archive.files) {
+        const text = Buffer.from(file.content, "base64").toString();
+        expect(text.includes(token) || text.includes(remote)).toBe(false);
+      }
       const restored = await restoreState(
         two,
         "run/codex",
@@ -225,7 +239,10 @@ describe("resume state", () => {
       );
       expect(restored).toEqual({ ok: true, value: 2 });
       const read = async (path: string) => new TextDecoder().decode(await two.files.read(path));
-      expect(await read("run/codex/sessions/2026/11/25/rollout-1-abc.jsonl")).toBe("rollout");
+      expect(JSON.parse(await read("run/codex/sessions/2026/11/25/rollout-1-abc.jsonl"))).toEqual({
+        remote: "[redacted]",
+        tokens: ["[redacted]", "line\n[redacted]"],
+      });
       expect(await read("run/codex/projects/-new-repo/abc.jsonl")).toBe("claude");
       await expect(
         two.files.read("run/codex/sessions/2026/11/25/rollout-1-other.jsonl"),
@@ -240,7 +257,13 @@ describe("resume state", () => {
     const box = await createLocalProvider().create({ ttlMs: 30_000 });
     try {
       const plain = bundle(["sessions/**/rollout-*-abc.jsonl"]);
-      const archived = await archiveState(box, "run/codex", plain, memoryBlobs());
+      const archived = await archiveState(
+        box,
+        "run/codex",
+        plain,
+        memoryBlobs(),
+        createSecretGuard().redact,
+      );
       expect(archived).toEqual({ ok: true, value: plain });
     } finally {
       await box.destroy();

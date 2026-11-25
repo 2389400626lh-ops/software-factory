@@ -356,6 +356,11 @@ describe("git sessions over the Unix socket", () => {
     expect(seen.map((x) => x.method)).toEqual(["POST", "DELETE"]);
   });
 
+  it("finishes closing an unknown session when its socket is gone", async () => {
+    const client = createGitProxyClient({ socketPath: `${socketPath}.missing`, timeoutMs: 100 });
+    await client.close("unknown-session");
+  });
+
   it("retries a failed revocation before acknowledging close", async () => {
     const expiresAt = Date.now() + 10_000;
     let deletes = 0;

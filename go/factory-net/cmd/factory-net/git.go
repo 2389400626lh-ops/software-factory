@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -28,6 +29,7 @@ func runGit(args []string) int {
 	fs := flag.NewFlagSet("git-proxy", flag.ContinueOnError)
 	config := gitFlags(fs)
 	socket := fs.String("socket", "", "owner-only Unix control socket (required)")
+	exitOnEOF := fs.Bool("exit-on-stdin-close", false, "exit when the supervising process closes stdin")
 	if fs.Parse(args) != nil || *socket == "" {
 		fs.Usage()
 		return 2
@@ -46,6 +48,9 @@ func runGit(args []string) int {
 	defer ln.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *exitOnEOF {
+		go func() { _, _ = io.Copy(io.Discard, os.Stdin); stop() }()
+	}
 	server := &http.Server{Handler: api.GitHandler(proxy), ReadHeaderTimeout: 10 * time.Second}
 	go func() { <-ctx.Done(); server.Close() }()
 	if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {

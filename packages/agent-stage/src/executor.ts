@@ -35,6 +35,7 @@ import type {
   AgentStageRequest,
   BlobStore,
   GitProxy,
+  GitPushRecord,
   GitSession,
   ProducedArtifact,
   Result,
@@ -51,6 +52,7 @@ import {
   head,
   push,
   REPO_DIR,
+  remoteTip,
 } from "./git.ts";
 import { gitChangeHash, questionIdFor, sha256Ref } from "./hash.ts";
 import {
@@ -323,6 +325,7 @@ class Attempt {
       this.configDir,
       exported.value,
       this.deps.blobs,
+      this.guard.redact,
     );
     return archived.ok ? archived.value : undefined;
   }
@@ -714,10 +717,6 @@ class Attempt {
       baseSha: request.repo.baseSha,
       ...(request.pushRef ? { pushRef: request.pushRef } : {}),
       branch: branchName(request),
-      continuePrevious:
-        request.resume !== undefined ||
-        request.feedback !== undefined ||
-        request.answer !== undefined,
     });
     if (!checked.ok) return checked;
     this.checkedOut = checked.value;
@@ -1069,7 +1068,13 @@ class Attempt {
         if (!changed.ok) return changed;
         const current = await head(git);
         if (!current.ok) return current;
-        if (changed.value.length === 0 && current.value === this.checkedOut?.start) {
+        // A redelivery can find the first attempt's completed change already at its ref.
+        // Feedback and answered questions still require work beyond that checkpoint.
+        const baseline =
+          this.request.resume || this.request.feedback || this.request.answer
+            ? this.checkedOut?.start
+            : this.request.repo.baseSha;
+        if (changed.value.length === 0 && current.value === baseline) {
           problems.push(
             `\`${output.name}\`: you made no changes to the repository. Make the change, or write why nothing needs doing to \`${NO_OP_FILE}\`.`,
           );
@@ -1134,13 +1139,25 @@ class Attempt {
         `can't read the session's pushes: ${records.error.message}`,
         true,
       );
-    const refused = records.value.filter((r) => !r.accepted);
-    if (refused.length > 0) {
-      return fail(
-        "push_refused",
-        `the git proxy refused ${refused.map((r) => `a push to ${r.ref}${r.reason ? ` (${r.reason})` : ""}`).join(", ")}`,
-        false,
-      );
+    let count = 0;
+    const sample: GitPushRecord[] = [];
+    let last: GitPushRecord | undefined;
+    for (const record of records.value) {
+      if (record.accepted) continue;
+      count++;
+      if (sample.length < 3) sample.push(record);
+      else last = record;
+    }
+    if (count) {
+      // factory-net's final record reports how many updates exceeded its evidence budget.
+      if (last) sample.push(last);
+      const details = sample.map((r) => {
+        const reason = r.reason ? ` (${r.reason.slice(0, 120)})` : "";
+        return `a push to ${r.ref.slice(0, 180)}${reason}`;
+      });
+      const more =
+        count > sample.length ? `, plus ${count - sample.length} more refusal records` : "";
+      return fail("push_refused", `the git proxy refused ${details.join(", ")}${more}`, false);
     }
     return ok(undefined);
   }
@@ -1152,14 +1169,28 @@ class Attempt {
     const session = this.gitSession;
     if (!git || !session || !request.pushRef) return ok(undefined);
     const committed = await commitAll(git, {
-      base: request.repo.baseSha,
+      base: this.checkedOut?.start ?? request.repo.baseSha,
       message,
       identity: this.deps.botIdentity ?? DEFAULT_BOT_IDENTITY,
     });
     if (!committed.ok) return committed;
     const headSha = committed.value;
     if (headSha === request.repo.baseSha) return ok(undefined);
-    const pushed = await push(git, { remoteUrl: session.remoteUrl, ref: request.pushRef });
+    const expected = this.checkedOut?.continued;
+    if (headSha === expected) {
+      // An up-to-date push creates no receive-pack record in this new session.
+      const current = await remoteTip(git, session.remoteUrl, request.pushRef);
+      if (!current.ok) return current;
+      if (current.value !== expected)
+        return fail("push_unconfirmed", "the previous push moved", true);
+      const refused = await this.refusedPushes();
+      return refused.ok ? ok({ headSha }) : refused;
+    }
+    const pushed = await push(git, {
+      remoteUrl: session.remoteUrl,
+      ref: request.pushRef,
+      expected,
+    });
     const refused = await this.refusedPushes();
     if (!refused.ok) return refused;
     if (pushed.code !== 0) {

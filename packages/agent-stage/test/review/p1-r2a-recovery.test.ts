@@ -22,7 +22,7 @@ import {
 } from "../support.ts";
 
 // AGT-01: model the crash window after a successful push but before the outcome is committed.
-it.skip("preserves work already pushed when the identical first attempt is redelivered", async () => {
+it("preserves work already pushed when the identical first attempt is redelivered", async () => {
   const forge = await forgeRepository();
   const proxy = await startFakeGitProxy(forge.bare);
   const dir = await mkdtemp(join(tmpdir(), "sf-p1-r2a-agent-"));
@@ -68,12 +68,29 @@ it.skip("preserves work already pushed when the identical first attempt is redel
       return worker.run(req, hooks());
     }
     const original = await attempt("echo one > first.txt");
+    if (original.kind === "failed") throw Error(original.error.message);
     expect(original.kind).toBe("submitted");
     // A fresh worker gets the identical request. Its new output should preserve the existing work.
     const retried = await attempt("echo two > second.txt");
+    if (retried.kind === "failed") throw Error(retried.error.message);
     expect(retried.kind).toBe("submitted");
     const names = await git(forge.bare, ["ls-tree", "-r", "--name-only", ref]);
     expect(names.split("\n")).toContain("first.txt");
+    expect(names.split("\n")).toContain("second.txt");
+    const tip = await forge.refSha(ref);
+    const unchanged = await attempt("true");
+    expect(unchanged.kind).toBe("submitted");
+    expect(await forge.refSha(ref)).toBe(tip);
+    // Model another writer moving the ref after checkout. The stale worker cannot replace it.
+    const raced = await attempt(
+      `git --git-dir="${forge.bare}" update-ref ${ref} ${forge.baseSha} ${tip} && echo race > race.txt`,
+    );
+    expect(raced).toMatchObject({
+      kind: "failed",
+      retryable: true,
+      error: { code: "push_failed" },
+    });
+    expect(await forge.refSha(ref)).toBe(forge.baseSha);
   } finally {
     await proxy.stop();
     await forge.dispose();

@@ -70,6 +70,26 @@ async function expand(sandbox: Sandbox, base: string, pattern: string): Promise<
   return [...new Set(found)];
 }
 
+// Harness logs are UTF-8 JSONL. Escape sequences can split a credential or
+// hide its word boundary. Decode escaped string literals before scrubbing
+// them, preserving the surrounding JSON and all untouched bytes.
+function redactState(content: Uint8Array, redact: (text: string) => string): string {
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content);
+  if (!text.includes("\\")) return redact(text);
+  const scrubbed = text.replace(/"(?:[^"\\\r\n]|\\.)*"/g, (literal) => {
+    if (!literal.includes("\\")) return literal;
+    let decoded: string;
+    try {
+      decoded = JSON.parse(literal);
+    } catch {
+      return literal;
+    }
+    const clean = redact(decoded);
+    return clean === decoded ? literal : JSON.stringify(clean);
+  });
+  return redact(scrubbed);
+}
+
 /**
  * Reads the bundle's state files from `configDir` (workspace-relative) and
  * stores them. Returns the bundle with `stateArchive` set, or unchanged when
@@ -80,6 +100,7 @@ export async function archiveState(
   configDir: string,
   bundle: ResumeBundle,
   blobs: BlobStore,
+  redact: (text: string) => string,
 ): Promise<Step<ResumeBundle>> {
   try {
     const archive: Archive = { version: 1, files: [] };
@@ -103,8 +124,8 @@ export async function archiveState(
         }
         archive.files.push({
           pattern: index,
-          path,
-          content: Buffer.from(content).toString("base64"),
+          path: redact(path),
+          content: Buffer.from(redactState(content, redact)).toString("base64"),
         });
       }
     }

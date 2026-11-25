@@ -161,6 +161,7 @@ func (p *Proxy) receive(w http.ResponseWriter, r *http.Request, s *session, svc 
 
 	p.mu.Lock()
 	secrets := sensitive(s.credential, secret)
+	remaining := maxPushRecords - len(s.pushes)
 	p.mu.Unlock()
 	at := time.Now().UnixMilli()
 	denied := false
@@ -177,6 +178,8 @@ func (p *Proxy) receive(w http.ResponseWriter, r *http.Request, s *session, svc 
 		denied = denied || entry.Reason != ""
 	}
 	switch {
+	case len(u.updates) > remaining:
+		u.reject("record_limit")
 	case u.reason != "":
 		u.reject(u.reason)
 	case denied:
@@ -194,7 +197,7 @@ func (p *Proxy) receive(w http.ResponseWriter, r *http.Request, s *session, svc 
 		}
 	}
 	p.mu.Lock()
-	s.pushes = append(s.pushes, u.updates...)
+	s.record(u.updates)
 	p.mu.Unlock()
 	// A chunked Git client may still be sending its pack. Finish reading
 	// before returning status so libcurl can deliver the Git refusal. The

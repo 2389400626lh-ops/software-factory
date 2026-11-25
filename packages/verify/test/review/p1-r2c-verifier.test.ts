@@ -9,7 +9,7 @@ import { fixtureRepo } from "../support.ts";
 const exec = promisify(execFile);
 
 describe("p1-r2c verifier sandbox hardening", () => {
-  it.skip("[SYS-01] buildVerifier configures Docker verifier containers with non-root user, dropped caps, no-new-privileges, and pids-limit", async () => {
+  it("[SYS-01] buildVerifier configures Docker verifier containers with non-root user, dropped caps, no-new-privileges, and pids-limit", async () => {
     const repo = await fixtureRepo("sf-p1-r2c-repo-");
     const binDir = await mkdtemp(join(tmpdir(), "sf-p1-r2c-docker-"));
     const logFile = join(binDir, "docker-run-args.txt");
@@ -43,7 +43,7 @@ describe("p1-r2c verifier sandbox hardening", () => {
         [
           `import { buildVerifier } from ${JSON.stringify(evaluatorsPath)};`,
           `const verifier = buildVerifier({`,
-          `  settings: { isolation: "docker", containerPrefix: "sf-p1-r2c-verifier" },`,
+          `  settings: { isolation: "docker", containerPrefix: "sf-p1-f7-verifier" },`,
           `  evidence: { put: async () => ({ kind: "log", hash: "sha256:" + "0".repeat(64), mediaType: "text/plain" }) },`,
           `  runner: "default",`,
           `  runners: { default: { environment: { image: "node:24-slim" }, verify_commands: { test: "true" } } },`,
