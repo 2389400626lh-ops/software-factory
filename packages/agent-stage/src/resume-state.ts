@@ -80,6 +80,7 @@ export async function archiveState(
   configDir: string,
   bundle: ResumeBundle,
   blobs: BlobStore,
+  redact: (text: string) => string,
 ): Promise<Step<ResumeBundle>> {
   try {
     const archive: Archive = { version: 1, files: [] };
@@ -103,8 +104,11 @@ export async function archiveState(
         }
         archive.files.push({
           pattern: index,
-          path,
-          content: Buffer.from(content).toString("base64"),
+          path: redact(path),
+          // Both drivers export UTF-8 session logs. Scrub the text before encoding it.
+          content: Buffer.from(
+            redact(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content)),
+          ).toString("base64"),
         });
       }
     }

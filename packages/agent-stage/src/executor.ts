@@ -323,6 +323,7 @@ class Attempt {
       this.configDir,
       exported.value,
       this.deps.blobs,
+      this.guard.redact,
     );
     return archived.ok ? archived.value : undefined;
   }

@@ -10,13 +10,13 @@ import { findRawCredentials } from "@agentrail/harness";
 
 /** Value shapes of well-known credentials, whatever variable holds them. */
 const CREDENTIAL_SHAPES: readonly RegExp[] = [
-  /\bsk-ant-[A-Za-z0-9_-]{16,}/,
-  /\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}/,
-  /\bgh[pousr]_[A-Za-z0-9]{30,}/,
-  /\bgithub_pat_[A-Za-z0-9_]{40,}/,
-  /\bsfrun_[a-f0-9]{64}\b/,
-  /\bAKIA[0-9A-Z]{16}\b/,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\bsk-ant-[A-Za-z0-9_-]{16,}/g,
+  /\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{30,}/g,
+  /\bgithub_pat_[A-Za-z0-9_]{40,}/g,
+  /\bsfrun_[a-f0-9]{64}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /-----BEGIN ([A-Z ]*PRIVATE KEY)-----(?:[A-Za-z0-9+/=\s]|\\[nr])*(?:-----END \1-----)?/g,
 ];
 
 export type SecretGuard = {
@@ -50,7 +50,9 @@ export function createSecretGuard(): SecretGuard {
     checkEnv(env) {
       const named = findRawCredentials(env);
       const valued = Object.entries(env)
-        .filter(([, value]) => known(value) || CREDENTIAL_SHAPES.some((re) => re.test(value)))
+        .filter(
+          ([, value]) => known(value) || CREDENTIAL_SHAPES.some((re) => value.search(re) !== -1),
+        )
         .map(([name]) => name);
       return [...new Set([...named, ...valued])];
     },
@@ -63,6 +65,7 @@ export function createSecretGuard(): SecretGuard {
       for (const secret of [...credentials, ...redactions].sort((a, b) => b.length - a.length)) {
         if (out.includes(secret)) out = out.split(secret).join("[redacted]");
       }
+      for (const shape of CREDENTIAL_SHAPES) out = out.replace(shape, "[redacted]");
       return out;
     },
   };
