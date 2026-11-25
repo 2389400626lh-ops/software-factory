@@ -323,7 +323,9 @@ jobs:
     needs: detect
     if: needs.detect.outputs.sandbox_suite == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The whole `bun run check` with the Docker and SSH suites on, on 2 CPUs: about 20 minutes
+    # after Wave 8, so the limit leaves room.
+    timeout-minutes: 40
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

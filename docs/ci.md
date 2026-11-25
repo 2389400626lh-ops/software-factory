@@ -172,7 +172,7 @@ Phase 1 (P1-10), verified locally on macOS arm64 with Node 24.22.3, Bun 1.4.5, D
 Not verified:
 
 - ~~The workflow has not run on GitHub Actions.~~ It has run on every push to `main` since 2026-11-24, including the Postgres service and the `ci-passed` check.
-- The two new jobs have not run on GitHub Actions. On `ubuntu-latest` they need Compose v2 and `ssh-keygen`, and the gateway runs its read-only containers as the runner's own UID (`id -u`), which has not been checked on a runner. Their timeouts (20 and 25 minutes) are set from local timings, not runner timings. Anonymous Docker Hub pulls on shared runners can be rate-limited, which would fail the job.
+- The two new jobs have not run on GitHub Actions. On `ubuntu-latest` they need Compose v2 and `ssh-keygen`, and the gateway runs its read-only containers as the runner's own UID (`id -u`), which has not been checked on a runner. Their timeouts were set from local timings (20 and 25 minutes); the sandbox suite's became 40 after Wave 8 grew the suite past 20 minutes on a runner. Anonymous Docker Hub pulls on shared runners can be rate-limited, which would fail the job.
 - The Linux install paths of gitleaks and actionlint have only been checked against their published checksums, not run on a Linux machine.
 - The license check has not been run against a package set with a real GPL dependency. Its logic was checked with probes only.
 
