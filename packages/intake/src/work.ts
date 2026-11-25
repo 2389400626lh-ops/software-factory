@@ -1,0 +1,559 @@
+/**
+ * Work intake (Milestone 1b): issues and schedules that start agent runs, through
+ * `Coordinator.submitWorkItem`, with every observation recorded through `recordIntake`.
+ *
+ * Issues: per repository, one walk of `GET /repos/{repo}/issues` sorted by update time. The first
+ * walk lists open issues; later walks list every issue updated since the cursor (`since`), so a
+ * quiet repository costs one conditional request (ETag, 304) per poll. Pull requests in the list
+ * are skipped: the PR poller handles them. An observation is a new state of an issue (state,
+ * labels or assignees changed, or first seen); each one is recorded once, with its outcome:
+ *
+ * - `ignored`: no source matched (`label_missing`, `not_assigned`, `not_labeled_or_assigned`,
+ *   `no_source_matched`, `when_false`), the issue is closed (`issue_closed`), or the requester is
+ *   a bot and the source ignores bots (`requester_is_bot`).
+ * - `rejected`: the requester's role is below `requester_roles` (`requester_not_admitted`), or no
+ *   labelled/assigned event names a requester (`requester_unknown`).
+ * - `matched`: a work item was submitted (`label_matched`, `assigned_to_bot`).
+ * - `duplicate`: the issue's dedupe key already has a work item (`already_submitted` when this
+ *   intake submitted it, `dedupe_key_exists` when the coordinator says so).
+ *
+ * The requester is whoever applied the matching label or made the assignment (the issue events
+ * API), not the issue's author: that person asked the factory to act.
+ *
+ * Schedules: each `schedule.cron` source fires at its due times (UTC). A new source starts from
+ * the time it is first seen. After downtime, only the latest missed due time fires (catch-up at
+ * most once); the skipped ones are recorded as one `ignored` event (`missed_due_time`).
+ *
+ * Restarts: delivery ids are deterministic (an issue's observation number and fingerprint; a
+ * schedule's due time), the cursor marks a delivery as pending before it is submitted, and the
+ * coordinator dedupes by key, so a crash at any point neither drops an observation nor starts a
+ * second run. Failures retry with backoff, up to three attempts per observation, like the PR
+ * poller's verifications.
+ */
+import { createHash } from "node:crypto";
+import type { Admission, IntakeEventReceivedPayload, Principal } from "@agentrail/contracts";
+import type { Coordinator, WorkItemRequest } from "@agentrail/workflow";
+import { nextDue, previousDue } from "./cron.ts";
+import {
+  findRequester,
+  type Get,
+  type Issue,
+  type Login,
+  parseIssue,
+  permissionRank,
+} from "./issues.ts";
+import {
+  CRON_TYPE,
+  type CronSource,
+  compileWorkSources,
+  type IssueSource,
+  type WorkSourceConfig,
+  type WorkSources,
+} from "./sources.ts";
+
+const maxFailures = 3;
+
+export type CelEvaluator = (
+  expression: string,
+  bindings: Record<string, unknown>,
+) => { ok: true; value: unknown } | { ok: false; error: string };
+
+export type RejectionNotice = {
+  deliveryId: string;
+  repo: string;
+  number: number;
+  url: string;
+  /** Absent when no requester could be found. */
+  requester?: string;
+  reason: string;
+  sourceId?: string;
+};
+
+export interface WorkIntakeOptions {
+  coordinator: Pick<Coordinator, "submitWorkItem" | "recordIntake">;
+  /** `intake.sources` (and workflows' own sources, with `workflow` set). Other types are skipped. */
+  sources: readonly WorkSourceConfig[];
+  /** `intake.admission`: the defaults under each source's own admission. */
+  admission?: Admission;
+  /** Repositories for issue sources without `filter.repos`. */
+  repos?: readonly string[];
+  /** The factory's bot login: the default assignee for `github.issue_assigned` and `github.issue`. */
+  botLogin?: string;
+  /** Evaluates `when` expressions and `{{ }}` dedupe-key templates. Without it, they are errors. */
+  cel?: CelEvaluator;
+  /**
+   * Called for a rejection when the source's `on_rejected` is `notify_requester`, after it is
+   * recorded. `deliveryId` keys the notification, so a retried call can be deduplicated.
+   */
+  notifyRejected?: (notice: RejectionNotice) => Promise<void>;
+}
+
+interface IssuePage {
+  etag: string | null;
+  next: string | null;
+  /** The latest `updated_at` on the page. */
+  updated: string | null;
+}
+interface Failure {
+  failures: number;
+  retryAt: number;
+  lastError: string;
+}
+interface TrackedIssue {
+  /** The last observation handled, recorded or given up on. */
+  fingerprint: string | null;
+  /** Observations handled so far; part of the next delivery id. */
+  seq: number;
+  /** Work items submitted for this issue, by dedupe key. */
+  submitted: Record<string, string>;
+  /** A delivery that may have reached the coordinator before a crash. */
+  pending?: string;
+  failing?: Failure & { fingerprint: string };
+}
+interface IssueRepoCursor {
+  /** ISO time: list issues updated since. Null until the first complete walk. */
+  since: string | null;
+  pages: Record<string, IssuePage>;
+  tracked: Record<number, TrackedIssue>;
+}
+interface CronCursor {
+  /** The last due time handled (ms), or when the source was first seen. */
+  last: number;
+  pending?: string;
+  failing?: Failure & { due: number };
+}
+export interface WorkCursor {
+  issues: Record<string, IssueRepoCursor>;
+  cron: Record<string, CronCursor>;
+}
+
+export const emptyWorkCursor = (): WorkCursor => ({ issues: {}, cron: {} });
+
+/** Compiles the sources or throws one error naming every bad source (a configuration error). */
+export function workSources(options: WorkIntakeOptions): WorkSources {
+  const compiled = compileWorkSources({
+    sources: options.sources,
+    ...(options.admission ? { admission: options.admission } : {}),
+    ...(options.repos ? { repos: options.repos } : {}),
+    ...(options.botLogin ? { botLogin: options.botLogin } : {}),
+    cel: options.cel !== undefined,
+  });
+  if (!compiled.ok) throw Error(`Invalid intake sources: ${compiled.error.join("; ")}`);
+  return compiled.value;
+}
+
+export interface WorkIntakeDeps {
+  options: WorkIntakeOptions;
+  sources: WorkSources;
+  host: string;
+  get: Get;
+  cursor: WorkCursor;
+  save(): void;
+  throttled(): boolean;
+  now(): number;
+  signal: AbortSignal;
+  onError(message: string): void;
+}
+
+const hex = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const isoSeconds = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+const compact = (ms: number) => isoSeconds(ms).replace(/[-:]/g, "").replace(/00Z$/, "Z");
+const clean = (message: string) => message.replace(/[\p{Cc}\p{Cf}]/gu, " ").slice(0, 500);
+const later = (a: string | null, b: string | null) =>
+  a === null ? b : b === null ? a : Date.parse(b) > Date.parse(a) ? b : a;
+
+export function workIntake(deps: WorkIntakeDeps) {
+  const { options, sources, cursor, host } = deps;
+  const coordinator = options.coordinator;
+
+  async function record(payload: IntakeEventReceivedPayload) {
+    const result = await coordinator.recordIntake(payload);
+    if (!result.ok) throw Error(`recordIntake: ${result.error.message}`);
+  }
+  async function submit(request: WorkItemRequest) {
+    const result = await coordinator.submitWorkItem(request);
+    if (!result.ok) throw Error(`submitWorkItem: ${result.error.message}`);
+    return result.value;
+  }
+  function cel(expression: string, bindings: Record<string, unknown>): unknown {
+    if (!options.cel) throw Error("no CEL evaluator");
+    const result = options.cel(expression, bindings);
+    if (!result.ok) throw Error(`CEL ${JSON.stringify(expression)}: ${result.error}`);
+    return result.value;
+  }
+  function render(template: string, bindings: Record<string, unknown>): string {
+    const out = template.replace(/\{\{([\s\S]*?)\}\}/g, (_, expression: string) => {
+      const value = cel(expression.trim(), bindings);
+      if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean")
+        throw Error(`dedupe_key: ${JSON.stringify(expression)} is not a string`);
+      return String(value);
+    });
+    if (!out) throw Error("dedupe_key rendered empty");
+    return out;
+  }
+  function passes(source: { when?: string }, bindings: Record<string, unknown>): boolean {
+    return source.when === undefined || cel(source.when, bindings) === true;
+  }
+  /**
+   * Counts a failed attempt. `undefined` when it was not the item's fault (shutdown, a rate
+   * limit); otherwise the next failure state, or `gaveUp` after the last allowed attempt.
+   */
+  function fail(previous: Failure | undefined, error: unknown, what: string) {
+    if (deps.signal.aborted || deps.throttled()) return undefined;
+    const failures = (previous?.failures ?? 0) + 1;
+    const lastError = clean(error instanceof Error ? error.message : "Unknown intake failure");
+    const gaveUp = failures >= maxFailures;
+    deps.onError(
+      `Intake failed for ${what}: ${lastError}${gaveUp ? " (automatic retries stopped)" : ""}`,
+    );
+    const next: Failure = {
+      failures,
+      lastError,
+      retryAt: deps.now() + 1000 * 2 ** Math.min(failures - 1, 4),
+    };
+    return { gaveUp, next };
+  }
+
+  // ─── Issues ─────────────────────────────────────────────────────────────────────────────────
+
+  function issueBindings(source: IssueSource, repo: string, issue: Issue, requester?: Login) {
+    return {
+      work: {
+        source: source.type,
+        requester: requester?.login ?? "",
+        repo,
+        labels: issue.labels,
+        params: {},
+      },
+      issue: {
+        number: issue.number,
+        title: issue.title,
+        url: issue.url,
+        author: issue.author.login,
+        state: issue.state,
+      },
+      event: { type: source.type, source: source.id ?? source.key },
+    };
+  }
+
+  function matchIssue(source: IssueSource, issue: Issue): { hit?: string; miss?: string } {
+    const labels = new Set(issue.labels.map((l) => l.toLowerCase()));
+    if (source.labels.some((l) => labels.has(l.toLowerCase()))) return { hit: "label_matched" };
+    const assignee = source.assignee?.toLowerCase();
+    if (assignee && issue.assignees.some((a) => a.toLowerCase() === assignee))
+      return { hit: "assigned_to_bot" };
+    if (source.labels.length && assignee) return { miss: "not_labeled_or_assigned" };
+    return { miss: source.labels.length ? "label_missing" : "not_assigned" };
+  }
+
+  /** Decides one observation and records it. Throws on a failure worth retrying. */
+  async function handleIssue(
+    repo: string,
+    issue: Issue,
+    tracked: TrackedIssue,
+    deliveryId: string,
+  ) {
+    const externalId = `${repo}#${issue.number}`;
+    const candidates = sources.issues.filter((s) => s.repos.includes(repo));
+    let source: IssueSource | undefined;
+    let reason = "no_source_matched";
+    const misses = new Set<string>();
+    for (const candidate of candidates) {
+      const { hit, miss } = matchIssue(candidate, issue);
+      if (hit && passes(candidate, issueBindings(candidate, repo, issue))) {
+        source = candidate;
+        reason = hit;
+        break;
+      }
+      misses.add(miss ?? "when_false");
+    }
+    // Without a match, the event names the only candidate source, or the issue type generally.
+    const base = (
+      s: IssueSource | undefined = candidates.length === 1 ? candidates[0] : undefined,
+    ) => ({
+      deliveryId,
+      sourceType: s?.type ?? "github.issue",
+      ...(s?.id ? { sourceId: s.id } : {}),
+      externalId,
+    });
+    if (!source) {
+      if (misses.size === 1) reason = [...misses][0] as string;
+      await record({ ...base(undefined), outcome: "ignored", reason });
+      return;
+    }
+    if (issue.state === "closed") {
+      await record({ ...base(source), outcome: "ignored", reason: "issue_closed" });
+      return;
+    }
+    const admission = source.admission;
+    const reject = async (why: string, requester?: string) => {
+      await record({ ...base(source), outcome: "rejected", reason: why });
+      if (admission.onRejected !== "notify_requester" || !options.notifyRejected) return;
+      try {
+        await options.notifyRejected({
+          deliveryId,
+          repo,
+          number: issue.number,
+          url: issue.url,
+          reason: why,
+          ...(requester ? { requester } : {}),
+          ...(source.id ? { sourceId: source.id } : {}),
+        });
+      } catch {
+        deps.onError(`Could not notify the requester of ${externalId}`);
+      }
+    };
+    const requester = await findRequester(deps.get, repo, issue.number, source);
+    if (!requester) return reject("requester_unknown");
+    if (requester.bot && admission.ignoreBots) {
+      await record({ ...base(source), outcome: "ignored", reason: "requester_is_bot" });
+      return;
+    }
+    if ((await permissionRank(deps.get, repo, requester.login)) < admission.minRank)
+      return reject("requester_not_admitted", requester.login);
+
+    const dedupeKey = admission.dedupeKey
+      ? render(admission.dedupeKey, issueBindings(source, repo, issue, requester))
+      : `${host}/${externalId}`;
+    const known = tracked.submitted[dedupeKey];
+    const matched = { workflow: source.workflowName };
+    if (known) {
+      await record({
+        ...base(source),
+        ...matched,
+        outcome: "duplicate",
+        reason: "already_submitted",
+        workItemId: known,
+      });
+      return;
+    }
+    const principal: Principal = {
+      kind: requester.bot ? "bot" : "user",
+      id: requester.login,
+      displayName: requester.login,
+    };
+    const resumed = tracked.pending === deliveryId;
+    tracked.pending = deliveryId;
+    deps.save();
+    const accepted = await submit({
+      source: { type: source.type, externalId, url: issue.url, deliveryId },
+      title: issue.title,
+      ...(issue.body ? { body: issue.body } : {}),
+      requester: principal,
+      repo,
+      labels: issue.labels,
+      workflow: source.workflow,
+      dedupeKey,
+    });
+    // A delivery this intake submitted before a crash comes back as a duplicate: it is ours.
+    const ours = !accepted.duplicate || resumed;
+    await record({
+      ...base(source),
+      ...matched,
+      outcome: ours ? "matched" : "duplicate",
+      reason: ours ? reason : "dedupe_key_exists",
+      workItemId: accepted.workItemId,
+    });
+    tracked.submitted[dedupeKey] = accepted.workItemId;
+  }
+
+  /** True when the observation is handled (or given up on); false to retry later. */
+  async function observeIssue(repo: string, repoCursor: IssueRepoCursor, issue: Issue) {
+    repoCursor.tracked[issue.number] ??= {
+      fingerprint: null,
+      seq: 0,
+      submitted: {},
+    };
+    const tracked = repoCursor.tracked[issue.number] as TrackedIssue;
+    if (tracked.fingerprint === issue.fingerprint) return true;
+    const failing =
+      tracked.failing?.fingerprint === issue.fingerprint ? tracked.failing : undefined;
+    if (failing && failing.retryAt > deps.now()) return false;
+    const deliveryId = `issue.${hex([host, repo, issue.number, tracked.seq, issue.fingerprint]).slice(0, 40)}`;
+    try {
+      await handleIssue(repo, issue, tracked, deliveryId);
+    } catch (error) {
+      const counted = fail(failing, error, `${repo}#${issue.number}`);
+      if (!counted) return false;
+      if (!counted.gaveUp) {
+        tracked.failing = { ...counted.next, fingerprint: issue.fingerprint };
+        return false;
+      }
+    }
+    tracked.fingerprint = issue.fingerprint;
+    tracked.seq++;
+    delete tracked.pending;
+    delete tracked.failing;
+    return true;
+  }
+
+  async function walk(repo: string, repoCursor: IssueRepoCursor) {
+    const query = repoCursor.since
+      ? `state=all&sort=updated&direction=asc&per_page=100&since=${encodeURIComponent(repoCursor.since)}`
+      : "state=open&sort=updated&direction=asc&per_page=100";
+    let path: string | null = `repos/${repo}/issues?${query}`;
+    const pages: Record<string, IssuePage> = {};
+    let complete = true;
+    let latest: string | null = null;
+    while (path) {
+      if (Object.hasOwn(pages, path)) throw Error("Circular GitHub pagination");
+      const cached: IssuePage | undefined = repoCursor.pages[path];
+      const response = await deps.get(path, cached?.etag);
+      const nextLink = response.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
+      const next = nextLink ?? null;
+      let page: IssuePage;
+      if (response.status === 304) {
+        if (!cached) throw Error("Unexpected GitHub 304");
+        page = { ...cached, next: response.headers.has("link") ? next : cached.next };
+      } else {
+        const data: unknown = await response.json();
+        if (!Array.isArray(data)) throw Error("Invalid issue list");
+        let done = true;
+        let updated: string | null = null;
+        for (const raw of data) {
+          if (deps.signal.aborted) return;
+          let issue: Issue | undefined;
+          try {
+            issue = parseIssue(raw);
+          } catch {
+            const id = Number.isSafeInteger(raw?.number) ? `#${raw.number}` : "";
+            deps.onError(`Skipping malformed issue in ${repo}${id}`);
+            continue;
+          }
+          if (!issue) continue; // a pull request
+          updated = later(updated, issue.updatedAt);
+          if (!(await observeIssue(repo, repoCursor, issue))) done = false;
+        }
+        complete &&= done;
+        // A page with an unhandled observation is fetched again in full next time.
+        page = { etag: done ? response.headers.get("etag") : null, next, updated };
+      }
+      pages[path] = page;
+      latest = later(latest, page.updated);
+      path = page.next;
+    }
+    repoCursor.pages = pages;
+    // Back off a second: `since` must not skip an issue updated in the same second.
+    if (complete && latest) repoCursor.since = isoSeconds(Date.parse(latest) - 1000);
+  }
+
+  async function scanIssues() {
+    const repos = [...new Set(sources.issues.flatMap((s) => s.repos))];
+    for (const repo of repos) {
+      if (deps.signal.aborted || deps.throttled()) break;
+      cursor.issues[repo] ??= { since: null, pages: {}, tracked: {} };
+      const repoCursor = cursor.issues[repo];
+      try {
+        await walk(repo, repoCursor);
+      } catch {
+        if (!deps.signal.aborted) deps.onError(`Could not list issues for ${repo}`);
+      }
+      deps.save();
+    }
+  }
+
+  // ─── Schedules ──────────────────────────────────────────────────────────────────────────────
+
+  const cronDelivery = (source: CronSource, due: number) => `cron.${source.key}.${compact(due)}`;
+
+  async function fire(source: CronSource, state: CronCursor, due: number) {
+    const deliveryId = cronDelivery(source, due);
+    const dueIso = isoSeconds(due);
+    const base = {
+      deliveryId,
+      sourceType: CRON_TYPE,
+      ...(source.id ? { sourceId: source.id } : {}),
+      externalId: `${source.key}@${dueIso}`,
+    };
+    const bindings = {
+      work: {
+        source: CRON_TYPE,
+        requester: "schedule",
+        repo: source.repo ?? "",
+        labels: [],
+        params: source.params ?? {},
+      },
+      schedule: { due: dueIso, cron: source.cron.expression },
+      event: { type: CRON_TYPE, source: source.id ?? source.key },
+    };
+    if (!passes(source, bindings)) {
+      await record({ ...base, outcome: "ignored", reason: "when_false" });
+      return;
+    }
+    const dedupeKey = source.admission.dedupeKey
+      ? render(source.admission.dedupeKey, bindings)
+      : `${CRON_TYPE}/${source.key}@${dueIso}`;
+    const resumed = state.pending === deliveryId;
+    state.pending = deliveryId;
+    deps.save();
+    const accepted = await submit({
+      source: { type: CRON_TYPE, externalId: base.externalId, deliveryId },
+      title: source.title,
+      ...(source.body ? { body: source.body } : {}),
+      requester: { kind: "system", id: "schedule", displayName: `Schedule ${source.key}` },
+      ...(source.repo ? { repo: source.repo } : {}),
+      ...(source.params ? { params: source.params } : {}),
+      workflow: source.workflow,
+      dedupeKey,
+    });
+    const ours = !accepted.duplicate || resumed;
+    await record({
+      ...base,
+      workflow: source.workflowName,
+      outcome: ours ? "matched" : "duplicate",
+      reason: ours ? "schedule_due" : "dedupe_key_exists",
+      workItemId: accepted.workItemId,
+    });
+  }
+
+  async function scanCron() {
+    for (const source of sources.cron) {
+      if (deps.signal.aborted) break;
+      const now = deps.now();
+      const state = cursor.cron[source.key];
+      if (!state) {
+        cursor.cron[source.key] = { last: now }; // a new schedule starts counting now
+        deps.save();
+        continue;
+      }
+      const due = previousDue(source.cron, now);
+      if (due === undefined || due <= state.last) continue;
+      const failing = state.failing?.due === due ? state.failing : undefined;
+      if (failing && failing.retryAt > now) continue;
+      try {
+        const first = nextDue(source.cron, state.last);
+        if (first !== undefined && first < due) {
+          // Downtime: the due times before the latest are skipped, and recorded once.
+          await record({
+            deliveryId: `${cronDelivery(source, first)}.missed`,
+            sourceType: CRON_TYPE,
+            ...(source.id ? { sourceId: source.id } : {}),
+            externalId: `${source.key}@${isoSeconds(first)}..${isoSeconds(due)}`,
+            outcome: "ignored",
+            reason: "missed_due_time",
+          });
+        }
+        await fire(source, state, due);
+      } catch (error) {
+        const counted = fail(failing, error, `schedule ${source.key}`);
+        if (!counted) continue;
+        if (!counted.gaveUp) {
+          state.failing = { ...counted.next, due };
+          deps.save();
+          continue;
+        }
+      }
+      state.last = due;
+      delete state.pending;
+      delete state.failing;
+      deps.save();
+    }
+  }
+
+  return {
+    async scan() {
+      await scanCron();
+      await scanIssues();
+    },
+  };
+}

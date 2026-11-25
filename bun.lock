@@ -183,14 +183,16 @@
       "name": "@agentrail/intake",
       "version": "0.0.0",
       "dependencies": {
+        "@agentrail/contracts": "workspace:*",
         "@agentrail/github": "workspace:*",
         "@agentrail/server": "workspace:*",
         "@agentrail/verify": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
       },
       "devDependencies": {
-        "@agentrail/contracts": "workspace:*",
         "@agentrail/github-app": "workspace:*",
         "@agentrail/store": "workspace:*",
+        "fast-check": "4.11.0",
       },
     },
     "packages/judge": {
