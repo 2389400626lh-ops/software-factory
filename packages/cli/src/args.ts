@@ -1,7 +1,9 @@
 import { isRecordKind, KINDS, type Kind, RECORD_KINDS } from "./seams.ts";
+import { parseUpArgs, UP_USAGE, UP_USAGE_LINE, type UpArgs } from "./up-args.ts";
 
 export type Parsed =
   | { command: "validate"; dir: string | undefined; json: boolean; kind: Kind | undefined }
+  | { command: "up"; args: UpArgs }
   | { command: "help" }
   | { command: "version" }
   | { command: "error"; message: string };
@@ -17,6 +19,11 @@ export function parseArgs(argv: readonly string[]): Parsed {
     return { command: "version" };
   }
   const command = args.shift();
+  if (command === "up") {
+    const up = parseUpArgs(args);
+    if (up === "help") return { command: "help" };
+    return up.ok ? { command: "up", args: up.args } : { command: "error", message: up.message };
+  }
   if (command !== "validate") {
     return { command: "error", message: `unknown command: ${command}` };
   }
@@ -48,6 +55,7 @@ export const USAGE = `factory: the software factory CLI
 Usage:
   factory validate [dir] [--json]
   factory validate <file.yaml> [--kind <Kind>] [--json]
+  ${UP_USAGE_LINE}
 
 validate  Check .factory/ offline: schemas, references, extends chains and CEL expressions.
           dir is a project directory or a .factory directory; without it, the nearest
@@ -63,4 +71,5 @@ Options:
 
 Exit code: 0 when there are no errors (warnings never fail the run), 1 when there are errors,
 2 when the command line is wrong.
-`;
+
+${UP_USAGE}`;

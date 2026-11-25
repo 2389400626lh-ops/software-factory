@@ -9,8 +9,15 @@
  * - The server binds 127.0.0.1 by default and rejects requests whose Host header isn't
  *   `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding).
  * - Non-GET requests must carry an Origin header equal to the server's own origin (CSRF).
- * - SSE streams send `id: <event id>` and `data: <FactoryEvent JSON>`, honour `Last-Event-ID`
- *   to resume without gaps or duplicates, and send a `: keepalive` comment every 15 s.
+ * - SSE streams send `id: <event id>` and `data: <FactoryEvent JSON>`, and a `: keepalive`
+ *   comment every 15 s. A stream resumes after the event named by the `Last-Event-ID` header
+ *   or, for a browser's first connection (EventSource can't set headers), the `lastEventId`
+ *   query parameter, with no gaps or duplicates. Without either it starts at the beginning of
+ *   the log. A malformed id is a 400; an id the log doesn't hold is a 410 (reload, then
+ *   reconnect).
+ * - Snapshot, then stream: every GET response carries `x-factory-event-head` (EVENT_HEAD_HEADER),
+ *   the id of the last event the snapshot includes. Subscribe with that id as `lastEventId` to
+ *   continue from the snapshot without a race.
  */
 import type {
   EvidenceCard,
@@ -38,6 +45,9 @@ export const API_ROUTES = {
 
 export type ApiError = { ok: false; error: string };
 
+/** Response header on GET routes: the last event id the snapshot includes. */
+export const EVENT_HEAD_HEADER = "x-factory-event-head";
+
 /** GET health */
 export type HealthResponse = { ok: true; version: string; mode: "local" };
 
@@ -59,6 +69,9 @@ export type RunDetailResponse = {
 /** GET inbox: in v0 only gate asks (inconclusive results, blocked runs). */
 export type InboxResponse = InboxItem[];
 
-/** POST runs/:id/actions. v0 has one action. */
+/**
+ * POST runs/:id/actions. v0 has one action. Accepted actions answer 202 (they run
+ * asynchronously; the result arrives as events). 501 means this server has no action handler.
+ */
 export type RunActionRequest = { kind: "rerun_gate"; gate?: string };
 export type RunActionResponse = { ok: true } | ApiError;
