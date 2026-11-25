@@ -22,40 +22,34 @@
  *   first page doesn't hide a review on a later one.
  * - The act key is `github-review:<repo>#<pr>:<review id>`, so a review seen again (after a
  *   restart) lands once.
- * - The channel is not a field of `RunActionRequest`, so a browser can't claim it: it travels as
- *   the fifth argument of `act` (`ActWithChannel`). Today's coordinator takes four and records
- *   `web`; see the P1-32 report for the one-line contract change that records `github_review`.
+ * - Eligible comment-only reviews contribute guidance. The bridge finishes collecting same-head
+ *   remarks before scheduling one implementation retry. Each contribution has its own receipt.
  * - A refused decision (not an approver, excluded, stale) is reported once and not retried; a
  *   transient failure is retried on the next poll.
  */
 
 import { decisionFromGitHubReview, type GitHubReview } from "@agentrail/approvals";
-import type { ApprovalChannel, Principal, RunActionRequest } from "@agentrail/contracts";
+import type { PlanComment, Principal, RunActionRequest } from "@agentrail/contracts";
 import type { reader as intakeReader } from "@agentrail/intake";
 import {
-  type Coordinator,
   type ForgeObserver,
+  feedbackText,
   gitChangeOf,
   type LiveCheckResult,
   type PullState,
   type Result,
   type RevertFound,
+  type ReviewDelivery,
   type RunView,
+  type WorkflowCoordinator,
 } from "@agentrail/workflow";
 
-/** `Coordinator.act` with the channel the decision arrived on, outside the browser's reach. */
-export type ActWithChannel = (
-  runId: string,
-  action: RunActionRequest,
-  actor: Principal,
-  key: string,
-  via: { channel: ApprovalChannel },
-) => Promise<Result<void>>;
+export type ActWithChannel = WorkflowCoordinator["act"];
 
 export type ReviewBridgeOptions = {
   get: ReturnType<typeof intakeReader>["get"];
   runs: { active(): Promise<string[]>; view(runId: string): Promise<RunView | null> };
-  coordinator: Pick<Coordinator, "act">;
+  coordinator: Pick<WorkflowCoordinator, "act" | "finishReviews">;
   /** GitHub login (lowercased) → factory principal. Default: `user:<login>`. */
   identities?: Record<string, Principal>;
   now?: () => number;
@@ -108,8 +102,6 @@ export function currentPositions(reviews: readonly GitHubReview[]): GitHubReview
 
 export function createReviewBridge(options: ReviewBridgeOptions) {
   const now = options.now ?? Date.now;
-  const act: ActWithChannel = (...a) =>
-    (options.coordinator as unknown as { act: ActWithChannel }).act(...a);
   /** Reviews decided or ignored, by act key. */
   const done = new Set<string>();
   /** Each page of a review list as last read: its ETag, its reviews and the next page's link. */
@@ -135,7 +127,10 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
   async function reviewsOf(slug: string, number: number): Promise<GitHubReview[]> {
     const reviews: GitHubReview[] = [];
     let next: string | undefined = `repos/${slug}/pulls/${number}/reviews?per_page=100`;
-    for (let pages = 0; next && pages < 30; pages++) {
+    const seen = new Set<string>();
+    while (next) {
+      if (seen.has(next)) throw Error("Repeated GitHub review page");
+      seen.add(next);
       const read = await page(next);
       reviews.push(...read.reviews);
       next = read.next;
@@ -143,66 +138,135 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
     return reviews;
   }
 
+  async function inlineRemarks(
+    slug: string,
+    pull: number,
+    review: GitHubReview,
+  ): Promise<PlanComment[]> {
+    const remarks: PlanComment[] = [];
+    let next: string | undefined =
+      `repos/${slug}/pulls/${pull}/reviews/${review.id}/comments?per_page=100`;
+    const seen = new Set<string>();
+    while (next) {
+      if (seen.has(next)) throw Error("Repeated GitHub review comment page");
+      seen.add(next);
+      const response = await options.get(next);
+      const page: unknown = await response.json();
+      if (!Array.isArray(page)) throw Error("Invalid review comment list");
+      for (const item of page) {
+        if (
+          !isObject(item) ||
+          !isObject(item.user) ||
+          item.user.type === "Bot" ||
+          typeof item.user.login !== "string" ||
+          item.user.login.toLowerCase() !== review.user?.login.toLowerCase() ||
+          (item.commit_id !== review.commit_id && item.original_commit_id !== review.commit_id) ||
+          typeof item.body !== "string" ||
+          !item.body.trim() ||
+          typeof item.path !== "string"
+        )
+          continue;
+        const at = item.line ?? item.original_line;
+        const line = typeof at === "number" && Number.isSafeInteger(at) && at > 0 ? at : undefined;
+        // The v1beta1 comment has line and quote. Preserve long paths verbatim in the text.
+        const quote = `File: ${item.path}`;
+        remarks.push(
+          quote.length <= 500
+            ? { text: item.body, quote, ...(line === undefined ? {} : { line }) }
+            : { text: `${item.path}${line === undefined ? "" : `:${line}`} — ${item.body}` },
+        );
+      }
+      next = nextLink(response);
+    }
+    return remarks;
+  }
+
   async function pollRun(runId: string): Promise<number> {
     const view = await options.runs.view(runId);
     if (view?.current.kind !== "approval" || view.current.approvalId === undefined) return 0;
     const approval = view.approvals[view.current.approvalId];
-    if (approval?.status !== "open") return 0;
+    if (!approval || !["open", "changes_requested"].includes(approval.status)) return 0;
     const bound = approval.bindsTo.find((b) => view.artifacts[b.name]?.type === "git/change");
     const change = bound ? gitChangeOf(view, bound.hash) : undefined;
     const pull = pullRequestOf(view);
     if (!change || !pull) return 0;
     const slug = change.git.repo;
-    let decided = 0;
     const reviews = await reviewsOf(slug, pull.number);
-    const current = currentPositions(reviews);
-    // A review its author has since replaced (or a comment) never decides anything.
-    for (const review of reviews)
-      if (!current.includes(review)) done.add(`github-review:${slug}#${pull.number}:${review.id}`);
-    for (const review of current) {
+    const positions = currentPositions(reviews);
+    const requests = positions.filter((r) => r.state.toUpperCase() === "CHANGES_REQUESTED");
+    const comments = reviews.filter((r) => r.state.toUpperCase() === "COMMENTED");
+    const approvals = positions.filter((r) => r.state.toUpperCase() === "APPROVED");
+    let decided = 0;
+    let needsRetry = approval.status === "changes_requested" || !!approval.guidance?.length;
+    for (const review of [...requests, ...comments, ...approvals]) {
       const key = `github-review:${slug}#${pull.number}:${review.id}`;
       if (done.has(key)) continue;
-      const mapped = decisionFromGitHubReview(review, {
-        approvalId: approval.approvalId,
-        bindsTo: approval.bindsTo,
-        change: { headSha: change.git.headSha },
-        ...(options.identities ? { identities: options.identities } : {}),
-        receivedAt: now(),
-      });
+      const state = review.state.toUpperCase();
+      if (state === "APPROVED" && needsRetry) break;
+      const guidance = state === "COMMENTED";
+      // Validate a comment-only review's author and exact head through the same mapping.
+      const mapped = decisionFromGitHubReview(
+        guidance ? { ...review, state: "CHANGES_REQUESTED" } : review,
+        {
+          approvalId: approval.approvalId,
+          bindsTo: approval.bindsTo,
+          change: { headSha: change.git.headSha },
+          ...(options.identities ? { identities: options.identities } : {}),
+          receivedAt: now(),
+        },
+      );
       if (mapped.kind === "ignored") {
-        done.add(key);
+        // A push can reach the forge before its approval is opened. Re-evaluate stale heads.
+        if (mapped.reason !== "stale_commit") done.add(key);
         continue;
       }
       const d = mapped.decision;
-      if (d.decision !== "approve" && d.decision !== "request_changes") {
-        done.add(key);
-        continue;
-      }
-      const result = await act(
-        runId,
-        {
+      if (d.decision !== "approve" && d.decision !== "request_changes") continue;
+      const collect = d.decision === "request_changes";
+      const inline = collect ? await inlineRemarks(slug, pull.number, review) : [];
+      let action: RunActionRequest;
+      if (guidance) {
+        const message = feedbackText(review.body ?? undefined, inline);
+        if (!message) {
+          done.add(key);
+          continue;
+        }
+        action = { kind: "guide", message };
+      } else {
+        // Keep remarks beyond the catalog's structured-comment limits in the unbounded body.
+        const structured: PlanComment[] = [];
+        const overflow: PlanComment[] = [];
+        for (const c of inline)
+          (structured.length < 200 && c.text.length <= 4000 ? structured : overflow).push(c);
+        const comment = feedbackText(d.comment, overflow);
+        action = {
           kind: "decide",
           approvalId: d.approvalId,
           decision: d.decision,
           bindsTo: d.bindsTo,
-          ...(d.comment === undefined ? {} : { comment: d.comment }),
-        },
-        d.actor,
-        key,
-        { channel: "github_review" },
-      );
+          ...(comment ? { comment } : {}),
+          ...(structured.length ? { comments: structured } : {}),
+        };
+      }
+      const via: ReviewDelivery = {
+        channel: "github_review",
+        ...(collect ? { reviewApprovalId: approval.approvalId } : {}),
+      };
+      const result = await options.coordinator.act(runId, action, d.actor, key, via);
       if (result.ok) {
         done.add(key);
         decided++;
-        // The approval may be closed now; the next review belongs to a later poll.
-        break;
+        if (!collect) break;
+        needsRetry = true;
+      } else {
+        if (result.error.code === "act_failed") return decided;
+        done.add(key);
+        options.onWarning(
+          `GitHub review ${review.id} by ${review.user?.login ?? "?"} on ${slug}#${pull.number} was not counted: ${result.error.message}`,
+        );
       }
-      if (result.error.code === "act_failed") continue;
-      done.add(key);
-      options.onWarning(
-        `GitHub review ${review.id} by ${review.user?.login ?? "?"} on ${slug}#${pull.number} was not counted: ${result.error.message}`,
-      );
     }
+    if (needsRetry) await options.coordinator.finishReviews(runId, approval.approvalId);
     return decided;
   }
 

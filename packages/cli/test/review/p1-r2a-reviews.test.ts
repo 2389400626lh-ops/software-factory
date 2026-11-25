@@ -24,6 +24,7 @@ it("uses the reviewer's latest substantive position on the current head", async 
         { ...review, id: 11, state: "CHANGES_REQUESTED", body: "Please add a test." },
       ]),
     coordinator: {
+      finishReviews: async () => {},
       async act(_id, action) {
         if (action.kind === "decide") decisions.push(action.decision);
         return { ok: true, value: undefined };
@@ -42,7 +43,10 @@ it("rechecks the last review page after a 304 on the first page", async () => {
   const bridge = createReviewBridge({
     runs: t.engine,
     onWarning: () => {},
-    coordinator: { act: async () => ({ ok: true, value: undefined }) },
+    coordinator: {
+      finishReviews: async () => {},
+      act: async () => ({ ok: true, value: undefined }),
+    },
     async get(path, etag) {
       if (path === next)
         return Response.json(secondPoll ? [{ ...review, id: 102, state: "APPROVED" }] : []);
@@ -74,6 +78,7 @@ it("keeps a position through a later comment, and forwards changes requests firs
         { ...other, id: 23, state: "CHANGES_REQUESTED", body: "Rename it." },
       ]),
     coordinator: {
+      finishReviews: async () => {},
       async act(_id, action) {
         if (action.kind === "decide") decisions.push(action.decision);
         return { ok: false, error: { code: "not_eligible", message: "probe" } };

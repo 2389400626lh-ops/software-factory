@@ -36,7 +36,14 @@ import type {
   ProducedArtifact,
   Result,
 } from "./contract.ts";
-import { limitsOf, type OutcomeBody, pullNumberOf, resolveAgent, runBudget } from "./decide.ts";
+import {
+  limitsOf,
+  needsReviewResponse,
+  type OutcomeBody,
+  pullNumberOf,
+  resolveAgent,
+  runBudget,
+} from "./decide.ts";
 import { type EffectJob, effectActor, isObserveJob, type ObserveJob, SYSTEM } from "./domain.ts";
 import { gitChangeOf, runStream, type WorkflowEngine } from "./engine.ts";
 import type { ForgeObserver } from "./observe.ts";
@@ -44,6 +51,7 @@ import {
   type Current,
   currentChange,
   type PassRecord,
+  REVIEW_RESPONSE,
   type RunView,
   revertKeyOf,
   stageKey,
@@ -167,6 +175,12 @@ export function createScheduler(options: SchedulerOptions) {
     };
     let result: EffectResult;
     try {
+      if (fx.key.startsWith(`${v.runId}:review-response-`) && fx.effect === "github.comment") {
+        const hash = fx.params?.responseHash;
+        const body = typeof hash === "string" && (await text(hash));
+        if (!body) throw Error("The review response could not be read.");
+        request.params = { number: fx.params?.number, body };
+      }
       result = await effector.apply(request, new AbortController().signal);
     } catch (error) {
       result = {
@@ -402,17 +416,19 @@ export function createScheduler(options: SchedulerOptions) {
       name,
       type: decls[name]?.type ?? "unknown/unknown",
     }));
+    if (needsReviewResponse(v, stage)) outputs.push(REVIEW_RESPONSE);
     const pushRef =
       outputs.some((o) => o.type === "git/change") && r.permissions === "workspace_write"
         ? `refs/heads/factory/${v.runId}/${stage.id}`
         : undefined;
     let feedback: AgentStageRequest["feedback"];
-    if (cur.feedback) {
-      const body = cur.feedback.text ?? (await text(cur.feedback.hash));
+    const previous = cur.feedback ?? v.reviewFeedback?.[stage.id];
+    if (previous) {
+      const body = previous.text ?? (await text(previous.hash));
       feedback = {
-        cause: cur.feedback.cause,
-        text: body ?? `The previous attempt was sent back (${cur.feedback.cause}).`,
-        ...(cur.feedback.hash === undefined ? {} : { hash: cur.feedback.hash }),
+        cause: previous.cause,
+        text: body ?? `The previous attempt was sent back (${previous.cause}).`,
+        ...(previous.hash === undefined ? {} : { hash: previous.hash }),
       };
     }
     let resume: AgentStageRequest["resume"];

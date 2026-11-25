@@ -1132,7 +1132,8 @@ class Attempt {
       });
     }
     const noOp = noOpBytes ? this.guard.redact(new TextDecoder().decode(noOpBytes)).trim() : "";
-    if (noOp) return ok({ problems: [], contents: [], noOp: noOp.slice(0, 4000) });
+    const responding = this.outputs.some((o) => o.type === "text/review_response");
+    if (noOp && !responding) return ok({ problems: [], contents: [], noOp: noOp.slice(0, 4000) });
     for (const output of this.outputs) {
       if (output.kind === "change") {
         const git = this.git;
@@ -1147,7 +1148,11 @@ class Attempt {
           this.request.resume || this.request.feedback || this.request.answer
             ? this.checkedOut?.start
             : this.request.repo.baseSha;
-        if (changed.value.length === 0 && current.value === baseline) {
+        if (
+          changed.value.length === 0 &&
+          current.value === baseline &&
+          !(responding && current.value !== this.request.repo.baseSha)
+        ) {
           problems.push(
             `\`${output.name}\`: you made no changes to the repository. Make the change, or write why nothing needs doing to \`${NO_OP_FILE}\`.`,
           );
@@ -1160,8 +1165,9 @@ class Attempt {
         problems.push(`\`${output.name}\`: \`${file}\` is missing.`);
         continue;
       }
-      if (bytes.byteLength > MAX_OUTPUT_BYTES) {
-        problems.push(`\`${output.name}\`: \`${file}\` is larger than ${MAX_OUTPUT_BYTES} bytes.`);
+      const maxBytes = output.maxBytes ?? MAX_OUTPUT_BYTES;
+      if (bytes.byteLength > maxBytes) {
+        problems.push(`\`${output.name}\`: \`${file}\` is larger than ${maxBytes} bytes.`);
         continue;
       }
       let text: string;

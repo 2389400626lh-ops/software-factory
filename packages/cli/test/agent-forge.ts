@@ -58,6 +58,7 @@ export type ForgeReview = {
   body: string;
   submitted_at: string;
 };
+type InlineRemark = { path: string; line: number; body: string };
 type Check = Record<string, unknown> & { id: number; head_sha: string; name: string };
 
 export type Request = { method: string; path: string; body: unknown };
@@ -97,6 +98,7 @@ export async function agentForge(options: {
   const roles = new Map<string, string>();
   const pulls: ForgePull[] = [];
   const reviews = new Map<number, ForgeReview[]>();
+  const inline = new Map<number, (InlineRemark & { user: Login; commit_id: string })[]>();
   const comments = new Map<number, { id: number; body: string; user: Login; html_url: string }[]>();
   const checks: Check[] = [];
   const requests: Request[] = [];
@@ -292,6 +294,9 @@ export async function agentForge(options: {
       pulls.push(pr);
       return json(restPull(pr), 201);
     }
+    const reviewComments = /^\/pulls\/(\d+)\/reviews\/(\d+)\/comments$/.exec(rest);
+    if (reviewComments && method === "GET")
+      return json(inline.get(Number(reviewComments[2])) ?? []);
     const pull = /^\/pulls\/(\d+)(\/[a-z]+)?$/.exec(rest);
     if (pull) {
       const pr = pulls.find((p) => p.number === Number(pull[1]));
@@ -384,7 +389,13 @@ export async function agentForge(options: {
       return issue;
     },
     /** A review on a pull request, on its current head unless `commit` says otherwise. */
-    review(number: number, login: string, state: ForgeReview["state"], commit?: string) {
+    review(
+      number: number,
+      login: string,
+      state: ForgeReview["state"],
+      commit?: string,
+      remarks?: { body?: string; comments?: InlineRemark[] },
+    ) {
       const pr = pulls.find((p) => p.number === number);
       if (!pr) throw new Error(`no pull request #${number}`);
       const list = reviews.get(number) ?? [];
@@ -393,9 +404,17 @@ export async function agentForge(options: {
         user: user(login),
         state,
         commit_id: commit ?? headOf(pr),
-        body: state === "CHANGES_REQUESTED" ? "Please rename the helper." : "",
+        body: remarks?.body ?? (state === "CHANGES_REQUESTED" ? "Please rename the helper." : ""),
         submitted_at: new Date(clock).toISOString(),
       });
+      inline.set(
+        ids,
+        (remarks?.comments ?? []).map((c) => ({
+          ...c,
+          user: user(login),
+          commit_id: commit ?? headOf(pr),
+        })),
+      );
       reviews.set(number, list);
     },
   };

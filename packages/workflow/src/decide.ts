@@ -83,6 +83,8 @@ import {
   foldRun,
   type LineComment,
   type PassRecord,
+  REVIEW_RESPONSE,
+  REVIEW_RESPONSE_BYTES,
   type RunView,
   revertKeyOf,
   TERMINAL,
@@ -203,6 +205,7 @@ export type RunCommand =
         | { ok: false; error: ErrorInfo; retryable: boolean }
         | null;
     }
+  | { type: "finish_reviews"; approvalId: string }
   | { type: "effect_started"; key: string }
   | { type: "effect_result"; key: string; result: EffectResultBody | { skipped: true } | null }
   | { type: "timer_fired"; timerId: string; purpose: TimerPurpose }
@@ -212,6 +215,7 @@ export type RunCommand =
       actor: Principal;
       /** Where a decision was made, when not the web app (a GitHub review). Set only by trusted code. */
       channel?: ApprovalChannel;
+      reviewApprovalId?: string;
     };
 
 export type DomainDeps = {
@@ -859,6 +863,10 @@ function pushRefFor(runId: string, stageId: string) {
   return `refs/heads/factory/${runId}/${stageId}`;
 }
 
+export function needsReviewResponse(view: RunView, stage: AgentStage): boolean {
+  return !!view.reviewFeedback?.[stage.id] && pullNumberOf(view) !== undefined;
+}
+
 /** Checks a submission against the stage's declared outputs. Returns why it is invalid, if it is. */
 function invalidOutputs(
   m: M,
@@ -866,9 +874,22 @@ function invalidOutputs(
   artifacts: ProducedArtifact[],
 ): string | undefined {
   const decls = m.config.definition.spec.artifacts ?? {};
+  const responseRequired = needsReviewResponse(m.s, stage);
   const names = artifacts.map((a) => a.name);
+  if (responseRequired && !names.includes(REVIEW_RESPONSE.name))
+    return "the review needs a written response";
   for (const out of stage.outputs) if (!names.includes(out)) return `the stage must submit ${out}`;
   for (const a of artifacts) {
+    if (responseRequired && a.name === REVIEW_RESPONSE.name) {
+      if (
+        a.type !== REVIEW_RESPONSE.type ||
+        !a.sizeBytes ||
+        a.sizeBytes > REVIEW_RESPONSE_BYTES ||
+        names.filter((n) => n === a.name).length !== 1
+      )
+        return "invalid review response";
+      continue;
+    }
     if (!stage.outputs.includes(a.name)) return `${a.name} isn't one of the stage's outputs`;
     if (names.filter((n) => n === a.name).length > 1) return `${a.name} was submitted twice`;
     const decl = decls[a.name];
@@ -889,7 +910,18 @@ function invalidOutputs(
 
 function recordArtifact(m: M, a: ProducedArtifact, stage: StageInstance, derivedFrom: string[]) {
   const prev = m.s.artifacts[a.name];
-  if (prev?.hash === a.hash) return;
+  if (prev?.hash === a.hash) {
+    // A reviewer may receive an explanation with the same code. The new submission
+    // supersedes the previous review round even when the two head hashes match.
+    for (const approval of Object.values(m.s.approvals)) {
+      if (approval.status !== "open" || !approval.guidance?.length) continue;
+      const stale = approval.bindsTo.find(b => b.name === a.name && b.hash === a.hash);
+      if (stale) emit(m, "approval.invalidated", {
+        runId: m.s.runId, approvalId: approval.approvalId, cause: "new_artifact_version", stale, currentHash: a.hash,
+      });
+    }
+    return;
+  }
   const decl = m.config.definition.spec.artifacts?.[a.name];
   emit(m, "artifact.recorded", {
     manifest: {
@@ -1022,6 +1054,19 @@ function onOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
         artifacts: o.artifacts.map((a): Binding => ({ name: a.name, hash: a.hash })),
       });
       stageCompleted(m, cmd.stage, "succeeded", o.usage, undefined, resume);
+      const response = o.artifacts.find(
+        (a) => a.name === REVIEW_RESPONSE.name && a.type === REVIEW_RESPONSE.type,
+      );
+      const pull = pullNumberOf(m.s);
+      if (response && pull !== undefined && o.artifacts.some((a) => a.type === "git/change"))
+        emit(m, "effect.requested", {
+          runId: m.s.runId,
+          stage: cmd.stage,
+          kind: "outbox",
+          effect: "github.comment",
+          idempotencyKey: `${m.s.runId}:review-response-${stage.id}:${cmd.stage.attempt}:github.comment`,
+          params: { number: pull, responseHash: response.hash },
+        });
       const triage = o.artifacts.find((a) => a.type === "factory/triage");
       if (triage) {
         const result = triageOf(m.deps.contents.get(triage.hash)) as TriageResult;
@@ -1884,17 +1929,38 @@ function sameBindings(a: readonly Binding[], b: readonly Binding[]) {
   );
 }
 
+function excludedReviewer(m: M, a: ApprovalRecord, actor: Principal): boolean {
+  const p = parties(m);
+  const declared = m.config.approvals[a.policy]?.exclude ?? DEFAULT_EXCLUDE;
+  return (
+    a.excluded.some((x) => sameAccount(x, actor)) ||
+    sameAccount(actor, p.agent) ||
+    (declared.includes("requester") && sameAccount(actor, p.requester)) ||
+    (declared.includes("run_initiator") && sameAccount(actor, p.initiator)) ||
+    ((declared.includes("last_pusher") ||
+      a.bindsTo.some((b) => m.s.artifacts[b.name]?.type === "git/change")) &&
+      sameAccount(actor, p.lastPusher))
+  );
+}
+
 function decideApproval(
   m: M,
   action: Extract<RunActionRequest, { kind: "decide" }>,
   actor: Principal,
   via: ApprovalChannel = "web",
+  collect = false,
 ) {
   const a = m.s.approvals[action.approvalId];
   if (!a) refuse("not_applicable", `This run has no approval ${action.approvalId}.`);
   const approval = a as ApprovalRecord;
-  if (approval.status !== "open")
+  if (
+    m.s.current.kind !== "approval" ||
+    m.s.current.approvalId !== approval.approvalId ||
+    (approval.status !== "open" && !(collect && approval.status === "changes_requested"))
+  )
     refuse("already_decided", `Approval ${approval.approvalId} is ${approval.status}.`);
+  if (!collect && approval.guidance?.length)
+    refuse("not_applicable", "Review guidance is waiting for the agent.");
   const current = approval.bindsTo.every((b) => m.s.artifacts[b.name]?.hash === b.hash);
   if (!sameBindings(action.bindsTo, approval.bindsTo) || !current)
     refuse(
@@ -1926,20 +1992,7 @@ function decideApproval(
   const withdrawing = action.decision === "reject" && sameAccount(actor, p.requester);
   // The workflow's own exclusions are a floor, whatever the policy implementation returned. The
   // agent (the factory's own forge account, under any kind) is always excluded.
-  const declared = policy?.exclude ?? DEFAULT_EXCLUDE;
-  const floor = [
-    declared.includes("requester") ? p.requester : undefined,
-    declared.includes("run_initiator") ? p.initiator : undefined,
-    declared.includes("last_pusher") ? p.lastPusher : undefined,
-  ];
-  if (
-    !withdrawing &&
-    (approval.excluded.some((x) => sameAccount(x, actor)) ||
-      floor.some((x) => sameAccount(x, actor)) ||
-      sameAccount(actor, p.agent) ||
-      (approval.bindsTo.some((b) => m.s.artifacts[b.name]?.type === "git/change") &&
-        sameAccount(actor, p.lastPusher)))
-  )
+  if (!withdrawing && excludedReviewer(m, approval, actor))
     refuse("separation_of_duties", "Separation of duties: you can't decide this approval.");
   const state: ApprovalState = {
     approvalId: approval.approvalId,
@@ -1982,7 +2035,7 @@ function decideApproval(
     ...(comment === "" ? {} : { comment }),
     ...(comments.length === 0 ? {} : { comments }),
   });
-  if (accepted.closed)
+  if (accepted.closed && !collect)
     closeApproval(m, m.s.approvals[approval.approvalId] as ApprovalRecord, accepted.closed, said);
 }
 
@@ -2231,13 +2284,28 @@ function startPassAgain(m: M, reason: string) {
   status(m, "verifying", { reason, stage: (pass as PassRecord).stage });
 }
 
-function act(m: M, action: RunActionRequest, actor: Principal, channel?: ApprovalChannel) {
+function act(
+  m: M,
+  action: RunActionRequest,
+  actor: Principal,
+  channel?: ApprovalChannel,
+  reviewApprovalId?: string,
+) {
   const s = m.s;
   if (TERMINAL.has(s.status) && action.kind !== "revert")
     refuse("not_applicable", `The run has ended (${s.status}).`);
+  const collect = channel === "github_review" && reviewApprovalId !== undefined;
+  if (collect && (s.current.kind !== "approval" || s.current.approvalId !== reviewApprovalId))
+    refuse("stale_binding", "The pull request review no longer matches the open approval.");
   switch (action.kind) {
     case "decide":
-      return decideApproval(m, action, actor, channel);
+      return decideApproval(
+        m,
+        action,
+        actor,
+        channel,
+        collect && action.decision === "request_changes",
+      );
     case "answer": {
       requireSteerer(m, actor);
       const cur = s.current;
@@ -2257,6 +2325,36 @@ function act(m: M, action: RunActionRequest, actor: Principal, channel?: Approva
       return;
     }
     case "guide": {
+      if (collect && reviewApprovalId) {
+        const a = s.approvals[reviewApprovalId];
+        if (
+          !a ||
+          (a.status !== "open" && a.status !== "changes_requested") ||
+          a.bindsTo.length !== 1 ||
+          !a.bindsTo.every(
+            (b) =>
+              s.artifacts[b.name]?.type === "git/change" && s.artifacts[b.name]?.hash === b.hash,
+          )
+        )
+          refuse("stale_binding", "The reviewed change is no longer current.");
+        const approval = a as ApprovalRecord;
+        if (
+          actor.kind !== "user" ||
+          !approval.quorum.some((q) => q.eligible?.some((who) => sameAccount(who, actor))) ||
+          excludedReviewer(m, approval, actor)
+        )
+          refuse("not_eligible", "Only an eligible reviewer can send review guidance.");
+        if (!action.message.trim()) refuse("reason_required", "Guidance needs a message.");
+        emit(m, "run.status_changed", {
+          runId: s.runId,
+          from: s.status,
+          to: "running",
+          reason: "review_guidance",
+          detail: action.message,
+          stage: approval.stage,
+        });
+        return;
+      }
       requireSteerer(m, actor);
       const cur = s.current;
       if (cur.kind !== "blocked" || cur.reason !== "gate_failed" || cur.stage === undefined)
@@ -2631,6 +2729,25 @@ export function decideRun(
       case "revert_watch_result":
         if (m.s) onRevertWatch(m, body);
         break;
+      case "finish_reviews": {
+        const cur = m.s.current;
+        if (cur.kind !== "approval" || cur.approvalId !== body.approvalId) break;
+        const a = m.s.approvals[body.approvalId];
+        if (a?.status === "changes_requested") closeApproval(m, a, "changes_requested");
+        else if (a?.status === "open" && a.guidance?.length) {
+          const target = stageDef(m, m.s.artifacts[a.bindsTo[0]?.name ?? ""]?.stage.id ?? "");
+          if (target?.kind !== "agent") break;
+          for (const t of Object.values(m.s.timers))
+            if (t.open && t.approvalId === a.approvalId)
+              emit(m, "timer.canceled", { timerId: t.timerId, reason: "review_guidance" });
+          stageCompleted(m, a.stage, "canceled", undefined, {
+            code: "review_guidance",
+            message: "The agent is addressing the review remarks.",
+          });
+          retryAgent(m, target, "guidance");
+        }
+        break;
+      }
       case "effect_started":
         if (m.s) effectStarted(m, body.key);
         break;
@@ -2642,7 +2759,7 @@ export function decideRun(
         break;
       case "action":
         if (!m.s) return { refusal: { code: "not_applicable", message: "There is no such run." } };
-        act(m, body.action, body.actor, body.channel);
+        act(m, body.action, body.actor, body.channel, body.reviewApprovalId);
         break;
     }
   } catch (error) {

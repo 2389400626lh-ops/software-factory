@@ -174,6 +174,8 @@ function outputLine(output: PlannedOutput): string {
         "  No other fields.",
       ].join("\n");
     case "text":
+      if (output.type === "text/review_response")
+        return `- Write \`${output.file}\` (up to ${output.maxBytes} bytes). Answer every review remark, including its location, with the change you made or the reason you kept the code as written. The factory posts this on the pull request.`;
       return `- \`${output.name}\` (${output.type}): write it as Markdown to \`${output.file}\`.`;
     case "change":
       return `- \`${output.name}\` (${output.type}): your changes to the repository, on the current branch.`;
@@ -199,7 +201,9 @@ export function outputsSection(outputs: readonly PlannedOutput[]): string {
     "",
     questionInstructions(),
     "",
-    `If you decide nothing needs doing, write why to \`${NO_OP_FILE}\` (one paragraph) instead of the outputs above, and stop.`,
+    outputs.some((o) => o.type === "text/review_response")
+      ? "If every remark needs only an explanation, submit the review response with the existing change."
+      : `If you decide nothing needs doing, write why to \`${NO_OP_FILE}\` (one paragraph) instead of the outputs above, and stop.`,
     "",
     "Finish with a one-paragraph summary of what you did.",
   ].join("\n");

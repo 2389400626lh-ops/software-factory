@@ -54,12 +54,18 @@ export type LineComment = { text: string; line?: number; quote?: string };
 /** What an agent is shown for a decision: the comment, then each line comment. */
 export function feedbackText(comment: string | undefined, comments: readonly LineComment[] = []) {
   const lines = comments.map((c) => {
+    if (c.quote?.startsWith("File: "))
+      return `${c.quote.slice(6)}${c.line === undefined ? "" : `:${c.line}`} — ${c.text}`;
     const at = c.line === undefined ? "" : `Line ${c.line}`;
     const quote = c.quote === undefined ? "" : ` ("${c.quote}")`;
     return at === "" && quote === "" ? c.text : `${at}${quote}: ${c.text}`.trimStart();
   });
   return [comment?.trim(), ...lines].filter((x): x is string => !!x).join("\n");
 }
+
+/** A review response is a conditional output of the agent that produced the reviewed change. */
+export const REVIEW_RESPONSE = { name: "review_response", type: "text/review_response" } as const;
+export const REVIEW_RESPONSE_BYTES = 48 * 1024;
 
 export type Feedback = {
   cause: "gate_failed" | "changes_requested" | "guidance";
@@ -118,6 +124,7 @@ export type ApprovalRecord = {
     comments?: LineComment[];
     at: string;
   }[];
+  guidance?: string[];
   auto?: boolean;
 };
 
@@ -228,6 +235,8 @@ export type RunView = {
   /** The latest resume bundle per stage id, by blob hash. */
   sessions: Record<string, string>;
   /** Inputs waiting for a stage's next attempt. */
+  /** Review remarks still owed a response, including across questions or interrupted attempts. */
+  reviewFeedback?: Record<string, Feedback>;
   pending: Record<string, { feedback?: Feedback; answer?: Answer }>;
   lastComment?: string;
   lastGuidance?: string;
@@ -339,6 +348,10 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       s.status = p.to;
       if (p.reason === undefined) delete s.reason;
       else s.reason = p.reason;
+      if (p.reason === "review_guidance" && p.detail && s.current.kind === "approval") {
+        const a = s.approvals[s.current.approvalId ?? ""];
+        if (a) a.guidance = [...(a.guidance ?? []), p.detail];
+      }
       if (p.reason === "guide" && p.detail !== undefined) s.lastGuidance = p.detail;
       if (p.reason === "time_budget_renewed")
         s.timeAllowance = { from: s.usage.length, at: e.occurredAt };
@@ -491,8 +504,31 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       } else {
         s.errorRetries[id] = (s.errorRetries[id] ?? 0) + 1;
       }
+      if (
+        (p.cause === "changes_requested" || p.cause === "guidance") &&
+        s.current.kind === "approval"
+      ) {
+        const approval = s.approvals[s.current.approvalId ?? ""];
+        if (approval?.bindsTo.some((b) => s.artifacts[b.name]?.type === "git/change")) {
+          const remarks = [
+            ...(approval.guidance ?? []),
+            ...approval.decisions
+              .filter((d) => d.decision === "request_changes")
+              .map((d) => feedbackText(d.comment, d.comments)),
+          ].join("\n");
+          if (remarks) {
+            const feedback = { cause: p.cause, text: remarks };
+            s.pending[id] = { feedback };
+            s.reviewFeedback ??= {};
+            s.reviewFeedback[id] = feedback;
+          }
+        }
+      }
       break;
     }
+    case "stage.submitted":
+      if (s.reviewFeedback) delete s.reviewFeedback[e.payload.stage.id];
+      break;
     case "artifact.recorded": {
       const m: ArtifactManifest = e.payload.manifest;
       const record: ArtifactRecord = {

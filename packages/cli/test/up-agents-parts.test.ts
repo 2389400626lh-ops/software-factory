@@ -468,6 +468,7 @@ describe("GitHub reviews into approvals", () => {
       },
       runs: { active: async () => ["r_1"], view: async () => view },
       coordinator: {
+        finishReviews: async () => {},
         act: async (...args: unknown[]) => {
           calls.push(args);
           return { ok: true, value: undefined };
@@ -510,7 +511,7 @@ describe("GitHub reviews into approvals", () => {
     const bridge = createReviewBridge({
       get: async () => Response.json([reviews[3]]),
       runs: { active: async () => ["r_1"], view: async () => view },
-      coordinator: { act },
+      coordinator: { finishReviews: async () => {}, act },
       onWarning: (m) => warnings.push(m),
     });
     await bridge.poll();
