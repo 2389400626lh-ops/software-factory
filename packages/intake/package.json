@@ -6,12 +6,13 @@
   "type": "module",
   "exports": "./src/index.ts",
   "dependencies": {
+    "@agentrail/contracts": "workspace:*",
     "@agentrail/github": "workspace:*",
     "@agentrail/server": "workspace:*",
-    "@agentrail/verify": "workspace:*"
+    "@agentrail/verify": "workspace:*",
+    "@agentrail/workflow": "workspace:*"
   },
   "devDependencies": {
-    "@agentrail/contracts": "workspace:*",
     "@agentrail/github-app": "workspace:*",
     "@agentrail/store": "workspace:*"
   }
