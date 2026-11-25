@@ -12,7 +12,7 @@ function recording() {
 describe("agent runs", () => {
   it("replays a complete recorded run into the rail, artifacts, approval history, and spend", async () => {
     const events = recording();
-    const source = memorySource(events);
+    const source = memorySource(events, { now: () => NOW });
     const detail = await source.getRun(DEMO_AGENT_RUN);
     expect(detail?.workItem).toMatchObject({ class: "feature", riskTier: "medium" });
     expect(detail?.run).toMatchObject({
@@ -79,7 +79,7 @@ describe("agent runs", () => {
   it("shows the plan review while open and distinguishes excluded and ineligible viewers", async () => {
     const events = recording();
     const decision = events.findIndex((event) => event.type === "approval.decided");
-    const source = memorySource(events.slice(0, decision));
+    const source = memorySource(events.slice(0, decision), { now: () => NOW });
     expect((await source.inbox())[0]).toMatchObject({
       kind: "approval",
       approval: { approving: [{ type: "text/spec" }] },

@@ -32,7 +32,8 @@ function handlers() {
 
 describe("agent API", () => {
   it("lists work items, with a snapshot cursor", async () => {
-    const { request, source } = demoApp();
+    // Work item reads are part of the agent API and require a coordinator.
+    const { request, source } = demoApp({ coordinator: handlers() });
     const res = await request(API_ROUTES.workItems);
     expect(res.status).toBe(200);
     expect(res.headers.get("x-factory-event-head")).toBe(await source.head());

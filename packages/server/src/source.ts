@@ -64,6 +64,8 @@ export interface ReadModelSource {
 export interface MemorySourceOptions {
   /** The local owner. Gate asks in the inbox belong to them. */
   owner?: Principal;
+  /** Clock used when reading approval expiry. */
+  now?: () => number;
   /** Check every event against the v1beta1 catalog schema (default true). */
   validateEvents?: boolean;
 }
@@ -72,7 +74,10 @@ export const LOCAL_OWNER: Principal = { kind: "user", id: "owner", displayName: 
 
 /** A read-model source over a projection, fed by `append`. Shared by both implementations. */
 export function projectionSource(options: MemorySourceOptions = {}) {
-  const projection: Projection = createProjection({ owner: options.owner ?? LOCAL_OWNER });
+  const projection: Projection = createProjection({
+    ...options,
+    owner: options.owner ?? LOCAL_OWNER,
+  });
   // The ledger folds the same events with @agentrail/ledger's reducer; entries are derived on
   // read and cached until the next event.
   let ledgerState = initialLedgerState();

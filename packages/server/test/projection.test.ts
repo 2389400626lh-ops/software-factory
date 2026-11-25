@@ -319,7 +319,8 @@ describe("summarizeGates", () => {
         state: "pending",
         artifactHash: "x",
       }) as const;
-    expect(summarizeGates([row("a"), row("b")], new Set(["b"]))).toMatchObject({
+    // Both evidence producers mark this row as "Not run" when the pass stops.
+    expect(summarizeGates([row("a"), { ...row("b"), summary: "Not run" }])).toMatchObject({
       total: 2,
       pending: 1,
     });

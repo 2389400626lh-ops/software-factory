@@ -296,6 +296,8 @@ export function createApp(options: AppOptions) {
   });
 
   app.get(API_ROUTES.workItems, async (c) => {
+    if (!options.coordinator)
+      return error(c, 501, "work item handling is not available in this mode");
     // Both projection reads run in the same turn before a writer can append.
     const [head, body] = await Promise.all([source.head(), source.listWorkItems()]);
     if (head) c.header(HEAD_HEADER, head);

@@ -4,7 +4,8 @@
  * packages/core has the projection machinery (per-stream reducers committed with each event) but
  * no catalog projections yet, so this module folds catalog `FactoryEvent`s into the API v0 read
  * models itself. It is incremental (`apply` one event at a time, in log order) and pure: the same
- * log always gives the same read models. Every getter returns fresh copies.
+ * log always gives the same recorded state. Views check approval expiry against the read clock.
+ * Every getter returns fresh copies.
  */
 import { createHash } from "node:crypto";
 import type {
@@ -18,7 +19,6 @@ import type {
   EvidenceCard,
   FactoryEvent,
   GateRow,
-  GateSummary,
   InboxAction,
   InboxItem,
   Limits,
@@ -33,7 +33,7 @@ import type {
   WorkItemsResponse,
 } from "@agentrail/contracts";
 
-import { readinessOf } from "../../verify/src/card.ts";
+import { readinessOf, summaryOfRows } from "../../verify/src/card.ts";
 import {
   type ApprovalState,
   approvalView,
@@ -84,8 +84,6 @@ interface CardState {
   rows: Map<string, GateRow>;
   /** Tiers of the gates in the latest pass, from `gate.pass_started.plan` (or guessed by kind). */
   tiers: Map<string, GateTier>;
-  /** Gates the latest pass did not run because it stopped, with the reason. */
-  notRun: Map<string, string>;
   recordedAt: Map<string, string>;
   verifiedAt?: string;
   verifier?: EvidenceCard["verifier"];
@@ -128,6 +126,7 @@ interface RunState {
 export interface ProjectionOptions {
   /** The local owner, who owns gate asks in solo mode. */
   owner: Principal;
+  now?: () => number;
 }
 
 /** Which run an event belongs to, if any. */
@@ -140,42 +139,7 @@ export function runIdOf(event: FactoryEvent): string | undefined {
   return undefined;
 }
 
-const zeroGates = (): GateSummary => ({
-  total: 0,
-  passed: 0,
-  failed: 0,
-  advisory: 0,
-  inconclusive: 0,
-  error: 0,
-  waived: 0,
-  pending: 0,
-});
-
-/**
- * Counts of gate rows. Rows named in `notRun` (the pass stopped before them) count toward
- * `total` but not `pending`: they will not run on this version.
- */
-export function summarizeGates(
-  rows: Iterable<GateRow>,
-  notRun: ReadonlySet<string> | ReadonlyMap<string, unknown> = new Set(),
-): GateSummary {
-  const s = zeroGates();
-  for (const row of rows) {
-    s.total++;
-    if (row.state !== "done" || row.result === undefined) {
-      if (!notRun.has(row.name)) s.pending++;
-      continue;
-    }
-    const soft = row.enforcement === "advisory" || row.enforcement === "shadow";
-    if (row.result === "pass") s.passed++;
-    else if (row.result === "waived") s.waived++;
-    else if (soft) s.advisory++;
-    else if (row.result === "fail") s.failed++;
-    else if (row.result === "error") s.error++;
-    else s.inconclusive++;
-  }
-  return s;
-}
+export { summaryOfRows as summarizeGates };
 
 function link(item: WorkItem): WorkItemLink {
   return {
@@ -257,6 +221,7 @@ function budgetsOf(limits: Limits | undefined): RunDetailResponse["limits"] {
 
 /** An incremental fold of the event log into API v0 read models. */
 export function createProjection(options: ProjectionOptions) {
+  const now = options.now ?? Date.now;
   const log: FactoryEvent[] = [];
   const positions = new Map<string, number>();
   const runs = new Map<string, RunState>();
@@ -274,7 +239,6 @@ export function createProjection(options: ProjectionOptions) {
         hash,
         rows: new Map(),
         tiers: new Map(),
-        notRun: new Map(),
         recordedAt: new Map(),
         feedbackSent: false,
       };
@@ -487,7 +451,10 @@ export function createProjection(options: ProjectionOptions) {
         const actor = e.actor;
         if (
           approval?.view.status !== "open" ||
-          approval.view.decisions.some((d) => d.actor.id === actor.id)
+          (p.decision !== "respond" &&
+            approval.view.decisions.some(
+              (d) => d.decision !== "respond" && d.actor.id === actor.id,
+            ))
         )
           break;
         const principal: Principal = approval.view.quorum
@@ -496,7 +463,7 @@ export function createProjection(options: ProjectionOptions) {
           kind: "user",
           id: actor.id,
         };
-        approval.groups.set(actor.id, p.group);
+        if (p.decision !== "respond") approval.groups.set(actor.id, p.group);
         approval.view.decisions.push({
           actor: principal,
           decision: p.decision,
@@ -599,7 +566,6 @@ export function createProjection(options: ProjectionOptions) {
         if (p.trigger === "verify_only") run.verifyOnly = true;
         const c = card(run, p.artifactHash);
         delete c.outcome;
-        c.notRun.clear();
         c.tiers.clear();
         const plan = new Map((p.plan ?? []).map((g) => [g.gate, g]));
         for (const gate of p.gates) {
@@ -651,7 +617,6 @@ export function createProjection(options: ProjectionOptions) {
         if (p.judge !== undefined) row.judge = p.judge;
         if (p.evidence.length > 0) row.evidence = p.evidence;
         c.rows.set(p.gate, row);
-        c.notRun.delete(p.gate);
         run.gateSpecs.set(p.gate, { kind: p.kind, enforcement: p.enforcement });
         c.recordedAt.set(p.gate, e.occurredAt);
         c.verifiedAt = e.occurredAt;
@@ -699,7 +664,6 @@ export function createProjection(options: ProjectionOptions) {
             c.tiers.get(row.name) ?? tierOfKind(row.kind),
             e.payload.stoppedAt,
           );
-          c.notRun.set(row.name, reason);
           row.summary = "Not run";
           row.detail = reason;
         }
@@ -766,7 +730,7 @@ export function createProjection(options: ProjectionOptions) {
           status: "queued",
           initiator: p.initiator,
           stages: [],
-          gates: zeroGates(),
+          gates: summaryOfRows([]),
           cost: { usd: 0 },
           time: { activeMs: 0, wallMs: 0 },
           createdAt: event.occurredAt,
@@ -828,13 +792,13 @@ export function createProjection(options: ProjectionOptions) {
       if (detail) s.detail = detail;
     }
     const c = currentCard(run);
-    s.gates = c ? summarizeGates(c.rows.values(), c.notRun) : zeroGates();
+    s.gates = summaryOfRows(c?.rows.values() ?? []);
     if (c) s.artifact = boundFor(run, c.hash);
     const approval =
       [...run.approvals.values()].findLast((a) => a.view.status === "open") ??
       [...run.approvals.values()].at(-1);
     if (!run.verifyOnly && approval)
-      s.approvals = clone(quorumProgress(approval, approvalView(approval, options.owner)));
+      s.approvals = clone(quorumProgress(approval, approvalView(approval, options.owner, now())));
     return s;
   }
 
@@ -908,7 +872,7 @@ export function createProjection(options: ProjectionOptions) {
       approving: [boundFor(run, c.hash)],
       evidenceHash: evidenceHash(c.hash, rows),
       gates: rows,
-      gateSummary: summarizeGates(rows, c.notRun),
+      gateSummary: summaryOfRows(rows),
       claims: [],
       cost: summary.cost,
       time: summary.time,
@@ -949,13 +913,16 @@ export function createProjection(options: ProjectionOptions) {
       cost: s.cost,
       time: s.time,
     };
+    const canSteer = [s.requester ?? owner, s.initiator, options.owner].some(
+      (actor) => actor !== undefined && samePrincipal(actor, viewer),
+    );
     const items: InboxItem[] = [];
     if (FINAL.has(s.status)) return items;
     if (!run.verifyOnly) {
       if (s.status === "awaiting_approval") {
         for (const approval of run.approvals.values()) {
           if (approval.view.status !== "open") continue;
-          const view = approvalView(approval, viewer);
+          const view = approvalView(approval, viewer, now());
           const quorum = quorumProgress(approval, view);
           const assignees = quorum.eligible ?? [];
           const approving = view.bindsTo.map((b) => boundFor(run, b.hash));
@@ -1005,14 +972,13 @@ export function createProjection(options: ProjectionOptions) {
       }
       const question = questionOf(run);
       if (question) {
-        const ownQuestion = samePrincipal(question.owner, viewer);
         items.push({
           ...base,
           id: question.questionId,
           kind: "question",
           owner: question.owner,
           assignees: [question.owner],
-          mine: ownQuestion,
+          mine: canSteer,
           since: question.askedAt,
           why: question.question,
           actions: [
@@ -1020,7 +986,11 @@ export function createProjection(options: ProjectionOptions) {
             {
               id: "answer",
               label: "Answer",
-              ...(!ownQuestion ? { disabledReason: "Only the question owner can answer" } : {}),
+              ...(!canSteer
+                ? {
+                    disabledReason: "Only the requester, run initiator or factory owner can answer",
+                  }
+                : {}),
             },
           ],
           question: {
@@ -1034,24 +1004,25 @@ export function createProjection(options: ProjectionOptions) {
       }
     }
     if (s.status === "blocked" && s.blocked) {
-      const gateBlock = s.blocked.reason === "gate_failed" || s.blocked.reason === "gate_error";
+      const { reason } = s.blocked;
+      const actions: InboxAction[] = [{ ...open, primary: true }];
+      if (run.verifyOnly) {
+        if (reason === "gate_failed" || reason === "gate_error")
+          actions.push({ id: "retry", label: "Re-run gates" });
+      } else if (reason === "gate_failed") {
+        if (canSteer && s.currentStage && run.stageKinds.get(s.currentStage) === "agent")
+          actions.push({ id: "guide", label: "Guide" });
+        if (canSteer) actions.push({ id: "cancel", label: "Cancel" });
+      } else {
+        actions.push({ id: "retry", label: "Retry" });
+      }
       items.push({
         ...base,
         id: `blocked:${s.id}`,
         kind: "blocked",
         why: s.detail ?? `Blocked: ${s.blocked.reason}`,
         since: run.statusSince,
-        actions: !run.verifyOnly
-          ? [
-              { ...open, primary: true },
-              { id: "retry", label: "Retry" },
-            ]
-          : gateBlock
-            ? [
-                { ...open, primary: true },
-                { id: "retry", label: "Re-run gates" },
-              ]
-            : [{ ...open, primary: true }],
+        actions,
         blocked: s.blocked,
       });
     }
@@ -1138,7 +1109,7 @@ export function createProjection(options: ProjectionOptions) {
         detail.artifacts = clone([...run.produced.values()]);
         detail.approvals = clone(
           [...run.approvals.values()]
-            .map((approval) => approvalView(approval, viewer))
+            .map((approval) => approvalView(approval, viewer, now()))
             .sort((a, b) => Number(a.status === "open") - Number(b.status === "open")),
         );
         const question = questionOf(run);
