@@ -71,20 +71,24 @@ export async function fetchSkills(
   fetcher: SkillFetcher,
   signal: AbortSignal,
 ): Promise<Step<FetchedSkill[]>> {
-  const out: FetchedSkill[] = [];
+  const parsed: SkillRef[] = [];
   const names = new Set<string>();
   for (const ref of refs) {
-    const parsed = parseSkillRef(ref);
-    if (!parsed.ok) return parsed;
-    const skill = parsed.value;
-    if (names.has(skill.name)) {
+    const one = parseSkillRef(ref);
+    if (!one.ok) return one;
+    if (names.has(one.value.name)) {
       return fail(
         "skill_invalid",
-        `two skills are named ${skill.name}; rename one directory`,
+        `two skills are named ${one.value.name}; rename one directory`,
         false,
       );
     }
-    names.add(skill.name);
+    names.add(one.value.name);
+    parsed.push(one.value);
+  }
+  const out: FetchedSkill[] = [];
+  for (const skill of parsed) {
+    const { ref } = skill;
     let fetched: Result<SkillFile[], ErrorInfo>;
     try {
       fetched = await fetcher.fetch(skill, signal);

@@ -386,6 +386,84 @@ describe("triage", () => {
   });
 });
 
+describe("skills", () => {
+  const ref = `https://example.test/catalog.git#skills/tdd@${"a".repeat(40)}`;
+  const fetcher: SkillFetcher = {
+    async fetch(skill) {
+      expect(skill).toMatchObject({
+        url: "https://example.test/catalog.git",
+        directory: "skills/tdd",
+        name: "tdd",
+      });
+      return {
+        ok: true,
+        value: [
+          {
+            path: "SKILL.md",
+            content: new TextEncoder().encode("---\nname: tdd\n---\nTest first.\n"),
+          },
+          { path: "ref/notes.md", content: new TextEncoder().encode("notes\n") },
+        ],
+      };
+    },
+  };
+
+  for (const [harness, skillsDir, stdout, sessionId] of [
+    ["claude-code", '"$CLAUDE_CONFIG_DIR/skills"', "claude/simple.jsonl", CLAUDE_SIMPLE],
+    ["codex", '"$HOME/.agents/skills"', "codex/simple.jsonl", CODEX_SESSION],
+  ] as const) {
+    test(`renders the agent's pinned skills into the run's own ${harness} config`, async () => {
+      const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+      const fake = await fakeHarness({
+        dir,
+        harness,
+        sessionId,
+        turns: [
+          {
+            prompt: HEADINGS.workItem,
+            stdout,
+            run: `grep -q "Test first." ${skillsDir}/tdd/SKILL.md && test -f ${skillsDir}/tdd/ref/notes.md && case ${skillsDir} in "$PWD"*) exit 1;; esac && ${writeOutput(triage, "triage.json")}`,
+          },
+        ],
+      });
+      const agent = { ...(agents.triage as AgentDefinition) };
+      agent.meta = { ...agent.meta, skills: [ref] };
+      const outcome = await createAgentStageExecutor(deps(fake.factory, { skills: fetcher })).run(
+        triageRequest({
+          agent,
+          harness,
+          ...(harness === "codex" ? { model: "openai/gpt-test-model" } : {}),
+        }),
+        hooks(),
+      );
+      kind(outcome, "submitted");
+      expectCleanedUp();
+    });
+  }
+
+  test("fails before the sandbox starts when a skill can't be fetched", async () => {
+    const fake = await triageHarness();
+    const agent = { ...(agents.triage as AgentDefinition) };
+    agent.meta = { ...agent.meta, skills: [ref] };
+    const outcome = kind(
+      await createAgentStageExecutor(
+        deps(fake.factory, {
+          skills: {
+            fetch: async () => ({
+              ok: false,
+              error: { code: "skill_fetch_failed", message: "network down" },
+            }),
+          },
+        }),
+      ).run(triageRequest({ agent }), hooks()),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: true, error: { code: "skill_fetch_failed" } });
+    expect(provider.boxes).toHaveLength(0);
+    expect(proxy.opened).toHaveLength(0);
+  });
+});
+
 describe("plan", () => {
   test("reads its inputs from the blob store and returns the spec", async () => {
     const triageHash = await blobs.put(JSON.stringify(TRIAGE), "application/json");
