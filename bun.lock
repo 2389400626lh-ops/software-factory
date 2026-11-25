@@ -12,6 +12,18 @@
         "vitest": "^5.1.1",
       },
     },
+    "apps/mac": {
+      "name": "@agentrail/mac",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "@agentrail/server": "workspace:*",
+        "electrobun": "2.0.7",
+        "fast-check": "^4.11.0",
+      },
+    },
     "apps/web": {
       "name": "@agentrail/web",
       "version": "0.0.0",
@@ -310,6 +322,8 @@
 
     "@agentrail/ledger": ["@agentrail/ledger@workspace:packages/ledger"],
 
+    "@agentrail/mac": ["@agentrail/mac@workspace:apps/mac"],
+
     "@agentrail/model-proxy": ["@agentrail/model-proxy@workspace:packages/model-proxy"],
 
     "@agentrail/net": ["@agentrail/net@workspace:packages/net"],
@@ -593,6 +607,8 @@
     "dunder-proto": ["dunder-proto@1.0.1", "", { "dependencies": { "call-bind-apply-helpers": "^1.0.1", "es-errors": "^1.3.0", "gopd": "^1.2.0" } }, "sha512-KIN/nDJBQRcXw0MLVhZE9iQHmG68qAVIBg9CqmUYjmQIhgij9U5MFvrqkUL5FbtyyzZuOeOt0zdeRe4UY7ct+A=="],
 
     "ee-first": ["ee-first@1.1.1", "", {}, "sha512-WMwm9LhRUo+WUaRN+vRuETqG89IgZphVSNkdFgeb6sS/E4OrDIN7t48CAewSHXc6C8lefD8KKfr5vY61brQlow=="],
+
+    "electrobun": ["electrobun@2.0.7", "", { "bin": { "electrobun": "bin/electrobun.cjs" } }, "sha512-D2c1JLxQ78oZaauEZfnIUrGXmYeHfPuzlMIQcGYOJYjtrUajeHBFNghP683qwOwpTFlwbJmNHDtdcuapE/YAsQ=="],
 
     "emoji-regex": ["emoji-regex@8.0.0", "", {}, "sha512-MSjYzcWNOA0ewAHpz0MxpYFvwg6yjy1NG3xteoqz644VCo/RPgnr1/GGt+ic3iJTzQ8Eu3TdM14SawnVUmGE6A=="],
 
