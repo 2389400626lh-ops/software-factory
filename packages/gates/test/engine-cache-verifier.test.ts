@@ -353,6 +353,104 @@ describe("the verifier sandbox (§5.5 'Where gates run')", () => {
     expect(verifier.calls()).toBe(0);
   });
 
+  it("gives parallel gates distinct workspaces and releases each on cancellation", async () => {
+    const controller = new AbortController();
+    const shared = fakeVerifier();
+    const isolated = fakeVerifier();
+    const evaluator = fakeEvaluator("command", "execution", [pass(), "hang"]);
+    const h = harness([evaluator], {
+      signal: controller.signal,
+      verifier: async (change, options) => ({
+        ...(await shared.provider(change, options)),
+        forGate: (gate, signal) => isolated.provider(change, { runner: gate.name, signal }),
+      }),
+    });
+    const pending = runGatePass(h.input([command("build"), command("tests")]), h.deps);
+    await tick();
+    expect(isolated.workspaces.map((workspace) => workspace.disposed)).toEqual([1, 0]);
+    controller.abort();
+    expect(await pending).toMatchObject({ ok: false, error: { kind: "aborted" } });
+    expect(isolated.workspaces).toHaveLength(2);
+    expect(evaluator.calls[0]?.workspace).toBe(isolated.workspaces[0]);
+    expect(evaluator.calls[1]?.workspace).toBe(isolated.workspaces[1]);
+    expect(evaluator.calls[0]?.workspace).not.toBe(evaluator.calls[1]?.workspace);
+    expect(isolated.workspaces.map((workspace) => workspace.disposed)).toEqual([1, 1]);
+    expect(shared.workspaces[0]?.disposed).toBe(1);
+  });
+
+  it("disposes isolated workspaces after a failure, throw, error or evaluation timeout", async () => {
+    for (const [step, starts] of [
+      [fail(), 1],
+      ["throw", 2],
+      [errored(), 2],
+      ["stuck", 1],
+    ] satisfies [Step, number][]) {
+      const timers = manualClock();
+      const shared = fakeVerifier();
+      const isolated = fakeVerifier();
+      const evaluator = fakeEvaluator("command", "execution", [step]);
+      const h = harness([evaluator], {
+        clock: timers.clock,
+        verifier: async (change, options) => ({
+          ...(await shared.provider(change, options)),
+          forGate: (gate, signal) => isolated.provider(change, { runner: gate.name, signal }),
+        }),
+      });
+      const pending = runGatePass(h.input([command("tests")]), h.deps);
+      await tick();
+      timers.advance(60_000);
+      const result = await pending;
+      if (!result.ok) throw new Error(result.error.message);
+      expect(result.summary.outcome).toBe(starts === 1 ? "failed" : "error");
+      expect(isolated.workspaces).toHaveLength(starts);
+      expect(isolated.workspaces.every((workspace) => workspace.disposed === 1)).toBe(true);
+      expect(shared.workspaces[0]?.disposed).toBe(1);
+      expect(timers.pending()).toBe(0);
+    }
+  });
+
+  it("times out and retries a slow gate workspace without affecting its sibling", async () => {
+    const timers = manualClock();
+    let startPass: () => void = () => undefined;
+    const shared = fakeVerifier({ delay: new Promise((resolve) => (startPass = resolve)) });
+    let arrive: () => void = () => undefined;
+    const delayed = fakeVerifier({ delay: new Promise((resolve) => (arrive = resolve)) });
+    const fast = fakeVerifier();
+    const evaluator = fakeEvaluator("command", "execution");
+    const h = harness([evaluator], {
+      clock: timers.clock,
+      verifierStartTimeoutMs: 30_000,
+      verifier: async (change, options) => ({
+        ...(await shared.provider(change, options)),
+        forGate: (gate, signal) =>
+          (gate.name === "build" ? fast : delayed).provider(change, { signal }),
+      }),
+    });
+    const pending = runGatePass(h.input([command("build"), command("tests")]), h.deps);
+    await tick();
+    timers.advance(10_000);
+    startPass();
+    await tick();
+    expect(delayed.calls()).toBe(1);
+    timers.advance(20_000);
+    await tick();
+    expect(delayed.calls()).toBe(2);
+    expect(delayed.signals[0]?.aborted).toBe(true);
+    timers.advance(30_000);
+    const result = await pending;
+    arrive();
+    await tick();
+    if (!result.ok) throw new Error(result.error.message);
+    expect(done(result.summary, "build").result).toBe("pass");
+    expect(done(result.summary, "tests")).toMatchObject({
+      result: "error",
+      execution: 2,
+      outcome: { summary: "The verifier sandbox did not start: no sandbox after 30s" },
+    });
+    expect(delayed.workspaces.map((workspace) => workspace.disposed)).toEqual([1, 1]);
+    expect(timers.pending()).toBe(0);
+  });
+
   it("is not made when every execution-tier result comes from the cache", async () => {
     const verifier = fakeVerifier();
     const h = harness([fakeEvaluator("command", "execution")], { verifier: verifier.provider });

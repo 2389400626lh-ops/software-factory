@@ -20,7 +20,7 @@ export async function scannerBinary(kind: "docker" | "local", signal: AbortSigna
   if (path) {
     binary = await readFile(path, { signal });
   } else if (kind === "docker") {
-    const name = `sf-p1-02-gitleaks-${randomUUID()}`;
+    const name = `sf-p1-15-gitleaks-${randomUUID()}`;
     const env = { PATH: process.env.PATH, HOME: process.env.HOME };
     try {
       const { stdout } = await exec(

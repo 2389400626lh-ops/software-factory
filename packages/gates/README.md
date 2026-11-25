@@ -2,7 +2,7 @@
 
 The gate engine and the static built-in gates (architecture plan §2.2 and §5.5).
 
-One call, `runGatePass`, checks one artifact version (a `Change`) against a list of gates and returns what the run should do next: the pass outcome, whether the run may be auto-approved, and the evidence-card rows. Along the way it emits the `gate.pass_started`, `gate.result_recorded` and `gate.pass_completed` catalog events.
+One call, `runGatePass`, checks one artifact version (a `Change`) against a list of gates and returns the pass outcome, whether the run may be auto-approved, and the evidence-card rows. It emits the `gate.pass_started`, `gate.result_recorded` and `gate.pass_completed` catalog events. The start event includes each planned gate's kind, enforcement and tier in the order the engine considers them.
 
 The engine has no Docker, forge or model code. Those gates live in other packages and plug in through one interface:
 
@@ -50,7 +50,7 @@ Register the evaluator by passing it to `runGatePass` in `deps.evaluators`. One 
 1. **Resolve.** Each gate's evaluator is found by kind. A gate whose kind has no evaluator fails closed straight away, as an `error` in the static tier. So does a missing verifier for an execution gate.
 2. **Order.** Tiers run in order: static → execution → external → judge. Gates inside a tier run in parallel, and the whole tier finishes even when one of its gates blocks, so the agent hears about every failure of that tier at once.
 3. **Stop.** After the first tier in which a mandatory gate didn't pass, later tiers don't run. Their gates are reported as not run, with the reason. The judge tier runs only when every mandatory gate has passed or was waived, so failing work doesn't pay for a review.
-4. **Verifier sandbox.** Made on the first execution-tier gate that needs it, handed to evaluators exactly as the provider returned it (the verifier keeps per-gate state keyed by that object), disposed after the execution tier and again at the end of the pass, on every path.
+4. **Verifier sandbox.** The engine starts a pass workspace lazily for each runner. If the provider implements `forGate`, each execution-gate attempt gets its own workspace, passed directly to the evaluator and disposed when the attempt ends. The verifier start timeout includes the time spent waiting for both workspaces. A startup error gets one retry. Providers without `forGate` share the workspace among gates using the same runner and release it when the execution tier ends or the pass aborts.
 5. **Enforce** (`src/enforce.ts`):
 
    | Enforcement | pass | fail, error or inconclusive |

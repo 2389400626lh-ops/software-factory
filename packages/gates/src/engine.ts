@@ -19,6 +19,7 @@ import type {
   GateOutcome,
   GateTier,
   ResolvedGate,
+  VerifierPass,
   VerifierWorkspace,
 } from "./contract.ts";
 import { formatDuration } from "./duration.ts";
@@ -74,13 +75,13 @@ type Attempt = {
   durationMs: number;
 };
 
-type WorkspaceReady = { ok: true; workspace: VerifierWorkspace } | { ok: false; message: string };
+type WorkspaceReady<W> = { ok: true; workspace: W } | { ok: false; message: string };
 
-type WorkspaceSlot = {
+type WorkspaceSlot<W extends VerifierWorkspace = VerifierWorkspace> = {
   /** 1 for the first start, 2 for the one retry. */
   generation: 1 | 2;
-  ready: Promise<WorkspaceReady>;
-  workspace?: VerifierWorkspace;
+  ready: Promise<WorkspaceReady<W>>;
+  workspace?: W;
   failed: boolean;
   /** The provider has not answered yet. */
   pending: boolean;
@@ -289,18 +290,20 @@ export async function runGatePass(
   };
 
   // ---- Verifier sandbox -----------------------------------------------------------------------
-  // Made on the first execution-tier gate that has to run, shared by the pass, always disposed.
-  // Gates that name a different runner get their own sandbox.
-  const slots = new Map<string, WorkspaceSlot>();
+  // A pass workspace is started lazily for each runner. It can supply isolated gate workspaces.
+  const slots = new Map<string, WorkspaceSlot<VerifierPass>>();
   const everySlot: WorkspaceSlot[] = [];
+  const startLimit = deps.verifierStartTimeoutMs ?? DEFAULT_VERIFIER_START_TIMEOUT_MS;
 
-  const startWorkspace = (runner: string | undefined, generation: 1 | 2): WorkspaceSlot => {
-    const provider = deps.verifier;
-    const limit = deps.verifierStartTimeoutMs ?? DEFAULT_VERIFIER_START_TIMEOUT_MS;
-    let settle: (result: WorkspaceReady) => void = () => undefined;
-    const slot: WorkspaceSlot = {
+  const startWorkspace = <W extends VerifierWorkspace>(
+    start: () => Promise<W>,
+    generation: 1 | 2,
+    budget = startLimit,
+  ): WorkspaceSlot<W> => {
+    let settle: (result: WorkspaceReady<W>) => void = () => undefined;
+    const slot: WorkspaceSlot<W> = {
       generation,
-      ready: new Promise<WorkspaceReady>((resolve) => {
+      ready: new Promise<WorkspaceReady<W>>((resolve) => {
         settle = resolve;
       }),
       failed: false,
@@ -310,7 +313,7 @@ export async function runGatePass(
       stopWaiting: () => undefined,
     };
     let finished = false;
-    const finish = (result: WorkspaceReady) => {
+    const finish = (result: WorkspaceReady<W>) => {
       slot.stopWaiting();
       if (finished) return;
       finished = true;
@@ -321,18 +324,12 @@ export async function runGatePass(
       () => {
         // Too slow. If the sandbox still arrives, it is disposed on arrival.
         if (slot.workspace === undefined) slot.abandoned = true;
-        finish({ ok: false, message: `no sandbox after ${formatDuration(limit)}` });
+        finish({ ok: false, message: `no sandbox after ${formatDuration(startLimit)}` });
       },
-      Math.min(limit, MAX_TIMER_MS),
+      Math.min(budget, MAX_TIMER_MS),
     );
     void Promise.resolve()
-      .then(() => {
-        if (!provider) throw new Error("no verifier is configured");
-        return provider(change, {
-          ...(runner !== undefined ? { runner } : {}),
-          signal: pass.signal,
-        });
-      })
+      .then(start)
       .then(
         (workspace) => {
           slot.pending = false;
@@ -352,37 +349,50 @@ export async function runGatePass(
           finish({ ok: false, message: errorMessage(error) });
         },
       );
-    everySlot.push(slot);
     return slot;
   };
 
-  const acquireWorkspace = async (runner: string | undefined, execution: 1 | 2) => {
+  const acquireWorkspace = async (
+    provider: NonNullable<GatePassDeps["verifier"]>,
+    runner: string | undefined,
+    execution: 1 | 2,
+  ) => {
     const key = runner ?? "";
     let slot = slots.get(key);
     // A gate on its retry may start the sandbox once more. Other retrying gates share that.
     if (!slot || (slot.failed && slot.generation < execution)) {
-      slot = startWorkspace(runner, execution);
+      slot = startWorkspace(
+        () =>
+          provider(change, {
+            ...(runner !== undefined ? { runner } : {}),
+            signal: pass.signal,
+          }),
+        execution,
+      );
       slots.set(key, slot);
+      everySlot.push(slot);
     }
     return Promise.race([slot.ready, whenAborted]);
   };
 
-  const disposeWorkspaces = async () => {
-    for (const slot of everySlot) {
-      slot.stopWaiting();
-      if (slot.disposed) continue;
-      if (slot.workspace === undefined) {
-        // Still starting, or it never started. If it arrives later it is disposed on arrival.
-        slot.abandoned = true;
-        continue;
-      }
-      slot.disposed = true;
-      try {
-        await slot.workspace.dispose();
-      } catch (error) {
-        warnings.push(`The verifier sandbox could not be disposed: ${errorMessage(error)}`);
-      }
+  const disposeWorkspace = async (slot: WorkspaceSlot) => {
+    slot.stopWaiting();
+    if (slot.disposed) return;
+    if (slot.workspace === undefined) {
+      // Still starting, or it never started. If it arrives later it is disposed on arrival.
+      slot.abandoned = true;
+      return;
     }
+    slot.disposed = true;
+    try {
+      await slot.workspace.dispose();
+    } catch (error) {
+      warnings.push(`The verifier sandbox could not be disposed: ${errorMessage(error)}`);
+    }
+  };
+
+  const disposeWorkspaces = async () => {
+    for (const slot of everySlot) await disposeWorkspace(slot);
     slots.clear();
   };
 
@@ -403,69 +413,84 @@ export async function runGatePass(
         {},
       );
     }
-    let workspace: VerifierWorkspace | undefined;
-    if (planned.tier === "execution") {
-      if (!deps.verifier) {
-        return finish(
-          engineError("This gate runs in a verifier sandbox, and no verifier is configured"),
-          {},
-        );
-      }
-      const acquired = await acquireWorkspace(gate.spec.runner, execution);
-      if (acquired === ABORTED) return ABORTED;
-      if (!acquired.ok) {
-        return finish(engineError(`The verifier sandbox did not start: ${acquired.message}`), {
-          retryable: true,
-        });
-      }
-      workspace = acquired.workspace;
-    }
-
-    if (pass.signal.aborted) return ABORTED;
-    const controller = new AbortController();
-    const followPass = () => controller.abort(pass.signal.reason);
-    pass.signal.addEventListener("abort", followPass, { once: true });
-    let onTimeout: () => void = () => undefined;
-    const timeout = new Promise<"timeout">((resolve) => {
-      onTimeout = () => resolve("timeout");
-    });
-    const cancelTimer = setTimer(
-      () => {
-        // Settle the race first, so a rejection caused by the abort can't win it.
-        onTimeout();
-        controller.abort(new Error(`gate timed out after ${formatDuration(gate.timeoutMs)}`));
-      },
-      Math.min(gate.timeoutMs, MAX_TIMER_MS),
-    );
-    const ctx: GateContext = {
-      gate,
-      change,
-      reader: deps.reader,
-      evidence: deps.evidence,
-      signal: controller.signal,
-      ...(workspace ? { workspace } : {}),
-    };
-    // An evaluator that throws is a bug in the evaluator; the result is an `error`.
-    const evaluation = Promise.resolve()
-      .then(() => evaluator.evaluate(ctx))
-      .then(
-        (raw) => normalizeOutcome(raw, limits),
-        (error: unknown) => engineError(`The evaluator threw: ${errorMessage(error)}`),
+    const evaluate = async (workspace?: VerifierWorkspace): Promise<Attempt | Aborted> => {
+      if (pass.signal.aborted) return ABORTED;
+      const controller = new AbortController();
+      const followPass = () => controller.abort(pass.signal.reason);
+      pass.signal.addEventListener("abort", followPass, { once: true });
+      let onTimeout: () => void = () => undefined;
+      const timeout = new Promise<"timeout">((resolve) => {
+        onTimeout = () => resolve("timeout");
+      });
+      const cancelTimer = setTimer(
+        () => {
+          // Settle the race first, so a rejection caused by the abort can't win it.
+          onTimeout();
+          controller.abort(new Error(`gate timed out after ${formatDuration(gate.timeoutMs)}`));
+        },
+        Math.min(gate.timeoutMs, MAX_TIMER_MS),
       );
-    try {
-      const winner = await Promise.race([evaluation, timeout, whenAborted]);
-      if (winner === ABORTED) return ABORTED;
-      if (winner === "timeout") {
-        // §2.2: a gate timeout counts as a fail. It is not retried.
-        return finish(
-          { result: "fail", summary: `Timed out after ${formatDuration(gate.timeoutMs)}` },
-          { timedOut: true },
+      const ctx: GateContext = {
+        gate,
+        change,
+        reader: deps.reader,
+        evidence: deps.evidence,
+        signal: controller.signal,
+        ...(workspace ? { workspace } : {}),
+      };
+      // An evaluator that throws is a bug in the evaluator; the result is an `error`.
+      const evaluation = Promise.resolve()
+        .then(() => evaluator.evaluate(ctx))
+        .then(
+          (raw) => normalizeOutcome(raw, limits),
+          (error: unknown) => engineError(`The evaluator threw: ${errorMessage(error)}`),
         );
+      try {
+        const winner = await Promise.race([evaluation, timeout, whenAborted]);
+        if (winner === ABORTED) return ABORTED;
+        if (winner === "timeout") {
+          // §2.2: a gate timeout counts as a fail. It is not retried.
+          return finish(
+            { result: "fail", summary: `Timed out after ${formatDuration(gate.timeoutMs)}` },
+            { timedOut: true },
+          );
+        }
+        return finish(winner, { retryable: winner.result === "error" });
+      } finally {
+        cancelTimer();
+        pass.signal.removeEventListener("abort", followPass);
       }
-      return finish(winner, { retryable: winner.result === "error" });
+    };
+
+    if (planned.tier !== "execution") return evaluate();
+    if (!deps.verifier) {
+      return finish(
+        engineError("This gate runs in a verifier sandbox, and no verifier is configured"),
+        {},
+      );
+    }
+    const startError = (message: string) =>
+      finish(engineError(`The verifier sandbox did not start: ${message}`), { retryable: true });
+    const acquired = await acquireWorkspace(deps.verifier, gate.spec.runner, execution);
+    if (acquired === ABORTED || pass.signal.aborted) return ABORTED;
+    if (!acquired.ok) return startError(acquired.message);
+    const workspace = acquired.workspace;
+    const forGate = workspace.forGate;
+    if (!forGate) return evaluate(workspace);
+
+    const budget = startLimit - Math.max(0, clock.now() - started);
+    if (budget <= 0) return startError(`no sandbox after ${formatDuration(startLimit)}`);
+    const controller = new AbortController();
+    const signal = AbortSignal.any([pass.signal, controller.signal]);
+    const isolated = startWorkspace(() => forGate.call(workspace, gate, signal), execution, budget);
+    try {
+      const ready = await Promise.race([isolated.ready, whenAborted]);
+      if (ready === ABORTED) return ABORTED;
+      if (!ready.ok) return startError(ready.message);
+      return await evaluate(ready.workspace);
     } finally {
-      cancelTimer();
-      pass.signal.removeEventListener("abort", followPass);
+      controller.abort();
+      await disposeWorkspace(isolated);
     }
   };
 
@@ -580,6 +605,7 @@ export async function runGatePass(
 
   // ---- The pass -------------------------------------------------------------------------------
   const results = new Map<number, GateRunResult>();
+  const considering = GATE_TIERS.map((tier) => gates.filter((g) => g.tier === tier));
   try {
     if (failure) return { ok: false, error: failure };
 
@@ -588,14 +614,20 @@ export async function runGatePass(
       trigger: input.trigger,
       ...(baseSha !== undefined ? { baseSha } : {}),
       gates: gates.map((g) => g.gate.name),
+      plan: considering.flat().map(({ gate, tier }) => ({
+        gate: gate.name,
+        kind: gate.spec.kind,
+        enforcement: gate.spec.enforcement,
+        tier,
+      })),
     };
     await emit(draft("gate.pass_started", started));
     if (failure) return { ok: false, error: failure };
 
     let stoppedAt: string | undefined;
-    for (const tier of GATE_TIERS) {
-      const members = gates.filter((g) => g.tier === tier);
-      if (members.length === 0) continue;
+    for (const members of considering) {
+      const tier = members[0]?.tier;
+      if (tier === undefined) continue;
 
       if (stoppedAt !== undefined) {
         // §5.5: the pass stops at the first mandatory failure. Later tiers don't run.
@@ -640,9 +672,7 @@ export async function runGatePass(
       stoppedAt = decideOutcome(done).stoppedAt;
     }
 
-    const ordered = GATE_TIERS.flatMap((tier) =>
-      gates.filter((g) => g.tier === tier).flatMap((g) => results.get(g.index) ?? []),
-    );
+    const ordered = considering.flat().flatMap((g) => results.get(g.index) ?? []);
     const { outcome, stoppedAt: decidedAt, blocking } = decideOutcome(ordered);
     const fingerprint = await passFingerprint(
       blocking.map((b) => ({ gate: b.gate, fingerprint: b.outcome.fingerprint ?? b.result })),

@@ -81,6 +81,17 @@ describe("fail-to-pass gate", () => {
     reader: reader({ [testFile.path]: "test contents" }),
   };
 
+  it("reports when the workspace lacks writeFile", async () => {
+    const { writeFile: _writeFile, ...workspace } = fakeWorkspace();
+    const outcome = await createFailToPassEvaluator().evaluate(
+      gateContext(spec, { ...common, workspace }),
+    );
+    expect(outcome).toMatchObject({
+      result: "error",
+      summary: "Fail-to-pass needs a verifier workspace with writeFile",
+    });
+  });
+
   it("projects only changed tests onto base and flags a recovery after one head rerun", async () => {
     const workspace = fakeWorkspace();
     workspace.exec

@@ -122,7 +122,7 @@ export type GatePassDeps = {
   emit: (event: GateEventDraft) => void | Promise<void>;
   /** Cancels the pass. Running gates are aborted and the verifier sandbox is disposed. */
   signal?: AbortSignal;
-  /** How long the verifier sandbox may take to start. Default: 10 minutes. */
+  /** How long an attempt may wait for its pass and per-gate workspaces to start. Default: 10 minutes. */
   verifierStartTimeoutMs?: number;
   limits?: Partial<GateLimits>;
 };
