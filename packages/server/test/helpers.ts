@@ -53,8 +53,10 @@ export async function readFrames(
   let done = false;
   const deadline = Date.now() + ms;
   while (events.length < count && Date.now() < deadline) {
+    // A stream the server cuts while it shuts down ends the read with an error ("other side
+    // closed", "terminated") rather than a clean end; either way the stream has ended.
     const chunk = await Promise.race([
-      reader.read(),
+      reader.read().catch(() => ({ done: true as const, value: undefined })),
       new Promise<"timeout">((r) => setTimeout(() => r("timeout"), deadline - Date.now())),
     ]);
     if (chunk === "timeout") break;
