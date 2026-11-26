@@ -330,6 +330,9 @@
         "@agentrail/store": "workspace:*",
         "@agentrail/workflow": "workspace:*",
       },
+      "devDependencies": {
+        "fast-check": "4.11.0",
+      },
     },
     "packages/telemetry": {
       "name": "@agentrail/telemetry",
