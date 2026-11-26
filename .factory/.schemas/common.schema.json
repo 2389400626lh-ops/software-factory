@@ -58,17 +58,29 @@
     },
     "RiskTier": {
       "type": "string",
-      "enum": ["low", "medium", "high"]
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ]
     },
     "Permissions": {
       "description": "What an agent stage may do inside its sandbox. 'read_only' may read and propose. 'workspace_write' may also change files and push to the run's own branch through the git proxy. Neither gives the agent write credentials.",
       "type": "string",
-      "enum": ["read_only", "workspace_write"]
+      "enum": [
+        "read_only",
+        "workspace_write"
+      ]
     },
     "IsolationTier": {
       "description": "How a sandbox is isolated. 'direct' means no isolation and is only for trusted solo runs.",
       "type": "string",
-      "enum": ["microvm", "container", "vm", "direct"]
+      "enum": [
+        "microvm",
+        "container",
+        "vm",
+        "direct"
+      ]
     },
     "ModelSelector": {
       "description": "A model as '<vendor>/<model>'. The model part may contain '*' to match any model, as in 'openai/*'.",
@@ -105,7 +117,10 @@
         }
       },
       "not": {
-        "required": ["max_minutes", "max_hours"]
+        "required": [
+          "max_minutes",
+          "max_hours"
+        ]
       }
     },
     "Defaults": {
@@ -143,7 +158,9 @@
     "Metadata": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name"],
+      "required": [
+        "name"
+      ],
       "properties": {
         "name": {
           "$ref": "#/$defs/Name"
@@ -161,7 +178,9 @@
       "description": "Metadata for kinds that stages refer to by identifier (Gate, ApprovalPolicy).",
       "type": "object",
       "additionalProperties": false,
-      "required": ["name"],
+      "required": [
+        "name"
+      ],
       "properties": {
         "name": {
           "$ref": "#/$defs/Identifier"
@@ -185,7 +204,13 @@
           "type": "array",
           "items": {
             "type": "string",
-            "enum": ["read", "triage", "write", "maintain", "admin"]
+            "enum": [
+              "read",
+              "triage",
+              "write",
+              "maintain",
+              "admin"
+            ]
           },
           "uniqueItems": true,
           "minItems": 1
@@ -199,7 +224,10 @@
         "on_rejected": {
           "description": "What happens to an inbound event that is not admitted. It is recorded either way.",
           "type": "string",
-          "enum": ["notify_requester", "record_only"]
+          "enum": [
+            "notify_requester",
+            "record_only"
+          ]
         }
       }
     },
@@ -232,7 +260,9 @@
           "$ref": "#/$defs/IntakeSourceFields"
         }
       ],
-      "required": ["type"],
+      "required": [
+        "type"
+      ],
       "properties": {},
       "unevaluatedProperties": false
     },
@@ -368,11 +398,19 @@
       "description": "Someone or something that owns, requests or decides.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["kind", "id"],
+      "required": [
+        "kind",
+        "id"
+      ],
       "properties": {
         "kind": {
           "type": "string",
-          "enum": ["user", "team", "bot", "system"]
+          "enum": [
+            "user",
+            "team",
+            "bot",
+            "system"
+          ]
         },
         "id": {
           "type": "string",
@@ -421,13 +459,18 @@
         "no_capacity",
         "waiting_on_dependency",
         "policy_denied",
-        "conflict"
+        "conflict",
+        "outcome_unknown"
       ]
     },
     "AutonomyMode": {
       "description": "'approve': a person approves. 'shadow': a person approves and the system records what auto would have done. 'auto': auto-approved, with sampled audits.",
       "type": "string",
-      "enum": ["approve", "shadow", "auto"]
+      "enum": [
+        "approve",
+        "shadow",
+        "auto"
+      ]
     }
   }
 }

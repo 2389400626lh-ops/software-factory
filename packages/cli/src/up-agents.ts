@@ -186,7 +186,12 @@ const EFFECTOR_SHAPES = createEffectors({
   owner: "none",
   botLogin: "none",
   runBaseUrl: "http://127.0.0.1",
-}).map((e) => ({ name: e.name, requiresApproval: e.requiresApproval }));
+}).map((e) => ({
+  name: e.name,
+  requiresApproval: e.requiresApproval,
+  // ADR-0018: how each effect may be replayed. Without it mark_ready would count as `lookup`.
+  ...(e.guarantee === undefined ? {} : { guarantee: e.guarantee }),
+}));
 
 /** The workflows view (`GET workflows`) from the compiled factory. */
 export function workflowsResponse(factory: CompiledFactory): WorkflowsResponse {

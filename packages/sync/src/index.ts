@@ -1,5 +1,5 @@
 // The peer sync protocol (ADR-0013, ADR-0014): its contract, and P2-01b's replication and
-// transport. P2-02's worker modules (`worker*.ts`) are imported by path until the lead adds them.
+// transport, and P2-02's worker routes and client.
 export {
   type BlobCache,
   BlobUnavailable,
@@ -81,3 +81,14 @@ export {
   unixListener,
   unixTransport,
 } from "./unix.ts";
+export {
+  leaseBlobs,
+  type WorkerClientOptions,
+  workerClient,
+} from "./worker-client.ts";
+export {
+  grantOf,
+  REFUSAL_STATUS,
+  type WorkerRoutesService,
+  workerRoutes,
+} from "./worker-routes.ts";
