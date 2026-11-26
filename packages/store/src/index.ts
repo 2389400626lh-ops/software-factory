@@ -4,6 +4,7 @@ import pg from "pg";
 import { lock, migrate, type Tables } from "./migrate.ts";
 import type { EventStore, StoreTransaction } from "./types.ts";
 
+export { type JournalEntry, journal } from "./journal.ts";
 export type * from "./types.ts";
 
 function envelope(row: { body: string }): EventEnvelope {
@@ -131,6 +132,25 @@ function operations(db: Kysely<Tables>): StoreTransaction {
         .executeTakeFirstOrThrow();
       return row.numUpdatedRows === 1n;
     },
+    async pending() {
+      const rows = await db
+        .selectFrom("sf_queue")
+        .select(["kind", "key", "due", "body"])
+        .where("done", "=", 0)
+        .orderBy("ordinal")
+        .orderBy("kind")
+        .orderBy("key")
+        .execute();
+      // Postgres returns `due` (double precision) as a number; so does SQLite.
+      return rows.map((row) => ({ ...row, due: Number(row.due) }));
+    },
+    entries: (bucket) =>
+      db
+        .selectFrom("sf_state")
+        .select(["key", "value"])
+        .where("bucket", "=", bucket)
+        .orderBy("key")
+        .execute(),
   };
 }
 

@@ -1,6 +1,18 @@
 import type { EventEnvelope } from "@agentrail/contracts";
 
-export type Bucket = "clock" | "receipt" | "projection" | "lease";
+/**
+ * `commit` holds the commit journal (journal.ts), `authority` the store's role (a coordinator's
+ * store or a replica's), and `attempt` each effect's delivery attempts. The last two are local:
+ * they are never part of a commit.
+ */
+export type Bucket =
+  | "clock"
+  | "receipt"
+  | "projection"
+  | "lease"
+  | "commit"
+  | "authority"
+  | "attempt";
 export type Queue = "effect" | "timer";
 export interface Pending {
   kind: Queue;
@@ -28,6 +40,13 @@ export interface StoreTransaction {
   deferEffect(key: string, due: number): Promise<void>;
   failTimer(key: string): Promise<void>;
   finish(kind: Queue, key: string): Promise<boolean>;
+  /**
+   * Every queue row not yet finished or failed, in queue order. The SQL stores have it; the
+   * engine needs it only to import a Phase 1 store's pending rows into the commit journal.
+   */
+  pending?(): Promise<Pending[]>;
+  /** Every row of a bucket, by key. As `pending`: for importing a Phase 1 store's receipts. */
+  entries?(bucket: Bucket): Promise<{ key: string; value: string }[]>;
 }
 
 export interface EventStore {
