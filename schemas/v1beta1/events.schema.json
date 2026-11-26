@@ -1573,6 +1573,25 @@
                     }
                   }
                 }
+              },
+              {
+                "if": {
+                  "type": "object",
+                  "properties": {
+                    "reason": {
+                      "const": "outcome_unknown"
+                    }
+                  },
+                  "required": ["reason"]
+                },
+                "then": {
+                  "properties": {
+                    "blocked": {
+                      "type": "object",
+                      "required": ["effect"]
+                    }
+                  }
+                }
               }
             ]
           }
