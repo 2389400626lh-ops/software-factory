@@ -11,6 +11,7 @@ import {
   type EffectRequest,
   type EffectResult,
   type FactoryDocument,
+  scriptedEffectors,
 } from "../src/index.ts";
 import { owner, REPO, requester, setup } from "./fixture.ts";
 
@@ -390,6 +391,46 @@ describe("a store this coordinator may not write", () => {
     expect(forge.calls.length).toBe(calls);
     expect((await other.events()).length).toBe(events);
     expect((await other.view(runId)).current.kind).toBe("effect");
+  });
+});
+
+describe("an effector passed without its declaration", () => {
+  it("is idempotent when it requires approval, so a merge keeps its checks_pending wait", async () => {
+    // As `factory up` passes the engine its effectors: names and approval needs only.
+    const scripted = scriptedEffectors();
+    const undeclared = scripted.map(({ guarantee: _g, ...rest }) => rest) as Effector[];
+    const t = await setup({ effectors: undeclared });
+    t.engine.deps.mergeChecksPollMs = 10_000;
+    t.engine.deps.mergeChecksMs = 55_000;
+    const merge = undeclared.find((e) => e.name === "github.merge_pull_request");
+    if (!merge) throw new Error("no merge effector");
+    let pending = 4;
+    const apply = merge.apply.bind(merge);
+    (merge as { apply: Effector["apply"] }).apply = async (req, signal) =>
+      pending-- > 0
+        ? {
+            ok: false,
+            error: { code: "checks_pending", message: "Required checks still pending." },
+            retryable: true,
+          }
+        : apply(req, signal);
+    const runId = await t.submit();
+    await t.drain();
+    expect((await t.decide(runId, "approve")).ok).toBe(true);
+    await t.drain();
+    // Four pending answers, more than the three tries a lookup gets: still waiting, not blocked.
+    for (let i = 0; i < 4; i++) {
+      expect((await t.view(runId)).status).toBe("applying");
+      t.clock.now += 10_000;
+      await t.drain();
+    }
+    const v = await t.view(runId);
+    expect(v.current.kind).not.toBe("blocked");
+    expect(v.merged).toBeDefined();
+    const failed = (await t.events(runId)).filter((e) => e.type === "effect.failed");
+    expect(failed.map((e) => (e.payload as { error: { code: string } }).error.code)).not.toContain(
+      "outcome_unknown",
+    );
   });
 });
 

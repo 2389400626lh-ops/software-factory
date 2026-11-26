@@ -2254,9 +2254,15 @@ export const OUTCOME_UNKNOWN: OutcomeUnknown = "outcome_unknown";
 /** How long a redelivered `lookup` effect waits, on the delivering process's own clock. */
 export const EFFECT_AMBIGUITY_MS: EffectAmbiguityMs = 120_000;
 
-/** What a repeated delivery of the effector may do. Unknown or undeclared: `lookup`. */
-export const guaranteeOf = (deps: Pick<DomainDeps, "effectors">, effect: string) =>
-  deps.effectors.guarantee?.(effect) ?? "lookup";
+/**
+ * What a repeated delivery of the effector may do. Undeclared: `lookup`, except an effector that
+ * requires approval, which must be `idempotent` (ADR-0018; the scheduler refuses any other
+ * declaration), so a composition root that passes effectors without their declarations keeps a
+ * merge's own retries (its `checks_pending` wait) and its immediate redelivery.
+ */
+export const guaranteeOf = (deps: Pick<DomainDeps, "effectors">, effect: string): EffectGuarantee =>
+  deps.effectors.guarantee?.(effect) ??
+  (deps.effectors.requiresApproval(effect) ? "idempotent" : "lookup");
 
 /**
  * A `lookup` effect's failure that may have left its call landed (ADR-0018, problem 5): a
