@@ -7,6 +7,11 @@ import {
   claudeCodeProtocol,
   codexProtocol,
   findRawCredentials,
+  MODEL_PROXY_PLACEHOLDER_KEY,
+  OPENCODE_EXEC_CAPABILITIES,
+  opencodeProtocol,
+  PI_EXEC_CAPABILITIES,
+  piProtocol,
   type SessionSpec,
 } from "../src/index.ts";
 
@@ -81,16 +86,159 @@ describe("Codex invocation", () => {
   });
 });
 
+describe("OpenCode invocation", () => {
+  it("builds run --format json args, inline permission config, proxy env and resume flags", () => {
+    const inv = opencodeProtocol({ thinking: true }).invocation({
+      spec: {
+        ...base,
+        model: "claude-sonnet-5-5",
+        modelProxy: { baseUrl: "http://proxy:1/anthropic" },
+        isolation: { configDir: "/run/opencode" },
+      },
+      prompt: "-starts with a dash",
+      resumeSessionId: "ses_123",
+    });
+    expect(inv.args).toEqual([
+      "run",
+      "--format",
+      "json",
+      "--thinking",
+      "--model",
+      "anthropic/claude-sonnet-5-5",
+      "--session",
+      "ses_123",
+    ]);
+    expect(inv.stdin).toBe("-starts with a dash");
+    expect(inv.env.OPENCODE_CONFIG_DIR).toBe("/run/opencode");
+    expect(inv.env.XDG_DATA_HOME).toBe("/run/opencode/data");
+    expect(inv.env.OPENCODE_DISABLE_PROJECT_CONFIG).toBe("true");
+    expect(inv.env.OPENCODE_DISABLE_CLAUDE_CODE).toBe("true");
+    expect(inv.env.ANTHROPIC_BASE_URL).toBe("http://proxy:1/anthropic");
+    expect(inv.env.ANTHROPIC_API_KEY).toBe(MODEL_PROXY_PLACEHOLDER_KEY);
+    expect(findRawCredentials(inv.env)).toEqual([]);
+    const inline = JSON.parse(inv.env.OPENCODE_CONFIG_CONTENT ?? "{}");
+    expect(inline.permission).toEqual({
+      "*": "allow",
+      bash: { "*": "allow", "git push *": "deny" },
+    });
+    expect(inline.provider).toEqual({
+      anthropic: { options: { baseURL: "http://proxy:1/anthropic" } },
+    });
+  });
+
+  it("translates allowlist mode into deny-by-default OpenCode permissions", () => {
+    const inv = opencodeProtocol().invocation({
+      spec: {
+        ...base,
+        permissions: {
+          mode: "allowlist",
+          allowTools: ["Read", "Grep", "Write(./.factory-out/**)"],
+          denyTools: ["Bash"],
+          onDenied: "continue",
+        },
+        model: "openai/gpt-6.2",
+        modelProxy: { baseUrl: "http://proxy:1/openai/v1" },
+      },
+      prompt: "p",
+    });
+    expect(inv.args).toEqual(["run", "--format", "json", "--model", "openai/gpt-6.2"]);
+    expect(inv.env.OPENAI_BASE_URL).toBe("http://proxy:1/openai/v1");
+    expect(inv.env.OPENAI_API_KEY).toBe(MODEL_PROXY_PLACEHOLDER_KEY);
+    const inline = JSON.parse(inv.env.OPENCODE_CONFIG_CONTENT ?? "{}");
+    expect(inline.permission).toEqual({
+      "*": "deny",
+      read: "allow",
+      grep: "allow",
+      edit: { "*": "deny", "./.factory-out/**": "allow" },
+      bash: "deny",
+    });
+    expect(opencodeProtocol().stateFiles("ses_123", base)).toEqual([
+      "data/opencode/storage/session/**/*.json",
+      "data/opencode/storage/message/**/*.json",
+      "data/opencode/storage/part/**/*.json",
+    ]);
+  });
+});
+
+describe("Pi invocation", () => {
+  it("builds --mode json -p with isolation flags, tool allowlist, resume and proxy env", () => {
+    const inv = piProtocol({ thinking: "medium" }).invocation({
+      spec: {
+        ...base,
+        model: "claude-sonnet-5-5",
+        modelProxy: { baseUrl: "http://proxy:1/anthropic" },
+        permissions: {
+          mode: "allowlist",
+          allowTools: ["Read", "Glob", "Grep", "Edit", "Bash"],
+          denyTools: ["Bash"],
+          onDenied: "continue",
+        },
+        isolation: { configDir: "/run/pi", pluginDirs: ["/run/pi/skills"] },
+      },
+      prompt: "-starts with a dash",
+      resumeSessionId: "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+    });
+    expect(inv.args).toEqual([
+      "--mode",
+      "json",
+      "-p",
+      "--no-extensions",
+      "--no-skills",
+      "--model",
+      "claude-sonnet-5-5",
+      "--thinking",
+      "medium",
+      "--tools",
+      "read,find,grep,edit",
+      "--session-dir",
+      "/run/pi/sessions",
+      "--skill",
+      "/run/pi/skills",
+      "--session",
+      "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+    ]);
+    expect(inv.stdin).toBe("-starts with a dash");
+    expect(inv.env).toEqual({
+      PI_SKIP_VERSION_CHECK: "1",
+      PI_OFFLINE: "1",
+      PI_CODING_AGENT_DIR: "/run/pi",
+      ANTHROPIC_BASE_URL: "http://proxy:1/anthropic",
+      ANTHROPIC_API_KEY: MODEL_PROXY_PLACEHOLDER_KEY,
+    });
+    expect(findRawCredentials(inv.env)).toEqual([]);
+    expect(piProtocol().stateFiles("019a8f12", base)).toEqual(["sessions/**/*_019a8f12.jsonl"]);
+  });
+
+  it("passes --no-tools when allowlist leaves no built-in Pi tools", () => {
+    const { isolation: _, ...withoutIsolation } = base;
+    const inv = piProtocol().invocation({
+      spec: {
+        ...withoutIsolation,
+        permissions: { mode: "allowlist", allowTools: [], denyTools: [], onDenied: "continue" },
+      },
+      prompt: "p",
+    });
+    expect(inv.args).toContain("--no-tools");
+  });
+});
+
 describe("capability matrix", () => {
-  it("both exec drivers state every capability, and the table renders them side by side", () => {
+  it("all four exec drivers state every capability, and the table renders them side by side", () => {
     const claude = capabilityRows(CLAUDE_CODE_EXEC_CAPABILITIES).map(([k]) => k);
     const codex = capabilityRows(CODEX_EXEC_CAPABILITIES).map(([k]) => k);
+    const opencode = capabilityRows(OPENCODE_EXEC_CAPABILITIES).map(([k]) => k);
+    const pi = capabilityRows(PI_EXEC_CAPABILITIES).map(([k]) => k);
     expect(codex).toEqual(claude);
+    expect(opencode).toEqual(claude);
+    expect(pi).toEqual(claude);
     const table = capabilityMatrixMarkdown([
       CLAUDE_CODE_EXEC_CAPABILITIES,
       CODEX_EXEC_CAPABILITIES,
+      OPENCODE_EXEC_CAPABILITIES,
+      PI_EXEC_CAPABILITIES,
     ]);
     expect(table.split("\n")).toHaveLength(claude.length + 2);
-    expect(table).toContain("| approvals.toolAllowlist | true | false |");
+    expect(table).toContain("| approvals.toolAllowlist | true | false | true | true |");
+    expect(table).toContain("| tools.supportsMcp | true | true | true | false |");
   });
 });

@@ -72,7 +72,7 @@ export interface SessionSpec {
   readonly permissions: PermissionPolicy;
   /** Harness isolation from the developer's own config (§5.4). Paths are inside the sandbox. */
   readonly isolation?: {
-    /** Run-owned config dir: `CLAUDE_CONFIG_DIR` for Claude Code, `CODEX_HOME` for Codex. */
+    /** Run-owned config dir: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`. */
     readonly configDir?: string;
     /** A generated MCP config; the harness loads only the servers in it. */
     readonly mcpConfigPath?: string;
@@ -100,7 +100,7 @@ export interface TurnDiagnostics {
   readonly exitCode: number | null;
   readonly exitSignal: string | null;
   readonly malformedLines: number;
-  /** Lines that parsed but whose `type` the mapper does not know. Ignored, but counted. */
+  /** Lines that parsed but whose `type` the mapper does not know. Kept as `raw` events and counted. */
   readonly unknownLines: number;
   /** The last few KiB of stderr. Kept for debugging, never put in events. */
   readonly stderrTail: string;

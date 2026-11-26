@@ -1,0 +1,50 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "rate_limited",
+      "message": "Rate limit exceeded",
+      "fatal": true,
+      "retryable": true,
+      "status": 429
+    },
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "failed",
+    "usage": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": null,
+      "source": "unknown"
+    },
+    "sessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+    "error": {
+      "code": "rate_limited",
+      "message": "Rate limit exceeded",
+      "fatal": true,
+      "retryable": true,
+      "status": 429
+    },
+    "seq": 4,
+    "turn": 1
+  }
+]

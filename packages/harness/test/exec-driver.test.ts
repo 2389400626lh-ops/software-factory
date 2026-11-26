@@ -10,8 +10,10 @@ import {
   DEFAULT_PERMISSION_POLICY,
   type ExecProtocol,
   MODEL_PROXY_PLACEHOLDER_KEY,
+  opencodeProtocol,
   type ProcessRunner,
   type ProcessSignal,
+  piProtocol,
   type SessionSpec,
 } from "../src/index.ts";
 import {
@@ -132,6 +134,77 @@ describe("exec driver: what the harness process receives", () => {
     });
     await started.value.close();
   });
+
+  it("OpenCode: run --format json, isolated config env, resume --session on turn 2, proxy env", async () => {
+    const record = join(dir, "record.jsonl");
+    const driver = fakeDriver(opencodeProtocol(), "opencode/multi_turn", {
+      FAKE_HARNESS_RECORD: record,
+      FAKE_HARNESS_RECORD_ENV:
+        "OPENCODE_CONFIG_DIR,XDG_DATA_HOME,OPENCODE_DISABLE_PROJECT_CONFIG,ANTHROPIC_BASE_URL,ANTHROPIC_API_KEY",
+    });
+    const scenario = fixtureScenario("opencode/multi_turn");
+    const started = await driver.start(spec({ model: "claude-sonnet-4-6" }));
+    if (!started.ok) throw new Error(started.error.message);
+    for (const t of scenario.turns)
+      expect((await runOneTurn(started.value, t.prompt)).result.status).toBe("completed");
+    const [one, two] = recorded(record);
+    expect(one?.args).toEqual([
+      "run",
+      "--format",
+      "json",
+      "--model",
+      "anthropic/claude-sonnet-4-6",
+    ]);
+    expect(two?.args.slice(-2)).toEqual(["--session", scenario.sessionId]);
+    expect(one?.env).toEqual({
+      OPENCODE_CONFIG_DIR: join(dir, "config"),
+      XDG_DATA_HOME: `${join(dir, "config")}/data`,
+      OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+      ANTHROPIC_BASE_URL: "http://127.0.0.1:55500/model-proxy",
+      ANTHROPIC_API_KEY: MODEL_PROXY_PLACEHOLDER_KEY,
+    });
+    await started.value.close();
+  });
+
+  it("Pi: --mode json -p, isolated agent dir, --session-dir, --session on turn 2, proxy env", async () => {
+    const record = join(dir, "record.jsonl");
+    const driver = fakeDriver(piProtocol(), "pi/multi_turn", {
+      FAKE_HARNESS_RECORD: record,
+      FAKE_HARNESS_RECORD_ENV:
+        "PI_CODING_AGENT_DIR,PI_SKIP_VERSION_CHECK,PI_OFFLINE,ANTHROPIC_BASE_URL,ANTHROPIC_API_KEY",
+    });
+    const scenario = fixtureScenario("pi/multi_turn");
+    const started = await driver.start(spec({ model: "claude-sonnet-4-6" }));
+    if (!started.ok) throw new Error(started.error.message);
+    for (const t of scenario.turns)
+      expect((await runOneTurn(started.value, t.prompt)).result.status).toBe("completed");
+    const [one, two] = recorded(record);
+    expect(one?.args.slice(0, 5)).toEqual([
+      "--mode",
+      "json",
+      "-p",
+      "--no-extensions",
+      "--no-skills",
+    ]);
+    expect(one?.args).toEqual(
+      expect.arrayContaining([
+        "--model",
+        "claude-sonnet-4-6",
+        "--session-dir",
+        `${join(dir, "config")}/sessions`,
+      ]),
+    );
+    expect(one?.args).not.toContain("--session");
+    expect(two?.args.slice(-2)).toEqual(["--session", scenario.sessionId]);
+    expect(one?.env).toEqual({
+      PI_CODING_AGENT_DIR: join(dir, "config"),
+      PI_SKIP_VERSION_CHECK: "1",
+      PI_OFFLINE: "1",
+      ANTHROPIC_BASE_URL: "http://127.0.0.1:55500/model-proxy",
+      ANTHROPIC_API_KEY: MODEL_PROXY_PLACEHOLDER_KEY,
+    });
+    await started.value.close();
+  });
 });
 
 describe("exec driver: credentials stay out of the box (§5.6)", () => {
@@ -217,6 +290,56 @@ describe("exec driver: process lifecycle", () => {
     expect(result.status).toBe("failed");
     expect(result.error?.code).toBe("permission_denied");
     expect(events.some((e) => e.type === "message.completed")).toBe(false);
+  });
+
+  it("keeps unknown vendor events raw end-to-end without crashing the turn", async () => {
+    const encoder = new TextEncoder();
+    for (const [protocol, lines] of [
+      [
+        opencodeProtocol(),
+        [
+          '{"type":"step_start","sessionID":"ses_raw"}',
+          '{"type":"opencode_vendor_ext","sessionID":"ses_raw","extra":{"k":1}}',
+          '{"type":"text","sessionID":"ses_raw","part":{"id":"p1","text":"ok"}}',
+          '{"type":"step_finish","sessionID":"ses_raw","part":{"reason":"stop","tokens":{"input":10,"output":2},"cost":0.001}}',
+        ],
+      ],
+      [
+        piProtocol(),
+        [
+          '{"type":"session","version":3,"id":"pi_raw","cwd":"/w"}',
+          '{"type":"pi_vendor_ext","detail":"hello"}',
+          '{"type":"message_end","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"end_turn","usage":{"input":10,"output":2,"cost":{"total":0.001}}}}',
+          '{"type":"agent_end","messages":[]}',
+        ],
+      ],
+    ] as const) {
+      const runner: ProcessRunner = {
+        async spawn() {
+          return {
+            ok: true,
+            process: {
+              stdout: (async function* () {
+                for (const line of lines) yield encoder.encode(`${line}\n`);
+              })(),
+              stderr: (async function* () {})(),
+              exit: Promise.resolve({ code: 0, signal: null }),
+              kill() {},
+            },
+          };
+        },
+      };
+      const driver = createExecDriver({ protocol, runner });
+      const started = await driver.start(spec());
+      if (!started.ok) throw new Error(started.error.message);
+      const { events, result } = await runOneTurn(started.value, "hi");
+      expect(checkEventInvariants(events)).toEqual([]);
+      expect(result.status).toBe("completed");
+      expect(result.result).toBe("ok");
+      expect(result.diagnostics.unknownLines).toBe(1);
+      expect(events.filter((e) => e.type === "raw")).toHaveLength(1);
+      await started.value.close();
+    }
   });
 });
 

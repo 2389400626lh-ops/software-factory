@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { HarnessEvent } from "../src/index.ts";
 import {
   checkEventInvariants,
+  FIXTURES_DIR,
   fixtureLines,
   fixtureScenario,
   loadManifest,
@@ -26,6 +27,22 @@ describe("fixture manifest", () => {
       true,
     );
     expect(scenarios.some((s) => s.harness === "codex")).toBe(true);
+    expect(scenarios.some((s) => s.harness === "opencode")).toBe(true);
+    expect(scenarios.some((s) => s.harness === "pi")).toBe(true);
+  });
+
+  it("marks every OpenCode and Pi synthetic fixture in line 1 with its doc URL and read date", () => {
+    const synthetic = scenarios.filter((s) => s.harness === "opencode" || s.harness === "pi");
+    expect(synthetic.length).toBeGreaterThanOrEqual(10);
+    for (const s of synthetic) {
+      expect(s.provenance).toBe("from-docs");
+      for (const turn of s.turns) {
+        const firstLine = readFileSync(new URL(turn.stdout, `file://${FIXTURES_DIR}`), "utf8")
+          .split("\n")[0]
+          ?.trim();
+        expect(firstLine).toMatch(/^# synthetic fixture .*https:\/\/.*\(read \d{4}-\d{2}-\d{2}\)/);
+      }
+    }
   });
 
   for (const scenario of scenarios) {
@@ -183,8 +200,179 @@ describe("Codex exec --json mapping", () => {
   });
 });
 
+describe("OpenCode run --format json mapping", () => {
+  it("normalizes usage across multiple steps and sums reported cost", () => {
+    const { state, events } = goldenReplay(fixtureScenario("opencode/tools"), 0);
+    // Step 1: input 2000 + read 12000 + write 800 = 14800; output 320 + reasoning 80 = 400; cost 0.015
+    // Step 2: input 1000 + read 14940 + write 0 = 15940; output 140 + reasoning 20 = 160; cost 0.011
+    expect(state.usage).toEqual({
+      inputTokens: 14800 + 15940,
+      outputTokens: 400 + 160,
+      cacheReadTokens: 26940,
+      cacheWriteTokens: 800,
+      reasoningTokens: 100,
+    });
+    expect(state.cost.source).toBe("reported");
+    expect(state.cost.usd).toBeCloseTo(0.026, 10);
+    // Only one session.started even though there were two step_start records.
+    expect(ofType(events, "session.started")).toHaveLength(1);
+  });
+
+  it("maps file changes, command exit codes, plans, MCP calls, denials and ask questions", () => {
+    const { events } = goldenReplay(fixtureScenario("opencode/tools"), 0);
+    expect(ofType(events, "file.changed").map((e) => [e.path, e.kind])).toEqual([
+      ["/workspace/repo/src/slug.ts", "add"],
+      ["/workspace/repo/src/index.ts", "update"],
+    ]);
+    expect(
+      ofType(events, "command.executed").map((e) => [e.command, e.exitCode, e.status]),
+    ).toEqual([
+      ["git status -s", 0, "completed"],
+      ["bun test", 1, "failed"],
+    ]);
+    expect(ofType(events, "plan.updated")[0]?.items).toHaveLength(2);
+    expect(
+      ofType(events, "tool.started").find((e) => e.name === "mcp__github__get_issue")?.kind,
+    ).toBe("mcp");
+
+    const denied = goldenReplay(fixtureScenario("opencode/denied_tool"), 0);
+    expect(ofType(denied.events, "tool.completed")[0]?.status).toBe("denied");
+    expect(ofType(denied.events, "permission.requested")).toMatchObject([
+      { tool: "write", resolution: { decision: "deny", decidedBy: "harness" } },
+    ]);
+    expect(denied.state.status).toBe("completed");
+
+    const failOnDeny = replayTurn({
+      harness: "opencode",
+      lines: fixtureLines("opencode/denied_tool.jsonl"),
+      permissions: { mode: "allowlist", allowTools: [], denyTools: [], onDenied: "fail-turn" },
+    });
+    expect(failOnDeny.state.status).toBe("failed");
+    expect(failOnDeny.state.error?.code).toBe("permission_denied");
+
+    const ask = goldenReplay(fixtureScenario("opencode/ask_question"), 0);
+    expect(ask.state.question).toEqual({
+      questionId: "call_oc_ask",
+      text: "Should the migration target Postgres 16 or 17?",
+    });
+    expect(ofType(ask.events, "turn.completed")[0]?.question).toEqual(ask.state.question);
+  });
+
+  it("keeps unknown OpenCode events raw and never crashes", () => {
+    const unknownPayload = {
+      type: "future_opencode_metric",
+      sessionID: "ses_494719016ffe85dkDMj0FPRbHK",
+      data: { latencyMs: 42 },
+    };
+    const lines = fixtureLines("opencode/simple.jsonl");
+    const { events, state } = replayTurn({
+      harness: "opencode",
+      lines: [lines[0] ?? "", JSON.stringify(unknownPayload), ...lines.slice(1)],
+    });
+    expect(checkEventInvariants(events)).toEqual([]);
+    expect(state.status).toBe("completed");
+    expect(state.unknownLines).toBe(1);
+    expect(ofType(events, "raw")).toMatchObject([
+      { rawType: "future_opencode_metric", payload: unknownPayload },
+    ]);
+  });
+
+  it("falls back to price-table cost estimation when step_finish omits cost", () => {
+    const { state } = replayTurn({
+      harness: "opencode",
+      lines: [
+        '{"type":"step_start","sessionID":"ses_nocost"}',
+        '{"type":"text","sessionID":"ses_nocost","part":{"id":"p1","text":"hi"}}',
+        '{"type":"step_finish","sessionID":"ses_nocost","part":{"reason":"stop","tokens":{"input":1000,"output":200,"cache":{"read":500,"write":0}}}}',
+      ],
+      model: "m",
+      priceTable: { m: { inputPerMTok: 2, outputPerMTok: 10, cacheReadPerMTok: 0.5 } },
+    });
+    expect(state.cost.source).toBe("estimated");
+    expect(state.cost.usd).toBeCloseTo((1000 * 2 + 500 * 0.5 + 200 * 10) / 1_000_000, 12);
+  });
+});
+
+describe("Pi --mode json mapping", () => {
+  it("pairs streamed deltas with completed messages and normalizes usage & cost", () => {
+    const { events, state } = goldenReplay(fixtureScenario("pi/simple"), 0);
+    const deltas = ofType(events, "message.delta").filter((e) => e.channel === "text");
+    const completed = ofType(events, "message.completed").filter((e) => e.channel === "text");
+    expect(deltas.map((d) => d.text).join("")).toBe("fixture simple ok");
+    expect(deltas.every((d) => d.messageId === completed[0]?.messageId)).toBe(true);
+    expect(state.usage).toEqual({
+      inputTokens: 820 + 4100 + 320,
+      outputTokens: 8,
+      cacheReadTokens: 4100,
+      cacheWriteTokens: 320,
+      reasoningTokens: 0,
+    });
+    expect(state.cost).toEqual({ usd: 0.00501, source: "reported" });
+  });
+
+  it("accumulates multi-step usage, derives file changes, command exit codes, retries and questions", () => {
+    const { events, state } = goldenReplay(fixtureScenario("pi/tools"), 0);
+    expect(ofType(events, "file.changed").map((e) => [e.path, e.kind])).toEqual([
+      ["/workspace/repo/src/slug.ts", "add"],
+      ["/workspace/repo/src/index.ts", "update"],
+    ]);
+    expect(
+      ofType(events, "command.executed").map((e) => [e.command, e.exitCode, e.status]),
+    ).toEqual([
+      ["git status -s", 0, "completed"],
+      ["bun test", 1, "failed"],
+    ]);
+    expect(state.usage).toEqual({
+      inputTokens: 1500 + 6000 + 500 + (400 + 7740) + (300 + 8200),
+      outputTokens: 240 + 80 + 30,
+      cacheReadTokens: 6000 + 7740 + 8200,
+      cacheWriteTokens: 500,
+      reasoningTokens: 0,
+    });
+    expect(state.cost.source).toBe("reported");
+    expect(state.cost.usd).toBeCloseTo(0.011775 + 0.004722 + 0.00381, 10);
+
+    const errRun = goldenReplay(fixtureScenario("pi/error"), 0);
+    const nonFatal = ofType(errRun.events, "error").filter((e) => !e.error.fatal);
+    expect(nonFatal).toHaveLength(1);
+    expect(nonFatal[0]?.error.code).toBe("rate_limited");
+    expect(errRun.state.error).toMatchObject({ code: "auth_failed", fatal: true });
+
+    const ask = goldenReplay(fixtureScenario("pi/ask_question"), 0);
+    expect(ask.state.question).toEqual({
+      questionId: "call_pi_ask",
+      text: "Should the migration target Postgres 16 or 17?",
+    });
+  });
+
+  it("keeps unknown Pi top-level events and unknown message_update deltas raw without crashing", () => {
+    const unknownTop = { type: "custom_extension_event", payload: { ok: true } };
+    const unknownDelta = {
+      type: "message_update",
+      assistantMessageEvent: { type: "audio_delta", chunk: "abc" },
+    };
+    const lines = fixtureLines("pi/simple.jsonl");
+    const { events, state } = replayTurn({
+      harness: "pi",
+      lines: [
+        lines[0] ?? "",
+        JSON.stringify(unknownTop),
+        JSON.stringify(unknownDelta),
+        ...lines.slice(1),
+      ],
+    });
+    expect(checkEventInvariants(events)).toEqual([]);
+    expect(state.status).toBe("completed");
+    expect(state.unknownLines).toBe(2);
+    expect(ofType(events, "raw")).toMatchObject([
+      { rawType: "custom_extension_event", payload: unknownTop },
+      { rawType: "message_update", payload: unknownDelta },
+    ]);
+  });
+});
+
 describe("turn tracker edge cases", () => {
-  it("a mapper exception or garbage becomes a non-fatal error; exit 0 without terminal is no_terminal_event", () => {
+  it("a mapper exception or garbage becomes a non-fatal error; unknown events stay raw", () => {
     const { events, state } = replayTurn({
       harness: "codex",
       lines: [
@@ -196,6 +384,9 @@ describe("turn tracker edge cases", () => {
     });
     expect(state.malformedLines).toBe(2);
     expect(state.unknownLines).toBe(1);
+    expect(ofType(events, "raw")).toMatchObject([
+      { rawType: "future.event", payload: { type: "future.event" } },
+    ]);
     expect(state.error?.code).toBe("no_terminal_event");
     expect(checkEventInvariants(events)).toEqual([]);
   });

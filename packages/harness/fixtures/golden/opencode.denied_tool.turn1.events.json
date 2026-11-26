@@ -1,0 +1,93 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "tool.started",
+    "callId": "call_oc_deny",
+    "name": "write",
+    "kind": "file_change",
+    "input": {
+      "filePath": ".denied.txt",
+      "content": "blocked"
+    },
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "tool.completed",
+    "callId": "call_oc_deny",
+    "name": "write",
+    "status": "denied",
+    "output": "Permission denied for tool write",
+    "seq": 4,
+    "turn": 1
+  },
+  {
+    "type": "permission.requested",
+    "requestId": "call_oc_deny",
+    "tool": "write",
+    "input": {
+      "filePath": ".denied.txt",
+      "content": "blocked"
+    },
+    "resolution": {
+      "decision": "deny",
+      "decidedBy": "harness",
+      "reason": "Permission denied for tool write"
+    },
+    "seq": 5,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "prt_403",
+    "channel": "text",
+    "text": "Write was denied by permission rules.",
+    "seq": 6,
+    "turn": 1
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 1800,
+      "outputTokens": 25,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.0031,
+      "source": "reported"
+    },
+    "seq": 7,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "completed",
+    "usage": {
+      "inputTokens": 1800,
+      "outputTokens": 25,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.0031,
+      "source": "reported"
+    },
+    "result": "Write was denied by permission rules.",
+    "sessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+    "seq": 8,
+    "turn": 1
+  }
+]

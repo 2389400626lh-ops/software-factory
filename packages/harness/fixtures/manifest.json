@@ -348,6 +348,231 @@
           }
         }
       ]
+    },
+    {
+      "name": "opencode/simple",
+      "harness": "opencode",
+      "provenance": "from-docs",
+      "source": "Synthetic fixture built from https://opencode.ai/docs/cli/ (read 2026-11-25).",
+      "harnessVersion": "unknown",
+      "sessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+      "notes": "Single-step opencode run --format json turn with token usage and reported cost.",
+      "turns": [
+        {
+          "prompt": "Respond with the following text: fixture simple ok",
+          "stdout": "opencode/simple.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "fixture simple ok"
+          }
+        }
+      ]
+    },
+    {
+      "name": "opencode/tools",
+      "harness": "opencode",
+      "provenance": "from-docs",
+      "source": "Synthetic fixture built from https://opencode.ai/docs/cli/ (read 2026-11-25).",
+      "harnessVersion": "unknown",
+      "sessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+      "notes": "Multi-step turn with reasoning, todowrite, mcp tool, write, edit, and two bash calls (one failing), accumulating per-step usage and cost.",
+      "turns": [
+        {
+          "prompt": "Add a slugify helper for issue 482 and run the tests.",
+          "stdout": "opencode/tools.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "Added slugify and exported it; one test still fails."
+          }
+        }
+      ]
+    },
+    {
+      "name": "opencode/multi_turn",
+      "harness": "opencode",
+      "provenance": "from-docs",
+      "source": "Synthetic fixture built from https://opencode.ai/docs/cli/ (read 2026-11-25). Assumes opencode run --session <id> emits step_start with the same sessionID (to be confirmed live).",
+      "harnessVersion": "unknown",
+      "sessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+      "notes": "",
+      "turns": [
+        {
+          "prompt": "Respond with exactly: first fixture turn complete",
+          "stdout": "opencode/multi_turn.turn1.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "first fixture turn complete"
+          }
+        },
+        {
+          "prompt": "Respond with exactly: second fixture turn complete",
+          "stdout": "opencode/multi_turn.turn2.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "second fixture turn complete"
+          }
+        }
+      ]
+    },
+    {
+      "name": "opencode/error",
+      "harness": "opencode",
+      "provenance": "from-docs",
+      "source": "Synthetic fixture built from https://opencode.ai/docs/cli/ (read 2026-11-25).",
+      "harnessVersion": "unknown",
+      "sessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+      "notes": "Top-level error event carrying APIError with statusCode 429.",
+      "turns": [
+        {
+          "prompt": "Respond with the following text: fixture simple ok",
+          "stdout": "opencode/error.jsonl",
+          "expect": {
+            "status": "failed",
+            "error": "rate_limited"
+          }
+        }
+      ]
+    },
+    {
+      "name": "opencode/denied_tool",
+      "harness": "opencode",
+      "provenance": "from-docs",
+      "source": "Synthetic fixture built from https://opencode.ai/docs/cli/ and https://opencode.ai/docs/permissions/ (read 2026-11-25).",
+      "harnessVersion": "unknown",
+      "sessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+      "notes": "Tool rejected by permission rules; mapped to denied tool.completed and permission.requested.",
+      "turns": [
+        {
+          "prompt": "Write .denied.txt",
+          "stdout": "opencode/denied_tool.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "Write was denied by permission rules."
+          }
+        }
+      ]
+    },
+    {
+      "name": "opencode/ask_question",
+      "harness": "opencode",
+      "provenance": "from-docs",
+      "source": "Synthetic fixture built from https://opencode.ai/docs/cli/ (read 2026-11-25).",
+      "harnessVersion": "unknown",
+      "sessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+      "notes": "Factory ask MCP tool invoked through OpenCode.",
+      "turns": [
+        {
+          "prompt": "Write the migration.",
+          "stdout": "opencode/ask_question.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "I've asked which Postgres version to target."
+          }
+        }
+      ]
+    },
+    {
+      "name": "pi/simple",
+      "harness": "pi",
+      "provenance": "from-docs",
+      "source": "Synthetic fixture built from https://pi.dev/docs and https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/json.md (read 2026-11-25).",
+      "harnessVersion": "unknown",
+      "sessionId": "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+      "notes": "Session header, streamed text_delta updates, assistant message_end with usage and cost, and agent_end.",
+      "turns": [
+        {
+          "prompt": "Respond with the following text: fixture simple ok",
+          "stdout": "pi/simple.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "fixture simple ok"
+          }
+        }
+      ]
+    },
+    {
+      "name": "pi/tools",
+      "harness": "pi",
+      "provenance": "from-docs",
+      "source": "Synthetic fixture built from https://pi.dev/docs and https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/json.md (read 2026-11-25).",
+      "harnessVersion": "unknown",
+      "sessionId": "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+      "notes": "Multi-step turn with thinking delta, write, edit, bash (ok and failing), accumulating per-step usage and cost.",
+      "turns": [
+        {
+          "prompt": "Add a slugify helper and run the tests.",
+          "stdout": "pi/tools.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "Added slugify and exported it; one test still fails."
+          }
+        }
+      ]
+    },
+    {
+      "name": "pi/multi_turn",
+      "harness": "pi",
+      "provenance": "from-docs",
+      "source": "Synthetic fixture built from https://pi.dev/docs and https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/json.md (read 2026-11-25). Assumes pi --mode json -p --session <id> emits the session header with the same id (to be confirmed live).",
+      "harnessVersion": "unknown",
+      "sessionId": "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+      "notes": "",
+      "turns": [
+        {
+          "prompt": "Respond with exactly: first fixture turn complete",
+          "stdout": "pi/multi_turn.turn1.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "first fixture turn complete"
+          }
+        },
+        {
+          "prompt": "Respond with exactly: second fixture turn complete",
+          "stdout": "pi/multi_turn.turn2.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "second fixture turn complete"
+          }
+        }
+      ]
+    },
+    {
+      "name": "pi/error",
+      "harness": "pi",
+      "provenance": "from-docs",
+      "source": "Synthetic fixture built from https://pi.dev/docs and https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/json.md (read 2026-11-25).",
+      "harnessVersion": "unknown",
+      "sessionId": "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+      "notes": "auto_retry_start (non-fatal 429) followed by assistant message stopReason=error with 401 auth failure.",
+      "turns": [
+        {
+          "prompt": "Respond with the following text: fixture simple ok",
+          "stdout": "pi/error.jsonl",
+          "expect": {
+            "status": "failed",
+            "error": "auth_failed"
+          }
+        }
+      ]
+    },
+    {
+      "name": "pi/ask_question",
+      "harness": "pi",
+      "provenance": "from-docs",
+      "source": "Synthetic fixture built from https://pi.dev/docs and https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/json.md (read 2026-11-25).",
+      "harnessVersion": "unknown",
+      "sessionId": "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+      "notes": "Factory ask tool called through Pi (e.g. via an extension or MCP adapter).",
+      "turns": [
+        {
+          "prompt": "Write the migration.",
+          "stdout": "pi/ask_question.jsonl",
+          "expect": {
+            "status": "completed",
+            "result": "I've asked which Postgres version to target."
+          }
+        }
+      ]
     }
   ]
 }
