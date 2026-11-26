@@ -172,8 +172,10 @@ export type TailnetAuthenticatorOptions = {
  *
  * - **A tagged node** holds the roles its grants give it, and a worker's pools and tags come
  *   from its worker grants. No grant, no role.
- * - **A person's node** is a `replica` when its owner, resolved through the directory, may
- *   `read_restricted` (a replica holds the whole log), plus any grants.
+ * - **A person's node** is a `replica` when, and only when, its owner, resolved through the
+ *   directory as it stands now, may `read_restricted`: a replica holds the whole log, restricted
+ *   events included, so a `replica` grant on a person's node gives nothing by itself. Its
+ *   `worker` grants count as a tagged node's do.
  * - **The node id** a caller declares must be its WhoIs host name, and that id stays bound to
  *   the first stable node key seen under it.
  */
@@ -209,13 +211,16 @@ export function tailnetAuthenticator(options: TailnetAuthenticatorOptions): Peer
         return refuse(syncError("unauthenticated", "WhoIs gave no stable node key"));
 
       const grants = nodeGrants(who.capMap);
-      const roles = new Set<NodeRole>(grants.map((grant) => grant.role));
+      const roles = new Set<NodeRole>();
       let owner: Principal | undefined;
       if (who.kind === "user") {
+        // A person's machine replicates on its owner's standing, read from the directory on
+        // every request. A grant can't stand in for it: grant-only replicas are tagged nodes.
         const directory = await options.directory();
         owner = directory.resolve({ kind: "tailnet", login: who.user.loginName, id: who.user.id });
+        for (const grant of grants) if (grant.role !== "replica") roles.add(grant.role);
         if (directory.can(owner, "read_restricted")) roles.add("replica");
-      }
+      } else for (const grant of grants) roles.add(grant.role);
       if (roles.size === 0)
         return refuse(
           syncError(

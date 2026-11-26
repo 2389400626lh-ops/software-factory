@@ -60,6 +60,11 @@ then closes the store, deletes it and opens a new one, and the replicator copies
 log from the start. The blob cache is a separate directory and is kept. If the old log can't be
 exported, nothing is deleted.
 
+Only a replica's store is rebuilt. `rebuild` first reads what the store itself records being
+(core's `stored()`): a coordinator's store, or a store holding history no replica wrote (a Phase 1
+store), is refused with `invalid` before anything is exported, closed or deleted, whatever role
+the process was started with.
+
 ## Who may call
 
 Identity comes from the transport, never from a header. A caller declares its node id in
@@ -68,7 +73,7 @@ Identity comes from the transport, never from a header. A caller declares its no
 | Transport | Proof | Roles |
 | --- | --- | --- |
 | `unix` | Only the socket's owner can connect (mode 0600) | Configured for the listener |
-| `tailnet` | WhoIs on the address factory-net reports. The declared id must be the node's host name, and stays bound to the first stable node key seen under it | A tagged node: its grants under `agentrail.dev/cap/factory`. A person's node: `replica` when its owner may `read_restricted`, plus any grants |
+| `tailnet` | WhoIs on the address factory-net reports. The declared id must be the node's host name, and stays bound to the first stable node key seen under it | A tagged node: its grants under `agentrail.dev/cap/factory`. A person's node: `replica` when, and only when, its owner may `read_restricted` in the directory as it stands at the request (a `replica` grant on a person's node gives nothing by itself; grant-only replicas are tagged nodes), plus its `worker` grants |
 
 | Caller | hello | log, commit | blob |
 | --- | --- | --- | --- |

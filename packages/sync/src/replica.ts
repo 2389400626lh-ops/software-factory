@@ -7,6 +7,11 @@
  * store is disposable: core can't empty a store, so `rebuild` exports the log, closes the store,
  * deletes it and opens a new one, and the replicator copies the coordinator's log from the start.
  * The blob cache is a separate directory and is never touched.
+ *
+ * Only a replica's store is disposable. Before it deletes anything, `rebuild` reads what the
+ * store itself records being (core's authority record, written once): a coordinator's store, or
+ * one that holds history no replica wrote (a Phase 1 store), is the only copy of a log, and is
+ * refused whatever this process was configured as.
  */
 import { mkdir, open as openFile, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -36,6 +41,8 @@ export interface ReplicaCore {
   >;
   authority(): Promise<AuthorityState>;
   baseline(): Promise<Baseline | undefined>;
+  /** What the store itself records being, and whether it holds anything at all. */
+  stored(): Promise<{ role?: "coordinator" | "replica"; empty: boolean }>;
   head(): Promise<CommitRef | undefined>;
   commits(
     after: CommitRef | undefined,
@@ -158,6 +165,25 @@ export async function replicaLog<E extends ReplicaCore>(
       serial(async (): Promise<Result<{ exported: number; path: string }, SyncError>> => {
         if (closed)
           return { ok: false, error: syncError("unavailable", "the replica log is closed") };
+        // The store's own record decides, not this process's configuration: a path that names
+        // a coordinator's store must never get that store deleted.
+        const { role, empty } = await current.core.stored();
+        if (role === "coordinator")
+          return {
+            ok: false,
+            error: syncError(
+              "invalid",
+              "this store is a coordinator's, not a replica's: it is not rebuilt, and nothing was deleted",
+            ),
+          };
+        if (role === undefined && !empty)
+          return {
+            ok: false,
+            error: syncError(
+              "invalid",
+              "this store holds history no replica wrote: it is not rebuilt, and nothing was deleted",
+            ),
+          };
         let exported: { exported: number; path: string };
         try {
           exported = await exportLog();

@@ -174,4 +174,102 @@ describe("a replica's log", () => {
       await log.close();
     }
   });
+
+  it("refuses to rebuild a coordinator's store, whatever the engine on it was started as, before anything is deleted", async () => {
+    // A coordinator's store on disk, with its log.
+    const path = join(dir, "factory.db");
+    const first = await openSqlite(sqliteOpen, path);
+    const app = engine(first, "writer", notes, () => 100, { identity: MINI });
+    await app.handle(add("k1", "hello"));
+    const commits = await allCommits(app);
+    await first.close();
+
+    // A replica pointed at that path by mistake: the real replica store, real `destroy`.
+    let destroyed = 0;
+    const real = sqliteReplicaStore({ open: sqliteOpen, path, node: "laptop", domain: notes });
+    const log = await replicaLog({
+      store: {
+        open: real.open,
+        destroy: async () => {
+          destroyed++;
+          await real.destroy();
+        },
+      },
+      exportDir: join(dir, "exports"),
+    });
+    try {
+      expect(await log.rebuild()).toMatchObject({
+        ok: false,
+        error: { code: "invalid", message: expect.stringContaining("coordinator's") },
+      });
+      expect(destroyed).toBe(0);
+      expect(existsSync(join(dir, "exports"))).toBe(false);
+      // The log is still open on the same store, which still holds the coordinator's commits.
+      expect(await log.last()).toMatchObject({ writer: "writer", seq: commits.length });
+    } finally {
+      await log.close();
+    }
+    const again = await openSqlite(sqliteOpen, path);
+    try {
+      const back = engine(again, "writer", notes, () => 100, { identity: MINI });
+      expect(await allCommits(back)).toEqual(commits);
+      expect((await back.handle(add("k2", "still here"))).ok).toBe(true);
+    } finally {
+      await again.close();
+    }
+  });
+
+  it("refuses to rebuild a store that holds history no replica wrote, and rebuilds one that holds nothing", async () => {
+    // A solo store nobody bound, opened by a replica's engine: its events are the only copy.
+    const path = join(dir, "solo.db");
+    const first = await openSqlite(sqliteOpen, path);
+    await first.transaction(async (tx) => {
+      await tx.append({
+        id: "old:1",
+        node: "old",
+        seq: 1,
+        hlc: "0000000000000100-0000000000-old",
+        stream: "board",
+        type: "note.added",
+        typeVersion: 1,
+        actor: { kind: "user", id: "test-user" },
+        occurredAt: new Date(100).toISOString(),
+        payload: { text: "from before" },
+      });
+    });
+    await first.close();
+    let destroyed = 0;
+    const real = sqliteReplicaStore({ open: sqliteOpen, path, node: "laptop", domain: notes });
+    const counted = {
+      open: real.open,
+      destroy: async () => {
+        destroyed++;
+        await real.destroy();
+      },
+    };
+    const log = await replicaLog({ store: counted, exportDir: join(dir, "exports") });
+    try {
+      expect(await log.rebuild()).toMatchObject({
+        ok: false,
+        error: { code: "invalid", message: expect.stringContaining("no replica wrote") },
+      });
+      expect(destroyed).toBe(0);
+      expect((await log.core().history()).length).toBe(1);
+    } finally {
+      await log.close();
+    }
+    // A replica's store that has followed no one and holds nothing is still its to rebuild.
+    const fresh = sqliteReplicaStore({
+      open: sqliteOpen,
+      path: join(dir, "fresh.db"),
+      node: "laptop",
+      domain: notes,
+    });
+    const empty = await replicaLog({ store: fresh, exportDir: join(dir, "exports") });
+    try {
+      expect(await empty.rebuild()).toMatchObject({ ok: true, value: { exported: 0 } });
+    } finally {
+      await empty.close();
+    }
+  });
 });
