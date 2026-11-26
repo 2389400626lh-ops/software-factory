@@ -1175,12 +1175,14 @@ export function createDispatcher(options: DispatcherOptions) {
       const owed = (rec.unrevoked ?? []).filter((kind) => !flying(rec.leaseId, kind));
       const gone = owed.filter((kind) => lapsed(rec, kind, now));
       const due = owed.filter((kind) => !lapsed(rec, kind, now));
-      // The lapsed ones go, with the expiry-only entries whose time has come.
-      await core.leases.under((tx) =>
+      // The lapsed ones go, with the expiry-only entries whose time has come; and writer
+      // authority is checked just before the adapters are asked (principle 5).
+      const checked = await core.leases.under((tx) =>
         updateIn(tx, rec.leaseId, (r) =>
           owe(r, { tried: gone, kinds: [], lapses: {}, lapsing: {} }),
         ),
       );
+      if (!checked.ok) break;
       if (due.length > 0) work.push(revokeEach(rec, due));
     }
     await awhile(Promise.all(work));
@@ -1716,6 +1718,8 @@ export function createDispatcher(options: DispatcherOptions) {
         return notCoordinator();
       }
       onError(new Error(`outcome for ${lease.leaseId} not recorded: ${recorded.error}`));
+      // The lease ran out meanwhile: nothing is ours to release, and the sweep records the stall.
+      if (recorded.error === "stale-fence") return undefined;
       return unrecorded(recorded.error, "the attempt's failure isn't recorded");
     }
     await core.leases.release(lease.fence);
