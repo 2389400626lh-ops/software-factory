@@ -3,16 +3,23 @@
  * from the event store `factory up` writes. The report itself is @agentrail/ledger's, and its
  * golden files are there (packages/ledger/test/findings-golden).
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSqlite } from "@agentrail/store";
 import { afterEach, describe, expect, it } from "vitest";
 import { sqliteOpen } from "../../core/test/stores.ts";
 import { parseArgs } from "../src/args.ts";
-import { findingsCommand, findingsWindow } from "../src/findings.ts";
+import { findingsWindow, refusal } from "../src/findings.ts";
 import { parseFindingsArgs, parseSince } from "../src/findings-args.ts";
-import { readStoreFile, snapshotSqlite } from "../src/findings-snapshot.ts";
 import { ledgerImport, openLog } from "../src/ledger.ts";
 import { runAsync } from "../src/main.ts";
 
@@ -159,25 +166,36 @@ describe("factory findings on a ledger file", () => {
   });
 });
 
+/** A state directory holding the example ledger, as `factory up` keeps it. */
+async function exampleStore(dir: string): Promise<string> {
+  const stateDir = join(dir, "state");
+  let imported = "";
+  const code = await ledgerImport(
+    { file: exampleLedger, stateDir, json: false },
+    { openStore, cwd: dir, out: (t) => (imported += t), err: () => {} },
+  );
+  expect(code).toBe(0);
+  expect(imported).toMatch(/6 added/);
+  return stateDir;
+}
+
+const refusedHeld = (path: string) =>
+  `factory: the event store ${path} is held by a running \`factory up\`, so findings can't read it consistently; stop \`factory up\`, or pass --ledger <file> with an exported ledger (\`factory gate run --ledger-out\`)\n`;
+
 describe("factory findings on the event store", () => {
-  it("reads the ledger `factory up` keeps, from a copy of its store", async () => {
+  it("reads the ledger `factory up` keeps, read-only, when no `factory up` holds it", async () => {
     const dir = tempDir();
-    const stateDir = join(dir, "state");
-    let imported = "";
-    const code = await ledgerImport(
-      { file: exampleLedger, stateDir, json: false },
-      { openStore, cwd: dir, out: (t) => (imported += t), err: () => {} },
-    );
-    expect(code).toBe(0);
-    expect(imported).toMatch(/6 added/);
-    const before = readFileSync(join(stateDir, "factory.sqlite"));
+    const stateDir = await exampleStore(dir);
+    const db = join(stateDir, "factory.sqlite");
+    const before = readFileSync(db);
 
     const md = await findings(dir, "--state-dir", "state", "--until", "2026-11-25");
     expect(md).toEqual({ code: 0, stdout: golden("example.md"), stderr: "" });
     const json = await findings(dir, "--state-dir", "state", "--json");
     expect(json).toEqual({ code: 0, stdout: golden("example.json"), stderr: "" });
-    // Read from a copy: the store file is unchanged.
-    expect(readFileSync(join(stateDir, "factory.sqlite")).equals(before)).toBe(true);
+    // Opened read-only: the store file is unchanged, and no journal was left behind.
+    expect(readFileSync(db).equals(before)).toBe(true);
+    expect(existsSync(`${db}-journal`)).toBe(false);
   });
 
   it("fails without creating a store where there is none", async () => {
@@ -185,104 +203,110 @@ describe("factory findings on the event store", () => {
     const out = await findings(dir, "--state-dir", "nowhere");
     expect(out.code).toBe(1);
     expect(out.stderr).toMatch(/no event store in .*nowhere/);
+    expect(existsSync(join(dir, "nowhere"))).toBe(false);
   });
 
-  it("reads one consistent state while a writer appends to the store", async () => {
+  it("refuses a store that a running `factory up` holds, with no partial report", async () => {
     const dir = tempDir();
-    const stateDir = join(dir, "state");
-    const lines = readFileSync(exampleLedger, "utf8").trimEnd().split("\n");
-    writeFileSync(join(dir, "first.jsonl"), `${lines.slice(0, -1).join("\n")}\n`);
-    const quiet = { openStore, cwd: dir, out: () => {}, err: () => {} };
-    expect(await ledgerImport({ file: "first.jsonl", stateDir, json: false }, quiet)).toBe(0);
-
-    // The writer appends the last entry (a commit, under the store's exclusive lock) just after
-    // findings has read the database file and before it reads the journal.
+    const stateDir = await exampleStore(dir);
     const db = join(stateDir, "factory.sqlite");
-    let wrote = false;
-    let out = "";
-    let err = "";
-    const code = await findingsCommand(
-      {
-        since: { kind: "duration", ms: 7 * 86_400_000, text: "7d" },
-        until: "2026-11-25",
-        ledger: undefined,
-        stateDir: "state",
-        json: false,
-      },
-      {
-        openStore,
-        cwd: dir,
-        out: (t) => (out += t),
-        err: (t) => (err += t),
-        snapshot: {
-          read: async (path) => {
-            const bytes = await readStoreFile(path);
-            if (path === db && !wrote) {
-              wrote = true;
-              const imported = await ledgerImport(
-                { file: exampleLedger, stateDir, json: false },
-                quiet,
-              );
-              expect(imported).toBe(0);
-            }
-            return bytes;
-          },
-          pause: async () => {},
-        },
-      },
-    );
-    expect(wrote).toBe(true);
-    expect({ code, out, err }).toEqual({ code: 0, out: golden("example.md"), err: "" });
-  });
-
-  it("reads the store while `factory up` holds its lock", async () => {
-    const dir = tempDir();
-    const stateDir = join(dir, "state");
-    const quiet = { openStore, cwd: dir, out: () => {}, err: () => {} };
-    expect(await ledgerImport({ file: exampleLedger, stateDir, json: false }, quiet)).toBe(0);
     // `factory up` keeps the store open, with SQLite's exclusive lock, until it stops.
+    const quiet = { openStore, cwd: dir, out: () => {}, err: () => {} };
     const log = await openLog(quiet, stateDir);
     try {
-      const md = await findings(dir, "--state-dir", "state", "--until", "2026-11-25");
-      expect(md).toEqual({ code: 0, stdout: golden("example.md"), stderr: "" });
+      for (const flags of [["--until", "2026-11-25"], ["--json"]]) {
+        const out = await findings(dir, "--state-dir", "state", ...flags);
+        expect(out).toEqual({ code: 1, stdout: "", stderr: refusedHeld(db) });
+      }
+      // The refusal didn't disturb the holder: it still reads and writes its store.
+      await log.store.transaction((tx) => tx.put("projection", "findings-test", "{}"));
     } finally {
       await log.close();
     }
+    // Once it stops, the same command reads the store.
+    const md = await findings(dir, "--state-dir", "state", "--until", "2026-11-25");
+    expect(md.stdout).toBe(golden("example.md"));
+  });
+
+  it("refuses a store with an unfinished write, or reads its last committed state", async () => {
+    const dir = tempDir();
+    const stateDir = await exampleStore(dir);
+    const db = join(stateDir, "factory.sqlite");
+    // What a `factory up` killed in the middle of a write leaves on disk: the database file and
+    // its hot journal, copied while a large transaction is open.
+    const crashed = join(dir, "crashed");
+    mkdirSync(crashed);
+    const copy = join(crashed, "factory.sqlite");
+    const store = await openStore(db);
+    try {
+      await store.transaction(async (tx) => {
+        for (let i = 0; i < 2000; i++) await tx.put("clock", `filler-${i}`, "x".repeat(4000));
+        copyFileSync(db, copy);
+        copyFileSync(`${db}-journal`, `${copy}-journal`);
+        throw new Error("rolled back");
+      });
+    } catch (error) {
+      expect(String(error)).toMatch(/rolled back/);
+    } finally {
+      await store.close();
+    }
+    const files = [readFileSync(copy), readFileSync(`${copy}-journal`)];
+
+    const out = await findings(dir, "--state-dir", "crashed", "--until", "2026-11-25");
+    // node:sqlite refuses a hot journal on a read-only connection (SQLITE_READONLY_ROLLBACK).
+    // bun:sqlite's build reads the last committed state, without rolling the journal back.
+    if (out.code === 0) expect(out).toEqual({ code: 0, stdout: golden("example.md"), stderr: "" });
+    else
+      expect(out).toEqual({
+        code: 1,
+        stdout: "",
+        stderr: `factory: the event store ${copy} has an unfinished write from a \`factory up\` that stopped; start \`factory up\` once to recover it, or pass --ledger <file> with an exported ledger (\`factory gate run --ledger-out\`)\n`,
+      });
+    // Nothing was written either way.
+    expect(readFileSync(copy).equals(files[0] as Buffer)).toBe(true);
+    expect(readFileSync(`${copy}-journal`).equals(files[1] as Buffer)).toBe(true);
+  });
+
+  it("refuses a store an older `factory up` wrote, which only a writer can upgrade", async () => {
+    const dir = tempDir();
+    const stateDir = join(dir, "state");
+    mkdirSync(stateDir);
+    const db = join(stateDir, "factory.sqlite");
+    // The first schema (version 1, before the queue's `ordinal`), which the store's open migrates.
+    await (await openStore(db)).close();
+    const raw = sqliteOpen(db);
+    for (const statement of [
+      "drop index sf_due",
+      "drop index sf_ordinal",
+      "alter table sf_queue drop column ordinal",
+      "create index sf_due on sf_queue (kind, done, due, key)",
+      "update sf_version set version = 1",
+    ])
+      raw.prepare(statement).run([]);
+    raw.close();
+    const before = readFileSync(db);
+
+    const out = await findings(dir, "--state-dir", "state");
+    expect(out).toEqual({
+      code: 1,
+      stdout: "",
+      stderr: `factory: the event store ${db} was written by an older \`factory up\` and must be upgraded before findings can read it; start \`factory up\` once, or pass --ledger <file> with an exported ledger (\`factory gate run --ledger-out\`)\n`,
+    });
+    expect(readFileSync(db).equals(before)).toBe(true);
   });
 });
 
-describe("snapshotSqlite", () => {
-  const fakeFiles = (versions: string[]) => {
-    let reads = 0;
-    return {
-      read: async (path: string) => {
-        if (!path.endsWith(".sqlite"))
-          return path.endsWith("-journal") ? Buffer.from("j") : undefined;
-        const v = versions[Math.min(reads++, versions.length - 1)];
-        return v === undefined ? undefined : Buffer.from(v);
-      },
-      pause: async () => {},
-    };
-  };
-
-  it("copies the files once two reads in a row agree", async () => {
-    const dir = tempDir();
-    const copy = join(dir, "copy.sqlite");
-    await snapshotSqlite(join(dir, "live.sqlite"), copy, fakeFiles(["a", "b", "c", "c"]));
-    expect(readFileSync(copy, "utf8")).toBe("c");
-    expect(readFileSync(`${copy}-journal`, "utf8")).toBe("j");
-    expect(existsSync(`${copy}-wal`)).toBe(false);
-  });
-
-  it("gives up on files that never stop changing", async () => {
-    const dir = tempDir();
-    const versions = Array.from({ length: 10 }, (_, i) => String(i));
-    await expect(
-      snapshotSqlite(join(dir, "live.sqlite"), join(dir, "copy.sqlite"), {
-        ...fakeFiles(versions),
-        attempts: 5,
-      }),
-    ).rejects.toThrow(/kept changing/);
-    expect(existsSync(join(dir, "copy.sqlite"))).toBe(false);
+describe("refusal", () => {
+  it("sorts both drivers' errors by SQLite result code", () => {
+    // bun:sqlite names the code; node:sqlite gives the (extended) number.
+    expect(refusal({ code: "SQLITE_BUSY" }).reason).toBe("held");
+    expect(refusal({ code: "ERR_SQLITE_ERROR", errcode: 5 }).reason).toBe("held");
+    expect(refusal({ code: "ERR_SQLITE_ERROR", errcode: 517 }).reason).toBe("held");
+    expect(refusal({ code: "SQLITE_READONLY_ROLLBACK" }).reason).toBe("unfinished");
+    expect(refusal({ code: "ERR_SQLITE_ERROR", errcode: 776 }).reason).toBe("unfinished");
+    expect(refusal({ code: "SQLITE_READONLY" }).reason).toBe("outdated");
+    expect(refusal({ code: "ERR_SQLITE_ERROR", errcode: 8 }).reason).toBe("outdated");
+    expect(refusal({ code: "SQLITE_NOTADB" }).reason).toBe("other");
+    expect(refusal(new Error("database is locked")).reason).toBe("other");
   });
 });

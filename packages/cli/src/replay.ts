@@ -2,10 +2,10 @@
  * `factory replay`: fold a factory's event log from scratch and compare every run's projection
  * with the stored one, with the workflow engine's `replayStore` (@agentrail/workflow).
  *
- * Read-only: the store file (the one `factory up` writes, `<state dir>/factory.sqlite`, with its
- * journal) is copied to a temporary directory and the copy is opened, so the original is never
- * written, even by the store's own open (its migration and lock), and `factory up` can keep
- * running. The copy is deleted afterwards.
+ * Read-only: the store (the one `factory up` writes, `<state dir>/factory.sqlite`) is opened
+ * read-only (`openStoreReadOnly`), so it is never written, and every read sees one state of it.
+ * A store a running `factory up` holds is refused, not read: `factory up` keeps SQLite's
+ * exclusive lock until it stops, so no other process can read one consistent state.
  *
  * A run stream with no stored projection at all can be another writer's: a verify-only run
  * (`factory up --verify`, `factory gate run`) records catalog events through the server's
@@ -15,8 +15,7 @@
  * for, with no stored row, lost its projection: a mismatch. Only the others are listed as
  * unprojected, and don't fail the check.
  */
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { EventStore } from "@agentrail/store";
 import {
@@ -27,7 +26,7 @@ import {
   simpleBudgetPolicy,
   workflowEngine,
 } from "@agentrail/workflow";
-import { snapshotSqlite } from "./findings-snapshot.ts";
+import { openStoreReadOnly, refusal, refusalMessage } from "./findings.ts";
 import type { StoreRuntime } from "./ledger.ts";
 import { REPLAY_EXIT, type ReplayArgs } from "./simulate-args.ts";
 import { defaultStateDir } from "./up.ts";
@@ -37,7 +36,7 @@ export type Difference = { pointer: string; stored: unknown; replayed: unknown }
 
 export interface ReplayResult {
   ok: boolean;
-  /** The store that was read (its copy was opened). */
+  /** The store that was read. */
   store: string;
   events: number;
   /** Run streams in the log. */
@@ -78,22 +77,6 @@ export function firstDifference(
     return undefined;
   }
   return Object.is(stored, replayed) ? undefined : { pointer: at, stored, replayed };
-}
-
-/**
- * Copies one consistent state of the store (its file and journal, read until two reads agree;
- * `snapshotSqlite`) into a fresh temporary directory. `factory up` may be writing it.
- */
-async function copyStore(path: string): Promise<{ copy: string; dispose: () => void }> {
-  const dir = mkdtempSync(join(tmpdir(), "factory-replay-"));
-  const copy = join(dir, "factory.sqlite");
-  try {
-    await snapshotSqlite(path, copy);
-  } catch (error) {
-    rmSync(dir, { recursive: true, force: true });
-    throw error;
-  }
-  return { copy, dispose: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 /** Replays an open store. Exported for tests that hand it a store directly. */
@@ -175,7 +158,7 @@ const show = (v: unknown) => (v === undefined ? "(absent)" : JSON.stringify(v));
 
 function formatReplay(r: ReplayResult): string {
   const lines: string[] = [];
-  lines.push(`factory replay: ${r.store} (read from a copy)`);
+  lines.push(`factory replay: ${r.store} (read-only)`);
   lines.push(
     `${r.events} event${r.events === 1 ? "" : "s"}, ${r.runs} run${r.runs === 1 ? "" : "s"}: ${r.matching} match, ${r.differing.length} differ${r.unprojected.length ? `, ${r.unprojected.length} without a stored projection` : ""}`,
   );
@@ -211,33 +194,25 @@ export async function replayCommand(args: ReplayArgs, rt: StoreRuntime): Promise
     );
     return REPLAY_EXIT.unreadable;
   }
-  let copied: Awaited<ReturnType<typeof copyStore>>;
-  try {
-    copied = await copyStore(path);
-  } catch (error) {
-    rt.err(`factory: cannot read ${path}: ${String(error)}\n`);
+  const opened = await openStoreReadOnly(rt.openStore, path);
+  if (!opened.ok) {
+    rt.err(refusalMessage("replay", path, opened, ", then run replay again"));
     return REPLAY_EXIT.unreadable;
   }
+  let result: ReplayResult;
   try {
-    let store: EventStore;
-    try {
-      store = await rt.openStore(copied.copy);
-    } catch (error) {
-      rt.err(`factory: cannot open the event store ${path}: ${String(error)}\n`);
-      return REPLAY_EXIT.unreadable;
-    }
-    let result: ReplayResult;
-    try {
-      result = await replayOpenStore(store, path);
-    } catch (error) {
-      rt.err(`factory: cannot replay the event store ${path}: ${String(error)}\n`);
-      return REPLAY_EXIT.unreadable;
-    } finally {
-      await store.close();
-    }
-    rt.out(args.json ? `${JSON.stringify(result, null, 2)}\n` : formatReplay(result));
-    return result.ok ? REPLAY_EXIT.ok : REPLAY_EXIT.mismatch;
+    result = await replayOpenStore(opened.store, path);
+  } catch (error) {
+    const refused = refusal(error);
+    rt.err(
+      refused.reason === "other"
+        ? `factory: cannot replay the event store ${path}: ${String(error)}\n`
+        : refusalMessage("replay", path, refused, ", then run replay again"),
+    );
+    return REPLAY_EXIT.unreadable;
   } finally {
-    copied.dispose();
+    await opened.store.close();
   }
+  rt.out(args.json ? `${JSON.stringify(result, null, 2)}\n` : formatReplay(result));
+  return result.ok ? REPLAY_EXIT.ok : REPLAY_EXIT.mismatch;
 }

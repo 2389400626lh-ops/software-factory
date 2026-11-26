@@ -97,10 +97,11 @@ findings options:
                      doesn't change with the clock.
   --ledger <file>    Read a ledger JSONL file (\`factory gate run --ledger-out\`) instead of the
                      event store. Bad lines are reported and skipped.
-  --state-dir <dir>  The event store (default: the \`factory up\` state directory). It is read
-                     from a copy, so \`factory up\` can keep running.
+  --state-dir <dir>  The event store (default: the \`factory up\` state directory), opened
+                     read-only. A store a running \`factory up\` holds is refused: stop it, or
+                     pass --ledger.
   --json             Print the report as JSON.
 
 findings exit codes: 0 the report was printed (with or without findings), 1 the ledger could not
-be read, 2 usage.
+be read (or a running \`factory up\` holds the store), 2 usage.
 `;
