@@ -8,7 +8,7 @@ import {
   type NodeId,
 } from "@agentrail/contracts";
 import { type EventStore, journal, type StoreTransaction } from "@agentrail/store";
-import { attemptsOf, endAttempt, startAttempt } from "./attempts.ts";
+import { attemptsSeen, endAttempt, startAttempt } from "./attempts.ts";
 import { claimStore, follow, type Self, standing, storedRole } from "./authority.ts";
 import { tick, validClock } from "./clock.ts";
 import {
@@ -25,9 +25,9 @@ import {
   validCommit,
 } from "./commit.ts";
 import type {
+  Attempted,
   Command,
   Delivery,
-  DeliveryAttempt,
   Domain,
   Effect,
   Fact,
@@ -572,7 +572,7 @@ export function engine<C extends Json, S extends Views>(
     /** Whether the store's Phase 1 history is in the log: none to import, part of it, or all. */
     baseline: () => run((tx) => baseline(tx), null),
     /** Every delivery attempt recorded for a logical effect, oldest first. */
-    attempts: (effect: string) => run((tx) => attemptsOf(tx, effect), null),
+    attempts: (effect: string) => run((tx) => attemptsSeen(tx, effect, instance), null),
     history: () => store.transaction((tx) => tx.history()),
     projections: (stream: string) => transaction((tx) => state(tx, stream)),
     replay: () => transaction(projections.replay),
@@ -617,25 +617,28 @@ export function engine<C extends Json, S extends Views>(
       deliver: (effect: Effect, delivery: Delivery) => Promise<Json>,
       visibilityMs = 30000,
       options: {
-        defer?: (
-          effect: Effect,
-          attempts: readonly DeliveryAttempt[],
-          now: number,
-        ) => number | undefined;
+        defer?: (effect: Effect, attempts: readonly Attempted[], now: number) => number | undefined;
       } = {},
     ) {
-      const claim = await run(async (tx, { now }) => {
+      type Claim =
+        | { refused: "not-authority" | "clock-ahead" }
+        | { deferred: { key: string; until: number } }
+        | { job: Effect; delivery: Delivery }
+        | undefined;
+      const claim = await run<Claim>(async (tx, { now }) => {
         const refused = await gate(tx, now);
         if (refused) return { refused };
         const row = await tx.next("effect", now);
         if (!row) return;
         const job = JSON.parse(row.body) as Effect;
         const effect = job.effect ?? job.key;
-        const until = options.defer?.(structuredClone(job), await attemptsOf(tx, effect), now);
+        const until = options.defer
+          ? options.defer(structuredClone(job), await attemptsSeen(tx, effect, instance), now)
+          : undefined;
         if (until !== undefined && until > now) {
           if (!Number.isSafeInteger(until)) throw new RangeError("invalid deferral");
           await tx.deferEffect(row.key, until);
-          return { key: row.key, until };
+          return { deferred: { key: row.key, until } };
         }
         const delivery = await startAttempt(tx, effect, row.key, now, instance);
         await tx.deferEffect(row.key, deadline(now, visibilityMs));
@@ -643,7 +646,7 @@ export function engine<C extends Json, S extends Views>(
       }, null);
       if (!claim) return { status: "idle" } as const;
       if ("refused" in claim) return { status: "idle", refused: claim.refused } as const;
-      if ("until" in claim) return { status: "deferred", ...claim } as const;
+      if ("deferred" in claim) return { status: "deferred", ...claim.deferred } as const;
       const { job, delivery } = claim;
       let result: Json;
       try {

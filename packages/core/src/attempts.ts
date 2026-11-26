@@ -9,11 +9,22 @@
  * commit. Phase 3: a standby that could take over would need them replicated.
  */
 import type { StoreTransaction } from "@agentrail/store";
-import type { Delivery, DeliveryAttempt } from "./domain.ts";
+import type { Attempted, Delivery, DeliveryAttempt } from "./domain.ts";
 
 export async function attemptsOf(tx: StoreTransaction, effect: string): Promise<DeliveryAttempt[]> {
   const raw = await tx.get("attempt", effect);
   return raw === undefined ? [] : JSON.parse(raw);
+}
+
+/** An attempt with no recorded end, made by another engine instance: a process that stopped. */
+const seen = (attempt: DeliveryAttempt, by: string): Attempted => ({
+  ...attempt,
+  interrupted: attempt.endedAt === undefined && attempt.by !== by,
+});
+
+/** A logical effect's attempts, oldest first, as the engine instance `by` sees them. */
+export async function attemptsSeen(tx: StoreTransaction, effect: string, by: string) {
+  return (await attemptsOf(tx, effect)).map((attempt) => seen(attempt, by));
 }
 
 /** Records the next attempt and returns what the receiver is told about it. */
@@ -29,17 +40,8 @@ export async function startAttempt(
   const attempt = attempts.length + 1;
   attempts.push({ attempt, key, startedAt: now, by });
   await tx.put("attempt", effect, JSON.stringify(attempts));
-  return {
-    effect,
-    attempt,
-    startedAt: now,
-    ...(previous ? { previous: { ...previous, interrupted: interrupted(previous, by) } } : {}),
-  };
+  return { effect, attempt, startedAt: now, ...(previous ? { previous: seen(previous, by) } : {}) };
 }
-
-/** An attempt with no recorded end, made by another engine instance: a process that stopped. */
-export const interrupted = (attempt: DeliveryAttempt, by: string) =>
-  attempt.endedAt === undefined && attempt.by !== by;
 
 export async function endAttempt(
   tx: StoreTransaction,

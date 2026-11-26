@@ -100,15 +100,19 @@ export interface DeliveryAttempt {
   outcome?: "recorded" | "invalid-result" | "threw" | "superseded";
 }
 
+/**
+ * An attempt as another delivery sees it. `interrupted`: it has no recorded end and another
+ * engine instance made it. After a restart that is a process that has stopped, but its call may
+ * still be committing at the receiver (ADR-0018).
+ */
+export type Attempted = DeliveryAttempt & { interrupted: boolean };
+
 /** What `dispatch` tells the receiver about the delivery it is asked to make. */
 export interface Delivery {
   /** The logical effect: the intent's `effect`, or the row's key. */
   effect: string;
   attempt: number;
   startedAt: number;
-  /**
-   * The attempt before this one. `interrupted`: it has no recorded end and another engine
-   * instance made it, so its call may still be committing at the receiver (ADR-0018).
-   */
-  previous?: DeliveryAttempt & { interrupted: boolean };
+  /** The attempt before this one. */
+  previous?: Attempted;
 }
