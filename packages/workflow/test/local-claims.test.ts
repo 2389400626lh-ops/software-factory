@@ -77,3 +77,19 @@ it("hands back, unrun, an attempt whose claim was still preparing at shutdown", 
   expect(released.at(-1)?.payload).toMatchObject({ reason: "handed_over" });
   expect((await t.view(runId)).current).toMatchObject({ kind: "agent", phase: "ready" });
 });
+
+it("never starts an attempt whose run was canceled while its request was prepared (P2-R1f high 2)", async () => {
+  const lookup = slowLookup();
+  const t = await setup({ scheduler: { resolveRepo: lookup.resolveRepo } });
+  const runId = await t.submit();
+  expect(await within(t.scheduler.tick())).toBe("done");
+  expect(lookup.looked).toBe(1);
+  // The run is canceled while the in-process worker's claim prepares its request.
+  const requester = (await t.view(runId)).workItem.requester;
+  expect((await t.act(runId, { kind: "cancel" }, requester)).ok).toBe(true);
+  lookup.release();
+  await t.drain();
+  // The final commit checks the run, so the agent never starts for the canceled run.
+  expect(t.executor.requests).toHaveLength(0);
+  expect((await t.view(runId)).status).toBe("canceled");
+});

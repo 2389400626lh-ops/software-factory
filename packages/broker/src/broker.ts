@@ -10,7 +10,7 @@ import {
 import { type KeyResolver, publicJwks, type SigningKey } from "./keys.ts";
 import { leaseScope } from "./lease.ts";
 import { jsonResponse, oauthError, oauthErrorResponse, TOKEN_EXCHANGE_GRANT } from "./oauth.ts";
-import { createRunRegistry, type RunRegistry } from "./runs.ts";
+import { createRunRegistry, type LeaseRenewal, type RunRegistry } from "./runs.ts";
 import type { Secret } from "./secret.ts";
 import {
   createUpstreamTokenSource,
@@ -103,7 +103,12 @@ export interface Broker {
   revokeLease(runId: string, leaseId: string): Promise<RevocationResult>;
   /** Resolve the token's lease from its registered jti and revoke all access on that lease. */
   revokeLeaseByTokenId(jti: string): Promise<EndRunResult>;
-  renewLease(runId: string, leaseId: string, expiresAt: number): boolean;
+  /**
+   * Moves the lease's deadline later, within its cap, and says what it did: `renewed` with the
+   * deadline now in force (epoch seconds), `no_token` when no token was registered under the
+   * lease yet, or `ended` (P2-F27).
+   */
+  renewLease(runId: string, leaseId: string, expiresAt: number): LeaseRenewal;
   /** The broker's public keys, for upstream authorization servers. */
   jwks(): JSONWebKeySet;
 }
@@ -360,8 +365,9 @@ function buildBroker(config: BrokerConfig, adminKeys?: KeyResolver): Broker {
     }
     if (command.value.cmd === "lease.renew") {
       const { id, leaseId, expiresAt } = command.value.run;
-      const renewed = broker.renewLease(id, leaseId, expiresAt);
-      return jsonResponse(renewed ? 200 : 409, { renewed });
+      const renewal = broker.renewLease(id, leaseId, expiresAt);
+      const renewed = renewal.status === "renewed";
+      return jsonResponse(renewed ? 200 : 409, { renewed, ...renewal });
     }
     if (command.value.cmd === "lease.revoke") {
       return jsonResponse(200, {

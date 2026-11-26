@@ -147,7 +147,7 @@ describe("grant cleanup (H7)", () => {
     await tick(c, 1);
     expect(c.git.session(session)?.closed).toBe(true);
     expect(c.plane.allows("stable-alice-mbp", session)).toBe(false);
-    expect(c.models.valid("m_1")).toBe(false);
+    expect(c.models.valid(c.models.nth(1))).toBe(false);
     expect(c.broker.revoked).toContainEqual([runId, a.lease.leaseId]);
     expect((await c.t.scheduler.workers.lease(a.lease.leaseId))?.closed?.why).toBe("canceled");
   });

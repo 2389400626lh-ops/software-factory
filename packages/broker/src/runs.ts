@@ -2,6 +2,19 @@ import { type BrokerLease, leaseCap, validLeaseId } from "./lease.ts";
 
 export type RunStatus = "active" | "unknown" | "ended" | "jti_mismatch";
 
+/**
+ * What a lease renewal did (P2-F27). `renewed`: the broker's deadline for the lease is now
+ * `expiresAt` (epoch seconds), the later of the one it had and the one asked for, within the
+ * lease's cap: the deadline its tokens are checked against, which may be earlier than the one
+ * asked for. `no_token`: no token was registered under the lease yet, so the broker holds no
+ * deadline for it (the first token brings the lease's own). `ended`: the run ended, the lease was
+ * revoked, or its deadline passed; nothing revives it.
+ */
+export type LeaseRenewal =
+  | { readonly status: "renewed"; readonly expiresAt: number }
+  | { readonly status: "no_token" }
+  | { readonly status: "ended" };
+
 export interface RunRegistration {
   readonly runId: string;
   readonly jti: string;
@@ -16,7 +29,7 @@ export interface RunRegistry {
   revokeLease(runId: string, leaseId: BrokerLease["id"]): void;
   leaseIds(runId: string): string[];
   leaseDeadline(runId: string, id: string): number;
-  renewLease(runId: string, id: string, expiresAt: number, now: number): boolean;
+  renewLease(runId: string, id: string, expiresAt: number, now: number): LeaseRenewal;
   leasesForToken(jti: string): { runId: string; leaseId: string }[];
 }
 
@@ -95,20 +108,15 @@ export function createRunRegistry(store: RunStore = new Map<string, RunRecord>()
       return store.get(runId)?.leases.find((lease) => lease.id === id)?.expiresAt ?? 0;
     },
     renewLease(runId, id, expiresAt, now) {
+      if (!Number.isSafeInteger(expiresAt)) throw new TypeError("invalid lease deadline");
       const entry = read(runId);
+      if (entry.ended) return { status: "ended" };
       const lease = entry.leases.find((item) => item.id === id);
-      if (
-        entry.ended ||
-        !lease ||
-        lease.revoked ||
-        now >= lease.expiresAt ||
-        !Number.isSafeInteger(expiresAt) ||
-        expiresAt <= now
-      )
-        return false;
+      if (!lease) return { status: "no_token" };
+      if (lease.revoked || now >= lease.expiresAt || expiresAt <= now) return { status: "ended" };
       lease.expiresAt = Math.min(lease.cap, Math.max(lease.expiresAt, expiresAt));
       store.set(runId, entry);
-      return true;
+      return { status: "renewed", expiresAt: lease.expiresAt };
     },
     leaseIds(runId) {
       return store.get(runId)?.leases.map(({ id }) => id) ?? [];

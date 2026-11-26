@@ -28,29 +28,45 @@
  * - **Request preparation** has its own monotonic deadline (120 s by default). If it runs out,
  *   the claim is refused and the attempt fails retryably (`request_timeout`).
  * - **The handover** (R1e) has half the TTL, at most 10 s, from the end of preparation. The lease
- *   is renewed every heartbeat throughout preparation, the grant re-check and access setup.
- *   The handover ends with one commit: the lease renewed, each grant moved to
- *   it and every move confirmed (the git session, the model token, the data-plane grant, the
- *   broker's deadline), then one store transaction under writer authority that checks the fence;
- *   the assignment goes out only if, by the clock read once that answered, the deadline hasn't
- *   passed and the lease and each grant have a quarter of the TTL left, and it names the expiries
+ *   is renewed every heartbeat throughout preparation, the grant re-check and access setup. Each
+ *   access operation (the git session's open, the model token's mint, the data-plane grant's
+ *   install, each grant's move) runs just after writer authority and the fence are checked, in
+ *   the transaction that records it (P2-F27): the model token's id and the data-plane grant's are
+ *   ours, scoped to the lease, so the node that may write the store can revoke one whose answer
+ *   this node never saw. The handover ends with one commit: the lease renewed, each grant moved
+ *   to it and every move confirmed (the git session, the model token, the data-plane grant, and
+ *   the broker's deadline, which says what it did: `renewed`, `no_token` or `ended`), then one
+ *   store transaction under writer authority that reads the lease without moving it, checks the
+ *   fence, and checks the run's current attempt and lease id are still the lease's (a cancel
+ *   during setup is never handed out); the assignment goes out only if, by the clock read once
+ *   that answered, the deadline hasn't passed and the lease and each grant, the broker's deadline
+ *   among them, have a quarter of the TTL left, in milliseconds, and it names the expiries
  *   confirmed. Anything else hands nothing out, and who cleans up depends on why: lost authority
- *   (`not-authority` from a renewal, the commit or the log) answers `not_coordinator` and touches
- *   nothing, since the node that may write the store owns the cleanup; a fence gone (`stale_fence`)
- *   closes what was opened, and the sweep records the stall; a passed deadline, too little time
- *   left, a grant gone or access that failed hands the attempt back (`lease.released` first, then
- *   the access revoked and core's lease released). Renewals stop at the deadline, and a grant that
- *   arrives after it is recorded and revoked on arrival.
+ *   (`not-authority` from a renewal, a check, the commit or the log) answers `not_coordinator`
+ *   and touches nothing, since the node that may write the store owns the cleanup; a fence gone
+ *   (`stale_fence`) closes what was opened, and the sweep records the stall; a passed deadline,
+ *   too little time left, a grant gone, access that failed or an attempt no longer the run's
+ *   hands the attempt back (`lease.released` first, then the lease closed). A release the log
+ *   refuses stops there and is passed on: the lease runs out, and the sweep records the stall.
+ *   Renewals stop at the deadline, and a grant that arrives after it is recorded and revoked on
+ *   arrival, by the node that may write the store at that moment.
+ * - **A close never holds capacity** (P2-F27): the lease's record is marked closed, owing every
+ *   grant it holds, before any adapter is asked, so the pool's count drops at once; a handover's
+ *   reserved slot is freed and core's lease released before the adapters too (after a live
+ *   lease's head). Each grant's revocation settles its own debt as its adapter answers, callers
+ *   wait at most one heartbeat, and the sweep retries what is owed, never one still in flight.
  * - **Retried claims** (problem 6) are answered from memory, by authenticated worker and claim id,
  *   until the lease's first renewal: only while the lease is live and held by that worker, and
  *   only through a handover's checks, under a deadline of their own (R1e): the grant and pool as
  *   they stand now (a grant that no longer allows the attempt hands it back), and the commit,
- *   which keeps the time the lease has (`remainingMs`). The answer is installed before anything
- *   is awaited, so a retry racing its original gets the same assignment (H5). After a restart the
- *   reply is gone; a retried claim whose lease was never renewed records its release, revokes its
- *   access and releases it (`stale_fence`, `released`).
+ *   which reads the lease and never moves it (core's leases never shorten either), and refuses a
+ *   replay whose assignment a renewal took up meanwhile (P2-F27). The answer is installed before
+ *   anything is awaited, so a retry racing its original gets the same assignment (H5). After a
+ *   restart the reply is gone; a retried claim whose lease was never renewed records its release,
+ *   closes it (`stale_fence`, `released`).
  * - **Renewals** move the access with the lease, later only and within the cap. A renewal of an
- *   attempt that is no longer the run's (a cancel) closes the lease (`stale_fence`, `canceled`).
+ *   attempt that is no longer the run's (a cancel) closes the lease (`stale_fence`, `canceled`);
+ *   a closed lease is renewed no more.
  * - **Reports** (problem 7) are answered from their receipt first: the same bytes get the first
  *   answer (`duplicate`) even after the lease ended, other bytes are `invalid_report`. A new
  *   report needs a live fence. The dispatcher freezes the lease's git session, snapshots its push
@@ -77,6 +93,7 @@
  */
 import type { NodeId, Sha256, StageInstance } from "@agentrail/contracts";
 import { type Fence, type Json, requestDigest } from "@agentrail/core";
+import type { StoreTransaction } from "@agentrail/store";
 import { canonical, gitChangeHash, hashBytes } from "./canonical.ts";
 import type {
   AgentStageOutcome,
@@ -104,11 +121,13 @@ import type {
 } from "./contract.ts";
 import {
   type AccessRecord,
+  accessIn,
   type GrantKind,
   type LeaseUpload,
   leaseRecords,
   leaseState,
   sameFence,
+  updateIn,
 } from "./dispatch-records.ts";
 import {
   type AgentCurrent,
@@ -204,15 +223,22 @@ export type LeaseAccess = {
     /** Where the attempt's sandbox connects from. */
     reach(request: AgentStageRequest, worker: WorkerGrant): "loopback" | "docker";
   };
-  /** Model-proxy tokens per lease (P2-20). */
+  /**
+   * Model-proxy tokens per lease (P2-20). `id` is the dispatcher's, scoped to the lease
+   * (`mt:<leaseId>`), and recorded under writer authority before the mint (P2-F27): the proxy
+   * keys the token by it, so the node that may write the store can revoke a token whose mint's
+   * answer it never saw. A proxy should keep a revoked id, so a mint that arrives after its
+   * revocation mints nothing.
+   */
   model?: {
     mint(lease: {
+      id: string;
       runId: string;
       leaseId: LeaseId;
       stage: StageInstance;
       expiresAt: number;
       cap: number;
-    }): Promise<Result<{ id: string; token: string; expiresAt: number }>>;
+    }): Promise<Result<{ token: string; expiresAt: number }>>;
     renew?(id: string, expiresAt: number): Promise<Result<void>>;
     revoke(id: string): Promise<void>;
   };
@@ -231,16 +257,31 @@ export type LeaseAccess = {
     revokeGrant(id: string): Promise<Result<void>>;
   };
   /**
-   * The broker's lease deadline per run token (P2-07), in epoch seconds. `renewLease` answers
-   * whether the broker's deadline for the lease now reaches `expiresAt`, or it holds none for the
-   * lease yet (it takes the lease's own from its first token): a claim's handover needs `true`
-   * before the assignment is handed out (R1e), as it needs every other grant moved.
+   * The broker's lease deadline per run token (P2-07), in epoch seconds. `renewLease` says what it
+   * did (`BrokerRenewal`, P2-F27): a claim's handover needs `renewed` or `no_token` before the
+   * assignment is handed out, as it needs every other grant moved, and a `renewed` deadline counts
+   * in the time the assignment has left.
    */
   broker?: {
-    renewLease(runId: string, leaseId: string, expiresAt: number): boolean | Promise<boolean>;
+    renewLease(
+      runId: string,
+      leaseId: string,
+      expiresAt: number,
+    ): BrokerRenewal | Promise<BrokerRenewal>;
     revokeLease(runId: string, leaseId: string): Promise<unknown>;
   };
 };
+
+/**
+ * The broker's answer to a lease renewal (`LeaseRenewal` in `@agentrail/broker`). `renewed`: its
+ * deadline for the lease is now `expiresAt` (epoch seconds), which its tokens are checked against.
+ * `no_token`: no token was registered under the lease yet, so it holds no deadline for it (the
+ * first token brings the lease's own). `ended`: the lease is over at the broker.
+ */
+export type BrokerRenewal =
+  | { status: "renewed"; expiresAt: number }
+  | { status: "no_token" }
+  | { status: "ended" };
 
 export type DispatcherOptions = {
   engine: WorkflowEngine;
@@ -294,7 +335,10 @@ type Confirmed = {
   git?: GitSession;
   model?: { id: string; token: string; expiresAt: number };
   dataPlane?: { grantId: string; expiresAt: number };
-  /** The latest the broker's deadline for the lease may be. */
+  /**
+   * The broker's deadline for the lease as it answered a renewal (`renewed`), in ms; absent while
+   * it holds none (`no_token`) (P2-F27).
+   */
   broker?: { expiresAt: number };
 };
 const refuse = (
@@ -353,8 +397,17 @@ export function createDispatcher(options: DispatcherOptions) {
   const replies = new Map<string, Promise<Result<AttemptAssignment | null, WorkerRefusal>>>();
   /** What each answered assignment's grants were confirmed at, for a replay (R1e). */
   const handedOut = new Map<string, Confirmed>();
-  /** Runs with a grant in progress, so two claims never grant one attempt. */
-  const granting = new Map<string, string>();
+  /**
+   * Runs with a grant in progress, so two claims never grant one attempt: each a pool's slot
+   * reserved, released by the reservation that holds it only (principle 3: before a handover
+   * that hands nothing out waits on any adapter).
+   */
+  const granting = new Map<string, { pool: string }>();
+  /**
+   * Revocations in flight in this process, by lease and grant: the sweep doesn't ask an adapter
+   * again while one is still answering (P2-F27), and retries what it leaves owed once it has.
+   */
+  const revoking = new Map<string, number>();
   /** Reports in progress, by lease id: one at a time per lease. */
   const reporting = new Map<string, Promise<unknown>>();
   const waiters = new Set<() => void>();
@@ -435,9 +488,15 @@ export function createDispatcher(options: DispatcherOptions) {
    * or this node may not renew it (`authority`, which overrides any other reason): renewals stop,
    * `signal` aborts, and a `step` in progress answers at once. What such a step yields when it
    * does arrive goes to its `late`, once the handover is `done` (its own cleanup finished), so a
-   * grant opened after the deadline is revoked on arrival.
+   * grant opened after the deadline is revoked on arrival. `free` releases the pool's slot the
+   * claim reserved, if it reserved one.
    */
-  function handover(fence: Fence, expiresAt: number, initialMs = handoverMs) {
+  function handover(
+    fence: Fence,
+    expiresAt: number,
+    initialMs = handoverMs,
+    free: () => void = () => {},
+  ) {
     let until = mono() + initialMs;
     const controller = new AbortController();
     const state: { why?: Ended; renewing: boolean } = { renewing: true };
@@ -508,6 +567,8 @@ export function createDispatcher(options: DispatcherOptions) {
       over,
       end,
       renew,
+      /** Releases the pool's slot this claim reserved (principle 3): its record counts it no more. */
+      free,
       /** Starts the handover while keeping the same renewal loop and fence. */
       startHandover() {
         if (over()) return false;
@@ -605,20 +666,51 @@ export function createDispatcher(options: DispatcherOptions) {
   // ── Access ─────────────────────────────────────────────────────────────────────────────────
 
   /**
-   * Opens the lease's access under its handover (R1e). Each grant's id is kept in the lease's
-   * record as it is opened, the data-plane grant's before it is installed (its id is ours, so an
-   * install whose answer was lost is revoked too); on a failure the caller closes the lease, which
-   * revokes what the record names. Each grant lapses at the lease's expiry as it stands when that
-   * grant is opened (the session one TTL later). Undefined: the handover ended first, and a grant
-   * that arrives after that is recorded and revoked when it does, unless this node lost its
-   * authority (the node that may write the store now cleans up). `claimed`: the lease's expiry
-   * at its claim, the latest any broker deadline for it may be.
+   * Before an access operation of a handover (principle 5, P2-F27): writer authority and the
+   * fence, checked in the transaction that records what the operation will open (`patch`: the
+   * grant's id, ours and lease-scoped), so the node that may write the store can reconcile a
+   * grant whose answer this node never saw. False: the handover ended (a lost authority ends it
+   * so, and touches nothing).
+   */
+  async function before(
+    h: Handover,
+    record: AccessRecord,
+    patch?: (r: AccessRecord) => AccessRecord,
+  ): Promise<boolean> {
+    const checked = await h.step(() =>
+      core.leases.confirm(
+        record.fence,
+        patch
+          ? async (tx) => {
+              await updateIn(tx, record.leaseId, patch);
+              return undefined;
+            }
+          : undefined,
+      ),
+    );
+    if (!checked) return false;
+    if (!checked.value.ok) {
+      h.end(checked.value.error === "not-authority" ? "authority" : "stale");
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Opens the lease's access under its handover (R1e), each grant only under writer authority and
+   * the fence, checked just before it is asked for (`before`). The model token's id and the
+   * data-plane grant's are ours, scoped to the lease, and recorded in that check, so one whose
+   * answer was lost is revoked too; the git session's id is the proxy's, recorded under writer
+   * authority when it answers. On a failure the caller closes the lease, which revokes what the
+   * record names. Each grant lapses at the lease's expiry as it stands when that grant is opened
+   * (the session one TTL later). Undefined: the handover ended first, and a grant that arrives
+   * after that is recorded and revoked when it does, by the node that may write the store then
+   * (`revokeLate`).
    */
   async function openAccess(
     record: AccessRecord,
     grant: WorkerGrant,
     h: Handover,
-    claimed: number,
   ): Promise<Result<Confirmed> | undefined> {
     const { request, leaseId, cap } = record;
     const opened: Confirmed = {};
@@ -626,12 +718,10 @@ export function createDispatcher(options: DispatcherOptions) {
       ok: false as const,
       error: { code: error.code, message: `${step}: ${error.message}` },
     });
-    const late = async (kind: GrantKind, patch?: (r: AccessRecord) => AccessRecord) => {
-      if (h.why !== "authority") await revokeLate(leaseId, kind, patch);
-    };
     try {
       if (access.git) {
         const g = access.git;
+        if (!(await before(h, record))) return undefined;
         const step = await h.step(
           () =>
             g.proxy.open({
@@ -647,41 +737,51 @@ export function createDispatcher(options: DispatcherOptions) {
             }),
           (r) =>
             r.ok
-              ? late("git", (x) => ({ ...x, git: { sessionId: r.value.id, frozen: false } }))
+              ? revokeLate(leaseId, "git", (x) => ({
+                  ...x,
+                  git: { sessionId: r.value.id, frozen: false },
+                }))
               : undefined,
         );
         if (!step) return undefined;
         if (!step.value.ok) return failed("open the git session", step.value.error);
         const session = step.value.value;
         opened.git = session;
-        await records.update(leaseId, (r) => ({
-          ...r,
-          git: { sessionId: session.id, frozen: false },
-        }));
+        const noted = await core.leases.under((tx) =>
+          updateIn(tx, leaseId, (r) => ({ ...r, git: { sessionId: session.id, frozen: false } })),
+        );
+        if (!noted.ok) {
+          h.end("authority");
+          return undefined;
+        }
       }
       if (access.model) {
         const m = access.model;
+        const id = `mt:${leaseId}`;
+        if (!(await before(h, record, (r) => ({ ...r, model: { id } })))) return undefined;
         const step = await h.step(
           () =>
             m.mint({
+              id,
               runId: request.runId,
               leaseId,
               stage: request.stage,
               expiresAt: Math.min(h.expires, cap),
               cap,
             }),
-          (r) => (r.ok ? late("model", (x) => ({ ...x, model: { id: r.value.id } })) : undefined),
+          // Whatever it answered: a mint that answered failed may have minted.
+          () => revokeLate(leaseId, "model"),
         );
         if (!step) return undefined;
         if (!step.value.ok) return failed("mint the model token", step.value.error);
-        const minted = step.value.value;
-        opened.model = minted;
-        await records.update(leaseId, (r) => ({ ...r, model: { id: minted.id } }));
+        const { token, expiresAt } = step.value.value;
+        opened.model = { id, token, expiresAt };
       }
       if (grant.relay && access.dataPlane) {
         const plane = access.dataPlane;
         const id = `dp:${leaseId}`;
-        await records.update(leaseId, (r) => ({ ...r, dataPlane: { grantId: id } }));
+        if (!(await before(h, record, (r) => ({ ...r, dataPlane: { grantId: id } }))))
+          return undefined;
         const expiresAt = Math.min(h.expires, cap);
         const git = opened.git;
         const model = opened.model;
@@ -697,13 +797,12 @@ export function createDispatcher(options: DispatcherOptions) {
               ...(model ? { modelToken: model.token } : {}),
             }),
           // Whatever it answered: an install that answered failed may have landed.
-          () => late("dataPlane"),
+          () => revokeLate(leaseId, "dataPlane"),
         );
         if (!step) return undefined;
         if (!step.value.ok) return failed("install the data-plane grant", step.value.error);
         opened.dataPlane = { grantId: id, expiresAt };
       }
-      if (access.broker) opened.broker = { expiresAt: Math.min(claimed, cap) };
     } catch (error) {
       return failed("open the lease's access", {
         code: "access_failed",
@@ -715,9 +814,13 @@ export function createDispatcher(options: DispatcherOptions) {
 
   /**
    * Moves each grant of a lease in handover that lags the lease as it stands (`h.expires`) to it
-   * (the session one TTL later), within the cap (R1e). Every move must be confirmed, or nothing
-   * is handed out; what each grant was moved to is what the assignment names. A grant whose
-   * adapter can't move it keeps the expiry it was opened with. Undefined: the handover ended.
+   * (the session one TTL later), within the cap (R1e), and the broker's deadline with them: every
+   * move must be confirmed, or nothing is handed out, and what each grant was moved to is what
+   * the assignment names. The broker says what it did (P2-F27): `renewed` with the deadline in
+   * force, which counts in the time left; `no_token` when it holds none for the lease yet, which
+   * the handover may pass; `ended` fails it. A grant whose adapter can't move it keeps the expiry
+   * it was opened with. The caller checked writer authority just before (principle 5).
+   * Undefined: the handover ended.
    */
   async function follow(
     h: Handover,
@@ -755,12 +858,21 @@ export function createDispatcher(options: DispatcherOptions) {
         next.dataPlane = { ...dp, expiresAt: until };
         return undefined;
       });
-    if (c.broker && c.broker.expiresAt < until && broker)
+    if (broker)
       moves.push(async () => {
+        // The broker counts in epoch seconds: the deadline asked for is never past the lease's.
         const r = await broker.renewLease(record.runId, record.leaseId, Math.floor(until / 1000));
-        if (r !== true) return "the broker's lease deadline wasn't moved";
-        next.broker = { expiresAt: until };
-        return undefined;
+        if (r?.status === "no_token") {
+          delete next.broker;
+          return undefined;
+        }
+        if (r?.status === "renewed" && Number.isSafeInteger(r.expiresAt)) {
+          next.broker = { expiresAt: r.expiresAt * 1000 };
+          return undefined;
+        }
+        return r?.status === "ended"
+          ? "the broker's lease has ended"
+          : "the broker's lease deadline wasn't moved";
       });
     const results = await Promise.all(
       moves.map((move) =>
@@ -783,7 +895,10 @@ export function createDispatcher(options: DispatcherOptions) {
     return ok(next);
   }
 
-  /** Moves every grant of a renewed lease later, within the cap. Failures are reported only. */
+  /**
+   * Moves every grant of a renewed lease later, within the cap, right after the renewal that
+   * checked writer authority. Failures are reported only.
+   */
   async function extendAccess(record: AccessRecord, expiresAt: number) {
     const until = Math.min(expiresAt, record.cap);
     const steps: Promise<unknown>[] = [];
@@ -794,11 +909,16 @@ export function createDispatcher(options: DispatcherOptions) {
     if (record.dataPlane && access.dataPlane)
       steps.push(access.dataPlane.renewGrant(record.dataPlane.grantId, until));
     if (record.model && access.model?.renew) steps.push(access.model.renew(record.model.id, until));
-    if (access.broker)
+    const broker = access.broker;
+    if (broker)
       steps.push(
-        Promise.resolve(
-          access.broker.renewLease(record.runId, record.leaseId, Math.floor(until / 1000)),
-        ),
+        Promise.resolve()
+          .then(() => broker.renewLease(record.runId, record.leaseId, Math.floor(until / 1000)))
+          .then((r) =>
+            r?.status === "ended"
+              ? { ok: false, error: { code: "ended", message: "the broker's lease has ended" } }
+              : undefined,
+          ),
       );
     for (const r of await Promise.allSettled(steps)) {
       if (r.status === "rejected") onError(r.reason);
@@ -885,38 +1005,84 @@ export function createDispatcher(options: DispatcherOptions) {
     lapsing: Partial<Record<GrantKind, number>>;
   };
 
+  const flight = (leaseId: string, kind: GrantKind) => JSON.stringify([leaseId, kind]);
+  /** Whether a revocation of the lease's grant is in flight in this process. */
+  const flying = (leaseId: string, kind: GrantKind) =>
+    (revoking.get(flight(leaseId, kind)) ?? 0) > 0;
+  const take = (leaseId: string, kind: GrantKind) => {
+    const key = flight(leaseId, kind);
+    revoking.set(key, (revoking.get(key) ?? 0) + 1);
+  };
+  const land = (leaseId: string, kind: GrantKind) => {
+    const key = flight(leaseId, kind);
+    const n = (revoking.get(key) ?? 1) - 1;
+    if (n > 0) revoking.set(key, n);
+    else revoking.delete(key);
+  };
+
   /**
-   * Revokes the lease's grants (`only`: those named), and returns those whose revocation isn't
-   * confirmed: it failed, or this process has no adapter for the grant (a restart without the
-   * data plane, say). Each lapses on its own clock anyway, but until then it is kept and retried,
-   * by its own adapter only (H7, R1c).
+   * Revokes one grant of the lease by its own adapter, and says what it leaves owed: a
+   * revocation that failed, or one this process has no adapter for (a restart without the data
+   * plane, say). Each lapses on its own clock anyway, but until then it is kept and retried, by
+   * its own adapter only (H7, R1c).
    */
-  async function revoke(record: AccessRecord, only?: readonly GrantKind[]): Promise<Pending> {
-    const tried = [...(only ?? holds(record))];
-    const pending: Pending = { tried, kinds: [], lapses: {}, lapsing: {} };
-    const steps: [GrantKind, () => Promise<unknown>][] = [];
-    for (const kind of tried) {
-      const step = revocation(record, kind);
-      if (step) steps.push([kind, step]);
-      else pending.kinds.push(kind);
+  async function revokeOne(record: AccessRecord, kind: GrantKind): Promise<Pending> {
+    const pending: Pending = { tried: [kind], kinds: [], lapses: {}, lapsing: {} };
+    const step = revocation(record, kind);
+    if (!step) {
+      pending.kinds.push(kind);
+      return pending;
     }
-    const settled = await Promise.allSettled(steps.map(([, step]) => Promise.resolve().then(step)));
-    settled.forEach((r, i) => {
-      const kind = (steps[i] as [GrantKind, unknown])[0];
-      if (r.status === "rejected") {
-        onError(r.reason);
+    try {
+      const value = await step();
+      if (unconfirmed(value)) {
+        onError(new Error(`${record.leaseId}: ${kind} wasn't revoked: ${JSON.stringify(value)}`));
         pending.kinds.push(kind);
-      } else if (unconfirmed(r.value)) {
-        onError(new Error(`${record.leaseId}: ${kind} wasn't revoked: ${JSON.stringify(r.value)}`));
-        pending.kinds.push(kind);
-        const lapse = kind === "broker" ? brokerLapse(r.value) : undefined;
+        const lapse = kind === "broker" ? brokerLapse(value) : undefined;
         if (lapse !== undefined) pending.lapses[kind] = lapse;
       } else {
-        const until = kind === "broker" ? lapsingUntil(r.value) : undefined;
+        const until = kind === "broker" ? lapsingUntil(value) : undefined;
         if (until !== undefined) pending.lapsing[kind] = until;
       }
-    });
+    } catch (error) {
+      onError(error);
+      pending.kinds.push(kind);
+    }
     return pending;
+  }
+
+  /**
+   * Revokes each of `kinds`, each settling its own debt on the lease's record, under writer
+   * authority, as its adapter answers (principle 3, P2-F27): one that stalls holds back none of
+   * the others. `held`: the caller already counts these revocations in flight.
+   */
+  function revokeEach(record: AccessRecord, kinds: readonly GrantKind[], held = false) {
+    return Promise.all(
+      kinds.map(async (kind) => {
+        if (!held) take(record.leaseId, kind);
+        try {
+          const pending = await revokeOne(record, kind);
+          await core.leases.under((tx) => updateIn(tx, record.leaseId, (r) => owe(r, pending)));
+        } finally {
+          land(record.leaseId, kind);
+        }
+      }),
+    ).then(() => undefined);
+  }
+
+  /**
+   * Waits for adapter work at most one heartbeat (principle 3): a worker's answer and the sweep
+   * never wait longer on a stalled adapter. What is still in flight then settles its own debt
+   * when it answers, and the sweep retries what it leaves owed.
+   */
+  function awhile(work: Promise<unknown>): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const timer = timers.set(resolve, heartbeatMs);
+      void work.catch(onError).finally(() => {
+        timers.clear(timer);
+        resolve();
+      });
+    });
   }
 
   /**
@@ -969,50 +1135,57 @@ export function createDispatcher(options: DispatcherOptions) {
     return now >= Math.max(r.cap + ttl, until ?? 0);
   };
 
-  /** Marks a lease closed with the grants still to revoke; closed once, its first reason kept. */
-  async function closed(
-    leaseId: string,
-    why: NonNullable<AccessRecord["closed"]>["why"],
-    pending: Pending,
-  ) {
-    await records.update(leaseId, (r) => ({
-      ...owe(r, pending),
-      closed: r.closed ?? { at: clock(), why },
-    }));
-  }
-
   /**
-   * A grant that arrived after its handover ended (R1e): named on the lease's record (`patch`),
-   * revoked, and owed to the sweep if the revocation isn't confirmed.
+   * A grant that arrived after its handover ended (R1e): recorded on the lease (`patch`) as owed,
+   * then revoked, by the node that may write the store at that moment (principle 5: writer
+   * authority checked now, in the transaction that records it, never taken from why the handover
+   * ended). Owed to the sweep if the revocation isn't confirmed.
    */
   async function revokeLate(
     leaseId: string,
     kind: GrantKind,
     patch: (r: AccessRecord) => AccessRecord = (r) => r,
   ) {
-    const rec = await records.update(leaseId, patch);
-    if (!rec) return;
-    const pending = await revoke(rec, [kind]);
-    await records.update(leaseId, (r) => owe(r, pending));
+    take(leaseId, kind);
+    try {
+      const noted = await core.leases.under((tx) =>
+        updateIn(tx, leaseId, (r) => {
+          const next = patch(r);
+          return { ...next, unrevoked: [...new Set([...(next.unrevoked ?? []), kind])] };
+        }),
+      );
+      if (!noted.ok || !noted.value) return;
+      const pending = await revokeOne(noted.value, kind);
+      await core.leases.under((tx) => updateIn(tx, leaseId, (r) => owe(r, pending)));
+    } finally {
+      land(leaseId, kind);
+    }
   }
 
   /**
-   * Retries the revocations not yet confirmed, each by its own adapter. A grant this process has
-   * no adapter for stays pending; one that has lapsed on its own clock is dropped, since nothing
-   * is left to revoke. An expiry-only entry is never asked again, and goes at its time (R1e).
+   * Retries the revocations not yet confirmed, each by its own adapter, and none still in flight
+   * here (P2-F27). A grant this process has no adapter for stays pending; one that has lapsed on
+   * its own clock is dropped, since nothing is left to revoke. An expiry-only entry is never asked
+   * again, and goes at its time (R1e). Waits at most one heartbeat for the adapters.
    */
   async function retryRevocations() {
+    const work: Promise<void>[] = [];
     for (const rec of await records.unrevoked()) {
       const now = clock();
-      const owed = rec.unrevoked ?? [];
+      const owed = (rec.unrevoked ?? []).filter((kind) => !flying(rec.leaseId, kind));
+      const gone = owed.filter((kind) => lapsed(rec, kind, now));
       const due = owed.filter((kind) => !lapsed(rec, kind, now));
-      const left: Pending =
-        due.length > 0 ? await revoke(rec, due) : { tried: [], kinds: [], lapses: {}, lapsing: {} };
-      // The lapsed ones go with those confirmed now.
-      await records.update(rec.leaseId, (r) =>
-        owe(r, { ...left, tried: [...new Set([...left.tried, ...owed])] }),
+      // The lapsed ones go, with the expiry-only entries whose time has come; and writer
+      // authority is checked just before the adapters are asked (principle 5).
+      const checked = await core.leases.under((tx) =>
+        updateIn(tx, rec.leaseId, (r) =>
+          owe(r, { tried: gone, kinds: [], lapses: {}, lapsing: {} }),
+        ),
       );
+      if (!checked.ok) break;
+      if (due.length > 0) work.push(revokeEach(rec, due));
     }
+    await awhile(Promise.all(work));
   }
 
   /**
@@ -1076,27 +1249,94 @@ export function createDispatcher(options: DispatcherOptions) {
       );
   }
 
-  /** Revokes a lease's access and marks it closed, keeping each grant not confirmed revoked. */
-  async function revokeAndClose(
-    record: AccessRecord,
-    why: NonNullable<AccessRecord["closed"]>["why"],
-  ) {
-    await closed(record.leaseId, why, await revoke(record));
-    forget(record);
-  }
+  /**
+   * How a lease is closed. `live`: it was live, so its head is taken first (`headOnClose`); an
+   * ended lease's pushes never count. `release`: core's lease is released too (after the head),
+   * so the attempt is offered again. `freed`: runs once the record is closed, before any adapter
+   * is asked (a claim's pool slot). `into`: the adapters' work goes there instead of being waited
+   * for (the sweep waits for all of its own at once).
+   */
+  type Closing = {
+    live?: boolean;
+    release?: boolean;
+    freed?: () => void;
+    into?: Promise<void>[];
+  };
 
   /**
-   * Closes a lease's access. A live lease's head is taken first (`headOnClose`); an ended lease's
-   * pushes never count. A grant whose revocation isn't confirmed is kept, and the sweep retries it.
-   * Callers have checked this node's writer authority: core refused nothing it was asked.
+   * Closes a lease's access (principle 3, P2-F27). The record is marked closed first, owing every
+   * grant it holds, under writer authority, before any adapter is asked: a pool's count, a
+   * reservation and the sweep never wait on one. Then the head (`live`), core's lease
+   * (`release`), and each grant's revocation, each settling its own debt as its adapter answers;
+   * this waits at most one heartbeat for them, and the sweep retries what they leave owed. Closed
+   * once, its first reason kept: closing it again revokes what it still owes. `not-authority`:
+   * this node may not write the store, and touched nothing (a release it may not make leaves the
+   * revocations to the node that may).
    */
   async function close(
     record: AccessRecord,
     why: NonNullable<AccessRecord["closed"]>["why"],
-    wasLive: boolean,
-  ) {
-    if (wasLive) await headOnClose(record);
-    await revokeAndClose(record, why);
+    how: Closing = {},
+  ): Promise<"closed" | "not-authority"> {
+    const { leaseId } = record;
+    // Counted in flight before the record names them, so the sweep never revokes a session
+    // whose head this close is still taking; those another close is revoking are left to it.
+    const busy = GRANT_KINDS.filter((kind) => flying(leaseId, kind));
+    for (const kind of GRANT_KINDS) take(leaseId, kind);
+    let held: GrantKind[] = [...GRANT_KINDS];
+    const drop = (kinds: readonly GrantKind[]) => {
+      for (const kind of kinds) land(leaseId, kind);
+      held = held.filter((kind) => !kinds.includes(kind));
+    };
+    try {
+      const marked = await core.leases.under((tx) =>
+        updateIn(tx, leaseId, (r) => {
+          if (r.closed) return r;
+          const debt = [...new Set([...(r.unrevoked ?? []), ...holds(r)])];
+          return {
+            ...r,
+            ...(debt.length > 0 ? { unrevoked: debt } : {}),
+            closed: { at: clock(), why },
+          };
+        }),
+      );
+      if (!marked.ok) return "not-authority";
+      forget(record);
+      how.freed?.();
+      const rec = marked.value;
+      const owed = (rec?.unrevoked ?? []).filter((kind) => !busy.includes(kind));
+      drop(GRANT_KINDS.filter((kind) => !owed.includes(kind)));
+      // The session waits for the head; the others go at once.
+      const first = how.live ? owed.filter((kind) => kind !== "git") : owed;
+      const work: Promise<void>[] = [];
+      if (rec && first.length > 0) {
+        // Each lands as its own revocation settles.
+        held = held.filter((kind) => !first.includes(kind));
+        work.push(revokeEach(rec, first, true));
+      }
+      if (rec && how.live)
+        try {
+          await headOnClose(rec);
+        } catch (error) {
+          onError(error);
+        }
+      if (how.release) {
+        const given = await core.leases.release(record.fence);
+        if (!given.ok && given.error === "not-authority") return "not-authority";
+        kick();
+      }
+      const rest = held.filter((kind) => owed.includes(kind));
+      if (rec && rest.length > 0) {
+        held = held.filter((kind) => !rest.includes(kind));
+        work.push(revokeEach(rec, rest, true));
+      }
+      const adapters = Promise.all(work).then(() => undefined);
+      if (how.into) how.into.push(adapters);
+      else await awhile(adapters);
+      return "closed";
+    } finally {
+      drop(held);
+    }
   }
 
   /** The run's accepted head for `ref`: a recorded report's, or a live lease's close. */
@@ -1141,7 +1381,7 @@ export function createDispatcher(options: DispatcherOptions) {
     const open = await records.open();
     const recorded = new Set(open.map((r) => r.runId));
     for (const r of open) counts.set(r.pool, (counts.get(r.pool) ?? 0) + 1);
-    for (const [runId, pool] of granting)
+    for (const [runId, { pool }] of granting)
       if (!recorded.has(runId)) counts.set(pool, (counts.get(pool) ?? 0) + 1);
     return counts;
   }
@@ -1152,13 +1392,20 @@ export function createDispatcher(options: DispatcherOptions) {
    * slot stays reserved until the grant's record counts it, and is released if the grant fails.
    */
   let admitting: Promise<unknown> = Promise.resolve();
-  function reserve(runId: string, pool: ReturnType<typeof agentPool>): Promise<boolean> {
+  function reserve(
+    runId: string,
+    pool: ReturnType<typeof agentPool>,
+  ): Promise<(() => void) | undefined> {
     const run = admitting.then(async () => {
-      if (granting.has(runId)) return false;
+      if (granting.has(runId)) return undefined;
       if (pool.limit !== undefined && ((await openPerPool()).get(pool.name) ?? 0) >= pool.limit)
-        return false;
-      granting.set(runId, pool.name);
-      return true;
+        return undefined;
+      const slot = { pool: pool.name };
+      granting.set(runId, slot);
+      // Released once, by this reservation only: a later one for the run is never dropped.
+      return () => {
+        if (granting.get(runId) === slot) granting.delete(runId);
+      };
     });
     admitting = run.catch(() => {});
     return run;
@@ -1228,12 +1475,13 @@ export function createDispatcher(options: DispatcherOptions) {
         grant = now.value;
       }
       if (!fits(grant, said, pool)) continue;
-      if (!(await reserve(runId, pool))) continue;
+      const free = await reserve(runId, pool);
+      if (!free) continue;
       try {
-        const granted = await grantAttempt(worker, said, claimId, v, cur, pool);
+        const granted = await grantAttempt(worker, said, claimId, v, cur, pool, free);
         if (granted) return granted;
       } finally {
-        granting.delete(runId);
+        free();
       }
     }
     return undefined;
@@ -1248,6 +1496,8 @@ export function createDispatcher(options: DispatcherOptions) {
     refuse("stale_fence", "The lease ran out before its assignment was handed out.", {
       reason: "expired",
     });
+  const notTheRuns = () =>
+    refuse("stale_fence", "The attempt is no longer the run's.", { reason: "canceled" });
 
   type Handover = ReturnType<typeof handover>;
   /** The lease a handover is for. */
@@ -1256,28 +1506,38 @@ export function createDispatcher(options: DispatcherOptions) {
 
   /**
    * A handover that hands nothing out (R1e). Lost authority (`not-authority` from a renewal, the
-   * final commit or the log) touches nothing: the node that may write the store now owns the
-   * cleanup. Only a refusal on this node's own authority cleans up: a lease whose fence is gone
-   * (`stale`) closes what was opened for it, and the sweep records its stall; any other (the
-   * deadline passed, too little was left, the grant went, the access failed) is handed back, its
-   * release recorded before any access goes, then its access revoked and core's lease released,
-   * so the attempt is offered again at once.
+   * final commit, the log or a close) touches nothing more: the node that may write the store now
+   * owns the cleanup. Only a refusal on this node's own authority cleans up: a lease whose fence
+   * is gone (`stale`) closes what was opened for it, and the sweep records its stall; any other
+   * (the deadline passed, too little was left, the grant went, the access failed, the attempt is
+   * no longer the run's) is handed back, its release recorded before anything else, then the
+   * lease closed (`close`: the record and the pool's slot first, core's lease released, and only
+   * then the adapters), so the attempt is offered again at once. A release the log refuses (its
+   * clock ahead, say) stops there, and is passed on (P2-F27): the lease runs out, and the sweep
+   * records its stall.
    */
   async function abandon(
     h: Handover,
     lease: Ours,
-    how: { stale: true } | { why: "released" | "failed"; refusal: Refused },
+    how: { stale: true } | { why: "released" | "failed" | "canceled"; refusal: Refused },
   ): Promise<Refused> {
     h.quiet();
     if (h.why === "authority") return notCoordinator();
+    const lost = () => {
+      h.end("authority");
+      return notCoordinator();
+    };
+    const record = await records.get(lease.leaseId);
     if ("stale" in how) {
+      if (record) {
+        if ((await close(record, "expired", { freed: h.free })) === "not-authority") return lost();
+        return ranOut();
+      }
       const gate = await writer("This node no longer grants leases.");
       if (gate) {
         h.end("authority");
         return gate;
       }
-      const record = await records.get(lease.leaseId);
-      if (record && !record.closed) await close(record, "expired", false);
       return ranOut();
     }
     const released = await engine.handle({
@@ -1286,18 +1546,19 @@ export function createDispatcher(options: DispatcherOptions) {
       actor: SYSTEM.scheduler,
       body: { type: "lease_released", stage: lease.stage, leaseId: lease.leaseId },
     });
-    if (!released.ok && released.error === "not-authority") {
-      h.end("authority");
-      return notCoordinator();
+    if (!released.ok) {
+      if (released.error === "not-authority") return lost();
+      return unrecorded(released.error, "the attempt isn't handed back");
     }
-    const record = await records.get(lease.leaseId);
-    if (record && !record.closed) await close(record, how.why, false);
-    const given = await core.leases.release(lease.fence);
-    if (!given.ok && given.error === "not-authority") {
-      h.end("authority");
-      return notCoordinator();
+    if (record) {
+      const closing = await close(record, how.why, { release: true, freed: h.free });
+      if (closing === "not-authority") return lost();
+    } else {
+      h.free();
+      const given = await core.leases.release(lease.fence);
+      if (!given.ok && given.error === "not-authority") return lost();
+      kick();
     }
-    kick();
     return how.refusal;
   }
 
@@ -1309,13 +1570,40 @@ export function createDispatcher(options: DispatcherOptions) {
       h.why === "stale" ? { stale: true } : { why: "released", refusal: tooSlow() },
     );
 
+  /** The run's view as core's projection row holds it, inside the caller's transaction. */
+  async function runIn(tx: StoreTransaction, runId: string): Promise<RunView | null> {
+    // The row `engine.view` reads: core keys a per-stream projection `[name, stream]`, and this
+    // domain's `run` projection is per run stream (`runDomain`).
+    const raw = await tx.get("projection", JSON.stringify(["run", runStream(runId)]));
+    return raw === undefined ? null : (JSON.parse(raw) as RunView | null);
+  }
+
   /**
-   * The end of a handover (R1e). The lease is renewed (`fresh`; a replayed claim's keeps the time
-   * it has) and each grant moved to it, every move confirmed; then the final commit: one store
-   * transaction under writer authority that checks the fence, renewing the lease to the expiry
-   * the grants were moved to. The assignment is handed out only if, by the clock read once that
-   * answered, the deadline hasn't passed and the lease and each grant have at least a quarter of
-   * the TTL left; it names the expiries confirmed. A refusal has been cleaned up (`abandon`).
+   * What the final commit checks beside the fence, in the same transaction (P2-F27): the lease's
+   * record is open, the run's current attempt is the lease's (its stage, attempt and lease id:
+   * not canceled, not released), and, for a replayed claim, no renewal has taken its assignment
+   * up yet. Undefined: it may be handed out.
+   */
+  const handable =
+    (record: AccessRecord, replay: boolean) =>
+    async (tx: StoreTransaction): Promise<"closed" | "taken" | "canceled" | undefined> => {
+      const r = await accessIn(tx, record.leaseId);
+      if (!r || r.closed) return "closed";
+      if (replay && r.renewed) return "taken";
+      return current(await runIn(tx, record.runId), record) ? undefined : "canceled";
+    };
+
+  /**
+   * The end of a handover (R1e, P2-F27). Writer authority and the fence are checked just before
+   * the grants move (a fresh claim's lease is renewed; a replayed claim's keeps the time it has),
+   * and each grant moved to the lease, every move confirmed; then the final commit: one store
+   * transaction under writer authority that reads the lease (`confirm`: it never moves the
+   * lease's expiry), checks the fence, and checks the run still holds the attempt and, for a
+   * replay, that no renewal has taken the assignment up (`handable`). The assignment is handed
+   * out only if, by the clock read once that answered, the deadline hasn't passed and the lease
+   * and each grant, the broker's deadline among them, have at least a quarter of the TTL left;
+   * it names the expiries confirmed. A refusal has been cleaned up (`abandon`), except where
+   * another owns it: a lease closed meanwhile, or a replay whose assignment was taken up.
    */
   async function commit(
     h: Handover,
@@ -1326,7 +1614,7 @@ export function createDispatcher(options: DispatcherOptions) {
     Result<{ lease: LeaseGrant; access: AttemptAccess; confirmed: Confirmed }, WorkerRefusal>
   > {
     const lease = ours(record);
-    if (fresh && !(await h.renew())) return ended(h, lease);
+    if (fresh ? !(await h.renew()) : !(await before(h, record))) return ended(h, lease);
     const moved = await follow(h, record, opened);
     if (moved === undefined) return ended(h, lease);
     if (!moved.ok)
@@ -1339,17 +1627,23 @@ export function createDispatcher(options: DispatcherOptions) {
         ),
       });
     h.quiet();
-    const until = h.expires;
-    const before = until - clock();
-    if (before <= 0) {
-      h.end("stale");
-      return ended(h, lease);
-    }
-    const final = await h.step(() => core.leases.renew(record.fence, before));
+    const final = await h.step(() => core.leases.confirm(record.fence, handable(record, !fresh)));
     if (final === undefined) return ended(h, lease);
     if (!final.value.ok) {
-      h.end(final.value.error === "not-authority" ? "authority" : "stale");
-      return ended(h, lease);
+      const refused = final.value;
+      if (refused.error !== "refused") {
+        h.end(refused.error === "not-authority" ? "authority" : "stale");
+        return ended(h, lease);
+      }
+      if (refused.reason === "canceled")
+        return abandon(h, lease, { why: "canceled", refusal: notTheRuns() });
+      // Someone else's to clean up: whoever closed the lease, or the worker that renewed it.
+      return stale(
+        await records.get(record.leaseId),
+        refused.reason === "taken"
+          ? "That claim was answered, and its lease renewed, before this retry: it isn't handed out again."
+          : "The lease was closed before its assignment was handed out.",
+      );
     }
     const now = clock();
     const expiresAt = final.value.lease.expires;
@@ -1358,7 +1652,13 @@ export function createDispatcher(options: DispatcherOptions) {
       return ended(h, lease);
     }
     const c = moved.value;
-    const ends = [expiresAt, c.git?.expiresAt, c.model?.expiresAt, c.dataPlane?.expiresAt];
+    const ends = [
+      expiresAt,
+      c.git?.expiresAt,
+      c.model?.expiresAt,
+      c.dataPlane?.expiresAt,
+      c.broker?.expiresAt,
+    ];
     const left = Math.min(...ends.filter((t): t is number => t !== undefined)) - now;
     if (left < minLeftMs)
       return abandon(h, lease, {
@@ -1386,7 +1686,11 @@ export function createDispatcher(options: DispatcherOptions) {
     });
   }
 
-  /** As in Phase 1: an attempt whose request can't be built fails, and may be retried. */
+  /**
+   * As in Phase 1: an attempt whose request can't be built fails, and may be retried. A failure
+   * the log refuses (its clock ahead, say) stops there, and is passed on (P2-F27): core's lease
+   * is left to run out, and the sweep records the stall.
+   */
   async function failRequest(
     h: Handover,
     lease: Ours,
@@ -1408,19 +1712,24 @@ export function createDispatcher(options: DispatcherOptions) {
       },
       lease.fence,
     );
-    if (!recorded.ok && recorded.error === "not-authority") {
-      h.end("authority");
-      return notCoordinator();
+    if (!recorded.ok) {
+      if (recorded.error === "not-authority") {
+        h.end("authority");
+        return notCoordinator();
+      }
+      onError(new Error(`outcome for ${lease.leaseId} not recorded: ${recorded.error}`));
+      // The lease ran out meanwhile: nothing is ours to release, and the sweep records the stall.
+      if (recorded.error === "stale-fence") return undefined;
+      return unrecorded(recorded.error, "the attempt's failure isn't recorded");
     }
     await core.leases.release(lease.fence);
-    if (!recorded.ok)
-      onError(new Error(`outcome for ${lease.leaseId} not recorded: ${recorded.error}`));
     return undefined;
   }
 
   /**
    * Prepares the request under its own deadline. The grant re-check (H8), access setup and final
-   * commit then share the handover deadline. The lease renews throughout both phases.
+   * commit then share the handover deadline. The lease renews throughout both phases. `free`
+   * releases the pool's slot the claim reserved.
    */
   async function grantAttempt(
     worker: NodeId,
@@ -1429,6 +1738,7 @@ export function createDispatcher(options: DispatcherOptions) {
     v: RunView,
     cur: AgentCurrent,
     spec: ReturnType<typeof agentPool>,
+    free: () => void,
   ): Promise<Result<AttemptAssignment, WorkerRefusal> | undefined> {
     const pool = spec.name;
     const stream = runStream(v.runId);
@@ -1442,7 +1752,7 @@ export function createDispatcher(options: DispatcherOptions) {
       generation: lease.generation,
     };
     const leaseId = leaseIdOf(v.runId, cur.stage, fence);
-    const h = handover(fence, lease.expires, requestPrepareMs);
+    const h = handover(fence, lease.expires, requestPrepareMs, free);
     try {
       const granted = await engine.handle({
         key: `lease:${leaseId}`,
@@ -1529,7 +1839,7 @@ export function createDispatcher(options: DispatcherOptions) {
         broker: access.broker !== undefined,
       };
       await records.granted(record);
-      const opened = await openAccess(record, grant, h, lease.expires);
+      const opened = await openAccess(record, grant, h);
       if (opened === undefined) return ended(h, it);
       if (!opened.ok)
         return abandon(h, it, {
@@ -1566,8 +1876,10 @@ export function createDispatcher(options: DispatcherOptions) {
   /**
    * A claim retried with an id this process answered (R1e): its assignment again, only through
    * the checks its handover made, under a deadline of its own: the lease live and the worker's,
-   * the grant and the pool as they stand now (R1a-H8; one that no longer allows the attempt hands
-   * it back), and the end of a handover (`commit`), which names the expiries confirmed now.
+   * not yet renewed (a renewal takes the assignment up, P2-F27), the grant and the pool as they
+   * stand now (R1a-H8; one that no longer allows the attempt hands it back), and the end of a
+   * handover (`commit`), which reads the lease without moving it, checks all of that again in
+   * one transaction, and names the expiries confirmed now.
    */
   async function answerAgain(
     worker: NodeId,
@@ -1582,6 +1894,8 @@ export function createDispatcher(options: DispatcherOptions) {
     const confirmed = handedOut.get(a.lease.leaseId);
     if (!rec || rec.closed || !confirmed || !state.live || a.lease.fence.holder !== worker)
       return stale(rec, "The claimed lease has ended.");
+    if (rec.renewed)
+      return stale(rec, "That claim was answered before; its lease isn't claimable again.");
     const it = ours(rec);
     const h = handover(rec.fence, state.expires);
     try {
@@ -1589,13 +1903,7 @@ export function createDispatcher(options: DispatcherOptions) {
       if (still === undefined) return ended(h, it);
       if (!still.value.ok) return abandon(h, it, { why: "released", refusal: still.value });
       const pool = await poolNow(rec);
-      if (pool === "gone")
-        return abandon(h, it, {
-          why: "released",
-          refusal: refuse("stale_fence", "The attempt is no longer the run's.", {
-            reason: "canceled",
-          }),
-        });
+      if (pool === "gone") return abandon(h, it, { why: "canceled", refusal: notTheRuns() });
       const said = welcomed.get(worker);
       if (!said || !pool || !fits(still.value.value, said, pool))
         return abandon(h, it, {
@@ -1616,9 +1924,10 @@ export function createDispatcher(options: DispatcherOptions) {
   /**
    * A claim retried with an id answered before this process started: its reply (with the
    * session's and token's secrets) didn't survive. If the worker never renewed the lease it never
-   * had the assignment, so nothing ran: record the release, revoke the access, release the lease,
-   * and the attempt is offered again at once. A node that may not write the log touches nothing
-   * (R1c): the release is recorded before any access goes, and a refusal is passed on.
+   * had the assignment, so nothing ran: record the release, close the lease (its record first,
+   * core's lease released, then its access revoked), and the attempt is offered again at once. A
+   * node that may not write the log touches nothing (R1c): the release is recorded before any
+   * access goes, and a refusal is passed on.
    */
   async function claimedBefore(record: AccessRecord): Promise<Refused> {
     const gate = await writer("This node may not write the log; claim from its coordinator.");
@@ -1635,13 +1944,8 @@ export function createDispatcher(options: DispatcherOptions) {
       });
       if (!released.ok) return unrecorded(released.error, "the claim's lease isn't released");
     }
-    await close(record, "released", false);
-    if (state.live) {
-      const given = await core.leases.release(record.fence);
-      if (!given.ok && given.error === "not-authority")
-        return unrecorded(given.error, "the claim's lease isn't released");
-      kick();
-    }
+    if ((await close(record, "released", { release: state.live })) === "not-authority")
+      return unrecorded("not-authority", "the claim's lease isn't released");
     return refuse("stale_fence", "The coordinator restarted before this claim's reply arrived.", {
       reason: "released",
     });
@@ -1888,10 +2192,9 @@ export function createDispatcher(options: DispatcherOptions) {
           retryAfterMs: heartbeatMs,
         });
       }
-      // Recorded: the session closes (its snapshot stays), and every grant goes.
-      forget(rec);
-      await closed(leaseId, "reported", await revoke(rec));
-      await core.leases.release(fence);
+      // Recorded: the session closes (its snapshot stays), and every grant goes; the record and
+      // core's lease first, then the adapters (principle 3).
+      await close(rec, "reported", { release: true });
       return ok({ leaseId, duplicate: false });
     } finally {
       held.stop();
@@ -1994,11 +2297,13 @@ export function createDispatcher(options: DispatcherOptions) {
       const owned = await own(worker, fence);
       if (!owned.ok) return owned;
       const rec = owned.value;
+      // A closed lease's access is gone or going: it is renewed no more (a cancel in progress).
+      if (rec?.closed) return stale(rec, "The lease has ended.");
       const renewed = await core.leases.renew(fence, ttl);
       if (!renewed.ok) {
         if (renewed.error === "not-authority")
           return refuse("not_coordinator", "This node no longer renews leases.");
-        if (rec && !rec.closed) await close(rec, "expired", false);
+        if (rec) await close(rec, "expired");
         return stale(rec, "The lease has ended.");
       }
       if (!rec) {
@@ -2011,10 +2316,8 @@ export function createDispatcher(options: DispatcherOptions) {
       }
       // The attempt isn't the run's any more (a cancel, a timeout): stop it, and its access goes.
       if (!current(await engine.view(rec.runId), rec)) {
-        await close(rec, "canceled", true);
-        await core.leases.release(fence);
-        kick();
-        return refuse("stale_fence", "The attempt is no longer the run's.", { reason: "canceled" });
+        await close(rec, "canceled", { live: true, release: true });
+        return notTheRuns();
       }
       if (!rec.renewed) {
         await records.update(rec.leaseId, (r) => ({ ...r, renewed: true }));
@@ -2111,13 +2414,15 @@ export function createDispatcher(options: DispatcherOptions) {
           body: { type: "lease_released", stage: rec.stage, leaseId },
         });
         if (!released.ok) return unrecorded(released.error, "the lease isn't handed back");
-        await headOnClose(rec);
-        await revokeAndClose(rec, "released");
+        // The head while core's lease still holds the attempt, then the lease, then the access.
+        if ((await close(rec, "released", { live: true, release: true })) === "not-authority")
+          return unrecorded("not-authority", "the lease isn't handed back");
+      } else {
+        const given = await core.leases.release(fence);
+        if (!given.ok && given.error === "not-authority")
+          return unrecorded(given.error, "the lease isn't handed back");
+        kick();
       }
-      const given = await core.leases.release(fence);
-      if (!given.ok && given.error === "not-authority")
-        return unrecorded(given.error, "the lease isn't handed back");
-      kick();
       const released: ReleaseAccepted = { leaseId };
       return ok(released);
     },
@@ -2188,6 +2493,8 @@ export function createDispatcher(options: DispatcherOptions) {
     const authority = await core.authority();
     if (authority.state !== "coordinator") return false;
     let did = false;
+    /** The adapters' work of every close, waited for once, at most one heartbeat. */
+    const adapters: Promise<void>[] = [];
     for (const runId of await engine.active()) {
       const v = await engine.view(runId);
       const cur = v?.current;
@@ -2211,7 +2518,7 @@ export function createDispatcher(options: DispatcherOptions) {
       });
       if (stalled.ok) did = true;
       const old = await records.get(cur.lease.leaseId);
-      if (old && !old.closed) await close(old, "expired", false);
+      if (old && !old.closed) await close(old, "expired", { into: adapters });
     }
     // Within one heartbeat of a lease's expiry, and at startup before the data plane opens. A
     // live lease is checked against the run too (H7): one whose attempt is no longer the run's (a
@@ -2220,15 +2527,14 @@ export function createDispatcher(options: DispatcherOptions) {
       if (opts.skip?.(rec.leaseId) || granting.has(rec.runId) || reporting.has(rec.leaseId))
         continue;
       if (!(await live(rec.fence)).live) {
-        await close(rec, "expired", false);
+        await close(rec, "expired", { into: adapters });
         continue;
       }
       if (current(await engine.view(rec.runId), rec)) continue;
-      await close(rec, "canceled", true);
-      await core.leases.release(rec.fence);
-      kick();
+      await close(rec, "canceled", { live: true, release: true, into: adapters });
     }
     await retryRevocations();
+    await awhile(Promise.all(adapters));
     if (did) kick();
     return did;
   }
