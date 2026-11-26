@@ -13,38 +13,45 @@ const within = <T>(work: Promise<T>, ms = 2000) =>
     new Promise<"stuck">((resolve) => setTimeout(() => resolve("stuck"), ms)),
   ]);
 
-it("prepares a local claim's request in the background, without holding the rounds", async () => {
+/** A repository lookup that answers only once released. */
+function slowLookup() {
   let release!: () => void;
-  const lookup = new Promise<void>((resolve) => {
+  const answered = new Promise<void>((resolve) => {
     release = resolve;
   });
-  let looked = 0;
-  const t = await setup({
-    scheduler: {
-      resolveRepo: async (slug) => {
-        looked += 1;
-        await lookup;
-        return {
-          ok: true,
-          value: {
-            cloneUrl: `https://github.example/${slug}.git`,
-            baseRef: "main",
-            baseSha: "a".repeat(40),
-          },
-        };
-      },
+  const lookup = {
+    looked: 0,
+    release,
+    resolveRepo: async (slug: string) => {
+      lookup.looked += 1;
+      await answered;
+      return {
+        ok: true as const,
+        value: {
+          cloneUrl: `https://github.example/${slug}.git`,
+          baseRef: "main",
+          baseSha: "a".repeat(40),
+        },
+      };
     },
-  });
+  };
+  return lookup;
+}
+
+it("prepares a local claim's request in the background, without holding the rounds", async () => {
+  const lookup = slowLookup();
+  const release = () => lookup.release();
+  const t = await setup({ scheduler: { resolveRepo: lookup.resolveRepo } });
   const runId = await t.submit();
   // The round grants the attempt's lease and returns while the lookup hangs.
   expect(await within(t.scheduler.tick())).toBe("done");
-  expect(looked).toBe(1);
+  expect(lookup.looked).toBe(1);
   expect((await t.view(runId)).current).toMatchObject({ kind: "agent", phase: "leased" });
   // Later rounds run too (a timer due now fires), and start no second claim meanwhile.
   t.clock.now += 1_000;
   expect(await within(t.scheduler.tick())).toBe("done");
   expect(await within(t.scheduler.tick())).toBe("done");
-  expect(looked).toBe(1);
+  expect(lookup.looked).toBe(1);
   expect(t.scheduler.inFlight()).toBeGreaterThan(0);
   // Once the lookup answers, the attempt runs and the run goes on.
   release();
@@ -52,4 +59,21 @@ it("prepares a local claim's request in the background, without holding the roun
   const v = await t.view(runId);
   expect(v.current.kind).not.toBe("agent");
   expect(t.executor.requests.length).toBeGreaterThan(0);
+});
+
+it("hands back, unrun, an attempt whose claim was still preparing at shutdown", async () => {
+  const lookup = slowLookup();
+  const t = await setup({ scheduler: { resolveRepo: lookup.resolveRepo, pollMs: 5 } });
+  const runId = await t.submit();
+  const stop = new AbortController();
+  const running = t.scheduler.run(stop.signal);
+  for (let i = 0; i < 500 && lookup.looked === 0; i++) await new Promise((r) => setTimeout(r, 2));
+  expect(lookup.looked).toBe(1);
+  stop.abort();
+  lookup.release();
+  await running;
+  expect(t.executor.requests).toHaveLength(0);
+  const released = (await t.events(runId)).filter((e) => e.type === "lease.released");
+  expect(released.at(-1)?.payload).toMatchObject({ reason: "handed_over" });
+  expect((await t.view(runId)).current).toMatchObject({ kind: "agent", phase: "ready" });
 });

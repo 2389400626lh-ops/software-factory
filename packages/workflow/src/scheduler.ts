@@ -716,6 +716,8 @@ export function createScheduler(options: SchedulerOptions) {
       for (const p of passes.values()) p.controller.abort();
       observeStop.abort();
       await Promise.allSettled([...inFlight(), stopped]);
+      // A claim that was still preparing at the stop hands its attempt back: wait for that too.
+      await Promise.allSettled(local?.inFlight() ?? []);
     },
   };
 }
