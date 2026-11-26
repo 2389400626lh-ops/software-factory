@@ -1,5 +1,6 @@
 import { errors, type JWTPayload, jwtVerify, SignJWT } from "jose";
 import { type KeyResolver, SIGNING_ALG, type SigningKey } from "./keys.ts";
+import { type BrokerLease, leaseCap, validLeaseId } from "./lease.ts";
 import { err, ok, type Result } from "./result.ts";
 
 /**
@@ -19,6 +20,7 @@ export interface RunTokenClaims {
   readonly nbf: number;
   readonly jti: string;
   readonly run_id: string;
+  readonly lease_id?: BrokerLease["id"];
   readonly team: string;
   /** The TaskProfile that picked the tool list (§5.7). */
   readonly profile: string;
@@ -54,6 +56,7 @@ export interface MintRunTokenInput {
   readonly issuer: string;
   readonly audience: string;
   readonly runId: string;
+  readonly lease?: BrokerLease;
   readonly team: string;
   readonly profile: string;
   /** Defaults to `bot:<team>`. */
@@ -78,13 +81,17 @@ export async function mintRunToken(
   input: MintRunTokenInput,
 ): Promise<MintedRunToken> {
   const now = input.now ?? Math.floor(Date.now() / 1000);
+  if (input.lease && (input.lease.startedAt > now || input.lease.expiresAt <= now))
+    throw new TypeError("lease is not active");
+  const exp = Math.min(now + input.ttlSeconds, input.lease ? leaseCap(input.lease) : Infinity);
   const claims: RunTokenClaims = {
     iss: input.issuer,
     sub: `run:${input.runId}`,
     aud: input.audience,
     iat: now,
     nbf: now,
-    exp: now + input.ttlSeconds,
+    exp,
+    ...(input.lease && { lease_id: input.lease.id }),
     jti: input.jti ?? crypto.randomUUID(),
     run_id: input.runId,
     team: input.team,
@@ -189,6 +196,7 @@ export function claimsProblem(claims: unknown): string | undefined {
   }
   if ((claims.exp as number) <= (claims.nbf as number)) return "exp must be after nbf";
   const runId = claims.run_id as string;
+  if (claims.lease_id !== undefined && !validLeaseId(claims.lease_id)) return "invalid lease id";
   if (!RUN_ID.test(runId)) return "run_id has unsupported characters";
   if (claims.sub !== `run:${runId}`) return "sub must be run:<run_id>";
   if (!isRecord(claims.act) || !isNonEmptyString(claims.act.sub)) {

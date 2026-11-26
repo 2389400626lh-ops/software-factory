@@ -128,7 +128,14 @@ export interface UpstreamTokenSourceOptions {
 }
 
 /** One access token the authorization server handed out for a run. */
-interface Issuance {
+export interface IssuanceJournal {
+  list(): Issuance[];
+  put(row: Issuance): void;
+  delete(id: string): void;
+}
+
+export interface Issuance {
+  readonly id: string;
   readonly runId: string;
   readonly accessToken: Secret;
   /** Epoch seconds. */
@@ -350,7 +357,7 @@ export function createUpstreamTokenSource(
 
   // ---- tracking what was issued --------------------------------------------
 
-  function track(issuance: Issuance): void {
+  function remember(issuance: Issuance): void {
     let perRun = outstanding.get(issuance.runId);
     if (perRun === undefined) {
       perRun = new Set();
@@ -359,9 +366,15 @@ export function createUpstreamTokenSource(
     perRun.add(issuance);
   }
 
+  for (const issuance of vault.journal?.list() ?? []) {
+    if (issuance.expiresAt > now()) remember(issuance);
+    else vault.journal?.delete(issuance.id);
+  }
+
   function forget(issuance: Issuance): void {
     const perRun = outstanding.get(issuance.runId);
     if (perRun === undefined) return;
+    vault.journal?.delete(issuance.id);
     perRun.delete(issuance);
     if (perRun.size === 0) outstanding.delete(issuance.runId);
   }
@@ -403,12 +416,13 @@ export function createUpstreamTokenSource(
   /** Makes every cached token of a connection unusable, for all runs, synchronously. */
   function invalidate(connection: string): Issuance[] {
     versions.set(connection, versionOf(connection) + 1);
-    const dropped: Issuance[] = [];
+    const dropped = [...outstanding.values()].flatMap((entries) =>
+      [...entries].filter((row) => row.grant === connection),
+    );
     for (const [runId, perRun] of cache) {
       for (const [cacheKey, entry] of perRun) {
         if (entry.issuance.grant !== connection) continue;
         perRun.delete(cacheKey);
-        dropped.push(entry.issuance);
       }
       if (perRun.size === 0) cache.delete(runId);
     }
@@ -491,13 +505,15 @@ export function createUpstreamTokenSource(
     // From here on a live token exists upstream. Whatever is decided about it,
     // it is tracked until it is revoked or expires.
     const issuance: Issuance = {
+      id: crypto.randomUUID(),
       runId: request.runId,
       accessToken: secret(accessToken),
       expiresAt: now() + (lifetime ?? maxTtl),
       resource: request.resource,
       grant: connection,
     };
-    track(issuance);
+    remember(issuance);
+    vault.journal?.put(issuance);
     const refuse = async (
       code: UpstreamErrorCode,
       detail: string,

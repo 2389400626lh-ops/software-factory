@@ -1,17 +1,11 @@
 import { errors, type JWTPayload, jwtVerify, SignJWT } from "jose";
 import type { ReplayCache } from "./client-auth.ts";
 import { type KeyResolver, SIGNING_ALG, type SigningKey } from "./keys.ts";
+import { type BrokerLease, leaseCap, validLeaseId } from "./lease.ts";
 import { err, ok, type Result } from "./result.ts";
 import { type AllowedServer, isAbsoluteUri, isScopeToken } from "./run-token.ts";
 
-/**
- * Run lifecycle commands from the coordinator to the broker.
- *
- * A command is a short-lived JWT signed with the coordinator's key, so the
- * broker needs no shared secret: it already trusts that key for run tokens.
- * `typ` and `aud` differ from a run token's, so neither can stand in for the
- * other.
- */
+/** Signed run and lease lifecycle commands from the coordinator to the broker. */
 export type AdminCommand =
   | {
       readonly cmd: "run.start";
@@ -21,6 +15,7 @@ export type AdminCommand =
         readonly jti: string;
         /** That token's `exp`, epoch seconds. */
         readonly exp: number;
+        readonly lease?: BrokerLease;
         /** The subject whose connections the run uses: `bot:<team>`. */
         readonly actor: string;
         /**
@@ -31,6 +26,15 @@ export type AdminCommand =
         readonly resources: readonly RequiredConnection[];
       };
     }
+  | {
+      readonly cmd: "lease.revoke";
+      readonly run: { readonly id: string; readonly leaseId: BrokerLease["id"] };
+    }
+  | {
+      readonly cmd: "lease.renew";
+      readonly run: { readonly id: string; readonly leaseId: string; readonly expiresAt: number };
+    }
+  | { readonly cmd: "lease.revoke_by_token"; readonly tokenId: string }
   | { readonly cmd: "run.end"; readonly run: { readonly id: string } };
 
 /** One upstream server a run needs, and the scopes it needs there. */
@@ -121,11 +125,29 @@ export async function verifyAdminCommand(
 }
 
 function parseCommand(payload: JWTPayload): AdminCommand | undefined {
+  if (
+    payload.cmd === "lease.revoke_by_token" &&
+    typeof payload.tokenId === "string" &&
+    payload.tokenId.length > 0
+  )
+    return { cmd: "lease.revoke_by_token", tokenId: payload.tokenId };
   const run = payload.run;
   if (typeof run !== "object" || run === null) return undefined;
   const fields = run as Record<string, unknown>;
   if (typeof fields.id !== "string" || fields.id === "") return undefined;
   if (payload.cmd === "run.end") return { cmd: "run.end", run: { id: fields.id } };
+  if (payload.cmd === "lease.revoke" && validLeaseId(fields.leaseId))
+    return { cmd: "lease.revoke", run: { id: fields.id, leaseId: fields.leaseId } };
+  if (
+    payload.cmd === "lease.renew" &&
+    validLeaseId(fields.leaseId) &&
+    typeof fields.expiresAt === "number" &&
+    Number.isSafeInteger(fields.expiresAt)
+  )
+    return {
+      cmd: "lease.renew",
+      run: { id: fields.id, leaseId: fields.leaseId, expiresAt: fields.expiresAt },
+    };
   if (payload.cmd !== "run.start") return undefined;
   const { jti, exp, actor, resources } = fields;
   if (typeof jti !== "string" || jti === "") return undefined;
@@ -140,5 +162,31 @@ function parseCommand(payload: JWTPayload): AdminCommand | undefined {
     if (!Array.isArray(scopes) || !scopes.every(isScopeToken)) return undefined;
     required.push({ resource, scopes });
   }
-  return { cmd: "run.start", run: { id: fields.id, jti, exp, actor, resources: required } };
+  let lease: BrokerLease | undefined;
+  if (fields.lease !== undefined) {
+    if (!fields.lease || typeof fields.lease !== "object") return undefined;
+    const { id, startedAt, expiresAt, timeLimitSeconds } = fields.lease as Record<string, unknown>;
+    if (
+      !validLeaseId(id) ||
+      typeof expiresAt !== "number" ||
+      typeof startedAt !== "number" ||
+      (timeLimitSeconds !== undefined && typeof timeLimitSeconds !== "number")
+    )
+      return undefined;
+    lease = {
+      id,
+      startedAt,
+      expiresAt,
+      ...(timeLimitSeconds !== undefined && { timeLimitSeconds }),
+    };
+    try {
+      if (exp > leaseCap(lease)) return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return {
+    cmd: "run.start",
+    run: { id: fields.id, jti, exp, actor, resources: required, ...(lease && { lease }) },
+  };
 }
