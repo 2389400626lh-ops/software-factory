@@ -8,7 +8,8 @@
  * worker's `identity` there, with no call from the worker. The dispatcher renews the leases it
  * holds (a claim until its assignment is handed out, a report while it is checked) on
  * `leaseTimers`, which fire only when a test fires them; `hooks` run once, inside a grant check
- * or an access step, so a test can make it slow on the coordinator's clock.
+ * or an access step, so a test can make it slow on the coordinator's clock. A claim's handover is
+ * bounded on `mono`, the coordinator's monotonic clock, which moves only when a test moves it.
  */
 import type { NodeId } from "@agentrail/contracts";
 import type { EngineOptions } from "@agentrail/core";
@@ -93,20 +94,24 @@ export async function coordinatorFor(
   } = {},
 ) {
   const clock = { now: START };
+  /** The coordinator's monotonic clock, which bounds a claim's handover (R1e). */
+  const mono = { now: 0 };
   const git = fakeGitProxy(clock, options.git);
   const plane = fakeDataPlane(clock);
   const models = fakeModelTokens(clock);
   /**
    * The broker's lease deadlines, in epoch seconds (P2-07), and its revocations. `failing`: the
    * next revocations count a failed upstream revocation, as `RevocationResult` does, with
-   * `pendingUntil` (epoch seconds) when set.
+   * `pendingUntil` (epoch seconds) when set. `expiring`: the next revocations leave a token no
+   * upstream can revoke (`failed: 0, pending: 1`), lapsing at `pendingUntil`.
    */
   const broker: {
     renewed: [string, string, number][];
     revoked: [string, string][];
     failing: number;
+    expiring: number;
     pendingUntil?: number;
-  } = { renewed: [], revoked: [], failing: 0 };
+  } = { renewed: [], revoked: [], failing: 0, expiring: 0 };
   /** Who each worker is as the transport would prove it now; `down`: WhoIs doesn't answer. */
   const directory = { peers: new Map<NodeId, PeerIdentity>(), down: false };
   /** The dispatcher's renewal timers (one per lease it holds), fired by the test. */
@@ -158,14 +163,15 @@ export async function coordinatorFor(
       },
       revokeLease: async (runId, leaseId) => {
         broker.revoked.push([runId, leaseId]);
+        const until =
+          broker.pendingUntil === undefined ? {} : { pendingUntil: broker.pendingUntil };
+        if (broker.expiring > 0) {
+          broker.expiring -= 1;
+          return { revoked: 0, failed: 0, pending: 1, ...until };
+        }
         if (broker.failing === 0) return { revoked: 1, failed: 0, pending: 0 };
         broker.failing -= 1;
-        return {
-          revoked: 0,
-          failed: 1,
-          pending: 1,
-          ...(broker.pendingUntil === undefined ? {} : { pendingUntil: broker.pendingUntil }),
-        };
+        return { revoked: 0, failed: 1, pending: 1, ...until };
       },
     },
   };
@@ -207,6 +213,7 @@ export async function coordinatorFor(
         localWorker: false,
         access,
         leaseTimers,
+        leaseMonotonic: () => mono.now,
         onError: (e) => errors.push(e),
         ...(options.preparing
           ? {
@@ -232,6 +239,7 @@ export async function coordinatorFor(
   let runs = 0;
   return {
     clock,
+    mono,
     git,
     plane,
     models,

@@ -98,6 +98,11 @@ export type SchedulerOptions = {
    * Default `setTimeout`/`clearTimeout`.
    */
   leaseTimers?: DispatchTimers;
+  /**
+   * The monotonic clock a claim's handover is bounded on (R1e), for tests that drive time.
+   * Default `performance.now`.
+   */
+  leaseMonotonic?: () => number;
   /** Agent stages run at once. */
   maxConcurrent?: number;
   /** How long a claimed effect is hidden from other dispatches. */
@@ -177,6 +182,7 @@ export function createScheduler(options: SchedulerOptions) {
     ...(options.access ? { access: options.access } : {}),
     ...(options.node ? { node: options.node } : {}),
     ...(options.leaseTimers ? { timers: options.leaseTimers } : {}),
+    ...(options.leaseMonotonic ? { monotonic: options.leaseMonotonic } : {}),
     onPreparing: (worker) => {
       if (worker === options.workerId) preparing?.();
     },
