@@ -34,6 +34,7 @@ import { createHash } from "node:crypto";
 import type { Admission, IntakeEventReceivedPayload, Principal } from "@agentrail/contracts";
 import type { Coordinator, WorkItemRequest } from "@agentrail/workflow";
 import { nextDue, previousDue } from "./cron.ts";
+import { renderDedupeKey } from "./dedupe.ts";
 import {
   findRequester,
   type Get,
@@ -182,14 +183,7 @@ export function workIntake(deps: WorkIntakeDeps) {
     return result.value;
   }
   function render(template: string, bindings: Record<string, unknown>): string {
-    const out = template.replace(/\{\{([\s\S]*?)\}\}/g, (_, expression: string) => {
-      const value = cel(expression.trim(), bindings);
-      if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean")
-        throw Error(`dedupe_key: ${JSON.stringify(expression)} is not a string`);
-      return String(value);
-    });
-    if (!out) throw Error("dedupe_key rendered empty");
-    return out;
+    return renderDedupeKey(template, (expression) => cel(expression, bindings));
   }
   function passes(source: { when?: string }, bindings: Record<string, unknown>): boolean {
     return source.when === undefined || cel(source.when, bindings) === true;

@@ -37,3 +37,25 @@ source ~/.nvm/nvm.sh && nvm use
 bunx vitest run packages/intake
 bun test packages/intake
 ```
+
+## Push sources (Phase 2)
+
+`createPushIntake({ sources, sourceSecrets, admission, cel })` compiles the push sources and a snapshot of their signing credentials. Each source needs an explicit snake_case `id`. Load `sourceSecrets` from the coordinator's secret store at startup and rebuild the snapshot during rotation. Configuration fails if two sources for one provider use the same signing credential, including overlapping rotation keys. Vendor signatures authenticate the payload. Factory binds the verified delivery to the route through its credentials.
+
+| Type | Provider filters |
+|---|---|
+| `sentry.issue_alert`, `sentry.issue_created` | `project` (as emitted by the provider, with numeric IDs expressed as strings) |
+| `pagerduty.incident_triggered` | `service` (service ID) |
+| `linear.issue_assigned` | `assignee` (required app user ID), `team` (team ID), `labels` (any of the listed label IDs) |
+| `linear.agent_session_created` | `assignee`, `team`, `labels` |
+| `slack.command`, `slack.app_mention` | `team`, `channel`, `command`, `transport` |
+
+All sources accept `repo` to set the work item's target. Signed sources accept `maxAge` as a duration, such as `10m` or `24h`. Sentry uses `data.event.datetime` or `data.event.timestamp` for alerts and `data.issue.firstSeen` for issue creation, with a 24-hour default when those fields are present. PagerDuty uses `event.occurred_at`, also with a 24-hour default. Linear and Slack's signed delivery windows are 60 seconds and five minutes respectively. For a configured maximum age, they use the signed event time when supplied and the signed delivery time otherwise. Slack defaults to `socket_mode`. Set `transport: webhook` to accept HTTP signatures.
+
+Open `openPushAdmissionStore(path)` under the coordinator's private state directory while holding its exclusive writer lock. For webhooks and relay deliveries, call `processDelivery(delivery, now, directory, coordinator, store)` before returning the transport acknowledgement or the parser's reply. The standalone `verify(delivery, now)` checks both authenticity and freshness. `processDelivery` authenticates every retry and applies freshness only to deliveries awaiting their first decision.
+
+For Slack Socket Mode, call `parse` with a connection-verified delivery containing the extracted JSON payload. Call `recordAndSubmit(observation, directory, coordinator, store)` for each observation before acknowledging. Both paths store the admission and its work request together before calling `recordIntake` and `submitWorkItem`. Call `resumePending(coordinator, store)` at startup to finish saved decisions even without a new delivery. A pending decision replays both idempotent operations. The store retains completed receipts so later retries keep the first decision.
+
+`match` exposes the decision without writing it. It uses only the source named in the verified observation. The CEL binding `event` provides normalized provider fields, `type`, `source` and `externalId`. Dedupe templates are scoped to that source.
+
+Sentry and PagerDuty requests act as their provider system principal. Slack and Linear resolve the triggering identity through the directory and require an active user with the requester role. The match result exposes `onRejected` so the transport can deliver connection guidance after recording the rejection.
