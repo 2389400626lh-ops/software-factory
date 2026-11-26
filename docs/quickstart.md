@@ -252,7 +252,7 @@ What happens:
 3. GitHub sends you back to the local page. The terminal prints `Install <slug>: https://github.com/apps/<slug>/installations/new`.
 4. Open that link and install the App on **only** your repository. The command waits until it sees the installation, then prints `Saved installation <id>.`
 
-The App asks for: checks write, pull requests write, contents write, and read access to metadata, issues and statuses. It's private, so only your account can install it, and it uses no webhook: the factory polls GitHub.
+The App asks for write access to checks, pull requests, contents and issues (it comments on the issue to report the run's status), and read access to metadata and statuses. It's private, so only your account can install it, and it uses no webhook: the factory polls GitHub.
 
 **Where it's stored.** The App's metadata goes in `~/.config/agentrail/github-apps/<slug>@github.com.json` (or under `$XDG_CONFIG_HOME`), and that file is readable only by you. On macOS, the private key, client secret and webhook secret go into the Keychain (service `agentrail-github-app:github.com/<slug>`). On Linux, they stay in that file. To check what's stored:
 
@@ -314,10 +314,10 @@ Most messages appear in the `factory up` terminal or in the run's **Timeline** t
 | The first agent stage fails: `the Docker egress gateway image agentrail-egress-gateway:local isn't built on this machine` | The gateway image is missing, or Docker isn't running: the factory can't tell these two apart. | Start Docker. If it is running, build the gateway (step 4). Then open the run and choose **Try again**. |
 | `factory up: factory-net was not found. Build it …, put it on PATH, or set FACTORY_NET_BIN.` | `factory` can't find the git proxy next to itself. | Keep `bin/factory-net` beside `bin/factory`, or set `FACTORY_NET_BIN=/path/to/factory-net`. From source, build it (see [From source](#from-source)). |
 | `factory up: no model API key in the environment (ANTHROPIC_API_KEY or OPENAI_API_KEY): agent stages will fail at their first model call`, and the `agents:` line ends `(no keys)` | The key wasn't in `factory up`'s environment. | Stop the factory and start it again with `ANTHROPIC_API_KEY=… factory up --agents …`. |
-| `factory up: No matching local GitHub App` | No App is stored on this machine. | Run `factory github-app create --preset 1b` (step 6). |
-| `factory up: Expected one GitHub App installation; install the app first` | The App exists but isn't installed. | Install it on your repository: `https://github.com/apps/<slug>/installations/new`. |
+| `factory up: No GitHub App is stored on this machine` | You haven't created the App on this machine. | Run `factory github-app create --preset 1b` (step 6). |
+| `factory up: The GitHub App <slug> isn't installed yet` | The App exists but isn't installed. | Open the link the message gives and install the App on your repository. |
 | `factory up: Could not list issues for <owner>/<repo>` (repeated) | The App can't read the repository: it's installed elsewhere, or `filter.repos` in `factory.yaml` names the wrong repository. | Install the App on that repository, or fix `filter.repos`. |
-| You labelled an issue, and no run appears after a minute | The issue wasn't admitted. The label must be exactly `factory`, and the issue must be open. Whoever adds the label needs write access or more. A label added by a bot is ignored. | Check those, then remove the label and add it again. When the requester lacks write access, the factory also tries to comment on the issue to say so. |
+| You labelled an issue, and no run appears after a minute | The issue wasn't admitted. The label must be exactly `factory`, and the issue must be open. Whoever adds the label needs write access or more. A label added by a bot is ignored. | Check those, then remove the label and add it again. When the requester lacks write access, the factory comments on the issue to say so. |
 | `--agents needs a .factory/ directory at or above …` | `factory up` ran outside your clone. | `cd` into the clone that holds `.factory/`. |
 | The run is **blocked (gate_failed)** | A gate kept failing after the agent's two retries. | Open the **Gates** tab: it shows the failing command and its output. Fix the cause (often the runner image: a missing dependency or tool), then choose **Try again**. |
 | The run is **blocked (budget_exceeded)** | The run reached `max_cost_usd`, or the daily budget is spent. | Raise the limit in `.factory/factory.yaml` and restart `factory up`. Or wait until the next day. |

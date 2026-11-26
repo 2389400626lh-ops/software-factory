@@ -52,7 +52,7 @@ The defaults are the least the milestone needs. `preset: "1a"` is the default. `
 | `pull_requests` | read | **write** | 1a reads the PR, its diff, files and labels to build a `Change` and match verify-only work by label or author. 1b opens PRs and comments on them through the effectors (§9 Milestone 1b). |
 | `contents` | read | **write** | 1a fetches base and head for the verifier checkout. 1b pushes `factory/<run>/*` branches through the git proxy, which also enforces the branch prefix (§5.6). |
 | `metadata` | read | read | Required by GitHub for every App: repository listing, default branch. |
-| `issues` | read | read | 1b intake reads labeled or assigned issues; 1a reads the work item an issue-linked PR names. PR comments go through `pull_requests: write`, so issues stay read-only. If the factory must comment on plain issues, raise this to write. |
+| `issues` | read | **write** | 1a reads the work item an issue-linked PR names. 1b intake reads labeled or assigned issues, and the factory comments on the issue itself: one status comment per run, updated in place, and a reply when an issue isn't admitted. Comments on PRs go through `pull_requests: write`. |
 | `statuses` | read | read | `required_checks` must see commit statuses as well as check runs, because some CI still reports statuses. |
 
 Not requested: `workflows` (contents write can't change `.github/workflows/`, and `protected_paths` blocks those paths anyway), `administration`, `actions`, `members`, and any organization permission.
