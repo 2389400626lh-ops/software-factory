@@ -219,6 +219,10 @@ export function createDispatcher(options: DispatcherOptions) {
     for (const wake of [...waiters]) wake();
   }
 
+  /** A lease that ended or was renewed needs its assignment reply no more. */
+  const forget = (record: AccessRecord) =>
+    replies.delete(JSON.stringify([record.worker, record.claimId]));
+
   // ── Leases ─────────────────────────────────────────────────────────────────────────────────
 
   /**
@@ -443,6 +447,7 @@ export function createDispatcher(options: DispatcherOptions) {
     }
     await revoke(record);
     await records.update(record.leaseId, (r) => ({ ...r, closed: { at: clock(), why } }));
+    forget(record);
   }
 
   /** The run's accepted head for `ref`: a recorded report's, or a live lease's close. */
@@ -952,6 +957,7 @@ export function createDispatcher(options: DispatcherOptions) {
         });
       }
       // Recorded: the session closes (its snapshot stays), and every grant goes.
+      forget(rec);
       await revoke(rec);
       await records.update(leaseId, (r) => ({ ...r, closed: { at: clock(), why: "reported" } }));
       await core.leases.release(fence);
@@ -1054,7 +1060,7 @@ export function createDispatcher(options: DispatcherOptions) {
       }
       if (!rec.renewed) {
         await records.update(rec.leaseId, (r) => ({ ...r, renewed: true }));
-        replies.delete(JSON.stringify([worker, rec.claimId]));
+        forget(rec);
       }
       await extendAccess(rec, renewed.lease.expires);
       const renewal: LeaseRenewal = {
