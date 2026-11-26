@@ -484,6 +484,48 @@ describe("factory up --agents: an issue to a merged pull request", () => {
     ).toBe(true);
   }, 120_000);
 
+  it("waits for GitHub auto-merge when a required check is pending at approval", async () => {
+    s = await setup(dir, FIX);
+    s.forge.requireCheck("CI passed");
+    const runId = await labelAndStart(s);
+    await approvePlan(s, runId);
+    await until(s, runId, (d) => !!openApproval(d, "review"), "the change review");
+    const pull = s.forge.pulls[0];
+    if (!pull) throw new Error("Missing pull request");
+    const headSha = s.forge.headOf(pull);
+    s.forge.review(pull.number, REVIEWER, "APPROVED");
+    await s.started.agents?.pollOnce();
+
+    const waiting = await until(
+      s,
+      runId,
+      (d) =>
+        d.events.some(
+          (e) =>
+            e.type === "effect.succeeded" &&
+            e.payload.effect === "github.merge_pull_request" &&
+            e.payload.result?.status === "queued",
+        ) || d.run.status === "failed",
+      "the queued merge",
+    );
+    expect(waiting.run.status).not.toBe("failed");
+    expect(waiting.events.some((e) => e.type === "change.resolved")).toBe(false);
+    expect(pull.autoMerge).toEqual({ head: headSha, mergeMethod: "SQUASH" });
+    expect(s.forge.refSha("refs/heads/main")).toBe(s.forge.baseSha);
+
+    s.forge.passRequiredCheck();
+    const done = await until(s, runId, (d) => d.run.status === "succeeded", "succeeded");
+    expect(done.events.find((e) => e.type === "change.resolved")?.payload).toMatchObject({
+      resolution: "merged",
+      headSha,
+      mergeSha: headSha,
+      observedVia: "poll",
+    });
+    expect(
+      s.forge.requests.filter((r) => r.method === "PUT" && r.path.endsWith("/merge")),
+    ).toHaveLength(1);
+  }, 120_000);
+
   it("loads --prices into the model proxy, and warns at startup when a capped model has no price", async () => {
     s = await setup(dir, FIX, {
       maxCostUsd: 5,

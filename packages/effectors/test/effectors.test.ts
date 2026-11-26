@@ -135,6 +135,49 @@ function recorded(exchanges: Exchange[], fake?: Awaited<ReturnType<typeof create
 function graph(operation: string, data: unknown, variables?: unknown): Exchange {
   return { path: "/graphql", method: "POST", operation, request: variables, response: { data } };
 }
+
+const mergeEffect = "github.merge_pull_request";
+const approveMerge = { approval, params: { number: 8, method: "rebase" } };
+const autoMergeRequest = { mergeMethod: "REBASE" };
+const pendingCheck = 'Required status check "CI passed" is expected.';
+const blockedPR = {
+  ...mergePR,
+  mergeStateStatus: "BLOCKED",
+  reviewDecision: "APPROVED",
+  state: "OPEN",
+  autoMergeRequest: null,
+  statusCheckRollup: null,
+  potentialMergeCommit: null,
+};
+
+function refusedMerge(message: string): Exchange {
+  return {
+    path: `${path}/pulls/8/merge`,
+    method: "PUT",
+    request: { sha: headSha, merge_method: "rebase" },
+    response: { message },
+    status: 405,
+  };
+}
+
+function enableAutoMerge(error?: string): Exchange {
+  const exchange = graph(
+    "enablePullRequestAutoMerge(",
+    { enablePullRequestAutoMerge: { pullRequest: { ...mergePR, autoMergeRequest } } },
+    {
+      input: {
+        pullRequestId: graphPR.id,
+        expectedHeadOid: headSha,
+        mergeMethod: "REBASE",
+        clientMutationId: `${runId}:apply:1:${mergeEffect}`,
+      },
+    },
+  );
+  return error === undefined
+    ? exchange
+    : { ...exchange, response: { errors: [{ message: error }] } };
+}
+
 function getPR(data: unknown) {
   return graph(
     "repository(",
@@ -399,6 +442,113 @@ ${ownMarker}`,
     };
     expect(await fake.apply(effect, { approval, params: { number: 8 } })).toEqual(expected);
     expect(await fake.apply(effect, { approval, params: { number: 8 } })).toEqual(expected);
+    fake.done();
+  });
+
+  it("enables auto-merge for an expected check and recovers the active request on redelivery", async () => {
+    const fake = recorded([
+      getPR(mergePR),
+      refusedMerge(pendingCheck),
+      getPR(blockedPR),
+      enableAutoMerge(),
+      getPR(mergePR),
+      refusedMerge(pendingCheck),
+      getPR({ ...blockedPR, autoMergeRequest }),
+    ]);
+    const queued = { ok: true, result: { ...pr, status: "queued" }, externalUrl: prUrl };
+    expect(await fake.apply(mergeEffect, approveMerge)).toEqual(queued);
+    expect(await fake.apply(mergeEffect, approveMerge)).toEqual(queued);
+    fake.done();
+  });
+
+  for (const message of [
+    'Required status check "CI passed" has failed.',
+    "At least 1 approving review is required.",
+    "Pull Request is not mergeable",
+    `${pendingCheck} At least 1 approving review is required.`,
+  ]) {
+    it(`keeps the direct merge refusal when GitHub says ${message}`, async () => {
+      const fake = recorded([getPR(mergePR), refusedMerge(message)]);
+      expect(await fake.apply(mergeEffect, approveMerge)).toEqual({
+        ok: false,
+        error: { code: "not_mergeable", message },
+        retryable: false,
+      });
+      fake.done();
+    });
+  }
+
+  it("does not enable auto-merge when another required check has failed", async () => {
+    const fake = recorded([
+      getPR(mergePR),
+      refusedMerge('Required status check "CI passed" is in progress.'),
+      getPR({
+        ...blockedPR,
+        potentialMergeCommit: {
+          statusCheckRollup: {
+            contexts: {
+              nodes: [
+                { isRequired: true, status: "IN_PROGRESS", conclusion: null },
+                { isRequired: true, status: "COMPLETED", conclusion: "FAILURE" },
+              ],
+              pageInfo: { hasNextPage: false },
+            },
+          },
+        },
+      }),
+    ]);
+    expect(await fake.apply(mergeEffect, approveMerge)).toMatchObject({
+      ok: false,
+      error: { code: "not_mergeable" },
+      retryable: false,
+    });
+    fake.done();
+  });
+
+  for (const blocker of [{ reviewDecision: "REVIEW_REQUIRED" }, { mergeStateStatus: "DIRTY" }]) {
+    it(`does not enable auto-merge with ${Object.values(blocker)[0]}`, async () => {
+      const fake = recorded([
+        getPR(mergePR),
+        refusedMerge(pendingCheck),
+        getPR({ ...blockedPR, ...blocker }),
+      ]);
+      expect(await fake.apply(mergeEffect, approveMerge)).toMatchObject({
+        ok: false,
+        error: { code: "not_mergeable" },
+        retryable: false,
+      });
+      fake.done();
+    });
+  }
+
+  it("explains the repository setting when GitHub disallows auto-merge", async () => {
+    const fake = recorded([
+      getPR(mergePR),
+      refusedMerge(pendingCheck),
+      getPR(blockedPR),
+      enableAutoMerge("Auto merge is not allowed for this repository"),
+    ]);
+    expect(await fake.apply(mergeEffect, approveMerge)).toMatchObject({
+      ok: false,
+      error: { code: "auto_merge_disabled", message: expect.stringContaining("Allow auto-merge") },
+      retryable: false,
+    });
+    fake.done();
+  });
+
+  it("reports head movement between the pending-check read and enabling auto-merge", async () => {
+    const fake = recorded([
+      getPR(mergePR),
+      refusedMerge(pendingCheck),
+      getPR(blockedPR),
+      enableAutoMerge("Head SHA did not match"),
+      getPR({ ...blockedPR, headRefOid: mergeSha }),
+    ]);
+    expect(await fake.apply(mergeEffect, approveMerge)).toMatchObject({
+      ok: false,
+      error: { code: "head_moved" },
+      retryable: false,
+    });
     fake.done();
   });
 
