@@ -7,9 +7,11 @@
  *   push records once taken (it survives the session's close);
  * - an index by fence, by the worker's claim id, and by attempt (every lease granted for it);
  * - the open leases, whose access the sweep revokes once they are no longer live, and the closed
- *   ones whose revocation failed, which the sweep retries until every grant is gone;
+ *   ones with a grant whose revocation isn't confirmed (it failed, or this process has no adapter
+ *   for it yet), which the sweep retries until each is revoked or has lapsed;
  * - an upload receipt per blob a lease uploaded (`UploadReceipt` in `@agentrail/sync`);
- * - the run's accepted head per push ref, with its provenance.
+ * - the run's accepted head per push ref, with its provenance; a live lease's close writes it in
+ *   the transaction that checks the lease is still live (R1a-H7).
  *
  * They are local to the coordinator's store, in its `lease` bucket beside core's lease rows (whose
  * keys are run streams, `run:<id>`; none of these keys starts so). A replica never needs them: it
@@ -43,6 +45,12 @@ export type AccessRecord = {
   git?: { sessionId: string; frozen: boolean };
   model?: { id: string };
   dataPlane?: { grantId: string };
+  /**
+   * The broker was configured when the lease was granted, so it may hold the lease's deadline and
+   * tokens (P2-07): their revocation is owed even by a process started without the broker.
+   * Absent on older records: owed when this process has a broker.
+   */
+  broker?: boolean;
   /** The frozen session's push records, taken before a report was checked or the lease closed. */
   snapshot?: { pushes: GitPushRecord[]; at: number };
   /**
@@ -50,8 +58,17 @@ export type AccessRecord = {
    * revocation succeeded; until then `unrevoked` names those still to retry.
    */
   closed?: { at: number; why: "reported" | "released" | "expired" | "canceled" | "failed" };
-  /** Grants whose revocation failed (an unreachable data plane): the sweep retries them. */
+  /**
+   * Grants whose revocation isn't confirmed: it failed (an unreachable data plane, a broker that
+   * counted failed upstream revocations), or this process has no adapter for the grant (a restart
+   * without it). The sweep retries each until its own adapter confirms it, or it has lapsed.
+   */
   unrevoked?: GrantKind[];
+  /**
+   * When a pending grant lapses on its own, where that is later than the hard cap and one TTL
+   * (the broker's upstream tokens: its `pendingUntil`), in ms.
+   */
+  lapses?: Partial<Record<GrantKind, number>>;
 };
 
 /** Whether two fences name the same lease, holder included. */
@@ -90,6 +107,30 @@ async function read<T>(tx: StoreTransaction, key: string): Promise<T | undefined
 }
 const write = (tx: StoreTransaction, key: string, value: unknown) =>
   tx.put("lease", key, JSON.stringify(value));
+
+/**
+ * Whether `fence` is the stream's current lease at `now`, without renewing it: core's lease row,
+ * read as core's `permits` reads it (`packages/core/src/leases.ts`), inside the caller's
+ * transaction.
+ */
+export async function leaseState(
+  tx: StoreTransaction,
+  fence: Fence,
+  now: number,
+): Promise<{ live: boolean; expires: number }> {
+  const raw = await tx.get("lease", fence.stream);
+  if (raw === undefined) return { live: false, expires: 0 };
+  const lease = JSON.parse(raw) as Fence & { expires: number; grantedAt?: number };
+  const generation = Number((await tx.get("clock", "generation")) ?? 1);
+  const held =
+    lease.holder === fence.holder &&
+    lease.epoch === fence.epoch &&
+    lease.generation === fence.generation &&
+    lease.generation === generation &&
+    lease.expires > now &&
+    (lease.grantedAt === undefined || now >= lease.grantedAt);
+  return { live: held, expires: held ? lease.expires : 0 };
+}
 
 export function leaseRecords(store: EventStore) {
   const tx = <T>(work: (tx: StoreTransaction) => Promise<T>) => store.transaction(work);
@@ -203,9 +244,17 @@ export function leaseRecords(store: EventStore) {
         await write(t, headKey(runId, ref), next);
       });
     },
-    /** A live lease's close: its frozen snapshot's last accepted push is the run's head now. */
-    acceptHead(head: AcceptedHead) {
-      return tx((t) => write(t, headKey(head.runId, head.ref), { current: head }));
+    /**
+     * A live lease's close: its frozen snapshot's last accepted push is the run's head now, only
+     * if `fence` is still the stream's live lease, checked in the same transaction (R1a-H7), so
+     * no lease granted after it ended can have written a head in between. Returns whether it did.
+     */
+    acceptHead(head: AcceptedHead, fence: Fence, clock: () => number) {
+      return tx(async (t) => {
+        if (!(await leaseState(t, fence, clock())).live) return false;
+        await write(t, headKey(head.runId, head.ref), { current: head });
+        return true;
+      });
     },
   };
 }
