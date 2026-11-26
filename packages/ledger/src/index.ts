@@ -1,5 +1,6 @@
 export * from "./classify.ts";
 export * from "./entries.ts";
+export * from "./findings.ts";
 export * from "./insights.ts";
 export * from "./jsonl.ts";
 export * from "./merge.ts";
