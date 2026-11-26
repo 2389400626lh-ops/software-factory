@@ -15,8 +15,11 @@
  *   at once; one that can't reach the coordinator keeps it going until the deadline.
  * - **Reports** go through the local outbox: a report waits there while the coordinator is
  *   unreachable and is sent again byte for byte. A worker behind the relay uploads every blob the
- *   outcome names first, under the lease. A refusal of a report from an attempt that had already
- *   lost its lease is expected; any other refusal is reported as an error.
+ *   outcome names first, under the lease. A report sent again (from the outbox) goes first, with
+ *   no uploads: if it landed, its receipt answers it even after the lease ended, when an upload
+ *   would be refused (M1); only a `blob_missing` answer uploads the blobs and sends it once more.
+ *   A refusal of a report from an attempt that had already lost its lease is expected; any other
+ *   refusal is reported as an error.
  * - **Shutdown** hands every attempt back unfinished (`release`), so it runs again at once.
  * - **Git.** The executor's `GitProxy` is this runner's adapter: `open` returns the lease's
  *   session (its URL rewritten for the relay), `pushes` reads the lease's own push records
@@ -206,19 +209,35 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
     return true;
   }
 
-  /** Sends one report: its uploads, then the report. Kept in the outbox while unanswered. */
-  function deliver(entry: OutboxEntry): Promise<void> {
+  /**
+   * Sends one report, kept in the outbox while unanswered. The first send uploads the outcome's
+   * blobs, then reports. A replay (`again`) reports first: a report that landed is answered from
+   * its receipt, and a lease that ended refuses uploads, so uploading first would never reach the
+   * receipt (M1). Only `blob_missing` uploads them and reports once more.
+   */
+  function deliver(entry: OutboxEntry, again = false): Promise<void> {
     const inFlight = sending.get(entry.leaseId);
     if (inFlight) return inFlight;
-    const run = (async () => {
-      if (!(await upload(entry))) return;
-      let r: Awaited<ReturnType<WorkerService["report"]>>;
+    const send = async () => {
       try {
-        r = await service.report(worker, entry.fence, entry.report);
+        return await service.report(worker, entry.fence, entry.report);
       } catch (error) {
         // A throw is a bug, not an outage: it isn't sent again.
         await outbox.delete(entry.leaseId);
         throw error;
+      }
+    };
+    const run = (async () => {
+      let r: Awaited<ReturnType<WorkerService["report"]>> | undefined;
+      if (again) {
+        r = await send();
+        // The uploads didn't all land before: upload them now (a refused one leaves the report
+        // waiting), then report again.
+        if (!r.ok && r.error.code === "blob_missing" && options.leaseBlobs) r = undefined;
+      }
+      if (r === undefined) {
+        if (!(await upload(entry))) return;
+        r = await send();
       }
       if (r.ok) {
         await outbox.delete(entry.leaseId);
@@ -240,7 +259,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
   /** Sends again every report still waiting for its answer. */
   async function flush() {
     for (const entry of await outbox.list())
-      if (!sending.has(entry.leaseId)) await deliver(entry).catch(onError);
+      if (!sending.has(entry.leaseId)) await deliver(entry, true).catch(onError);
   }
 
   async function execute(attempt: Attempt) {
@@ -282,8 +301,9 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
   function start(assignment: AttemptAssignment, first: Instant, answered: Instant) {
     const lease = assignment.lease;
     const deadline = clocks ? leaseDeadline(lease, first, answered, options.marginMs) : undefined;
-    if (deadline?.passed(at())) {
-      // The reply came after its own deadline: hand it back unrun.
+    if (stopping || deadline?.passed(at())) {
+      // The reply came after its own deadline, or once this worker was stopping (a claim still
+      // in flight at shutdown): hand it back unrun.
       const released = service
         .release(worker, lease.fence, "shutdown")
         .catch(onError)

@@ -5,30 +5,42 @@
  * what it reported after checking it against the request it kept and the git proxy's push
  * records.
  *
- * - **Claims** match a ready agent attempt to the worker's granted pools and tags, its sandbox
- *   providers and harnesses, and the pool's cap. The grant claims core's lease (holder = the
- *   worker), records `lease.granted` with a lease id naming the full fence, builds the request as
- *   the one-process scheduler did, and opens the lease's access: a git session, a model token,
- *   and for a worker behind the relay a data-plane grant, each lapsing at the lease's expiry (the
- *   session one TTL later) and never past the hard cap. A grant that fails after the claim revokes
- *   what it opened and releases the lease (`unavailable`).
+ * - **Every call names a lease the caller holds** (H1): the fence's holder is the worker the
+ *   transport proved, and the lease's record matches every field of the fence. Another worker's
+ *   lease is never renewed, reported, released or closed on its behalf.
+ * - **Claims** match a ready agent attempt to the worker's welcomed pools intersected with the
+ *   grant proved for this very call (H8), its tags, its sandbox providers and harnesses, and the
+ *   pool's cap. Admission reads a pool's count and reserves its slot with no other admission
+ *   between the two (H5). The grant claims core's lease (holder = the worker), records
+ *   `lease.granted` with a lease id naming the full fence, builds the request as the one-process
+ *   scheduler did, and opens the lease's access: a git session, a model token, and for a worker
+ *   behind the relay a data-plane grant, each lapsing at the lease's expiry (the session one TTL
+ *   later) and never past the hard cap. A grant that fails after the claim revokes what it opened
+ *   (the data-plane grant too when its install answered as failed) and releases the lease
+ *   (`unavailable`).
  * - **Retried claims** (problem 6) are answered from memory, by authenticated worker and claim id,
  *   until the lease's first renewal: only while the lease is live and held by that worker, with
- *   the time left (`remainingMs`). After a restart the reply is gone; a retried claim whose lease
- *   was never renewed revokes its access and releases it (`stale_fence`, `released`).
+ *   the time left (`remainingMs`). The answer is installed before anything is awaited, so a retry
+ *   racing its original gets the same assignment (H5). After a restart the reply is gone; a
+ *   retried claim whose lease was never renewed revokes its access and releases it
+ *   (`stale_fence`, `released`).
  * - **Renewals** move the access with the lease, later only and within the cap. A renewal of an
  *   attempt that is no longer the run's (a cancel) closes the lease (`stale_fence`, `canceled`).
  * - **Reports** (problem 7) are answered from their receipt first: the same bytes get the first
  *   answer (`duplicate`) even after the lease ended, other bytes are `invalid_report`. A new
  *   report needs a live fence. The dispatcher freezes the lease's git session, snapshots its push
  *   records, checks every named blob's upload receipt (a remote worker's), rebuilds a `git/change`
- *   from the request and the snapshot (or the run's accepted head when this session pushed
- *   nothing), and records `agent_outcome` with the digest of `{ worker, fence, report }`. A report
- *   under a lease that ended while another was granted for the attempt records
- *   `lease.conflict_detected`, once.
+ *   from the request and the snapshot (or the run's accepted head when this session accepted no
+ *   push), and records `agent_outcome` with the digest of `{ worker, fence, report }`. A head is
+ *   taken only from evidence the coordinator holds, frozen and complete (H6): a remote worker
+ *   with no coordinator session, a proxy that can't freeze, or records cut short (`record_limit`)
+ *   make a `git/change` `invalid_report`. A report under a lease that ended while another was
+ *   granted for the attempt records `lease.conflict_detected`, once.
  * - **The sweep** (every scheduler round, and at startup before the data plane opens) reclaims
- *   attempts whose lease ran out (`lease.expired`: the run is `stalled`) and revokes the access of
- *   every lease that is no longer live.
+ *   attempts whose lease ran out (`lease.expired`: the run is `stalled`), revokes the access of
+ *   every lease that is no longer live or whose attempt is no longer the run's (a cancel whose
+ *   worker stopped renewing), and retries every revocation that failed (H7): a failed one stays in
+ *   the lease's record until it succeeds or the hard cap has passed.
  */
 import type { NodeId, Sha256, StageInstance } from "@agentrail/contracts";
 import { type Fence, type Json, requestDigest } from "@agentrail/core";
@@ -57,7 +69,13 @@ import type {
   WorkerService,
   WorkerWelcome,
 } from "./contract.ts";
-import { type AccessRecord, type LeaseUpload, leaseRecords } from "./dispatch-records.ts";
+import {
+  type AccessRecord,
+  type GrantKind,
+  type LeaseUpload,
+  leaseRecords,
+  sameFence,
+} from "./dispatch-records.ts";
 import {
   type AgentCurrent,
   AgentIOTimeout,
@@ -142,6 +160,8 @@ export type LeaseAccess = {
       id: string;
       peerId: string;
       expiresAt: number;
+      /** The latest a renewal may move it to, fixed at install: the lease's hard cap. */
+      maxExpiresAt?: number;
       gitSessionId?: string;
       modelToken?: string;
     }): Promise<Result<void>>;
@@ -165,6 +185,12 @@ export type DispatcherOptions = {
   access?: LeaseAccess;
   /** How often a long-polled claim looks again when nothing wakes it. Default 250 ms. */
   pollMs?: number;
+  /**
+   * Told when a claim was granted a lease and starts preparing its request (the repository's
+   * base, the inputs), which may take a while: the scheduler stops waiting for its own worker's
+   * claim then (M7).
+   */
+  onPreparing?(worker: NodeId): void;
   onError?(error: unknown): void;
 };
 
@@ -194,6 +220,19 @@ const hardCap = (from: number, request: AgentStageRequest) =>
   (request.limits.maxMinutes === undefined
     ? 6 * 3_600_000
     : request.limits.maxMinutes * 60_000 + 600_000);
+
+/** A frozen session's push records, and what they prove. */
+type Evidence = { pushes: GitPushRecord[]; frozen: boolean; complete: boolean };
+
+/** factory-net's sign that it stopped keeping records (`record_limit: N updates omitted`). */
+const omitted = (p: GitPushRecord) =>
+  p.ref === "[omitted]" || (p.reason ?? "").startsWith("record_limit");
+
+/** Evidence a head may be taken from: frozen, so nothing lands after it, and with every record. */
+const trustworthy = (e: Evidence) => e.frozen && e.complete;
+
+const lastPush = (pushes: readonly GitPushRecord[], ref: string) =>
+  [...pushes].reverse().find((p) => p.ref === ref && p.accepted);
 
 export function createDispatcher(options: DispatcherOptions) {
   const { engine } = options;
@@ -276,7 +315,12 @@ export function createDispatcher(options: DispatcherOptions) {
 
   // ── Access ─────────────────────────────────────────────────────────────────────────────────
 
-  /** Opens the lease's access; on any failure, revokes what it opened and says why. */
+  /**
+   * Opens the lease's access. Each grant's id is kept in the lease's record as it is opened, the
+   * data-plane grant's before it is installed (its id is ours, so an install whose answer was lost
+   * is revoked too); on any failure the caller closes the lease, which revokes what the record
+   * names and keeps retrying what it couldn't revoke.
+   */
   async function openAccess(
     record: AccessRecord,
     grant: WorkerGrant,
@@ -285,17 +329,10 @@ export function createDispatcher(options: DispatcherOptions) {
     const { request, leaseId, cap } = record;
     let git: GitSession | undefined;
     let model: { id: string; token: string; expiresAt: number } | undefined;
-    const failed = async (step: string, error: { code: string; message: string }) => {
-      await revoke({
-        ...record,
-        ...(git ? { git: { sessionId: git.id, frozen: false } } : {}),
-        ...(model ? { model: { id: model.id } } : {}),
-      });
-      return {
-        ok: false as const,
-        error: { code: error.code, message: `${step}: ${error.message}` },
-      };
-    };
+    const failed = (step: string, error: { code: string; message: string }) => ({
+      ok: false as const,
+      error: { code: error.code, message: `${step}: ${error.message}` },
+    });
     try {
       if (access.git) {
         const g = access.git;
@@ -331,15 +368,17 @@ export function createDispatcher(options: DispatcherOptions) {
       }
       if (grant.relay && access.dataPlane) {
         const id = `dp:${leaseId}`;
+        await records.update(leaseId, (r) => ({ ...r, dataPlane: { grantId: id } }));
         const installed = await access.dataPlane.installGrant({
           id,
           peerId: grant.key,
           expiresAt: Math.min(expiresAt, cap),
+          // Without it factory-net fixes the grant's expiry, and no renewal could move it.
+          maxExpiresAt: cap,
           ...(git ? { gitSessionId: git.id } : {}),
           ...(model ? { modelToken: model.token } : {}),
         });
         if (!installed.ok) return failed("install the data-plane grant", installed.error);
-        await records.update(leaseId, (r) => ({ ...r, dataPlane: { grantId: id } }));
       }
     } catch (error) {
       return failed("open the lease's access", {
@@ -379,30 +418,104 @@ export function createDispatcher(options: DispatcherOptions) {
     }
   }
 
-  /** Revokes every grant of a lease. Each lapses on its own clock anyway. */
-  async function revoke(record: AccessRecord) {
-    const steps: Promise<unknown>[] = [];
-    if (record.git && access.git) steps.push(access.git.proxy.close(record.git.sessionId));
-    if (record.model && access.model) steps.push(access.model.revoke(record.model.id));
-    if (record.dataPlane && access.dataPlane)
-      steps.push(access.dataPlane.revokeGrant(record.dataPlane.grantId));
-    if (access.broker) steps.push(access.broker.revokeLease(record.runId, record.leaseId));
-    for (const r of await Promise.allSettled(steps)) if (r.status === "rejected") onError(r.reason);
+  /** A grant answer that says it wasn't done. `not_found`: it is gone already. */
+  const refused = (value: unknown) =>
+    !!value &&
+    typeof value === "object" &&
+    "ok" in value &&
+    value.ok === false &&
+    (value as { error?: { code?: unknown } }).error?.code !== "not_found";
+
+  /**
+   * Revokes the lease's grants (`only`: those named), and returns the ones whose revocation
+   * failed: each lapses on its own clock anyway, but a failed one is kept and retried (H7).
+   */
+  async function revoke(record: AccessRecord, only?: readonly GrantKind[]): Promise<GrantKind[]> {
+    const steps: [GrantKind, () => Promise<unknown>][] = [];
+    const want = (kind: GrantKind) => only === undefined || only.includes(kind);
+    const git = access.git;
+    const model = access.model;
+    const plane = access.dataPlane;
+    const broker = access.broker;
+    if (record.git && git && want("git")) {
+      const id = record.git.sessionId;
+      steps.push(["git", () => git.proxy.close(id)]);
+    }
+    if (record.model && model && want("model")) {
+      const id = record.model.id;
+      steps.push(["model", () => model.revoke(id)]);
+    }
+    if (record.dataPlane && plane && want("dataPlane")) {
+      const id = record.dataPlane.grantId;
+      steps.push(["dataPlane", () => plane.revokeGrant(id)]);
+    }
+    if (broker && want("broker"))
+      steps.push(["broker", () => broker.revokeLease(record.runId, record.leaseId)]);
+    const settled = await Promise.allSettled(steps.map(([, step]) => Promise.resolve().then(step)));
+    const failed: GrantKind[] = [];
+    settled.forEach((r, i) => {
+      const kind = (steps[i] as [GrantKind, unknown])[0];
+      if (r.status === "rejected") {
+        onError(r.reason);
+        failed.push(kind);
+      } else if (refused(r.value)) {
+        onError(new Error(`${record.leaseId}: ${kind} wasn't revoked: ${JSON.stringify(r.value)}`));
+        failed.push(kind);
+      }
+    });
+    return failed;
   }
 
-  /** Freezes the lease's session (no push lands after it) and keeps its push records. */
+  /** Marks a lease closed with the grants still to revoke; closed once, its first reason kept. */
+  async function closed(
+    leaseId: string,
+    why: NonNullable<AccessRecord["closed"]>["why"],
+    unrevoked: GrantKind[],
+  ) {
+    await records.update(leaseId, (r) => {
+      const { unrevoked: _old, ...rest } = r;
+      return {
+        ...rest,
+        closed: r.closed ?? { at: clock(), why },
+        ...(unrevoked.length > 0 ? { unrevoked } : {}),
+      };
+    });
+  }
+
+  /**
+   * Retries the revocations that failed. Past the hard cap (and the session's one TTL after it)
+   * every grant has lapsed on its own clock, so nothing is left to retry.
+   */
+  async function retryRevocations() {
+    for (const rec of await records.unrevoked()) {
+      const left = clock() >= rec.cap + ttl ? [] : await revoke(rec, rec.unrevoked ?? []);
+      await records.update(rec.leaseId, (r) => {
+        const { unrevoked: _old, ...rest } = r;
+        return left.length > 0 ? { ...rest, unrevoked: left } : rest;
+      });
+    }
+  }
+
+  /**
+   * Freezes the lease's session (no push lands after it) and keeps its push records, with what
+   * the evidence is worth: `frozen` only when the proxy froze the session, `complete` only when
+   * the proxy kept every record (factory-net keeps 256 per session and then appends one marked
+   * `record_limit`, so a later push could be missing and an older head look like the last one).
+   */
   async function freezeAndSnapshot(
     record: AccessRecord,
-  ): Promise<Result<GitPushRecord[] | undefined, WorkerRefusal>> {
+  ): Promise<Result<Evidence | undefined, WorkerRefusal>> {
     const proxy = access.git?.proxy;
     if (!record.git || !proxy) return ok(undefined);
     const sessionId = record.git.sessionId;
-    if (!record.git.frozen && proxy.freeze) {
-      const frozen = await proxy.freeze(sessionId);
-      if (!frozen.ok)
-        return refuse("unavailable", `can't freeze the git session: ${frozen.error.message}`, {
+    let frozen = record.git.frozen;
+    if (!frozen && proxy.freeze) {
+      const done = await proxy.freeze(sessionId);
+      if (!done.ok)
+        return refuse("unavailable", `can't freeze the git session: ${done.error.message}`, {
           retryAfterMs: heartbeatMs,
         });
+      frozen = true;
       await records.update(record.leaseId, (r) =>
         r.git ? { ...r, git: { ...r.git, frozen: true } } : r,
       );
@@ -414,28 +527,28 @@ export function createDispatcher(options: DispatcherOptions) {
       });
     const at = clock();
     await records.update(record.leaseId, (r) => ({ ...r, snapshot: { pushes: pushes.value, at } }));
-    return ok(pushes.value);
+    return ok({ pushes: pushes.value, frozen, complete: !pushes.value.some(omitted) });
   }
-
-  const lastPush = (pushes: readonly GitPushRecord[], ref: string) =>
-    [...pushes].reverse().find((p) => p.ref === ref && p.accepted);
 
   /**
    * Closes a lease's access. A live lease's session is frozen and snapshotted first, and its last
-   * accepted push becomes the run's head; an ended lease's pushes never do.
+   * accepted push becomes the run's head, if the evidence is complete and the lease was still
+   * live once the freeze finished (a slow freeze can outlast it); an ended lease's pushes never
+   * do. A grant whose revocation fails is kept, and the sweep retries it.
    */
   async function close(
     record: AccessRecord,
     why: NonNullable<AccessRecord["closed"]>["why"],
-    live: boolean,
+    wasLive: boolean,
   ) {
-    if (live && record.request.pushRef) {
+    if (wasLive && record.request.pushRef) {
       const snapshot = await freezeAndSnapshot(record);
+      const evidence = snapshot.ok ? snapshot.value : undefined;
       const push =
-        snapshot.ok && snapshot.value
-          ? lastPush(snapshot.value, record.request.pushRef)
+        evidence && trustworthy(evidence)
+          ? lastPush(evidence.pushes, record.request.pushRef)
           : undefined;
-      if (push && record.git)
+      if (push && record.git && (await live(record.fence)).live)
         await records.acceptHead({
           runId: record.runId,
           ref: push.ref,
@@ -445,8 +558,8 @@ export function createDispatcher(options: DispatcherOptions) {
           push,
         });
     }
-    await revoke(record);
-    await records.update(record.leaseId, (r) => ({ ...r, closed: { at: clock(), why } }));
+    const failed = await revoke(record);
+    await closed(record.leaseId, why, failed);
     forget(record);
   }
 
@@ -461,6 +574,11 @@ export function createDispatcher(options: DispatcherOptions) {
 
   // ── Claims ─────────────────────────────────────────────────────────────────────────────────
 
+  /**
+   * Whether `pool` is one this worker may serve now: the pools it was welcomed for, intersected
+   * with the grant the transport proved for this very call (H8), so a pool removed from its grant
+   * after hello is never claimed from.
+   */
   function fits(
     grant: WorkerGrant,
     said: { hello: WorkerHello; pools: readonly string[] },
@@ -468,6 +586,7 @@ export function createDispatcher(options: DispatcherOptions) {
   ) {
     const pools = said.pools;
     if (!pools.includes("*") && !pools.includes(pool.name)) return false;
+    if (grant.pools !== "*" && !grant.pools.includes(pool.name)) return false;
     const tags = pool.spec?.worker_tags ?? [];
     if (grant.tags !== "*" && !tags.every((t) => grant.tags.includes(t))) return false;
     const providers = said.hello.providers;
@@ -491,19 +610,38 @@ export function createDispatcher(options: DispatcherOptions) {
     return counts;
   }
 
+  /**
+   * Admission, one at a time: the pool's count is read and its slot reserved (`granting`) with no
+   * other admission between the two (H5), so two claims never both take a pool's last slot. The
+   * slot stays reserved until the grant's record counts it, and is released if the grant fails.
+   */
+  let admitting: Promise<unknown> = Promise.resolve();
+  function reserve(runId: string, pool: ReturnType<typeof agentPool>): Promise<boolean> {
+    const run = admitting.then(async () => {
+      if (granting.has(runId)) return false;
+      if (pool.limit !== undefined && ((await openPerPool()).get(pool.name) ?? 0) >= pool.limit)
+        return false;
+      granting.set(runId, pool.name);
+      return true;
+    });
+    admitting = run.catch(() => {});
+    return run;
+  }
+
   /** Grants one ready attempt to `worker`, or says why it can't; undefined: none is ready. */
   async function grantOne(
     worker: NodeId,
-    grant: WorkerGrant,
     said: { hello: WorkerHello; pools: readonly string[] },
     claimId: string,
   ): Promise<Result<AttemptAssignment, WorkerRefusal> | undefined> {
+    // The grant as the transport proved it for the latest call, read again on every look.
+    const grant = grants.get(worker);
+    if (!grant) return refuse("not_allowed", `${worker} holds no worker grant here.`);
     const authority = await core.authority();
     if (authority.state !== "coordinator")
       return refuse("not_coordinator", "This node is a replica; claim from its coordinator.", {
         ...(authority.following ? { coordinator: authority.following.coordinator } : {}),
       });
-    const counts = await openPerPool();
     for (const runId of await engine.active()) {
       if (granting.has(runId)) continue;
       let v = await engine.view(runId);
@@ -517,8 +655,7 @@ export function createDispatcher(options: DispatcherOptions) {
         continue;
       }
       if (!fits(grant, said, pool)) continue;
-      if (pool.limit !== undefined && (counts.get(pool.name) ?? 0) >= pool.limit) continue;
-      granting.set(runId, pool.name);
+      if (!(await reserve(runId, pool))) continue;
       try {
         const granted = await grantAttempt(worker, grant, claimId, v, cur, pool.name);
         if (granted) return granted;
@@ -589,6 +726,7 @@ export function createDispatcher(options: DispatcherOptions) {
       return true;
     };
     const keepAlive = setInterval(() => void renew().catch(onError), heartbeatMs);
+    options.onPreparing?.(worker);
     let built: Result<AgentStageRequest>;
     try {
       built = await buildRequest(engine, options.resolveRepo, fresh, attempt, controller.signal);
@@ -652,7 +790,7 @@ export function createDispatcher(options: DispatcherOptions) {
     await records.granted(record);
     const opened = await openAccess(record, grant, expires);
     if (!opened.ok) {
-      await records.update(leaseId, (r) => ({ ...r, closed: { at: clock(), why: "failed" } }));
+      await close((await records.get(leaseId)) ?? record, "failed", false);
       await engine.handle({
         key: `release:${leaseId}`,
         stream,
@@ -728,7 +866,6 @@ export function createDispatcher(options: DispatcherOptions) {
 
   async function longPoll(
     worker: NodeId,
-    grant: WorkerGrant,
     said: { hello: WorkerHello; pools: readonly string[] },
     claim: WorkClaim,
     signal: AbortSignal,
@@ -746,7 +883,7 @@ export function createDispatcher(options: DispatcherOptions) {
       : said;
     for (;;) {
       if (!(claim.free >= 1)) return ok(null);
-      const granted = await grantOne(worker, grant, asked, claim.claimId);
+      const granted = await grantOne(worker, asked, claim.claimId);
       if (granted) return granted;
       const left = until - Date.now();
       if (signal.aborted || left <= 0) return ok(null);
@@ -791,11 +928,17 @@ export function createDispatcher(options: DispatcherOptions) {
     return stale(record, "The lease has ended; the report is refused.");
   }
 
-  /** The `git/change` the coordinator builds itself, or why the reported one differs. */
+  /**
+   * The `git/change` the coordinator builds itself, or why the reported one differs. Its head
+   * comes from the coordinator's own evidence, never from the report (H6): the lease's frozen,
+   * complete push records, or, when they show this session accepted no push at all, the run's
+   * accepted head. Only the one-process worker without a coordinator-held session (Phase 1's
+   * path, where the executor opened its own) is taken at its word.
+   */
   async function checkChange(
     record: AccessRecord,
     artifact: ProducedArtifact,
-    snapshot: readonly GitPushRecord[] | undefined,
+    evidence: Evidence | undefined,
   ): Promise<Result<ProducedArtifact, WorkerRefusal>> {
     const { request } = record;
     const git = artifact.git;
@@ -803,11 +946,30 @@ export function createDispatcher(options: DispatcherOptions) {
     if (!request.pushRef)
       return refuse("invalid_report", `${artifact.name}: this attempt may not push a change.`);
     let headSha = git.headSha;
-    if (snapshot !== undefined) {
-      const push = lastPush(snapshot, request.pushRef);
-      // Nothing pushed in this session: the head an earlier lease pushed (Phase 1's resume path,
+    if (evidence === undefined) {
+      if (!record.trusted)
+        return refuse(
+          "invalid_report",
+          `${artifact.name}: this lease has no git session at the coordinator, so its head can't be checked.`,
+        );
+    } else {
+      if (!evidence.frozen)
+        return refuse(
+          "invalid_report",
+          `${artifact.name}: the git proxy can't freeze this lease's session, so its push records can't be trusted.`,
+        );
+      if (!evidence.complete)
+        return refuse(
+          "invalid_report",
+          `${artifact.name}: the git proxy omitted some of this session's push records, so its last push isn't known.`,
+        );
+      const push = lastPush(evidence.pushes, request.pushRef);
+      // This session accepted no push: the head an earlier lease pushed (Phase 1's resume path,
       // where the agent's head is unchanged and the executor confirmed the remote tip).
-      const head = push?.newSha ?? (await acceptedHead(record.runId, request.pushRef))?.sha;
+      const fresh = !evidence.pushes.some((p) => p.accepted);
+      const head =
+        push?.newSha ??
+        (fresh ? (await acceptedHead(record.runId, request.pushRef))?.sha : undefined);
       if (head === undefined)
         return refuse(
           "invalid_report",
@@ -879,7 +1041,8 @@ export function createDispatcher(options: DispatcherOptions) {
       const missing = await checkBlobs(rec, sent.outcome);
       if (missing) return missing;
       let outcome = sent.outcome;
-      const checkGit = !rec.trusted || snapshot.value !== undefined;
+      const evidence = snapshot.value;
+      const checkGit = !rec.trusted || evidence !== undefined;
       if (outcome.kind === "submitted" && checkGit) {
         const artifacts: ProducedArtifact[] = [];
         for (const a of outcome.artifacts) {
@@ -887,15 +1050,16 @@ export function createDispatcher(options: DispatcherOptions) {
             artifacts.push(a);
             continue;
           }
-          const checked = await checkChange(rec, a, snapshot.value);
+          const checked = await checkChange(rec, a, evidence);
           if (!checked.ok) return checked;
           artifacts.push(checked.value);
         }
         outcome = { ...outcome, artifacts };
       }
+      // Only trustworthy evidence names the head this report makes the run's.
       const push =
-        rec.request.pushRef && snapshot.value
-          ? lastPush(snapshot.value, rec.request.pushRef)
+        rec.request.pushRef && evidence && trustworthy(evidence)
+          ? lastPush(evidence.pushes, rec.request.pushRef)
           : undefined;
       if (push && rec.git)
         await records.pendingHead({
@@ -958,13 +1122,28 @@ export function createDispatcher(options: DispatcherOptions) {
       }
       // Recorded: the session closes (its snapshot stays), and every grant goes.
       forget(rec);
-      await revoke(rec);
-      await records.update(leaseId, (r) => ({ ...r, closed: { at: clock(), why: "reported" } }));
+      await closed(leaseId, "reported", await revoke(rec));
       await core.leases.release(fence);
       return ok({ leaseId, duplicate: false });
     } finally {
       clearInterval(finalizing);
     }
+  }
+
+  /**
+   * The lease `fence` names, when it is `worker`'s (H1): the caller is the fence's holder, and the
+   * record matches every field of the fence and names the caller. Undefined: no lease this
+   * dispatcher granted (or another worker's lease under the same epoch, which is never touched).
+   */
+  async function own(
+    worker: NodeId,
+    fence: Fence,
+  ): Promise<Result<AccessRecord | undefined, WorkerRefusal>> {
+    if (fence.holder !== worker) return refuse("not_allowed", "That lease is another worker's.");
+    const rec = await records.byFence(fence);
+    if (rec && (rec.worker !== worker || !sameFence(rec.fence, fence)))
+      return refuse("not_allowed", "That lease is another worker's.");
+    return ok(rec);
   }
 
   // ── The service ────────────────────────────────────────────────────────────────────────────
@@ -1023,19 +1202,30 @@ export function createDispatcher(options: DispatcherOptions) {
       const key = JSON.stringify([worker, claim.claimId]);
       const earlier = replies.get(key);
       if (earlier) return answerAgain(worker, await earlier);
-      const before = await records.byClaim(worker, claim.claimId);
-      if (before) return claimedBefore(before);
-      const answer = longPoll(worker, grant, said, claim, signal);
+      // The answer is installed before the first await (H5): a retry racing its original waits
+      // for the same answer instead of claiming a second attempt under the same claim id.
+      const answer = (async () => {
+        const before = await records.byClaim(worker, claim.claimId);
+        if (before) return claimedBefore(before);
+        return longPoll(worker, said, claim, signal);
+      })();
       replies.set(key, answer);
-      const result = await answer;
+      let result: Result<AttemptAssignment | null, WorkerRefusal>;
+      try {
+        result = await answer;
+      } catch (error) {
+        if (replies.get(key) === answer) replies.delete(key);
+        throw error;
+      }
       // Only an assignment is kept, until its lease's first renewal.
-      if (!result.ok || result.value === null) replies.delete(key);
+      if ((!result.ok || result.value === null) && replies.get(key) === answer) replies.delete(key);
       return result;
     },
 
     async renew(worker, fence) {
-      if (fence.holder !== worker) return refuse("not_allowed", "That lease is another worker's.");
-      const rec = await records.byFence(fence);
+      const owned = await own(worker, fence);
+      if (!owned.ok) return owned;
+      const rec = owned.value;
       const renewed = await core.leases.renew(fence, ttl);
       if (!renewed.ok) {
         if (renewed.error === "not-authority")
@@ -1072,8 +1262,9 @@ export function createDispatcher(options: DispatcherOptions) {
     },
 
     async pushes(worker, fence) {
-      if (fence.holder !== worker) return refuse("not_allowed", "That lease is another worker's.");
-      const rec = await records.byFence(fence);
+      const owned = await own(worker, fence);
+      if (!owned.ok) return owned;
+      const rec = owned.value;
       if (!rec || !(await live(fence)).live) return stale(rec, "The lease has ended.");
       const proxy = access.git?.proxy;
       if (!rec.git || !proxy) return refuse("not_allowed", "This lease has no git session.");
@@ -1092,8 +1283,9 @@ export function createDispatcher(options: DispatcherOptions) {
     },
 
     async report(worker, fence, report) {
-      if (fence.holder !== worker) return refuse("not_allowed", "That lease is another worker's.");
-      const rec = await records.byFence(fence);
+      const owned = await own(worker, fence);
+      if (!owned.ok) return owned;
+      const rec = owned.value;
       if (!rec)
         return refuse("stale_fence", "This coordinator granted no such lease.", {
           reason: "expired",
@@ -1123,10 +1315,11 @@ export function createDispatcher(options: DispatcherOptions) {
     },
 
     async release(worker, fence, reason) {
-      if (fence.holder !== worker) return refuse("not_allowed", "That lease is another worker's.");
       if (reason !== "shutdown")
         return refuse("not_allowed", "A lease is handed back only at shutdown.");
-      const rec = await records.byFence(fence);
+      const owned = await own(worker, fence);
+      if (!owned.ok) return owned;
+      const rec = owned.value;
       if (!(await live(fence)).live) return stale(rec, "The lease has ended.");
       if (rec) await close(rec, "released", true);
       const leaseId =
@@ -1148,8 +1341,9 @@ export function createDispatcher(options: DispatcherOptions) {
   // ── Lease blobs (`WORKER_ROUTES.blob`) ──────────────────────────────────────────────────────
 
   async function leaseFor(worker: NodeId, fence: Fence) {
-    if (fence.holder !== worker) return refuse("not_allowed", "That lease is another worker's.");
-    const rec = await records.byFence(fence);
+    const owned = await own(worker, fence);
+    if (!owned.ok) return owned;
+    const rec = owned.value;
     if (!rec || !(await live(fence)).live) return stale(rec, "The lease has ended.");
     return ok(rec);
   }
@@ -1234,12 +1428,22 @@ export function createDispatcher(options: DispatcherOptions) {
       const old = await records.get(cur.lease.leaseId);
       if (old && !old.closed) await close(old, "expired", false);
     }
-    // Within one heartbeat of a lease's expiry, and at startup before the data plane opens.
+    // Within one heartbeat of a lease's expiry, and at startup before the data plane opens. A
+    // live lease is checked against the run too (H7): one whose attempt is no longer the run's (a
+    // cancel) loses its access now, even if its worker has stopped renewing.
     for (const rec of await records.open()) {
-      if (opts.skip?.(rec.leaseId) || granting.has(rec.runId)) continue;
-      if ((await live(rec.fence)).live) continue;
-      await close(rec, "expired", false);
+      if (opts.skip?.(rec.leaseId) || granting.has(rec.runId) || reporting.has(rec.leaseId))
+        continue;
+      if (!(await live(rec.fence)).live) {
+        await close(rec, "expired", false);
+        continue;
+      }
+      if (current(await engine.view(rec.runId), rec)) continue;
+      await close(rec, "canceled", true);
+      await core.leases.release(rec.fence);
+      kick();
     }
+    await retryRevocations();
     if (did) kick();
     return did;
   }

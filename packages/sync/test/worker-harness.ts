@@ -19,6 +19,7 @@ import {
   gitChangeHash,
   type LeaseAccess,
   memoryBlobStore,
+  memoryOutbox,
   sha256Hex,
   type WorkClaim,
   type WorkerHello,
@@ -68,9 +69,18 @@ export async function factoryWith(pools?: Record<string, unknown>): Promise<Comp
   return compiled.value;
 }
 
-export async function coordinatorFor(options: { factory?: CompiledFactory; ttlMs?: number } = {}) {
+export async function coordinatorFor(
+  options: {
+    factory?: CompiledFactory;
+    ttlMs?: number;
+    /** No git proxy at the coordinator: leases get no git session. */
+    noGit?: boolean;
+    /** The fake git proxy's options (a record limit, no freeze, a slow freeze). */
+    git?: Parameters<typeof fakeGitProxy>[1];
+  } = {},
+) {
   const clock = { now: START };
-  const git = fakeGitProxy(clock);
+  const git = fakeGitProxy(clock, options.git);
   const plane = fakeDataPlane(clock);
   const models = fakeModelTokens(clock);
   /** The broker's lease deadlines, in epoch seconds (P2-07). */
@@ -81,14 +91,18 @@ export async function coordinatorFor(options: { factory?: CompiledFactory; ttlMs
   const errors: unknown[] = [];
   const factory = options.factory ?? (await factoryWith());
   const access: LeaseAccess = {
-    git: {
-      proxy: git.proxy,
-      credential: async () => ({
-        ok: true,
-        value: { token: "test-token-forge", expiresAt: clock.now + 3_600_000 },
-      }),
-      reach: () => "docker",
-    },
+    ...(options.noGit
+      ? {}
+      : {
+          git: {
+            proxy: git.proxy,
+            credential: async () => ({
+              ok: true as const,
+              value: { token: "test-token-forge", expiresAt: clock.now + 3_600_000 },
+            }),
+            reach: () => "docker" as const,
+          },
+        }),
     model: models.model,
     dataPlane: plane.plane,
     broker: {
@@ -306,6 +320,7 @@ export function workerFor(
   const service = workerClient({ transport: link.transport, coordinator });
   const remote = leaseBlobs({ transport: link.transport, coordinator });
   const local = memoryBlobStore();
+  const outbox = memoryOutbox();
   const mono = { now: 0 };
   const timers = manualTimers();
   const errors: unknown[] = [];
@@ -324,6 +339,7 @@ export function workerFor(
     hello,
     clocks: { wall: () => c.clock.now, monotonic: () => mono.now },
     leaseBlobs: { local, remote },
+    outbox,
     claimWaitMs: 0,
     timers,
     gitRemote: (url) => relayGitRemote(url, "http://127.0.0.1:7071"),
@@ -337,6 +353,7 @@ export function workerFor(
     service,
     remote,
     local,
+    outbox,
     runner,
     mono,
     timers,

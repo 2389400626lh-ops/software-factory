@@ -2255,14 +2255,14 @@ export const OUTCOME_UNKNOWN: OutcomeUnknown = "outcome_unknown";
 export const EFFECT_AMBIGUITY_MS: EffectAmbiguityMs = 120_000;
 
 /**
- * What a repeated delivery of the effector may do. Undeclared: `lookup`, except an effector that
- * requires approval, which must be `idempotent` (ADR-0018; the scheduler refuses any other
- * declaration), so a composition root that passes effectors without their declarations keeps a
- * merge's own retries (its `checks_pending` wait) and its immediate redelivery.
+ * What a repeated delivery of the effector may do. Undeclared: `lookup`, the cautious reading,
+ * whether or not the effector requires approval (M6). An effector that requires approval must
+ * declare itself `idempotent` (ADR-0018): the scheduler refuses to start with one that declares
+ * anything else or nothing, so no approved write is quietly redelivered at once on a guess. The
+ * composition roots pass the GitHub merge's declaration (`EFFECTOR_SHAPES` in `factory up`).
  */
 export const guaranteeOf = (deps: Pick<DomainDeps, "effectors">, effect: string): EffectGuarantee =>
-  deps.effectors.guarantee?.(effect) ??
-  (deps.effectors.requiresApproval(effect) ? "idempotent" : "lookup");
+  deps.effectors.guarantee?.(effect) ?? "lookup";
 
 /**
  * A `lookup` effect's failure that may have left its call landed (ADR-0018, problem 5): a
@@ -2580,6 +2580,17 @@ function act(
       const cur = s.current;
       if (cur.kind !== "blocked") refuse("not_applicable", "Retry applies to a blocked run.");
       const b = cur as Extract<Current, { kind: "blocked" }>;
+      // A run blocked on an effect nobody could settle retries that effect, under its own key
+      // (H4): entering the stage again would start a new attempt, and a new provider marker
+      // (`open_pr:1` becoming `open_pr:2`) would miss a call that landed under the first.
+      if (b.reason === OUTCOME_UNKNOWN) {
+        if (b.effect === undefined)
+          refuse(
+            "not_applicable",
+            "The run is blocked on an effect whose outcome is unknown, but the block doesn't name it; retry it by its key.",
+          );
+        return retryEffect(m, b.effect as string);
+      }
       // After the merge: watch the live gates again (a new window), the merged change as it is.
       const live = b.stage === undefined ? undefined : stageDef(m, b.stage.id);
       if (live?.kind === "verify_live") {

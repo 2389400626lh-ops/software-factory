@@ -16,7 +16,11 @@
  *    aborted;
  * 5. lets the in-process worker claim attempts while it has free slots: every agent attempt is
  *    granted through `WorkerService` (the dispatcher), here or to a worker in another process
- *    (ADR-0014), and runs through the `AgentStageExecutor` with heartbeats that renew its lease;
+ *    (ADR-0014), and runs through the `AgentStageExecutor` with heartbeats that renew its lease.
+ *    A round waits for a claim only until its lease is granted: preparing the request (the
+ *    repository's base, the inputs) may be slow, so it goes on in the background, one claim at a
+ *    time, counted as in-flight work, and the next round's timers, effects and sweep don't wait
+ *    for it (M7);
  * 6. after the merge, looks at the forge through the `ForgeObserver` (observe.ts), at most once
  *    per `observeMs` per subject, in the background: a merge in the merge queue until the queue
  *    merges it (out of the queue counts only when seen twice in a row), each `verify_live` gate
@@ -106,17 +110,20 @@ export type SchedulerOptions = {
 };
 
 /**
- * ADR-0018: an effector that requires approval must be `idempotent`. A `lookup` effect can still
- * duplicate when the forge commits the first call after a redelivery's lookup, so one declared
- * `lookup` (or `at_least_once`) may never carry an approval, and the scheduler refuses to start.
- * An undeclared one is accepted, as in Phase 1, so a composition root that passes effectors
- * without their declarations keeps working; the domain still treats it as `lookup` for its waits.
+ * ADR-0018: an effector that requires approval must declare itself `idempotent`. A `lookup` effect
+ * can still duplicate when the forge commits the first call after a redelivery's lookup, so one
+ * declared `lookup` (or `at_least_once`) may never carry an approval, and the scheduler refuses to
+ * start. So does one that declares nothing (M6): the domain would read it as `lookup`, and an
+ * approved write's guarantee is never a guess. An effector without approval may stay undeclared
+ * (`lookup`), as in Phase 1.
  */
 export function checkEffectors(effectors: readonly Effector[]): void {
   for (const e of effectors)
-    if (e.requiresApproval && e.guarantee !== undefined && e.guarantee !== "idempotent")
+    if (e.requiresApproval && e.guarantee !== "idempotent")
       throw new Error(
-        `${e.name} requires approval, so it must be idempotent, not ${e.guarantee} (ADR-0018)`,
+        e.guarantee === undefined
+          ? `${e.name} requires approval, so it must declare its guarantee: idempotent (ADR-0018)`
+          : `${e.name} requires approval, so it must be idempotent, not ${e.guarantee} (ADR-0018)`,
       );
 }
 
@@ -140,6 +147,10 @@ export function createScheduler(options: SchedulerOptions) {
   /** Consecutive looks that found a queued merge out of its queue, by merge effect key. */
   const outOfQueue = new Map<string, number>();
   const observeStop = new AbortController();
+  /** The in-process worker's claims in flight (M7): one at a time, prepared beside the rounds. */
+  let claiming: Promise<void> | undefined;
+  /** Told when the in-process worker's claim starts preparing a granted attempt's request. */
+  let preparing: (() => void) | undefined;
   let stopping = false;
   let wake: (() => void) | undefined;
   const report = (e: unknown) => options.onError?.(e);
@@ -154,6 +165,9 @@ export function createScheduler(options: SchedulerOptions) {
     heartbeatMs,
     ...(options.access ? { access: options.access } : {}),
     ...(options.node ? { node: options.node } : {}),
+    onPreparing: (worker) => {
+      if (worker === options.workerId) preparing?.();
+    },
     onError: report,
   });
   /**
@@ -603,13 +617,47 @@ export function createScheduler(options: SchedulerOptions) {
     }
     // The in-process worker takes what is ready, while it has free slots; a worker in another
     // process is woken to look.
-    if (!stopping && local && (await local.poll())) did = true;
+    if (!stopping && local && (await claim(local))) did = true;
     workers.kick();
     return did;
   }
 
+  /**
+   * Starts the in-process worker's claims unless some are in flight, and waits until they finish
+   * or one of them was granted a lease and is preparing its request. The rest goes on beside the
+   * rounds, counted in `inFlight`; an attempt it starts runs the next round at once. Returns
+   * whether it granted or started anything.
+   */
+  async function claim(worker: NonNullable<typeof local>): Promise<boolean> {
+    if (claiming) return false;
+    let granted!: () => void;
+    const prepared = new Promise<true>((resolve) => {
+      granted = () => resolve(true);
+    });
+    preparing = granted;
+    let finished = false;
+    const done: Promise<void> = worker
+      .poll()
+      .then((started) => {
+        if (started) kick();
+        return started;
+      })
+      .catch((error: unknown) => {
+        report(error);
+        return false;
+      })
+      .then((started) => {
+        if (claiming === done) claiming = undefined;
+        if (preparing === granted) preparing = undefined;
+        finished = started;
+      });
+    claiming = done;
+    return Promise.race([done.then(() => finished), prepared]);
+  }
+
   function inFlight(): Promise<unknown>[] {
     return [
+      ...(claiming ? [claiming] : []),
       ...(local?.inFlight() ?? []),
       ...[...passes.values()].map((p) => p.done),
       ...observing.values(),
@@ -623,7 +671,7 @@ export function createScheduler(options: SchedulerOptions) {
     rerun(passId: string, gates: string[]) {
       rerun.set(passId, gates);
     },
-    inFlight: () => (local?.count() ?? 0) + passes.size + observing.size,
+    inFlight: () => (claiming ? 1 : 0) + (local?.count() ?? 0) + passes.size + observing.size,
     /**
      * The coordinator's `WorkerService` (ADR-0014): what the worker routes serve, with `admit`
      * for the identity the transport proved and `sweep` for startup, before the data plane opens.
@@ -668,6 +716,8 @@ export function createScheduler(options: SchedulerOptions) {
       for (const p of passes.values()) p.controller.abort();
       observeStop.abort();
       await Promise.allSettled([...inFlight(), stopped]);
+      // A claim that was still preparing at the stop hands its attempt back: wait for that too.
+      await Promise.allSettled(local?.inFlight() ?? []);
     },
   };
 }

@@ -13,6 +13,7 @@ import {
   type ProducedArtifact,
 } from "@agentrail/workflow";
 import { describe, expect, it } from "vitest";
+import { WORKER_ROUTES } from "../src/contract.ts";
 import {
   type Coordinator,
   coordinatorFor,
@@ -335,7 +336,7 @@ describe("lease blobs", () => {
       { transport: "tailnet", host: "mini" },
       {
         method: "PUT",
-        path: `/worker/blobs/${held}`,
+        path: WORKER_ROUTES.blob.replace(":hash", held),
         headers: { "x-factory-lease": JSON.stringify(a.lease.fence) },
         body: new TextEncoder().encode("not those bytes"),
       },
