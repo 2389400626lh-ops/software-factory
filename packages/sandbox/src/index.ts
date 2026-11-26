@@ -57,6 +57,7 @@ export type SandboxSpec = {
   labels?: Labels;
   /** Time remaining after create returns. Expiration destroys the sandbox. */
   ttlMs: number;
+  /** Omit to create a sandbox with no network access. */
   network?: EgressPolicy;
   ports?: readonly number[];
 };

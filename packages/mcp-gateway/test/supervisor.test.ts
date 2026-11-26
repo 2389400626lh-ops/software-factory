@@ -12,6 +12,7 @@ import { spikeDeployment } from "./fixtures.ts";
 
 const options = {
   deployment: spikeDeployment,
+  hostPort: 59000,
   name: "sf-p2-09-gateway",
   network: "sf-p2-09-net",
   signingKeyFile: "/test/gateway-client.pem",
@@ -88,7 +89,7 @@ it("restarts an exited container and removes the replacement on cancellation", a
   ]);
   expect(launches[0]).toMatchObject({
     image: PINNED_GATEWAY_IMAGE,
-    publish: { host: "127.0.0.1", port: 0, containerPort: 59000 },
+    publish: { host: "127.0.0.1", port: 59000, containerPort: 59000 },
     config: { target: "/etc/agentgateway/config.yaml", readOnly: true },
     signingKey: {
       source: options.signingKeyFile,
@@ -164,4 +165,39 @@ it("removes the container and suppresses runner error details when waiting fails
   );
   expect(result).toEqual({ ok: false, error: { code: "wait_failed" } });
   expect(removed).toEqual(["started"]);
+});
+
+it("rejects an ephemeral port before launching", async () => {
+  const fail = async () => {
+    throw Error("unexpected Docker call");
+  };
+  expect(
+    await superviseGateway(
+      { ...options, hostPort: 0 },
+      { start: fail, wait: fail, remove: fail },
+      new AbortController().signal,
+    ),
+  ).toMatchObject({ ok: false, error: { code: "invalid_launch" } });
+});
+it("resets the restart budget after a minute of uptime", async () => {
+  const controller = new AbortController();
+  let clock = 0,
+    starts = 0;
+  const result = await superviseGateway(
+    options,
+    {
+      async start() {
+        return String(++starts);
+      },
+      async wait(id) {
+        if (id === "4") clock += 60000;
+        if (id === "5") controller.abort();
+      },
+      async remove() {},
+    },
+    controller.signal,
+    () => clock,
+  );
+  expect(result.ok).toBe(true);
+  expect(starts).toBe(5);
 });

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  defaultAgentsFactoryDir,
+  loadAgent,
+  permissionPolicy,
+} from "../../agent-stage/src/index.ts";
+import {
   CLAUDE_CODE_EXEC_CAPABILITIES,
   CODEX_EXEC_CAPABILITIES,
   capabilityMatrixMarkdown,
@@ -152,15 +157,32 @@ describe("OpenCode invocation", () => {
       edit: { "*": "deny", "./.factory-out/**": "allow" },
       bash: "deny",
     });
-    expect(opencodeProtocol().stateFiles("ses_123", base)).toEqual([
-      "data/opencode/storage/session/**/*.json",
-      "data/opencode/storage/message/**/*.json",
-      "data/opencode/storage/part/**/*.json",
-    ]);
+    expect(OPENCODE_EXEC_CAPABILITIES.sessions.resumeAcrossSandboxes).toBe("none");
+    expect(opencodeProtocol().stateFiles("ses_123", base)).toEqual([]);
   });
 });
 
 describe("Pi invocation", () => {
+  it("limits the shipped triage policy to unrestricted read tools", async () => {
+    const triage = await loadAgent(defaultAgentsFactoryDir(), "triage");
+    if (!triage.ok) throw Error(triage.error.message);
+    const permissions = permissionPolicy(triage.value.meta, "read_only");
+    const args = piProtocol().invocation({ spec: { ...base, permissions }, prompt: "p" }).args;
+    expect(args[args.indexOf("--tools") + 1]).toBe("read,find,grep");
+    expect(PI_EXEC_CAPABILITIES.approvals.enforcement).toBe("whole-tool");
+  });
+
+  it("drops a whole tool for a pattern deny", () => {
+    const args = piProtocol().invocation({ spec: base, prompt: "p" }).args;
+    expect(args[args.indexOf("--tools") + 1]).toBe("read,edit,write");
+    expect(
+      piProtocol().invocation({
+        spec: { ...base, permissions: { ...base.permissions, denyTools: ["*(private/**)"] } },
+        prompt: "p",
+      }).args,
+    ).toContain("--no-tools");
+  });
+
   it("builds --mode json -p with isolation flags, tool allowlist, resume and proxy env", () => {
     const inv = piProtocol({ thinking: "medium" }).invocation({
       spec: {

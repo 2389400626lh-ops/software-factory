@@ -301,6 +301,7 @@ export function createPiJsonMapper(options: PiMapperOptions = {}): ProtocolMappe
   };
 
   return {
+    emitUnknownRecords: true,
     map(rec) {
       switch (rec.type) {
         case "session":

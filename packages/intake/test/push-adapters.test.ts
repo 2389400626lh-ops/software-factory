@@ -331,3 +331,17 @@ describe("authenticated vendor payloads", () => {
     });
   });
 });
+
+it("ignores an authenticated unsupported Sentry resource", () => {
+  const incoming = signed(fixtures[0], {
+    action: "created",
+    data: { installation: { id: "123" } },
+  });
+  const result = sentryAdapter.verify(
+    { ...incoming, headers: { ...incoming.headers, "sentry-hook-resource": "installation" } },
+    secrets,
+    now,
+  );
+  if (!result.ok) throw Error(result.message);
+  expect(sentryAdapter.parse(result.delivery)).toMatchObject({ ok: true, observations: [] });
+});

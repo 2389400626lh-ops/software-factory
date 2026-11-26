@@ -372,7 +372,7 @@ describe("Pi --mode json mapping", () => {
 });
 
 describe("turn tracker edge cases", () => {
-  it("a mapper exception or garbage becomes a non-fatal error; unknown events stay raw", () => {
+  it("counts unknown Codex records without publishing them", () => {
     const { events, state } = replayTurn({
       harness: "codex",
       lines: [
@@ -384,9 +384,7 @@ describe("turn tracker edge cases", () => {
     });
     expect(state.malformedLines).toBe(2);
     expect(state.unknownLines).toBe(1);
-    expect(ofType(events, "raw")).toMatchObject([
-      { rawType: "future.event", payload: { type: "future.event" } },
-    ]);
+    expect(ofType(events, "raw")).toEqual([]);
     expect(state.error?.code).toBe("no_terminal_event");
     expect(checkEventInvariants(events)).toEqual([]);
   });
@@ -415,4 +413,14 @@ describe("turn tracker edge cases", () => {
     });
     expect(state.error?.code).toBe("spawn_failed");
   });
+});
+
+it("counts unknown Claude records without publishing them", () => {
+  const { events, state } = replayTurn({
+    harness: "claude-code",
+    lines: fixtureLines("claude/unknown.synthetic.jsonl"),
+  });
+  expect(state.unknownLines).toBe(1);
+  expect(state.status).toBe("completed");
+  expect(ofType(events, "raw")).toEqual([]);
 });

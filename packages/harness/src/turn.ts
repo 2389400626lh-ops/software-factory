@@ -37,7 +37,7 @@ export interface Terminal {
 }
 
 export interface MappedRecord {
-  /** False when the record's type is not one the mapper knows. Kept raw and counted. */
+  /** False when the record's type is not one the mapper knows. Counted in diagnostics. */
   readonly known: boolean;
   readonly events: readonly HarnessEventBody[];
   readonly terminal?: Terminal;
@@ -45,6 +45,7 @@ export interface MappedRecord {
 
 /** Maps one harness record to event bodies. Stateful per turn; never throws on odd input. */
 export interface ProtocolMapper {
+  readonly emitUnknownRecords?: boolean;
   map(record: { readonly type: string } & Readonly<Record<string, unknown>>): MappedRecord;
 }
 
@@ -281,7 +282,7 @@ export function createTurnTracker(options: TurnTrackerOptions): TurnTracker {
       }
       if (!mapped.known) {
         unknownLines += 1;
-        if (mapped.events.length === 0) {
+        if (options.mapper.emitUnknownRecords && mapped.events.length === 0) {
           accept({ type: "raw", rawType: parsed.value.type, payload: parsed.value }, out);
         }
       }

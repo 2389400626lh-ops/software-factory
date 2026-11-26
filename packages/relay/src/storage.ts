@@ -4,7 +4,12 @@ export type Payload = { receivedAt: number; headers: Record<string, string>; bod
 export type Delivery = Payload & { seq: number };
 /** Inclusive relay sequence numbers for one endpoint. They do not describe provider order. */
 export type MissingRange = { from: number; through: number };
-export type Page = { deliveries: Delivery[]; dropped: number; missing: MissingRange[] };
+export type Page = {
+  head: number;
+  deliveries: Delivery[];
+  dropped: number;
+  missing: MissingRange[];
+};
 type CursorState = { seq: number; acked: number; dropped: number };
 
 /** Sequence allocation, retention deletion, and the ack cursor are transactional. Between
@@ -19,7 +24,7 @@ export function deliveryPage(state: CursorState, after: number, deliveries: Deli
   }
   if (deliveries.length < pageSize && state.seq > cursor)
     missing.push({ from: cursor + 1, through: state.seq });
-  return { deliveries, dropped: state.dropped, missing };
+  return { deliveries, head: state.seq, dropped: state.dropped, missing };
 }
 export interface RelayStore {
   register(id: string, key: string): void;

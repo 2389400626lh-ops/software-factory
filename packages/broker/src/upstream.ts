@@ -97,6 +97,8 @@ export interface UpstreamTokenSource {
    * the earlier grant is handed out again, and those tokens are revoked.
    */
   replaceGrant(key: GrantKey, grant: Grant | undefined): Promise<RevocationResult>;
+  /** Retain lease ids for revocation retries while any upstream issuance can still be live. */
+  latestExpiry(scopes: readonly string[]): number;
   /**
    * Ends a run: cancels its queued requests, forgets its tokens and revokes
    * them where the upstream supports it. Safe to repeat; a repeat retries the
@@ -621,6 +623,15 @@ export function createUpstreamTokenSource(
         else await vault.put(key, { refreshToken: grant.refreshToken, scopes: [...grant.scopes] });
       });
       return retire(dropped);
+    },
+
+    latestExpiry(scopes) {
+      let expiry = 0;
+      for (const scope of scopes) {
+        for (const issuance of outstanding.get(scope) ?? [])
+          expiry = Math.max(expiry, issuance.expiresAt);
+      }
+      return expiry;
     },
 
     async revokeRun(runId) {

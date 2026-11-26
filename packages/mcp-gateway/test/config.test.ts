@@ -7,9 +7,9 @@ import { spikeDeployment } from "./fixtures.ts";
 const golden = readFileSync(
   new URL("../../../spikes/gateway/gateway/config.yaml", import.meta.url),
   "utf8",
-);
+).replaceAll(/host: http:\/\/upstream-(?:wiki|tracker):/g, "host: http://127.0.0.1:");
 
-it("reproduces the spike's complete gateway config from its grants", () => {
+it("reproduces the spike config with MCP transports on loopback", () => {
   const result = generateGatewayConfig(spikeDeployment);
   expect(result.ok).toBe(true);
   if (!result.ok) return;
@@ -109,4 +109,19 @@ it("rejects ambiguous YAML instead of linting a silently overwritten mapping", (
     ok: false,
     error: { code: "invalid_yaml" },
   });
+});
+
+it("requires HTTPS for a remote MCP endpoint", () => {
+  for (const [endpoint, ok] of [
+    ["http://upstream.example/mcp", false],
+    ["http://127.0.0.1.example/mcp", false],
+    ["http://[::1]/mcp", true],
+  ] as const) {
+    expect(
+      generateGatewayConfig({
+        ...spikeDeployment,
+        upstreams: spikeDeployment.upstreams.map((u) => ({ ...u, endpoint })),
+      }).ok,
+    ).toBe(ok);
+  }
 });

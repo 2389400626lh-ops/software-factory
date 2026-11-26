@@ -216,3 +216,46 @@ it("requires a requester bound at intake for cross-channel separation of duties"
     ),
   ).toMatchObject({ ok: false, error: { code: "approval_unsatisfiable" } });
 });
+
+it("lets a human approve a system request on a restricted channel", () => {
+  const policies = approvalPolicies({ directory: directoryView(team()) });
+  const req = input(
+    { approvers: { static: ["role:approver"] }, channels: ["web"] },
+    {
+      parties: { ...parties, requester: { kind: "system", id: "schedule" } },
+      resolverInputs: { owner },
+    },
+  );
+  const opened = policies.open(req);
+  if (!opened.ok) throw Error(opened.error.message);
+  expect(
+    policies.decide(
+      openedState(req.approvalId, req.bindsTo, opened.value),
+      { ...decision(owner), authenticatedBy: { kind: "owner_socket" } },
+      req.parties,
+    ),
+  ).toMatchObject({ accepted: true, state: { status: "satisfied" } });
+});
+it("lets the exact authenticated unbound GitHub requester withdraw", () => {
+  const policies = approvalPolicies({ directory: directoryView(team()) });
+  const req = input({ approvers: { static: ["role:approver"] } }, { resolverInputs: { owner } });
+  const opened = policies.open(req);
+  if (!opened.ok) throw Error(opened.error.message);
+  const state = openedState(req.approvalId, req.bindsTo, opened.value);
+  for (const login of ["alice", "other"]) {
+    expect(
+      policies.decide(
+        state,
+        {
+          ...decision(login, {
+            channel: "github_review",
+            decision: "reject",
+            comment: "Withdrawing the request",
+          }),
+          authenticatedBy: { kind: "github", login, id: 42 },
+        },
+        req.parties,
+      ).accepted,
+    ).toBe(login === "alice");
+  }
+});

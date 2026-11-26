@@ -43,8 +43,12 @@ export function writePrivateFile(path: string, data: Uint8Array, exclusive = fal
 }
 
 /** Small local deployment, one coordinator writer per file. */
-export function createFileRunStore(path: string): RunStore {
+export function createFileRunStore(
+  path: string,
+  now = () => Math.floor(Date.now() / 1000),
+): RunStore {
   type Stored = Omit<RunRecord, "tokens"> & {
+    pruneAfter?: number;
     tokens: [string, { exp: number; leaseId?: string }][];
   };
   function load(): Map<string, Stored> {
@@ -65,7 +69,24 @@ export function createFileRunStore(path: string): RunStore {
     },
     set(id, record) {
       const records = load();
-      records.set(id, { ...record, tokens: [...record.tokens] });
+      const previous = records.get(id);
+      const row: Stored = { ...record, tokens: [...record.tokens] };
+      records.set(id, row);
+      const at = now();
+      for (const [key, ended] of records) {
+        if (!ended.ended) continue;
+        if (ended.pruneAfter === undefined) {
+          // Also stamp legacy tombstones on their first write after upgrade.
+          let until = at + 86400;
+          for (const lease of ended.leases) until = Math.max(until, lease.cap);
+          if (key === id && previous) {
+            for (const [, token] of previous.tokens) until = Math.max(until, token.exp);
+          }
+          ended.pruneAfter = until;
+        }
+        if (Math.max(ended.pruneAfter, ended.upstreamExpiry ?? 0) <= at && key !== id)
+          records.delete(key);
+      }
       writePrivateFile(path, Buffer.from(JSON.stringify([...records])));
     },
   };

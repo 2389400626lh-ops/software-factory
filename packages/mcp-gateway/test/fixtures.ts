@@ -17,8 +17,12 @@ export const spikeDeployment: GatewayDeployment = {
     { server: "wiki", tools: ["search_pages"] },
   ],
   upstreams: [
-    { server: "tracker", resource: TRACKER_RESOURCE },
-    { server: "wiki", resource: WIKI_RESOURCE },
+    {
+      server: "tracker",
+      resource: TRACKER_RESOURCE,
+      endpoint: `http://127.0.0.1:${PORTS.tracker}/mcp`,
+    },
+    { server: "wiki", resource: WIKI_RESOURCE, endpoint: `http://127.0.0.1:${PORTS.wiki}/mcp` },
   ],
   coordinator: {
     issuer: RUN_ISSUER,
