@@ -107,7 +107,7 @@ export type ApiErrorCode =
   | "internal";
 
 /** Errors the client adds: the socket didn't answer, or answered nonsense. */
-export type ClientErrorCode = "unreachable" | "timeout" | "bad_response";
+export type ClientErrorCode = "unreachable" | "timeout" | "bad_response" | "aborted";
 
 export interface NetError {
   code: ApiErrorCode | ClientErrorCode | (string & {});

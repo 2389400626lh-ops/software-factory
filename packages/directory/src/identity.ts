@@ -25,6 +25,8 @@ export function sameIdentity(a: Identity, b: Identity): boolean {
     if (a.id !== undefined && b.id !== undefined) return a.id === b.id;
     return a.login.toLowerCase() === b.login.toLowerCase();
   }
+  if (a.kind === "tailnet" && b.kind === "tailnet" && a.id !== undefined && b.id !== undefined)
+    return a.id === b.id;
   return a.kind === b.kind && identityPrincipal(a).id === identityPrincipal(b).id;
 }
 
@@ -52,6 +54,7 @@ export function stableSubject(identity: Identity): boolean {
     case "linear":
       return Boolean(identity.organization && identity.user);
     case "tailnet":
-      return false; // The shared contract currently carries only a login.
+      // WhoIs's `UserProfile.ID`, as decimal text (`TailnetIdentity.id`); a login can be reassigned.
+      return typeof identity.id === "string" && /^[1-9][0-9]*$/.test(identity.id);
   }
 }
