@@ -3,7 +3,7 @@
  * cut, and how a Phase 1 store's history becomes commits.
  */
 import type { EventEnvelope, EventId, NodeId } from "@agentrail/contracts";
-import { type JournalEntry, journal, type StoreTransaction } from "@agentrail/store";
+import { type JournalEntry, journal, PHASE1_SCHEMA, type StoreTransaction } from "@agentrail/store";
 import { canonical } from "./canonical.ts";
 import { tick } from "./clock.ts";
 import {
@@ -167,9 +167,13 @@ export async function commitBytes(tx: StoreTransaction, ref: CommitRef) {
  * 3. every queue row still pending, each as an `enqueue`.
  *
  * Receipts and rows go in as many commits as `limit` needs. The caller writes the `start` commit
- * after them, with the baseline this returns. The store's own flag (`clock/legacy-commits`, set
- * by its schema migration) says whether there is anything to import; without it the baseline is
- * zero.
+ * after them, with the baseline this returns. The store's schema version says whether there is
+ * anything to import: a Phase 1 store is still at Phase 1's version, and this transaction moves it
+ * on (`activateJournal`). So until the import commits, a Phase 1 binary can open the store; after
+ * it, only this one can. Any other store has a zero baseline.
+ *
+ * Phase 1 recorded no delivery attempts, so a pending effect row may already have been delivered.
+ * Their keys are kept (`clock/legacy-effects`) for `dispatch`, which holds the ones that must wait.
  */
 export async function importLegacy(
   tx: StoreTransaction,
@@ -178,8 +182,8 @@ export async function importLegacy(
   limit: number,
 ): Promise<Baseline> {
   const baseline: Baseline = { events: 0, receipts: 0, rows: 0 };
-  if ((await tx.get("clock", "legacy-commits")) !== "pending") return baseline;
-  if (!tx.pending || !tx.entries)
+  if ((await tx.schema?.()) !== PHASE1_SCHEMA) return baseline;
+  if (!tx.pending || !tx.entries || !tx.activateJournal)
     throw new Error("this store can't list its Phase 1 rows, so its history can't be imported");
 
   let after: number | string = 0;
@@ -210,10 +214,13 @@ export async function importLegacy(
     await tx.put("receipt", key, JSON.stringify(receipt));
     receipts.push(receipt);
   }
-  const rows: QueueChange[] = (await tx.pending()).map(({ kind, key, due, body }) => ({
+  const pending = await tx.pending();
+  const rows: QueueChange[] = pending.map(({ kind, key, due, body }) => ({
     op: "enqueue",
     row: { kind, key, due, body },
   }));
+  const effects = pending.filter((row) => row.kind === "effect").map((row) => row.key);
+  if (effects.length > 0) await tx.put("clock", "legacy-effects", JSON.stringify(effects));
   baseline.receipts = receipts.length;
   baseline.rows = rows.length;
 
@@ -238,6 +245,6 @@ export async function importLegacy(
   }
   await batches(receipts, (items) => ({ receipts: items }));
   await batches(rows, (items) => ({ queue: items }));
-  await tx.put("clock", "legacy-commits", "done");
+  await tx.activateJournal();
   return baseline;
 }

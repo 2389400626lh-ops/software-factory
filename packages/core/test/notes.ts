@@ -13,7 +13,7 @@ import {
 import { withStores } from "./stores.ts";
 
 export type Note =
-  | { op: "add"; text: string; wait?: number; silent?: boolean }
+  | { op: "add"; text: string; wait?: number; silent?: boolean; effect?: string }
   | { op: "result"; key: string; result: Json }
   | { op: "nothing" };
 type Views = { notes: string[]; results: Json[] };
@@ -39,7 +39,7 @@ export const notes: Domain<Note, Views> = {
     if (b.op === "nothing") return [];
     if (b.op === "result")
       return [{ type: "note.result", typeVersion: 1, payload: { key: b.key, result: b.result } }];
-    const { text, wait, silent } = b;
+    const { text, wait, silent, effect } = b;
     return [
       {
         type: "note.added",
@@ -48,18 +48,21 @@ export const notes: Domain<Note, Views> = {
           text,
           ...(wait === undefined ? {} : { wait }),
           ...(silent ? { silent } : {}),
+          ...(effect === undefined ? {} : { effect }),
         },
       },
     ];
   },
   intents(e) {
     if (e.type !== "note.added") return {};
-    const p = e.payload as { text: string; wait?: number; silent?: boolean };
+    const p = e.payload as { text: string; wait?: number; silent?: boolean; effect?: string };
     if (p.silent) return {};
     // `wait`: a receiver that can only look for an earlier post lets that call settle first.
+    // `effect`: the post this row makes, when a note asks again for one an earlier note made.
     const wait = p.wait === undefined ? {} : { redeliverAfterMs: p.wait };
+    const same = p.effect === undefined ? {} : { effectKey: p.effect };
     return {
-      effects: [{ key: `post-${e.id}`, request: p.text, ...wait }],
+      effects: [{ key: `post-${e.id}`, request: p.text, ...wait, ...same }],
       timers: [
         {
           key: `remind-${e.id}`,

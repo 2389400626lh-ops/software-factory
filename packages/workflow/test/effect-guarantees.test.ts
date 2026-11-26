@@ -27,6 +27,7 @@ function fakeForge(clock: { now: number }) {
   const calls: { effect: string; key: string }[] = [];
   const failures = new Map<string, number>();
   let crash: ((request: EffectRequest) => boolean) | undefined;
+  let lost: { when: (request: EffectRequest) => boolean; visibleInMs: number } | undefined;
   let next = 100;
   const url = (n: number) => `https://github.example/${REPO}/pull/${n}`;
   const result = (item: Item, headSha = "a".repeat(40)): EffectResult => ({
@@ -76,6 +77,17 @@ function fakeForge(clock: { now: number }) {
           crash = undefined;
           return new Promise<EffectResult>(() => {});
         }
+        // The forge took the call, but the connection dropped before its answer: a transport
+        // error, and a write that shows up only later.
+        if (lost?.when(request)) {
+          item.visibleAt = clock.now + lost.visibleInMs;
+          lost = undefined;
+          return {
+            ok: false,
+            error: { code: "github_unavailable", message: "The connection was reset." },
+            retryable: true,
+          };
+        }
         return result(item, head);
       },
     };
@@ -96,6 +108,10 @@ function fakeForge(clock: { now: number }) {
     },
     crashOn(predicate: (request: EffectRequest) => boolean) {
       crash = predicate;
+    },
+    /** The next matching call lands, visible `visibleInMs` later, and answers a transport error. */
+    loseReplyOn(when: (request: EffectRequest) => boolean, visibleInMs: number) {
+      lost = { when, visibleInMs };
     },
     /** The forge commits the write for `key` only at `at` (a slow provider). */
     commitAt(key: string, at: number) {
@@ -134,7 +150,13 @@ async function firstProcess(docs: FactoryDocument[] = []) {
     effectors: forge.effectors,
     core: { monotonic: () => mono.now },
   });
-  return { t, clock, forge };
+  /** Time passes for this process: on the wall clock and on its own monotonic one. */
+  const advance = async (ms: number) => {
+    clock.now += ms;
+    mono.now += ms;
+    await t.drain();
+  };
+  return { t, clock, forge, advance };
 }
 
 /** A new coordinator process on the same store: a new incarnation, its own monotonic clock. */
@@ -220,6 +242,60 @@ describe("lookup effects wait on the delivering process's own clock (ADR-0018)",
     expect(forge.written("github.comment", key)).toBe(2);
   });
 
+  it("gets one comment when the call fails with a transport error before its write is visible, though the retry is a new outbox row", async () => {
+    const first = await firstProcess([noteFlow]);
+    const { t, forge, advance } = first;
+    // The comment lands at the forge and shows up 45 s later; the factory sees a reset.
+    forge.loseReplyOn((r) => r.stage.id === "note", 45_000);
+    const runId = await t.submit({ workflow: "acme.note", dedupeKey: "note-3" });
+    await t.drain();
+    const key = `${runId}:note:1:github.comment`;
+    const calls = () => forge.calls.filter((c) => c.key === key).length;
+    const requests = async () =>
+      (await t.events(runId)).filter(
+        (e) =>
+          e.type === "effect.requested" &&
+          (e.payload as { idempotencyKey: string }).idempotencyKey === key,
+      ).length;
+    expect(forge.written("github.comment", key)).toBe(1);
+    expect((await t.view(runId)).effects[key]).toMatchObject({ status: "failed", retryable: true });
+    // The retry is requested 30 s later: a new row, which was never attempted itself. The first
+    // row's call may have landed, so it waits two minutes from that call before it looks. At
+    // 30 s its lookup would find nothing and post a second comment.
+    await advance(30_000);
+    expect(await requests()).toBe(2);
+    expect(calls()).toBe(1);
+    await advance(89_999);
+    expect(calls()).toBe(1);
+    await advance(1);
+    expect(calls()).toBe(2);
+    expect(forge.written("github.comment", key)).toBe(1);
+    expect((await t.view(runId)).effects[key]?.status).toBe("succeeded");
+    expect((await t.checkLog()).matches).toBe(true);
+  });
+
+  it("holds the retry's row from a new process's start when the first call was an earlier process's", async () => {
+    const first = await firstProcess([noteFlow]);
+    const { t, forge, advance } = first;
+    forge.loseReplyOn((r) => r.stage.id === "note", 45_000);
+    const runId = await t.submit({ workflow: "acme.note", dedupeKey: "note-4" });
+    await t.drain();
+    const key = `${runId}:note:1:github.comment`;
+    const calls = () => forge.calls.filter((c) => c.key === key).length;
+    // The retry is requested, then the coordinator restarts before its row is taken.
+    await advance(30_000);
+    expect(calls()).toBe(1);
+    const next = await restart(first);
+    next.advance(119_999);
+    await next.t.drain();
+    expect(calls()).toBe(1);
+    next.advance(1);
+    await next.t.drain();
+    expect(calls()).toBe(2);
+    expect(forge.written("github.comment", key)).toBe(1);
+    expect((await next.t.view(runId)).effects[key]?.status).toBe("succeeded");
+  });
+
   it("redelivers an idempotent merge at once after a restart, and it merges once", async () => {
     const first = await firstProcess();
     const { t, forge } = first;
@@ -250,11 +326,11 @@ describe("an outcome a lookup can't settle goes to a person (ADR-0018)", () => {
     forge.failLookups("github.open_pull_request", 3);
     const runId = await t.submit();
     await t.drain();
-    first.clock.now += 30_000;
-    await t.drain();
-    first.clock.now += 60_000;
-    await t.drain();
+    // Each retry is requested after its backoff (30 s, then 60 s) and looks two minutes after
+    // the try before it: at 120 s and at 240 s.
+    for (const ms of [30_000, 90_000, 60_000, 60_000]) await first.advance(ms);
     const key = `${runId}:open_pr:1:github.open_pull_request`;
+    expect(forge.calls.filter((c) => c.key === key)).toHaveLength(3);
     let v = await t.view(runId);
     expect(v.status).toBe("blocked");
     expect(v.current).toMatchObject({ kind: "blocked", reason: "outcome_unknown", effect: key });
@@ -291,6 +367,10 @@ describe("an outcome a lookup can't settle goes to a person (ADR-0018)", () => {
       await third.t.coordinator.act(runId, { kind: "retry", effect: key }, owner, "retry-effect-1"),
     ).toEqual({ ok: true, value: undefined });
     expect((await third.t.events(runId)).length).toBe(before);
+    // The retried effect's row waits out the earlier tries, from this process's start.
+    await third.t.drain();
+    expect(forge.calls.filter((c) => c.key === key)).toHaveLength(3);
+    third.advance(120_000);
     await third.t.drain();
     v = await third.t.view(runId);
     expect(v.effects[key]?.status).toBe("succeeded");
@@ -305,27 +385,23 @@ describe("an outcome a lookup can't settle goes to a person (ADR-0018)", () => {
     forge.failLookups("github.open_pull_request", 5);
     const runId = await t.submit();
     await t.drain();
-    first.clock.now += 30_000;
-    await t.drain();
-    first.clock.now += 60_000;
-    await t.drain();
+    const waits = [30_000, 90_000, 60_000, 60_000];
+    for (const ms of waits) await first.advance(ms);
     const key = `${runId}:open_pr:1:github.open_pull_request`;
     expect((await t.view(runId)).current).toMatchObject({ reason: "outcome_unknown" });
     expect((await t.act(runId, { kind: "retry", effect: key }, owner)).ok).toBe(true);
     await t.drain();
     // Two more failures are retried; the third try after the retry succeeds.
     expect((await t.view(runId)).status).toBe("running");
-    first.clock.now += 30_000;
-    await t.drain();
-    first.clock.now += 60_000;
-    await t.drain();
+    for (const ms of [120_000, ...waits]) await first.advance(ms);
+    expect(forge.calls.filter((c) => c.key === key)).toHaveLength(6);
     expect((await t.view(runId)).current).toMatchObject({ kind: "approval" });
     expect(forge.written("github.open_pull_request", key)).toBe(1);
   });
 
   it("records an effect nobody waits on as outcome_unknown for the Inbox, without blocking", async () => {
     const first = await firstProcess();
-    const { t, forge } = first;
+    const { t, forge, advance } = first;
     // The issue status comment after triage is an outbox effect the run doesn't wait for.
     forge.failLookups("github.comment", 1);
     const runId = await t.submit();
@@ -343,6 +419,9 @@ describe("an outcome a lookup can't settle goes to a person (ADR-0018)", () => {
     const key = (failed.payload as { idempotencyKey: string }).idempotencyKey;
     expect((await t.act(runId, { kind: "retry", effect: key }, owner)).ok).toBe(true);
     await t.drain();
+    // The retry's row looks two minutes after the first try, which may have landed.
+    expect((await t.view(runId)).effects[key]?.status).toBe("requested");
+    await advance(120_000);
     expect((await t.view(runId)).effects[key]?.status).toBe("succeeded");
   });
 

@@ -1,10 +1,11 @@
 import type { EventEnvelope } from "@agentrail/contracts";
 import { Kysely, PostgresDialect, type SqliteDatabase, SqliteDialect, sql } from "kysely";
 import pg from "pg";
-import { lock, migrate, type Tables } from "./migrate.ts";
+import { activate, lock, migrate, schemaVersion, type Tables } from "./migrate.ts";
 import type { EventStore, StoreTransaction } from "./types.ts";
 
 export { type JournalEntry, journal } from "./journal.ts";
+export { PHASE1_SCHEMA } from "./migrate.ts";
 export type * from "./types.ts";
 
 function envelope(row: { body: string }): EventEnvelope {
@@ -93,13 +94,14 @@ function operations(db: Kysely<Tables>): StoreTransaction {
         })
         .execute();
     },
-    async next(kind, through) {
+    async next(kind, through, except = []) {
       return db
         .selectFrom("sf_queue")
         .selectAll()
         .where("kind", "=", kind)
         .where("done", "=", 0)
         .where("due", "<=", through)
+        .$if(except.length > 0, (query) => query.where("key", "not in", except))
         .$if(kind === "timer", (query) => query.orderBy("due"))
         .orderBy("ordinal")
         .orderBy("key")
@@ -151,6 +153,8 @@ function operations(db: Kysely<Tables>): StoreTransaction {
         .where("bucket", "=", bucket)
         .orderBy("key")
         .execute(),
+    schema: () => schemaVersion(db),
+    activateJournal: () => activate(db),
   };
 }
 

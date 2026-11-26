@@ -8,8 +8,21 @@ import {
   type NodeId,
   type Sha256,
 } from "@agentrail/contracts";
-import { type EventStore, journal, type StoreTransaction } from "@agentrail/store";
-import { attemptsOf, recordAttempt } from "./attempts.ts";
+import {
+  type EventStore,
+  journal,
+  type Pending,
+  PHASE1_SCHEMA,
+  type StoreTransaction,
+} from "@agentrail/store";
+import {
+  attemptsOf,
+  earlierAttempt,
+  effectKeyOf,
+  legacyEffects,
+  link,
+  recordAttempt,
+} from "./attempts.ts";
 import {
   follow,
   type Identity,
@@ -94,7 +107,10 @@ export type Handled =
         | "too-large";
     };
 
-/** An outbox row as `dispatch` hands it to the receiver, with its delivery attempt. */
+/**
+ * An outbox row as `dispatch` hands it to the receiver, with its delivery attempt. `previous`:
+ * the attempt before it, on this row or, when it has none, on an earlier row of the same effect.
+ */
 export type Delivered = Effect & { attempt: EffectAttempt; previous?: EffectAttempt };
 
 /** Leaves a transaction, rolling it back, with a result its caller returns. */
@@ -139,9 +155,20 @@ export function engine<C extends Json, S extends Views>(
   const self: Self = { node, role, ...(identity ? { identity } : {}) };
   /** This engine instance: new at every start. */
   const incarnation = randomUUID();
-  /** This instance's monotonic clock when it started, and when it last took each row. */
+  /** This instance's monotonic clock when it started. */
   const started = monotonic();
-  const taken = new Map<string, number>();
+  /**
+   * When an effect this instance took may be delivered again, on that clock: by the effect's
+   * key, or by the row's own when it has none. Only effects that wait are kept, until then.
+   */
+  const waits = new Map<string, number>();
+  /**
+   * The rows `dispatch` is passing over, and until when on that clock. A hold lives here and
+   * nowhere else: it changes no row, so the queue a replica holds stays the coordinator's.
+   */
+  const held = new Map<string, number>();
+  /** The effect rows a Phase 1 store's migration carried: fixed once the store is migrated. */
+  let carried: Set<string> | undefined;
   /** Whether this engine has seen the store past its `start`. */
   let settled = false;
   const waiters = new Set<() => void>();
@@ -182,7 +209,12 @@ export function engine<C extends Json, S extends Views>(
    */
   async function open(tx: StoreTransaction, now: number) {
     const stored = await storedRole(tx);
-    if (stored?.role === "replica" || (!stored && role === "replica")) return false;
+    if (stored?.role === "replica") return false;
+    if (!stored && role === "replica") {
+      // A replica imports nothing. A Phase 1 binary must still never open what it writes.
+      if ((await tx.schema?.()) === PHASE1_SCHEMA) await tx.activateJournal?.();
+      return false;
+    }
     if (stored) {
       // A store started in solo mode takes the first transport identity it is run under.
       const { key, coordinator, writer } = stored.authority;
@@ -269,12 +301,16 @@ export function engine<C extends Json, S extends Views>(
       stream: e.stream,
       ...(e.correlationId === undefined ? {} : { correlationId: e.correlationId }),
     };
-    for (const { key, request, redeliverAfterMs } of intents?.effects ?? []) {
+    for (const { key, request, redeliverAfterMs, effectKey } of intents?.effects ?? []) {
       if (redeliverAfterMs !== undefined && !(redeliverAfterMs >= 0))
         throw new RangeError("invalid redelivery wait");
+      if (effectKey !== undefined && (typeof effectKey !== "string" || effectKey === ""))
+        throw new RangeError("invalid effect key");
       const wait = redeliverAfterMs === undefined ? {} : { redeliverAfterMs };
-      const body = encode({ ...origin, key, request, ...wait });
+      const same = effectKey === undefined ? {} : { effectKey };
+      const body = encode({ ...origin, key, request, ...wait, ...same });
       await tx.enqueue({ kind: "effect", key, due: 0, body });
+      if (effectKey !== undefined) await link(tx, effectKey, key);
     }
     for (const { key, event, due } of intents?.timers ?? []) {
       if (!Number.isSafeInteger(due) || due < 0) throw new RangeError("invalid timer deadline");
@@ -412,10 +448,31 @@ export function engine<C extends Json, S extends Views>(
       );
     return ids;
   }
+  /**
+   * An outbox row's effect. A row a Phase 1 store's migration carried was written before rows
+   * said how they wait, so what its intent says now is read from the event that caused it. If it
+   * must wait, it is `legacy`: Phase 1 recorded no attempts, so it may already have been
+   * delivered, and its first delivery here waits like a redelivery.
+   */
+  async function marked(tx: StoreTransaction, row: Pending) {
+    const effect = JSON.parse(row.body) as Effect;
+    if (effect.redeliverAfterMs !== undefined) return { effect, legacy: false };
+    carried ??= new Set(await legacyEffects(tx));
+    if (!carried.has(row.key)) return { effect, legacy: false };
+    const cause = await tx.event(effect.cause);
+    const intent = cause && domain.intents?.(cause).effects?.find((e) => e.key === row.key);
+    if (intent?.redeliverAfterMs === undefined) return { effect, legacy: false };
+    const { redeliverAfterMs, effectKey } = intent;
+    const same = effectKey === undefined ? {} : { effectKey };
+    return { effect: { ...effect, redeliverAfterMs, ...same }, legacy: true };
+  }
   return {
     /** This engine instance's id: new at every start, and named by each attempt it makes. */
     incarnation,
-    leases: leases(store, clock, async (tx) => (await standing(tx, self)).writes),
+    leases: leases(store, clock, async (tx) => {
+      const { writes, bound } = await standing(tx, self);
+      return { writes, solo: writes && !bound };
+    }),
     /**
      * `request`: the digest of what the caller was sent, when the command was built from it (a
      * worker's report). The receipt keeps it, and a retry that gives the same one gets the first
@@ -514,11 +571,18 @@ export function engine<C extends Json, S extends Views>(
         )
           return { ok: false, error: "not-followed" };
         const log = journal(tx);
-        const held = await log.find(commit.writer, commit.seq);
-        if (held)
-          return held.chain === chain
+        const kept = await log.find(commit.writer, commit.seq);
+        if (kept) {
+          // A commit held already is a no-op, when it is that commit. The chain held binds the
+          // body, so a replay with the original chain string and another body is refused too.
+          const from =
+            commit.seq === 1
+              ? genesis(commit.writer)
+              : (await log.find(commit.writer, commit.seq - 1))?.chain;
+          return kept.chain === chain && from && chained(from, body).commit.chain === chain
             ? { ok: true, inserted: false }
             : { ok: false, error: "chain-mismatch" };
+        }
         const last = await log.last(commit.writer);
         if (commit.seq !== (last?.seq ?? 0) + 1) return { ok: false, error: "sequence-gap" };
         const checked = chained(last?.chain ?? genesis(commit.writer), body);
@@ -552,8 +616,11 @@ export function engine<C extends Json, S extends Views>(
         for (const change of commit.queue ?? []) {
           let applied = true;
           try {
-            if (change.op === "enqueue") await tx.enqueue(change.row);
-            else if (change.op === "finish") applied = await tx.finish(change.kind, change.key);
+            if (change.op === "enqueue") {
+              await tx.enqueue(change.row);
+              const effectKey = change.row.kind === "effect" && effectKeyOf(change.row.body);
+              if (effectKey) await link(tx, effectKey, change.row.key);
+            } else if (change.op === "finish") applied = await tx.finish(change.kind, change.key);
             else if (change.op === "fail") await tx.failTimer(change.key);
             else {
               const n = (await attemptsOf(tx, change.key)).length + 1;
@@ -609,6 +676,17 @@ export function engine<C extends Json, S extends Views>(
      * store that never ran Phase 1. Undefined until then, and a replica serves nothing before.
      */
     baseline: () => run(async (tx) => (await storedRole(tx))?.baseline, false),
+    /**
+     * What the store itself is, whatever role this engine was started under: a coordinator's, a
+     * replica's, or neither yet (nothing has started it or followed anything on it). `empty`:
+     * it holds no event and no commit. Whoever would delete a store asks this first.
+     */
+    stored: () =>
+      run(async (tx) => {
+        const role = (await storedRole(tx))?.role;
+        const empty = !(await journal(tx).head()) && (await tx.historyPage(0, 1)).length === 0;
+        return { ...(role ? { role } : {}), empty };
+      }, false),
     /** The last commit in the log. */
     head: () => run((tx) => head(tx), false),
     /**
@@ -689,7 +767,12 @@ export function engine<C extends Json, S extends Views>(
      * A row whose intent set `redeliverAfterMs` is held back from a redelivery until that long
      * has passed on this process's own monotonic clock: since its own previous attempt, or since
      * this process started when an earlier process made that attempt. No time another process
-     * wrote is compared (ADR-0018). A held row is skipped, never slept on.
+     * wrote is compared (ADR-0018). It is a redelivery when the row was attempted before, when
+     * another row of the same effect was (`effectKey`: the attempt may have landed, whichever row
+     * made it), or when Phase 1 left the row pending, having recorded no attempts at all.
+     *
+     * A held row is passed over, never slept on, and nothing about it is written: the hold is
+     * this process's, so the row a replica holds is still the coordinator's.
      */
     async dispatch(deliver: (effect: Delivered) => Promise<Json>, visibilityMs = 30000) {
       type Claim = { refused: "not-authority" | "clock-ahead" } | { job: Delivered } | undefined;
@@ -697,27 +780,37 @@ export function engine<C extends Json, S extends Views>(
         const { now } = draft;
         const refused = await gate(tx, now);
         if (refused) return { refused };
+        const mono = monotonic();
+        for (const [key, until] of held) if (until <= mono) held.delete(key);
+        for (const [key, until] of waits) if (until <= mono) waits.delete(key);
+        const passed = [...held.keys()];
         for (;;) {
-          const row = await tx.next("effect", now);
-          if (!row) return;
-          const effect = JSON.parse(row.body) as Effect;
+          const row = await tx.next("effect", now, passed);
+          // A store that can't pass a row over gives a held one again: nothing to take yet.
+          if (!row || passed.includes(row.key)) return;
+          const { effect, legacy } = await marked(tx, row);
+          const { redeliverAfterMs: after, effectKey } = effect;
           const attempts = await attemptsOf(tx, row.key);
-          const previous = attempts.at(-1);
-          if (previous && effect.redeliverAfterMs !== undefined) {
-            const own = previous.incarnation === incarnation ? taken.get(row.key) : undefined;
-            const wait = (own ?? started) + effect.redeliverAfterMs - monotonic();
+          const previous =
+            attempts.at(-1) ??
+            (effectKey === undefined ? undefined : await earlierAttempt(tx, effectKey, row.key));
+          const slot = effectKey === undefined ? `row:${row.key}` : `effect:${effectKey}`;
+          if (after !== undefined && (previous || legacy)) {
+            const wait = (waits.get(slot) ?? started + after) - mono;
             if (wait > 0) {
-              // Not yet: look again when the wait should be over, and take the next row.
-              await tx.deferEffect(row.key, deadline(now, Math.ceil(wait)));
+              held.set(row.key, mono + wait);
+              passed.push(row.key);
               continue;
             }
           }
           const attempt: EffectAttempt = { n: attempts.length + 1, incarnation, at: now };
           const due = deadline(now, visibilityMs);
           await recordAttempt(tx, row.key, attempt);
+          // A carried row's body names no effect: its attempt is filed under the derived key.
+          if (legacy && effectKey !== undefined) await link(tx, effectKey, row.key);
           await tx.deferEffect(row.key, due);
           draft.queue.push({ op: "attempt", kind: "effect", key: row.key, attempt, due });
-          taken.set(row.key, monotonic());
+          if (after !== undefined) waits.set(slot, monotonic() + after);
           return { job: { ...effect, attempt, ...(previous ? { previous } : {}) } };
         }
       });
@@ -748,7 +841,6 @@ export function engine<C extends Json, S extends Views>(
         const refused = await gate(tx, now);
         if (refused) return { status: "retry", key: job.key, refused } as const;
         if (!(await tx.finish("effect", job.key))) return { status: "already-recorded" } as const;
-        taken.delete(job.key);
         if (!own) {
           const { stream, correlationId, cause } = job;
           await emit(

@@ -64,29 +64,37 @@ export const initial = (self: Self): CoordinatorAuthority => ({
 
 /**
  * Whether this engine may write the store, and what it is. An engine may write a coordinator's
- * store (or a new one, unless it is a replica) when the store and the engine don't name
- * different coordinator identities. A store copied to another machine and started there as
- * coordinator fails that check: it would be a second writer.
+ * store (or a new one, unless it is a replica) when it was started under the identity the store
+ * is bound to. A store copied to another machine and started there as coordinator fails that
+ * check: it would be a second writer. So does an engine started under no identity at all (the
+ * solo entry point) on a store a team's coordinator is bound to: once bound, every writer names
+ * the bound identity. A store that was never bound is solo, and any engine on it writes, as in
+ * Phase 1.
+ *
+ * `bound`: the store or the engine names a coordinator identity (team mode).
  */
 export async function standing(
   tx: StoreTransaction,
   self: Self,
-): Promise<{ writes: boolean; state: AuthorityState }> {
+): Promise<{ writes: boolean; bound: boolean; state: AuthorityState }> {
   const stored = await storedRole(tx);
   if (stored?.role === "replica")
     return {
       writes: false,
+      bound: true,
       state: { state: "replica", ...(stored.following ? { following: stored.following } : {}) },
     };
   const held = stored && (stored.identity ?? named(stored.authority));
   const foreign =
     held !== undefined &&
-    self.identity !== undefined &&
-    (held.coordinator !== self.identity.coordinator || held.key !== self.identity.key);
-  if (foreign || self.role === "replica") return { writes: false, state: { state: "replica" } };
+    (held.coordinator !== self.identity?.coordinator || held.key !== self.identity.key);
+  const bound = held !== undefined || self.identity !== undefined;
+  if (foreign || self.role === "replica")
+    return { writes: false, bound, state: { state: "replica" } };
   const authority = stored?.authority ?? initial(self);
   return {
     writes: true,
+    bound,
     state: {
       state: "coordinator",
       authority: { ...authority, ...(held ?? self.identity), epoch: await generation(tx) },

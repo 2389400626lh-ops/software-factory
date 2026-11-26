@@ -30,11 +30,21 @@ export interface Domain<C extends Json, S extends Views> {
   /** Called only for newly emitted local events. Keys must be unique per intent. */
   intents?(event: EventEnvelope): {
     /**
-     * `redeliverAfterMs`: how long a redelivery of this row waits. A receiver that can only look
-     * for an earlier call's result needs that call to have settled first (ADR-0018). The engine
-     * holds the row on its own monotonic clock; the first delivery never waits.
+     * `redeliverAfterMs`: how long a redelivery waits. A receiver that can only look for an
+     * earlier call's result needs that call to have settled first (ADR-0018). The engine holds
+     * the row on its own monotonic clock; a first delivery never waits.
+     *
+     * `effectKey`: the stable key of the effect the row delivers, when a domain asks for the
+     * same effect again in a new row (a retry after a failure that may have landed). A delivery
+     * is a redelivery when any row with that key was attempted before, so the new row waits out
+     * the earlier row's attempt. Absent: the row is its own effect.
      */
-    effects?: readonly { key: string; request: Json; redeliverAfterMs?: number }[];
+    effects?: readonly {
+      key: string;
+      request: Json;
+      redeliverAfterMs?: number;
+      effectKey?: string;
+    }[];
     timers?: readonly { key: string; due: number; event: Fact }[];
     /** Keys of pending timers that are no longer needed. They never fire. */
     cancelTimers?: readonly string[];
@@ -78,4 +88,6 @@ export interface Effect {
   correlationId?: string;
   /** Set by the row's intent: how long a redelivery waits. */
   redeliverAfterMs?: number;
+  /** Set by the row's intent: the effect this row delivers, across the rows that deliver it. */
+  effectKey?: string;
 }

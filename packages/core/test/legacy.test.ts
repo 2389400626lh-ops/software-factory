@@ -5,7 +5,7 @@
 import { type EventStore, journal, openSqlite } from "@agentrail/store";
 import { describe, expect, it } from "vitest";
 import { fixture, phase1 } from "../../store/test/phase1.ts";
-import { chained, engine, genesis, type LogCommit } from "../src/index.ts";
+import { chained, type Delivered, engine, genesis, type LogCommit } from "../src/index.ts";
 import { log, pendingKeys, sync } from "./notes.ts";
 import { backends, sqliteOpen, withStores } from "./stores.ts";
 import { command, toy } from "./toy.ts";
@@ -176,7 +176,8 @@ for (const backend of backends)
           try {
             const fresh = () => engine(store, "test", toy, () => 300);
             const untouched = {
-              flag: "pending",
+              // Still Phase 1's schema version: its binary opens the store as it left it.
+              version: 2,
               head: undefined,
               role: undefined,
               receipt: fixture.state.find((row) => row.key === "one")?.value,
@@ -208,7 +209,7 @@ for (const backend of backends)
               if (outcome === "migrated") break;
               expect(outcome).toBe("crash");
               const state = await store.transaction(async (tx) => ({
-                flag: await tx.get("clock", "legacy-commits"),
+                version: await tx.schema?.(),
                 head: await journal(tx).head(),
                 role: await tx.get("authority", "role"),
                 receipt: await tx.get("receipt", "one"),
@@ -219,6 +220,120 @@ for (const backend of backends)
             expect(step).toBeGreaterThan(40);
             expect(await fresh().baseline()).toEqual(BASELINE);
             expect((await log(fresh())).length).toBe(9);
+            expect(await store.transaction(async (tx) => tx.schema?.())).toBe(3);
+          } finally {
+            await store.close();
+          }
+        }),
+      TIMEOUT,
+    );
+
+    it(
+      "opening a Phase 1 store changes nothing: it stays Phase 1's until the engine's first transaction, which activates the journal with the baseline",
+      () =>
+        phase1(backend, async (open) => {
+          const snapshot = (store: EventStore) =>
+            store.transaction(async (tx) => ({
+              version: await tx.schema?.(),
+              clock: await tx.entries?.("clock"),
+              receipts: await tx.entries?.("receipt"),
+              commits: await tx.entries?.("commit"),
+              authority: await tx.entries?.("authority"),
+              pending: await tx.pending?.(),
+              events: (await tx.history()).length,
+            }));
+          const rowsOf = (bucket: string) =>
+            fixture.state
+              .filter((row) => row.bucket === bucket)
+              .map(({ key, value }) => ({ key, value }))
+              .sort((a, b) => (a.key < b.key ? -1 : 1));
+          const asLeft = {
+            version: 2,
+            clock: rowsOf("clock"),
+            receipts: rowsOf("receipt"),
+            commits: [],
+            authority: [],
+            pending: stillPending.map((q) => q.row),
+            events: fixture.events.length,
+          };
+          // A process that opens the store and dies before the engine's first transaction (or
+          // that only reads it) leaves what Phase 1 left, at Phase 1's schema version.
+          for (let opened = 0; opened < 2; opened++) {
+            const store = await open();
+            try {
+              expect(await snapshot(store)).toEqual(asLeft);
+            } finally {
+              await store.close();
+            }
+          }
+          const store = await open();
+          try {
+            expect(await engine(store, "test", toy, () => 300).baseline()).toEqual(BASELINE);
+            const after = await snapshot(store);
+            expect(after.version).toBe(3);
+            expect(after.authority?.length).toBe(1);
+          } finally {
+            await store.close();
+          }
+        }),
+      TIMEOUT,
+    );
+
+    it(
+      "holds the pending effect rows Phase 1 may already have delivered, when their intent says a redelivery waits",
+      () =>
+        phase1(backend, async (open) => {
+          // The same domain, its sends now declared as lookups: a repeat must wait two minutes.
+          const lookups: typeof toy = {
+            ...toy,
+            intents(e) {
+              const { effects = [], ...rest } = toy.intents?.(e) ?? {};
+              return {
+                ...rest,
+                effects: effects.map((effect) => ({ ...effect, redeliverAfterMs: 120_000 })),
+              };
+            },
+          };
+          const store = await open();
+          try {
+            let mono = 50;
+            const app = engine(store, "test", lookups, () => 300, { monotonic: () => mono });
+            const delivered: Delivered[] = [];
+            const deliver = async (effect: Delivered) => {
+              delivered.push(effect);
+              return effect.key;
+            };
+            // Phase 1 recorded no attempts. Either row may be at the receiver already, so
+            // neither is delivered before the wait has passed on this process's clock.
+            expect(await app.dispatch(deliver)).toEqual({ status: "idle" });
+            // A row asked for after the migration is a first delivery: taken past the held ones.
+            expect((await app.handle(command("new", 5))).ok).toBe(true);
+            expect(await app.dispatch(deliver)).toEqual({ status: "recorded", key: "send-test:6" });
+            mono = 50 + 119_999;
+            expect(await app.dispatch(deliver)).toEqual({ status: "idle" });
+            mono = 50 + 120_000;
+            expect(await app.dispatch(deliver)).toEqual({ status: "recorded", key: "send-test:3" });
+            expect(delivered.at(-1)).toMatchObject({
+              key: "send-test:3",
+              request: 3,
+              redeliverAfterMs: 120_000,
+              attempt: { n: 1, incarnation: app.incarnation },
+            });
+            expect(delivered.at(-1)?.previous).toBeUndefined();
+            // A restart before the other row is taken: it waits again, from the new start.
+            let restarted = 9;
+            const next = engine(store, "test", lookups, () => 300, { monotonic: () => restarted });
+            expect(await next.dispatch(deliver)).toEqual({ status: "idle" });
+            restarted = 9 + 120_000;
+            expect(await next.dispatch(deliver)).toEqual({
+              status: "recorded",
+              key: "send-test:2",
+            });
+            expect(delivered.map((d) => d.key)).toEqual([
+              "send-test:6",
+              "send-test:3",
+              "send-test:2",
+            ]);
           } finally {
             await store.close();
           }

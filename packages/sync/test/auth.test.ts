@@ -165,6 +165,41 @@ describe("the tailnet authenticator, on WhoIs golden files", () => {
     });
   });
 
+  it("a replica grant on a person's node gives nothing without the owner's current read_restricted; on a tagged node the grant is enough", async () => {
+    const who = golden("whois-user.json");
+    if (who.kind !== "user") throw new Error("expected a person's node");
+    const replicaGrant = granted(who, [{ role: "replica" }]);
+    // A viewer's own machine, and one whose owner the directory doesn't know: no full log.
+    for (const roles of [{ [who.user.id]: "viewer" as const }, {}])
+      expect(
+        await authenticator({ [ADDR]: replicaGrant }, roles).authenticate(from("alice-laptop")),
+      ).toMatchObject({ ok: false, error: { code: "forbidden" } });
+    // With a worker grant beside it, the machine is a worker and nothing more.
+    const both = granted(who, [{ role: "replica" }, { role: "worker", pools: ["laptop"] }]);
+    const viewer = await authenticator({ [ADDR]: both }, { [who.user.id]: "viewer" }).authenticate(
+      from("alice-laptop"),
+    );
+    expect(viewer).toMatchObject({ ok: true, value: { roles: ["worker"], pools: ["laptop"] } });
+    // The directory is read on every request: a maintainer made a viewer stops replicating.
+    const roles: Record<string, "maintainer" | "viewer"> = { [who.user.id]: "maintainer" };
+    const live = authenticator({ [ADDR]: replicaGrant }, roles);
+    expect(await live.authenticate(from("alice-laptop"))).toMatchObject({
+      ok: true,
+      value: { roles: ["replica"] },
+    });
+    roles[who.user.id] = "viewer";
+    expect(await live.authenticate(from("alice-laptop"))).toMatchObject({
+      ok: false,
+      error: { code: "forbidden" },
+    });
+    // A tagged node has no owner to ask: its grant is its authority.
+    const tagged = granted(golden("whois-tagged.json"), [{ role: "replica" }]);
+    if (tagged.kind !== "tagged") throw new Error("expected a tagged node");
+    expect(
+      await authenticator({ [ADDR]: tagged }).authenticate(from(tagged.node.hostName)),
+    ).toMatchObject({ ok: true, value: { roles: ["replica"] } });
+  });
+
   it("a declared id that isn't the host name is refused", async () => {
     const who = granted(golden("whois-tagged.json"), [{ role: "worker", pools: ["laptop"] }]);
     const auth = authenticator({ [ADDR]: who });
