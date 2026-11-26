@@ -1,9 +1,14 @@
+import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import type { ResumeBundle } from "@agentrail/harness";
+import type { Sandbox } from "@agentrail/sandbox";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import { describe, expect, it } from "vitest";
+import { type CommandResult, OUTPUT_LIMIT, runCommand } from "../src/commands.ts";
+import type { Git } from "../src/git.ts";
 import {
   checkQuestion,
   commitMessage,
@@ -34,9 +39,17 @@ import {
   sandboxSpec,
 } from "../src/sandbox-spec.ts";
 import { createSecretGuard, redactDeep, sessionUrlSecrets } from "../src/secrets.ts";
+import {
+  excludePattern,
+  excludeSetupFiles,
+  outputTail,
+  parseStatus,
+  setupFailure,
+} from "../src/setup.ts";
 import { fetchSkills } from "../src/skills.ts";
-import { baseRequest, git, memoryBlobs } from "./support.ts";
+import { baseRequest, GIT_ENV, git, memoryBlobs } from "./support.ts";
 
+const exec = promisify(execFile);
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
 
 describe("skills", () => {
@@ -740,5 +753,201 @@ describe("question validation, ids and prompts", () => {
     const outsideQuoted = next.replace(`\`\`\`\`text\n${injection}\n\`\`\`\``, "");
     expect(outsideQuoted).not.toContain("Ignore earlier rules");
     expect(outsideQuoted).not.toContain("push to main");
+  });
+});
+
+describe("runner setup", () => {
+  const same = (text: string) => text;
+
+  /** A sandbox whose every command prints the given chunks. */
+  function printing(stdout: string[], stderr: string[] = []): Sandbox {
+    const stream = async function* (chunks: string[]) {
+      for (const chunk of chunks) yield new TextEncoder().encode(chunk);
+    };
+    return {
+      exec: async () => ({
+        stdout: stream(stdout),
+        stderr: stream(stderr),
+        exit: Promise.resolve({ reason: "timeout", code: null }),
+        kill: async () => {},
+      }),
+    } as unknown as Sandbox;
+  }
+
+  it("keeps the end of a long stream, from a whole line, and says why there is no exit code", async () => {
+    const lines = Array.from({ length: 400 }, (_, i) => `line ${i}\n`);
+    const result = await runCommand(printing(lines, ["short\n"]), ["true"], {
+      env: {},
+      keep: "tail",
+      outputLimit: 64,
+    });
+    expect(result.reason).toBe("timeout");
+    expect(result.code).toBeNull();
+    expect(result.stderr).toBe("short\n");
+    expect(result.stdout.endsWith("line 398\nline 399\n")).toBe(true);
+    expect(result.stdout.length).toBeLessThanOrEqual(64);
+    expect(result.stdout.startsWith("line ")).toBe(true);
+    // The default still keeps the start.
+    const head = await runCommand(printing(lines), ["true"], { env: {}, outputLimit: 64 });
+    expect(head.stdout.startsWith("line 0\nline 1\n")).toBe(true);
+  });
+
+  it("writes a bounded, redacted, single-line tail without terminal control codes", () => {
+    const result: CommandResult = {
+      code: 2,
+      stdout: `${"noise\n".repeat(50)}progress 10%\rprogress 100%\n\u001b[31mfailed\u001b[0m token-abcdefgh\n`,
+      stderr: `${"y".repeat(5000)}\n`,
+    };
+    const tail = outputTail(result, (text) => text.replaceAll("token-abcdefgh", "[redacted]"));
+    expect(tail).toContain("progress 10% | progress 100% | failed [redacted]");
+    expect(tail).not.toContain("\u001b");
+    expect(tail).not.toContain("\n");
+    expect(tail.length).toBeLessThan(2200);
+    expect(outputTail({ code: 1, stdout: "", stderr: " \n" }, same)).toBe("It printed nothing.");
+  });
+
+  it("decides what is worth another attempt", () => {
+    const failure = (result: CommandResult) =>
+      setupFailure({ runner: "ci", index: 0, total: 1, result, timeoutMs: 600_000, redact: same });
+    expect(failure({ code: 0, stdout: "", stderr: "" })).toBeUndefined();
+    expect(failure({ code: 1, stdout: "", stderr: "" })?.retryable).toBe(true);
+    expect(failure({ code: 126, stdout: "", stderr: "" })?.retryable).toBe(false);
+    expect(failure({ code: 127, stdout: "", stderr: "" })?.retryable).toBe(false);
+    expect(failure({ code: null, stdout: "", stderr: "", reason: "timeout" })).toEqual({
+      code: "runner_setup_failed",
+      message: "runner ci setup command 1 of 1 timed out after 600 s. It printed nothing.",
+      retryable: true,
+    });
+    expect(failure({ code: null, stdout: "", stderr: "", reason: "killed" })?.message).toContain(
+      "was killed before it finished",
+    );
+    expect(failure({ code: null, stdout: "", stderr: "", error: "no such sandbox" })).toEqual({
+      code: "runner_setup_failed",
+      message: "runner ci setup command 1 of 1 could not start: no such sandbox",
+      retryable: true,
+    });
+  });
+
+  it("reads git status: untracked paths apart from tracked changes, renames included", () => {
+    expect(
+      parseStatus("R  new name.txt\0old.txt\0 M src/a.js\0D  gone.txt\0?? made/x.js\0?? y\0"),
+    ).toEqual({ tracked: ["new name.txt", "src/a.js", "gone.txt"], untracked: ["made/x.js", "y"] });
+    expect(parseStatus("")).toEqual({ tracked: [], untracked: [] });
+  });
+
+  it("excludes exactly the paths it is given, whatever their names", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sf-p1-41-exclude-"));
+    try {
+      await git(dir, ["init", "-q", "--template=", "."]);
+      const names = [
+        "plain.txt",
+        "sp ace.txt",
+        "trailing  ",
+        "star*.txt",
+        "q?.txt",
+        "br[ack]et.txt",
+        "back\\slash.txt",
+        "#hash",
+        "!bang",
+        "line\nbreak.txt",
+        "dir/nested file.txt",
+      ];
+      // Near misses a careless pattern would also hide.
+      const others = ["starX.txt", "qq.txt", "bra.txt", "dir/other.txt", "sub/plain.txt"];
+      for (const name of [...names, ...others]) {
+        await mkdir(join(dir, name, ".."), { recursive: true });
+        await writeFile(join(dir, name), "x");
+      }
+      await mkdir(join(dir, ".git/info"), { recursive: true });
+      await writeFile(join(dir, ".git/info/exclude"), `${names.map(excludePattern).join("\n")}\n`);
+      const { stdout } = await exec(
+        "git",
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        { cwd: dir, env: GIT_ENV },
+      );
+      expect(parseStatus(stdout).untracked.sort()).toEqual([...others].sort());
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  describe("excluding what setup left", () => {
+    const START = "a".repeat(40);
+    function fixture(status: { all: string; normal?: string; head?: string }) {
+      const files = new Map<string, string>([["repo/.git/info/exclude", "/.factory-out/\n"]]);
+      const calls: string[] = [];
+      const git: Git = async (args) => {
+        calls.push(args.join(" "));
+        if (args[0] === "rev-parse")
+          return { code: 0, stdout: `${status.head ?? START}\n`, stderr: "" };
+        const mode = args.at(-1) === "--untracked-files=all" ? status.all : (status.normal ?? "");
+        return { code: 0, stdout: mode, stderr: "" };
+      };
+      const sandbox = {
+        files: {
+          read: async (path: string) => new TextEncoder().encode(files.get(path) ?? ""),
+          write: async (path: string, data: Uint8Array) => {
+            files.set(path, new TextDecoder().decode(data));
+          },
+        },
+      } as unknown as Sandbox;
+      return {
+        calls,
+        exclude: () => files.get("repo/.git/info/exclude"),
+        run: () => excludeSetupFiles(sandbox, git, { runner: "ci", start: START }),
+      };
+    }
+
+    it("appends the untracked paths to .git/info/exclude and keeps what was there", async () => {
+      const f = fixture({ all: "?? deps/a.js\0?? stamp\0" });
+      expect(await f.run()).toEqual({ ok: true, value: 2 });
+      expect(f.exclude()).toBe(
+        "/.factory-out/\n# Left by the runner's setup commands. Not part of the change.\n/deps/a.js\n/stamp\n",
+      );
+    });
+
+    it("leaves the file alone when setup left nothing untracked", async () => {
+      const f = fixture({ all: "" });
+      expect(await f.run()).toEqual({ ok: true, value: 0 });
+      expect(f.exclude()).toBe("/.factory-out/\n");
+    });
+
+    it("excludes by directory when there are too many files to list", async () => {
+      const f = fixture({ all: "?? vendor/x\0".repeat(OUTPUT_LIMIT / 8), normal: "?? vendor/\0" });
+      expect(await f.run()).toEqual({ ok: true, value: 1 });
+      expect(f.exclude()?.endsWith("\n/vendor/\n")).toBe(true);
+      expect(f.calls.filter((call) => call.startsWith("status"))).toHaveLength(2);
+    });
+
+    it("fails rather than push files it could not list", async () => {
+      const big = "?? vendor/x\0".repeat(OUTPUT_LIMIT / 8);
+      const result = await fixture({ all: big, normal: big }).run();
+      expect(result).toMatchObject({
+        ok: false,
+        error: { code: "runner_setup_failed", retryable: false },
+      });
+    });
+
+    it("names the tracked files setup changed, a few of them", async () => {
+      const changed = Array.from({ length: 8 }, (_, i) => ` M src/f${i}.js\0`).join("");
+      const result = await fixture({ all: `${changed}?? new.txt\0` }).run();
+      expect(result).toEqual({
+        ok: false,
+        error: {
+          code: "runner_setup_failed",
+          message:
+            "runner ci setup changed tracked files (src/f0.js, src/f1.js, src/f2.js, src/f3.js, src/f4.js and 3 more): setup must not change the repository, only add untracked or ignored files",
+          retryable: false,
+        },
+      });
+    });
+
+    it("fails when setup moved HEAD", async () => {
+      const result = await fixture({ all: "", head: "b".repeat(40) }).run();
+      expect(result).toMatchObject({
+        ok: false,
+        error: { code: "runner_setup_failed", retryable: false },
+      });
+    });
   });
 });

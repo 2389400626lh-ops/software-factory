@@ -1,4 +1,4 @@
-// The triage fixture in a Docker sandbox. Skipped without Docker; required when CI=true, like the
+// The triage fixture in a Docker sandbox, after one runner setup command. Skipped without Docker; required when CI=true, like the
 // verifier's. Containers are named sf-p1-19-agent-*, run with no network, and are removed after.
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
@@ -180,8 +180,9 @@ runSuite("agent stage in a Docker sandbox", () => {
         blobs,
         modelProxyUrl: "http://host.docker.internal:55519",
         harnesses: {
+          // The turn needs the file the runner's setup command left in the checkout.
           "claude-code": containerHarness(
-            `mkdir -p .factory-out && printf '%s' '${triage}' > .factory-out/triage.json`,
+            `test -s setup/node-version && mkdir -p .factory-out && printf '%s' '${triage}' > .factory-out/triage.json`,
           ),
         },
         skills: {
@@ -198,6 +199,11 @@ runSuite("agent stage in a Docker sandbox", () => {
           agent: loaded.value as AgentDefinition,
           outputs: [{ name: "triage", type: "factory/triage" }],
         }),
+        // One real setup command, with the image's own tools and no network (P1-41).
+        runner: {
+          name: "node",
+          spec: { setup: ["mkdir setup && node --version > setup/node-version"] },
+        },
         pool: {
           name: "docker",
           spec: { providers: [{ type: "docker", isolation: "container" as const }] },
@@ -223,6 +229,11 @@ runSuite("agent stage in a Docker sandbox", () => {
       if (outcome.kind !== "submitted") throw new Error(JSON.stringify(outcome, null, 2));
       expect(JSON.parse(text(blobs, outcome.artifacts[0]?.hash ?? ""))).toEqual(JSON.parse(triage));
       expect(outcome.summary).toBe("fixture simple ok");
+      expect(outcome.notes).toEqual([
+        expect.stringMatching(
+          /^Runner setup ran 1 command in \d+(\.\d)? s\. It left 1 untracked path, excluded from the change\.$/,
+        ),
+      ]);
       expect(proxy.opened[0]).toMatchObject({ reach: "loopback", pushRefs: [] });
       expect(proxy.closed).toEqual(["gs_docker"]);
       expect(inspected).toEqual([

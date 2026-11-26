@@ -14,6 +14,7 @@ Agents never hold a forge credential or a model API key. Git goes through a `Git
 | `src/harnesses.ts` | `execHarness(protocol)` and `defaultHarnesses()`: the Claude Code and Codex exec drivers over the attempt's sandbox |
 | `src/skills.ts` | Git-catalog skills: `parseSkillRef`, `createGitSkillFetcher` (host `git`, one pinned commit, no checkout, symlinks refused) |
 | `src/git.ts` | Git inside the sandbox: checkout through the session URL, commit, push |
+| `src/setup.ts` | The runner's `setup` commands in the checkout: failure messages, and keeping what setup leaves out of git |
 | `src/outputs.ts`, `src/prompt.ts`, `src/permissions.ts` | The output protocol, the prompts, the tool policy |
 | `src/resume-state.ts` | Archives a harness session's state files after export and restores them in a fresh sandbox |
 | `src/sandbox-spec.ts` | Provider choice, sandbox spec, TTL and the egress decision |
@@ -36,10 +37,28 @@ Agents never hold a forge credential or a model API key. Git goes through a `Git
    ```
 
    The checkout fetches `baseSha` through the session URL (falling back to `baseRef`) and checks out a branch named after the push ref. A retry with feedback or a resume starts from the previous attempt's push when there is one.
-5. **Configure the harness** with `isolatedLayout` (ADR-0002), render the skills into its skills dir, and start the session, or resume it from `request.resume` after restoring its state files. A bundle from another harness starts a fresh session with the whole prompt.
-6. **Run turns** with the limits: `maxTurns` (the smaller of the request's and the agent's `max_turns`) and `maxCostUsd` go to the harness; the wall clock is a timer that interrupts the turn; idle turns are killed by the driver. Events go to `hooks.onEvent` and the transcript. The lease is renewed every `heartbeatMs`; `false` (or a rejection) stops at once with `canceled`, as does `hooks.signal`.
-7. **Collect the outputs.** A missing or invalid output gets a follow-up turn (two at most) that lists the problems. Then content outputs are stored in the `BlobStore` (hash = SHA-256 of the bytes), and a `git/change` is committed (bot identity, the summary as the message), pushed to the push ref through the session URL, and confirmed with `GitProxy.pushes`. Its hash is the contract's: SHA-256 of the canonical JSON of `{ baseCommit, commit, repo }`.
-8. **Always** close the harness session, destroy the sandbox and close the git session, including after a failure, a cancel or a throw.
+5. **Run the runner's `setup`** (`spec.setup`, the commands the verifier also runs before its gates), so the agent can run the repository's tests, lint and typecheck before it pushes. See [Runner setup](#runner-setup).
+6. **Configure the harness** with `isolatedLayout` (ADR-0002), render the skills into its skills dir, and start the session, or resume it from `request.resume` after restoring its state files. A bundle from another harness starts a fresh session with the whole prompt.
+7. **Run turns** with the limits: `maxTurns` (the smaller of the request's and the agent's `max_turns`) and `maxCostUsd` go to the harness; the wall clock is a timer that interrupts the turn; idle turns are killed by the driver. Events go to `hooks.onEvent` and the transcript. The lease is renewed every `heartbeatMs`; `false` (or a rejection) stops at once with `canceled`, as does `hooks.signal`.
+8. **Collect the outputs.** A missing or invalid output gets a follow-up turn (two at most) that lists the problems. Then content outputs are stored in the `BlobStore` (hash = SHA-256 of the bytes), and a `git/change` is committed (bot identity, the summary as the message), pushed to the push ref through the session URL, and confirmed with `GitProxy.pushes`. Its hash is the contract's: SHA-256 of the canonical JSON of `{ baseCommit, commit, repo }`.
+9. **Always** close the harness session, destroy the sandbox and close the git session, including after a failure, a cancel or a throw.
+
+## Runner setup
+
+Each command in the runner's `spec.setup` runs in order with `/bin/sh -c`, in `repo/`, in the environment the harness is started from (the sandbox's, with the throwaway `HOME` and `TMPDIR`), after the checkout and before anything of the harness exists. A runner without `setup` changes nothing.
+
+- **Limits.** The sandbox stops a command after `timeouts.setupMs` (600 s by default). If the sandbox can't stop it, the attempt ends up to 10 s later. The wall-clock limit and a cancel stop a running command too. Setup time counts towards `maxMinutes`.
+- **Failures** end the attempt with `runner_setup_failed` before a harness driver is built. The message names the runner, the command's place (`command 2 of 3`), its exit code, and the last lines of its stderr and stdout, redacted.
+
+  | What happened | Retryable |
+  | --- | --- |
+  | Exit 126 or 127: the image lacks the tool. The message says to configure a runner image with the repository's tools | no |
+  | Any other exit code: usually transient in a runner that worked before (a registry, a disk) | yes |
+  | A timeout, a kill, or a command the sandbox could not start | yes |
+  | Setup changed a tracked file, staged or committed something, or left more untracked paths than can be listed | no |
+
+- **Setup's files are not part of the change.** After the last command, every untracked path (`git status --porcelain=v1 -z --untracked-files=all`) is appended to `repo/.git/info/exclude`, so the agent's `git status` starts clean and the factory's commit leaves them out. Ignored paths, such as `node_modules/`, need no line. When there are too many files to list (over 1 MiB of names), untracked directories are excluded whole. A file the agent adds next to setup's files is still committed; a file the agent force-adds (`git add -f`) is the agent's own change.
+- **The record.** The outcome's `notes` say how many commands ran and how long they took, for example `Runner setup ran 1 command in 4.2 s. It left 2 untracked paths, excluded from the change.` The transcript holds harness events only, so setup output appears in the failure message, not there.
 
 ## The output protocol
 
@@ -67,8 +86,8 @@ A question returns `question` with a stable `questionId` (derived from the run, 
 | `question` | The agent wrote a valid `.factory-out/question.json` (or called the harness ask tool) |
 | `no_op` | The agent wrote `.factory-out/no-op.md` |
 | `budget_exceeded` | The harness hit `--max-turns` or `--max-budget-usd`, the attempt's cost was spent before a follow-up, or the wall clock ran out. Work so far is pushed |
-| `failed`, retryable | Sandbox, git proxy, blob store or harness trouble (crash, stall, rate limit, API error) |
-| `failed`, not retryable | Invalid requests, outputs still invalid after the follow-ups, `.factory-out/question.json` still invalid after one follow-up (`question_invalid`), a push the proxy refused (any ref outside the session's), a credential in the env, a throw (`internal_error`) |
+| `failed`, retryable | Sandbox, git proxy, blob store or harness trouble (crash, stall, rate limit, API error), a runner setup command that failed or timed out |
+| `failed`, not retryable | Invalid requests, a runner setup command the image can't execute (exit 126 or 127), setup that changed the repository, outputs still invalid after the follow-ups, `.factory-out/question.json` still invalid after one follow-up (`question_invalid`), a push the proxy refused (any ref outside the session's), a credential in the env, a throw (`internal_error`) |
 | `canceled` | `hooks.signal` aborted or the lease was lost |
 
 `usage` counts this attempt only: a resumed session's earlier turns are subtracted. Cost the harness can't report and no price table covers counts as 0.
@@ -85,4 +104,4 @@ bun run test packages/agent-stage     # Vitest on Node
 bun test packages/agent-stage         # Bun
 ```
 
-`test/executor.test.ts` runs the executor on the local sandbox provider with the fake harness from the harness test kit (recorded Claude Code and from-docs Codex output, turn scripts for the agent's side effects), a local bare repository as the forge, and `test/fake-git-proxy.ts`: smart HTTP over `git http-backend` on `127.0.0.1:0`, per-session secret URLs, and pre-receive hooks that refuse refs outside the session's `pushRefs`. `test/docker.test.ts` runs the triage fixture in a `sf-p1-19-agent-*` container with no network; it is skipped without Docker and required when `CI=true`.
+`test/executor.test.ts` runs the executor on the local sandbox provider with the fake harness from the harness test kit (recorded Claude Code and from-docs Codex output, turn scripts for the agent's side effects), a local bare repository as the forge, and `test/fake-git-proxy.ts`: smart HTTP over `git http-backend` on `127.0.0.1:0`, per-session secret URLs, and pre-receive hooks that refuse refs outside the session's `pushRefs`. `test/docker.test.ts` runs the triage fixture in a `sf-p1-19-agent-*` container with no network; it runs one runner setup command first, is skipped without Docker and is required when `CI=true`.
