@@ -615,6 +615,9 @@ describe("implement", () => {
       "Added slugify and exported it; one test still fails (trims dashes).",
     );
     expect(message).toContain("Factory-Run: r_test1");
+    expect(message).toContain(
+      "Signed-off-by: agentrail-factory[bot] <factory-bot@agentrail.invalid>",
+    );
     expect(
       (await git(forge.bare, ["ls-tree", "-r", "--name-only", head ?? ""])).split("\n").sort(),
     ).toEqual(["README.md", "package.json", "src/math.js", "test/math.test.js"]);
@@ -649,7 +652,7 @@ describe("implement", () => {
         {
           prompt: HEADINGS.workItem,
           stdout: "claude/edit_files.jsonl",
-          run: `echo one > one.txt && git add one.txt && git commit -q -m "agent commit" && echo two > two.txt`,
+          run: `echo one > one.txt && git add one.txt && git commit -q -m "agent commit" && echo two > two.txt && git add two.txt && git commit -q -s -m "signed already" && echo three > three.txt`,
         },
       ],
     });
@@ -659,7 +662,19 @@ describe("implement", () => {
     );
     const head = outcome.artifacts[0]?.git?.headSha ?? "";
     expect(await git(forge.bare, ["log", "--format=%s", `${forge.baseSha}..${head}`])).toBe(
-      "Added slugify and exported it; one test still fails (trims dashes).\nagent commit",
+      "Added slugify and exported it; one test still fails (trims dashes).\nsigned already\nagent commit",
+    );
+    // Every commit carries exactly one DCO sign-off by the bot: the agent's through the
+    // sandbox's commit-msg hook (none added twice), the factory's through --signoff.
+    const signOffs = (
+      await git(forge.bare, [
+        "log",
+        "--format=%(trailers:key=Signed-off-by,valueonly,separator=%x2C)",
+        `${forge.baseSha}..${head}`,
+      ])
+    ).split("\n");
+    expect(signOffs).toEqual(
+      Array(3).fill("agentrail-factory[bot] <factory-bot@agentrail.invalid>"),
     );
     expectCleanedUp();
   });

@@ -161,6 +161,18 @@ export async function head(git: Git): Promise<Step<string>> {
  * The head must descend from `base`: the agent may commit, but not rewrite
  * history below the base.
  */
+/**
+ * The agent's `commit-msg` hook. Every commit the agent makes carries a DCO sign-off by its
+ * committer, the factory's bot, as `git commit -s` would write it; an identical one is left
+ * alone. It runs only for the agent's own git: the factory's commands set `core.hooksPath` to
+ * /dev/null.
+ */
+export const SIGN_OFF_HOOK = `#!/bin/sh
+# Written by the factory: a DCO sign-off by the committer on every commit made in this sandbox.
+ident=$(git var GIT_COMMITTER_IDENT) || exit 1
+exec git interpret-trailers --in-place --if-exists addIfDifferent --trailer "Signed-off-by: \${ident% * *}" "$1"
+`;
+
 export async function commitAll(
   git: Git,
   input: { base: string; message: string; identity: { name: string; email: string } },
@@ -183,6 +195,9 @@ export async function commitAll(
         "-q",
         "--no-verify",
         "--no-gpg-sign",
+        // A DCO sign-off by the committer, the factory's bot (the agent's own commits get one from
+        // the sandbox's commit-msg hook, `signOffHook`).
+        "--signoff",
         "-F",
         "-",
       ],

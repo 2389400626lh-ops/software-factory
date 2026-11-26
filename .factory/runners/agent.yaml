@@ -20,9 +20,8 @@ spec:
   resources: { cpu: 4, memory_gb: 8 }
   isolation: [container]
   setup:
-    # Bring the prebuilt node_modules trees (root and per workspace) into the checkout. The gates'
-    # sandboxes run this; an agent's sandbox doesn't run `setup` yet, so agents/implement.md tells
-    # the agent to run the same line.
+    # Bring the prebuilt node_modules trees (root and per workspace) into the checkout. Both the
+    # agent's sandbox and the gates' sandboxes run this before anything else.
     - (cd /opt/software-factory && find . -name node_modules -prune -type d | tar -cf - -T -) | tar -xf -
   verify_commands:
     lint: bun run lint

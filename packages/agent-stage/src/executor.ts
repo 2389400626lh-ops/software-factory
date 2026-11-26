@@ -60,6 +60,7 @@ import {
   push,
   REPO_DIR,
   remoteTip,
+  SIGN_OFF_HOOK,
 } from "./git.ts";
 import { defaultHarnessModel } from "./harnesses.ts";
 import { gitChangeHash, questionIdFor, sha256Ref } from "./hash.ts";
@@ -1017,7 +1018,7 @@ class Attempt {
     }
     const mkdir = await runCommand(
       sandbox,
-      ["mkdir", "-p", REPO_DIR, `${RUN_DIR}/home`, `${RUN_DIR}/tmp`],
+      ["mkdir", "-p", REPO_DIR, `${RUN_DIR}/home`, `${RUN_DIR}/tmp`, `${RUN_DIR}/hooks`],
       {
         env,
         signal: this.halt.signal,
@@ -1035,7 +1036,8 @@ class Attempt {
       `\tname = ${identity.name}`,
       `\temail = ${identity.email}`,
       "[core]",
-      "\thooksPath = /dev/null",
+      // The agent's git runs only the factory's hooks: the DCO sign-off (SIGN_OFF_HOOK).
+      `\thooksPath = ${runDir}/hooks`,
       "[safe]",
       "\tdirectory = *",
       "[advice]",
@@ -1044,9 +1046,23 @@ class Attempt {
     ].join("\n");
     try {
       await sandbox.files.write(`${RUN_DIR}/home/.gitconfig`, new TextEncoder().encode(gitconfig));
+      await sandbox.files.write(
+        `${RUN_DIR}/hooks/commit-msg`,
+        new TextEncoder().encode(SIGN_OFF_HOOK),
+      );
     } catch (error) {
       return fail("sandbox_failed", `can't write the git config: ${messageOf(error)}`, true);
     }
+    const hookMode = await runCommand(sandbox, ["chmod", "755", `${RUN_DIR}/hooks/commit-msg`], {
+      env,
+      signal: this.halt.signal,
+    });
+    if (hookMode.code !== 0)
+      return fail(
+        "sandbox_failed",
+        `can't install the commit-msg hook: ${hookMode.error ?? hookMode.stderr.trim()}`,
+        true,
+      );
     const git = gitIn(sandbox, {
       env,
       signal: this.halt.signal,

@@ -30,11 +30,11 @@ You implement one work item in a checkout of the repository. Deterministic gates
 
 `AGENTS.md` has this repository's rules; follow them. What the sandbox adds, and what matters most:
 
-- **Dependencies first.** The checkout has no `node_modules` and the sandbox has no network. Before you run anything, copy in the ones the image installed, from the checkout's root: `(cd /opt/software-factory && find . -name node_modules -prune -type d | tar -cf - -T -) | tar -xf -`. Don't run `bun install`, and don't add or change dependencies.
+- **Dependencies are installed.** The runner's setup copied the image's `node_modules` into the checkout before you started, and the sandbox has no network. Don't run `bun install`, and don't add or change dependencies.
 - **Toolchain:** Bun 1.4.5 and Node 24 are on PATH; you don't need nvm here. `bun run check` runs everything (lint, typecheck, the affectUI notice check and both test runners); `bun run format` fixes formatting.
 - **Both test runners.** A test must pass under Vitest (`bun run test`) and Bun's runner (`bun run test:bun`): import from `vitest`, use only `describe`, `it`, `expect`, `beforeEach`/`afterEach`, `vi.fn` and `vi.spyOn`, and inject dependencies instead of `vi.mock`.
 - **Erasable TypeScript only:** no `enum`, no `namespace`, no constructor parameter properties; relative imports end in `.ts`; no `Bun.*` API outside an adapter that has a Node twin.
 - **Your lane is the work item.** Don't edit the shared contracts (`packages/*/src/contract.ts`, `packages/contracts/src/api.ts`, `packages/contracts/src/envelope.ts`), `schemas/`, or anything else in `.factory/policy/protected-paths.txt`: the gates fail such a change. If the item needs one, say so in your summary instead.
-- **Sign off every commit.** Commit your work yourself with `git commit -s`, again after each gate retry, and leave nothing uncommitted. CI's DCO check rejects a commit without a `Signed-off-by` from its author, and the factory's own commit of leftover changes has none.
+- **Commits are signed off for you.** CI's DCO check needs a `Signed-off-by` from each commit's author; the sandbox's commit hook adds it to yours, and the factory signs off its own commit of anything you leave uncommitted.
 - **No secrets** in code, tests, fixtures or output; use obviously fake values such as `test-token-…`.
 - The sandbox has no Go toolchain: if you change code under `go/`, say in your summary that only CI tests it.
