@@ -58,7 +58,7 @@ import {
   repository,
   type WorkSourceConfig,
 } from "@agentrail/intake";
-import type { Price } from "@agentrail/model-proxy";
+import type { Price, PriceInput } from "@agentrail/model-proxy";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import type { CoreSource } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
@@ -101,7 +101,12 @@ import {
   repositoryOwner,
   resolverInputs,
 } from "./up-github.ts";
-import { type ModelProxy, startModelProxy } from "./up-model-proxy.ts";
+import {
+  loadPricesFile,
+  type ModelProxy,
+  startModelProxy,
+  warnUnpricedModels,
+} from "./up-model-proxy.ts";
 import { createForgeObserver, createReviewBridge } from "./up-reviews.ts";
 import { type AgentSandboxes, agentSandboxes, poolRefusal } from "./up-sandboxes.ts";
 import { runTelemetry } from "./up-telemetry.ts";
@@ -272,6 +277,8 @@ export async function prepareAgents(input: {
   args: UpArgs;
   /** The directory holding `.factory/`. */
   root: string;
+  /** Where relative paths on the command line (`--prices`) resolve. Default: the process's. */
+  cwd?: string;
   stateDir: string;
   store: EventStore;
   source: CoreSource;
@@ -301,6 +308,19 @@ export async function prepareAgents(input: {
       `.factory/ doesn't compile:\n${compiled.error.map((e) => `  ${e.file}${e.path ? ` ${e.path}` : ""}: ${e.message}`).join("\n")}`,
     );
   const factory = compiled.value;
+
+  // Prices: `--prices <file>` lets the model proxy enforce each run's dollar cap. Without a
+  // price a model keeps only the token cap, and the warning says which workflows that affects.
+  let prices: PriceInput | undefined = rt.prices;
+  if (args.prices) {
+    const loaded = loadPricesFile(args.prices, input.cwd ?? process.cwd());
+    if (!loaded.ok)
+      return fail(
+        `--prices ${args.prices}: ${loaded.error.message}${loaded.error.problems.map((p) => `\n  ${p}`).join("")}`,
+      );
+    prices = loaded.value;
+  }
+  warnUnpricedModels(factory, prices, warn);
   const factoryDoc = documents.find(
     (d) => (d.data as { kind?: unknown } | null)?.kind === "Factory",
   )?.data as
@@ -389,7 +409,7 @@ export async function prepareAgents(input: {
   const modelProxy = await startModelProxy({
     env,
     log: warn,
-    ...(rt.prices ? { prices: rt.prices } : {}),
+    ...(prices ? { prices } : {}),
     ...(rt.modelFetch ? { fetch: rt.modelFetch } : {}),
     now,
   });

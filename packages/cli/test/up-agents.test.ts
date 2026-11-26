@@ -143,6 +143,10 @@ async function setup(
     proxy?: FakeGitProxy;
     harness?: "claude-code" | "codex";
     ssh?: boolean;
+    /** Sets `defaults.limits.max_cost_usd` in factory.yaml. */
+    maxCostUsd?: number;
+    /** Written to `prices.json` in the checkout and passed as `--prices prices.json`. */
+    prices?: string;
   } = {},
 ): Promise<Setup> {
   const forge =
@@ -210,16 +214,19 @@ async function setup(
     : "{ type: local, isolation: direct }";
   if (!options.forge)
     for (const [path, text] of Object.entries({
-      "factory.yaml": FACTORY_YAML.replace("harness: claude-code", `harness: ${kind}`).replace(
-        "{ type: local, isolation: direct }",
-        () => pool,
-      ),
+      "factory.yaml": FACTORY_YAML.replace(
+        "harness: claude-code",
+        options.maxCostUsd === undefined
+          ? `harness: ${kind}`
+          : `harness: ${kind}, limits: { max_cost_usd: ${options.maxCostUsd} }`,
+      ).replace("{ type: local, isolation: direct }", () => pool),
       "runners/default.yaml": RUNNER_YAML,
       "workflows/acme.yaml": options.workflowYaml ?? WORKFLOW_YAML,
     })) {
       await mkdir(dirname(join(checkout, ".factory", path)), { recursive: true });
       await writeFile(join(checkout, ".factory", path), text);
     }
+  if (options.prices !== undefined) await writeFile(join(checkout, "prices.json"), options.prices);
   const warnings: string[] = [];
   const modelCalls: string[] = [];
   const rt: UpRuntime = {
@@ -284,6 +291,7 @@ async function setup(
       agents: true,
       devUnsafeLocalSandbox: !options.ssh,
       owner: OWNER,
+      ...(options.prices === undefined ? {} : { prices: "prices.json" }),
     },
     rt,
   );
@@ -474,6 +482,48 @@ describe("factory up --agents: an issue to a merged pull request", () => {
           line.includes("refused_model"),
       ),
     ).toBe(true);
+  }, 120_000);
+
+  it("loads --prices into the model proxy, and warns at startup when a capped model has no price", async () => {
+    s = await setup(dir, FIX, {
+      maxCostUsd: 5,
+      // The built-in template's stages name no model, so a "*" fallback prices them.
+      prices: JSON.stringify({
+        "anthropic/claude-sonnet-*": { inputPerMTok: 3, outputPerMTok: 15 },
+        "*": { inputPerMTok: 15, outputPerMTok: 75 },
+      }),
+    });
+    expect(s.started.agents?.modelProxy.prices["anthropic/claude-sonnet-*"]).toMatchObject({
+      inputPerMTok: 3,
+      outputPerMTok: 15,
+    });
+    expect(s.warnings.filter((w) => w.includes("Dollar budgets cannot be enforced"))).toEqual([]);
+    await s.started.close();
+    await s.proxy.stop();
+    s = undefined;
+
+    const unpriced = await mkdtemp(join(tmpdir(), "sf-p1-32-e2e-"));
+    try {
+      s = await setup(unpriced, FIX, { maxCostUsd: 5 });
+      expect(
+        s.warnings.some(
+          (w) =>
+            w.includes("max_cost_usd is set on") && w.includes("no --prices file was supplied"),
+        ),
+        JSON.stringify(s.warnings),
+      ).toBe(true);
+    } finally {
+      await s?.started.close();
+      await s?.proxy.stop();
+      s = undefined;
+      await rm(unpriced, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("refuses to start with an invalid --prices file", async () => {
+    await expect(setup(dir, FIX, { prices: "{ not json" })).rejects.toThrow(
+      /--prices prices\.json/,
+    );
   }, 120_000);
 
   it("triage, plan approved over HTTP, implement, gates, draft PR, GitHub review, merge", async () => {

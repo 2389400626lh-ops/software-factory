@@ -177,6 +177,7 @@ export async function startUp(
         agents = await prepareAgents({
           args,
           root,
+          cwd: rt.cwd,
           stateDir: dirname(storePath),
           store,
           source,
