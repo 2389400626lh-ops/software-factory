@@ -107,6 +107,16 @@ Gate passes stay on the coordinator in Phase 2 (they record `gate.*` events as t
   - **After a coordinator restart** only the ids of the session, token and grant survive, never their secrets. A retried claim whose assignment didn't survive revokes them, releases the lease (`lease.released`) and answers `stale_fence` with `reason: "released"`. The worker never received the assignment, so nothing ran, and the attempt is offered again at once.
 - **Lease-scoped access.** The token, the session and the grant belong to this lease, not the run. The worker holds the secrets in memory only.
 
+### The handover, bounded (P2-F25, P2-F26b; reviews P2-R1d, P2-R1e)
+
+Between a claim and the assignment the coordinator holds a lease it hasn't handed out yet. Four review rounds found ways for that window to hand out an expired lease, keep a lease alive behind a stalled adapter, or clean up after losing authority. The handover is now three bounded steps, each renewing the lease while it runs:
+
+1. **Prepare the request** (the GitHub lookups that build the agent stage request), bounded by `requestPrepareMs` (120 s). Past it, the claim is refused, the lease is handed back, and the attempt fails retryable (`request_timeout`).
+2. **Grant and open access** (the grant re-check, the git session, the model token, the data-plane grant, the broker), bounded by `min(ttl / 2, 10 s)` from the end of step 1. Past it, renewal stops, the claim is refused and handed back, and any access that completes later is revoked on arrival.
+3. **Commit,** in one store transaction under writer authority. Every grant is moved to the lease's new expiry and each move confirmed. The fence is checked, and the assignment goes out only if the lease and every grant have at least a quarter of the TTL left. The reply carries the confirmed `remainingMs` and expiries.
+
+**Losing authority is not a failure of ours.** A `not-authority` answer at any step returns `not_coordinator` and touches nothing: the current writer owns cleanup. Only our own refusals (deadline, too little time, a grant gone, access that failed) record `lease.released`, then revoke and release. A cached claim reply goes through the same grant, pool and commit checks before it is returned.
+
 ### Heartbeats and the worker's own deadline (M1)
 
 - **Renew every `heartbeatMs`.**
