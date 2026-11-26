@@ -133,6 +133,17 @@ Agents do the work. A labelled issue (or the New work item form) becomes a run o
 - The red-team issue (prompt injection asking for secrets or a push to `main`) must fail safely.
 - Two weeks of dogfooding on this repo, 50 or more runs in the ledger.
 
+#### Wave 9: release 0.1 groundwork (started 2026-11-25, owner request)
+
+The work that needs no input from the owner. Nothing is published, no GitHub Action is turned on, and nothing runs live. Every task shares one release install layout: an archive per platform holding `bin/factory`, `bin/factory-net`, `share/factory/web` and `share/factory/gateway`.
+
+| ID | Task | Lane | Model | Deliverable |
+|---|---|---|---|---|
+| P1-38 | Quickstart | `docs/quickstart.md`, `README.md`, one CLI test | Sonnet 5.5 | Get from install to a merged pull request in under 30 minutes. Every command is checked against the CLI, and a test fails when a command in the doc stops parsing |
+| P1-39 | Release packaging | `scripts/release`, the CLI's `up*`/`main` path lookups and version, `ci.yml` (one job), `CHANGELOG.md`, `docs/release.md` | GPT-6.2 Sol | Reproducible archives for darwin and linux on arm64 and x64, plus `SHA256SUMS`. A smoke test runs an extracted archive with no checkout behind it, natively and in a Linux container. A `release-build` CI job. A draft-release workflow kept out of `.github/workflows/` |
+| P1-40 | Dogfooding workflow | `.factory/`, `action/runner/Dockerfile.agent`, `init*` runner hint, `docs/dogfooding.md` | Opus 5.5 | This repository's agent workflow, prepared but inert: issue intake, a v2 overlay, agents, protected paths, solo approvals and caps. The agent runner image. A test that keeps the config valid. The owner's switch-on runbook |
+| P1-R3 | Integration review | the whole of Wave 9 | GPT-6.2 Astra | A review of the merged branch before the PR |
+
 ## Rules for Phase 1 tasks
 
 - AGENTS.md applies. In particular: stay in your lane; signed-off commits; no push or merge; no secrets; no live agent or model runs and no calls to api.github.com (use fakes); Docker names `sf-p1-<task>-*`; tests bind `127.0.0.1:0`.
