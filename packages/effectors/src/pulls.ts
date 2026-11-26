@@ -32,12 +32,13 @@ export function graphPull(pull: Record<string, unknown>): PullResult {
   return { number: number(pull.number), url: link(pull.url), headSha: string(pull.headRefOid) };
 }
 
-async function findByHead(context: Context, ref: string, base: string, openOnly = false) {
-  const query = new URLSearchParams({
-    state: openOnly ? "open" : "all",
-    head: `${context.owner}:${ref}`,
-  });
-  if (openOnly) query.set("base", base);
+/**
+ * Pull requests from `ref` into `base`. `any`: the one carrying this effect's marker, else an open
+ * one, else any. `own` (opening one, ADR-0018): the one carrying this effect's marker in any
+ * state, closed included, else an open one; never a closed pull request another effect opened.
+ */
+async function findByHead(context: Context, ref: string, base: string, mode: "any" | "own") {
+  const query = new URLSearchParams({ state: "all", head: `${context.owner}:${ref}` });
   query.set("per_page", "100");
   const result = await context.options.client.pages(
     `${context.path}/pulls?${query}`,
@@ -46,7 +47,7 @@ async function findByHead(context: Context, ref: string, base: string, openOnly 
   );
   if (!result.ok) return transportError(result.error);
   const matches = result.value.filter((pull) => {
-    if ((openOnly && pull.state !== "open") || object(pull.base).ref !== base) return false;
+    if (object(pull.base).ref !== base) return false;
     const head = object(pull.head);
     if (head.ref !== ref) return false;
     if (head.repo != null)
@@ -57,7 +58,7 @@ async function findByHead(context: Context, ref: string, base: string, openOnly 
   const pull =
     matches.find((pull) => hasMarker(pull, context, "end")) ??
     matches.find((pull) => pull.state === "open") ??
-    matches[0];
+    (mode === "any" ? matches[0] : undefined);
   return { ok: true as const, value: pull && restPull(pull) };
 }
 
@@ -110,7 +111,9 @@ export async function openPull(context: Context) {
   if (headline !== undefined && typeof headline !== "string")
     return fail("invalid_params", "The readiness headline must be text");
 
-  const earlier = await findByHead(context, head, base, true);
+  // A lost reply may have opened it already, and a person may have closed it since: look for it in
+  // any state before opening one (ADR-0018).
+  const earlier = await findByHead(context, head, base, "own");
   if (!earlier.ok) return earlier;
   if (earlier.value) return applied(earlier.value);
 
@@ -141,7 +144,7 @@ export async function openPull(context: Context) {
   );
   if (!created.ok && created.error.status === 422) {
     // GitHub may have accepted a concurrent create between the lookup and this POST.
-    const recovered = await findByHead(context, head, base, true);
+    const recovered = await findByHead(context, head, base, "own");
     if (!recovered.ok) return recovered;
     if (recovered.value) return applied(recovered.value);
   }
@@ -216,7 +219,12 @@ async function resolvePullNumber(context: Context): Promise<number | EffectFailu
       ? params.number
       : fail("invalid_params", "The pull request number must be a positive integer");
   if (change) {
-    const found = await findByHead(context, branch(change.git.ref), branch(change.git.baseRef));
+    const found = await findByHead(
+      context,
+      branch(change.git.ref),
+      branch(change.git.baseRef),
+      "any",
+    );
     if (!found.ok) return found;
     if (found.value) return found.value.number;
   }

@@ -47,9 +47,6 @@ const mergePR = {
   mergeQueueEntry: null,
 };
 const pullList = `${path}/pulls?state=all&head=example%3Afactory%2Fr_sample%2Fimplement&per_page=100`;
-const openPullList = pullList
-  .replace("state=all", "state=open")
-  .replace("&per_page", "&base=main&per_page");
 const comments = `${path}/issues/5/comments`;
 const merged = { ok: true, result: { ...pr, status: "merged", mergeSha }, externalUrl: prUrl };
 
@@ -160,11 +157,25 @@ describe("GitHub effectors", () => {
     ]);
   });
 
-  // A closed PR cannot satisfy open_pull_request recovery.
+  it("declares what a repeated delivery may do, and only idempotent effectors need approval", () => {
+    const registry = recorded([]).registry;
+    expect(registry.map(({ name, guarantee }) => [name, guarantee])).toEqual([
+      ["github.open_pull_request", "lookup"],
+      ["github.comment", "lookup"],
+      ["github.mark_ready", "idempotent"],
+      ["github.merge_pull_request", "idempotent"],
+      ["github.revert", "lookup"],
+    ]);
+    for (const effector of registry)
+      if (effector.requiresApproval) expect(effector.guarantee).toBe("idempotent");
+  });
+
+  // Recovery reads pull requests in any state (ADR-0018): a closed one satisfies it only when it
+  // carries this effect's marker.
   it("opens a draft with run, issue, readiness and marker, then recovers an open PR on retry", async () => {
     const effect = "github.open_pull_request";
     const fake = recorded([
-      { path: openPullList, response: [] },
+      { path: pullList, response: [] },
       {
         path: `${path}/pulls`,
         method: "POST",
@@ -178,7 +189,7 @@ describe("GitHub effectors", () => {
         response: { ...restPR, draft: true },
       },
       {
-        path: openPullList,
+        path: pullList,
         response: [{ ...restPR, head: { ...restPR.head, repo: null } }],
       },
     ]);
@@ -192,7 +203,7 @@ describe("GitHub effectors", () => {
   it("truncates a long title without splitting a Unicode character", async () => {
     const title = `${"a".repeat(255)}😀`;
     const fake = recorded([
-      { path: openPullList, response: [] },
+      { path: pullList, response: [] },
       {
         path: `${path}/pulls`,
         method: "POST",

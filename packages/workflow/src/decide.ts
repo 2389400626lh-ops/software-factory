@@ -70,6 +70,9 @@ import type {
   ApprovalState,
   BudgetPolicy,
   BudgetStatus,
+  EffectAmbiguityMs,
+  EffectGuarantee,
+  OutcomeUnknown,
   ProducedArtifact,
   TriageResult,
 } from "./contract.ts";
@@ -159,6 +162,11 @@ export type RunCommand =
     }
   | { type: "lease_released"; stage: StageInstance; leaseId: string }
   /**
+   * Phase 2 (ADR-0014): a worker reported under a lease that had ended while another lease was
+   * granted for the same attempt, so the attempt ran twice. Keyed `conflict:<stale>:<current>`.
+   */
+  | { type: "lease_conflict"; stage: StageInstance; leaseIds: [string, string] }
+  /**
    * A scheduler found the attempt's lease expired (its worker stopped renewing it) and holds the
    * stream now. The run is `stalled` until a worker runs the attempt again.
    */
@@ -230,8 +238,14 @@ export type DomainDeps = {
   contents: { get(hash: string): unknown; stats(hash: string): ChangeStats | undefined };
   approvals: EngineApprovalPolicies;
   budget: BudgetPolicy;
-  /** Whether an effector needs a satisfied approval; undefined for an unknown effector. */
-  effectors: { requiresApproval(name: string): boolean | undefined };
+  /**
+   * Whether an effector needs a satisfied approval; undefined for an unknown effector. Phase 2
+   * (ADR-0018): what a repeated delivery of it may do; absent or undefined means `lookup`.
+   */
+  effectors: {
+    requiresApproval(name: string): boolean | undefined;
+    guarantee?(name: string): EffectGuarantee | undefined;
+  };
   identity: {
     /** The factory's owner: the last-resort approver, and the workflow maintainer in solo mode. */
     owner: Principal;
@@ -522,6 +536,7 @@ function wait(
 const OWNER_OF: Record<string, "requester" | "owner"> = {
   gate_failed: "requester",
   gate_error: "owner",
+  outcome_unknown: "owner",
   budget_exceeded: "requester",
   policy_denied: "owner",
   needs_connection: "owner",
@@ -2071,7 +2086,8 @@ function decideApproval(
 
 function effectStarted(m: M, key: string) {
   const fx = m.s.effects[key];
-  if (fx?.status !== "requested") return;
+  // Every delivery attempt is recorded (ADR-0018): a redelivery starts an effect already started.
+  if (fx?.status !== "requested" && fx?.status !== "started") return;
   const revert = fx.stage.id === "revert";
   if (TERMINAL.has(m.s.status) && !revert && !isIssueStatus(fx, m.s.runId)) return;
   if (
@@ -2096,6 +2112,7 @@ function effectResult(m: M, cmd: Extract<RunCommand, { type: "effect_result" }>)
   const r = cmd.result;
   if (r !== null && "skipped" in r) return;
   const current = m.s.current.kind === "effect" && m.s.current.key === cmd.key;
+  if (r !== null && !r.ok && unsettled(m, fx, r, current)) return;
   if (r?.ok) {
     emit(m, "effect.succeeded", {
       runId: m.s.runId,
@@ -2184,6 +2201,94 @@ function requestAgain(m: M, fx: EffectRecord) {
     ...(fx.artifactHash === undefined ? {} : { artifactHash: fx.artifactHash }),
     ...(fx.params === undefined ? {} : { params: fx.params }),
   });
+}
+
+/** The `ErrorInfo.code` of an effect whose outcome a lookup couldn't settle (ADR-0018). */
+export const OUTCOME_UNKNOWN: OutcomeUnknown = "outcome_unknown";
+/** How long a redelivered `lookup` effect waits, on the delivering process's own clock. */
+export const EFFECT_AMBIGUITY_MS: EffectAmbiguityMs = 120_000;
+
+/** What a repeated delivery of the effector may do. Unknown or undeclared: `lookup`. */
+export const guaranteeOf = (deps: Pick<DomainDeps, "effectors">, effect: string) =>
+  deps.effectors.guarantee?.(effect) ?? "lookup";
+
+/**
+ * A `lookup` effect's failure that may have left its call landed (ADR-0018, problem 5): a
+ * retryable one, or the effector's own `outcome_unknown`. While tries are left it is retried as
+ * Phase 1 retries it, and every retry looks first. Once they are spent nobody knows whether the
+ * first call landed, so the effect fails with `outcome_unknown` instead of failing the run: a
+ * current effect (and a rollback's revert) blocks the run, naming the effect's key; any other is
+ * recorded for the Inbox. A person's `retry` with `effect` re-requests it under the same key, and
+ * its tries count again from there. Returns whether it decided the result.
+ */
+function unsettled(
+  m: M,
+  fx: EffectRecord,
+  r: Extract<EffectResultBody, { ok: false }>,
+  current: boolean,
+): boolean {
+  if (guaranteeOf(m.deps, fx.effect) !== "lookup") return false;
+  const said = r.error.code === OUTCOME_UNKNOWN;
+  if (!r.retryable && !said) return false;
+  const revert = fx.stage.id === "revert";
+  const retried = current || revert || isReviewResponse(fx, m.s.runId);
+  const tries = fx.tries - (fx.unknownAfter ?? 0);
+  const policy = m.deps.effectRetries ?? { max: 3, backoffMs: 30_000 };
+  const base = { runId: m.s.runId, idempotencyKey: fx.key, effect: fx.effect, kind: fx.kind };
+  if (!said && retried && tries < policy.max) {
+    emit(m, "effect.failed", { ...base, error: r.error, retryable: true });
+    setTimer(
+      m,
+      `${fx.key}:retry:${fx.tries}`,
+      "wait",
+      m.now + policy.backoffMs * 2 ** (tries - 1),
+      { stage: fx.stage },
+    );
+    return true;
+  }
+  const error = {
+    code: OUTCOME_UNKNOWN,
+    message:
+      `Nobody can tell whether ${fx.effect} landed: ${tries} ${tries === 1 ? "try" : "tries"} ended without settling it. Last error: ${r.error.message}`.slice(
+        0,
+        500,
+      ),
+  };
+  emit(m, "effect.failed", { ...base, error, retryable: false });
+  const cur = m.s.current;
+  if (current || (cur.kind === "rollback" && fx.key === revertKeyOf(m.s.runId)))
+    block(
+      m,
+      OUTCOME_UNKNOWN,
+      `Check whether ${fx.effect} happened, then retry it: a retry looks for it first.`,
+      { stage: fx.stage, blocked: { effect: fx.key } },
+    );
+  return true;
+}
+
+/**
+ * A person's `retry` of an effect whose outcome is unknown: the same idempotency key, so its
+ * lookup finds the first call's result if it landed. A run blocked on it resumes where it was.
+ */
+function retryEffect(m: M, key: string) {
+  const fx = m.s.effects[key];
+  if (fx?.status !== "failed" || fx.error?.code !== OUTCOME_UNKNOWN)
+    refuse("not_applicable", "Only an effect whose outcome is unknown is retried by its key.");
+  const effect = fx as EffectRecord;
+  // A run that ended still records its revert and its issue status, and nothing else.
+  if (TERMINAL.has(m.s.status) && effect.stage.id !== "revert" && !isIssueStatus(effect, m.s.runId))
+    refuse("not_applicable", `The run has ended (${m.s.status}).`);
+  const cur = m.s.current;
+  if (cur.kind === "blocked" && cur.reason === OUTCOME_UNKNOWN) {
+    if (cur.effect !== key) refuse("stale_binding", "The run is blocked on another effect.");
+    const detail = `${effect.effect} is requested again under the same key; it looks for the first call's result first.`;
+    status(m, effect.stage.id === "revert" ? "rolling_back" : "running", {
+      reason: "effect_retried",
+      detail,
+      stage: effect.stage,
+    });
+  }
+  requestAgain(m, effect);
 }
 
 // ─── Timers ───────────────────────────────────────────────────────────────────────────────────
@@ -2328,7 +2433,9 @@ function act(
   reviewApprovalId?: string,
 ) {
   const s = m.s;
-  if (TERMINAL.has(s.status) && action.kind !== "revert")
+  // A retried effect decides for itself what an ended run may still do (`retryEffect`).
+  const effectRetry = action.kind === "retry" && action.effect !== undefined;
+  if (TERMINAL.has(s.status) && action.kind !== "revert" && !effectRetry)
     refuse("not_applicable", `The run has ended (${s.status}).`);
   const collect = channel === "github_review" && reviewApprovalId !== undefined;
   if (collect && (s.current.kind !== "approval" || s.current.approvalId !== reviewApprovalId))
@@ -2413,6 +2520,7 @@ function act(
     }
     case "retry": {
       requireSteerer(m, actor);
+      if (action.effect !== undefined) return retryEffect(m, action.effect);
       const cur = s.current;
       if (cur.kind !== "blocked") refuse("not_applicable", "Retry applies to a blocked run.");
       const b = cur as Extract<Current, { kind: "blocked" }>;
@@ -2740,6 +2848,15 @@ export function decideRun(
       }
       case "agent_outcome":
         if (m.s && !TERMINAL.has(m.s.status)) onOutcome(m, body);
+        break;
+      case "lease_conflict":
+        // Recorded whatever the run's state: both results are kept and shown.
+        if (m.s && body.leaseIds[0] !== body.leaseIds[1])
+          emit(m, "lease.conflict_detected", {
+            runId: m.s.runId,
+            stage: body.stage,
+            leaseIds: [...body.leaseIds],
+          });
         break;
       case "gate_events": {
         if (!m.s?.passes[body.passId]) break;

@@ -143,6 +143,11 @@ export type EffectRecord = {
   status: "requested" | "started" | "succeeded" | "failed";
   /** How many times it was requested (the first request and each retry). */
   tries: number;
+  /**
+   * `tries` when its outcome was last found unknown (`outcome_unknown`, ADR-0018), so the tries
+   * after a person's retry count from there.
+   */
+  unknownAfter?: number;
   result?: Record<string, unknown>;
   externalUrl?: string;
   error?: { code: string; message: string };
@@ -218,7 +223,15 @@ export type Current =
       askedAt: string;
     }
   | { kind: "inconclusive"; stage: StageInstance; passId: string }
-  | { kind: "blocked"; stage?: StageInstance; reason: string; gate?: string; passId?: string }
+  | {
+      kind: "blocked";
+      stage?: StageInstance;
+      reason: string;
+      gate?: string;
+      passId?: string;
+      /** For `outcome_unknown`: the idempotency key of the effect nobody could settle. */
+      effect?: string;
+    }
   | { kind: "none" };
 
 export type RunView = {
@@ -405,7 +418,11 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           ...(p.stage === undefined ? {} : { stage: p.stage }),
           ...(p.blocked?.gate === undefined ? {} : { gate: p.blocked.gate }),
           ...(s.lastPassId === undefined ? {} : { passId: s.lastPassId }),
+          ...(p.blocked?.effect === undefined ? {} : { effect: p.blocked.effect }),
         };
+      } else if (p.to === "running" && p.reason === "effect_retried" && p.stage) {
+        // A person retried the effect the run was blocked on: its stage is current again.
+        s.current = { kind: "effect", stage: p.stage };
       } else if (p.to === "verifying_live" && p.stage) {
         // A live pass over the change that landed, opened with the stage (verify_live).
         const key = stageKey(p.stage);
@@ -752,6 +769,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         ...(p.params === undefined ? {} : { params: p.params }),
         status: "requested",
         tries: (before?.tries ?? 0) + 1,
+        ...(before?.unknownAfter === undefined ? {} : { unknownAfter: before.unknownAfter }),
       };
       if (isIssueStatus(s.effects[p.idempotencyKey] as EffectRecord, s.runId))
         s.issueStatusRevision = p.stage.attempt;
@@ -780,6 +798,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         fx.status = "failed";
         fx.error = e.payload.error;
         fx.retryable = e.payload.retryable;
+        if (e.payload.error.code === "outcome_unknown") fx.unknownAfter = fx.tries;
       }
       break;
     }

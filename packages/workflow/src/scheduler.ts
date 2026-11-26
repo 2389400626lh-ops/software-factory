@@ -4,7 +4,10 @@
  *
  * 1. fires due timers (approval reminders and expiry, wait deadlines, effect retries);
  * 2. dispatches outbox effects to their `Effector` (`effect_started` first, under the effector's
- *    actor and approval; the result is decided in the transaction that finishes the outbox row);
+ *    actor and approval, once per delivery attempt, so the timeline shows every one; the result is
+ *    decided in the transaction that finishes the outbox row). A `lookup` effector's redelivery
+ *    waits on core's monotonic clock (ADR-0018); a store this engine may not write (a replica, a
+ *    clock ahead) leaves the round without dispatching, rather than spinning;
  * 3. walks the active runs: an agent attempt with no worker gets a lease (core's worker lease on
  *    the run stream) and runs through the `AgentStageExecutor` with heartbeats; an attempt whose
  *    lease expired (a crashed worker) is claimed again and re-run, with the last exported resume
@@ -22,7 +25,7 @@
  * start picks it up at once) and returns.
  */
 import type { AgentStage, Principal, StageInstance } from "@agentrail/contracts";
-import type { Effect, Fence, Json } from "@agentrail/core";
+import type { Delivered, Fence, Json } from "@agentrail/core";
 import type { ChangeStats } from "./cel.ts";
 import type {
   AgentStageExecutor,
@@ -144,7 +147,23 @@ async function agentIO<T>(
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/**
+ * ADR-0018: an effector that requires approval must be `idempotent`. A `lookup` effect can still
+ * duplicate when the forge commits the first call after a redelivery's lookup, so one declared
+ * `lookup` (or `at_least_once`) may never carry an approval, and the scheduler refuses to start.
+ * An undeclared one is accepted, as in Phase 1, so a composition root that passes effectors
+ * without their declarations keeps working; the domain still treats it as `lookup` for its waits.
+ */
+export function checkEffectors(effectors: readonly Effector[]): void {
+  for (const e of effectors)
+    if (e.requiresApproval && e.guarantee !== undefined && e.guarantee !== "idempotent")
+      throw new Error(
+        `${e.name} requires approval, so it must be idempotent, not ${e.guarantee} (ADR-0018)`,
+      );
+}
+
 export function createScheduler(options: SchedulerOptions) {
+  checkEffectors(options.effectors);
   const { engine } = options;
   const core = engine.core;
   const ttl = options.leaseTtlMs ?? 60_000;
@@ -174,7 +193,7 @@ export function createScheduler(options: SchedulerOptions) {
 
   // ── Effects ────────────────────────────────────────────────────────────────────────────────
 
-  async function deliver(effect: Effect): Promise<Json> {
+  async function deliver(effect: Delivered): Promise<Json> {
     if (isObserveJob(effect.request)) return searchForRevert(effect.request);
     const job = effect.request as EffectJob;
     const v = await engine.prepare(job.runId);
@@ -188,8 +207,9 @@ export function createScheduler(options: SchedulerOptions) {
         retryable: false,
       };
     const actor = effectActor(fx);
+    // One start per delivery attempt (ADR-0018): a redelivery is recorded too, under its own key.
     await engine.handle({
-      key: `effect-start:${effect.key}`,
+      key: `effect-start:${effect.key}:${effect.attempt.n}`,
       stream: runStream(job.runId),
       actor,
       body: { type: "effect_started", key: job.idempotencyKey },
@@ -947,6 +967,9 @@ export function createScheduler(options: SchedulerOptions) {
     for (;;) {
       const r = await core.dispatch(deliver, options.effectVisibilityMs ?? 300_000);
       if (r.status === "idle") break;
+      // Refused (a replica, or a clock ahead of the log): nothing was delivered, so nothing is
+      // left for another pass of this round to do.
+      if ("refused" in r && r.refused !== undefined) break;
       did = true;
       if (r.status === "retry") break;
     }
