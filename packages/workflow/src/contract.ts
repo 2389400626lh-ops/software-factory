@@ -678,9 +678,9 @@ export type FenceCheck =
   | "model_keys_rotated";
 
 /**
- * This node's place, as core reports it (`engine.authority()`, P2-01a). Only `coordinator` with
- * no `paused` dispatches effects; only `coordinator` and `recovering` take commands, fire timers
- * and grant leases.
+ * This node's place, as core reports it (`engine.authority()`, P2-01a). Only `coordinator`
+ * dispatches effects; `coordinator` and `recovering` take commands, fire timers and grant leases;
+ * every other state refuses all four (`not-authority`).
  */
 export type AuthorityState =
   | { state: "coordinator"; authority: CoordinatorAuthority }
@@ -713,7 +713,7 @@ export type BlobReferences = (event: EventEnvelope) => readonly Sha256[];
  *   SHA). Redelivered freely.
  * - `lookup`: the effector looks for an earlier result before acting (a comment's hidden
  *   marker). A repeat can still land when the first call commits at the provider after the
- *   lookup, so a redelivery waits `EFFECT_AMBIGUITY_MS` after the effect's `effect.started`
+ *   lookup, so a redelivery waits `EffectAmbiguityMs` after the effect's `effect.started`
  *   before it looks, and an effect whose lookup can't settle it fails `outcome_unknown` for a
  *   person to reconcile. Such an effector may not require approval.
  * - `at_least_once`: notifications and outbound webhooks. Each carries a key the receiver may

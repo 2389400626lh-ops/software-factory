@@ -8,11 +8,13 @@ All additive. v1beta1 is still unfrozen (the `$id` domain is the owner's open qu
 
 - **Added `user.schema.json`** (`User`, a new `validate` kind): a person in the coordinator's
   directory (team mode, ADR-0015). `User` is `{ id, displayName?, roles, identities, status }`.
-  Its `$defs` add `UserId` (a lowercased GitHub login, or a local id containing `.` or `_`, so
-  the two forms never collide), `Role` (`admin`, `maintainer`, `approver`, `requester`,
-  `viewer`), `Identity` (a tagged union of `github`, `tailnet`, `slack` and `linear` identities),
-  `Group` (members, owned repositories, budgets), `GroupBudgets`, `SpendLimit` and `Directory`
-  (the whole directory, as the API returns it). Runtime records, so fields are camelCase. The
+  Its `$defs` add `UserId` (a local id that always contains `.` or `_`, so it can never be a
+  GitHub login), `Role` (`admin`, `maintainer`, `approver`, `requester`, `viewer`), `Identity` (a
+  tagged union of `github`, with an optional numeric `id`, `tailnet`, `slack` and `linear`
+  identities), `Group` (members, owned repositories, budgets), `GroupBudgets`, `SpendLimit`,
+  `Directory` (the whole directory; `defaultRole` may only be `viewer`), and `PublicUser` and
+  `PublicDirectory` (the directory without identities, for callers who may not see them).
+  P2-00b narrowed these before anything used them, after the P2-R0 review (ADR-0015). Runtime records, so fields are camelCase. The
   coordinator keeps the directory as events; the event types are added by the task that writes
   them (P2-03), not here. The example is `examples/directory/directory.json`, checked by
   `packages/contracts/test/directory.test.ts`; `factory validate` doesn't read it, since a
