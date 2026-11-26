@@ -265,7 +265,7 @@ factory github-app list
 **Branch protection.** Once you approve in the web app, the factory merges with the App's token, using squash merge. GitHub has to allow that:
 
 - If your default branch requires an approving review, approve the pull request on GitHub as well, or let the App bypass that rule. If you pass `--owner` in the next step, the factory also counts your GitHub review as your approval.
-- If it requires status checks, the factory doesn't wait for them unless you tell it to. Name them in the `required_checks` gate: the comment in `.factory/workflows/dev.issue-to-pr.yaml` shows how. Otherwise the merge can be refused while they're still running.
+- If it requires status checks, turn on **Allow auto-merge** (Settings → General → Pull Requests). When you approve while checks are still running, the factory turns on auto-merge for exactly the head you approved, and GitHub merges once they pass. Without that setting, approve after your checks are green.
 
 When GitHub refuses the merge, the run stops at `merge` with `not_mergeable`.
 
