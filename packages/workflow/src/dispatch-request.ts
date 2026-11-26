@@ -1,0 +1,282 @@
+/**
+ * What an agent attempt is given and what its report becomes, built at the coordinator: the
+ * `AgentStageRequest` for a run's current attempt (as Phase 1's one-process scheduler built it),
+ * and the outcome as the `agent_outcome` command carries it (the resume bundle stored, by hash).
+ * The dispatcher (dispatch.ts) builds both for every worker, in-process or remote, so there is one
+ * code path (ADR-0014).
+ */
+import type { AgentStage } from "@agentrail/contracts";
+import type { ChangeStats } from "./cel.ts";
+import type {
+  AgentStageOutcome,
+  AgentStageRequest,
+  GitChange,
+  ProducedArtifact,
+  Result,
+} from "./contract.ts";
+import { limitsOf, type OutcomeBody, resolveAgent, reviewOutput, runBudget } from "./decide.ts";
+import { gitChangeOf, type WorkflowEngine } from "./engine.ts";
+import type { Current, RunView } from "./state.ts";
+
+export type RepoInfo = { cloneUrl: string; baseRef: string; baseSha: string };
+
+export type AgentCurrent = Extract<Current, { kind: "agent" }>;
+
+const AGENT_IO_TIMEOUT_MS = 120_000;
+
+export class AgentIOTimeout extends Error {
+  readonly code: string;
+
+  constructor(code: string, step: string) {
+    super(`Timed out during ${step}`);
+    this.code = code;
+  }
+}
+
+/** Repository and artifact I/O around the executor also occupies the leased slot. */
+export async function agentIO<T>(
+  code: string,
+  step: string,
+  signal: AbortSignal,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  signal.throwIfAborted();
+  const timeout = new AbortController();
+  const combined = AbortSignal.any([signal, timeout.signal]);
+  const timer = setTimeout(
+    () => timeout.abort(new AgentIOTimeout(code, step)),
+    AGENT_IO_TIMEOUT_MS,
+  );
+  let aborted: (() => void) | undefined;
+  try {
+    const stopped = new Promise<never>((_, reject) => {
+      aborted = () => reject(combined.reason);
+      combined.addEventListener("abort", aborted, { once: true });
+    });
+    return await Promise.race([stopped, work(combined)]);
+  } finally {
+    clearTimeout(timer);
+    if (aborted) combined.removeEventListener("abort", aborted);
+  }
+}
+
+export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** The pool an attempt runs in: the pinned one, on recovery too, and its run cap. */
+export function agentPool(engine: WorkflowEngine, v: RunView, cur: AgentCurrent) {
+  const config = engine.config(v.configDigest);
+  const stage = config?.definition.spec.stages.find((s) => s.id === cur.stage.id);
+  if (!config || stage?.kind !== "agent") throw Error("Agent stage configuration is missing");
+  const r = resolveAgent(v, config, engine.deps, stage);
+  const name = cur.pool ?? r.pool;
+  const spec = config.pools[name];
+  return { name, limit: spec?.max_concurrent_runs, spec, harness: r.harness };
+}
+
+async function text(
+  engine: WorkflowEngine,
+  hash: string | undefined,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  if (hash === undefined) return undefined;
+  const blob = await agentIO("blob_store_timeout", "read attempt inputs", signal, () =>
+    engine.options.blobs.get(hash),
+  );
+  return blob ? new TextDecoder().decode(blob.content) : undefined;
+}
+
+/** The request for a run's current agent attempt, exactly as the one-process scheduler built it. */
+export async function buildRequest(
+  engine: WorkflowEngine,
+  resolveRepo: (slug: string, signal: AbortSignal) => Promise<Result<RepoInfo>>,
+  v: RunView,
+  cur: AgentCurrent,
+  signal: AbortSignal,
+): Promise<Result<AgentStageRequest>> {
+  const config = engine.config(v.configDigest);
+  const stage = config?.definition.spec.stages.find((s) => s.id === cur.stage.id);
+  if (!config || stage?.kind !== "agent")
+    return {
+      ok: false,
+      error: { code: "config_missing", message: "the run's configuration isn't loaded" },
+    };
+  const r = resolveAgent(v, config, engine.deps, stage as AgentStage);
+  const agent = config.agents[r.agentName];
+  const runner = config.runners[r.runner];
+  const poolName = cur.pool ?? r.pool;
+  const pool = config.pools[poolName];
+  if (!agent || !runner || !pool)
+    return {
+      ok: false,
+      error: {
+        code: "config_missing",
+        message: `agent ${r.agentName}, runner ${r.runner} or pool ${poolName} is missing`,
+      },
+    };
+  if (!v.workItem.repo)
+    return {
+      ok: false,
+      error: { code: "no_repo", message: "the work item names no repository" },
+    };
+  const slug = v.workItem.repo;
+  const repo = await agentIO("repo_timeout", "resolve repository", signal, (bounded) =>
+    resolveRepo(slug, bounded),
+  );
+  if (!repo.ok) return repo;
+  const decls = config.definition.spec.artifacts ?? {};
+  const inputs: ProducedArtifact[] = [];
+  for (const ref of stage.inputs ?? []) {
+    const a = v.artifacts[ref.split(".").pop() as string];
+    if (!a) continue;
+    const change = a.type === "git/change" ? gitChangeOf(v, a.hash) : undefined;
+    inputs.push(
+      change ?? {
+        name: a.name,
+        type: a.type,
+        hash: a.hash,
+        ...(a.mediaType === undefined ? {} : { mediaType: a.mediaType }),
+        sizeBytes: a.sizeBytes,
+      },
+    );
+  }
+  const outputs = stage.outputs.map((name) => ({
+    name,
+    type: decls[name]?.type ?? "unknown/unknown",
+  }));
+  const response = reviewOutput(v, stage, config);
+  if (response && !stage.outputs.includes(response.name)) outputs.push(response);
+  const pushRef =
+    outputs.some((o) => o.type === "git/change") && r.permissions === "workspace_write"
+      ? `refs/heads/factory/${v.runId}/${stage.id}`
+      : undefined;
+  let feedback: AgentStageRequest["feedback"];
+  const previous = cur.feedback ?? v.reviewFeedback?.[stage.id];
+  if (previous) {
+    const body = previous.text ?? (await text(engine, previous.hash, signal));
+    feedback = {
+      cause: previous.cause,
+      text: body ?? `The previous attempt was sent back (${previous.cause}).`,
+      ...(previous.hash === undefined ? {} : { hash: previous.hash }),
+    };
+  }
+  let resume: AgentStageRequest["resume"];
+  const bundle = await text(engine, cur.resume, signal);
+  if (bundle !== undefined) {
+    try {
+      resume = JSON.parse(bundle);
+    } catch {
+      resume = undefined;
+    }
+  }
+  const limits = v.limits ?? limitsOf(config);
+  const status = runBudget(v, limits, engine.deps.budget, engine.clock());
+  const remaining = engine.deps.budget.remaining(limits, status);
+  const own = stage.limits ?? agent.meta.limits;
+  const cap = (a: number | undefined, b: number | undefined) =>
+    a === undefined ? b : b === undefined ? a : Math.min(a, b);
+  const ownMinutes =
+    own?.max_minutes ?? (own?.max_hours === undefined ? undefined : own.max_hours * 60);
+  const maxCostUsd = cap(remaining.maxCostUsd, own?.max_cost_usd);
+  const maxMinutes = cap(remaining.maxMinutes, ownMinutes);
+  const profileSpec = r.profile === undefined ? undefined : config.profiles[r.profile];
+  return {
+    ok: true,
+    value: {
+      runId: v.runId,
+      stage: cur.stage,
+      agent,
+      harness: r.harness,
+      ...(r.model === undefined ? {} : { model: r.model }),
+      permissions: r.permissions,
+      ...(r.profile !== undefined && profileSpec
+        ? { profile: { name: r.profile, spec: profileSpec } }
+        : {}),
+      runner: { name: r.runner, spec: runner },
+      pool: { name: poolName, spec: pool },
+      workItem: v.workItem,
+      repo: { slug: v.workItem.repo, ...repo.value },
+      ...(pushRef === undefined ? {} : { pushRef }),
+      inputs,
+      outputs,
+      ...(feedback ? { feedback } : {}),
+      ...(cur.answer ? { answer: cur.answer } : {}),
+      ...(resume ? { resume } : {}),
+      limits: {
+        ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
+        ...(maxMinutes === undefined ? {} : { maxMinutes }),
+        ...(agent.meta.max_turns === undefined ? {} : { maxTurns: agent.meta.max_turns }),
+      },
+    },
+  };
+}
+
+/** The outcome as the worker command carries it: the resume bundle stored, by hash. */
+export async function toBody(
+  engine: WorkflowEngine,
+  outcome: AgentStageOutcome,
+): Promise<{ body: OutcomeBody; change?: ChangeStats }> {
+  const blobs = engine.options.blobs;
+  const store = async (resume: unknown) =>
+    resume === undefined ? undefined : await blobs.put(JSON.stringify(resume), "application/json");
+  switch (outcome.kind) {
+    case "submitted": {
+      await engine.learn(outcome.artifacts);
+      const change = outcome.artifacts.find((a) => a.type === "git/change" && a.git);
+      const stats = change
+        ? await engine.describe(change as ProducedArtifact & { git: GitChange })
+        : undefined;
+      const resume = await store(outcome.resume);
+      const { resume: _r, ...rest } = outcome;
+      return {
+        body: { ...rest, ...(resume ? { resume } : {}) },
+        ...(stats ? { change: stats } : {}),
+      };
+    }
+    case "question":
+    case "budget_exceeded":
+    case "failed": {
+      const resume = await store(outcome.resume);
+      const { resume: _r, ...rest } = outcome;
+      return { body: { ...rest, ...(resume ? { resume } : {}) } as OutcomeBody };
+    }
+    default:
+      return { body: outcome };
+  }
+}
+
+/**
+ * The blobs a request names, which a worker may read under its lease (`WORKER_ROUTES.blob` GET):
+ * the content of its inputs, its feedback, and its resume bundle's state archive.
+ */
+export function requestBlobs(request: AgentStageRequest): Set<string> {
+  const names = new Set<string>();
+  for (const input of request.inputs) if (input.type !== "git/change") names.add(input.hash);
+  if (request.feedback?.hash) names.add(request.feedback.hash);
+  const archive = request.resume?.stateArchive?.hash;
+  if (archive) names.add(archive);
+  return names;
+}
+
+/**
+ * The blobs an outcome names, each of which needs an upload receipt under the lease before a
+ * remote worker's report is recorded (ADR-0014): its transcript, its content artifacts (not a git
+ * change, whose hash is of its commits) and its resume bundle's state archive.
+ */
+export function outcomeBlobs(
+  outcome: AgentStageOutcome,
+): { hash: string; sizeBytes?: number; what: string }[] {
+  const named: { hash: string; sizeBytes?: number; what: string }[] = [];
+  if ("transcript" in outcome && outcome.transcript)
+    named.push({ hash: outcome.transcript.hash, what: "the transcript" });
+  if (outcome.kind === "submitted")
+    for (const a of outcome.artifacts)
+      if (a.type !== "git/change")
+        named.push({
+          hash: a.hash,
+          ...(a.sizeBytes === undefined ? {} : { sizeBytes: a.sizeBytes }),
+          what: a.name,
+        });
+  const archive = "resume" in outcome ? outcome.resume?.stateArchive?.hash : undefined;
+  if (archive) named.push({ hash: archive, what: "the resume archive" });
+  return named;
+}
