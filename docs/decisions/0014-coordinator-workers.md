@@ -1,10 +1,10 @@
 # ADR-0014: Coordinator and worker processes
 
 - **Status:** proposed
-- **Date:** 2026-11-25 (revised in P2-00b after the [P2-R0 review](../reviews/p2-r0-design.md))
-- **Task:** P2-00, P2-00b · **Author:** design agent, Claude Opus 5.5
+- **Date:** 2026-11-25 (revised in P2-00b after the [P2-R0 review](../reviews/p2-r0-design.md), and in P2-00c after the [P2-R0b re-check](../reviews/p2-r0b-recheck.md))
+- **Task:** P2-00, P2-00b, P2-00c · **Author:** design agent, Claude Opus 5.5
 - **Plan sections:** docs/architecture-plan.md §5.2 (leases, outbox, timers), §5.3 (workers pull work), §5.9 (offline nodes), §5.6 (credentials stay outside the sandbox)
-- **Related:** ADR-0013 (sync), ADR-0018 (authority, handoff, recovery and effects), ADR-0011 and ADR-0012 (sandbox egress), ADR-0006 (gateway and broker)
+- **Related:** ADR-0013 (sync), ADR-0018 (coordinator identity, restart and effects), ADR-0011 and ADR-0012 (sandbox egress), ADR-0006 (gateway and broker)
 
 ## Question
 
@@ -13,9 +13,9 @@ How do the coordinator and its workers become separate processes, on one machine
 - how a worker joins;
 - what a worker may tell the coordinator;
 - how leases, heartbeats and fencing work across processes;
-- what happens to an attempt in flight when its worker dies.
+- what happens to an attempt in flight when its worker dies, or the coordinator restarts.
 
-Promotion and effects across a change of coordinator are ADR-0018's.
+Phase 2 has one coordinator per team (ADR-0018). Changing coordinator is Phase 3.
 
 ## What exists
 
@@ -32,12 +32,15 @@ From the code, not run:
   - `handleWorker` refuses a stale fence (`stale-fence`) and any command but `agent_outcome` (`workerCommand`).
   - A fence is `{ stream, holder, epoch, generation }`. `permits` requires all four to match the current lease, and the lease's generation to equal the store's.
   - `handle` checks the fence before it reads the receipt, so a worker retrying a report that already committed gets `stale-fence` once the lease has ended.
-- **The lease id leaves out the generation:** `<runId>:<stage>:<attempt>:lease<epoch>` (`scheduler.ts`). A standby with an empty lease table would issue `lease1` again.
+- **The lease id leaves out the generation:** `<runId>:<stage>:<attempt>:lease<epoch>` (`scheduler.ts`). Phase 2's `LeaseId` adds it, so the id names the full fence.
 - **The git proxy** (`go/factory-net/internal/gitproxy/session.go`):
   - A session has a fixed `ExpiresAt`. Reopening it with a later expiry is `ErrConflict`.
   - The data URL is `http://<addr>/<session id>/<secret>`.
   - `Revoke` deletes the session, and its push records with it.
   - The management API (`/git/sessions…`) is on factory-net's Unix socket only.
+- **The agent stage reads push records itself.** The executor calls `GitProxy.pushes` to confirm its push and to fail on a refused one, and accepts an unchanged head an earlier attempt pushed (`continued`) after checking the remote tip, with no push in its own session (`packages/agent-stage/src/executor.ts`, `pushChange`).
+- **factory-net's data plane** (P2-06, merged) forwards a remote worker's relay traffic only under a **data-plane grant**: the worker's stable node id, the git session id and the model token, with an expiry the coordinator renews (`renewGrant`, later only) and revokes (`packages/net/src/data-plane.ts`).
+- **The broker** (P2-07, merged) holds a lease deadline per run token, which renewal moves later within the cap, and refuses exchange past it (`packages/broker/src/lease.ts`).
 - **The model proxy** routes `/anthropic/…` and `/openai/…` (`packages/model-proxy/src/proxy.ts`).
 - **The catalog has the events:** `lease.granted|renewed|released|expired|conflict_detected` and `coordinator.epoch_bumped`.
 
@@ -61,13 +64,13 @@ From the code, not run:
 | `factory up` (solo, as today) | Everything in one process. The scheduler calls `WorkerService` in-process: one code path |
 | `factory up --serve-workers` (coordinator) | The engine, outbox, timers, effectors, gate passes, model proxy, git proxy (later the broker and gateway), the browser API, the sync listener (ADR-0013), and the data plane (below) |
 | `factory worker --coordinator <addr>…` | The worker loop, the `AgentStageExecutor` and sandbox providers, the egress gateway, the coordinator relay, and a small local store for unsent reports and the highest epoch seen |
-| `factory replica --coordinator <addr>…` | The replicator and a read-only server on loopback (ADR-0013). `--standby` asks for the `standby` role |
+| `factory replica --coordinator <addr>` | The replicator and a read-only server for its owner only: the owner socket and `factory login` sessions (ADR-0013) |
 
 Gate passes stay on the coordinator in Phase 2 (they record `gate.*` events as they go). Moving them to a verifier pool would add a fenced `gate_pass_report` to the allowlist; that is a later task.
 
 ### Joining
 
-1. **Candidates.** The worker is started with one or more coordinator addresses: `unix:<path>`, or a tailnet host name. It follows only these (ADR-0018). It sends hello (`WORKER_ROUTES.hello`) to each.
+1. **The coordinator.** The worker is started with the coordinator's address: `unix:<path>`, or a tailnet host name. It sends hello (`WORKER_ROUTES.hello`), and binds the coordinator's node id and key from the first welcome; another key at that address is refused.
 2. **Identity.** The transport proves who the worker is (ADR-0013):
    - on the tailnet, a tagged node with a `worker` grant, or a person's node with such a grant;
    - its node id is the tailnet host name, bound to the node's stable key.
@@ -76,8 +79,7 @@ Gate passes stay on the coordinator in Phase 2 (they record `gate.*` events as t
    - the coordinator's node id and epoch;
    - the pools and tags;
    - the lease TTL and the heartbeat.
-5. **Epochs.** A worker persists the highest epoch it has seen and reports it in hello, as a diagnostic. It moves to a new coordinator only through a `stale_epoch` answer naming a successor that is one of its candidates, or by an operator's command (ADR-0018).
-6. **A person's own machine as a worker** may offer only sandbox providers that enforce default-deny egress: Docker with the egress gateway (ADR-0011), or SSH under ADR-0012. A sandbox on such a host can reach only the relay's two path prefixes, never the coordinator's browser API, where its owner's WhoIs identity would act for them (ADR-0015). A worker that offers any other provider must be a tagged node.
+5. **A person's own machine as a worker** may offer only sandbox providers that enforce default-deny egress: Docker with the egress gateway (ADR-0011), or SSH under ADR-0012. A sandbox on such a host can reach only the relay's two path prefixes, never the coordinator's browser API, where its owner's WhoIs identity would act for them (ADR-0015). A worker that offers any other provider must be a tagged node.
 
 ### Claiming and the request
 
@@ -88,24 +90,29 @@ Gate passes stay on the coordinator in Phase 2 (they record `gate.*` events as t
   - the pool's `worker_tags` ⊆ the grant's tags;
   - the provider and harness available on the worker.
 
-  It grants only in `coordinator` or `recovering` state (ADR-0018).
+  It grants only in `coordinator` state (ADR-0018).
 - **The dispatcher then:**
   1. claims core's lease, with `holder` = the worker's node id;
   2. records `lease.granted`, with `leaseId = <runId>:<stage>:<attempt>:g<generation>e<epoch>` and `worker` = the node id, so the grant names the full fence;
   3. builds the `AgentStageRequest` exactly as the one-process scheduler does, and keeps it, keyed by lease id;
-  4. opens the attempt's git session (the push ref) and mints a model-proxy token for this lease, each with a hard cap (ADR-0018), and keeps their ids;
-  5. answers `AttemptAssignment { claimId, lease, request, access }`.
+  4. opens the attempt's git session (the push ref), mints a model-proxy token, and for a remote worker installs a data-plane grant binding its node to both, each expiring with the lease and within the hard cap (ADR-0018), and keeps their ids;
+  5. answers `AttemptAssignment { claimId, lease, request, access }`, with `lease.remainingMs` equal to the TTL.
 - **Failure paths.**
-  - A grant that fails after the claim (the session or the token) revokes what it opened, records `lease.released`, releases the lease, and answers `unavailable`.
-  - A claim retried with the same `claimId` while its lease is live gets the same assignment, so a lost reply doesn't strand the lease.
+  - A grant that fails after the claim (the session, the token or the data-plane grant) revokes what it opened, records `lease.released`, releases the lease, and answers `unavailable`.
   - Without a retry, the lease expires after its TTL and is reclaimed.
-- **Lease-scoped access.** The token and the session belong to this lease, not the run. The worker holds them in memory only.
+- **A retried claim (problem 6).** A lost reply mustn't strand a lease, and a retry mustn't hand credentials to anyone else or revive anything:
+  - The coordinator keeps each assignment it sent, in memory, keyed by **the authenticated worker and the `claimId`**, until the lease's first renewal. A claim from another worker with the same id never matches.
+  - Before answering from it, the coordinator checks **the live fence**: the lease is still current and held by that worker. If not, it answers `stale_fence`, and no credential leaves.
+  - The answer carries **the time left**, `lease.remainingMs`. The worker's first deadline is the earlier of its first send of that `claimId` plus `ttlMs` and this answer's send plus `remainingMs`, each less the margin. So a retry never extends the lease on the worker's side.
+  - **After a coordinator restart** only the ids of the session, token and grant survive, never their secrets. A retried claim whose assignment didn't survive revokes them, releases the lease (`lease.released`) and answers `stale_fence` with `reason: "released"`. The worker never received the assignment, so nothing ran, and the attempt is offered again at once.
+- **Lease-scoped access.** The token, the session and the grant belong to this lease, not the run. The worker holds the secrets in memory only.
 
 ### Heartbeats and the worker's own deadline (M1)
 
 - **Renew every `heartbeatMs`.**
+- **Every renewal moves the access with the lease.** The coordinator renews the data-plane grant and extends the git session to the new expiry (plus one TTL for the session), and renews the broker lease, all later only and within the hard cap. When renewals stop, each lapses on its own clock (ADR-0018).
 - **The worker keeps its own deadline, on two clocks, monotonic and wall:**
-  - The first deadline is the send time of the claim that returned the assignment, plus `ttlMs`, less a margin (the larger of 2 s and a tenth of the TTL). The coordinator started the TTL after that send, so the worker's deadline is never later than the coordinator's.
+  - The first deadline is the first send time of the claim id that returned the assignment, plus `ttlMs`, or the send of the answering retry plus `remainingMs`, whichever is earlier, less a margin (the larger of 2 s and a tenth of the TTL). The coordinator started the TTL after the first send, so the worker's deadline is never later than the coordinator's.
   - Each renewal reply that arrives **before** the current deadline moves it to that renewal's send time plus `ttlMs`, less the margin. Only replies to the latest-sent renewal count, so replies arriving out of order can't move it back.
   - A reply that arrives after the deadline is ignored. The attempt is already being stopped, and nothing revives it.
 - **Both clocks.** The worker stops when either deadline passes:
@@ -113,69 +120,63 @@ Gate passes stay on the coordinator in Phase 2 (they record `gate.*` events as t
   - a wall clock set back is still bounded by the monotonic deadline.
 - **A claim reply that arrives after its own deadline** is released at once, unrun.
 - **At the deadline** the worker aborts the executor and keeps what it has. It reports later; the report will be refused as stale, and that is fine.
-- **The coordinator enforces the deadline anyway.** It revokes the lease's token and closes its session within one heartbeat of the expiry, and before it grants the attempt again. A worker past its lease can't push or spend, whatever its clocks say.
+- **The coordinator enforces the deadline anyway.** The lease's grants lapse at its expiry on factory-net's and the broker's clocks, and the coordinator revokes them within one heartbeat of it and before it grants the attempt again. A worker past its lease can't push or spend, whatever its clocks say, even if the coordinator has stopped.
 
 ### What a worker may tell the coordinator
 
 - **Workers never call `handleWorker` themselves.** `WorkerService` does, on their behalf, with their fence.
 - **The allowlist (`workerCommand`) stays `agent_outcome` only.**
 - **Uploads.** The worker uploads every blob its outcome names through `WORKER_ROUTES.blob` (PUT) under its lease. The coordinator checks the hash and the size, and writes an `UploadReceipt` keyed by the lease's full fence. It writes one even when it already held the bytes. Reads under the lease (GET) serve only what the lease's request names.
-- **Before recording a report, the coordinator checks (H7):**
-  - the fence is current and its holder is the calling node;
-  - every blob the outcome names has an upload receipt under this lease, with that hash and size;
-  - for a `git/change`, the artifact equals the one the coordinator builds itself:
-    - `repo`, `baseRef` and `baseSha` come from the request it kept;
-    - `ref` is the request's `pushRef`;
-    - `headSha` is the `newSha` of the session's last accepted push to that ref, from `GitProxy.pushes`;
-    - any reported field that differs is `invalid_report`, and the hash is computed from the coordinator's tuple;
-  - the report is within size limits and validates.
-- **Then it records.** It describes the change, as the scheduler does today, and records `agent_outcome` under the fence. The receipt key is `outcome:<leaseId>`. It snapshots the session's push records before closing the session, so the evidence survives the close (ADR-0018).
-- **Retries.** Core reads the receipt before the fence (ADR-0018):
+- **Push evidence for the worker (problem 7).** The executor can't reach the git proxy's management socket from a remote host, so it reads its own lease's push records through `WorkerService.pushes` (`WORKER_ROUTES.pushes`): the coordinator checks that the fence is live and held by the caller, and reads that one session's records through factory-net's management socket (`PushEvidence`). The worker's `GitProxy` adapter serves `pushes` from it, so `refusedPushes` and the push confirmation work unchanged. Nothing else of the management API is reachable.
+- **Before recording a report, the coordinator (H7, problem 7):**
+  1. checks the fence is current and its holder is the calling node;
+  2. **freezes the lease's git session** (`GitProxy.freeze`): further pushes are refused and recorded as `frozen`, so nothing can land after the evidence is read;
+  3. **snapshots** the session's push records, and keeps the snapshot by lease id;
+  4. checks every blob the outcome names has an upload receipt under this lease, with that hash and size;
+  5. for a `git/change`, checks the artifact equals the one the coordinator builds itself:
+     - `repo`, `baseRef` and `baseSha` come from the request it kept;
+     - `ref` is the request's `pushRef`;
+     - `headSha` is the `newSha` of the frozen snapshot's last accepted push to that ref; or, **when this session pushed nothing to it, the run's `AcceptedHead` for that ref**: the head an earlier lease pushed, with that lease, its session and its push record as provenance. This is Phase 1's resume path, where the agent's head is unchanged and the executor confirmed the remote tip without pushing;
+     - any reported field that differs is `invalid_report`, and the hash is computed from the coordinator's tuple;
+  6. checks the report is within size limits and validates.
+- **Then it records.** It describes the change, as the scheduler does today, and records `agent_outcome` under the fence, with the run's new `AcceptedHead` in the same transaction. The receipt key is `outcome:<leaseId>`, and the receipt holds the digest of the worker's request. Then it closes the session; the snapshot survives the close.
+- **Accepted heads.** One is written whenever a frozen snapshot of a *live* lease's session holds an accepted push: on an accepted report, and when the coordinator closes a live lease's session (release, cancel). A push by a session whose lease had already ended never becomes one, so a stale worker can't move the head a resumed attempt is checked against.
+- **Retries.** Core reads the receipt before the fence (ADR-0018), and compares the retry's request digest, `{ worker, fence, report }` in canonical JSON, with the receipt's, not the command the coordinator enriched:
   - an identical retried report gets `{ duplicate: true }`, even after the lease has ended;
   - a different report under the same lease is `invalid_report`;
   - a new report under a fence core refuses is `stale_fence`.
+- **A refused report** leaves the session frozen. The lease runs out, and the attempt is reclaimed and re-run with a new session.
 - **Stale reports.** If another lease was granted for the same attempt in the meantime, the coordinator records `lease.conflict_detected` naming both leases, once (key `conflict:<stale>:<current>`), so the UI shows that the attempt ran twice (§5.9). The stale report's blobs stay unreferenced and are collected.
 - **Wire.** Every answer is a `Result` with a JSON value: `ReportAccepted`, `ReleaseAccepted`, `LeaseRenewal`.
 
 ### When a worker dies or goes offline
 
 1. **Heartbeats stop.** The worker's deadline passes, if it is alive to notice.
-2. **The coordinator revokes the lease's access** within one heartbeat of its expiry.
+2. **The lease's grants lapse** at its expiry on their own clocks, and the coordinator revokes them within one heartbeat of it.
 3. **The coordinator reclaims the attempt** when a worker is free: it records `lease_expired` (the run shows `stalled`) and offers the attempt again with the last stored resume bundle. Commits already pushed are on the run's branch at the forge.
 4. **A worker that comes back** finds its renewal refused (`stale_fence`, `reason: "expired"` or `"reclaimed"`). It drops the attempt and reports what it has. That report is refused, and recorded as a conflict if the attempt was granted again.
 5. **Nothing duplicates.** The worker performed no effect: effects run only at the coordinator. Its sandbox's pushes went through a session that is now closed, to a ref only its run uses.
 
 ### When the coordinator restarts
 
-- **The lease table, its access records, the outbox and the timers are durable.**
-- **Leases still within their TTL** renew as soon as the coordinator is back. Choose a TTL longer than a restart: the default 60 s covers a process restart, not a reboot.
-- **Leases that expired while it was down** have their access revoked and are reclaimed on start.
+- **Durable:** the lease table, its access records (ids, never secrets), upload receipts, push snapshots, accepted heads, the outbox with its delivery attempts, and the timers. The generation doesn't change, so fences stay valid.
+- **While it is down,** nothing sweeps, and nothing needs to: each lease's data-plane grant, git session and broker lease lapse at the lease's expiry on factory-net's and the broker's own clocks (ADR-0018, problem 2). The model proxy runs in the coordinator's process, so it serves nothing.
+- **At startup,** before the data plane opens, it revokes the access of every lease that expired while it was down, and reclaims them.
+- **Leases still within their TTL** renew as soon as the coordinator is back, and their grants are renewed with them. Choose a TTL longer than a restart: the default 60 s covers a process restart, not a reboot.
+- **A claim retried across the restart** releases its lease, as above.
 - **Sessions and tokens.** The git proxy's sessions live in factory-net. If factory-net restarted too, they are gone, the sandbox's pushes fail, and the attempt fails as retryable.
-- **Outbox rows are redelivered** under ADR-0018's effect rules.
+- **Outbox rows are redelivered** under ADR-0018's effect rules, lookups after the ambiguity wait from this start.
 - **Timers fire late, never twice:** a timer row is finished in the transaction that appends its event.
 - **Workers keep running** to their deadlines and retry hello with backoff. Their sandboxes' model calls fail while the coordinator is down; the harnesses retry those.
 
-### Handoff and recovery
+### Changing coordinator
 
-ADR-0018 has them:
-
-- the authority record;
-- the planned handoff;
-- the operator-fenced recovery;
-- the common prefix;
-- replicated receipts and queues;
-- effect guarantees;
-- standby readiness.
-
-For workers:
-
-- **Handoff.** The old coordinator stops granting and renewing (`stale_epoch` naming the successor) and revokes every lease's access before it retires. Its fences carry the old generation, which the new coordinator refuses.
-- **The promotion hold.** No attempt with an open `lease.granted` from before the promotion is offered again until one lease TTL after it. Then the dispatcher reclaims each one (`lease.expired`, `stalled`) and re-runs it from its last resume bundle.
+Phase 3 (ADR-0018's appendix keeps P2-00b's handoff, recovery and promotion hold). A worker follows the one coordinator it was given.
 
 ### The coordinator relay and the data plane (M3)
 
 - **A remote sandbox can't reach the coordinator's proxies directly,** so the worker host runs a relay (`factory-net relay`, P2-06). It listens on loopback and on the Docker bridge, and it is written in Go so model responses stream.
-- **The coordinator runs a data-plane listener on its own tailnet port.** It is never the browser API or the sync listener, and it answers only worker nodes (WhoIs grant). P2-06 builds it in factory-net.
+- **The coordinator runs a data-plane listener on its own tailnet port.** It is never the browser API or the sync listener, and it answers only worker nodes (WhoIs grant). P2-06 built it in factory-net. Each request must also match a live data-plane grant for the calling node: its git session id, or its model token.
 - **The exact mapping** (`DATA_PLANE` in the sync contract). Anything else is 404 at the relay and again at the coordinator:
 
 | On the worker host | At the coordinator |
@@ -194,15 +195,16 @@ For workers:
 - **`@agentrail/workflow` (P2-02):**
   - the scheduler splits into a dispatcher that implements `WorkerService` and a worker runner that calls it;
   - the one-process path keeps its tests;
-  - the dispatcher handles claim ids, grant failure paths, the access lifecycle, upload receipts and report checks, `lease.conflict_detected`, and the promotion hold;
+  - the dispatcher handles claims keyed by worker and claim id, the live-fence check and `remainingMs`, grant failure paths, the access lifecycle (data-plane grants, session extension, broker leases), upload receipts, push evidence, freezing and snapshots, accepted heads, report checks by request digest, and `lease.conflict_detected`;
+  - the worker runner's `GitProxy` adapter over `WorkerService.pushes`;
   - `BlobReferences` for runs.
 - **`@agentrail/effectors` (P2-02):** the guarantee declarations (ADR-0018).
 - **`@agentrail/core` and `@agentrail/store` (P2-01a):** ADR-0018's core changes.
 - **`@agentrail/sync`:** the sync routes (P2-01b); the worker routes and lease blobs (P2-02).
-- **The model proxy (P2-20):** tokens scoped to a lease, revoked when the lease ends.
-- **The git proxy:** no change. The coordinator snapshots push records before it closes a session.
-- **factory-net (P2-06):** `relay` and the coordinator's data plane.
-- **The CLI (P2-20):** `factory worker` and `factory replica` with candidate lists, and `factory up --serve-workers`.
+- **The model proxy (P2-20):** tokens scoped to a lease, checked against the live lease table on every request.
+- **The git proxy (P2-06b):** `extend` and `freeze` on its management socket, and `GitProxy.extend` and `GitProxy.freeze` in `packages/net/src/git-proxy.ts`.
+- **factory-net (P2-06, merged):** `relay`, the coordinator's data plane and its grants.
+- **The CLI (P2-20):** `factory worker --coordinator <addr>`, `factory replica --coordinator <addr>`, and `factory up --serve-workers`.
 
 ## Consequences
 
@@ -217,10 +219,14 @@ For workers:
    - kill a worker mid-attempt: the run stalls and resumes on another worker, with one outcome;
    - restart the coordinator mid-attempt: the attempt continues if the coordinator is back within the TTL, and is re-run otherwise;
    - put a laptop worker offline past its deadline: it stops, and its late report is refused and recorded as a conflict;
-   - drop the reply to a report: the retry gets `duplicate: true`.
+   - drop the reply to a report: the retry gets `duplicate: true`;
+   - drop the reply to a claim and restart the coordinator before the retry: the lease is released and the attempt runs once elsewhere;
+   - resume an attempt whose head an earlier lease pushed, with no new commit: the report is accepted against the run's accepted head.
 2. **Credentials.** No upstream credential leaves the coordinator. P2-35's injection tests check the worker host as well as the sandbox.
-3. **The worker's deadline** uses both clocks. The tests cover a delayed first claim, a simulated sleep, a wall clock set back, and renewal replies out of order.
+3. **The worker's deadline** uses both clocks, from the first send of its claim id. The tests cover a delayed first claim, a retried claim, a simulated sleep, a wall clock set back, and renewal replies out of order.
 4. **The relay** serves exactly the `DATA_PLANE` paths, with a golden test on each side.
+5. **Grants lapse on their own clocks.** With the coordinator stopped, a lease's data-plane grant and git session stop working at its expiry (P2-02 with factory-net's fakes; P2-20 across processes).
+6. **A push after the freeze** is refused and recorded, and can't change the head a report is checked against.
 
 ## Not verified
 

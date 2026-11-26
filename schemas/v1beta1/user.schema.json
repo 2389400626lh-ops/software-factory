@@ -109,7 +109,7 @@
       ]
     },
     "GithubIdentity": {
-      "description": "A GitHub account. Logins compare case-insensitively, but a login can be renamed and then taken by someone else, so a binding should carry the account's numeric id, which never changes. When both sides have an id, the id decides.",
+      "description": "A GitHub account. Logins compare case-insensitively, but a login can be renamed and then taken by someone else, so a binding must carry the account's numeric id, which never changes, and an identity matches a binding only by that id (ADR-0015). The id stays optional here because an incoming identity may lack it; it then matches no binding.",
       "type": "object",
       "additionalProperties": false,
       "required": ["kind", "login"],
@@ -130,7 +130,7 @@
       }
     },
     "TailnetIdentity": {
-      "description": "A tailnet user, as WhoIs reports the owner of a user node: its login name, such as 'alice@example.com' or 'alice@github'. Tagged nodes (workers) carry no user and never resolve to one.",
+      "description": "A tailnet user, as WhoIs reports the owner of a user node: its login name, such as 'alice@example.com' or 'alice@github', and its stable user id. Tagged nodes (workers) carry no user and never resolve to one.",
       "type": "object",
       "additionalProperties": false,
       "required": ["kind", "login"],
@@ -142,6 +142,11 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 254
+        },
+        "id": {
+          "description": "The tailnet's stable user id ('UserProfile.ID' in WhoIs), as decimal text so a 64-bit id survives JSON. A login name can be reassigned by the identity provider; the id can't. A binding needs it (ADR-0015).",
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,19}$"
         }
       }
     },

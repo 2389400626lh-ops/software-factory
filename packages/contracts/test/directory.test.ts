@@ -62,6 +62,14 @@ describe("the directory example", () => {
       u.identities.map((i) => JSON.stringify(i).toLowerCase()),
     );
     expect(new Set(keys).size).toBe(keys.length);
+    // A privileged user's bindings carry their stable subject: logins can be renamed and reused
+    // (ADR-0015, `unstable_identity`). A viewer may keep a login-only binding.
+    const privileged = example.users.filter((u) =>
+      u.roles.some((r) => r === "admin" || r === "maintainer" || r === "approver"),
+    );
+    for (const i of privileged.flatMap((u) => u.identities))
+      if (i.kind === "github" || i.kind === "tailnet")
+        expect(i.id, JSON.stringify(i)).toBeDefined();
   });
 
   it("rejects an unknown field in every object", () => {
@@ -112,6 +120,10 @@ describe("user records", () => {
     [
       "a GitHub identity with a non-integer id",
       user({ identities: [{ kind: "github", login: "alice", id: "1012345" }] }),
+    ],
+    [
+      "a tailnet identity whose id isn't decimal text",
+      user({ identities: [{ kind: "tailnet", login: "alice@example.com", id: 6012345678901 }] }),
     ],
     ["an unknown status", user({ status: "suspended" })],
   ];

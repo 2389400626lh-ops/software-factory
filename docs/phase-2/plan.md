@@ -1,6 +1,10 @@
 # Phase 2: team on peer machines, release 0.2
 
-**Status:** designed (P2-00), then revised (P2-00b, 2026-11-25) to answer the cross-vendor design review [P2-R0](../reviews/p2-r0-design.md). The review's verdict was no; its "Fix status" says how each finding was answered. The plan, ADRs 0013–0018 and the Wave 1 contracts are on `phase-2/p2-00b`. Four leaf tasks (P2-09 to P2-12) started from `phase-2/p2-00` before the revision; the review didn't touch their lanes. The rest of Wave 1 starts when the lead has briefed it (see "Ready to brief"). Phase 1's first live agent run still waits for the owner, and Phase 2's live checks come after it.
+**Status:** designed (P2-00), revised (P2-00b) to answer the cross-vendor design review [P2-R0](../reviews/p2-r0-design.md), then revised again (P2-00c, 2026-11-25) to answer its re-check [P2-R0b](../reviews/p2-r0b-recheck.md). Each review's "Fix status" says how its findings were answered.
+
+**P2-00c's scope decision (the lead's):** Phase 2 has exactly **one coordinator per team**, the only writer; **workers**; and **trusted read-only replicas**, which browse offline but never promote. `factory coordinator promote`, standby promotion, the planned handoff, operator-fenced recovery, equal-epoch conflicts and standby blob readiness move to **Phase 3**. The architecture plan's Phase 2 exit criteria need only a coordinator restart and a laptop going offline to recover without lost or duplicated effects, and neither needs a second writer. ADR-0018's appendix keeps the deferred design.
+
+`phase-2/wave-1` holds the plan, ADRs 0013–0018, the contracts, and the merged tasks: P2-03 to P2-12. P2-01a is building. P2-01b and P2-02 start from its merge. Phase 1's first live agent run still waits for the owner, and Phase 2's live checks come after it.
 
 The goal, scope and exit criteria are in [architecture-plan §9, Phase 2](../architecture-plan.md#phase-2-team-on-peer-machines-release-02-8-weeks). The design behind them is in §5.2, §5.3, §5.6–§5.9, §2.5, §3.3 and §5.12. This file is the task board.
 
@@ -13,30 +17,31 @@ The lead (Opus 5.5) owns this board:
 ## Kickoff decisions
 
 - **v1beta1 stays unfrozen.** The schema `$id` domain is still the owner's open question. Phase 2 may add to v1beta1 schemas and records each addition in `schemas/v1beta1/CHANGELOG.md`; no existing field changes.
-- **Trusted replicas pull the coordinator's log as commits** (ADR-0013). Only the coordinator writes the team's log. One store transaction is one commit, with its events, receipts and queue changes, chained per writer. A replica ingests each commit whole. Only trusted nodes replicate: the standby, tagged replica nodes, and the machines of maintainers and admins. Everyone else uses the coordinator's HTTP API.
+- **One coordinator per team, for its whole life** (ADR-0018). It is the only writer; its writer id is its store's node id, never derived. Recovery means restarting it. Promotion, handoff and recovery are Phase 3.
+- **Trusted replicas pull the coordinator's log as commits** (ADR-0013). One store transaction is one commit, with its events, receipts and queue changes, chained. A replica ingests each commit whole, binds the coordinator's authority on the first, and serves nothing until it holds the whole migrated baseline. Only trusted nodes replicate: tagged replica nodes, and the machines of maintainers and admins, where the replica serves only its owner's socket and `factory login` sessions. Everyone else uses the coordinator's HTTP API.
 - **Workers report through a fenced RPC, not their own event streams** (ADR-0014). This reads §5.9 differently: a worker never writes events. It calls `WorkerService`, and the coordinator records what it reports after checking it against the request it kept and the proxy's push record. Offline reports wait in the worker's local outbox. A report that already landed gets its first answer; a new one under a lost lease is refused, and recorded as `lease.conflict_detected` if the attempt ran again.
-- **Credentials stay at the coordinator** (ADR-0014). The forge token, the model key and MCP grants never reach a worker host. A worker gets a git session and a model token per lease, which the coordinator revokes when the lease ends or expires. It relays its sandboxes' git and model traffic to the coordinator's data plane.
-- **Changing coordinator is manual** (ADR-0018). A planned handoff from a reachable coordinator loses nothing. When the coordinator is gone, an operator confirms it is stopped and promotes the standby in recovery mode: work after the standby's last commit may be lost, and no effect runs until the operator resumes. Automatic failover is not in Phase 2.
-- **Effects say what they guarantee** (ADR-0018): `idempotent`, `lookup` or `at least once`. An effect that needs an approval must be idempotent at its receiver. A lookup effect waits two minutes before it looks again, and an outcome it can't settle goes to a person.
+- **Credentials stay at the coordinator** (ADR-0014). The forge token, the model key and MCP grants never reach a worker host. A worker gets a git session and a model token per lease. Every grant lapses at the lease's expiry on the clock of the process that enforces it (factory-net's data plane and git proxy, the broker), so none outlives a coordinator that has stopped. The worker relays its sandboxes' git and model traffic to the coordinator's data plane.
+- **Effects say what they guarantee** (ADR-0018): `idempotent`, `lookup` or `at least once`. Opening a pull request is `lookup`. Every delivery attempt is persisted before it runs. A lookup redelivery waits two minutes on the delivering process's own clock before it looks, and an outcome it can't settle blocks the run for a person, whose `retry` re-requests it under the same key. An effect that needs an approval must be idempotent at its receiver.
 - **Gate passes stay on the coordinator** in Phase 2.
 - **Solo mode doesn't change** until `factory team init` (ADR-0015). With no directory, everything behaves as in Phase 1, `role:` references included.
-- **In team mode, loopback is not the owner** (ADR-0015). Owner actions need the owner's socket or a `factory login` session. Requesters from Slack and Linear must be directory users.
+- **In team mode, loopback is not the owner** (ADR-0015). Owner actions need the owner's socket or a `factory login` session, on the coordinator and on a replica. Requesters from Slack and Linear must be directory users.
+- **The present grants, the past excludes** (ADR-0015). Owning a run is an exact comparison with its recorded requester; historical aliases only add exclusions. A privileged user is reached only by a stable provider subject. The authenticated proof is checked again inside the action's transaction.
 - **The directory moves into Wave 1.** 2a's "WhoIs → user" needs a directory to map to, so users and roles start in Wave 1, beside sync. The people-facing features (approvals by role across channels, notifications) stay in 2b.
 - **"Per-team budgets" means budgets on directory groups:** a run counts against the groups owning its repository. factory.yaml's repository budgets stay, and per-workflow budgets are added (`budgets.workflows`). Spend is summed from deltas, and each run reserves its estimate at admission. A team-wide total in team policy is an open question for the owner.
 - **The relay is trusted with what it carries** (ADR-0017). It reads deliveries in plaintext; the coordinator trusts only provider signatures and signed times. Only Sentry and PagerDuty use it.
 - **ARR defaults to the git catalog plus the content-addressed mirror** (ADR-0003). A self-hosted ARR stays an optional backend. Hosted ARR is Phase 3.
 - **The composition root is the lead's.** `packages/cli/src/up-agents.ts` wires everything, and several tasks per wave need it. A task puts its wiring in its own `packages/cli/src/up-<task>.ts` and exports one `wire…` function; the lead calls it at integration. Only P2-20 (2a assembly) edits `up-agents.ts` itself.
-- **New event types come with their Timeline sentence.** `apps/web/src/data/contract-map.ts` fails the typecheck until every catalog type has one. So the one task per wave that adds events also adds their sentences and their examples; otherwise the lead adds them in the wave's contracts. In Wave 1 that task is P2-03 (the directory's events). Commits, receipts and authority changes are sync records, not catalog events, so P2-01a adds none.
+- **New event types come with their Timeline sentence.** `apps/web/src/data/contract-map.ts` fails the typecheck until every catalog type has one. So the one task per wave that adds events also adds their sentences and their examples; otherwise the lead adds them in the wave's contracts. In Wave 1 that task was P2-03 (the directory's events). Commits, receipts, delivery attempts and the authority record are sync records, not catalog events, so P2-01a adds none. The same goes for blocked reasons, which the web app keeps one entry per: `outcome_unknown` lands with P2-02's brief (see "Contract changes for running builders").
 - **Live checks need the owner,** as in Phase 1. Tasks use fakes and recorded fixtures only (AGENTS.md rule 6). Fixtures made from vendor documentation are marked synthetic in their header until a live check replaces them.
 
 ## Milestones and when you can test
 
 | Checkpoint | What you can test | Still a stub |
 | --- | --- | --- |
-| **Now (P2-00b)** | Nothing new runs. The contracts typecheck, and their tests pass on Node and Bun | Everything |
-| **Wave 1a done (P2-01a)** | Core's commit journal, receipts before fences, the authority gates, handoff and promotion in one transaction, on one machine in tests | Replication, workers |
-| **Wave 1 done** | Libraries with their suites: sync across processes on one machine (a Unix socket), handoff and orphan handling between two engines, workers through `WorkerService` in tests, the directory and roles, the push intake adapters, the relay, the broker's durable vault, the gateway config generator, egress allowlists, budgets per workflow and group, the findings report (`factory findings`), the OpenCode and Pi mappers on fixtures | No new `factory` command except `findings`; nothing across machines |
-| **2a done (end of Wave 2): the multi-machine core** | The commands are `factory up --serve-workers` on an always-on coordinator, `factory worker --coordinator mini` on a laptop, and `factory replica --standby` on a third machine. Over the tailnet: **(1)** label an issue; the attempt runs in the laptop's Docker. **(2)** Kill the worker mid-attempt: the run shows `stalled`, then finishes on another worker with one PR. **(3)** Restart the coordinator mid-run: it recovers. **(4)** Take a maintainer's laptop offline: it browses its replica, and the banner shows how stale it is. A viewer's laptop has no replica; it browses the coordinator while online. **(5)** `factory coordinator promote` on the standby while the coordinator runs: a planned handoff. Runs continue, and there is no second PR or comment. **(6)** The coordinator's web UI over the tailnet knows who you are (WhoIs → directory user) and hides what your role can't do; on the coordinator host, the browser needs `factory login`. **(7)** Power off the coordinator, then `factory coordinator promote --recover --confirm old_coordinator_stopped`: the standby serves, no effect runs until `factory coordinator resume`, and the banner says what may have been lost. The same works on one machine over a Unix socket, with no tailnet | Slack, Linear, Sentry, PagerDuty; MCP; automatic failover |
+| **Now (P2-00c)** | Nothing new runs beyond the merged leaf tasks. The contracts typecheck, and their tests pass on Node and Bun | Everything else |
+| **Wave 1a done (P2-01a)** | Core's commit journal with its chain, receipts before fences (worker reports by request digest), the authority gates for one writer, delivery attempts and the own-clock ambiguity hold, and the one-transaction migration with its baseline, on one machine in tests | Replication, workers |
+| **Wave 1 done** | Libraries with their suites: sync across processes on one machine (a Unix socket), with stubs, authority binding, baselines and rebuilds; workers through `WorkerService` in tests, with claim replays, push evidence, frozen sessions and accepted heads; the directory and roles; the push intake adapters; the relay; the broker's durable vault; the gateway config generator; egress allowlists; git session `extend` and `freeze`; budgets per workflow and group; the findings report (`factory findings`); the OpenCode and Pi mappers on fixtures | No new `factory` command except `findings`; nothing across machines |
+| **2a done (end of Wave 2): the multi-machine core** | The commands are `factory up --serve-workers` on an always-on coordinator, `factory worker --coordinator mini` on a laptop, and `factory replica --coordinator mini` on a maintainer's laptop. Over the tailnet: **(1)** label an issue; the attempt runs in the laptop's Docker. **(2)** Kill the worker mid-attempt: the run shows `stalled`, then finishes on another worker with one PR. **(3)** Restart the coordinator mid-run, with an attempt running and a comment in flight: it recovers, with one PR and one comment; a coordinator down for longer than a lease leaves the worker's grants dead on factory-net's clock alone. **(4)** Take a maintainer's laptop offline: it browses its replica through its owner socket or a `factory login` session, and the banner shows how stale it is. A viewer's laptop has no replica; it browses the coordinator while online, and never sees identity events. **(5)** The coordinator's web UI over the tailnet knows who you are (WhoIs → directory user) and hides what your role can't do; on the coordinator host, the browser needs `factory login`. The same works on one machine over a Unix socket, with no tailnet | Slack, Linear, Sentry, PagerDuty; MCP; promotion, handoff and recovery (Phase 3: they were checks 5 and 7 before P2-00c) |
 | **2b done (end of Wave 3): people and intake** | **(1)** Users with roles; `role:approver` and CODEOWNERS approvals; separation of duties holds when the requester approves from Slack instead of the web, and when an identity was rebound. **(2)** A Slack approval card for a low-tier run, re-checked on the server; mobile web push for an approval. **(3)** Work starts from a Slack command (Socket Mode), a Linear issue assigned to the factory's app (webhook or polling), a Sentry alert and a PagerDuty incident (webhook or the relay). **(4)** Outbound webhooks for every state change, at least once | Hosted relay (until the owner hosts it); Teams cards |
 | **2c done (end of Wave 3): credentials and MCP** | **(1)** A run whose profile grants a Sentry MCP tool sees only its allowed tools (`tools/list` filtered). **(2)** The injection suite finds no credential in the sandbox or on the worker host. **(3)** A run missing a connection blocks as `needs_connection` with a Connect link; the CIMD/PKCE flow connects it and the run continues. **(4)** Egress is denied except the allowlist. **(5)** Your own Claude Code session, through the Factory MCP, claims a work item and submits into the same gates | Enterprise-managed authorization (Phase 5) |
 | **2d done (end of Wave 4): several agents and context** | **(1)** A `fanout` of three attempts with `best_by` selection; a partitioned fanout with `integrate` and the gates re-run on the merge. **(2)** `spawn`. **(3)** ARR-style task profiles from the git catalog, fail-closed on a lock mismatch. **(4)** Context records, a context pack in the agent's prompt, an intent briefing, path reservations. **(5)** A preview URL per run, and joining a running session. **(6)** Team policy floors that a repo can't loosen; group budgets, with two runs starting at once never both passing one remaining limit. **(7)** The weekly findings report. **(8)** OpenCode and Pi on recorded runs | OpenCode and Pi live (the owner's keys) |
@@ -46,7 +51,7 @@ The lead (Opus 5.5) owns this board:
 
 The milestones are the brief's, with these moves:
 
-- **Core recovery comes first** (P2-01a). Replication and workers both depend on commits, receipts read before fences, and the authority gates. So they start from its merge, and P2-01's old scope is split.
+- **Core recovery comes first** (P2-01a). Replication and workers both depend on commits, receipts read before fences, the authority gates and delivery attempts. So they start from its merge, and P2-01's old scope is split.
 - **Users, roles and identity start in Wave 1.** 2a's WhoIs identity needs a directory to map to; the server needs roles to decide who may hold a replica.
 - **Independent leaf work starts in Wave 1**, though its milestone is later: the broker's vault, the gateway config, egress allowlists, budgets, the findings report, the OpenCode and Pi mappers. None of it touches the engine, and each needs only existing contracts or this task's.
 - **The engine lane decides the rest.** Preflight and `needs_connection` (2c), the decider's directory checks (2b), and `fanout` (2d) all edit `packages/workflow/src`, after the worker split (2a) has rewritten the scheduler. So 2c's engine work and the directory checks come in Wave 2, and 2d's in Waves 3–4.
@@ -59,28 +64,29 @@ From the architecture plan:
 
 - **Design partners:** 3–5 teams of 3–15 engineers running on peers for 4 weeks.
 - **No credentials in sandboxes:** none ever present in a sandbox, verified by injection tests. ADR-0014 extends this to the worker host.
-- **Recovery:** a coordinator restart, a laptop going offline mid-run, and a planned handoff to the standby all recover without lost or duplicated effects. ADR-0018 sets what that means per effect:
-  - idempotent effects (PRs, merges) never duplicate;
-  - lookup effects (comments, Linear and Slack posts) duplicate only if the provider commits more than two minutes late, and an outcome they can't settle goes to a person;
+- **Recovery:** a coordinator restart and a laptop going offline mid-run both recover without lost or duplicated effects. ADR-0018 sets what that means per effect:
+  - idempotent effects (merges, marking ready) never duplicate;
+  - lookup effects (opening a pull request, comments, Linear and Slack posts) duplicate only if the provider commits the first call more than two minutes after the factory lost track of it, and an outcome they can't settle blocks the run for a person;
   - notifications are at least once.
 
 And from this plan's checkpoints, each needing the owner's go-ahead:
 
-- 2a's seven checks over a real tailnet, with two or three machines.
+- 2a's five checks over a real tailnet, with two machines.
 - One live run each of the Slack card, the Linear app, a Sentry webhook and a PagerDuty webhook.
 - One live MCP connection through the CIMD/PKCE flow.
 - The ADR-0001-style live checks for OpenCode and Pi.
 
 ### What Phase 2 doesn't promise
 
-These limits come from the P2-R0 review. The UI and the docs say them plainly:
+These limits come from the P2-R0 review and its re-check. The UI and the docs say them plainly:
 
-- **No automatic failover.** A dead coordinator needs a person to confirm it is stopped, promote the standby, and resume effects.
-- **A recovery promotion can lose work.** Whatever the old coordinator committed after the standby's last commit is gone from the team's history. Approvals decided there must be decided again. If the old store survives, `factory coordinator orphans` lists what it held.
-- **Lookup effects are not exactly once.** A comment can still duplicate if GitHub commits the first post more than two minutes after it was sent.
-- **Offline browsing is for maintainers and admins.** A full replica holds restricted data, so other roles browse the coordinator while online.
-- **The relay reads what it relays.** Self-host it, or use the hosted one under its terms. Its timestamps aren't trusted.
-- **Slack and Linear requesters must be directory users.** Unbound people are offered the link.
+- **One coordinator, no standby.** Nothing takes over when the coordinator's machine is gone: the team waits for it to come back with its store, and replicas keep browsing, stale. There is no promotion, handoff or failover in Phase 2 (Phase 3).
+- **Restoring a coordinator from a backup isn't supported.** Its replicas detect it and stop until they are rebuilt, and effects that ran after the backup may run again (lookups look first). Phase 3's recovery makes it safe.
+- **Lookup effects are not exactly once.** A comment or a pull request can still duplicate if GitHub commits the first call more than two minutes after the factory lost track of it.
+- **Offline browsing is for maintainers and admins,** on their own machine. A full replica holds restricted data, so other roles browse the coordinator while online.
+- **The relay reads what it relays.** Self-host it, or use the hosted one under its terms. Its timestamps aren't trusted. A delivery it evicted before the coordinator pulled it is lost, and recorded as lost.
+- **Slack and Linear requesters must be directory users.** Unbound people are offered the link. An unbound GitHub requester's approvals that exclude the requester must be decided on GitHub.
+- **Privileged users need stable ids.** An admin's, maintainer's or approver's GitHub and tailnet bindings must carry the provider's account id.
 
 ## What Phase 1 delivered that Phase 2 builds on
 
@@ -96,7 +102,7 @@ Reuse these; don't rebuild them.
 - **Leases** (`packages/core/src/leases.ts`):
   - claim, renew, release;
   - fences of stream, holder, per-stream epoch and store `generation`;
-  - `promote()`, which raises the generation.
+  - `promote()`, which raises the generation (unused in Phase 2: the generation stays 1).
 - **The scheduler as a worker** (`packages/workflow/src/scheduler.ts`):
   - a worker id, the lease TTL (60 s) and heartbeat;
   - an expired lease is reclaimed, the run shows `stalled`, and the attempt re-runs from its stored resume bundle;
@@ -128,37 +134,39 @@ Reuse these; don't rebuild them.
 
 Task agents code against these and don't edit them. Ask in your report if you need a change.
 
-**From Phase 1, unchanged except as listed below:** `packages/contracts/src/envelope.ts`, `packages/gates/src/contract.ts`, `packages/verify/src/contract.ts`, and the v1beta1 schemas. The only change above the Phase 2 section of `packages/workflow/src/contract.ts` is the optional `Effector.guarantee`.
+**From Phase 1, unchanged except as listed below:** `packages/contracts/src/envelope.ts`, `packages/gates/src/contract.ts`, `packages/verify/src/contract.ts`, and the v1beta1 schemas. Above the Phase 2 section of `packages/workflow/src/contract.ts`, the only changes are optional additions: `Effector.guarantee`, `GitProxy.extend` and `GitProxy.freeze`, `ApprovalDecisionInput.authenticatedBy`, and `Coordinator.act`'s `via.authenticatedBy`. In `api.ts`'s Phase 1 part, `RunActionRequest`'s `retry` gains an optional `effect`.
 
-**Added in P2-00, revised in P2-00b:**
+**Added in P2-00, revised in P2-00b and P2-00c:**
 
-- **[`packages/sync/src/contract.ts`](../../packages/sync/src/contract.ts)** (new package `@agentrail/sync`): the peer sync protocol, the handoff and the transport (ADR-0013, ADR-0018):
-  - `SYNC_ROUTES` (hello, log, handoff, blobs), `WORKER_ROUTES`, `DATA_PLANE`, the headers and `SYNC_LIMITS`;
-  - `PeerIdentity` (with the stable key, pools and tags), `NodeRole`, `NodeGrant`, `PeerAuthenticator`;
-  - commits: `LogCommit`, `CommitRef`, `CommandReceipt`, `QueueRow`, `QueueChange`, `AuthorityChange`;
-  - `SyncHello`/`SyncWelcome`, `HandoffRequest`/`HandoffResult`, `LogPage`, `IngestResult`;
-  - `SourceLog` (the coordinator), `ReplicaLog` (the replica, over core), `Replicator`, `ReplicatorOptions`, `StandbyReadiness`;
+- **[`packages/sync/src/contract.ts`](../../packages/sync/src/contract.ts)** (new package `@agentrail/sync`): the peer sync protocol and the transport (ADR-0013):
+  - `SYNC_ROUTES` (hello, log, commit, blobs), `WORKER_ROUTES` (with `pushes`), `DATA_PLANE`, the headers and `SYNC_LIMITS`;
+  - `PeerIdentity` (with the stable key, pools and tags), `NodeRole` (`worker`, `replica`), `NodeGrant`, `PeerAuthenticator`;
+  - commits: `LogCommit`, `CommitStub`, `CommitRef`, `CommandReceipt` (with `request` and `legacy`), `QueueRow`, `QueueChange` (with `attempt`), `Baseline`, `AuthorityChange` (`start` only);
+  - `SyncHello`/`SyncWelcome`, `LogPage`, `IngestResult`;
+  - `SourceLog` (the coordinator), `ReplicaLog` (the replica, over core, with `baseline` and `rebuild`), `Replicator`, `ReplicatorOptions`, `ReplicaStatus`;
   - `ReplicaBlobs`, `UploadReceipt`, `LeaseBlobs`;
   - `PeerTransport` (with abort and timeout), `PeerListener`, and `SyncRoutes`, the route groups the server mounts.
 - **[`packages/workflow/src/contract.ts`](../../packages/workflow/src/contract.ts), additions at the end:**
-  - authority (ADR-0018): `CoordinatorAuthority`, `FenceCheck`, `AuthorityState`, `BlobReferences`;
-  - effects: `EffectGuarantee`, `EffectAmbiguityMs`, `OutcomeUnknown`, and the optional `Effector.guarantee`;
-  - the worker protocol (ADR-0014): `WorkerService`, `LeaseId`, `WorkerHello`, `WorkerWelcome`, `WorkClaim`, `LeaseGrant`, `AttemptAccess`, `AttemptAssignment`, `LeaseRenewal`, `AttemptReport`, `ReportAccepted`, `ReleaseAccepted`, `WorkerRefusal`;
-  - people (ADR-0015): `DirectoryView`, with `aliases` and `samePerson`;
+  - identity (ADR-0018): `CoordinatorAuthority`, `AuthorityState`, `BlobReferences`;
+  - effects: `EffectGuarantee`, `EffectAmbiguityMs`, `EffectAttempt`, `OutcomeUnknown`, and the optional `Effector.guarantee`;
+  - the worker protocol (ADR-0014): `WorkerService` (with `pushes`), `LeaseId`, `WorkerHello`, `WorkerWelcome`, `WorkClaim`, `LeaseGrant` (with `remainingMs`), `AttemptAccess`, `AttemptAssignment`, `LeaseRenewal`, `AttemptReport`, `AcceptedHead`, `PushEvidence`, `ReportAccepted`, `ReleaseAccepted`, `WorkerRefusal`;
+  - people (ADR-0015): `DirectoryView`, with `aliases`, `samePerson` (exclusions only) and the optional `authenticatedPrincipal` and `canActAs`;
   - spend windows: `SpendDelta`, `BudgetReservation`, `BudgetScope`, `BudgetAdmissionInput`, `BudgetAdmission`, and the optional `BudgetPolicy.admit`;
   - `ApprovalOpenInput.resolverInputs.roles`, optional, team mode only.
 - **[`packages/contracts/src/api.ts`](../../packages/contracts/src/api.ts), additions:**
   - `MeResponse` is now `Principal & MeView` (mode, roles, permitted actions, how the caller was identified). Every new field is optional, so a bare `Principal` still satisfies it;
-  - `HealthResponse.node` (`NodeView`: solo, coordinator or replica; its authority state; the standby's readiness);
-  - `AccessAction`, `AuthChannel` (with `owner_socket` and `owner_session`), `AccessRefusal` and `AccessError` (401/403/503);
-  - `TEAM_API_ROUTES` (`users`, `nodes`), with `DirectoryResponse` (`full` or `public`), `DirectoryCommand`, `DirectoryRefusal`, `NodeSummary` and `NodesResponse`. These routes are kept apart from `API_ROUTES` until the server and the web app both serve them, because the web app's tests hold it to every route in `API_ROUTES`.
-- **[`packages/intake/src/contract.ts`](../../packages/intake/src/contract.ts)** (ADR-0016): `InboundDelivery`, `SourceSecrets`, `VerifiedDelivery`, `VerifyResult`, `IntakeObservation`, `IntakeAdapter` and `ParseResult`.
-- **Core's new engine members** (P2-01a) are typed in ADR-0013 ("What changes in core and the store"). Core can't import `@agentrail/sync`, so it declares the same shapes, and P2-01b's tests check them with `satisfies`.
+  - `HealthResponse.node` (`NodeView`: solo, coordinator or replica; a replica's lag and `baseline`);
+  - `AccessAction`, `AuthChannel` (with `owner_socket` and `owner_session`), `AccessRefusal` (with `replica_syncing`) and `AccessError` (401/403/503);
+  - `DirectoryAuthentication` and `AuthenticatedDirectoryCommand`; `EventDisclosure` and `EventDisclosureRule`;
+  - `TEAM_API_ROUTES` (`users`, `nodes`), with `DirectoryResponse` (`full` or `public`), `DirectoryCommand`, `DirectoryRefusal` (with `unstable_identity`), `NodeSummary` and `NodesResponse`. These routes are kept apart from `API_ROUTES` until the server and the web app both serve them, because the web app's tests hold it to every route in `API_ROUTES`.
+- **[`packages/intake/src/contract.ts`](../../packages/intake/src/contract.ts)** (ADR-0016): `InboundDelivery`, `SourceSecrets`, `VerifiedDelivery`, `VerifyResult`, `IntakeObservation`, `IntakeAdapter` and `ParseResult`; its comment describes P2-04's durable admission and freshness for new decisions only.
+- **Core's new engine members** (P2-01a) are typed in ADR-0013 ("What changes in core and the store"). Core can't import `@agentrail/sync` or `@agentrail/workflow`, so it declares the same shapes, and P2-01b's tests check them with `satisfies`.
 - **Schemas:**
-  - [`schemas/v1beta1/user.schema.json`](../../schemas/v1beta1/user.schema.json): `User`, a new `validate` kind, plus `UserId` (always with `.` or `_`), `Role`, `Identity` (GitHub with its numeric id), `Group`, `GroupBudgets`, `Directory`, `PublicUser` and `PublicDirectory`;
+  - [`schemas/v1beta1/user.schema.json`](../../schemas/v1beta1/user.schema.json): `User`, a new `validate` kind, plus `UserId` (always with `.` or `_`), `Role`, `Identity` (GitHub with its numeric id; tailnet with its user id, P2-00c), `Group`, `GroupBudgets`, `Directory`, `PublicUser` and `PublicDirectory`;
   - `Budgets.workflows` in `factory.schema.json`;
-  - the example `examples/directory/directory.json` and the invalid fixture `factory-workflow-budget-empty`.
-  - The directory's *event types* are P2-03's (ADR-0015 lists them).
+  - the example `examples/directory/directory.json` and the invalid fixture `factory-workflow-budget-empty`;
+  - the directory's eleven event types (P2-03, merged), recorded in `schemas/v1beta1/CHANGELOG.md`.
+- **The types P2-00c removed** (promotion, handoff, standby) are listed in ADR-0018's appendix, for Phase 3.
 
 ## The engine lane: work that must be serialised
 
@@ -167,7 +175,7 @@ Several items edit the same few files. They go one at a time, one per wave, in t
 | Wave | Task | Edits |
 | --- | --- | --- |
 | 1 | P2-02 the worker split (after P2-01a's core changes merge) | `scheduler.ts` (split into a dispatcher and a worker runner), new `worker*.ts` and `dispatch*.ts`, `BlobReferences` for runs |
-| 2 | P2-24 preflight, `needs_connection`, and the decider's directory checks | `scheduler.ts` (preflight at attempt start), `decide.ts`/`state.ts` (the `needs_connection` block and its resume; `isSteerer`, `requireOverride` and escalation through `DirectoryView`, read in the command's transaction) |
+| 2 | P2-24 preflight, `needs_connection`, and the decider's directory checks | `scheduler.ts` (preflight at attempt start), `decide.ts`/`state.ts` (the `needs_connection` block and its resume; `isSteerer`, `requireOverride`, escalation and `canActAs` on `via.authenticatedBy`, through `DirectoryView` read in the command's transaction) |
 | 3 | P2-37 `fanout`, `integrate`, selection | `compile.ts` (accept `fanout`), `decide.ts`, `state.ts`, `scheduler.ts` (a sandbox and branch per branch, `factory/<run>/b<n>`) |
 | 4 | P2-40 `spawn`, team policy floors, budget admission at start, path-reservation conflicts, profile selection | `compile.ts` and `overlay.ts` (floors), `decide.ts`, `coordinator.ts` |
 
@@ -198,26 +206,29 @@ Every task runs in its own worktree, branches from its base commit, and is merge
 | P2-00 | Phase 2 plan, ADRs and the Wave 1 contracts | This file; ADRs 0013–0017; `packages/sync` with its contract; the additions to `workflow/src/contract.ts`, `api.ts` and the schemas; `packages/intake/src/contract.ts` |
 | P2-R0 | Cross-vendor review of P2-00 (GPT-6.2 Astra) | [`docs/reviews/p2-r0-design.md`](../reviews/p2-r0-design.md): no-go, 12 high, 5 medium, 2 low |
 | P2-00b | The revision that answers P2-R0 | ADR-0018; ADRs 0013–0017 revised; the contracts revised; this board, with P2-01 split |
+| P2-R0b | Re-check of P2-00b (GPT-6.2 Astra) | [`docs/reviews/p2-r0b-recheck.md`](../reviews/p2-r0b-recheck.md): 4 closed, 15 partly closed, 11 new high problems |
+| P2-00c | The scope decision (one coordinator per team) and the answer to P2-R0b | ADR-0018 rewritten as "coordinator identity and restart", with Phase 3's appendix; ADRs 0013–0017 revised; the contracts revised; this board, with P2-06b added and P2-01b and P2-02 re-briefed |
 
 ### Wave 1: foundations
 
-No two lanes overlap. "Not `contract.ts`" means the package's lead-owned contract file. **Base** says where each task branches from: `p2-00b` is this revision's merge; `P2-01a` is that task's merge. The four tasks marked *started* branched from `phase-2/p2-00` before the revision. Their lanes and briefs are unchanged, and the lead merges them onto the revised base.
+No two lanes overlap. "Not `contract.ts`" means the package's lead-owned contract file. **Base** says where each task branches from: `p2-00b` is that revision's merge; `wave-1` is `phase-2/wave-1` with P2-00c merged; `P2-01a` is that task's merge. Tasks marked *merged* are in `phase-2/wave-1`.
 
 | ID | Task | Base | Lane | Model | Deliverable | Test strategy |
 | --- | --- | --- | --- | --- | --- | --- |
-| P2-01a | Core recovery: commits, receipts, authority | p2-00b | `packages/core`, `packages/store` | Fable 5.2 | ADR-0013's core changes 1–8 and ADR-0018's core part: the commit journal with chains, receipts and queue changes; receipts before fences; the authority record and its gates; `authority`, `handoff`, `promote`, `resume` in one transaction each; commit ingest with dormant queues; the commit size limit; `clock-skew` with `retryAt` and `clock-ahead`; the legacy migration; `composeDomains` | Every existing core and store test unchanged. Crash injection at every step of promote and retire. Two engines in one process: a commit stream from one ingested by the other reproduces its projections, receipts and queue keys. Both runtimes, and the commit journal in the store's Postgres suite |
-| P2-01b | Replication and transport | P2-01a | `packages/sync` (not `contract.ts`, not `src/worker*`, not `test/worker*`), `packages/net/src/client.ts` and `packages/net/src/transport.ts` (additive) | Fable 5.2 | `SourceLog`, `ReplicaLog`, `Replicator`, `ReplicaBlobs`; the hello, log, handoff and blob routes; the standby's eager blob fetch and readiness; `orphaned`, `fork` and `ahead` handling; candidate lists; the Unix and tailnet transports and authenticators, with key binding; `NetClient.fetch` gains a timeout and an abort signal that cancels the HTTP request | Two engines over a real Unix socket. A property test of replication under commits, restarts, page sizes, cursor loss and a handoff. Orphaned-tail and same-length-fork cases. WhoIs from factory-net's golden files; no tailnet |
-| P2-02 | Coordinator and worker processes, effect guarantees | P2-01a | `packages/workflow` (not `contract.ts`), `packages/effectors`, `packages/sync/src/worker*`, `packages/sync/test/worker*` | Opus 5.5 | `WorkerService` on the coordinator, with claim ids, grant failure paths, the access lifecycle, upload receipts and report checks; the worker runner with its local outbox and both-clock deadline; the one-process path through the same interface; `lease.conflict_detected`, once; the promotion hold; `WORKER_ROUTES` and a `WorkerService` client over `PeerTransport`; `BlobReferences` for runs; effect guarantees, the ambiguity wait and `outcome_unknown` | Every existing workflow and effectors test unchanged. Workers over a JSON loopback transport with fake clocks; the scripted executor and fake harness; a fake git proxy recording pushes; a fake GitHub that commits late |
-| P2-03 | Directory: users, roles and identity | p2-00b | `packages/directory` (new), `packages/approvals`, `schemas/v1beta1/events.schema.json` (the directory's events) and the generated types, `examples/events/directory.yaml`, the file count in `packages/cli/test/examples.test.ts`, the directory's sentences in `apps/web/src/data/contract-map.ts` | GPT-6.2 Astra | The directory domain and its rules, with every binding kept; `DirectoryView` for team and solo, with `aliases` and `samePerson`; the ADR-0015 permission table as data; `role:` references and `samePerson` comparisons in approvals; code owners without the approver role dropped with a note | Property tests for separation of duties over binding histories; the permission table checked against the ADR; Phase 1's approvals tests unchanged; a legacy `role:` policy fixture |
-| P2-04 | Intake adapters for push sources | p2-00b | `packages/intake` (not `contract.ts`, not `test/contract.test.ts`) | GPT-6.2 Sol | Sentry, PagerDuty, Linear and Slack adapters (`verify`, `parse`); the shared matcher from observation to `WorkItemRequest`, per verified source, with requesters resolved through `DirectoryView` | Synthetic deliveries from each vendor's docs, marked synthetic. Signature, tamper, rotation, signed-time and maximum-age cases; a delivery replayed to another source; unsigned headers that contradict the body; deterministic, source-scoped delivery ids |
-| P2-05 | Webhook relay | p2-00b | `packages/relay` (new) | GPT-6.2 Astra | ADR-0017: the relay server (Hono), storage (memory, SQLite), the coordinator client (register, pull, ack) with request signing, the nonce cache, `factory relay serve` as a library entry | A fake provider posting to an in-process relay; signature, timestamp-window, nonce-replay and tampered-`through` cases; retention and rate limits; deliveries out byte for byte |
-| P2-06 | factory-net: system Tailscale, hosted enrollment, the relay and the data plane | p2-00b | `go/factory-net/cmd/factory-net`, `go/factory-net/internal/{api,node}`, new `go/factory-net/internal/{system,relay}`, `packages/net` (not `src/client.ts`, not `src/transport.ts`) | GPT-6.2 Sol | Detect a running `tailscaled` and serve it as a second backend behind the same socket API (ADR-0005's layer 2); enrollment with an OAuth client secret (tags required) for Tailscale's hosted control plane; `factory-net relay` on the worker host and the coordinator's data-plane listener, with the exact `DATA_PLANE` mapping | Go tests with `testcontrol` and a fake LocalAPI socket; streaming measured as chunk timing; a golden path table shared with the TS contract test; TS tests on golden files. No live Tailscale |
-| P2-07 | Broker: durable vault, run registry, keys, lease-scoped tokens | p2-00b | `packages/broker` | GPT-6.2 Astra | A run registry on an injected store; an encrypted vault (AES-256-GCM, key from the OS keychain or a 0600 file); signing-key rotation with overlap and JWKS; separate keys for run tokens and admin commands (ADR-0006 question 3); run tokens scoped to a lease id, capped, and revoked with it | The existing broker suite unchanged; a broker restart mid-run; rotation windows; a leaked admin key can't mint run tokens; a revoked lease stops exchange |
-| P2-08 | Budgets per workflow and group | p2-00b | `packages/budgets` | Haiku 5.5 | `BudgetPolicy.admit` (contract) over spend deltas and reservations; spend deltas from ledger entries and usage events | UTC day and month boundaries; a run that crosses midnight; two admissions where the second sees the first's reservation; release; the scope order; several groups; a property test that more spend never admits what less refused |
-| P2-09 *(started)* | MCP gateway config, lint and supervisor | p2-00 | `packages/mcp-gateway` (new) | GPT-6.2 Sol | A config generated from profile `McpGrant`s and broker endpoints; a lint enforcing every ADR-0006 condition-2 rule; a supervisor for the pinned container behind an injected Docker runner | Golden configs; one mutation test per lint rule; a fake Docker. An optional Docker suite (`MCP_GATEWAY_SUITE=1`, containers `sf-p2-09-*`) reuses the spike's checks |
-| P2-10 *(started)* | Default-deny egress with allowlists | p2-00 | `go/factory-net/internal/gateway`, `go/factory-net/cmd/egress-image`, `packages/sandbox/src/{gateway,docker}.ts` and their tests | GPT-6.2 Astra | Domain (exact and `*.suffix`) and CIDR allowlists for CONNECT passthrough, with private and link-local addresses refused after DNS resolution; the MCP gateway as a destination with the run token added outside the sandbox; the Docker provider accepts allowlists | Go unit tests, including DNS rebinding to a private address and IPv6 literals; the Docker suite in CI's sandbox job; the token never visible inside the container (environment, files, `/proc`) |
-| P2-11 *(started)* | Findings report (self-improvement, step 1) | p2-00 | `packages/ledger/src/findings*.ts` and tests, `packages/cli/src/findings*.ts` and the `findings` case in the CLI's argument parsing | Sonnet 5.5 | `mineFindings(entries, window, thresholds)` over the §5.12 signals the ledger holds; Markdown and JSON output; `factory findings [--since 7d] [--json]` | Golden reports from `examples/ledger/ledger.jsonl` and generated ledgers; thresholds; deterministic order; no model |
-| P2-12 *(started)* | OpenCode and Pi harnesses | p2-00 | `packages/harness`, `packages/agent-stage/src/harnesses.ts` | Gemini 4 Neon | Mappers, capability entries, an isolation recipe (a throwaway home and config), invocation, resume where supported, usage | The conformance testkit on synthetic fixtures from each tool's documented JSON output; unknown events kept raw, never a crash |
+| P2-01a | Core recovery: commits, receipts, one writer, attempts, migration | p2-00b | `packages/core`, `packages/store` | Fable 5.2 | ADR-0013's core changes 1–11 and ADR-0018's core part: the commit journal with its chain, receipts and queue changes (attempts included); the store's node id as the writer id; receipts before fences, worker receipts by request digest; the authority record, written once on `start`, and its gates; commit ingest with dormant queues and authority binding; the commit size limit, stubs and the commit read; `clock-skew` with `retryAt` and `clock-ahead`; delivery attempts, the incarnation id and the `redeliverAfterMs` hold; the one-transaction migration with receipts and the baseline; `composeDomains` | Every existing core and store test unchanged. Crash injection at every write of the migration. Two engines in one process: a commit stream from one ingested by the other reproduces its projections, receipts, queue keys and attempts. Both runtimes, and the commit journal in the store's Postgres suite |
+| P2-01b | Replication and transport | P2-01a | `packages/sync` (not `contract.ts`, not `src/worker*`, not `test/worker*`), `packages/net/src/client.ts` and `packages/net/src/transport.ts` (additive) | Fable 5.2 | `SourceLog`, `ReplicaLog`, `Replicator`, `ReplicaBlobs`; the hello, log, commit and blob routes; stubs; authority binding, `fork` and `ahead`; the baseline and `replica_syncing`; `rebuild`; the Unix and tailnet transports and authenticators, with key binding; `NetClient.fetch` gains a timeout and an abort signal that cancels the HTTP request | Two engines over a real Unix socket. A property test of replication under commits, restarts, page sizes, stubs and cursor loss. Tamper, gap, other-writer and restored-store cases. WhoIs from factory-net's golden files; no tailnet |
+| P2-02 | Coordinator and worker processes, effect guarantees | P2-01a | `packages/workflow` (not `contract.ts`), `packages/effectors`, `packages/sync/src/worker*`, `packages/sync/test/worker*` | Opus 5.5 | `WorkerService` on the coordinator, with claims keyed by worker and claim id, the live-fence check and `remainingMs`, grant failure paths, the access lifecycle (data-plane grants, session extension, broker leases), upload receipts, push evidence, frozen snapshots, accepted heads and report checks by request digest; the worker runner with its local outbox, both-clock deadline and `GitProxy` adapter; the one-process path through the same interface; `lease.conflict_detected`, once; `WORKER_ROUTES` and a `WorkerService` client over `PeerTransport`; `BlobReferences` for runs; effect guarantees (`open_pull_request` as `lookup`), per-attempt start keys, `redeliverAfterMs`, and `outcome_unknown` with `retry` | Every existing workflow and effectors test unchanged. Workers over a JSON loopback transport with fake clocks; the scripted executor and fake harness; a fake git proxy recording pushes, with freeze; a fake data plane and broker; a fake GitHub that commits late and closes pull requests |
+| P2-03 *(merged)* | Directory: users, roles and identity | p2-00b | `packages/directory` (new), `packages/approvals`, `schemas/v1beta1/events.schema.json` (the directory's events) and the generated types, `examples/events/directory.yaml`, the file count in `packages/cli/test/examples.test.ts`, the directory's sentences in `apps/web/src/data/contract-map.ts` | GPT-6.2 Astra | The directory domain and its rules, with every binding kept; `DirectoryView` for team and solo, with `aliases`, `samePerson` for exclusions, exact ownership, `authenticatedPrincipal` and `canActAs`; stable subjects for privileged bindings; the ADR-0015 permission table as data; `role:` references, `samePerson` comparisons, `authenticatedBy` and cross-channel independence in approvals; code owners without the approver role dropped with a note | Property tests for separation of duties over binding histories; the permission table checked against the ADR; Phase 1's approvals tests unchanged; a legacy `role:` policy fixture |
+| P2-04 *(merged)* | Intake adapters for push sources | p2-00b | `packages/intake` (not `contract.ts`, not `test/contract.test.ts`) | GPT-6.2 Sol | Sentry, PagerDuty, Linear and Slack adapters (`verify`, `parse`); the shared matcher from observation to `WorkItemRequest`, per verified source, with requesters resolved through `DirectoryView`; shared signing secrets refused; the durable admission store, freshness for new decisions only, `resumePending` | Synthetic deliveries from each vendor's docs, marked synthetic. Signature, tamper, rotation, signed-time and maximum-age cases; a delivery replayed to another source; unsigned headers that contradict the body; deterministic, source-scoped delivery ids; a crash after the record, and a stale retry of a saved admission |
+| P2-05 *(merged)* | Webhook relay | p2-00b | `packages/relay` (new) | GPT-6.2 Astra | ADR-0017: the relay server (Hono), storage (memory, SQLite), the coordinator client (register, pull, ack, `process` with `commitLoss`) with request signing, `missing` ranges, the nonce cache, `factory relay serve` as a library entry | A fake provider posting to an in-process relay; signature, timestamp-window, nonce-replay and tampered-`through` cases; retention, recorded losses and rate limits; deliveries out byte for byte |
+| P2-06 *(merged)* | factory-net: system Tailscale, hosted enrollment, the relay and the data plane | p2-00b | `go/factory-net/cmd/factory-net`, `go/factory-net/internal/{api,node}`, new `go/factory-net/internal/{system,relay}`, `packages/net` (not `src/client.ts`, not `src/transport.ts`) | GPT-6.2 Sol | Detect a running `tailscaled` and serve it as a second backend behind the same socket API (ADR-0005's layer 2); enrollment with an OAuth client secret (tags required) for Tailscale's hosted control plane; `factory-net relay` on the worker host and the coordinator's data-plane listener, with the exact `DATA_PLANE` mapping and renewable data-plane grants | Go tests with `testcontrol` and a fake LocalAPI socket; streaming measured as chunk timing; a golden path table shared with the TS contract test; TS tests on golden files. No live Tailscale |
+| P2-06b | Git sessions: `extend` and `freeze` | wave-1 | `go/factory-net/internal/gitproxy`, the session routes in `go/factory-net/internal/api`, `packages/net/src/git-proxy.ts` and their tests | GPT-6.2 Sol | `POST /git/sessions/<id>/extend` (later only, never past the cap the session was opened with) and `POST /git/sessions/<id>/freeze` (later pushes refused and recorded with reason `frozen`; fetches and the push records still served) on the management socket; `GitProxy.extend` and `GitProxy.freeze` in the TS client | Go unit tests: an earlier or past-cap extension refused; a session lapses at its extended expiry; a push after freeze refused and recorded; `pushes` after freeze and after close of a frozen session. TS tests against the Go binary as today |
+| P2-07 *(merged)* | Broker: durable vault, run registry, keys, lease-scoped tokens | p2-00b | `packages/broker` | GPT-6.2 Astra | A run registry on an injected store; an encrypted vault (AES-256-GCM, key from the OS keychain or a 0600 file); signing-key rotation with overlap and JWKS; separate keys for run tokens and admin commands (ADR-0006 question 3); run tokens scoped to a lease id, with a renewable deadline, capped, and revoked with it | The existing broker suite unchanged; a broker restart mid-run; rotation windows; a leaked admin key can't mint run tokens; a revoked lease stops exchange |
+| P2-08 *(merged)* | Budgets per workflow and group | p2-00b | `packages/budgets` | Haiku 5.5 | `BudgetPolicy.admit` (contract) over spend deltas and reservations; spend deltas from ledger entries and usage events | UTC day and month boundaries; a run that crosses midnight; two admissions where the second sees the first's reservation; release; the scope order; several groups; a property test that more spend never admits what less refused |
+| P2-09 *(merged)* | MCP gateway config, lint and supervisor | p2-00 | `packages/mcp-gateway` (new) | GPT-6.2 Sol | A config generated from profile `McpGrant`s and broker endpoints; a lint enforcing every ADR-0006 condition-2 rule; a supervisor for the pinned container behind an injected Docker runner | Golden configs; one mutation test per lint rule; a fake Docker. An optional Docker suite (`MCP_GATEWAY_SUITE=1`, containers `sf-p2-09-*`) reuses the spike's checks |
+| P2-10 *(merged)* | Default-deny egress with allowlists | p2-00 | `go/factory-net/internal/gateway`, `go/factory-net/cmd/egress-image`, `packages/sandbox/src/{gateway,docker}.ts` and their tests | GPT-6.2 Astra | Domain (exact and `*.suffix`) and CIDR allowlists for CONNECT passthrough, with private and link-local addresses refused after DNS resolution; the MCP gateway as a destination with the run token added outside the sandbox; the Docker provider accepts allowlists | Go unit tests, including DNS rebinding to a private address and IPv6 literals; the Docker suite in CI's sandbox job; the token never visible inside the container (environment, files, `/proc`) |
+| P2-11 *(merged)* | Findings report (self-improvement, step 1) | p2-00 | `packages/ledger/src/findings*.ts` and tests, `packages/cli/src/findings*.ts` and the `findings` case in the CLI's argument parsing | Sonnet 5.5 | `mineFindings(entries, window, thresholds)` over the §5.12 signals the ledger holds; Markdown and JSON output; `factory findings [--since 7d] [--json]` | Golden reports from `examples/ledger/ledger.jsonl` and generated ledgers; thresholds; deterministic order; no model |
+| P2-12 *(merged)* | OpenCode and Pi harnesses | p2-00 | `packages/harness`, `packages/agent-stage/src/harnesses.ts` | Gemini 4 Neon | Mappers, capability entries, an isolation recipe (a throwaway home and config), invocation, resume where supported, usage | The conformance testkit on synthetic fixtures from each tool's documented JSON output; unknown events kept raw, never a crash |
 
 #### File ownership in Wave 1
 
@@ -235,52 +246,96 @@ The files more than one task touches, or once did, with their one owner. The con
 | `packages/workflow/src/decide.ts` identity checks | P2-24 (Wave 2) | P2-02, P2-03 |
 | `packages/approvals/**` | P2-03 | — |
 | `packages/intake/**` except the contract and its test | P2-04 | — |
-| `go/factory-net/internal/gitproxy` | nobody in Wave 1 (no change: the coordinator snapshots pushes) | — |
+| `go/factory-net/internal/gitproxy`, the git session routes in `internal/api`, `packages/net/src/git-proxy.ts` | P2-06b | — |
 
 #### Ready to brief
 
-- **Started** (from `phase-2/p2-00`; unchanged by the review): P2-09, P2-10, P2-11, P2-12.
-- **Ready now,** from this revision's merge: P2-01a, P2-03, P2-04, P2-05, P2-06, P2-07, P2-08.
-- **After P2-01a merges:** P2-01b and P2-02, in parallel.
+- **Merged** into `phase-2/wave-1`: P2-03 to P2-12.
+- **Building:** P2-01a, steered to this revision (see "Contract changes for running builders").
+- **Ready now,** from `phase-2/wave-1` once P2-00c is merged: P2-06b.
+- **After P2-01a merges:** P2-01b and P2-02, in parallel, with the briefs below. P2-02 also needs P2-06b's `GitProxy.extend` and `freeze`; it codes against the contract with a fake, and the lead wires the real ones at integration.
+
+#### Contract changes for running builders
+
+P2-00c changed these contracts while P2-01a, P2-03, P2-04, P2-05, P2-06 and P2-07 were building. Each was steered to its re-check problems. Where a task had already merged, the contract now says what it built. Every change is additive to v1beta1 and to the Phase 1 contracts; Phase 2-only types changed freely before anything shipped.
+
+| Task | Type or route | Change |
+| --- | --- | --- |
+| P2-01a | `CoordinatorAuthority` | `how` is `"initial"` only; `adopted` and `fencedBy` removed; `epoch` is always 1. `writer` is the store's node id, never derived |
+| P2-01a | `FenceCheck` | Removed (Phase 3) |
+| P2-01a | `AuthorityState` | `coordinator` or `replica` only; `recovering`, `handing_off` and `retired` removed |
+| P2-01a | `AuthorityChange` | `start` only, with a new `baseline: Baseline`; `retire` and `resume` removed |
+| P2-01a | `Baseline` | New: `{ events, receipts, rows }` the migration carried |
+| P2-01a | `LogCommit.legacy` | The migration is one transaction with `start`; receipts and pending rows split under `commitBytes` |
+| P2-01a | `CommitStub`, `SYNC_ROUTES.commit` | New: an oversized legacy commit's stand-in, and `GET /sync/v1/commits/:writer/:seq` |
+| P2-01a | `SYNC_LIMITS` | `legacyCommitBytes`, `standbys` and `handoffDrainMs` removed |
+| P2-01a | `CommandReceipt` | New optional `request` (the worker request's digest, which a retry is compared with) and `legacy` |
+| P2-01a | `QueueChange` | New `{ op: "attempt", kind: "effect", key, attempt, due }` |
+| P2-01a | `EffectAttempt` | New (workflow contract): `{ n, incarnation, at }`, recorded before each delivery |
+| P2-01a | `IngestResult` errors | New `not-followed` and `baseline-mismatch` |
+| P2-01a | Engine members (ADR-0013's typed block) | `handoff`, `promote`, `resume` removed; `commits` loses `orphaned` and returns stubs; new `commit(ref)`, `baseline()`, `incarnation`; `handleWorker` takes the request digest; `dispatch` passes the attempt and holds rows marked `redeliverAfterMs` |
+| P2-01a | `LeaseId` | Unchanged; the generation stays 1 |
+| P2-03 | `DirectoryAuthentication` | Promoted from `packages/directory` into `api.ts`. The directory package can re-export it |
+| P2-03 | `DirectoryView` | `samePerson` documented as an exclusion check only; `runs.act_own` an exact comparison with the run's recorded requester; new optional `authenticatedPrincipal(proof)` and `canActAs(proof, actor, action, run?)`, as P2-03 built them (solo views may omit them; required once `soloDirectory` has them) |
+| P2-03 | `ApprovalDecisionInput.authenticatedBy` | New, optional: the trusted proof, as P2-03's `AuthenticatedDecisionInput` carries it |
+| P2-03 | `AuthenticatedDirectoryCommand` | New in `api.ts`: `DirectoryCommand` plus the server's `authenticatedBy` |
+| P2-03 | `Coordinator.act` `via.authenticatedBy` | New, optional: the proof the decider re-checks in the action's transaction (P2-24) |
+| P2-03 | `DirectoryRefusal` | New `unstable_identity`, which P2-03's `TeamRefusal` already adds |
+| P2-03 | `TailnetIdentity.id` (`user.schema.json`) | New, optional decimal text: WhoIs's stable user id. P2-03's `stableSubject` can accept tailnet bindings once it reads it |
+| P2-03 | `EventDisclosure`, `EventDisclosureRule` | New in `api.ts`: P2-03 exports the disclosure table beside the permission table (a follow-up: the lead or P2-21) |
+| P2-03 | `events.schema.json` | P2-03's eleven directory events recorded in `CHANGELOG.md` |
+| P2-04 | `packages/intake/src/contract.ts` comments | The pipeline persists the admission before `recordIntake`; freshness applies only to new decisions; shared signing secrets are refused. No type changed; `VerifyResult` already had `stale` |
+| P2-05 | ADR-0017 wire format | Pages carry `missing` ranges and `next`; a loss is recorded through `recordIntake` (`relay_lost`) before the client moves past it. Matches P2-05 as merged; no contract type changed |
+| P2-06 | `GitProxy.extend`, `GitProxy.freeze` | New, optional, built by the new task P2-06b (gitproxy wasn't in P2-06's lane). P2-06's data-plane grants are the remote-worker half of problem 2, unchanged |
+| P2-07 | ADR-0018 "Leases and their access" | Names P2-07's renewable broker lease deadline as the broker's half of problem 2. No contract type changed |
+| P2-02 (lead, with its brief) | `BlockedReason` (`common.schema.json`) and `BlockedDetail.effect` (`events.schema.json`) | Add `outcome_unknown`, and `effect` (the idempotency key) required for it, plus its entry in `apps/web/src/model/states.ts` (`BLOCKED` keeps one per reason, so the typecheck needs it) |
+| P2-01b, P2-02 (not started) | `NodeRole`, `SyncHello`, `SyncWelcome`, `SyncErrorCode`, `SyncError`, `ReplicaLog`, `ReplicaStatus`, `ReplicatorOptions`, `SourceLog` | `standby`, `epochSeen`, `successor`, `epoch_conflict`, `stale_epoch`, `orphaned`, `adopted`, `quarantine`, `readiness` and `handoff` removed; `candidates` is one `coordinator`; new `baseline()`, `rebuild()`, `commit(ref)` and state `copying` |
+| P2-01b, P2-02 (not started) | `HandoffRequest`, `HandoffResult`, `StandbyReadiness`, `SYNC_ROUTES.handoff` | Removed (Phase 3) |
+| P2-02 (not started) | `WorkerHello`, `WorkerRefusal`, `LeaseGrant`, `WorkerService`, `WORKER_ROUTES` | `epochSeen`, `stale_epoch` and `superseded` removed; new `LeaseGrant.remainingMs`, `WorkerService.pushes` and `WORKER_ROUTES.pushes`; new `PushEvidence` and `AcceptedHead` |
+| P2-21, P2-22 (Wave 2) | `NodeView`, `NodeSummary`, `AccessRefusal`, `RunActionRequest` | `authority` and `ready` removed, new `baseline`; `standby` removed; `not_coordinator` removed, new `replica_syncing`; `retry` gains `effect` |
 
 #### Brief notes for Wave 1
 
-**P2-01a, core recovery: commits, receipts, authority.**
+**P2-01a, core recovery: commits, receipts, one writer, attempts, migration** *(building; steered by the lead to P2-00c)*.
 
 - **Read first:**
-  - ADR-0018, then ADR-0013's "Commits", "Resuming" and "What changes in core and the store";
-  - the commit types in `packages/sync/src/contract.ts` and the authority types in `packages/workflow/src/contract.ts`;
+  - ADR-0018, then ADR-0013's "Commits", "Resuming", "A replica's baseline" and "What changes in core and the store";
+  - the commit types in `packages/sync/src/contract.ts`, and `CoordinatorAuthority`, `AuthorityState` and `EffectAttempt` in `packages/workflow/src/contract.ts`;
   - `packages/core/src/{engine,leases,domain,clock,projections}.ts` and `packages/store/src/{types,index,migrate}.ts`.
-- **Implements** ADR-0013's core changes 1–8 and ADR-0018's core part, with the engine members typed in ADR-0013. Core declares the commit shapes itself (it can't import `@agentrail/sync`); keep them field for field.
+- **Implements** ADR-0013's core changes 1–11 and ADR-0018's core part, with the engine members typed in ADR-0013. Core declares the commit and attempt shapes itself (it can't import `@agentrail/sync` or `@agentrail/workflow`); keep them field for field.
+- **Not any more** (Phase 3): `handoff`, `promote`, `resume`, per-epoch writer ids, `orphaned`, the retire and resume authority changes.
 - **Acceptance tests:**
-  1. A crash between any two writes of `promote`, `handoff` and `resume` leaves the old authority or the new one, never a mix (crash injection on the store).
-  2. `handle`, `fireTimer`, `dispatch`, `leases.claim` and `renew` refuse (`not-authority`) outside the states ADR-0018's table allows.
-  3. An identical command after its lease ended returns its receipt, and a different one under the key is `key-conflict`.
-  4. Two engines: every commit of one, ingested by the other, gives equal projections, receipts and pending queue keys. A revert watch that found nothing settles its row on both.
-  5. Chains: a commit with one changed byte fails `chain-mismatch`; a `seq` gap fails `sequence-gap`; a commit too large to write is refused before anything is written.
-  6. A commit six minutes ahead fails `clock-skew` with `retryAt`; a coordinator whose HLC is six minutes ahead of its wall clock refuses local appends (`clock-ahead`).
-  7. The legacy migration of a Phase 1 store gives one commit per event and one queue commit, and reproduces its pending rows.
-  8. `composeDomains` keeps two domains' projections apart, and one domain's decider reads the other's global projection in the same transaction.
-  9. Both runtimes, and the commit journal in the store's Postgres suite.
+  1. The migration of a Phase 1 store is one transaction. A crash at every write leaves the untouched Phase 1 store or the fully migrated one, and the next start migrates again. The result is one legacy commit per event, the receipts and pending rows split under `commitBytes`, then `start` with a matching `Baseline`.
+  2. A Phase 1 receipt answers its key after migration; a different command under it is `key-conflict`. An event larger than a page migrates and is served as a stub.
+  3. The writer id is the store's node id; commits and events by any other writer are never written.
+  4. `handle`, `fireTimer`, `dispatch`, `leases.claim` and `renew` refuse (`not-authority`) on a replica.
+  5. An identical command after its lease ended returns its receipt, and a different one under the key is `key-conflict`. A worker command retried with the same request digest but a differently built command returns its receipt.
+  6. Two engines: every commit of one, ingested by the other, gives equal projections, receipts, pending queue keys and attempts. A revert watch that found nothing settles its row on both. A commit by another writer, or a `start` with a wrong baseline, is refused.
+  7. Chains: a commit with one changed byte fails `chain-mismatch`; a `seq` gap fails `sequence-gap`; a commit too large to write is refused before anything is written.
+  8. Attempts: `dispatch` records attempt *n* before `deliver` runs and passes it with the previous one; a row whose intent set `redeliverAfterMs` isn't taken before the wait has passed on a fake monotonic clock, measured from the incarnation's start or from its own previous attempt, whatever the previous attempt's wall time says.
+  9. A commit six minutes ahead fails `clock-skew` with `retryAt`; a coordinator whose HLC is six minutes ahead of its wall clock refuses local appends (`clock-ahead`).
+  10. `composeDomains` keeps two domains' projections apart, and one domain's decider reads the other's global projection in the same transaction.
+  11. Both runtimes, and the commit journal in the store's Postgres suite.
 
-**P2-01b, replication and transport.**
+**P2-01b, replication and transport** *(re-briefed in P2-00c; brief once P2-01a merges)*.
 
 - **Read first:**
-  - ADR-0013 and ADR-0018;
+  - ADR-0013, ADR-0018 (its appendix only to know what is *not* in scope);
   - `packages/sync/src/contract.ts`;
   - P2-01a's merged core API;
   - `packages/net/src/{client,transport}.ts` and ADR-0005;
   - `packages/server/src/core-source.ts`, for how the server reads history today.
+- **The single-writer world.** One coordinator per team; a replica follows the one address it was given, binds the authority on `start`, and never promotes. There are no standby, handoff, candidate lists, orphans or epoch conflicts. Cross-writer tests aren't needed; single-writer chain and restart tests are.
 - **Implements** every interface in the sync contract except `WORKER_ROUTES`, `UploadReceipt` and `LeaseBlobs`, plus `NetClient.fetch`'s timeout and abort signal.
 - **Acceptance tests:**
-  1. ADR-0013 condition 4's property test: the replica's `history()`, projections, receipts and dormant queues equal the coordinator's.
+  1. ADR-0013 condition 4's property test: under commits, replica restarts, page sizes, stubs and cursor loss, the replica's `history()`, projections, receipts and dormant queues (attempts included) equal the coordinator's.
   2. Skew of six minutes: hello answers `clock_skew` and nothing is ingested.
-  3. A tampered commit: `fork`, and the replica stops.
-  4. Orphans: a replica holding `A:11` against a coordinator that adopted `A:10` quarantines, rebuilds and then equals the coordinator.
-  5. A handoff between two engines over a Unix socket: the standby holds `final`, promotes, and a replica moves to it through the `retire` commit.
-  6. Trust: a candidate at the same epoch as the followed coordinator stops the replica (`epoch_conflict`); a node outside the candidate list is never followed; a replica's `ahead` claim is refused and doesn't stop the coordinator.
-  7. Standby blobs: every referenced blob is fetched and verified; a bad hash is refused and asked for again; readiness counts what is missing.
-  8. Blob GETs: an unreferenced blob is a 404; a worker is refused here.
+  3. Chain: a tampered commit, a gap, or a commit by another writer is refused, and the replica stops (`fork`) without keeping any of it.
+  4. Authority: a page whose authority has another writer or key stops the replica (`fork`).
+  5. Restored store: a coordinator restored from a copy makes the replica stop with `ahead`, then `fork` once it writes past the replica's head; `rebuild` exports the old log and copies the new one from the start, keeping the blob cache.
+  6. Baseline: until it ingests `start`, the replica's `baseline()` is false and its status `copying`; a `start` whose `Baseline` doesn't match the legacy commits before it is `baseline-mismatch`.
+  7. Stubs: a legacy commit larger than `pageBytes` arrives as a `CommitStub`, is fetched from `SYNC_ROUTES.commit`, re-chains to the stub's reference and is ingested; a fetched commit that doesn't is refused.
+  8. Blob GETs: an unreferenced blob is a 404; a worker is refused here; `pin` fetches a run's referenced blobs.
   9. The tailnet authenticator, on WhoIs golden files:
      - a tagged node with a worker grant is a worker, with the grant's pools and tags;
      - a tagged node without a grant is refused;
@@ -289,41 +344,57 @@ The files more than one task touches, or once did, with their one owner. The con
      - a second stable key under a bound node id is refused.
   10. An aborted long-poll cancels its HTTP request through `NetClient.fetch`.
   11. Both runtimes.
+- **For P2-21** (Wave 2), not this task: the replica's server serves only the owner socket and `factory login` sessions, and 503 `replica_syncing` until `baseline()`.
 
-**P2-02, coordinator and worker processes, effect guarantees.**
+**P2-02, coordinator and worker processes, effect guarantees** *(re-briefed in P2-00c; brief once P2-01a merges)*.
 
 - **Read first:**
   - ADR-0014 and ADR-0018;
-  - the Phase 2 section of `packages/workflow/src/contract.ts`;
+  - the Phase 2 section of `packages/workflow/src/contract.ts`, and `GitProxy.extend` and `freeze` above it;
   - `WORKER_ROUTES`, `UploadReceipt`, `LeaseBlobs` and `SyncRoutes` in the sync contract;
-  - `scheduler.ts`, `engine.ts` and `decide.ts` in `packages/workflow/src`;
-  - P2-01a's merged core API;
+  - `scheduler.ts`, `engine.ts`, `decide.ts`, `state.ts` and `domain.ts` in `packages/workflow/src`;
+  - P2-01a's merged core API (attempts, `redeliverAfterMs`, `handleWorker`'s request digest);
   - `packages/effectors/src/*`;
-  - `packages/agent-stage/src/executor.ts`, for what an attempt needs: `GitProxy`, `BlobStore`, secret bindings;
+  - `packages/net/src/data-plane.ts` (P2-06's grants) and `packages/broker/src/{lease,runs}.ts` (P2-07's lease deadline);
+  - `packages/agent-stage/src/executor.ts`, for what an attempt needs: `GitProxy` (`pushes`, `pushChange`'s `continued` path), `BlobStore`, secret bindings;
   - `packages/cli/src/up-agents.ts`, read-only.
+- **The single-writer world.** One coordinator per team. No promotion hold, no `stale_epoch`, no candidate lists: a worker follows the one coordinator it was given. The generation is 1; a restart keeps fences valid.
 - **Implements:**
-  - `WorkerService` on the coordinator;
-  - the worker runner;
+  - `WorkerService` on the coordinator, and the worker runner;
   - the one-process path through the same interface;
-  - `WORKER_ROUTES` and a `WorkerService` client over `PeerTransport`;
+  - `WORKER_ROUTES` (with `pushes`) and a `WorkerService` client over `PeerTransport`;
   - `BlobReferences` for the run domain;
-  - each effector's `guarantee`, the ambiguity wait and `outcome_unknown`.
+  - **claims** (problem 6): replies kept in memory by authenticated worker and `claimId` until the first renewal; the live-fence check before any credential is returned; `remainingMs`; the worker's first deadline from the first send of its claim id; after a restart, a retried claim releases its lease and answers `stale_fence` (`released`);
+  - **access** (problem 2): the data-plane grant for a remote worker, renewed with the lease and revoked with it; the git session extended on every renewal (`GitProxy.extend`, to the lease's expiry plus one TTL); the broker lease renewed (`renewLease`); all within the hard cap; the startup sweep before the data plane opens;
+  - **reports** (problem 7): `WorkerService.pushes` for the worker's executor, through a `GitProxy` adapter on the worker; freeze, snapshot, then check; `AcceptedHead` with provenance, written with an accepted report or a live lease's close; the resumed-head rule; receipts compared by the digest of `{ worker, fence, report }`, passed to `handleWorker`;
+  - **effects** (problem 5): each effector's `guarantee`, with `open_pull_request` as `lookup` and `findByHead` searching closed pull requests for it; the `effect_started` key `effect-start:<row key>:<attempt>`; `effect.started` from `requested` or `started`; `redeliverAfterMs: EffectAmbiguityMs` on lookup rows; `outcome_unknown` blocking a current effect's run (`blocked.effect`) or raising an Inbox item otherwise; `retry` with `effect` re-requesting it under the same key.
 - **Acceptance tests:**
-  1. Two workers over a loopback transport that serializes to JSON: one gets the attempt, the other `null`. A claim retried with its `claimId` gets the same assignment.
-  2. Abort a worker without a release: after the TTL (fake clock) the other worker re-runs the attempt, and there is exactly one `agent_outcome`. The first lease's session and token were revoked within one heartbeat of its expiry.
+  1. Two workers over a loopback transport that serializes to JSON: one gets the attempt, the other `null`. A claim retried with its `claimId` by the same worker gets the same assignment with less `remainingMs`; the same id from another worker gets nothing of it; a retry after the lease ended is `stale_fence`; a retry after a coordinator restart releases the lease, and the attempt runs once elsewhere.
+  2. Abort a worker without a release: after the TTL (fake clock) the other worker re-runs the attempt, and there is exactly one `agent_outcome`. With the coordinator stopped, the first lease's data-plane grant and git session stop working at its expiry on the fakes' own clocks.
   3. A stale report after a reclaim is refused, and `lease.conflict_detected` names both leases, once.
-  4. A report whose reply is lost, retried after the lease ended, gets `duplicate: true`; a different one is refused.
+  4. A report whose reply is lost, retried after the lease ended with the same bytes, gets `duplicate: true`, even though the command the coordinator built from it differs; a different report is refused.
   5. Refused reports:
      - one naming a blob without an upload receipt under this lease (`blob_missing`);
      - one whose `git/change` differs from the coordinator's own tuple in any field: head, base ref, base SHA, ref or repo (`invalid_report`).
-  6. A grant whose token mint fails revokes the session and releases the lease.
-  7. The worker's deadline: a delayed first claim, failing renewals, a simulated sleep, a wall clock set back, and renewal replies out of order.
-  8. After a generation bump, old fences are refused, and in-flight attempts wait one TTL before reclaim.
+  6. Pushes: a push after the freeze is refused and recorded, and doesn't change the expected head; a resumed attempt with no new push is accepted against the run's `AcceptedHead`; a push by an expired lease's session never becomes an accepted head; `pushes` refuses another worker's fence.
+  7. A grant whose token mint or data-plane grant fails revokes the session and releases the lease.
+  8. The worker's deadline: a delayed first claim, a retried claim, failing renewals, a simulated sleep, a wall clock set back, and renewal replies out of order.
   9. Hello refusals: an identity without the pool's grant. Pool tags come from the grant, never from hello.
   10. Effects:
-      - a fake GitHub that commits a comment 30 s late gets one comment when the redelivery waits `EffectAmbiguityMs`, and the test names the duplicate a later commit can still cause;
-      - a merge redelivered after a promotion merges once;
+      - a fake GitHub that commits a comment 30 s after a restart gets one comment when the redelivery waits `EffectAmbiguityMs` from the restart, and the test names the duplicate a later commit can still cause;
+      - a pull request opened, closed, then redelivered after a lost reply: the lookup finds the closed one, and no second opens;
+      - three failed lookups block the run with `outcome_unknown`, and `retry` with the effect re-requests it under the same key; both survive a restart;
+      - a merge redelivered after a restart merges once;
       - an effector declared `lookup` with `requiresApproval` is refused at startup.
+- **Lands with this brief** (the lead, in the contracts): `outcome_unknown` in `BlockedReason`, `effect` in `BlockedDetail`, and the web app's entry for it (see "Contract changes for running builders").
+
+**P2-06b, git sessions: `extend` and `freeze`** *(new in P2-00c; ready now)*.
+
+- **Read first:** ADR-0014 ("Heartbeats", "What a worker may tell the coordinator", "When the coordinator restarts") and ADR-0018 ("Leases and their access"); `GitProxy` in `packages/workflow/src/contract.ts`; `go/factory-net/internal/gitproxy/session.go` and the session routes in `internal/api`; `packages/net/src/git-proxy.ts`.
+- **Implements** the two management-socket routes in its row, and `GitProxy.extend` and `GitProxy.freeze` in the TS client. A session keeps the cap it was opened with; `extend` never passes it. A frozen session serves fetches and `pushes` and refuses every push, recording each with reason `frozen`.
+- **Acceptance tests:** its row. No other route changes; the data plane and its grants (P2-06) are untouched.
+
+**P2-03 to P2-12 are merged.** Their briefs below are as they were sent, for the record.
 
 **P2-03, directory: users, roles and identity.**
 
@@ -426,7 +497,7 @@ The files more than one task touches, or once did, with their one owner. The con
 - **Implements** `admit` and the spend helpers: deltas from usage events and ledger entries, each counted once by id.
 - **Acceptance tests:** its row.
 
-**P2-09 to P2-12** started from `phase-2/p2-00`. Their briefs are as they were sent; the review didn't touch them.
+**P2-09 to P2-12** started from `phase-2/p2-00`. Their briefs are as they were sent; neither review touched them.
 
 **P2-09, MCP gateway config, lint and supervisor.**
 
@@ -494,29 +565,29 @@ The files more than one task touches, or once did, with their one owner. The con
 
 | ID | Task | Lane | Model | Deliverable |
 | --- | --- | --- | --- | --- |
-| P2-20 | 2a assembly | `packages/cli` (`up*`, `worker*`, `replica*`, `coordinator*`, `team*`, `login*`), `packages/model-proxy` | Opus 5.5 | `factory up --serve-workers`, `factory worker` and `factory replica [--standby]` with candidate lists, `factory coordinator promote [--recover --confirm … --allow-missing-blobs]`, `resume` and `orphans`, `factory team init/add/role/bind/group`, `factory login`; model-proxy tokens per lease, capped; the ADR-0014 and ADR-0018 cross-process tests on recorded data |
-| P2-21 | Server: identity, roles, replica mode | `packages/server` | GPT-6.2 Astra | The owner socket and `factory login` sessions; the tailnet listener as a Unix socket behind `expose`, and `Factory-Net-Remote-Addr` ignored on loopback; WhoIs → directory user; a Host allowlist for tailnet names; every route checked against the permission table (`AccessError`); `me` with roles; `users` (`full` and `public`) and `nodes`; replica mode on loopback only (read-only, `ReplicaBlobs`, `HealthResponse.node`) |
-| P2-22 | Web app: team, nodes, replica | `apps/web` | Sonnet 5.5 | The Team screen (users, roles, identities for those who may see them, groups), the node list, the replica and recovery banners, buttons by role (`MeResponse.can`), solo mode unchanged |
+| P2-20 | 2a assembly | `packages/cli` (`up*`, `worker*`, `replica*`, `coordinator*`, `team*`, `login*`), `packages/model-proxy` | Opus 5.5 | `factory up --serve-workers` with ADR-0018's startup order, `factory worker --coordinator <addr>`, `factory replica --coordinator <addr> [--rebuild]`, `factory team init/add/role/bind/group`, `factory login`; model-proxy tokens per lease, checked against the live lease table on every request; the ADR-0014 and ADR-0018 cross-process tests on recorded data, a coordinator restart with an effect in flight among them |
+| P2-21 | Server: identity, roles, replica mode | `packages/server` | GPT-6.2 Astra | The owner socket and `factory login` sessions; the tailnet listener as a Unix socket behind `expose`, and `Factory-Net-Remote-Addr` ignored on loopback; WhoIs → directory user, with the tailnet user id; `authenticatedBy` on every action and decision; a Host allowlist for tailnet names; every route checked against the permission table (`AccessError`); the event disclosure table on every event route and SSE, per event as sent; `me` with roles; `users` (`full` and `public`) and `nodes`; replica mode for its owner only, on the owner socket and `factory login` sessions (read-only, `ReplicaBlobs`, `HealthResponse.node`, 503 `replica_syncing` until the baseline) |
+| P2-22 | Web app: team, nodes, replica | `apps/web` | Sonnet 5.5 | The Team screen (users, roles, identities for those who may see them, groups), the node list, the replica banner (stale, and "still copying history" while `baseline` is `copying`), the `outcome_unknown` Inbox item and its retry, buttons by role (`MeResponse.can`), solo mode unchanged |
 | P2-23 | HTTPS transport with device keys; joining a node | `packages/sync/src/https*`, `packages/cli/src/node*` | GPT-6.2 Astra | §5.9's baseline without a tailnet: Ed25519 device keys, signed requests with a replay window, join tokens, `factory node join`, `forget` and `retire` |
-| P2-24 | Preflight, `needs_connection`, the decider's directory checks (engine lane 2) | `packages/workflow` (not `contract.ts`) | Fable 5.2 | A preflight at attempt start over `ConnectionPreflight`; `blocked: needs_connection` with the connection named; resume when connected; the Inbox item. The decider's `isSteerer`, `requireOverride` and escalation through `DirectoryView`, read in the command's transaction |
+| P2-24 | Preflight, `needs_connection`, the decider's directory checks (engine lane 2) | `packages/workflow` (not `contract.ts`) | Fable 5.2 | A preflight at attempt start over `ConnectionPreflight`; `blocked: needs_connection` with the connection named; resume when connected; the Inbox item. The decider's `isSteerer`, `requireOverride` and escalation through `DirectoryView`, read in the command's transaction, and `canActAs` on every action's `via.authenticatedBy` |
 | P2-25 | Notifications and outbound webhooks | `packages/notify` (new) | GPT-6.2 Sol | Who to notify for each Inbox item; web push (VAPID, RFC 8291 encryption); outbound webhooks for every state change, signed, retried, with an idempotency key, declared `at_least_once` |
 | P2-26 | Slack app | `packages/slack` (new) | Sonnet 5.5 (Astra reviews) | A Socket Mode client (ack within 3 s, after intake records; reconnects) that builds `VerifiedDelivery` with `auth: "connection"`; Block Kit approval cards for low tier (high tier links to the web); interactions resolved through `DirectoryView` and sent to `Coordinator.act(…, via: slack)`; slash commands as observations; `/factory link` |
 | P2-27 | Linear app (`actor=app`) | `packages/linear` (new), its effector | GPT-6.2 Sol | Agent-session handling, comments and activity back, an effector that finds earlier comments (`lookup`), a polling fallback |
 | P2-28 | Team context service v1 | `packages/context` (new) | Fable 5.2 | Records (Decision, Spec, Convention, Runbook, Note, RunSummary), relations, scopes, revision digests, point-in-time reads, bounded search, the pack assembler, path reservations as leases with heartbeats |
 | P2-29 | Connections: CIMD and PKCE onboarding | `packages/broker/src/oauth*`, `packages/cli/src/connect*` | GPT-6.2 Astra | The client-metadata document, loopback redirects, device flow, a DCR fallback, `factory connect <server>`; tested against a fake authorization server |
 
-**2a checkpoint (lead, needs the owner):** the seven checks in the milestones table, over the owner's tailnet.
+**2a checkpoint (lead, needs the owner):** the five checks in the milestones table, over the owner's tailnet.
 
 ### Wave 3: 2b and 2c assembled; `fanout`
 
 | ID | Task | Lane | Model | Deliverable |
 | --- | --- | --- | --- | --- |
-| P2-30 | MCP in `factory up` | `packages/cli/src/up-mcp*`, `packages/agent-stage/src/{harnesses,sandbox-spec,secrets}.ts` | GPT-6.2 Sol | The broker, the supervised gateway, egress allowlists and preflight wired; run JWTs per lease; the harness's MCP config pointing at the gateway |
+| P2-30 | MCP in `factory up` | `packages/cli/src/up-mcp*`, `packages/agent-stage/src/{harnesses,sandbox-spec,secrets}.ts` | GPT-6.2 Sol | The broker, the supervised gateway, egress allowlists and preflight wired; run JWTs per lease, with the broker lease renewed with the lease; the gateway caching no exchanged credential past the broker's lease deadline (ADR-0018, not verified); the harness's MCP config pointing at the gateway |
 | P2-31 | People across channels | `packages/cli/src/up-people*`, `packages/approvals/src/github-review.ts` | GPT-6.2 Astra | Slack cards and the link flow in `factory up`; the review bridge through the directory; notifications wired; a separation-of-duties test across web, GitHub review and Slack, with a rebound identity |
 | P2-32 | Factory MCP | `packages/factory-mcp` (new) | GPT-6.2 Astra | About nine tools (§5.8), session tokens hashed and expiring, a child never wider than its parent, leased claims, `submit` into the gates |
 | P2-33 | Web app: connections, notifications, context | `apps/web` | Sonnet 5.5 | The Connect flow, the `needs_connection` Inbox item, notification settings with web push (a service worker), context records |
 | P2-34 | Push intake wired | `packages/cli/src/up-intake*`, `packages/server/src/hooks*` | GPT-6.2 Sol | The webhook listener (`/hooks/v1/:source`), the relay client (acks after intake commits), Socket Mode, source secrets; every source end to end on recorded deliveries |
-| P2-35 | Red team, Phase 2 | `packages/redteam` | Fable 5.2 | Injection tests for credentials in the sandbox and on the worker host, through MCP too; a Slack self-approval attempt; a forged `Factory-Net-Remote-Addr` on loopback; relay replay of a delivery, a pull and an ack; a delivery replayed to another source; a stale worker pushing after reclaim |
+| P2-35 | Red team, Phase 2 | `packages/redteam` | Fable 5.2 | Injection tests for credentials in the sandbox and on the worker host, through MCP too; a Slack self-approval attempt; a forged `Factory-Net-Remote-Addr` on loopback; relay replay of a delivery, a pull and an ack; a delivery replayed to another source; a stale worker pushing after reclaim and after the freeze; a claim retried by another worker; a local process reading a replica over loopback without the owner socket; a viewer's open SSE stream receiving `user.identity_bound`; a moved Slack identity acting on its old owner's run |
 | P2-36 | ARR per task | `packages/resources` (new), `packages/agent-stage/src/skills.ts` | Sonnet 5.5 | `ResourceResolver` over the git catalog, the mirror and an optional ARR; the profile catalog and a classifier (a CEL `match`); fail-closed lock checks; text-skill search within policy |
 | P2-37 | `fanout`, `integrate`, selection (engine lane 3) | `packages/workflow` (not `contract.ts`), `packages/ledger` (per-branch entries) | Opus 5.5 | Independent, blackboard and partitioned fanout; a sandbox and branch per branch; `integrate` with the gates re-run on the merge; `best_by`, judge and person selection; the `fanout.*` events |
 
@@ -538,7 +609,7 @@ The files more than one task touches, or once did, with their one owner. The con
 ### Wave 5: exit
 
 - **Fixes** from the reviews and the red team.
-- **The team quickstart:** a Mac mini coordinator, laptops as workers and replicas, a tailnet, Slack. It includes the handoff and recovery runbooks.
+- **The team quickstart:** a Mac mini coordinator, laptops as workers and replicas, a tailnet, Slack. It includes the restart runbook, and says plainly that a lost coordinator machine stops the team until it is back (Phase 3 adds promotion).
 - **Design partners on peers for four weeks** (the owner).
 
 ## Needs the owner
@@ -547,8 +618,8 @@ The files more than one task touches, or once did, with their one owner. The con
 | --- | --- | --- |
 | Phase 1's first live agent run (still open) | Phase 2 assumes 1b works live | Every Phase 2 live check |
 | A tailnet: Tailscale with an OAuth client allowed to tag `tag:factory-worker` and `tag:factory-coordinator`, or a Headscale server with TLS. A grants policy with `agentrail.dev/cap/factory` | Multi-machine 2a; hosted enrollment is untested (ADR-0005) | P2-06's live check; the 2a checkpoint |
-| Two or three machines: an always-on coordinator (Mac mini or small VM) and a laptop, with Docker; a third for the standby | 2a | The 2a checkpoint |
-| Accepting the recovery semantics: a recovery promotion may lose the unreplicated tail and holds effects until resumed; no automatic failover in Phase 2 | ADR-0018 | The 2a checkpoint (7); the quickstart |
+| Two machines: an always-on coordinator (Mac mini or small VM) and a laptop, with Docker. A second laptop helps if the worker and the replica should be apart | 2a | The 2a checkpoint |
+| Accepting the scope: one coordinator per team, no promotion, handoff or recovery in Phase 2; a lost coordinator machine stops the team until it is back; restoring from a backup isn't supported | ADR-0018, P2-00c | The quickstart; the design partners' expectations |
 | A decision: Tailscale's HTTPS certificates for the coordinator's UI (the names land in public Certificate Transparency logs) | Web push needs a secure context; iOS push needs the app installed from an HTTPS page | Mobile push live (P2-33) |
 | A Slack workspace and app: Socket Mode on, an app-level token, a bot token, the signing secret | Cards, commands, the link flow | P2-26 and P2-31 live |
 | A Linear workspace and an OAuth app with `actor=app` | Assignment intake and agent sessions | P2-27 live |

@@ -1,7 +1,7 @@
 /**
  * Intake from push sources (ADR-0016): webhooks, Slack Socket Mode and the webhook relay. Owned by
- * the lead (docs/phase-2/plan.md, P2-00, revised in P2-00b). Don't change it in a task branch; ask
- * in your report.
+ * the lead (docs/phase-2/plan.md, P2-00, revised in P2-00b and P2-00c). Don't change it in a task
+ * branch; ask in your report.
  *
  * Every push delivery takes one path, whatever carried it:
  *
@@ -12,10 +12,26 @@
  *     → `IntakeAdapter.parse` → `IntakeObservation`s, each carrying the verified source
  *     → the shared matcher: only the source the delivery was verified for, then its `filter`,
  *       `when`, admission and dedupe key; the requester resolved through `DirectoryView`
- *     → `Coordinator.recordIntake` for every observation, and `Coordinator.submitWorkItem` for
- *       each one that matches. Both are idempotent by key and run again on a redelivery.
+ *     → the durable admission (P2-04): the matcher's decision for each observation, the record
+ *       and, for a match, the exact `WorkItemRequest`, is persisted under its delivery id before
+ *       anything is published. Then `Coordinator.recordIntake` and `Coordinator.submitWorkItem`
+ *       run, both idempotent by key, and the admission is marked complete. At startup every
+ *       admission not yet complete is finished, with no provider retry, directory lookup or
+ *       clock check, so a crash after the record never loses the work.
  *     → only then does the transport acknowledge (the HTTP answer, the relay ack, the Socket Mode
  *       ack), so a crash before it is recovered by the provider's or the relay's retry.
+ *
+ * Freshness (the provider's signed time, the event's maximum age) applies only to new decisions.
+ * A signed redelivery of an event whose admission is already persisted finishes that admission,
+ * however late it arrives; one that would make a new decision outside the window is `stale`.
+ *
+ * Every push source has verification credentials of its own. Two sources of one provider whose
+ * secrets match are a configuration error, and intake refuses to start: one delivery would verify
+ * for both, and the route alone would pick the source (ADR-0016).
+ *
+ * A relay loss (ADR-0017: a range of relay sequence numbers evicted before the coordinator pulled
+ * it) is recorded through `recordIntake` too: `outcome: "rejected"`, `reason: "relay_lost"`,
+ * `deliveryId: "<source id>:relay-lost:<from>-<through>"`, before the relay client moves past it.
  *
  * Adapters are pure: no I/O, no clock (the caller passes `now`), no secrets kept. Polling sources
  * (GitHub issues, cron, Linear's poller) produce the same observations without the delivery step.
@@ -78,7 +94,11 @@ export type VerifyResult =
       code:
         | "missing_signature"
         | "bad_signature"
-        /** A signed time outside the provider's window, or an event older than its maximum age. */
+        /**
+         * A signed time outside the provider's window, or an event older than its maximum age,
+         * for a delivery that would make a new decision. A redelivery of an admission already
+         * persisted is never stale.
+         */
         | "stale"
         /** An unsigned header that contradicts the signed body (Sentry's resource header). */
         | "inconsistent"
