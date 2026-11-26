@@ -1,0 +1,72 @@
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { get } from "node:http";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { DATA_PLANE } from "../../sync/src/contract.ts";
+import { listenPrivateUnix, relayGitRemote } from "../src/index.ts";
+
+const pathTable = new URL(
+  "../../../go/factory-net/internal/relay/testdata/paths.json",
+  import.meta.url,
+);
+
+describe("worker data plane", () => {
+  it("shares the Go golden route table with the sync contract", async () => {
+    const fixture = JSON.parse(await readFile(pathTable, "utf8")) as {
+      cases: { method: string; path: string; target: string | null }[];
+    };
+    const providers = new Set<string>();
+    const services = new Set<string>();
+    for (const row of fixture.cases) {
+      if (row.target === null) continue;
+      if (row.path.startsWith(DATA_PLANE.model)) {
+        providers.add(row.path.slice(DATA_PLANE.model.length).split("/")[0] ?? "");
+        expect(row.target).toBe(row.path.slice(DATA_PLANE.model.length - 1));
+      } else {
+        expect(row.path.startsWith(DATA_PLANE.git)).toBe(true);
+        const service = row.path.split("?")[0]?.split("/").slice(4).join("/") ?? "";
+        services.add(service);
+        expect(row.target).toBe(row.path.slice(DATA_PLANE.git.length - 1));
+      }
+    }
+    expect(providers).toEqual(new Set(DATA_PLANE.modelProviders));
+    expect(services).toEqual(new Set(DATA_PLANE.gitServices));
+    expect(fixture.cases).toContainEqual({ method: "GET", path: "/git/sessions", target: null });
+  });
+
+  it("rewrites the Git origin and adds the relay's git prefix", () => {
+    expect(relayGitRemote("http://127.0.0.1:1234/s_1/test-secret", "http://127.0.0.1:4567")).toBe(
+      "http://127.0.0.1:4567/git/s_1/test-secret",
+    );
+    expect(() => relayGitRemote("http://127.0.0.1/sessions", "http://127.0.0.1")).toThrow();
+  });
+
+  it("serves HTTP on an owner-only Unix socket and cleans it up", async () => {
+    const dir = await mkdtemp("/tmp/fn-");
+    try {
+      const listener = await listenPrivateUnix((_req, res) => res.end("test"), dir);
+      const socketPath = listener.target.slice("unix:".length);
+      try {
+        expect((await stat(join(socketPath, ".."))).mode & 0o777).toBe(0o700);
+        expect((await stat(socketPath)).mode & 0o777).toBe(0o600);
+        const response = await new Promise<string>((resolve, reject) => {
+          get({ socketPath, path: "/" }, (res) => {
+            let body = "";
+            res.setEncoding("utf8");
+            res.on("data", (chunk: string) => {
+              body += chunk;
+            });
+            res.on("error", reject);
+            res.on("end", () => resolve(body));
+          }).on("error", reject);
+        });
+        expect(response).toBe("test");
+      } finally {
+        await listener.close();
+      }
+      await expect(stat(socketPath)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
