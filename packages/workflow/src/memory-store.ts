@@ -69,9 +69,11 @@ export function memoryStore(): EventStore {
         throw new Error(`UNIQUE constraint failed: sf_queue.kind, sf_queue.key (${row.key})`);
       queue.set(k, { ...row, done: 0, ordinal: nextOrdinal() });
     },
-    async next(kind, through) {
+    async next(kind, through, except = []) {
+      // `except`: rows core holds in memory (an ambiguity hold, P2-F16), passed over, not moved.
+      const skip = new Set(except);
       const rows = [...queue.values()].filter(
-        (r) => r.kind === kind && r.done === 0 && r.due <= through,
+        (r) => r.kind === kind && r.done === 0 && r.due <= through && !skip.has(r.key),
       );
       rows.sort(
         (a, b) =>

@@ -123,6 +123,8 @@ export async function simulate(
     identity: { owner: SIMULATED.owner, agent: SIMULATED.agent, overrideActors: [SIMULATED.owner] },
     describeChange: async () => scenario.change ?? NO_CHANGE,
     clock,
+    // Core's holds and lease deadlines run on the monotonic clock: the simulated one here.
+    core: { monotonic: clock },
   });
   const scheduler = createScheduler({
     engine,

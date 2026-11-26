@@ -750,7 +750,9 @@ export type EffectGuarantee = "idempotent" | "lookup" | "at_least_once";
  * process's monotonic clock, never against a time another process or machine wrote (peers may
  * differ by up to five minutes): from this process's start, when the previous attempt was an
  * earlier process's, or from the previous attempt's start, when it was this process's own. Longer
- * than any effector's request timeout, so the first call has ended on the factory's side.
+ * than any effector's request timeout, so the first call has ended on the factory's side. "The
+ * previous attempt" is any attempt of the same effect (its idempotency key, the outbox intent's
+ * `effectKey`), including one on an earlier queue row and a Phase 1 row carried over (P2-F16).
  */
 export type EffectAmbiguityMs = 120_000;
 

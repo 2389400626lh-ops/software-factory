@@ -79,10 +79,11 @@ Not supported in Phase 2. It is a recovery, and recovery is Phase 3. What Phase 
   4. start the outbox, under the ambiguity wait (below).
 - **Leases still within their TTL** renew as soon as the coordinator is back. The default TTL of 60 s covers a process restart, not a reboot.
 - **Timers fire late, never twice:** a timer row is finished in the transaction that appends its event.
+- **A bound store refuses an engine with no identity** (P2-F16, P2-R1a H9). Once a store is bound to a coordinator identity, an engine started without one is refused, like one with a different identity, so a copy of a team store can't be reopened as a solo writer. A store that was never bound keeps solo behaviour. Every engine of `factory up` gets the same identity (P2-20).
 
 ### Upgrading a Phase 1 store (problem 4, M2)
 
-The migration is **one store transaction**. Before it commits, the store is the Phase 1 store, untouched. After it commits, the store is fully migrated. A crash between those leaves the Phase 1 store, and the next start migrates again from the beginning. SQLite and Postgres both hold a transaction of Phase 2's sizes (tens of thousands of events).
+The migration is **one store transaction**, and the schema version moves to 3 inside it (P2-F16, P2-R1a M4): opening a Phase 1 store leaves it at version 2, so there is no separately committed intermediate state. Before it commits, the store is the Phase 1 store, untouched. After it commits, the store is fully migrated. A crash between those leaves the Phase 1 store, and the next start migrates again from the beginning. SQLite and Postgres both hold a transaction of Phase 2's sizes (tens of thousands of events).
 
 In that transaction core writes, in order:
 
@@ -133,6 +134,10 @@ A store that never ran Phase 1 writes only the `start` commit, with a zero basel
    - from the previous attempt's start, when it was this incarnation's own (a visibility timeout).
 
    The domain marks such rows (`redeliverAfterMs` on the outbox intent, P2-02), and core holds them until the wait has passed (P2-01a), so no delivery sleeps holding a row. `idempotent` and `at_least_once` effects are redelivered at once.
+
+   **A redelivery is any later delivery of the same effect** (P2-F16, P2-R1a H3): a new queue row for it after an ambiguous failure (the intent names the effect, `effectKey`), and a Phase 1 row carried over by the migration (whose keys the migration records). The hold is **in memory only**: core passes held rows over (`next(…, except)`) and never moves a replicated row's `due` without a journal entry (P2-R1a M3).
+
+   **Not closed:** a lookup that Phase 1 failed ambiguously, whose retry timer fires after the upgrade, gets a new row with no recorded earlier attempt and isn't held. Closing it would mean holding every lookup's first delivery for two minutes after an upgrade.
 5. **An outcome a lookup can't settle goes to a person, durably.** After three failed lookups, the effect fails with `outcome_unknown`. Phase 1 would fail the run on any non-retryable failure of its current effect; this one doesn't.
    - A current effect blocks the run instead: `blocked`, reason `outcome_unknown`, with `blocked.effect` naming the effect's idempotency key.
    - Any other effect (a revert, an issue comment) raises an Inbox item naming it.
