@@ -15,9 +15,17 @@ import {
   startServer,
 } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
+import {
+  checkoutRoot,
+  type InstallPathOptions,
+  installPrefix,
+  isCompiled,
+} from "./install-paths.ts";
 import { VERSION } from "./main.ts";
 import { type AgentsRuntime, type AgentsStarted, prepareAgents } from "./up-agents.ts";
 import type { UpArgs } from "./up-args.ts";
+import { gatewayBuild } from "./up-docker-gateway.ts";
+import { findFactoryNet } from "./up-git-proxy.ts";
 import { prepareVerify, type VerifyRuntime } from "./up-verify.ts";
 
 export interface UpRuntime {
@@ -59,9 +67,11 @@ export interface UpStarted {
   close(): Promise<void>;
 }
 
-/** The web app of this checkout: <repo>/apps/web/dist, next to packages/cli. */
-export function checkoutWebDir(): string {
-  return resolve(import.meta.dirname, "..", "..", "..", "apps", "web", "dist");
+/** Resolve the web app relative to the executable or the source module. */
+export function checkoutWebDir(options: InstallPathOptions = {}): string {
+  const prefix = installPrefix(options.executablePath);
+  if (prefix) return join(prefix, "share/factory/web");
+  return join(checkoutRoot(options.checkoutRoot), "apps/web/dist");
 }
 
 /** .factory-local/ beside the nearest .factory/ at or above `cwd`, else in `cwd`. */
@@ -116,6 +126,12 @@ export async function startUp(
   const webDir = candidate && existsSync(join(candidate, "index.html")) ? candidate : undefined;
   if (args.webDir && !webDir)
     return { ok: false, message: `--web-dir ${args.webDir}: no index.html there` };
+
+  if (isCompiled && !webDir)
+    return {
+      ok: false,
+      message: `Missing installed web app at ${candidate}. Extract the full release archive or set --web-dir.`,
+    };
 
   // Store.
   let storePath = ":memory:";
@@ -177,6 +193,7 @@ export async function startUp(
         agents = await prepareAgents({
           args,
           root,
+          cwd: rt.cwd,
           stateDir: dirname(storePath),
           store,
           source,
@@ -326,6 +343,16 @@ export function readyLine(s: { url: string; port: number }): string {
 
 /** Runs `factory up` until `rt.stop` resolves (or the `--parent-pid` exits). Returns the exit code. */
 export async function up(args: UpArgs, rt: UpRuntime): Promise<number> {
+  if (args.printPaths) {
+    rt.out(
+      `${JSON.stringify({
+        webDir: args.webDir ? resolve(rt.cwd, args.webDir) : (rt.defaultWebDir ?? checkoutWebDir()),
+        factoryNet: findFactoryNet(process.env),
+        gateway: gatewayBuild(),
+      })}\n`,
+    );
+    return 0;
+  }
   const startedUnder = process.ppid;
   const isAlive = rt.isAlive ?? ((pid: number) => parentAlive(pid, startedUnder));
   if (args.parentPid !== undefined && !isAlive(args.parentPid)) {

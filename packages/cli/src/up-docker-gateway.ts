@@ -14,23 +14,41 @@
  * Without it, an attempt is refused with that command instead of starting a box with open egress.
  */
 import { spawnSync } from "node:child_process";
+import { join } from "node:path";
 import { modelBindingName } from "@agentrail/agent-stage";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import { createDockerProvider } from "@agentrail/sandbox/docker";
+import { checkoutRoot, type InstallPathOptions, installPrefix } from "./install-paths.ts";
 import type { AgentSandboxes } from "./up-sandboxes.ts";
 
 export const GATEWAY_IMAGE = "agentrail-egress-gateway:local";
-export const GATEWAY_BUILD =
-  "docker build -f go/factory-net/Dockerfile.gateway -t agentrail-egress-gateway:local go/factory-net";
+function shellArgument(value: string): string {
+  return /^[\w./:-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+export function gatewayBuild(options: InstallPathOptions = {}, image = GATEWAY_IMAGE) {
+  const prefix = installPrefix(options.executablePath);
+  const context = prefix
+    ? join(prefix, "share/factory/gateway")
+    : join(checkoutRoot(options.checkoutRoot), "go/factory-net");
+  const file = prefix ? "" : ` -f ${shellArgument(join(context, "Dockerfile.gateway"))}`;
+  return {
+    context,
+    command: `docker build${file} -t ${shellArgument(image)} ${shellArgument(context)}`,
+  };
+}
+
 /** Used only when a runner names no image: a runner for agents should always name one. */
 export const DEFAULT_AGENT_IMAGE = "agentrail-agent-runner:local";
 
 type Resolve = NonNullable<Parameters<typeof createDockerProvider>[0]["resolveSecret"]>;
 
-export type DockerGatewayOptions = {
+export type DockerGatewayOptions = InstallPathOptions & {
   gatewayImage?: string;
   /** Whether a local image exists (tests inject). */
   hasImage?: (image: string) => boolean;
+  /** Whether the Docker daemon answers (tests inject). */
+  dockerUp?: () => boolean;
   /** Builds the provider with the resolver (tests inject). */
   provider?: (resolveSecret: Resolve) => SandboxProvider;
 };
@@ -49,6 +67,19 @@ function dockerImageExists(image: string): boolean {
   return result.status === 0;
 }
 
+/** Whether the Docker daemon answers, bounded the same way. */
+function dockerRunning(): boolean {
+  const result = spawnSync("docker", ["info", "--format", "{{.ServerVersion}}"], {
+    stdio: "ignore",
+    timeout: 15_000,
+    killSignal: "SIGKILL",
+  });
+  return result.status === 0;
+}
+
+export const DOCKER_NOT_RUNNING =
+  "Docker isn't running, or this user can't reach it (`docker info` failed). Start Docker; agent stages in Docker pools fail until it answers";
+
 const SANDBOX_ENV = {
   PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
   LANG: "C.UTF-8",
@@ -63,16 +94,23 @@ export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): Agen
     return binding && binding.authority === host ? binding.token : undefined;
   };
   let provider: SandboxProvider | undefined;
+  const hasImage = options.hasImage ?? dockerImageExists;
+  const dockerUp = options.dockerUp ?? dockerRunning;
+  const missingImage = () =>
+    `the Docker egress gateway image ${gatewayImage} isn't built on this machine. Run: ${gatewayBuild(options, gatewayImage).command}`;
   return {
     types: ["docker"],
+    preflight() {
+      if (!dockerUp()) return [DOCKER_NOT_RUNNING];
+      return hasImage(gatewayImage) ? [] : [missingImage()];
+    },
     async open(context) {
-      if (!(options.hasImage ?? dockerImageExists)(gatewayImage))
+      if (!hasImage(gatewayImage))
         return {
           ok: false,
-          error: {
-            code: "gateway_missing",
-            message: `the Docker egress gateway image ${gatewayImage} isn't built on this machine. From the repository's root, run: ${GATEWAY_BUILD}`,
-          },
+          error: dockerUp()
+            ? { code: "gateway_missing", message: missingImage() }
+            : { code: "docker_unavailable", message: DOCKER_NOT_RUNNING },
         };
       provider ??= (
         options.provider ??

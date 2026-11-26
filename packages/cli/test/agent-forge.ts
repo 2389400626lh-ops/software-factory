@@ -49,6 +49,7 @@ export type ForgePull = {
   author: string;
   merged: boolean;
   mergeSha?: string;
+  autoMerge?: { mergeMethod: string };
 };
 export type ForgeReview = {
   id: number;
@@ -105,6 +106,9 @@ export async function agentForge(options: {
   let clock = Date.UTC(2026, 10, 25, 12);
   let ids = 100;
   let rejectEdit = false;
+  let requiredCheck: { name: string; passedHeads: Set<string> } | undefined;
+  const pendingCheck = (head: string) =>
+    requiredCheck && !requiredCheck.passedHeads.has(head) ? requiredCheck.name : undefined;
 
   const refSha = (ref: string): string | undefined => {
     try {
@@ -116,12 +120,20 @@ export async function agentForge(options: {
   const headOf = (pr: ForgePull) => refSha(`refs/heads/${pr.head}`) ?? "";
   const pullUrl = (n: number) => `${web}/${options.slug}/pull/${n}`;
 
+  function mergePull(pr: ForgePull, head: string) {
+    git(bare, ["update-ref", `refs/heads/${pr.base}`, head]);
+    pr.merged = true;
+    pr.mergeSha = head;
+    delete pr.autoMerge;
+  }
+
   function restPull(pr: ForgePull) {
     return {
       number: pr.number,
       html_url: pullUrl(pr.number),
       state: pr.merged ? "closed" : "open",
       merged: pr.merged,
+      merge_commit_sha: pr.mergeSha ?? null,
       title: pr.title,
       body: pr.body,
       draft: pr.draft,
@@ -181,29 +193,57 @@ export async function agentForge(options: {
       };
       return json({ data: { markPullRequestReadyForReview: { pullRequest } } });
     }
+    if (/mutation EffectEnableAutoMerge/.test(body.query)) {
+      const input = body.variables.input as {
+        pullRequestId: string;
+        expectedHeadOid: string;
+        mergeMethod: string;
+      };
+      const pr = pulls.find((p) => `PR_${p.number}` === input.pullRequestId);
+      if (!pr) return json({ errors: [{ message: "Could not resolve to a PullRequest" }] });
+      const head = headOf(pr);
+      if (head !== input.expectedHeadOid)
+        return json({ errors: [{ message: "Head SHA did not match" }] });
+      pr.autoMerge = { mergeMethod: input.mergeMethod };
+      return json({ data: { enablePullRequestAutoMerge: { pullRequest: graphPull(pr) } } });
+    }
+    if (/mutation EffectDisableAutoMerge/.test(body.query)) {
+      const input = body.variables.input as { pullRequestId: string };
+      const pr = pulls.find((p) => `PR_${p.number}` === input.pullRequestId);
+      if (!pr) return json({ errors: [{ message: "Could not resolve to a PullRequest" }] });
+      delete pr.autoMerge;
+      return json({ data: { disablePullRequestAutoMerge: { pullRequest: graphPull(pr) } } });
+    }
     if (!/query EffectPullRequest/.test(body.query))
       return json({ errors: [{ message: "unsupported GraphQL operation" }] });
     const pr = pulls.find((p) => p.number === body.variables.number);
     if (!pr) return json({ data: { repository: { pullRequest: null } } });
     return json({
-      data: {
-        repository: {
-          pullRequest: {
-            id: `PR_${pr.number}`,
-            number: pr.number,
-            url: pullUrl(pr.number),
-            headRefOid: headOf(pr),
-            isDraft: pr.draft,
-            baseRefName: pr.base,
-            baseRefOid: refSha(`refs/heads/${pr.base}`),
-            merged: pr.merged,
-            mergeCommit: pr.mergeSha ? { oid: pr.mergeSha } : null,
-            mergeQueue: null,
-            mergeQueueEntry: null,
-          },
-        },
-      },
+      data: { repository: { pullRequest: graphPull(pr) } },
     });
+  }
+
+  function graphPull(pr: ForgePull) {
+    return {
+      id: `PR_${pr.number}`,
+      number: pr.number,
+      url: pullUrl(pr.number),
+      headRefOid: headOf(pr),
+      isDraft: pr.draft,
+      baseRefName: pr.base,
+      baseRefOid: refSha(`refs/heads/${pr.base}`),
+      merged: pr.merged,
+      mergeCommit: pr.mergeSha ? { oid: pr.mergeSha } : null,
+      mergeQueue: null,
+      mergeQueueEntry: null,
+      state: pr.merged ? "MERGED" : "OPEN",
+      mergeStateStatus: pendingCheck(headOf(pr)) ? "BLOCKED" : "CLEAN",
+      reviewDecision: null,
+      // An expected check has not posted a status yet.
+      statusCheckRollup: null,
+      potentialMergeCommit: null,
+      autoMergeRequest: pr.autoMerge ? { mergeMethod: pr.autoMerge.mergeMethod } : null,
+    };
   }
 
   async function handle(url: URL, init: RequestInit): Promise<Response> {
@@ -251,7 +291,9 @@ export async function agentForge(options: {
               created_at: "2026-11-25T12:00:00Z",
             })),
           )
-        : missing();
+        : pulls.some((p) => p.number === Number(events[1]))
+          ? json([])
+          : missing();
     }
     const permission = /^\/collaborators\/([^/]+)\/permission$/.exec(rest);
     if (permission) {
@@ -320,9 +362,10 @@ export async function agentForge(options: {
         if (pr.draft) return json({ message: "Pull Request is still a draft" }, 405);
         const head = headOf(pr);
         if (body?.sha !== head) return json({ message: "Head branch was modified" }, 409);
-        git(bare, ["update-ref", `refs/heads/${pr.base}`, head]);
-        pr.merged = true;
-        pr.mergeSha = head;
+        const pending = pendingCheck(head);
+        if (pending)
+          return json({ message: `Required status check "${pending}" is expected` }, 405);
+        mergePull(pr, head);
         return json({ merged: true, sha: head, message: "Pull Request successfully merged" });
       }
       if (!pull[2] && method === "GET") return json(restPull(pr));
@@ -382,6 +425,16 @@ export async function agentForge(options: {
     requests,
     refSha,
     headOf,
+    requireCheck(name: string) {
+      requiredCheck = { name, passedHeads: new Set() };
+    },
+    passRequiredCheck(head: string) {
+      if (!requiredCheck) throw new Error("No required check");
+      requiredCheck.passedHeads.add(head);
+      // A writer can move the head after enabling auto-merge. When CI passes,
+      // GitHub auto-merges the current head.
+      for (const pr of pulls) if (pr.autoMerge && headOf(pr) === head) mergePull(pr, head);
+    },
     rejectNextCommentEdit() {
       rejectEdit = true;
     },

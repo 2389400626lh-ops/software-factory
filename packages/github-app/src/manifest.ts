@@ -26,7 +26,8 @@ export const PRESET_PERMISSIONS: Readonly<Record<Preset, PermissionSet>> = {
     pull_requests: "write",
     contents: "write",
     metadata: "read",
-    issues: "read",
+    // The run's status comment and intake's "not admitted" reply are comments on the issue.
+    issues: "write",
     statuses: "read",
   },
 };

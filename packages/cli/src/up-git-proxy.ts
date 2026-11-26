@@ -16,9 +16,16 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { accessSync, constants, existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, join } from "node:path";
 import { createGitProxyClient } from "@agentrail/net";
 import type { GitProxy, Result } from "@agentrail/workflow";
+
+import {
+  checkoutRoot,
+  type InstallPathOptions,
+  installPrefix,
+  isCompiled,
+} from "./install-paths.ts";
 
 export type GitProxySupervisorOptions = {
   /** The factory-net executable. */
@@ -51,22 +58,16 @@ const executable = (path: string) => {
   }
 };
 
-/**
- * The factory-net binary: `FACTORY_NET_BIN`, else this checkout's `go/factory-net/bin/factory-net`,
- * else `factory-net` on PATH.
- */
-export function findFactoryNet(env: Record<string, string | undefined>): string | undefined {
+/** The factory-net binary from the override, install, checkout or PATH. */
+export function findFactoryNet(
+  env: Record<string, string | undefined>,
+  options: InstallPathOptions = {},
+): string | undefined {
   if (env.FACTORY_NET_BIN) return executable(env.FACTORY_NET_BIN) ? env.FACTORY_NET_BIN : undefined;
-  const checkout = resolve(
-    import.meta.dirname,
-    "..",
-    "..",
-    "..",
-    "go",
-    "factory-net",
-    "bin",
-    "factory-net",
-  );
+  const prefix = installPrefix(options.executablePath);
+  const installed = prefix && join(prefix, "bin/factory-net");
+  if (installed) return executable(installed) ? installed : undefined;
+  const checkout = join(checkoutRoot(options.checkoutRoot), "go/factory-net/bin/factory-net");
   if (executable(checkout)) return checkout;
   for (const dir of (env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
@@ -76,8 +77,9 @@ export function findFactoryNet(env: Record<string, string | undefined>): string 
   return undefined;
 }
 
-export const FACTORY_NET_MISSING =
-  "factory-net was not found. Build it (cd go/factory-net && go build -o bin/factory-net ./cmd/factory-net), put it on PATH, or set FACTORY_NET_BIN.";
+export const FACTORY_NET_MISSING = isCompiled
+  ? "factory-net was not found. Extract the release archive with bin/factory-net next to factory, or set FACTORY_NET_BIN."
+  : "factory-net was not found. Build it (cd go/factory-net && go build -o bin/factory-net ./cmd/factory-net), put it on PATH, or set FACTORY_NET_BIN.";
 
 const redactLine = (line: string) => line.replace(/\/[A-Za-z0-9_-]{24,}/g, "/[redacted]");
 

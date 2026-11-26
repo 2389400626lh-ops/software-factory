@@ -46,11 +46,13 @@ describe("buildManifest", () => {
     expect(build({ name: "my-factory" }).name).toBe("my-factory");
   });
 
-  it("widens pull requests and contents to write in the 1b preset", () => {
+  it("widens pull requests, contents and issues to write in the 1b preset", () => {
     const manifest = build({ preset: "1b" });
     expect(manifest.default_permissions).toEqual(PRESET_PERMISSIONS["1b"]);
     expect(manifest.default_permissions.pull_requests).toBe("write");
     expect(manifest.default_permissions.contents).toBe("write");
+    // The run status comment and intake's rejection reply are issue comments.
+    expect(manifest.default_permissions.issues).toBe("write");
   });
 
   it("subscribes to events only when a webhook URL is given", () => {

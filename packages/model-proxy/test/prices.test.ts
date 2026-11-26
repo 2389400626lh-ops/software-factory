@@ -12,6 +12,7 @@ import {
   type UsageRecord,
   usageCostUsd,
 } from "../src/index.ts";
+import { jsonSyntaxError } from "../src/prices.ts";
 
 const UPSTREAM = { baseUrl: "https://provider.test", apiKey: "test-key-provider-prices-0001" };
 
@@ -95,6 +96,54 @@ describe("price table parsing and file loading", () => {
       expect(badJson.error.code).toBe("invalid_json");
       expect(badJson.error.message).toContain("not valid JSON");
     }
+  });
+
+  it("reports a malformed file by its line, column and reason, never its text", () => {
+    const secret = "test-token-0123456789abcdef";
+    const cases: Array<[string, number, number, string]> = [
+      [`{\n  "anthropic/x": { "inputPerMTok": ${secret} }\n}`, 2, 36, "unexpected character"],
+      [`{ "${secret}": 1, }`, 1, 37, "expected a string key"],
+      [`{ "a": "${secret}`, 1, 8, "unterminated string"],
+      [`{ "a": 1 } ${secret}`, 1, 12, "unexpected text after the JSON value"],
+      [`{ "a": [1, 2 "${secret}"] }`, 1, 14, "expected ',' or ']'"],
+      [`{ "a": -${secret} }`, 1, 8, "invalid number"],
+      [`{ "a": "\\q${secret}" }`, 1, 9, "invalid escape in a string"],
+      ["{", 1, 2, "unexpected end of input"],
+    ];
+    for (const [text, line, column, reason] of cases) {
+      const file = join(dir, "malformed.json");
+      writeFileSync(file, text);
+      const res = loadPriceTableFile(file);
+      expect(res.ok).toBe(false);
+      if (res.ok) continue;
+      expect(res.error.code).toBe("invalid_json");
+      expect(res.error.message).toBe(
+        `price file ${file} is not valid JSON: line ${line}, column ${column}: ${reason}`,
+      );
+      expect(JSON.stringify(res.error)).not.toContain("test-token");
+    }
+    // Valid JSON has no syntax error.
+    expect(jsonSyntaxError(' { "a": [1, -2.5e3, true, null, "\\u00e9\\n"] } ')).toBeUndefined();
+  });
+
+  it("doesn't echo a key or a field name that fails validation", () => {
+    const secret = "test-token-0123456789abcdef";
+    const res = parsePriceTable(
+      {
+        "anthropic/claude-*": { inputPerMTok: 1, outputPerMTok: 2, [`x ${secret}`]: 1 },
+        [`Bearer ${secret}`]: { inputPerMTok: 1, outputPerMTok: 2 },
+        [`${secret}/a/b`]: { inputPerMTok: 1, outputPerMTok: 2 },
+      },
+      "bad.json",
+    );
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.error.problems).toEqual([
+      'model "anthropic/claude-*": unknown field (a name that isn\'t shown) (allowed: inputPerMTok, outputPerMTok, cacheReadPerMTok, cacheWritePerMTok)',
+      "entry #2: invalid model pattern: must not contain whitespace",
+      'entry #3: invalid model pattern: expected at most one "/" (vendor/model)',
+    ]);
+    expect(res.error.message).not.toContain("test-token");
   });
 
   it("rejects non-object top levels, bad patterns, unknown fields, and bad numbers", () => {

@@ -37,6 +37,7 @@ import {
   git,
 } from "../../agent-stage/test/support.ts";
 import { startUp, type UpRuntime, type UpStarted } from "../src/up.ts";
+import { DEFAULT_RUN_MAX_TOKENS, spendOf } from "../src/up-model-proxy.ts";
 import { type AgentForge, agentForge } from "./agent-forge.ts";
 import { sshFakeHarness, sshFixtureConfig, useSshFixture } from "./up-ssh-fixture.ts";
 
@@ -143,6 +144,11 @@ async function setup(
     proxy?: FakeGitProxy;
     harness?: "claude-code" | "codex";
     ssh?: boolean;
+    now?: () => number;
+    /** Sets `defaults.limits.max_cost_usd` in factory.yaml. */
+    maxCostUsd?: number;
+    /** Written to `prices.json` in the checkout and passed as `--prices prices.json`. */
+    prices?: string;
   } = {},
 ): Promise<Setup> {
   const forge =
@@ -210,16 +216,19 @@ async function setup(
     : "{ type: local, isolation: direct }";
   if (!options.forge)
     for (const [path, text] of Object.entries({
-      "factory.yaml": FACTORY_YAML.replace("harness: claude-code", `harness: ${kind}`).replace(
-        "{ type: local, isolation: direct }",
-        () => pool,
-      ),
+      "factory.yaml": FACTORY_YAML.replace(
+        "harness: claude-code",
+        options.maxCostUsd === undefined
+          ? `harness: ${kind}`
+          : `harness: ${kind}, limits: { max_cost_usd: ${options.maxCostUsd} }`,
+      ).replace("{ type: local, isolation: direct }", () => pool),
       "runners/default.yaml": RUNNER_YAML,
       "workflows/acme.yaml": options.workflowYaml ?? WORKFLOW_YAML,
     })) {
       await mkdir(dirname(join(checkout, ".factory", path)), { recursive: true });
       await writeFile(join(checkout, ".factory", path), text);
     }
+  if (options.prices !== undefined) await writeFile(join(checkout, "prices.json"), options.prices);
   const warnings: string[] = [];
   const modelCalls: string[] = [];
   const rt: UpRuntime = {
@@ -270,6 +279,7 @@ async function setup(
       verifier: { provider: verifier, isolation: "local" },
       intervalMs: 3_600_000,
       pollMs: 25,
+      ...(options.now ? { now: options.now } : {}),
       // After the merge: look often, and don't wait for CI this forge doesn't have.
       observeMs: 25,
       liveGraceMs: 0,
@@ -284,6 +294,7 @@ async function setup(
       agents: true,
       devUnsafeLocalSandbox: !options.ssh,
       owner: OWNER,
+      ...(options.prices === undefined ? {} : { prices: "prices.json" }),
     },
     rt,
   );
@@ -474,6 +485,143 @@ describe("factory up --agents: an issue to a merged pull request", () => {
           line.includes("refused_model"),
       ),
     ).toBe(true);
+  }, 120_000);
+
+  for (const movesHead of [false, true]) {
+    it(movesHead
+      ? "refuses a head pushed while approved CI is pending"
+      : "merges the approved head when required CI passes", async () => {
+      let clockOffset = 0;
+      s = await setup(dir, FIX, { now: () => Date.now() + clockOffset });
+      s.forge.requireCheck("CI passed");
+      const runId = await labelAndStart(s);
+      await approvePlan(s, runId);
+      await until(s, runId, (d) => !!openApproval(d, "review"), "the change review");
+      const pull = s.forge.pulls[0];
+      if (!pull) throw new Error("Missing pull request");
+      const headSha = s.forge.headOf(pull);
+      s.forge.review(pull.number, REVIEWER, "APPROVED");
+      await s.started.agents?.pollOnce();
+
+      const waiting = await until(
+        s,
+        runId,
+        (d) =>
+          d.events.some(
+            (e) =>
+              e.type === "effect.failed" &&
+              e.payload.effect === "github.merge_pull_request" &&
+              e.payload.error.code === "checks_pending" &&
+              e.payload.retryable,
+          ),
+        "the required-check wait",
+      );
+      expect(waiting.run.status).toBe("applying");
+      expect(pull.autoMerge).toBeUndefined();
+      expect(s.forge.refSha("refs/heads/main")).toBe(s.forge.baseSha);
+
+      if (movesHead) {
+        const tree = await git(s.forge.bare, ["rev-parse", `${headSha}^{tree}`]);
+        const newHead = await git(s.forge.bare, [
+          "-c",
+          "user.name=Writer",
+          "-c",
+          "user.email=writer@example.test",
+          "commit-tree",
+          tree,
+          "-p",
+          headSha,
+          "-m",
+          "Follow-up push",
+        ]);
+        await git(s.forge.bare, ["update-ref", `refs/heads/${pull.head}`, newHead, headSha]);
+        s.forge.passRequiredCheck(newHead);
+      } else {
+        s.forge.passRequiredCheck(headSha);
+      }
+      clockOffset += 60_000;
+
+      const expected = movesHead ? "failed" : "succeeded";
+      const done = await until(s, runId, (d) => d.run.status === expected, expected);
+      const puts = s.forge.requests.filter((r) => r.method === "PUT" && r.path.endsWith("/merge"));
+      expect(puts.map((r) => r.body)).toEqual(
+        Array(movesHead ? 1 : 2).fill({ sha: headSha, merge_method: "squash" }),
+      );
+      if (movesHead) {
+        expect(pull.merged).toBe(false);
+        expect(s.forge.refSha("refs/heads/main")).toBe(s.forge.baseSha);
+        expect(done.events.findLast((e) => e.type === "effect.failed")?.payload).toMatchObject({
+          effect: "github.merge_pull_request",
+          error: { code: "head_moved" },
+          retryable: false,
+        });
+      } else {
+        expect(s.forge.refSha("refs/heads/main")).toBe(headSha);
+        expect(
+          done.events.find(
+            (e) =>
+              e.type === "effect.succeeded" && e.payload.effect === "github.merge_pull_request",
+          )?.payload,
+        ).toMatchObject({
+          result: { status: "merged", headSha, mergeSha: headSha },
+        });
+      }
+    }, 120_000);
+  }
+
+  it("loads --prices into the model proxy, and warns at startup when a capped model has no price", async () => {
+    s = await setup(dir, FIX, {
+      maxCostUsd: 5,
+      // The built-in template's stages name no model, so a "*" fallback prices them.
+      prices: JSON.stringify({
+        "anthropic/claude-sonnet-*": { inputPerMTok: 3, outputPerMTok: 15 },
+        "*": { inputPerMTok: 15, outputPerMTok: 75 },
+      }),
+    });
+    expect(s.started.agents?.modelProxy.prices["anthropic/claude-sonnet-*"]).toMatchObject({
+      inputPerMTok: 3,
+      outputPerMTok: 15,
+    });
+    expect(s.warnings.filter((w) => w.includes("Dollar budgets cannot be enforced"))).toEqual([]);
+    // A fresh install has no history: the estimate prices the stages from the same table.
+    const cold = await s.started.agents?.coordinator.estimate({
+      source: { type: "factory.web", deliveryId: "d_estimate" },
+      title: "add() subtracts instead of adding",
+      requester: { kind: "user", id: OWNER },
+      repo: SLUG,
+      dedupeKey: "estimate",
+    });
+    expect(cold?.ok).toBe(true);
+    if (cold?.ok) {
+      expect(cold.value.basis.kind).toBe("prices");
+      expect(cold.value.usd.expected).toBeGreaterThan(0);
+    }
+    await s.started.close();
+    await s.proxy.stop();
+    s = undefined;
+
+    const unpriced = await mkdtemp(join(tmpdir(), "sf-p1-32-e2e-"));
+    try {
+      s = await setup(unpriced, FIX, { maxCostUsd: 5 });
+      expect(
+        s.warnings.some(
+          (w) =>
+            w.includes("max_cost_usd is set on") && w.includes("no --prices file was supplied"),
+        ),
+        JSON.stringify(s.warnings),
+      ).toBe(true);
+    } finally {
+      await s?.started.close();
+      await s?.proxy.stop();
+      s = undefined;
+      await rm(unpriced, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("refuses to start with an invalid --prices file", async () => {
+    await expect(setup(dir, FIX, { prices: "{ not json" })).rejects.toThrow(
+      /--prices prices\.json/,
+    );
   }, 120_000);
 
   it("triage, plan approved over HTTP, implement, gates, draft PR, GitHub review, merge", async () => {
@@ -836,5 +984,23 @@ describe("factory up --agents: an issue to a merged pull request", () => {
     );
     const triage = d.events.filter((e) => e.type === "lease.granted").length;
     expect(triage).toBeGreaterThanOrEqual(3);
+
+    // Restarted again with prices: the run's token carries only what is left of its caps, the
+    // limits less the spend its events recorded, not the full limits over again.
+    await s.started.close();
+    s = await setup(dir, FIX, {
+      forge,
+      proxy,
+      prices: JSON.stringify({ "*": { inputPerMTok: 3, outputPerMTok: 15 } }),
+    });
+    const agents = s.started.agents;
+    if (!agents) throw new Error("Missing agents");
+    const view = await agents.engine.view(runId);
+    const spent = spendOf(view?.usage ?? []);
+    expect(spent.usd).toBeGreaterThan(0);
+    expect(spent.tokens).toBeGreaterThan(0);
+    await agents.modelProxy.tokens.tokenFor(runId, { max_cost_usd: 5 });
+    expect(agents.modelProxy.registry.maxUsd(runId)).toBeCloseTo(5 - spent.usd, 9);
+    expect(agents.modelProxy.registry.maxTokens(runId)).toBe(DEFAULT_RUN_MAX_TOKENS - spent.tokens);
   }, 180_000);
 });

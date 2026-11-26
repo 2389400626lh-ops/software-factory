@@ -22,8 +22,10 @@ export function selectApp(apps: readonly AppSummary[], slug?: string) {
   if (choices.length !== 1)
     throw Error(
       choices.length
-        ? "Multiple GitHub Apps match; select a unique slug"
-        : "No matching local GitHub App",
+        ? `Multiple GitHub Apps match; pass --app <slug> (${choices.map((a) => a.slug).join(", ")})`
+        : slug === undefined
+          ? "No GitHub App is stored on this machine. Create one with `factory github-app create --preset 1b` (add --org <org> for an organization's repository)"
+          : `No GitHub App ${slug} is stored on this machine; \`factory github-app list\` shows the stored ones`,
     );
   return choices[0] as (typeof apps)[number];
 }

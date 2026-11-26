@@ -44,31 +44,171 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function validatePattern(key: string): string | undefined {
-  if (key.length === 0) return "model pattern must not be empty";
-  if (FORBIDDEN_KEYS.has(key)) return `invalid model pattern "${key}"`;
-  if (/\s/.test(key)) return `invalid model pattern "${key}": must not contain whitespace`;
+/**
+ * Why `key` isn't a valid model pattern, if it isn't. The message names the entry by its position
+ * (`entry #3`), never by the key's text: a key that fails validation could be anything pasted
+ * into the file, a credential included, and errors reach the terminal and logs.
+ */
+function validatePattern(key: string, index: number): string | undefined {
+  const at = `entry #${index + 1}`;
+  if (key.length === 0) return `${at}: model pattern must not be empty`;
+  if (FORBIDDEN_KEYS.has(key)) return `${at}: invalid model pattern`;
+  if (/\s/.test(key)) return `${at}: invalid model pattern: must not contain whitespace`;
 
   const firstStar = key.indexOf("*");
   if (firstStar !== -1 && firstStar !== key.length - 1) {
-    return `invalid model pattern "${key}": "*" is allowed only as a single trailing wildcard`;
+    return `${at}: invalid model pattern: "*" is allowed only as a single trailing wildcard`;
   }
 
   const slash = key.indexOf("/");
   if (slash !== -1) {
     if (key.indexOf("/", slash + 1) !== -1) {
-      return `invalid model pattern "${key}": expected at most one "/" (vendor/model)`;
+      return `${at}: invalid model pattern: expected at most one "/" (vendor/model)`;
     }
     const vendor = key.slice(0, slash);
     const model = key.slice(slash + 1);
     if (!VENDOR_PATTERN.test(vendor)) {
-      return `invalid model pattern "${key}": vendor before "/" must be non-empty alphanumeric (., _, - allowed)`;
+      return `${at}: invalid model pattern: vendor before "/" must be non-empty alphanumeric (., _, - allowed)`;
     }
     if (model.length === 0) {
-      return `invalid model pattern "${key}": missing model id or prefix after "/"`;
+      return `${at}: invalid model pattern: missing model id or prefix after "/"`;
     }
   }
   return undefined;
+}
+
+/** A field name, quoted, when it looks like one; anything else isn't echoed. */
+function fieldName(field: string): string {
+  return /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(field) ? `"${field}"` : "(a name that isn't shown)";
+}
+
+/** Where a JSON text stops being valid, and why, without any of the text itself. */
+type JsonSyntaxError = { line: number; column: number; reason: string };
+
+/**
+ * Finds the first JSON syntax error in `text`: its line and column (1-based) and a fixed reason.
+ * Runtimes' own `JSON.parse` messages quote the input around the error, which could be a
+ * credential pasted into the wrong file, so price-file errors use this instead.
+ */
+export function jsonSyntaxError(text: string): JsonSyntaxError | undefined {
+  let i = 0;
+  const stop = (reason: string, at = i): never => {
+    throw { jsonAt: at, reason };
+  };
+  const space = () => {
+    while (i < text.length && " \t\n\r".includes(text[i] as string)) i++;
+  };
+  const end = () => (i >= text.length ? stop("unexpected end of input") : undefined);
+  const string = () => {
+    const start = i;
+    i++;
+    for (;;) {
+      if (i >= text.length) stop("unterminated string", start);
+      const c = text.charCodeAt(i);
+      if (c === 0x22) {
+        i++;
+        return;
+      }
+      if (c === 0x5c) {
+        const e = text[i + 1];
+        if (e !== undefined && '"\\/bfnrt'.includes(e)) i += 2;
+        else if (e === "u" && /^[0-9A-Fa-f]{4}$/.test(text.slice(i + 2, i + 6))) i += 6;
+        else stop("invalid escape in a string");
+      } else if (c < 0x20) {
+        stop("control character in a string");
+      } else {
+        i++;
+      }
+    }
+  };
+  const value = (): void => {
+    space();
+    end();
+    const c = text[i];
+    if (c === "{") {
+      i++;
+      space();
+      if (text[i] === "}") {
+        i++;
+        return;
+      }
+      for (;;) {
+        space();
+        end();
+        if (text[i] !== '"') stop("expected a string key");
+        string();
+        space();
+        end();
+        if (text[i] !== ":") stop("expected ':' after a key");
+        i++;
+        value();
+        space();
+        end();
+        if (text[i] === ",") {
+          i++;
+          continue;
+        }
+        if (text[i] === "}") {
+          i++;
+          return;
+        }
+        stop("expected ',' or '}'");
+      }
+    }
+    if (c === "[") {
+      i++;
+      space();
+      if (text[i] === "]") {
+        i++;
+        return;
+      }
+      for (;;) {
+        value();
+        space();
+        end();
+        if (text[i] === ",") {
+          i++;
+          continue;
+        }
+        if (text[i] === "]") {
+          i++;
+          return;
+        }
+        stop("expected ',' or ']'");
+      }
+    }
+    if (c === '"') {
+      string();
+      return;
+    }
+    if (c === "-" || (c !== undefined && c >= "0" && c <= "9")) {
+      const m = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
+      m.lastIndex = i;
+      if (!m.exec(text)) stop("invalid number");
+      i = m.lastIndex;
+      return;
+    }
+    for (const word of ["true", "false", "null"]) {
+      if (text.startsWith(word, i)) {
+        i += word.length;
+        return;
+      }
+    }
+    stop("unexpected character");
+  };
+  try {
+    value();
+    space();
+    if (i < text.length) stop("unexpected text after the JSON value");
+    return undefined;
+  } catch (e) {
+    const { jsonAt, reason } = e as { jsonAt: number; reason: string };
+    if (typeof jsonAt !== "number") throw e;
+    const before = text.slice(0, jsonAt);
+    const line = before.split("\n").length;
+    const column = jsonAt - (before.lastIndexOf("\n") + 1) + 1;
+    return { line, column, reason };
+  }
 }
 
 function checkRate(
@@ -111,8 +251,8 @@ export function parsePriceTable(raw: unknown, source?: string): PriceTableResult
   const problems: string[] = [];
   const table: Record<string, ModelPrice> = Object.create(null) as Record<string, ModelPrice>;
 
-  for (const [key, entry] of Object.entries(raw)) {
-    const keyError = validatePattern(key);
+  for (const [index, [key, entry]] of Object.entries(raw).entries()) {
+    const keyError = validatePattern(key, index);
     if (keyError) {
       problems.push(keyError);
       continue;
@@ -127,7 +267,7 @@ export function parsePriceTable(raw: unknown, source?: string): PriceTableResult
     for (const field of Object.keys(entry)) {
       if (!ALLOWED_FIELDS.has(field)) {
         problems.push(
-          `model "${key}": unknown field "${field}" (allowed: inputPerMTok, outputPerMTok, cacheReadPerMTok, cacheWritePerMTok)`,
+          `model "${key}": unknown field ${fieldName(field)} (allowed: inputPerMTok, outputPerMTok, cacheReadPerMTok, cacheWritePerMTok)`,
         );
       }
     }
@@ -190,9 +330,12 @@ export function loadPriceTableFile(filePath: string): PriceTableResult {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    const problem = `price file ${filePath} is not valid JSON: ${detail}`;
+  } catch {
+    // Not the runtime's message: it quotes the input around the error (see jsonSyntaxError).
+    const at = jsonSyntaxError(rawText);
+    const problem = at
+      ? `price file ${filePath} is not valid JSON: line ${at.line}, column ${at.column}: ${at.reason}`
+      : `price file ${filePath} is not valid JSON`;
     return {
       ok: false,
       error: { code: "invalid_json", message: problem, problems: [problem] },

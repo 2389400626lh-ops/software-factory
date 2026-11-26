@@ -1,7 +1,16 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   API_ROUTES,
   type FactoryEvent,
@@ -14,7 +23,14 @@ import { openSqlite } from "@agentrail/store";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseArgs } from "../src/args.ts";
 import { run, VERSION } from "../src/main.ts";
-import { defaultStateDir, parentAlive, startUp, type UpRuntime, up } from "../src/up.ts";
+import {
+  checkoutWebDir,
+  defaultStateDir,
+  parentAlive,
+  startUp,
+  type UpRuntime,
+  up,
+} from "../src/up.ts";
 import { DEFAULT_PORT, parseUpArgs } from "../src/up-args.ts";
 
 // The test picks the SQLite driver for its runtime (ADR-0007); each import is lazy.
@@ -72,6 +88,27 @@ async function sse(body: ReadableStream<Uint8Array>, count: number, ms = 8000) {
   await reader.cancel();
   return events;
 }
+
+describe("factory up: installed web app", () => {
+  it("follows a symlink to the installed web app even when its assets are missing", () => {
+    const bin = join(dir, "prefix", "bin");
+    const web = join(dir, "prefix", "share", "factory", "web");
+    mkdirSync(bin, { recursive: true });
+    const factory = join(bin, "factory");
+    writeFileSync(factory, "");
+    const symlink = join(dir, "factory");
+    symlinkSync(factory, symlink);
+    const checkout = resolve(import.meta.dirname, "../../../apps/web/dist");
+
+    expect(checkoutWebDir({ executablePath: symlink })).toBe(
+      join(realpathSync(bin), "../share/factory/web"),
+    );
+    mkdirSync(web, { recursive: true });
+    writeFileSync(join(web, "index.html"), "installed");
+    expect(checkoutWebDir({ executablePath: symlink })).toBe(realpathSync(web));
+    expect(checkoutWebDir({ executablePath: null })).toBe(checkout);
+  });
+});
 
 describe("factory up: arguments", () => {
   it("parses flags", () => {
@@ -208,7 +245,13 @@ describe("factory up: in process", () => {
 
   it("serves the web app when --web-dir has one, and rejects one without index.html", async () => {
     writeFileSync(join(dir, "index.html"), "<!doctype html><title>web</title>");
-    const r = await startUp({ port: 0, stateDir: undefined, webDir: ".", demo: true }, runtime());
+    const installed = join(dir, "installed");
+    mkdirSync(installed);
+    writeFileSync(join(installed, "index.html"), "<!doctype html><title>installed</title>");
+    const r = await startUp(
+      { port: 0, stateDir: undefined, webDir: ".", demo: true },
+      runtime({ defaultWebDir: installed }),
+    );
     if (!r.ok) throw new Error(r.message);
     try {
       const page = await fetch(`${r.started.url}/runs/r_demo913`);

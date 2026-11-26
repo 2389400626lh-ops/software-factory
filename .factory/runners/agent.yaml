@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=../.schemas/runner.schema.json
+# The runner for this repository's agents (workflows/dev.issue-to-pr.yaml): factory-ci's toolchain
+# and installed dependencies (Bun 1.4.5, Node 24, Python 3.13, git), plus the `claude` CLI at a
+# pinned version and a non-root user. action/runner/Dockerfile.agent builds it; every base image
+# is pinned by digest there.
+#
+#   docker build -f action/runner/Dockerfile.agent -t agentrail-agent-runner:software-factory .
+#
+# The implement stage's gates run in this runner too: the gates of an agent stage use that
+# stage's runner, so `setup` and `verify_commands` here are factory-ci's (runners/factory-ci.yaml).
+# The image is built from the base revision's lockfile; rebuild it when bun.lock changes, and to
+# move to a newer `claude`.
+apiVersion: factory/v1beta1
+kind: Runner
+metadata: { name: agent }
+spec:
+  environment: { image: "agentrail-agent-runner:software-factory" }
+  # Per sandbox; two runs at once can hold two agents and their gates' sandboxes. The owner may
+  # change it to fit the machine's Docker memory.
+  resources: { cpu: 4, memory_gb: 8 }
+  isolation: [container]
+  setup:
+    # Bring the prebuilt node_modules trees (root and per workspace) into the checkout. Both the
+    # agent's sandbox and the gates' sandboxes run this before anything else.
+    - (cd /opt/software-factory && find . -name node_modules -prune -type d | tar -cf - -T -) | tar -xf -
+  verify_commands:
+    lint: bun run lint
+    typecheck: bun run typecheck
+    test: bun run test && bun run test:bun
+  lifetime: { ttl: 2h }

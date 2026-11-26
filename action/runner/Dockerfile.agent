@@ -1,0 +1,47 @@
+# The agent runner image for dogfooding this repository (.factory/runners/agent.yaml): what the
+# factory-ci verifier image has (action/runner/Dockerfile: Bun 1.4.5 and Node 24 on Python 3.13,
+# git, and this workspace's dependencies installed at build time), plus the `claude` CLI at a
+# pinned version, run as a non-root user. The agent sandbox has no network, so packages are
+# fetched here, outside it.
+#
+#   docker build -f action/runner/Dockerfile.agent -t agentrail-agent-runner:software-factory .
+#
+# Build it from the base revision's checkout, and again when bun.lock changes. Only package
+# manifests and bun.lock are read from the context; the sandbox gets the sources from the
+# factory's own checkout. Every base image is pinned by its multi-platform index digest (amd64
+# and arm64), the same three as action/runner/Dockerfile.
+#
+# No Go. go/factory-net needs Go 1.27.4 and its modules, which the sandbox can't download, and
+# no gate builds go/: CI's Go jobs test a change there once its pull request is open.
+FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS bun
+FROM node:24-trixie-slim@sha256:4d00acb4bcc42c454c4eb801526f7ad7f772ea3bd4fd168c5cc2e384abcbb9d4 AS node
+
+# The claude CLI at an exact version. Its postinstall script links the native binary for the
+# build platform over a placeholder, so this one package may run its install script (named in
+# --allow-scripts); the workspace's packages run none.
+FROM node AS claude
+RUN npm install --global --prefix /opt/claude-code --no-audit --no-fund \
+      --allow-scripts=@anthropic-ai/claude-code \
+      @anthropic-ai/claude-code@2.1.332 && \
+    rm -rf /root/.npm
+
+FROM python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=claude /opt/claude-code /opt/claude-code
+RUN apt-get update && apt-get install -y --no-install-recommends git && \
+    rm -rf /var/lib/apt/lists/*
+RUN ln -s /usr/local/bin/bun /usr/local/bin/bunx && \
+    ln -s /opt/claude-code/bin/claude /usr/local/bin/claude && \
+    mkdir -p /opt/software-factory
+WORKDIR /opt/software-factory
+# Dockerfile.agent.dockerignore admits only bun.lock and the root and workspace manifests.
+# An agent (and each gate) copies these node_modules trees into its checkout (agent.yaml's setup).
+RUN --mount=type=bind,source=.,target=/context \
+    cp -R /context/. /opt/software-factory/ && \
+    HOME=/tmp bun install --frozen-lockfile --ignore-scripts && \
+    rm -rf /tmp/.bun
+# The factory sets HOME to the run's own directory in the sandbox; this is the fallback.
+RUN useradd --uid 10001 --user-group --create-home --shell /bin/sh agent
+USER agent
+WORKDIR /home/agent

@@ -61,6 +61,14 @@ const STEPS: Step[] = [
     hook: "gateway_stack",
   },
   { name: "web:build", argv: ["bun", "run", "web:build"] },
+  {
+    name: "release-build",
+    argv: [
+      "bash",
+      "-c",
+      "bun test scripts/release/packaging.test.ts && bun scripts/release/build.ts && FACTORY_SMOKE_SKIP_DOCKER=1 bun scripts/release/smoke.ts",
+    ],
+  },
   { name: "license:check", argv: ["bun", "run", "license:check"] },
   { name: "secrets:scan", argv: ["bun", "run", "secrets:scan"] },
   { name: "workflows:lint", argv: ["bash", "scripts/ci/workflows-lint.sh"] },

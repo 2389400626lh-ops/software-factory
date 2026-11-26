@@ -5,6 +5,7 @@ import { appTokenProvider, createGitHubClient } from "@agentrail/github";
 import {
   type CredentialStore,
   GITHUB_COM,
+  installationUrl,
   listInstallations,
   platformCredentialStore,
 } from "@agentrail/github-app";
@@ -54,7 +55,11 @@ export async function upConnection(
   if (installationId === null) {
     const installations = unwrap(await listInstallations({ app }));
     if (installations.length !== 1 || !installations[0])
-      throw Error("Expected one GitHub App installation; install the app first");
+      throw Error(
+        installations.length === 0
+          ? `The GitHub App ${app.slug} isn't installed yet. Install it on your repository: ${installationUrl(app.htmlUrl)}`
+          : `The GitHub App ${app.slug} has ${installations.length} installations; the factory needs exactly one. Remove the extra ones in the App's settings`,
+      );
     installationId = installations[0].id;
     unwrap(await store.put({ ...app, installationId }));
   }

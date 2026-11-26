@@ -1,4 +1,48 @@
 # One glob per line, relative to the repository root. The protected_paths gate fails any
-# change that touches one of these, so a person has to make it.
+# change that touches one of these, so a person has to make it. Both workflows read this file
+# (verify.pull-request through ../gates/protected_paths.yaml, dev.issue-to-pr through its own
+# protected_paths gate), always at the change's base revision. The owner may change the list.
+
+# The factory's own configuration: a change must not loosen the gates that judge it.
 .factory/**
-.github/workflows/**
+
+# Everything GitHub reads (workflows, actions, CODEOWNERS, templates, settings): CI and branch
+# protection decide what merges.
+.github/**
+
+# CODEOWNERS in the other places GitHub reads it. `factory up` reads all three
+# (.github/CODEOWNERS first, then these) to decide who reviews a change, so a merged edit to
+# either one would redirect every later review.
+CODEOWNERS
+docs/CODEOWNERS
+
+# The v1beta1 schemas and the shared contracts (AGENTS.md rule 2): every package builds on them,
+# and only their owner changes them.
+schemas/**
+packages/contracts/src/envelope.ts
+packages/contracts/src/api.ts
+packages/*/src/contract.ts
+
+# The rules agents work under. An agent doesn't rewrite its own instructions.
+AGENTS.md
+CLAUDE.md
+
+# Licensing and attribution: legal text a person signs off.
+LICENSE
+NOTICE
+THIRD_PARTY.md
+
+# The affectUI Pro components, under their own license (see NOTICE): copied in by a person.
+apps/web/src/components/ui/**
+
+# The CI scripts and the GitHub Action: they run the checks that every pull request is judged by.
+scripts/ci/**
+action/**
+
+# The release scripts: CI runs them (build and smoke test), and they make the archives people
+# install.
+scripts/release/**
+
+# The lockfile: a new or changed dependency is a supply-chain decision, and the sandbox has no
+# network to install one anyway.
+bun.lock

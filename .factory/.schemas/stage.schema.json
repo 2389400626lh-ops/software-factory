@@ -175,6 +175,10 @@
       "description": "What an agent gets and produces.",
       "type": "object",
       "properties": {
+        "agent": {
+          "description": "The agent, `.factory/agents/<agent>.md` (agent.schema.json). Omitted: the agent named after the stage id. The stage's own harness, model, permissions and limits override the agent's.",
+          "$ref": "common.schema.json#/$defs/Name"
+        },
         "profile": {
           "description": "The TaskProfile that picks the agent's resources. When omitted, the first profile whose 'match' fits the work item is used.",
           "$ref": "common.schema.json#/$defs/ProfileRef"
@@ -728,6 +732,9 @@
         },
         "when": {
           "$ref": "common.schema.json#/$defs/Cel"
+        },
+        "agent": {
+          "$ref": "common.schema.json#/$defs/Name"
         },
         "description": {
           "type": "string",

@@ -81,7 +81,7 @@
       "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
     },
     "Limits": {
-      "description": "Budgets for one run. Give the wall-clock limit as max_minutes or max_hours, not both.",
+      "description": "Budgets for one run. max_minutes or max_hours (not both) limits the agents' active time; time spent waiting for a person (an approval, a question) doesn't count.",
       "type": "object",
       "additionalProperties": false,
       "properties": {

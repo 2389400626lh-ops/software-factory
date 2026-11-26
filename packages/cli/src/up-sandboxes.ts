@@ -52,6 +52,11 @@ export interface AgentSandboxes {
   /** The pool provider types this implementation serves. */
   readonly types: readonly string[];
   open(context: AttemptContext, signal: AbortSignal): Promise<Result<AttemptLane>>;
+  /**
+   * What would stop an attempt from opening, checked once at startup so `factory up` can say so
+   * before the first agent stage fails (Docker not running, the gateway image not built).
+   */
+  preflight?(): string[];
   /** Stops anything shared across lanes. */
   close?(): Promise<void>;
 }

@@ -29,11 +29,7 @@ import { join } from "node:path";
 import {
   type AgentStageDeps,
   createGitSkillFetcher,
-  DEFAULT_AGENT_FILES,
-  DEFAULT_AGENTS,
   type HarnessFactory,
-  loadAgent,
-  parseAgent,
   type SkillFetcher,
 } from "@agentrail/agent-stage";
 import { approvalPolicies } from "@agentrail/approvals";
@@ -58,7 +54,7 @@ import {
   repository,
   type WorkSourceConfig,
 } from "@agentrail/intake";
-import type { Price } from "@agentrail/model-proxy";
+import type { Price, PriceInput } from "@agentrail/model-proxy";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import type { CoreSource } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
@@ -84,12 +80,12 @@ import {
   type Effector,
   type FactoryDocument,
   type GitProxy,
-  type LoadAgent,
   type Result,
   readFactoryDir,
   type SchedulerOptions,
   workflowEngine,
 } from "@agentrail/workflow";
+import { agentLoader } from "./agent-loader.ts";
 import { gitAuthFor, judgeFrom } from "./gate.ts";
 import type { UpArgs } from "./up-args.ts";
 import { laneExecutor } from "./up-executor.ts";
@@ -101,7 +97,13 @@ import {
   repositoryOwner,
   resolverInputs,
 } from "./up-github.ts";
-import { type ModelProxy, startModelProxy } from "./up-model-proxy.ts";
+import {
+  loadPricesFile,
+  type ModelProxy,
+  spendOf,
+  startModelProxy,
+  warnUnpricedModels,
+} from "./up-model-proxy.ts";
 import { createForgeObserver, createReviewBridge } from "./up-reviews.ts";
 import { type AgentSandboxes, agentSandboxes, poolRefusal } from "./up-sandboxes.ts";
 import { runTelemetry } from "./up-telemetry.ts";
@@ -169,37 +171,11 @@ export type AgentsStarted = {
   close(): Promise<void>;
 };
 
+export { agentLoader };
+
 const fail = (message: string): never => {
   throw new Error(message);
 };
-
-/** A default agent from the copy built into `factory` (no files on disk needed). */
-async function embeddedAgent(name: keyof typeof DEFAULT_AGENT_FILES) {
-  return parseAgent(new TextEncoder().encode(DEFAULT_AGENT_FILES[name]), {
-    file: `builtin:agents/${name}.md`,
-    name,
-  });
-}
-
-/** Agents from `.factory/agents/`, else the defaults the factory ships. */
-export function agentLoader(factoryDir: string): LoadAgent {
-  return async (name) => {
-    const own = await loadAgent(factoryDir, name);
-    if (own.ok) return own;
-    if (
-      own.error.code === "agent_not_found" &&
-      (DEFAULT_AGENTS as readonly string[]).includes(name)
-    )
-      return embeddedAgent(name as keyof typeof DEFAULT_AGENT_FILES);
-    return {
-      ok: false,
-      error: {
-        code: own.error.code,
-        message: own.error.problems.map((p) => p.message).join("; ") || own.error.code,
-      },
-    };
-  };
-}
 
 /** The effectors' names and approval needs, without a client (for compile and the engine). */
 const EFFECTOR_SHAPES = createEffectors({
@@ -272,6 +248,8 @@ export async function prepareAgents(input: {
   args: UpArgs;
   /** The directory holding `.factory/`. */
   root: string;
+  /** Where relative paths on the command line (`--prices`) resolve. Default: the process's. */
+  cwd?: string;
   stateDir: string;
   store: EventStore;
   source: CoreSource;
@@ -301,6 +279,19 @@ export async function prepareAgents(input: {
       `.factory/ doesn't compile:\n${compiled.error.map((e) => `  ${e.file}${e.path ? ` ${e.path}` : ""}: ${e.message}`).join("\n")}`,
     );
   const factory = compiled.value;
+
+  // Prices: `--prices <file>` lets the model proxy enforce each run's dollar cap. Without a
+  // price a model keeps only the token cap, and the warning says which workflows that affects.
+  let prices: PriceInput | undefined = rt.prices;
+  if (args.prices) {
+    const loaded = loadPricesFile(args.prices, input.cwd ?? process.cwd());
+    if (!loaded.ok)
+      return fail(
+        `--prices ${args.prices}: ${loaded.error.message}${loaded.error.problems.map((p) => `\n  ${p}`).join("")}`,
+      );
+    prices = loaded.value;
+  }
+  warnUnpricedModels(factory, prices, warn);
   const factoryDoc = documents.find(
     (d) => (d.data as { kind?: unknown } | null)?.kind === "Factory",
   )?.data as
@@ -333,6 +324,14 @@ export async function prepareAgents(input: {
   if (pools.size > 0 && refusals.every((r) => r !== undefined))
     fail(`no pool can run agents here:\n${refusals.map((r) => `  ${r}`).join("\n")}`);
   for (const r of refusals) if (r) warn(r);
+  // Docker and the gateway image, checked now rather than at the first agent stage.
+  if (
+    rt.gateway?.preflight &&
+    [...pools.values()].some((spec) =>
+      spec.providers.some((p) => rt.gateway?.types.includes(p.type)),
+    )
+  )
+    for (const problem of rt.gateway.preflight()) warn(problem);
   if (args.devUnsafeLocalSandbox)
     warn(
       "--dev-unsafe-local-sandbox: agents run on this machine without isolation, as you, with your files and network. Use it only for development.",
@@ -389,7 +388,13 @@ export async function prepareAgents(input: {
   const modelProxy = await startModelProxy({
     env,
     log: warn,
-    ...(rt.prices ? { prices: rt.prices } : {}),
+    ...(prices ? { prices } : {}),
+    // A run active before a restart keeps only what is left of its caps: the engine's log
+    // remembers its spend, so the proxy's ceiling doesn't start over at the full limit.
+    async spentBy(runId) {
+      const view = await engine.view(runId);
+      return view ? spendOf(view.usage) : undefined;
+    },
     ...(rt.modelFetch ? { fetch: rt.modelFetch } : {}),
     now,
   });
@@ -577,7 +582,9 @@ export async function prepareAgents(input: {
   const coordinator = createCoordinator({
     engine,
     factory,
-    estimator: costEstimator(),
+    // The same normalised table the proxy enforces, so a cold estimate (no history yet) prices
+    // its stages instead of saying $0.
+    estimator: costEstimator({ prices: modelProxy.prices }),
     history: () => source.ledger(),
     scheduler,
   });
