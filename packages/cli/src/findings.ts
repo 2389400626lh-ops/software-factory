@@ -4,10 +4,11 @@
  * `renderFindingsJson`); this reads the entries and picks the window.
  *
  * The entries come from the event store `factory up` writes, folded with `projectLedger`, or from
- * a ledger JSONL file. The store is read from a copy, as `factory replay` reads it, so its open
- * never writes the original and `factory up` can keep running.
+ * a ledger JSONL file. The store is read from a copy, so its open never writes the original and
+ * `factory up` can keep running. The copy is one consistent state of the store, even while
+ * `factory up` writes it (see findings-snapshot.ts).
  */
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { LedgerEntry } from "@agentrail/contracts";
@@ -21,12 +22,15 @@ import {
 } from "@agentrail/ledger";
 import { coreSource } from "@agentrail/server";
 import type { FindingsArgs } from "./findings-args.ts";
+import { type SnapshotOptions, snapshotSqlite } from "./findings-snapshot.ts";
 import { allEvents, type StoreRuntime } from "./ledger.ts";
 import { defaultStateDir } from "./up.ts";
 
 export type FindingsRuntime = Pick<StoreRuntime, "openStore" | "cwd" | "out" | "err"> & {
   /** The clock, for the default `--until`. Default: Date.now. */
   now?: () => number;
+  /** How the live store's files are read for the copy. Default: from disk. */
+  snapshot?: SnapshotOptions;
 };
 
 /** The window the arguments name, or an error message. */
@@ -75,9 +79,7 @@ async function fromStore(dir: string, rt: FindingsRuntime): Promise<LedgerEntry[
   const copyDir = mkdtempSync(join(tmpdir(), "factory-findings-"));
   try {
     const copy = join(copyDir, "factory.sqlite");
-    copyFileSync(path, copy);
-    for (const suffix of ["-journal", "-wal", "-shm"])
-      if (existsSync(path + suffix)) copyFileSync(path + suffix, copy + suffix);
+    await snapshotSqlite(path, copy, rt.snapshot);
     const store = await rt.openStore(copy);
     try {
       const source = await coreSource(store);
