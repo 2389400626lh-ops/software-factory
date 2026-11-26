@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type EventStore, openSqlite } from "@agentrail/store";
+import { type EventStore, openSqlite, type SqliteOpenOptions } from "@agentrail/store";
 import { memoryStore } from "@agentrail/workflow";
 import { afterEach, describe, expect, it } from "vitest";
 import { sqliteOpen } from "../../core/test/stores.ts";
@@ -27,7 +27,8 @@ function stateDir(): string {
   return dir;
 }
 
-const openStore = (path: string) => openSqlite(sqliteOpen, path);
+const openStore = (path: string, options?: SqliteOpenOptions) =>
+  openSqlite(sqliteOpen, path, options);
 
 /** Two runs through the engine: one merged, one waiting for review. */
 async function writeRuns(store: EventStore): Promise<string[]> {

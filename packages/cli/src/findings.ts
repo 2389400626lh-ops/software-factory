@@ -10,7 +10,6 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import type { LedgerEntry } from "@agentrail/contracts";
 import {
   type FindingsWindow,
@@ -99,9 +98,9 @@ export function refusalMessage(
 }
 
 /**
- * Opens the SQLite event store at `path` read-only, through the runtime's own driver: the path
- * goes to `openStore` as a `file:` URI with `mode=ro`, which both drivers (bun:sqlite and Node's
- * node:sqlite) open read-only. Nothing is written, not even by the store's own open: its
+ * Opens the SQLite event store at `path` read-only, through the runtime's own driver, with
+ * SQLite's read-only flag (`openStore`'s `readOnly`; a `file:` URI with `mode=ro` isn't portable,
+ * since Bun's own SQLite build doesn't parse URIs). Nothing is written, not even by the store's own open: its
  * migration finds the schema current and writes nothing, and a write would fail.
  *
  * The open itself reads the store, and a cheap read (one `sf_state` row) follows, so a store
@@ -120,7 +119,7 @@ export async function openStoreReadOnly(
 ): Promise<{ ok: true; store: EventStore } | ({ ok: false } & ReadOnlyRefusal)> {
   let store: EventStore;
   try {
-    store = await openStore(`${pathToFileURL(path).href}?mode=ro`);
+    store = await openStore(path, { readOnly: true });
   } catch (error) {
     return { ok: false, ...refusal(error) };
   }

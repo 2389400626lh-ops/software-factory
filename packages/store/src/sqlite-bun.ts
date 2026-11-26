@@ -4,8 +4,13 @@ import type { SqliteDatabase } from "kysely";
 
 // The Bun driver. An entry point running under Bun passes `open` to `openSqlite`
 // (import it from `@agentrail/store/sqlite-bun`). Never imported by the store itself.
-export function open(path: string): SqliteDatabase {
-  const db = new Database(path, { create: true, strict: true });
+// Read-only is a flag, not a `file:` URI with `mode=ro`: Bun's own SQLite build (Linux)
+// doesn't parse URI filenames, so it would look for a file named `file:…`.
+export function open(path: string, options: { readOnly?: boolean } = {}): SqliteDatabase {
+  const db = new Database(
+    path,
+    options.readOnly ? { readonly: true, strict: true } : { create: true, strict: true },
+  );
   return {
     close: () => db.close(),
     prepare(sql) {

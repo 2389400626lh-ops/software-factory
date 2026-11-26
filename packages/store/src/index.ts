@@ -199,17 +199,31 @@ async function initialize(db: Kysely<Tables>, postgres: boolean): Promise<EventS
   }
 }
 
+/** How to open a SQLite file. */
+export interface SqliteOpenOptions {
+  /**
+   * Open the file read-only, without creating it: every write fails with SQLITE_READONLY. The
+   * drivers set SQLite's read-only flag; a `file:` URI with `mode=ro` isn't portable (Bun's own
+   * SQLite build doesn't parse URI filenames).
+   */
+  readOnly?: boolean;
+}
+
 /** Opens one SQLite file (or ":memory:") and returns the driver's handle. */
-export type SqliteOpen = (path: string) => SqliteDatabase;
+export type SqliteOpen = (path: string, options?: SqliteOpenOptions) => SqliteDatabase;
 
 /**
  * Opens a SQLite store with the driver the entry point picked (ADR-0007): `open` from
  * `@agentrail/store/sqlite-bun` under Bun, or from `@agentrail/store/sqlite-node` under Node 24.
  * This package never checks the runtime.
  */
-export async function openSqlite(open: SqliteOpen, path: string): Promise<EventStore> {
+export async function openSqlite(
+  open: SqliteOpen,
+  path: string,
+  options: SqliteOpenOptions = {},
+): Promise<EventStore> {
   return initialize(
-    new Kysely<Tables>({ dialect: new SqliteDialect({ database: open(path) }) }),
+    new Kysely<Tables>({ dialect: new SqliteDialect({ database: open(path, options) }) }),
     false,
   );
 }

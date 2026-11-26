@@ -94,7 +94,6 @@ describe("a replica's log", () => {
       await log.follow(AUTHORITY);
       for (const commit of commits) await log.ingest(commit, "mini");
       const before = log.core();
-      const inode = statSync(path).ino;
 
       const rebuilt = await log.rebuild();
       if (!rebuilt.ok) throw new Error(rebuilt.error.message);
@@ -107,8 +106,8 @@ describe("a replica's log", () => {
       expect(statSync(rebuilt.value.path).mode & 0o777).toBe(0o600);
       expect(statSync(join(dir, "exports")).mode & 0o777).toBe(0o700);
 
-      // A new store: nothing held, no baseline, no one followed, a new engine.
-      expect(statSync(path).ino).not.toBe(inode);
+      // A new store: nothing held, no baseline, no one followed, a new engine. (Not shown by the
+      // file's inode: Linux reuses a freed inode at once.)
       expect(log.core()).not.toBe(before);
       expect(await log.last()).toBeUndefined();
       expect(await log.baseline()).toBe(false);

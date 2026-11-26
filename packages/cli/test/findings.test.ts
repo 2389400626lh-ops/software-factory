@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openSqlite } from "@agentrail/store";
+import { openSqlite, type SqliteOpenOptions } from "@agentrail/store";
 import { afterEach, describe, expect, it } from "vitest";
 import { sqliteOpen } from "../../core/test/stores.ts";
 import { parseArgs } from "../src/args.ts";
@@ -31,7 +31,8 @@ const golden = (name: string) => {
   return name.endsWith(".json") ? `${JSON.stringify(JSON.parse(text), null, 2)}\n` : text;
 };
 
-const openStore = (path: string) => openSqlite(sqliteOpen, path);
+const openStore = (path: string, options?: SqliteOpenOptions) =>
+  openSqlite(sqliteOpen, path, options);
 const dirs: string[] = [];
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
