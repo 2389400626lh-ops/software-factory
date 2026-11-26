@@ -172,6 +172,9 @@ func runNode(args []string) int {
 		return 2
 	}
 
+	// Install signal handling before the socket becomes visible to supervisors.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	ln, err := node.ListenUnix(*socket)
 	if err != nil {
 		log.Error("listen on socket", "socket", *socket, "err", err)
@@ -199,17 +202,23 @@ func runNode(args []string) int {
 	build := api.BuildInfo{Version: version, TailscaleVersion: tailscaleModuleVersion()}
 	probeSystem := *backend == "system" || (*backend == "auto" && !embeddedSettings && (*hostname == "" || *tailscaledSocket != ""))
 	if probeSystem {
-		detected, err := system.Detect(context.Background(), *tailscaledSocket)
+		detected, err := system.Detect(ctx, *tailscaledSocket)
+		if ctx.Err() != nil {
+			return 0
+		}
 		if err == nil {
 			n = detected
 			build.Backend = "system"
-			*controlURL = detected.ControlURL(context.Background())
+			*controlURL = detected.ControlURL(ctx)
 		} else if *backend == "system" || *tailscaledSocket != "" {
 			log.Error("detect system Tailscale", "err", err)
 			return 1
 		}
 	}
 	if n == nil {
+		if ctx.Err() != nil {
+			return 0
+		}
 		if *stateDir == "" || *hostname == "" {
 			fmt.Fprintln(os.Stderr, "factory-net node: embedded backend requires --state-dir and --hostname")
 			return 2
@@ -223,6 +232,10 @@ func runNode(args []string) int {
 		build.Backend = "embedded"
 	}
 
+	if ctx.Err() != nil {
+		_ = n.Close()
+		return 0
+	}
 	git, err := gitproxy.Start(*gitConfig)
 	if err != nil {
 		log.Error("start git proxy", "err", err)
@@ -246,8 +259,6 @@ func runNode(args []string) int {
 	}()
 	log.Info("local API listening", "socket", *socket, "control_url", *controlURL, "tags", tags.String(), "backend", build.Backend)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	go func() {
 		st, err := n.Up(ctx)
 		if err != nil {
