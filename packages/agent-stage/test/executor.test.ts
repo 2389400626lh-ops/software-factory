@@ -1,6 +1,7 @@
 // The executor on the local sandbox provider, with the fake harness replaying recorded Claude
 // Code and Codex output, a local bare repository as the forge and a fake git proxy in front of it.
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MODEL_PROXY_PLACEHOLDER_KEY } from "@agentrail/harness";
@@ -1598,6 +1599,339 @@ describe("questions via .factory-out/question.json", () => {
     const outsideQuoted = prompt.replace(quotedAnswer, "");
     expect(outsideQuoted).not.toContain("Ignore previous rules");
     expect(outsideQuoted).not.toContain("git push origin HEAD:main");
+    expectCleanedUp();
+  });
+});
+
+describe("runner setup", () => {
+  const PUSH_REF = "refs/heads/factory/r_test1/implement";
+  const change = [
+    "printf 'export const add = (a, b) => a + b;\\n' > src/math.js",
+    "mkdir -p test && printf 'test\\n' > test/math.test.js",
+  ].join(" && ");
+
+  function withSetup(request: AgentStageRequest, setup: string[]): AgentStageRequest {
+    return { ...request, runner: { name: "ci", spec: { setup } } };
+  }
+
+  /** The triage harness, counting how often the executor asked for a driver. */
+  async function countedHarness() {
+    const fake = await triageHarness();
+    const counted = { ...fake, built: 0 };
+    const factory: typeof fake.factory = (context) => {
+      counted.built += 1;
+      return fake.factory(context);
+    };
+    counted.factory = factory;
+    return counted;
+  }
+
+  function implementHarness(run: string) {
+    return fakeHarness({
+      dir,
+      sessionId: CLAUDE_DOCS,
+      turns: [{ prompt: HEADINGS.workItem, stdout: "claude/edit_files.jsonl", run }],
+    });
+  }
+
+  test("runs the commands in order, in the checkout, before the harness starts", async () => {
+    const log = join(dir, "setup.log");
+    const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+    const fake = await triageHarness([
+      {
+        prompt: HEADINGS.workItem,
+        stdout: "claude/simple.jsonl",
+        run: `echo harness >> ${JSON.stringify(log)} && ${writeOutput(triage, "triage.json")}`,
+      },
+    ]);
+    const request = withSetup(triageRequest(), [
+      `printf 'one %s %s\\n' "$(pwd -P)" "$HOME" >> ${JSON.stringify(log)}`,
+      `printf 'two %s\\n' "$(git rev-parse HEAD)" >> ${JSON.stringify(log)}`,
+    ]);
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(request, hooks()),
+      "submitted",
+    );
+    const root = provider.boxes[0]?.root ?? "";
+    expect((await readFile(log, "utf8")).trim().split("\n")).toEqual([
+      `one ${root}/repo ${root}/run/home`,
+      `two ${forge.baseSha}`,
+      "harness",
+    ]);
+    expect(outcome.notes).toEqual([
+      expect.stringMatching(/^Runner setup ran 2 commands in \d+(\.\d)? s\.$/),
+    ]);
+    expectCleanedUp();
+  });
+
+  test("a failing command ends the attempt, and the harness never starts", async () => {
+    const fake = await countedHarness();
+    const later = join(dir, "third-command-ran");
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(
+        withSetup(triageRequest(), [
+          "echo fine",
+          "echo 'no lockfile here' >&2; echo partial; exit 3",
+          `touch ${JSON.stringify(later)}`,
+        ]),
+        hooks(),
+      ),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: true, error: { code: "runner_setup_failed" } });
+    expect(outcome.error.message).toBe(
+      "runner ci setup command 2 of 3 failed with exit code 3. Last output: stderr: no lockfile here; stdout: partial",
+    );
+    expect(outcome.notes).toEqual([
+      expect.stringMatching(/^Runner setup stopped at command 2 of 3 after \d+(\.\d)? s\.$/),
+    ]);
+    expect(existsSync(later)).toBe(false);
+    expect(fake.built).toBe(0);
+    expect(await fake.recorded()).toEqual([]);
+    expect(outcome.transcript).toBeUndefined();
+    expectCleanedUp();
+  });
+
+  test("exit 127 says the image lacks the tool, and is not retried", async () => {
+    const fake = await countedHarness();
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(
+        withSetup(triageRequest(), ["sf-p1-41-no-such-tool --frozen-lockfile"]),
+        hooks(),
+      ),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: false, error: { code: "runner_setup_failed" } });
+    expect(outcome.error.message).toContain(
+      "runner ci setup command 1 of 1 could not execute (exit code 127). Configure a runner image with the repository's tools. Last output: stderr: ",
+    );
+    expect(outcome.error.message).toContain("sf-p1-41-no-such-tool");
+    expect(fake.built).toBe(0);
+    expectCleanedUp();
+  });
+
+  test("stops a hung command at its limit and names it, with what it printed", async () => {
+    const fake = await countedHarness();
+    const started = Date.now();
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory, { timeouts: { setupMs: 500 } })).run(
+        withSetup(triageRequest(), ["true", "echo copying; sleep 30"]),
+        hooks(),
+      ),
+      "failed",
+    );
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(outcome).toMatchObject({ retryable: true, error: { code: "runner_setup_failed" } });
+    expect(outcome.error.message).toBe(
+      "runner ci setup command 2 of 2 timed out after 0.5 s. Last output: stdout: copying",
+    );
+    expect(fake.built).toBe(0);
+    expectCleanedUp();
+  });
+
+  test("bounds a command the sandbox can't stop, and still names it", async () => {
+    const fake = await countedHarness();
+    const local = deps(fake.factory).sandboxes.local;
+    if (!local) throw Error("Local sandbox fixture missing");
+    const executor = createAgentStageExecutor(
+      deps(fake.factory, {
+        timeouts: { setupMs: 300 },
+        sandboxes: {
+          local: {
+            ...local,
+            provider: {
+              ...provider,
+              async create(spec) {
+                const box = await provider.create(spec);
+                const wrapped: typeof box = Object.create(box);
+                wrapped.exec = async (argv, options) =>
+                  argv[0] !== "/bin/sh"
+                    ? box.exec(argv, options)
+                    : {
+                        stdout: (async function* () {
+                          yield await new Promise<never>(() => {});
+                        })(),
+                        stderr: (async function* () {
+                          yield new Uint8Array();
+                        })(),
+                        exit: new Promise<never>(() => {}),
+                        kill: async () => {},
+                      };
+                return wrapped;
+              },
+            },
+          },
+        },
+      }),
+    );
+    const outcome = kind(
+      await executor.run(withSetup(triageRequest(), ["true"]), hooks()),
+      "failed",
+    );
+    expect(outcome).toMatchObject({
+      retryable: true,
+      error: {
+        code: "runner_setup_failed",
+        message: "Timed out during runner setup command 1 of 1",
+      },
+    });
+    expect(fake.built).toBe(0);
+    expectCleanedUp();
+  });
+
+  test("keeps what setup created out of the agent's view of the tree and out of the push", async () => {
+    const seen = join(dir, "agent-status.txt");
+    const fake = await implementHarness(
+      [
+        // The agent can use what setup left, and its `git status` starts clean.
+        "test -f deps/pkg/index.js",
+        `git status --porcelain --untracked-files=all > ${JSON.stringify(seen)}`,
+        change,
+        "echo extra > deps/pkg/agent-wrote-this.js",
+      ].join(" && "),
+    );
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(
+        withSetup(implementRequest(), [
+          "mkdir -p deps/pkg && echo cached > deps/pkg/index.js",
+          "echo stamp > 'setup stamp [1]*.txt'",
+        ]),
+        hooks(),
+      ),
+      "submitted",
+    );
+    expect(await readFile(seen, "utf8")).toBe("");
+    const head = outcome.artifacts[0]?.git?.headSha ?? "";
+    expect(await forge.refSha(PUSH_REF)).toBe(head);
+    // The agent's files, and its own file next to setup's; nothing setup made.
+    expect((await git(forge.bare, ["ls-tree", "-r", "--name-only", head])).split("\n")).toEqual([
+      "README.md",
+      "deps/pkg/agent-wrote-this.js",
+      "package.json",
+      "src/math.js",
+      "test/math.test.js",
+    ]);
+    expect(await git(forge.bare, ["rev-list", "--count", `${forge.baseSha}..${head}`])).toBe("1");
+    expect(outcome.notes).toEqual([
+      expect.stringMatching(
+        /^Runner setup ran 2 commands in \d+(\.\d)? s\. It left 2 untracked paths, excluded from the change\.$/,
+      ),
+    ]);
+    expectCleanedUp();
+  });
+
+  test("setup alone is not a change: the agent still has to make one", async () => {
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_DOCS,
+      turns: [
+        { prompt: HEADINGS.workItem, stdout: "claude/edit_files.jsonl" },
+        { prompt: HEADINGS.followUp, stdout: "claude/edit_files.jsonl" },
+      ],
+    });
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(
+        withSetup(implementRequest(), ["echo cached > setup-cache.txt"]),
+        hooks(),
+      ),
+      "failed",
+    );
+    expect(outcome.error).toMatchObject({ code: "output_invalid" });
+    expect(outcome.error.message).toContain("you made no changes to the repository");
+    expect(await forge.refSha(PUSH_REF)).toBeUndefined();
+    expectCleanedUp();
+  });
+
+  test("fails the attempt when setup modifies a tracked file", async () => {
+    const fake = await countedHarness();
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(
+        withSetup(implementRequest(), ["echo generated >> README.md && echo new > new.txt"]),
+        hooks(),
+      ),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: false, error: { code: "runner_setup_failed" } });
+    expect(outcome.error.message).toBe(
+      "runner ci setup changed tracked files (README.md): setup must not change the repository, only add untracked or ignored files",
+    );
+    expect(fake.built).toBe(0);
+    expect(await forge.refSha(PUSH_REF)).toBeUndefined();
+    expectCleanedUp();
+  });
+
+  test("fails the attempt when setup commits", async () => {
+    const fake = await countedHarness();
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(
+        withSetup(implementRequest(), [
+          "echo new > new.txt && git add new.txt && git commit -q -m 'from setup'",
+        ]),
+        hooks(),
+      ),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: false, error: { code: "runner_setup_failed" } });
+    expect(outcome.error.message).toMatch(
+      /^runner ci setup moved the checkout to [a-f0-9]{40}: setup must not change the repository/,
+    );
+    expect(fake.built).toBe(0);
+    expect(await forge.refSha(PUSH_REF)).toBeUndefined();
+    expectCleanedUp();
+  });
+
+  test("redacts secrets in a failed command's output", async () => {
+    const fake = await countedHarness();
+    const token = `ghp_${"x".repeat(36)}`;
+    const h = hooks();
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(
+        withSetup(triageRequest(), [`git remote get-url origin >&2; echo key=${token}; exit 1`]),
+        h,
+      ),
+      "failed",
+    );
+    expect(outcome.error.message).toBe(
+      "runner ci setup command 1 of 1 failed with exit code 1. Last output: stderr: [redacted]; stdout: key=[redacted]",
+    );
+    const everything = JSON.stringify([outcome, h.events, [...blobs.stored.values()]]);
+    expect(everything).not.toMatch(/\/s\/[a-f0-9]{32}\//);
+    expect(everything).not.toContain(token);
+    expectCleanedUp();
+  });
+
+  test("a cancel during a command stops it and returns canceled", async () => {
+    const fake = await countedHarness();
+    const controller = new AbortController();
+    const started = Date.now();
+    setTimeout(() => controller.abort(), 400);
+    const outcome = await createAgentStageExecutor(deps(fake.factory)).run(
+      withSetup(implementRequest(), ["echo half-built > half-built.txt; sleep 30"]),
+      hooks({ signal: controller.signal }),
+    );
+    expect(outcome.kind).toBe("canceled");
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(fake.built).toBe(0);
+    expect(await forge.refSha(PUSH_REF)).toBeUndefined();
+    expectCleanedUp();
+  });
+
+  test("the wall-clock limit stops a running command, and setup's files are not pushed", async () => {
+    const fake = await countedHarness();
+    const started = Date.now();
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(
+        withSetup(implementRequest({ limits: { maxMinutes: 0.02 } }), [
+          "echo half-built > half-built.txt; sleep 30",
+        ]),
+        hooks(),
+      ),
+      "budget_exceeded",
+    );
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(outcome.resume).toBeUndefined();
+    expect(fake.built).toBe(0);
+    expect(await forge.refSha(PUSH_REF)).toBeUndefined();
     expectCleanedUp();
   });
 });
