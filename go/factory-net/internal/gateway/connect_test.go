@@ -4,6 +4,7 @@ package gateway
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http/httptest"
@@ -14,12 +15,13 @@ import (
 )
 
 func TestConnectPolicy(t *testing.T) {
-	p, err := parsePolicy([]string{"artifact.example", "*.ci.example:443", "8.8.4.0/24", "2606:4700::/32", "127.0.0.0/8", "fe80::/10"})
+	p, err := parsePolicy([]string{"artifact.example", "*.ci.example:443", "a.ci.example:8443", "8.8.4.0/24", "2606:4700::/32", "127.0.0.0/8", "fe80::/10"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ authority, want string }{
-		{"ARTIFACT.example.:8443", "8.8.8.8:8443"},
+		{"ARTIFACT.example.:443", "8.8.8.8:443"}, {"artifact.example:8443", ""},
+		{"a.ci.example:8443", "8.8.8.8:8443"}, {"8.8.4.2:8443", ""},
 		{"a.b.ci.example:443", "8.8.8.8:443"},
 		{"a.ci.example:444", ""}, {"ci.example:443", ""}, {"badci.example:443", ""},
 		{"8.8.4.2:443", "8.8.4.2:443"}, {"8.8.8.8:80", ""},
@@ -29,14 +31,17 @@ func TestConnectPolicy(t *testing.T) {
 	} {
 		t.Run(tc.authority, func(t *testing.T) {
 			lookup := func(_ context.Context, _, name string) ([]netip.Addr, error) {
-				if name != "artifact.example." && name != "a.b.ci.example." {
+				if name != "artifact.example." && name != "a.b.ci.example." && name != "a.ci.example." {
 					t.Fatal("unexpected DNS lookup")
 				}
 				return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
 			}
-			got, ok := p.destination(context.Background(), tc.authority, lookup)
-			if got != tc.want || ok != (tc.want != "") {
-				t.Fatalf("got %q, %v", got, ok)
+			addresses := p.destinations(t.Context(), tc.authority, lookup)
+			if tc.want == "" && len(addresses) == 0 {
+				return
+			}
+			if len(addresses) != 1 || addresses[0] != tc.want {
+				t.Fatalf("got %q, want %q", addresses, tc.want)
 			}
 		})
 	}
@@ -47,7 +52,8 @@ func TestDNSChangeBetweenConnections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, unsafe := range []string{"10.1.2.3", "169.254.1.2", "127.0.0.1", "::1", "fe80::1", "fd00::1", "::ffff:192.168.1.1", "64:ff9b::7f00:1"} {
+	for _, unsafe := range []string{"10.1.2.3", "169.254.1.2", "127.0.0.1", "::1", "fe80::1", "fd00::1", "::ffff:192.168.1.1", "64:ff9b::7f00:1",
+		"100.64.0.1", "198.18.0.1", "2002::1", "2001::1"} {
 		t.Run(unsafe, func(t *testing.T) {
 			calls := 0
 			lookup := func(context.Context, string, string) ([]netip.Addr, error) {
@@ -59,8 +65,9 @@ func TestDNSChangeBetweenConnections(t *testing.T) {
 				return ips, nil
 			}
 			for i := 0; i < 2; i++ {
-				address, ok := p.destination(context.Background(), "artifacts.example:443", lookup)
-				if ok != (i == 0) || (ok && address != "8.8.8.8:443") {
+				addresses := p.destinations(t.Context(), "artifacts.example:443", lookup)
+				if (i == 0 && (len(addresses) != 1 || addresses[0] != "8.8.8.8:443")) ||
+					(i == 1 && len(addresses) != 0) {
 					t.Fatal("unexpected DNS decision")
 				}
 			}
@@ -74,11 +81,17 @@ func TestConnectTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 	lookup := func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
+		return []netip.Addr{netip.MustParseAddr("2606:4700::1"), netip.MustParseAddr("8.8.8.8")}, nil
 	}
+	attempts := 0
 	dial := func(_ context.Context, network, address string) (net.Conn, error) {
-		if network != "tcp" || address != "8.8.8.8:443" {
-			t.Errorf("unexpected dial %q", address)
+		attempts++
+		if attempts == 1 && network == "tcp" && address == "[2606:4700::1]:443" {
+			return nil, errors.New("test: first address unreachable")
+		}
+		if attempts != 2 || network != "tcp" || address != "8.8.8.8:443" {
+			t.Errorf("unexpected dial %d to %q over %q", attempts, address, network)
+			return nil, errors.New("test: unexpected dial")
 		}
 		a, b := net.Pipe()
 		go func() {
