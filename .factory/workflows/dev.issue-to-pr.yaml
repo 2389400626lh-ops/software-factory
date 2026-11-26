@@ -1,0 +1,103 @@
+# yaml-language-server: $schema=../.schemas/workflow-template.schema.json
+# Issue to pull request, for this repository. It extends the built-in template
+# dev.issue-to-pr@1, and only says what differs from it: maps merge by key, stages by `id`.
+# `factory explain dev.issue-to-pr` prints the whole workflow and where each value comes from.
+#
+#   triage     an agent classifies the issue and sets its risk (low, medium, high)
+#   plan       for medium and high risk, an agent writes a short plan...
+#   plan_review  ...that the requester approves before any code is written
+#   implement  an agent changes the code in a sandbox; the gates below check it, and a failing
+#              gate goes back to the agent with what failed, at most twice
+#   open_pr    the factory opens a draft pull request, and CI runs on it
+#   review     a person approves exactly the change the gates checked
+#   mark_ready, merge   the factory marks the pull request ready and merges it
+#   verify_live  the merge commit's `CI passed` on main is watched for 30 minutes
+#
+# The agents are Markdown files in ../agents/ (triage.md, plan.md, implement.md).
+# `factory simulate --title "…"` walks this workflow without running anything.
+#
+# This is version 2 so it doesn't replace the built-in version 1 it extends; a run uses the
+# highest version. Values marked "the owner may change" are conservative dogfooding choices.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata:
+  name: dev.issue-to-pr
+  domain: software
+  version: 2
+  description: An issue, triaged, planned when risky, implemented by an agent, gated, reviewed and merged.
+extends: dev.issue-to-pr@1
+spec:
+  # Every stage runs in the agent runner (../runners/agent.yaml): the `claude` CLI and this
+  # workspace's toolchain and dependencies. The implement stage's gates run there too.
+  #
+  # The limits a run stops at. They live here, not in factory.yaml, because the template sets
+  # all three in its own defaults and a workflow's defaults win over factory.yaml's. The owner
+  # may change them:
+  #   max_cost_usd      10 per run (the template's 15). Enforced by the model proxy when
+  #                     `factory up` has a price table (--prices), and by the `claude` CLI itself
+  #                     per attempt in any case.
+  #   max_minutes       45 minutes of agent time per run (the template's 60). Time waiting for a
+  #                     person doesn't count.
+  #   max_gate_retries  2: a failing gate goes back to the agent at most twice (the template's).
+  # There is no token cap to set in a workflow; see factory.yaml's budgets.
+  defaults:
+    runner: agent
+    limits: { max_cost_usd: 10, max_minutes: 45, max_gate_retries: 2 }
+
+  # The model of each agent stage, through the model proxy (Anthropic models only, since the
+  # harness is claude-code). The owner may change them:
+  #   triage     Claude Sonnet 5.5, the harness's default: a short read-only pass. Its risk
+  #              can only raise the tier the rules give, and every change is reviewed anyway.
+  #   plan       Claude Opus 5.5: the plan is what the owner approves for medium and high risk,
+  #              and it has to be right about this repository's lanes and contracts.
+  #   implement  Claude Opus 5.5: the change itself, under strict rules (erasable TypeScript, two
+  #              test runners, signed-off commits); most of a run's cost is here.
+  # Opus 5.5 lists at twice Sonnet 5.5's price per token ($4/$20 against $2/$10 per million input
+  # and output tokens, November 2026), well inside the per-run cap. All-Sonnet is the cheaper
+  # option; Fable 5.2 costs twice Opus 5.5 again and isn't needed for changes this size.
+  stages:
+    - id: triage
+      model: anthropic/claude-sonnet-5-5
+    - id: plan
+      model: anthropic/claude-opus-5-5
+    - id: implement
+      model: anthropic/claude-opus-5-5
+      # The gates the change must pass, cheapest first: the static ones, then this repository's
+      # commands (the agent runner's verify_commands), then fail_to_pass. `tests`, `fail_to_pass`
+      # and the static gates come from the template (same command, timeout and enforcement
+      # `factory init` writes); `typecheck` and `lint` are ../gates/typecheck.yaml and lint.yaml.
+      gates:
+        - protected_paths
+        - diff_limits
+        - secret_scan
+        - tests
+        - typecheck
+        - lint
+        - fail_to_pass
+      # Left out on purpose:
+      #   required_checks  `CI passed` can't be a gate here. These gates run before the pull
+      #                    request exists, and CI runs only on pull requests and on main, so the
+      #                    gate would wait 45 minutes for a check that never starts, and fail.
+      #                    CI still guards the merge: branch protection requires `CI passed`, so
+      #                    the factory can't merge until it is green (docs/dogfooding.md).
+      #   ai_review        needs a judge model from another vendor (an OpenAI key); not set up.
+
+  gates:
+    # The template's protected_paths lists .factory/** and .github/workflows/**; this adds the
+    # globs in ../policy/protected-paths.txt, which verify.pull-request uses too.
+    protected_paths: { paths_file: policy/protected-paths.txt }
+    # After the merge: watch the merge commit's `CI passed` on main (CI runs on every push to
+    # main). Advisory, as in the template: a failure is recorded on the run and in the ledger
+    # but opens no revert pull request. The owner may raise it to hard_mandatory once CI on main
+    # reliably finishes inside the 30-minute window; a failure then opens a revert for review.
+    post_merge_ci: { checks: ["CI passed"] }
+
+  # Solo mode, as `factory init` writes it: the owner is this repository's only contributor. You
+  # label the issue and you review the agent's change, so the reviews can't exclude the requester
+  # or the run's initiator: that would be you. The agent, and the bot that pushed for it, still
+  # never approve. High risk needs one approver here instead of two. With a second maintainer,
+  # delete this block: the template's reviews then exclude the requester and the initiator, and
+  # high risk needs two approvers.
+  approvals:
+    review: { exclude: [agent, last_pusher] }
+    review_high: { count: 1, exclude: [agent, last_pusher] }

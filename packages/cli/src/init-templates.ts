@@ -328,12 +328,22 @@ ${commands.join("\n")}`
   #   verify_commands: { test: "make test" }
   # then add a \`command\` gate that runs \`{{ runner.verify_commands.test }}\` (see the README).`;
   const found = stack.evidence.map((e) => `#   ${e}`).join("\n");
-  return `# The sandbox the gates run in. Written by \`factory init\` from what it found here:
+  const installed = `the installed dependencies${stack.commands.install ? ` (\`${stack.commands.install}\`)` : ""}`;
+  const needs = input.verifyOnly
+    ? `# The sandbox has no network and no credentials. So the image must already hold the toolchain,
+# ${installed} and Python 3.12+, which the sandbox's
+# process wrapper needs. Build it from the base branch, outside the sandbox;
+# action/runner/Dockerfile in the software-factory repository is a worked example.`
+    : `# The sandbox has no network and no credentials. So the image must already hold the toolchain,
+# ${installed} and Python 3.12+, which the sandbox's
+# process wrapper needs, and, because the agents run in it too, git and the \`claude\` CLI at a
+# pinned version. Build it from the base branch, outside the sandbox. In the software-factory
+# repository, action/runner/Dockerfile.agent is a worked example for agents, and
+# action/runner/Dockerfile one for the gates alone.`;
+  return `# The sandbox the gates${input.verifyOnly ? "" : " and the agents"} run in. Written by \`factory init\` from what it found here:
 ${found}
 #
-# The sandbox has no network and no credentials. So the image must already hold the toolchain,
-# the installed dependencies${stack.commands.install ? ` (\`${stack.commands.install}\`)` : ""} and Python 3.12+, which the sandbox's
-# process wrapper needs. Build it from the base branch, outside the sandbox.
+${needs}
 apiVersion: factory/v1beta1
 kind: Runner
 metadata: { name: default }
