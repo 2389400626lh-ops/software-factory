@@ -53,7 +53,9 @@ if (!hasGo)
         while (!existsSync(socketPath) && child.exitCode === null && Date.now() < deadline)
           await new Promise((r) => setTimeout(r, 25));
         const client = createGitProxyClient({ socketPath });
-        const expiresAt = Date.now() + 60_000;
+        const expiresAt = Date.now() + 2_000;
+        const maxExpiresAt = expiresAt + 60_000;
+        let credentialCalls = 0;
         const req = {
           runId: "run-binary",
           stage: { id: "implement", attempt: 1 },
@@ -62,13 +64,21 @@ if (!hasGo)
           pushRefs: [],
           reach: "loopback" as const,
           expiresAt,
-          credential: async () => ({
-            ok: true as const,
-            value: { token: "test-token-binary", expiresAt },
-          }),
+          maxExpiresAt,
+          credential: async () => {
+            credentialCalls++;
+            return {
+              ok: true as const,
+              value:
+                credentialCalls === 1
+                  ? { token: "test-token-binary", expiresAt: expiresAt + 1000 }
+                  : { token: "test-token-renewed", expiresAt: maxExpiresAt },
+            };
+          },
         };
         const invalid = await client.open({ ...req, pushRefs: ["refs/heads/main"] });
         expect(!invalid.ok && invalid.error.code).toBe("bad_request");
+        credentialCalls = 0;
         const session = await client.open(req);
         if (!session.ok) throw new Error(session.error.message);
         const { id, remoteUrl } = session.value;
@@ -81,8 +91,48 @@ if (!hasGo)
             `Basic ${Buffer.from("x-access-token:test-token-binary").toString("base64")}`,
         ).toBe(true);
         expect(await client.pushes(id)).toEqual({ ok: true, value: [] });
+        const renewedExpiry = expiresAt + 30_000;
+        expect(await client.extend(id, renewedExpiry)).toEqual({
+          ok: true,
+          value: { expiresAt: renewedExpiry },
+        });
+        expect(await client.extend(id, expiresAt)).toMatchObject({
+          ok: false,
+          error: { code: "bad_request" },
+        });
+        expect(await client.extend(id, maxExpiresAt + 1)).toMatchObject({
+          ok: false,
+          error: { code: "bad_request" },
+        });
+        expect(await client.freeze(id)).toEqual({ ok: true, value: { frozen: true } });
+        const oldSha = "a".repeat(40);
+        const newSha = "b".repeat(40);
+        const ref = "refs/heads/factory/run-binary/implement";
+        const line = `${oldSha} ${newSha} ${ref}\0report-status`;
+        const refusal = await fetch(`${remoteUrl}/git-receive-pack`, {
+          method: "POST",
+          headers: { "content-type": "application/x-git-receive-pack-request" },
+          body: `${(line.length + 4).toString(16).padStart(4, "0")}${line}0000PACK`,
+        });
+        expect(await refusal.text()).toContain("git session is frozen");
+        const pushes = await client.pushes(id);
+        expect(pushes).toMatchObject({
+          ok: true,
+          value: [{ ref, oldSha, newSha, accepted: false, reason: "frozen" }],
+        });
+        // The original credential covered the old session deadline. Extending
+        // must restart refresh scheduling and keep the watch past that deadline.
+        await new Promise((resolve) => setTimeout(resolve, Math.max(0, expiresAt - Date.now())));
+        const refreshed = await fetch(url);
+        expect(refreshed.status).toBe(200);
+        await refreshed.text();
+        expect(
+          authorization ===
+            `Basic ${Buffer.from("x-access-token:test-token-renewed").toString("base64")}`,
+        ).toBe(true);
         await client.close(id);
         expect((await fetch(url)).status).toBe(404);
+        expect(await client.pushes(id)).toEqual(pushes);
         expect(
           logs.includes("test-token") || logs.includes(remoteUrl.split("/").at(-1) ?? remoteUrl),
         ).toBe(false);

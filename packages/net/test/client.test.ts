@@ -356,6 +356,41 @@ describe("git sessions over the Unix socket", () => {
     expect(seen.map((x) => x.method)).toEqual(["POST", "DELETE"]);
   });
 
+  it("keeps the renewed deadline when an earlier open reply arrives late", async () => {
+    const expiresAt = Date.now() + 30_000;
+    const maxExpiresAt = expiresAt + 60_000;
+    const session = { ...remote, expiresAt };
+    const sendReopen = Promise.withResolvers<() => void>();
+    let opens = 0;
+    handler = (req, body, res) => {
+      if (req.method === "DELETE") return res.writeHead(204).end();
+      if (req.url?.endsWith("/extend")) return reply(200, body)(req, body, res);
+      const send = () => reply(201, JSON.stringify(session))(req, body, res);
+      if (++opens === 1) return send();
+      sendReopen.resolve(send);
+    };
+    const client = createGitProxyClient({ socketPath });
+    const request = {
+      ...scope,
+      expiresAt,
+      maxExpiresAt,
+      credential: async () => ({
+        ok: true as const,
+        value: { token: "test-token-local", expiresAt: maxExpiresAt },
+      }),
+    };
+    expect((await client.open(request)).ok).toBe(true);
+    const reopened = client.open(request);
+    const release = await sendReopen.promise;
+    expect((await client.extend(remote.id, maxExpiresAt)).ok).toBe(true);
+    release();
+    expect(await reopened).toEqual({
+      ok: true,
+      value: { ...remote, expiresAt: maxExpiresAt },
+    });
+    await client.close(remote.id);
+  });
+
   it("finishes closing an unknown session when its socket is gone", async () => {
     const client = createGitProxyClient({ socketPath: `${socketPath}.missing`, timeoutMs: 100 });
     await client.close("unknown-session");

@@ -104,11 +104,12 @@ func copyGit(w io.Writer, r io.Reader, secrets []string) error {
 func (p *Proxy) forward(r *http.Request, s *session, svc service, body io.Reader, length int64) (*http.Response, Credential, func(), error) {
 	p.mu.Lock()
 	c := s.credential
+	live := s.live(time.Now())
 	p.mu.Unlock()
 	ctx, cancel := context.WithDeadline(r.Context(), time.UnixMilli(c.ExpiresAt))
 	stop := context.AfterFunc(s.ctx, cancel)
 	done := func() { stop(); cancel() }
-	if s.ctx.Err() != nil || !validCredential(c) {
+	if !live || s.ctx.Err() != nil || !validCredential(c) {
 		return nil, c, done, ErrMissing
 	}
 	req, err := http.NewRequestWithContext(ctx, r.Method, s.upstream+svc.path, body)
@@ -142,11 +143,19 @@ func (p *Proxy) forward(r *http.Request, s *session, svc service, body io.Reader
 func (p *Proxy) receive(w http.ResponseWriter, r *http.Request, s *session, svc service, secret string) {
 	s.receiveMu.Lock()
 	defer s.receiveMu.Unlock()
-	if s.ctx.Err() != nil {
+	p.mu.Lock()
+	live, frozen := s.live(time.Now()), s.frozen
+	p.mu.Unlock()
+	if !live {
 		http.NotFound(w, r)
 		return
 	}
 	if len(r.Header.Values("Content-Encoding")) != 0 {
+		if frozen {
+			p.recordUnparsedPush(s, "frozen")
+			http.Error(w, "factory: git session is frozen", http.StatusForbidden)
+			return
+		}
 		p.recordUnparsedPush(s, "unsupported_encoding")
 		http.Error(w, "factory: unsupported push encoding", 415)
 		return
@@ -179,6 +188,8 @@ func (p *Proxy) receive(w http.ResponseWriter, r *http.Request, s *session, svc 
 		denied = denied || entry.Reason != ""
 	}
 	switch {
+	case frozen:
+		u.freeze()
 	case len(u.updates) > remaining:
 		u.reject("record_limit")
 	case u.reason != "":
@@ -202,6 +213,10 @@ func (p *Proxy) receive(w http.ResponseWriter, r *http.Request, s *session, svc 
 	} else {
 		p.mu.Lock()
 		s.record(u.updates)
+		if s.pushInFlight != nil {
+			close(s.pushInFlight)
+			s.pushInFlight = nil
+		}
 		p.mu.Unlock()
 	}
 	// A chunked Git client may still be sending its pack. Finish reading
@@ -231,6 +246,14 @@ func (p *Proxy) forwardPack(r *http.Request, s *session, svc service, reader io.
 	}
 	cmd := u.commands()
 	body := io.MultiReader(bytes.NewReader(cmd), bytes.NewReader(pack))
+	p.mu.Lock()
+	if s.frozen {
+		p.mu.Unlock()
+		u.freeze()
+		return
+	}
+	s.pushInFlight = make(chan struct{})
+	p.mu.Unlock()
 	res, _, done, err := p.forward(r, s, svc, body, int64(len(cmd))+int64(len(pack)))
 	defer done()
 	if err != nil {
