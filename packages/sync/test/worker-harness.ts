@@ -184,6 +184,16 @@ export function agent(
       });
       if (!opened.ok) return { kind: "failed", error: opened.error, retryable: true, usage };
       const session = opened.value;
+      // A resumed session restores its state archive first: from this worker's store, or the
+      // coordinator's under the lease (`WORKER_ROUTES.blob` GET).
+      const archive = req.resume?.stateArchive;
+      if (archive && !(await blobs().get(archive.hash)))
+        return {
+          kind: "failed",
+          error: { code: "archive_missing", message: "the resume archive can't be read" },
+          retryable: true,
+          usage,
+        };
       if (step === "hang") {
         while (!hooks.signal.aborted && (await hooks.heartbeat()))
           await new Promise((r) => setTimeout(r, 1));
@@ -208,6 +218,10 @@ export function agent(
         hash: transcript,
         mediaType: "application/x-ndjson",
       };
+      const stateArchive = {
+        hash: await blobs().put(`state of ${req.runId}`, "application/x-tar"),
+        mediaType: "application/x-tar",
+      };
       if (typeof step === "object" && "question" in step)
         return {
           kind: "question",
@@ -225,6 +239,7 @@ export function agent(
             turns: 1,
             cwd: "/workspace",
             stateFiles: [],
+            stateArchive,
             usage: {
               inputTokens: 0,
               outputTokens: 0,

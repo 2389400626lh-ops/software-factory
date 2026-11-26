@@ -251,7 +251,7 @@ describe("push evidence", () => {
   });
 
   it("accepts a resumed attempt that pushed nothing against the run's accepted head", async () => {
-    const { c, alice, runId } = await setupOne();
+    const { c, alice, bob, runId } = await setupOne();
     const head = "a1".repeat(20);
     // Attempt 1 saves its work (a push) and asks a question.
     alice.executor.script.push({ question: "Which branch?", push: head });
@@ -271,13 +271,17 @@ describe("push evidence", () => {
       { kind: "answer", questionId: v.current.questionId, text: "main" },
       v.workItem.requester,
     );
-    // Attempt 2's agent made no new commit: its session records no push.
-    alice.executor.script.push({ unchanged: head });
-    await alice.runner.poll();
-    await alice.settle();
+    // Attempt 2 runs on bob, who never held the session's state: he reads the resume archive
+    // from the coordinator under his lease. His agent made no new commit: no push in his session.
+    bob.executor.script.push({ unchanged: head });
+    await bob.runner.poll();
+    await bob.settle();
     await tick(c, 1);
     v = await c.t.view(runId);
-    expect(alice.errors).toEqual([]);
+    expect(bob.errors).toEqual([]);
+    const resumed = bob.executor.requests[0];
+    expect(resumed?.resume?.stateArchive?.hash).toMatch(/^sha256:/);
+    expect(await bob.local.get(resumed?.resume?.stateArchive?.hash ?? "")).not.toBeNull();
     expect(v.artifacts.change?.git?.commit).toBe(head);
     expect(v.status).toBe("succeeded");
   });
@@ -313,6 +317,30 @@ describe("push evidence", () => {
       ok: false,
       error: { code: "not_allowed" },
     });
+  });
+});
+
+describe("lease blobs", () => {
+  it("serve only what the lease's request names, and only to the lease's holder", async () => {
+    const { c, alice, bob } = await setupOne();
+    const a = await claimed(alice, "c-1");
+    // Held by the coordinator, but not named by this request.
+    const held = await c.t.blobs.put("someone else's evidence", "text/plain");
+    await expect(alice.remote(a.lease.fence).get(held)).rejects.toThrow(/403/);
+    // Another worker can't upload or read under alice's lease.
+    await expect(bob.remote(a.lease.fence).put("x", "text/plain")).rejects.toThrow(/403/);
+    // Bytes that don't hash to their name are refused before anything is stored.
+    const transport = alice.link.transport;
+    const sent = await transport.request(
+      { transport: "tailnet", host: "mini" },
+      {
+        method: "PUT",
+        path: `/worker/blobs/${held}`,
+        headers: { "x-factory-lease": JSON.stringify(a.lease.fence) },
+        body: new TextEncoder().encode("not those bytes"),
+      },
+    );
+    expect(sent.ok && sent.value.status).toBe(400);
   });
 });
 
