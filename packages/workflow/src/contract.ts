@@ -297,6 +297,11 @@ export type GitSessionRequest = {
   /** The session stops working at this time (ms since the epoch). */
   expiresAt: number;
   /**
+   * The latest `extend` may move `expiresAt` to: the attempt's hard cap (ms since the epoch).
+   * Absent: the session's expiry is fixed (P2-06b; ADR-0014, grants renewed with the lease).
+   */
+  maxExpiresAt?: number;
+  /**
    * Where the sandbox connects from. `loopback`: the same host or an SSH reverse tunnel.
    * `docker`: a container on this host (`host.docker.internal` or the bridge gateway).
    */
