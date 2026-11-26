@@ -90,11 +90,12 @@ if (parsed.command === "gate" || parsed.command === "ledger") {
   parsed.command === "validate" ||
   parsed.command === "init" ||
   parsed.command === "simulate" ||
-  parsed.command === "replay"
+  parsed.command === "replay" ||
+  parsed.command === "findings"
 ) {
   const outcome = await runAsync(argv, {
     cwd: process.cwd(),
-    // Only replay reads a store, so the driver loads when it is asked for.
+    // Only replay and findings read a store, so the driver loads when it is asked for.
     openStore: async (path: string) => openSqlite(await sqlite(), path),
   });
   if (outcome.stdout) process.stdout.write(outcome.stdout);

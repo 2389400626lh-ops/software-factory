@@ -1,0 +1,305 @@
+{
+  "window": {
+    "from": "2026-11-18T00:00:00.000Z",
+    "to": "2026-11-25T00:00:00.000Z"
+  },
+  "entries": 22,
+  "thresholds": {
+    "repeatedFailure": {
+      "count": 5,
+      "withinDays": 7
+    },
+    "flakyTest": {
+      "runs": 3
+    },
+    "editedBeforeMerge": {
+      "runs": 3,
+      "percent": 50
+    },
+    "costPerAccepted": {
+      "usd": 5,
+      "minRuns": 3
+    },
+    "judgeDisagreement": {
+      "runs": 3
+    },
+    "reverted": {
+      "runs": 1
+    }
+  },
+  "findings": [
+    {
+      "id": "repeated_failure/tests/tests%3Aapi.test.ts%3Atimes_out",
+      "kind": "repeated_failure",
+      "signal": "the same gate-failure fingerprint, again and again",
+      "title": "Gate tests failed with the same fingerprint 6 times in 4 runs",
+      "subject": {
+        "gate": "tests",
+        "fingerprint": "tests:api.test.ts:times_out"
+      },
+      "count": 6,
+      "threshold": "5 or more within 7 days",
+      "measures": {
+        "occurrences": 6,
+        "runs": 4
+      },
+      "taskKinds": ["bugfix"],
+      "firstSeen": "2026-11-18T09:00:00.000Z",
+      "lastSeen": "2026-11-21T09:00:00.000Z",
+      "runs": [
+        {
+          "runId": "r_a1",
+          "entryId": "le_a1",
+          "at": "2026-11-18T09:00:00.000Z",
+          "outcome": "accepted_untouched",
+          "url": "https://github.com/acme/web/issues/a1"
+        },
+        {
+          "runId": "r_a2",
+          "entryId": "le_a2",
+          "at": "2026-11-19T09:00:00.000Z",
+          "outcome": "accepted_untouched",
+          "url": "https://github.com/acme/web/issues/a2"
+        },
+        {
+          "runId": "r_a3",
+          "entryId": "le_a3",
+          "at": "2026-11-20T09:00:00.000Z",
+          "outcome": "rejected",
+          "url": "https://github.com/acme/web/issues/a3"
+        },
+        {
+          "runId": "r_a4",
+          "entryId": "le_a4",
+          "at": "2026-11-21T09:00:00.000Z",
+          "outcome": "pending",
+          "url": "https://github.com/acme/web/issues/a4"
+        }
+      ],
+      "proposal": "A Convention record or skill for that profile; a pre-check the agent should run; a `dev` work item to fix a flaky test."
+    },
+    {
+      "id": "flaky_test/tests/e2e%2Fcheckout.spec.ts",
+      "kind": "flaky_test",
+      "signal": "a test that fails, then passes on a rerun",
+      "title": "Test e2e/checkout.spec.ts was flaky in 3 runs",
+      "subject": {
+        "gate": "tests",
+        "test": "e2e/checkout.spec.ts"
+      },
+      "count": 3,
+      "threshold": "flaky in 3 or more runs",
+      "measures": {
+        "runs": 3
+      },
+      "taskKinds": ["bugfix"],
+      "firstSeen": "2026-11-19T12:00:00.000Z",
+      "lastSeen": "2026-11-22T12:00:00.000Z",
+      "runs": [
+        {
+          "runId": "r_f1",
+          "entryId": "le_f1",
+          "at": "2026-11-19T12:00:00.000Z",
+          "outcome": "accepted_untouched",
+          "url": "https://github.com/acme/web/issues/f1"
+        },
+        {
+          "runId": "r_f2",
+          "entryId": "le_f2",
+          "at": "2026-11-20T12:00:00.000Z",
+          "outcome": "accepted_untouched",
+          "url": "https://github.com/acme/web/issues/f2"
+        },
+        {
+          "runId": "r_f3",
+          "entryId": "le_f3",
+          "at": "2026-11-22T12:00:00.000Z",
+          "outcome": "accepted_untouched",
+          "url": "https://github.com/acme/web/issues/f3"
+        }
+      ],
+      "proposal": "A `dev` work item to fix the flaky test."
+    },
+    {
+      "id": "edited_before_merge/docs",
+      "kind": "edited_before_merge",
+      "signal": "edits people made before merging",
+      "title": "3 runs of 4 accepted for docs needed edits first",
+      "subject": {
+        "taskKind": "docs"
+      },
+      "count": 3,
+      "threshold": "3 or more runs, and 50% or more of those accepted",
+      "measures": {
+        "accepted": 4,
+        "acceptedAfterEdits": 3,
+        "percent": 75,
+        "edits": 6
+      },
+      "taskKinds": ["docs"],
+      "firstSeen": "2026-11-19T15:00:00.000Z",
+      "lastSeen": "2026-11-21T15:00:00.000Z",
+      "runs": [
+        {
+          "runId": "r_d1",
+          "entryId": "le_d1",
+          "at": "2026-11-19T15:00:00.000Z",
+          "outcome": "accepted_after_edits",
+          "url": "https://github.com/acme/web/issues/d1"
+        },
+        {
+          "runId": "r_d2",
+          "entryId": "le_d2",
+          "at": "2026-11-20T15:00:00.000Z",
+          "outcome": "accepted_after_edits",
+          "url": "https://github.com/acme/web/issues/d2"
+        },
+        {
+          "runId": "r_d3",
+          "entryId": "le_d3",
+          "at": "2026-11-21T15:00:00.000Z",
+          "outcome": "accepted_after_edits",
+          "url": "https://github.com/acme/web/issues/d3"
+        }
+      ],
+      "proposal": "Conventions or skills that would have avoided those edits."
+    },
+    {
+      "id": "costly_outcomes/openai%2Fgpt-6.2-sol",
+      "kind": "costly_outcomes",
+      "signal": "cost per accepted outcome, by stage and model",
+      "title": "Model openai/gpt-6.2-sol spent $13.50 on 3 decided runs with none accepted",
+      "subject": {
+        "model": "openai/gpt-6.2-sol"
+      },
+      "count": 3,
+      "threshold": "$5.00 or more per accepted run (or spent with none accepted), over 3 or more decided runs",
+      "measures": {
+        "runs": 3,
+        "accepted": 0,
+        "usd": 13.5,
+        "usdPerAccepted": null
+      },
+      "taskKinds": ["refactor"],
+      "firstSeen": "2026-11-20T18:00:00.000Z",
+      "lastSeen": "2026-11-22T18:00:00.000Z",
+      "runs": [
+        {
+          "runId": "r_c1",
+          "entryId": "le_c1",
+          "at": "2026-11-20T18:00:00.000Z",
+          "outcome": "rejected",
+          "url": "https://github.com/acme/web/issues/c1"
+        },
+        {
+          "runId": "r_c2",
+          "entryId": "le_c2",
+          "at": "2026-11-21T18:00:00.000Z",
+          "outcome": "abandoned",
+          "url": "https://github.com/acme/web/issues/c2"
+        },
+        {
+          "runId": "r_c3",
+          "entryId": "le_c3",
+          "at": "2026-11-22T18:00:00.000Z",
+          "outcome": "rejected",
+          "url": "https://github.com/acme/web/issues/c3"
+        }
+      ],
+      "proposal": "A cheaper model or a different harness for the stage."
+    },
+    {
+      "id": "judge_disagreement/ai_review",
+      "kind": "judge_disagreement",
+      "signal": "the LLM judge disagreeing with people",
+      "title": "People overruled judge ai_review in 4 runs of 4",
+      "subject": {
+        "gate": "ai_review"
+      },
+      "count": 4,
+      "threshold": "overruled in 3 or more runs",
+      "measures": {
+        "decidedByPeople": 4,
+        "overruled": 4,
+        "failedButAccepted": 3,
+        "passedButRejected": 1,
+        "percent": 100
+      },
+      "taskKinds": ["bugfix"],
+      "firstSeen": "2026-11-18T09:00:00.000Z",
+      "lastSeen": "2026-11-23T10:00:00.000Z",
+      "runs": [
+        {
+          "runId": "r_a1",
+          "entryId": "le_a1",
+          "at": "2026-11-18T09:00:00.000Z",
+          "outcome": "accepted_untouched",
+          "url": "https://github.com/acme/web/issues/a1"
+        },
+        {
+          "runId": "r_a2",
+          "entryId": "le_a2",
+          "at": "2026-11-19T09:00:00.000Z",
+          "outcome": "accepted_untouched",
+          "url": "https://github.com/acme/web/issues/a2"
+        },
+        {
+          "runId": "r_a3",
+          "entryId": "le_a3",
+          "at": "2026-11-20T09:00:00.000Z",
+          "outcome": "rejected",
+          "url": "https://github.com/acme/web/issues/a3"
+        },
+        {
+          "runId": "r_j1",
+          "entryId": "le_j1",
+          "at": "2026-11-23T10:00:00.000Z",
+          "outcome": "accepted_untouched",
+          "url": "https://github.com/acme/web/issues/j1"
+        }
+      ],
+      "proposal": "A rubric change, or keep the judge advisory."
+    },
+    {
+      "id": "reverted/acme%2Fapi/perf",
+      "kind": "reverted",
+      "signal": "reverts traced to runs",
+      "title": "2 changes for perf in acme/api reverted after landing",
+      "subject": {
+        "repo": "acme/api",
+        "taskKind": "perf"
+      },
+      "count": 2,
+      "threshold": "1 or more reverted",
+      "measures": {
+        "reverted": 2
+      },
+      "taskKinds": ["perf"],
+      "firstSeen": "2026-11-23T11:00:00.000Z",
+      "lastSeen": "2026-11-24T11:00:00.000Z",
+      "runs": [
+        {
+          "runId": "r_r1",
+          "entryId": "le_r1",
+          "at": "2026-11-23T11:00:00.000Z",
+          "outcome": "reverted",
+          "url": "https://github.com/acme/api/issues/r1"
+        },
+        {
+          "runId": "r_r2",
+          "entryId": "le_r2",
+          "at": "2026-11-24T11:00:00.000Z",
+          "outcome": "reverted",
+          "url": "https://github.com/acme/api/issues/r2"
+        }
+      ],
+      "proposal": "Tighten: a new gate, or a higher risk tier for those paths."
+    }
+  ],
+  "notMined": [
+    "review comments clustering on one theme",
+    "the same question asked repeatedly (awaiting_input)",
+    "resources.request calls for the same skill or tool",
+    "context packs cut off by their token budget"
+  ]
+}

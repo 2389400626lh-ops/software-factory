@@ -4,6 +4,12 @@ import {
   type ExplainArgs,
   parseExplainArgs,
 } from "./explain-args.ts";
+import {
+  FINDINGS_USAGE,
+  FINDINGS_USAGE_LINE,
+  type FindingsArgs,
+  parseFindingsArgs,
+} from "./findings-args.ts";
 import { GATE_USAGE, GATE_USAGE_LINE, type GateRunArgs, parseGateArgs } from "./gate-args.ts";
 import { APP_USAGE } from "./github-app.ts";
 import {
@@ -48,6 +54,7 @@ export type Parsed =
   | { command: "up"; args: UpArgs }
   | { command: "gate"; args: GateRunArgs }
   | { command: "ledger"; args: LedgerImportArgs }
+  | { command: "findings"; args: FindingsArgs }
   | { command: "help" }
   | { command: "version" }
   | { command: "error"; message: string };
@@ -83,6 +90,13 @@ export function parseArgs(argv: readonly string[]): Parsed {
     return ledger.ok
       ? { command: "ledger", args: ledger.args }
       : { command: "error", message: ledger.message };
+  }
+  if (command === "findings") {
+    const findings = parseFindingsArgs(args);
+    if (findings === "help") return { command: "help" };
+    return findings.ok
+      ? { command: "findings", args: findings.args }
+      : { command: "error", message: findings.message };
   }
   if (command === "init") {
     const init = parseInitArgs(args);
@@ -167,6 +181,7 @@ Usage:
   ${APP_USAGE}
   ${GATE_USAGE_LINE}
   ${LEDGER_USAGE_LINE}
+  ${FINDINGS_USAGE_LINE}
 
 validate  Check .factory/ offline: schemas, references, extends chains and CEL expressions.
           For a factory that runs agents (one with .factory/agents/, or a workflow that extends
@@ -197,4 +212,5 @@ ${REPLAY_USAGE}
 ${SCHEMAS_USAGE}
 ${UP_USAGE}
 ${GATE_USAGE}
-${LEDGER_USAGE}`;
+${LEDGER_USAGE}
+${FINDINGS_USAGE}`;
