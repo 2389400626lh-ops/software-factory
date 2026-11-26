@@ -266,6 +266,16 @@
         "@agentrail/workflow": "workspace:*",
       },
     },
+    "packages/relay": {
+      "name": "@agentrail/relay",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/intake": "workspace:*",
+        "@agentrail/server": "workspace:*",
+        "@agentrail/store": "workspace:*",
+        "hono": "4.13.21",
+      },
+    },
     "packages/sandbox": {
       "name": "@agentrail/sandbox",
       "version": "0.0.0",
@@ -446,6 +456,8 @@
     "@agentrail/net": ["@agentrail/net@workspace:packages/net"],
 
     "@agentrail/redteam": ["@agentrail/redteam@workspace:packages/redteam"],
+
+    "@agentrail/relay": ["@agentrail/relay@workspace:packages/relay"],
 
     "@agentrail/sandbox": ["@agentrail/sandbox@workspace:packages/sandbox"],
 
