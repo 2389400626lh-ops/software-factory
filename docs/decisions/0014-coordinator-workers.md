@@ -115,6 +115,14 @@ Between a claim and the assignment the coordinator holds a lease it hasn't hande
 2. **Grant and open access** (the grant re-check, the git session, the model token, the data-plane grant, the broker), bounded by `min(ttl / 2, 10 s)` from the end of step 1. Past it, renewal stops, the claim is refused and handed back, and any access that completes later is revoked on arrival.
 3. **Commit,** in one store transaction under writer authority. Every grant is moved to the lease's new expiry and each move confirmed. The fence is checked, and the assignment goes out only if the lease and every grant have at least a quarter of the TTL left. The reply carries the confirmed `remainingMs` and expiries.
 
+**Round 6 (P2-F27, review P2-R1f):**
+- **A lease never shortens.** Core's `renew` keeps the later of the current expiry and `now + ttl`. A replay's final commit *reads* the lease (`confirm`) instead of renewing it, and is refused when a heartbeat has already taken up its assignment.
+- **The commit is authorised against the run.** The same transaction checks that the lease's record is open and that the run's current stage, attempt and lease are this lease's. A cancelled attempt is handed back, never out.
+- **A close frees capacity first.** The record is marked closed with every grant still owed, under writer authority, then the pool slot and core's lease are released, and only then are the adapters asked. Each grant clears its own debt; the sweep retries what is owed, skipping revocations still in flight.
+- **The broker answers plainly:** `renewed` (with its deadline), `no_token`, or `ended`. Its deadline is part of the quarter-TTL minimum, in milliseconds.
+- **Access work runs only under writer authority** (`leases.under`). Model token ids are the dispatcher's (`mt:<leaseId>`), recorded before the mint, so the current writer can revoke a token whose answer it never saw. A late grant re-checks authority on arrival.
+- **A refused release stops cleanup:** the refusal goes back to the worker, the lease runs out, and the sweep records the stall.
+
 **Losing authority is not a failure of ours.** A `not-authority` answer at any step returns `not_coordinator` and touches nothing: the current writer owns cleanup. Only our own refusals (deadline, too little time, a grant gone, access that failed) record `lease.released`, then revoke and release. A cached claim reply goes through the same grant, pool and commit checks before it is returned.
 
 ### Heartbeats and the worker's own deadline (M1)
