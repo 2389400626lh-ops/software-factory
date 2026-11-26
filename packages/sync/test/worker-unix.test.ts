@@ -8,8 +8,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AgentStageOutcome, gitChangeHash } from "@agentrail/workflow";
-import { afterEach, beforeEach, expect, it } from "vitest";
-import { SYNC_ROUTES } from "../src/contract.ts";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { SYNC_ROUTES, WORKER_ROUTES } from "../src/contract.ts";
 import { syncServer } from "../src/routes.ts";
 import { unixAuthenticator, unixListener, unixTransport } from "../src/unix.ts";
 import { leaseBlobs, workerClient } from "../src/worker-client.ts";
@@ -39,6 +39,7 @@ it("hello, claim, upload, push records and report reach the coordinator over a U
   });
   const up = await unixListener({ socketPath }).listen(serve, stop.signal);
   const transport = unixTransport({ node: "box-1" });
+  const request = vi.spyOn(transport, "request");
   const options = { transport, coordinator: up.address };
   const service = workerClient(options);
   const remote = leaseBlobs(options);
@@ -48,8 +49,12 @@ it("hello, claim, upload, push records and report reach the coordinator over a U
   const runId = await c.submit();
   const claimed = await service.claim(
     "box-1",
-    { claimId: "c-1", free: 1, waitMs: 0 },
+    { claimId: "c-1", free: 1, waitMs: 25_000 },
     new AbortController().signal,
+  );
+  expect(request).toHaveBeenLastCalledWith(
+    up.address,
+    expect.objectContaining({ path: WORKER_ROUTES.claim, timeoutMs: 170_000 }),
   );
   if (!claimed.ok || !claimed.value) throw new Error(`no assignment: ${JSON.stringify(claimed)}`);
   const a = claimed.value;
