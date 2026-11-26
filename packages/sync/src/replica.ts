@@ -11,7 +11,10 @@
  * Only a replica's store is disposable. Before it deletes anything, `rebuild` reads what the
  * store itself records being (core's authority record, written once): a coordinator's store, or
  * one that holds history no replica wrote (a Phase 1 store), is the only copy of a log, and is
- * refused whatever this process was configured as.
+ * refused whatever this process was configured as. Such a store never becomes a replica's
+ * either: core binds only an empty store to a coordinator (`follow`, `ingest`), and reading what
+ * a store is (`stored`) changes nothing in it, so a Phase 1 store this module was pointed at is
+ * still Phase 1's, for its coordinator to migrate.
  */
 import { mkdir, open as openFile, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -37,7 +40,7 @@ export interface ReplicaCore {
     authority: unknown,
   ): Promise<
     | { ok: true; epoch: number }
-    | { ok: false; error: "invalid-authority" | "not-replica" | "conflict" }
+    | { ok: false; error: "invalid-authority" | "not-replica" | "populated" | "conflict" }
   >;
   authority(): Promise<AuthorityState>;
   baseline(): Promise<Baseline | undefined>;
@@ -156,7 +159,9 @@ export async function replicaLog<E extends ReplicaCore>(
             "invalid",
             followed.error === "not-replica"
               ? "this store is a coordinator's, not a replica's"
-              : "the authority is malformed",
+              : followed.error === "populated"
+                ? "this store holds history no replica wrote: it follows no coordinator, and nothing in it was changed"
+                : "the authority is malformed",
           ),
         };
       }),

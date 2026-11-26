@@ -8,25 +8,24 @@ import {
   type NodeId,
   type Sha256,
 } from "@agentrail/contracts";
-import {
-  type EventStore,
-  journal,
-  type Pending,
-  PHASE1_SCHEMA,
-  type StoreTransaction,
-} from "@agentrail/store";
+import { type EventStore, journal, type Pending, type StoreTransaction } from "@agentrail/store";
 import {
   attemptsOf,
   earlierAttempt,
   effectKeyOf,
+  legacyEffectKeys,
   legacyEffects,
   link,
   recordAttempt,
 } from "./attempts.ts";
 import {
+  adopt,
   follow,
   type Identity,
   initial,
+  PromotedStore,
+  populated,
+  promoted,
   type Self,
   standing,
   storedRole,
@@ -66,6 +65,8 @@ import {
 import { projectionStore } from "./projections.ts";
 
 const component: Actor = { kind: "system", component: "coordinator" };
+/** The most due rows `dispatch` reads at a time while it passes held rows over. */
+const DUE_PAGE = 4096;
 
 export type EngineOptions = {
   /** Phase 1's `ingest`: the one origin that may relay user-attributed events. */
@@ -167,8 +168,18 @@ export function engine<C extends Json, S extends Views>(
    * nowhere else: it changes no row, so the queue a replica holds stays the coordinator's.
    */
   const held = new Map<string, number>();
-  /** The effect rows a Phase 1 store's migration carried: fixed once the store is migrated. */
-  let carried: Set<string> | undefined;
+  /**
+   * What a Phase 1 store's migration kept of its effects, fixed once the store is migrated: the
+   * rows it carried, and the keys of the effects its history asked for.
+   */
+  let carried: { rows: Set<string>; effects: Set<string> } | undefined;
+  const phase1 = async (tx: StoreTransaction) => {
+    carried ??= {
+      rows: new Set(await legacyEffects(tx)),
+      effects: new Set(await legacyEffectKeys(tx)),
+    };
+    return carried;
+  };
   /** Whether this engine has seen the store past its `start`. */
   let settled = false;
   const waiters = new Set<() => void>();
@@ -206,15 +217,16 @@ export function engine<C extends Json, S extends Views>(
    * A coordinator's first transaction on a store: the log's `start` commit, after the legacy
    * commits of whatever Phase 1 left (ADR-0018). One transaction, so a store is either as Phase
    * 1 left it or fully migrated. Returns whether it wrote.
+   *
+   * A replica's engine writes nothing here, whatever the store holds. A store becomes a
+   * replica's when it first follows a coordinator, and only an empty one does (`adopt`).
    */
   async function open(tx: StoreTransaction, now: number) {
     const stored = await storedRole(tx);
-    if (stored?.role === "replica") return false;
-    if (!stored && role === "replica") {
-      // A replica imports nothing. A Phase 1 binary must still never open what it writes.
-      if ((await tx.schema?.()) === PHASE1_SCHEMA) await tx.activateJournal?.();
-      return false;
-    }
+    if (stored?.role === "replica" || (!stored && role === "replica")) return false;
+    // Before the migration and before any binding: a refused store is left as it was.
+    const generation = await promoted(tx, self, stored);
+    if (generation !== undefined) throw new PromotedStore(generation);
     if (stored) {
       // A store started in solo mode takes the first transport identity it is run under.
       const { key, coordinator, writer } = stored.authority;
@@ -222,7 +234,11 @@ export function engine<C extends Json, S extends Views>(
       if (identity && !stored.identity && solo) await storeRole(tx, { ...stored, identity });
       return false;
     }
-    const baseline = await importLegacy(tx, node, now, maxCommitBytes);
+    const baseline = await importLegacy(tx, node, now, maxCommitBytes, (event) =>
+      (domain.intents?.(event).effects ?? []).flatMap(({ effectKey }) =>
+        effectKey === undefined ? [] : [effectKey],
+      ),
+    );
     const authority = initial(self);
     const hlc = await freshClock(tx, node, now);
     const change = { kind: "start", authority, baseline } as const;
@@ -457,14 +473,42 @@ export function engine<C extends Json, S extends Views>(
   async function marked(tx: StoreTransaction, row: Pending) {
     const effect = JSON.parse(row.body) as Effect;
     if (effect.redeliverAfterMs !== undefined) return { effect, legacy: false };
-    carried ??= new Set(await legacyEffects(tx));
-    if (!carried.has(row.key)) return { effect, legacy: false };
+    if (!(await phase1(tx)).rows.has(row.key)) return { effect, legacy: false };
     const cause = await tx.event(effect.cause);
     const intent = cause && domain.intents?.(cause).effects?.find((e) => e.key === row.key);
     if (intent?.redeliverAfterMs === undefined) return { effect, legacy: false };
     const { redeliverAfterMs, effectKey } = intent;
     const same = effectKey === undefined ? {} : { effectKey };
     return { effect: { ...effect, redeliverAfterMs, ...same }, legacy: true };
+  }
+  /**
+   * The effect rows due by `now` that aren't held, in queue order. They are read a page at a
+   * time from the first row on, so no query grows with the rows passed over: one that named
+   * them would stop at the number of parameters a database takes. The caller changes no queue
+   * row until it takes one, and then asks for no more; a row it holds back goes into `held`.
+   */
+  async function* dueEffects(
+    tx: StoreTransaction,
+    now: number,
+  ): AsyncGenerator<Pending, void, undefined> {
+    const due = tx.due?.bind(tx);
+    if (!due) {
+      // A store with no pages is asked for the next row past the ones seen.
+      const seen = new Set(held.keys());
+      for (;;) {
+        const row = await tx.next("effect", now, [...seen]);
+        // A store that can't pass a row over gives a held one again: nothing to take yet.
+        if (!row || seen.has(row.key)) return;
+        seen.add(row.key);
+        yield row;
+      }
+    }
+    // The first row is nearly always the one to take: ask for no more until it isn't.
+    for (let offset = 0, size = 1; ; offset += size, size = Math.min(size * 16, DUE_PAGE)) {
+      const rows = await due("effect", now, size, offset);
+      for (const row of rows) if (!held.has(row.key)) yield row;
+      if (rows.length < size) return;
+    }
   }
   return {
     /** This engine instance's id: new at every start, and named by each attempt it makes. */
@@ -560,6 +604,8 @@ export function engine<C extends Json, S extends Views>(
         const role = await storedRole(tx);
         if (role?.role === "coordinator" || (!role && self.role !== "replica"))
           return { ok: false, error: "invalid-commit" };
+        // A store with history and no authority record follows nobody, and is never made to.
+        if (!role && (await populated(tx))) return { ok: false, error: "not-followed" };
         const start = commit.authority?.authority;
         // Nothing followed yet: only `start` can say whom to follow.
         const following = role?.following ?? start;
@@ -644,7 +690,7 @@ export function engine<C extends Json, S extends Views>(
         if (baseline && !isDeepStrictEqual(baseline, carried)) refuse("baseline-mismatch");
         const watermark = await tx.get("clock", "hlc");
         if (!watermark || commit.hlc > watermark) await tx.put("clock", "hlc", commit.hlc);
-        await storeRole(tx, {
+        await (role ? storeRole : adopt)(tx, {
           role: "replica",
           following,
           legacy: carried,
@@ -667,7 +713,12 @@ export function engine<C extends Json, S extends Views>(
         return { ok: false, error: "invalid-authority" } as const;
       }
       if (!validAuthority(authority)) return { ok: false, error: "invalid-authority" } as const;
-      return run((tx) => follow(tx, self, authority), false);
+      return run<Awaited<ReturnType<typeof follow>>>(async (tx) => {
+        const followed = await follow(tx, self, authority);
+        // A refusal leaves the transaction, so nothing of a refused store changes.
+        if (!followed.ok) throw new Refusal(followed);
+        return followed;
+      }, false);
     },
     /** This engine's place on its store. */
     authority: () => run(async (tx) => (await standing(tx, self)).state, false),
@@ -679,14 +730,15 @@ export function engine<C extends Json, S extends Views>(
     /**
      * What the store itself is, whatever role this engine was started under: a coordinator's, a
      * replica's, or neither yet (nothing has started it or followed anything on it). `empty`:
-     * it holds no event and no commit. Whoever would delete a store asks this first.
+     * it holds nothing a log is made of (`populated`). Whoever would delete a store asks this
+     * first. It only reads: unlike this engine's other calls it is not the engine's first
+     * transaction, so it migrates nothing and binds nothing, on any store.
      */
     stored: () =>
-      run(async (tx) => {
+      store.transaction(async (tx) => {
         const role = (await storedRole(tx))?.role;
-        const empty = !(await journal(tx).head()) && (await tx.historyPage(0, 1)).length === 0;
-        return { ...(role ? { role } : {}), empty };
-      }, false),
+        return { ...(role ? { role } : {}), empty: !(await populated(tx)) };
+      }),
     /** The last commit in the log. */
     head: () => run((tx) => head(tx), false),
     /**
@@ -769,7 +821,8 @@ export function engine<C extends Json, S extends Views>(
      * this process started when an earlier process made that attempt. No time another process
      * wrote is compared (ADR-0018). It is a redelivery when the row was attempted before, when
      * another row of the same effect was (`effectKey`: the attempt may have landed, whichever row
-     * made it), or when Phase 1 left the row pending, having recorded no attempts at all.
+     * made it), or when Phase 1, which recorded no attempts at all, left the row pending or asked
+     * for the row's effect in a row it finished (a retry after the upgrade is a new row).
      *
      * A held row is passed over, never slept on, and nothing about it is written: the hold is
      * this process's, so the row a replica holds is still the coordinator's.
@@ -783,11 +836,7 @@ export function engine<C extends Json, S extends Views>(
         const mono = monotonic();
         for (const [key, until] of held) if (until <= mono) held.delete(key);
         for (const [key, until] of waits) if (until <= mono) waits.delete(key);
-        const passed = [...held.keys()];
-        for (;;) {
-          const row = await tx.next("effect", now, passed);
-          // A store that can't pass a row over gives a held one again: nothing to take yet.
-          if (!row || passed.includes(row.key)) return;
+        for await (const row of dueEffects(tx, now)) {
           const { effect, legacy } = await marked(tx, row);
           const { redeliverAfterMs: after, effectKey } = effect;
           const attempts = await attemptsOf(tx, row.key);
@@ -795,11 +844,14 @@ export function engine<C extends Json, S extends Views>(
             attempts.at(-1) ??
             (effectKey === undefined ? undefined : await earlierAttempt(tx, effectKey, row.key));
           const slot = effectKey === undefined ? `row:${row.key}` : `effect:${effectKey}`;
-          if (after !== undefined && (previous || legacy)) {
+          // Phase 1 recorded no attempt: of the row it left pending, or of the effect it asked
+          // for in a row it finished.
+          const unrecorded =
+            legacy || (effectKey !== undefined && (await phase1(tx)).effects.has(effectKey));
+          if (after !== undefined && (previous || unrecorded)) {
             const wait = (waits.get(slot) ?? started + after) - mono;
             if (wait > 0) {
               held.set(row.key, mono + wait);
-              passed.push(row.key);
               continue;
             }
           }
@@ -813,6 +865,7 @@ export function engine<C extends Json, S extends Views>(
           if (after !== undefined) waits.set(slot, monotonic() + after);
           return { job: { ...effect, attempt, ...(previous ? { previous } : {}) } };
         }
+        return undefined;
       });
       if (!claim) return { status: "idle" } as const;
       if ("refused" in claim) return { status: "idle", refused: claim.refused } as const;

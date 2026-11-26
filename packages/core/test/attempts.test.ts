@@ -220,6 +220,70 @@ for (const backend of backends)
     );
 
     it(
+      "takes the row behind more held rows than a statement takes parameters, and each held row once its wait has passed",
+      () =>
+        withStores(backend, async (open) => {
+          // SQLite binds 32,766 parameters to a statement; naming the held rows in the query
+          // stopped dispatch there. Postgres takes 65,535 and a round trip per row, so it gets
+          // enough rows to cross several of dispatch's pages.
+          const count = backend === "sqlite" ? 32_800 : 600;
+          const store = await open();
+          try {
+            const now = 1_000_000;
+            let mono = 0;
+            const app = coordinator(store, () => now, { monotonic: () => mono });
+            expect(await app.head()).toBeDefined();
+            // Lookups an earlier process attempted and left pending, written straight to the
+            // store: as many commands would take minutes. Each waits from this process's start.
+            await store.transaction(async (tx) => {
+              const earlier: EffectAttempt = { n: 1, incarnation: "earlier", at: 1 };
+              for (let i = 0; i < count; i++) {
+                const key = `lookup-${i}`;
+                const effect = { cause: "writer:1", stream: "board", key, request: key };
+                const body = JSON.stringify({ ...effect, redeliverAfterMs: AMBIGUITY });
+                await tx.enqueue({ kind: "effect", key, due: 0, body });
+                await tx.put("attempt", key, JSON.stringify([earlier]));
+              }
+            });
+            await app.handle(add("k1", "behind them all"));
+            await app.handle(add("k2", "and one more"));
+            const taken: string[] = [];
+            const deliver = async (effect: Delivered) => {
+              taken.push(effect.key);
+              return null;
+            };
+            // The first pass holds every lookup, and the second passes them over as held.
+            expect(await app.dispatch(deliver)).toEqual({
+              status: "recorded",
+              key: "post-writer:1",
+            });
+            expect(await app.dispatch(deliver)).toEqual({
+              status: "recorded",
+              key: "post-writer:2",
+            });
+            expect(await app.dispatch(deliver)).toEqual({ status: "idle" });
+            mono = AMBIGUITY - 1;
+            expect(await app.dispatch(deliver)).toEqual({ status: "idle" });
+            expect(await app.attempts("lookup-0")).toHaveLength(1);
+            // The wait over, they go in queue order, each with the attempt it waited out.
+            mono = AMBIGUITY;
+            expect(await app.dispatch(deliver)).toEqual({ status: "recorded", key: "lookup-0" });
+            expect(await app.dispatch(deliver)).toEqual({ status: "recorded", key: "lookup-1" });
+            expect(taken).toEqual(["post-writer:1", "post-writer:2", "lookup-0", "lookup-1"]);
+            expect((await app.attempts("lookup-1")).map((a) => a.incarnation)).toEqual([
+              "earlier",
+              app.incarnation,
+            ]);
+            const left = (await rows(store)).filter((row) => row.kind === "effect");
+            expect(left.length).toBe(count - 2);
+          } finally {
+            await store.close();
+          }
+        }),
+      120_000,
+    );
+
+    it(
       "a hold changes no row: the queue a replica holds is still the coordinator's, due times included",
       () =>
         withPair(backend, async (storeA, storeB) => {

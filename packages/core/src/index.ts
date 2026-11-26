@@ -1,3 +1,4 @@
+export { PromotedStore } from "./authority.ts";
 export * from "./clock.ts";
 export {
   type AuthorityChange,

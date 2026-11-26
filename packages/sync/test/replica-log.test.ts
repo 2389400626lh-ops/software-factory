@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { engine } from "@agentrail/core";
 import { openSqlite } from "@agentrail/store";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { toy } from "../../core/test/toy.ts";
+import { phase1 } from "../../store/test/phase1.ts";
 import { replicaLog, sqliteReplicaStore } from "../src/index.ts";
 import { AUTHORITY, add, allCommits, MINI, notes, sqliteOpen } from "./support.ts";
 
@@ -218,6 +220,78 @@ describe("a replica's log", () => {
       await again.close();
     }
   });
+
+  it("pointed at a Phase 1 store, it reads it and changes nothing: no follow, no ingest and no rebuild, and the coordinator then migrates the whole store", () =>
+    phase1("sqlite", async (openStore, path) => {
+      const snapshot = async () => {
+        const store = await openStore();
+        try {
+          return await store.transaction(async (tx) => ({
+            version: await tx.schema?.(),
+            clock: await tx.entries?.("clock"),
+            receipts: await tx.entries?.("receipt"),
+            projections: await tx.entries?.("projection"),
+            commits: await tx.entries?.("commit"),
+            authority: await tx.entries?.("authority"),
+            pending: await tx.pending?.(),
+            events: await tx.history(),
+          }));
+        } finally {
+          await store.close();
+        }
+      };
+      const asLeft = await snapshot();
+      expect(asLeft).toMatchObject({ version: 2, commits: [], authority: [] });
+      expect(asLeft.events.length).toBe(6);
+
+      // The real replica store on the Phase 1 file, as `factory replica` would open it.
+      const commits = await someCommits();
+      let destroyed = 0;
+      const real = sqliteReplicaStore({ open: sqliteOpen, path, node: "laptop", domain: toy });
+      const log = await replicaLog({
+        store: {
+          open: real.open,
+          destroy: async () => {
+            destroyed++;
+            await real.destroy();
+          },
+        },
+        exportDir: join(dir, "exports"),
+      });
+      const refused = {
+        ok: false,
+        error: { code: "invalid", message: expect.stringContaining("no replica wrote") },
+      };
+      try {
+        expect(await log.core().stored()).toEqual({ empty: false });
+        expect(await log.last()).toBeUndefined();
+        expect(await log.baseline()).toBe(false);
+        expect(await log.authority()).toEqual({ state: "replica" });
+        expect(await log.follow(AUTHORITY)).toMatchObject(refused);
+        expect(await log.ingest(commits[0], "mini")).toEqual({ ok: false, error: "not-followed" });
+        // Not marked a replica's by any of that, so still not a replica's to throw away.
+        expect(await log.core().stored()).toEqual({ empty: false });
+        expect(await log.rebuild()).toMatchObject(refused);
+        expect(destroyed).toBe(0);
+        expect(existsSync(join(dir, "exports"))).toBe(false);
+      } finally {
+        await log.close();
+      }
+      expect(await snapshot()).toEqual(asLeft);
+
+      // Reopened as the coordinator: the full baseline over all six events.
+      const store = await openStore();
+      try {
+        const app = engine(store, "test", toy, () => 300);
+        expect(await app.baseline()).toEqual({ events: 6, receipts: 4, rows: 4 });
+        const migrated = await allCommits(app);
+        expect(migrated.length).toBe(9);
+        expect(migrated.flatMap((c) => c.events)).toEqual(asLeft.events);
+        expect(await app.stored()).toEqual({ role: "coordinator", empty: false });
+      } finally {
+        await store.close();
+      }
+    }));
 
   it("refuses to rebuild a store that holds history no replica wrote, and rebuilds one that holds nothing", async () => {
     // A solo store nobody bound, opened by a replica's engine: its events are the only copy.

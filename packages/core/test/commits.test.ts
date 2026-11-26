@@ -3,7 +3,15 @@
 // commits, with a stub for one too large to travel in a page.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { chained, engine, genesis, type LogCommit, requestDigest, tick } from "../src/index.ts";
+import {
+  chained,
+  engine,
+  genesis,
+  type LogCommit,
+  PromotedStore,
+  requestDigest,
+  tick,
+} from "../src/index.ts";
 import {
   add,
   authority,
@@ -730,16 +738,9 @@ for (const backend of backends)
             expect((await a.leases.renew(granted.lease, 60_000)).ok).toBe(true);
             expect(await a.leases.release(granted.lease)).toEqual({ ok: true });
           }
-          // Solo mode keeps Phase 1's bump: it fences every lease granted before it.
           {
             const solo = engine(single, "writer", notes, () => 100);
-            const granted = await solo.leases.claim("board", "w1", 60_000);
-            if (!granted.ok) throw new Error("claim failed");
-            expect(await solo.leases.promote()).toEqual({ ok: true, generation: 2 });
-            expect(await solo.leases.renew(granted.lease, 60_000)).toEqual({
-              ok: false,
-              error: "stale-fence",
-            });
+            expect((await solo.handle(add("k0", "solo"))).ok).toBe(true);
             // Once a coordinator identity is bound to it, the store is a team's: an engine
             // that names none no longer writes it.
             const bound = engine(single, "writer", notes, () => 100, { identity: MINI });
@@ -750,6 +751,89 @@ for (const backend of backends)
             });
             expect(await solo.leases.promote()).toEqual({ ok: false, error: "not-authority" });
           }
+        }),
+      TIMEOUT,
+    );
+
+    it(
+      "a team's coordinator refuses a store solo mode promoted, before it binds or starts it: the store stays solo's, at its own generation",
+      () =>
+        withPair(backend, async (store, unstarted) => {
+          const team = (on: typeof store) =>
+            engine(on, "writer", notes, () => 100, { identity: MINI });
+          const record = (on: typeof store) =>
+            on.transaction(async (tx) => ({
+              role: await tx.get("authority", "role"),
+              head: await tx.get("commit", "head"),
+              generation: await tx.get("clock", "generation"),
+            }));
+          const refusal = /promoted in solo mode \(its lease generation is 2\).*epoch 1/;
+          const denied = { ok: false, error: "not-authority" };
+
+          // Solo mode keeps Phase 1's bump: it fences every lease granted before it.
+          const solo = engine(store, "writer", notes, () => 100);
+          expect((await solo.handle(add("k0", "solo"))).ok).toBe(true);
+          const early = await solo.leases.claim("board", "w1", 60_000);
+          if (!early.ok) throw new Error("claim failed");
+          expect(await solo.leases.promote()).toEqual({ ok: true, generation: 2 });
+          expect(await solo.leases.renew(early.lease, 60_000)).toEqual({
+            ok: false,
+            error: "stale-fence",
+          });
+          const fenced = await solo.leases.claim("board", "w1", 60_000);
+          if (!fenced.ok) throw new Error("claim failed");
+          expect(fenced.lease.generation).toBe(2);
+
+          // The log's `start` says epoch 1, and leases are out under generation 2. A team's
+          // coordinator would advertise one and have recorded the other, so it takes neither.
+          const before = await record(store);
+          const bound = team(store);
+          await expect(bound.handle(add("k1", "team"))).rejects.toThrow(refusal);
+          await expect(bound.authority()).rejects.toBeInstanceOf(PromotedStore);
+          await expect(bound.dispatch(async () => null)).rejects.toBeInstanceOf(PromotedStore);
+          await expect(bound.fireTimer()).rejects.toBeInstanceOf(PromotedStore);
+          // The lease calls, which answer with values, grant and change nothing either.
+          expect(await bound.leases.claim("other", "w2", 60_000)).toEqual(denied);
+          expect(await bound.leases.renew(fenced.lease, 60_000)).toEqual(denied);
+          expect(await bound.leases.release(fenced.lease)).toEqual(denied);
+          expect(await bound.leases.promote()).toEqual(denied);
+          expect(await record(store)).toEqual(before);
+          expect(JSON.parse(before.role ?? "{}").identity).toBeUndefined();
+          // What the store is can still be read.
+          expect(await bound.stored()).toEqual({ role: "coordinator", empty: false });
+
+          // Still solo's: one epoch, the generation, in what it says and in its leases.
+          expect(await solo.authority()).toEqual({
+            state: "coordinator",
+            authority: {
+              epoch: 2,
+              coordinator: "writer",
+              writer: "writer",
+              key: "",
+              how: "initial",
+            },
+          });
+          expect((await solo.leases.renew(fenced.lease, 60_000)).ok).toBe(true);
+          expect((await solo.handle(add("k2", "solo again"))).ok).toBe(true);
+          expect((await log(solo)).map((c) => c.authority?.authority.epoch)).toEqual([
+            1,
+            undefined,
+            undefined,
+          ]);
+
+          // A promoted store nothing has started yet is refused the same way: no `start` is
+          // written for a team on it.
+          const first = engine(unstarted, "writer", notes, () => 100);
+          expect((await first.leases.claim("board", "w1", 60_000)).ok).toBe(true);
+          expect(await first.leases.promote()).toEqual({ ok: true, generation: 2 });
+          await expect(team(unstarted).handle(add("k1", "team"))).rejects.toThrow(refusal);
+          expect(await team(unstarted).leases.claim("other", "w2", 60_000)).toEqual(denied);
+          expect(await record(unstarted)).toEqual({
+            role: undefined,
+            head: undefined,
+            generation: "2",
+          });
+          expect((await first.handle(add("k1", "solo"))).ok).toBe(true);
         }),
       TIMEOUT,
     );
