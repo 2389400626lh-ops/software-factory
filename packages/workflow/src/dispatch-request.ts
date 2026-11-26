@@ -79,9 +79,8 @@ async function text(
   signal: AbortSignal,
 ): Promise<string | undefined> {
   if (hash === undefined) return undefined;
-  const blob = await agentIO("blob_store_timeout", "read attempt inputs", signal, () =>
-    engine.options.blobs.get(hash),
-  );
+  signal.throwIfAborted();
+  const blob = await engine.options.blobs.get(hash);
   return blob ? new TextDecoder().decode(blob.content) : undefined;
 }
 
@@ -119,9 +118,8 @@ export async function buildRequest(
       error: { code: "no_repo", message: "the work item names no repository" },
     };
   const slug = v.workItem.repo;
-  const repo = await agentIO("repo_timeout", "resolve repository", signal, (bounded) =>
-    resolveRepo(slug, bounded),
-  );
+  signal.throwIfAborted();
+  const repo = await resolveRepo(slug, signal);
   if (!repo.ok) return repo;
   const decls = config.definition.spec.artifacts ?? {};
   const inputs: ProducedArtifact[] = [];

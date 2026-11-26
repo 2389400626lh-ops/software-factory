@@ -92,6 +92,8 @@ export type SchedulerOptions = {
   workerId: string;
   leaseTtlMs?: number;
   heartbeatMs?: number;
+  /** How long a claimed attempt has to prepare its request. Default 120 s. */
+  requestPrepareMs?: number;
   /**
    * The timers the dispatcher renews a lease with while it holds it for a worker (a claim until
    * its assignment is handed out, a report while it is checked), for tests that drive time.
@@ -99,7 +101,7 @@ export type SchedulerOptions = {
    */
   leaseTimers?: DispatchTimers;
   /**
-   * The monotonic clock a claim's handover is bounded on (R1e), for tests that drive time.
+   * The monotonic clock for preparation and handover deadlines, for tests that drive time.
    * Default `performance.now`.
    */
   leaseMonotonic?: () => number;
@@ -179,6 +181,9 @@ export function createScheduler(options: SchedulerOptions) {
     resolveRepo: options.resolveRepo,
     leaseTtlMs: ttl,
     heartbeatMs,
+    ...(options.requestPrepareMs === undefined
+      ? {}
+      : { requestPrepareMs: options.requestPrepareMs }),
     ...(options.access ? { access: options.access } : {}),
     ...(options.node ? { node: options.node } : {}),
     ...(options.leaseTimers ? { timers: options.leaseTimers } : {}),
