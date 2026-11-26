@@ -289,6 +289,17 @@
         "@types/pg": "^8.15.5",
       },
     },
+    "packages/sync": {
+      "name": "@agentrail/sync",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/core": "workspace:*",
+        "@agentrail/net": "workspace:*",
+        "@agentrail/store": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+    },
     "packages/telemetry": {
       "name": "@agentrail/telemetry",
       "version": "0.0.0",
@@ -439,6 +450,8 @@
     "@agentrail/spike-runtime": ["@agentrail/spike-runtime@workspace:spikes/runtime"],
 
     "@agentrail/store": ["@agentrail/store@workspace:packages/store"],
+
+    "@agentrail/sync": ["@agentrail/sync@workspace:packages/sync"],
 
     "@agentrail/telemetry": ["@agentrail/telemetry@workspace:packages/telemetry"],
 

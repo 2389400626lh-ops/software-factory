@@ -51,6 +51,22 @@ export type Budgets = {
     max_cost_usd: number;
   };
   max_concurrent_runs?: number;
+  /**
+   * Spend limits per workflow, over this repository's runs of it. A run that would start over a
+   * limit is blocked as budget_exceeded. Team-wide and per-group limits live on the coordinator
+   * (user.schema.json, GroupBudgets).
+   */
+  workflows?: { [key: string]: WorkflowBudget };
+};
+
+/** One workflow's spend limits, per UTC day and calendar month. */
+export type WorkflowBudget = {
+  daily?: {
+    max_cost_usd: number;
+  };
+  monthly?: {
+    max_cost_usd: number;
+  };
 };
 
 export type FactorySpec = {

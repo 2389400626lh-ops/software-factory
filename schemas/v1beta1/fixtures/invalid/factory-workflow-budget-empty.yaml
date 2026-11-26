@@ -1,0 +1,12 @@
+# INVALID: A workflow budget that sets no limit.
+apiVersion: factory/v1beta1
+kind: Factory
+metadata: { name: acme-web }
+spec:
+  pools:
+    laptop: { providers: [{ type: docker, isolation: container }] }
+  routing:
+    - { default: laptop }
+  budgets:
+    workflows:
+      dev.issue-to-pr: {}

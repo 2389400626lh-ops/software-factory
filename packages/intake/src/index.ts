@@ -19,6 +19,7 @@ import {
   workSources,
 } from "./work.ts";
 
+export type * from "./contract.ts";
 export { type Cron, nextDue, parseCron, previousDue } from "./cron.ts";
 export { type Connection, reader, repository, type Throttle } from "./github.ts";
 export {

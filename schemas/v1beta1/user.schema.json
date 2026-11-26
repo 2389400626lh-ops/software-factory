@@ -1,0 +1,287 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agentrail.dev/factory/v1beta1/user.schema.json",
+  "title": "User",
+  "description": "A person in the coordinator's directory (team mode, ADR-0015): the factory roles they hold and the identities that name them on each channel. Directory records are runtime records: the coordinator keeps them as events and replicates them to peers. They never live in a repository, so a pull request can't grant itself a role.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "roles", "identities", "status"],
+  "properties": {
+    "id": {
+      "$ref": "#/$defs/UserId"
+    },
+    "displayName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "roles": {
+      "description": "The roles granted. Roles imply others: admin implies maintainer; maintainer implies approver and requester; approver and requester imply viewer. List only what was granted; readers expand.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Role"
+      },
+      "uniqueItems": true,
+      "minItems": 1
+    },
+    "identities": {
+      "description": "Every identity bound to this user. One identity names at most one user. A user with a GitHub identity has an id equal to that login, lowercased.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Identity"
+      }
+    },
+    "status": {
+      "$ref": "#/$defs/UserStatus"
+    }
+  },
+  "$defs": {
+    "UserId": {
+      "description": "A directory user id, and the id of the user's 'user:<id>' principal. Either a GitHub login, lowercased (the user's own, when they have a GitHub identity), or a local id containing '.' or '_', which no GitHub login can, so the two never collide. Phase 1 events name people by GitHub login; they keep their meaning.",
+      "type": "string",
+      "anyOf": [
+        {
+          "description": "A GitHub login: letters and digits, single hyphens between them, at most 39 characters.",
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "maxLength": 39
+        },
+        {
+          "description": "A local id: lowercase letters and digits joined by '.', '_' or '-', with at least one '.' or '_'.",
+          "pattern": "^(?=[a-z0-9._-]*[._])[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+          "maxLength": 63
+        }
+      ]
+    },
+    "Role": {
+      "description": "A factory role (ADR-0015 has the table of what each may do). viewer: read. requester: start work and act on their own runs. approver: decide approvals a policy makes them eligible for. maintainer: operate runs and gates for everyone. admin: the directory, team policy, connections, nodes and promotion.",
+      "type": "string",
+      "enum": ["admin", "maintainer", "approver", "requester", "viewer"]
+    },
+    "UserStatus": {
+      "description": "A deactivated user keeps their history and identities but can do nothing, and resolvers skip them.",
+      "type": "string",
+      "enum": ["active", "deactivated"]
+    },
+    "IdentityKind": {
+      "type": "string",
+      "enum": ["github", "tailnet", "slack", "linear"]
+    },
+    "Identity": {
+      "description": "How a person is named on one channel. The coordinator resolves an identity to a directory user before it records any principal, so separation of duties compares one id whatever the channel.",
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/IdentityKind"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": { "kind": { "const": "github" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/GithubIdentity"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": { "kind": { "const": "tailnet" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/TailnetIdentity"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": { "kind": { "const": "slack" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/SlackIdentity"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": { "kind": { "const": "linear" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/LinearIdentity"
+          }
+        }
+      ]
+    },
+    "GithubIdentity": {
+      "description": "A GitHub account. Logins compare case-insensitively.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "login"],
+      "properties": {
+        "kind": {
+          "const": "github"
+        },
+        "login": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$",
+          "maxLength": 39
+        }
+      }
+    },
+    "TailnetIdentity": {
+      "description": "A tailnet user, as WhoIs reports the owner of a user node: its login name, such as 'alice@example.com' or 'alice@github'. Tagged nodes (workers) carry no user and never resolve to one.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "login"],
+      "properties": {
+        "kind": {
+          "const": "tailnet"
+        },
+        "login": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254
+        }
+      }
+    },
+    "SlackIdentity": {
+      "description": "A Slack user in one workspace (or Enterprise Grid organization).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "team", "user"],
+      "properties": {
+        "kind": {
+          "const": "slack"
+        },
+        "team": {
+          "type": "string",
+          "pattern": "^[TE][A-Z0-9]{2,}$"
+        },
+        "user": {
+          "type": "string",
+          "pattern": "^[UW][A-Z0-9]{2,}$"
+        }
+      }
+    },
+    "LinearIdentity": {
+      "description": "A Linear user in one organization, by Linear's ids.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "organization", "user"],
+      "properties": {
+        "kind": {
+          "const": "linear"
+        },
+        "organization": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "user": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        }
+      }
+    },
+    "GroupId": {
+      "description": "A group's id, which 'team:<id>' and 'group:<id>' principal references name. A group that mirrors a GitHub team may use its 'org/slug', as CODEOWNERS writes it.",
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9._/-]{0,126}[a-z0-9])?$"
+    },
+    "Group": {
+      "description": "A named set of users in the directory: what the 'team' resolver, CODEOWNERS team entries and 'team:'/'group:' references expand to. A group may own repositories; a run of an owned repository counts against the group's budgets.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "members"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/GroupId"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UserId"
+          },
+          "uniqueItems": true
+        },
+        "repos": {
+          "description": "The repositories the group owns, as 'owner/name' globs ('acme/*').",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.*-]+/[A-Za-z0-9_.*-]+$"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "budgets": {
+          "$ref": "#/$defs/GroupBudgets"
+        }
+      }
+    },
+    "GroupBudgets": {
+      "description": "Spend limits over the runs of every repository the group owns, per UTC day and calendar month. A run that would start over a limit is blocked as budget_exceeded.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "daily": {
+          "$ref": "#/$defs/SpendLimit"
+        },
+        "monthly": {
+          "$ref": "#/$defs/SpendLimit"
+        }
+      }
+    },
+    "SpendLimit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxCostUsd"],
+      "properties": {
+        "maxCostUsd": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "Directory": {
+      "description": "The whole directory at one point in the log, as the API returns it and as 'factory team export' writes it. Solo mode has no directory: the owner is the only admin and roles aren't checked (ADR-0015).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owner", "users", "groups"],
+      "properties": {
+        "owner": {
+          "description": "The user who initialized team mode. The coordinator host's loopback callers act as this user.",
+          "$ref": "#/$defs/UserId"
+        },
+        "defaultRole": {
+          "description": "The role of a person the directory doesn't list who reaches the coordinator through the tailnet or a GitHub login. Absent: none, so they are refused.",
+          "type": "string",
+          "enum": ["viewer", "requester"]
+        },
+        "users": {
+          "type": "array",
+          "items": {
+            "$ref": "#"
+          }
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Group"
+          }
+        }
+      }
+    }
+  }
+}

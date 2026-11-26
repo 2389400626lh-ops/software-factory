@@ -9,6 +9,12 @@
  * read-only workflows view. The prefix stays `/api/v0`: the server and its clients ship together,
  * so the API grows additively until a third-party client needs a frozen version.
  *
+ * Phase 2 (docs/phase-2/plan.md, P2-00) adds, again without changing anything above: who the
+ * viewer is and what they may do (`MeResponse`'s roles, ADR-0015), the node serving the request
+ * (`HealthResponse.node`: solo, coordinator or read replica, ADR-0013), the team directory and the
+ * node list (`TEAM_API_ROUTES`), and 401/403 refusals (`AccessError`). Peer sync and workers
+ * don't use this API: they speak `@agentrail/sync`'s protocol on its own listener.
+ *
  * Rules every route follows:
  * - JSON bodies. Errors are `{ ok: false, error, code? }` with a 4xx/5xx status. A refused action
  *   is a 409 whose `code` says why (`ActionRefusal`).
@@ -29,14 +35,19 @@ import type {
   ApprovalChannel,
   Binding,
   Decision,
+  Directory,
   EvidenceCard,
   FactoryEvent,
+  Group,
+  Identity,
   InboxItem,
   LedgerEntry,
   Principal,
+  Role,
   RunSummary,
   Sha256,
   StageInstance,
+  User,
   WorkItem,
 } from "./generated/index.ts";
 
@@ -102,10 +113,15 @@ export type HealthResponse = {
    * an older server: probe as before.
    */
   capabilities?: ("verify" | "agents")[];
+  /** Phase 2: the node that answered (`NodeView`). Absent: a Phase 1 server, which is solo. */
+  node?: NodeView;
 };
 
-/** GET me: the local owner in solo mode. */
-export type MeResponse = Principal;
+/**
+ * GET me: the local owner in solo mode. Phase 2 adds the viewer's mode, roles and permitted
+ * actions (`MeView`, all optional), so a bare `Principal` is still a valid answer.
+ */
+export type MeResponse = Principal & MeView;
 
 /** GET runs: newest first. */
 export type RunsResponse = RunSummary[];
@@ -303,3 +319,183 @@ export type WorkflowsResponse = {
   }[];
   intake: { source: string; filter?: string }[];
 }[];
+
+// ─── Phase 2: people, roles and nodes (P2-00) ─────────────────────────────────────────────────
+
+/**
+ * Phase 2 routes, kept apart from `API_ROUTES` until the server and the web app both serve and use
+ * them (the web app's tests hold it to every route in `API_ROUTES`). The integration that lands
+ * the last of them moves these entries into `API_ROUTES`.
+ */
+export const TEAM_API_ROUTES = {
+  /**
+   * GET: the directory (`DirectoryResponse`); identities only for admins. POST: one change
+   * (`DirectoryCommand`), admins only, 202 when accepted. Solo mode answers 404: it has none.
+   */
+  users: `${API_PREFIX}/users`,
+  /** GET: the workers and replicas the coordinator knows, live (`NodesResponse`). Maintainers. */
+  nodes: `${API_PREFIX}/nodes`,
+} as const;
+
+/**
+ * Something a person may do, as ADR-0015's table names it. The server checks each request against
+ * the caller's roles; `MeResponse.can` lists what the viewer may do, so screens hide the rest.
+ * Policies still decide who is eligible for an approval: `approvals.decide` only says the viewer
+ * may decide approvals at all.
+ */
+export type AccessAction =
+  /** Every GET route, except restricted artifacts and directory identities. */
+  | "read"
+  /** Blobs and artifacts declared `sensitivity: restricted`. */
+  | "read_restricted"
+  /** POST work-items and estimate. */
+  | "work_items.create"
+  /** answer, guide, retry and cancel on runs the viewer requested. */
+  | "runs.act_own"
+  /** answer, guide, retry and cancel on anyone's run. */
+  | "runs.act_any"
+  /** decide: approve, request changes, reject (subject to the policy's eligibility). */
+  | "approvals.decide"
+  /** rerun_gate, waive_gate (the override actor) and resolve_gate. */
+  | "gates.operate"
+  /** revert: open a revert pull request, itself reviewed. */
+  | "runs.revert"
+  /** Edit `.factory/` through the UI, which opens a pull request. */
+  | "workflows.propose"
+  /** POST users: users, roles, identities and groups. */
+  | "directory.manage"
+  /** Team policy floors, team and group budgets. */
+  | "team_policy.manage"
+  /** The team's MCP connections (2c). A person's own connections need no role beyond requester. */
+  | "connections.manage"
+  /** Node join tokens, retiring nodes, `factory coordinator promote`. */
+  | "nodes.manage";
+
+/** How the server learned who the caller is. */
+export type AuthChannel =
+  /** Solo mode, or a loopback caller on the coordinator host: the owner. */
+  | "loopback"
+  /** WhoIs on the tailnet address that sent the request (ADR-0005, ADR-0015). */
+  | "tailnet"
+  /** A session from a GitHub login (the GitHub App's user authorization). */
+  | "github_session";
+
+/**
+ * GET me, Phase 2 shape: the `Principal` as before, plus the viewer's roles. Every field added
+ * here is optional, so a solo server that sends a bare `Principal` still satisfies it.
+ */
+export type MeView = {
+  /** "solo": no directory; the owner may do everything and roles aren't checked (ADR-0015). */
+  mode?: "solo" | "team";
+  /** The roles granted (not expanded). In solo mode, the owner's `["admin"]`. */
+  roles?: Role[];
+  /** What the viewer may do, with role implications expanded. */
+  can?: AccessAction[];
+  via?: AuthChannel;
+  /** The identity the request arrived with, before it was resolved to this user. */
+  identity?: Identity;
+};
+
+/** The node that answered, for the header bar and the replica banner (ADR-0013). */
+export type NodeView = {
+  /** This node's id, the `<node>` in its event ids. */
+  id: string;
+  /**
+   * "solo": coordinator, worker and UI in one process with no peers. "coordinator": the team's
+   * designated coordinator. "replica": a read-only copy of the coordinator's log; actions answer
+   * 403 `read_only_replica` with `coordinator` to go to instead.
+   */
+  role: "solo" | "coordinator" | "replica";
+  /** The coordinator's node id, and on a replica its address when known. */
+  coordinator?: string;
+  coordinatorUrl?: string;
+  /** The coordinator epoch this node follows (core's lease generation, ADR-0014). */
+  epoch?: number;
+  /** Replicas: when the last page from the coordinator arrived, and how far behind it is. */
+  syncedAt?: string;
+  lagEvents?: number;
+};
+
+/** One worker or replica the coordinator has heard from since it started. */
+export type NodeSummary = {
+  id: string;
+  roles: ("worker" | "replica" | "standby")[];
+  transport: "unix" | "tailnet" | "https";
+  /** A person's own machine. Tagged nodes (shared workers) have none. */
+  owner?: Principal;
+  /** Workers: the pools they serve, their tags, free and total agent slots. */
+  pools?: string[];
+  tags?: string[];
+  capacity?: { agents: number; free: number };
+  /** Workers: the attempts they hold leases for now. */
+  running?: { runId: string; stage: StageInstance; leaseExpiresAt: string }[];
+  version?: string;
+  lastSeenAt: string;
+  /** "connected": heard from within two heartbeats. */
+  state: "connected" | "stale" | "gone";
+};
+
+/** GET nodes */
+export type NodesResponse = { nodes: NodeSummary[] };
+
+/** GET users. Non-admins get users without `identities`. */
+export type DirectoryResponse = Directory & {
+  /** The id of the last directory event this snapshot includes. */
+  version?: string;
+};
+
+/**
+ * POST users: one directory change. Admins only. The coordinator records it as a directory event
+ * (P2-03) and refuses, with 409 and `DirectoryRefusal`, a change that breaks a directory rule.
+ */
+export type DirectoryCommand =
+  | {
+      kind: "add_user";
+      user: Pick<User, "id" | "roles"> & Partial<Pick<User, "displayName" | "identities">>;
+    }
+  | { kind: "update_user"; id: string; displayName: string }
+  | { kind: "set_roles"; id: string; roles: Role[] }
+  | { kind: "bind_identity"; id: string; identity: Identity }
+  | { kind: "unbind_identity"; id: string; identity: Identity }
+  | { kind: "deactivate_user"; id: string; reason: string }
+  | { kind: "reactivate_user"; id: string }
+  | { kind: "put_group"; group: Group }
+  | { kind: "remove_group"; id: string }
+  | { kind: "set_default_role"; role: "viewer" | "requester" | null };
+
+/** Why a directory change was refused (409). */
+export type DirectoryRefusal =
+  /** Another user already has this id, or this identity is bound to another user. */
+  | "duplicate"
+  /** A user with a GitHub identity must have its login, lowercased, as their id. */
+  | "id_mismatch"
+  | "unknown_user"
+  /** The change would leave the team with no active admin. */
+  | "last_admin"
+  /** A group names a user the directory doesn't have. */
+  | "unknown_member";
+
+/** Why a request was refused before any action rule ran: 401, 403 or 503. */
+export type AccessRefusal =
+  /** 401: no identity (an unknown tailnet user with no default role, no session). */
+  | "unauthenticated"
+  /** 403: the caller's roles don't include what the action needs (`needs`). */
+  | "role_required"
+  /** 403: a requester acting on someone else's run. */
+  | "not_own_run"
+  /** 403: a restricted artifact. */
+  | "restricted"
+  /** 403: this node is a read replica; `coordinator` is where to act. */
+  | "read_only_replica"
+  /** 403: the caller is a tagged node (a worker), which is not a person. */
+  | "not_a_person";
+
+export type AccessError = {
+  ok: false;
+  error: string;
+  code: AccessRefusal;
+  /** For `role_required`: any one of these roles would do. */
+  needs?: Role[];
+  /** For `read_only_replica`. */
+  coordinator?: { node: string; url?: string };
+};

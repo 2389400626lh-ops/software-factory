@@ -2,6 +2,26 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (P2-00, Phase 2 contracts)
+
+All additive. v1beta1 is still unfrozen (the `$id` domain is the owner's open question).
+
+- **Added `user.schema.json`** (`User`, a new `validate` kind): a person in the coordinator's
+  directory (team mode, ADR-0015). `User` is `{ id, displayName?, roles, identities, status }`.
+  Its `$defs` add `UserId` (a lowercased GitHub login, or a local id containing `.` or `_`, so
+  the two forms never collide), `Role` (`admin`, `maintainer`, `approver`, `requester`,
+  `viewer`), `Identity` (a tagged union of `github`, `tailnet`, `slack` and `linear` identities),
+  `Group` (members, owned repositories, budgets), `GroupBudgets`, `SpendLimit` and `Directory`
+  (the whole directory, as the API returns it). Runtime records, so fields are camelCase. The
+  coordinator keeps the directory as events; the event types are added by the task that writes
+  them (P2-03), not here. The example is `examples/directory/directory.json`, checked by
+  `packages/contracts/test/directory.test.ts`; `factory validate` doesn't read it, since a
+  repository never holds one.
+- **`Budgets.workflows`** (`factory.schema.json`): spend limits per workflow
+  (`{ <workflow>: { daily?, monthly? } }`, each `{ max_cost_usd }`), over this repository's runs
+  of it. New def `WorkflowBudget`, which must set at least one window. New invalid fixture
+  `factory-workflow-budget-empty`.
+
 ## Unreleased (P1, Wave 8 contracts)
 
 All additive, asked for by the Wave 6 and 7 tasks:

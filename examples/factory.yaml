@@ -74,6 +74,11 @@ spec:
     daily: { max_cost_usd: 150 }
     monthly: { max_cost_usd: 2000 }
     max_concurrent_runs: 6
+    # Per workflow, over this repository's runs of it. Team and group limits live on the
+    # coordinator's directory (examples/directory/directory.json).
+    workflows:
+      dev.issue-to-pr: { daily: { max_cost_usd: 100 } }
+      perf.optimize: { monthly: { max_cost_usd: 400 } }
 
   retention:
     "transcript/*": 90d

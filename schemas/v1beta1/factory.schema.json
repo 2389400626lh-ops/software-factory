@@ -116,6 +116,47 @@
         "max_concurrent_runs": {
           "type": "integer",
           "minimum": 1
+        },
+        "workflows": {
+          "description": "Spend limits per workflow, over this repository's runs of it. A run that would start over a limit is blocked as budget_exceeded. Team-wide and per-group limits live on the coordinator (user.schema.json, GroupBudgets).",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/WorkflowBudget"
+          },
+          "minProperties": 1
+        }
+      }
+    },
+    "WorkflowBudget": {
+      "description": "One workflow's spend limits, per UTC day and calendar month.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "daily": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_cost_usd"],
+          "properties": {
+            "max_cost_usd": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
+        },
+        "monthly": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_cost_usd"],
+          "properties": {
+            "max_cost_usd": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
         }
       }
     },
