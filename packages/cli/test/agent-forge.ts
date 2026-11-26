@@ -49,7 +49,7 @@ export type ForgePull = {
   author: string;
   merged: boolean;
   mergeSha?: string;
-  autoMerge?: { head: string; mergeMethod: string };
+  autoMerge?: { mergeMethod: string };
 };
 export type ForgeReview = {
   id: number;
@@ -106,7 +106,9 @@ export async function agentForge(options: {
   let clock = Date.UTC(2026, 10, 25, 12);
   let ids = 100;
   let rejectEdit = false;
-  let requiredCheck: { name: string; passed: boolean } | undefined;
+  let requiredCheck: { name: string; passedHeads: Set<string> } | undefined;
+  const pendingCheck = (head: string) =>
+    requiredCheck && !requiredCheck.passedHeads.has(head) ? requiredCheck.name : undefined;
 
   const refSha = (ref: string): string | undefined => {
     try {
@@ -202,8 +204,15 @@ export async function agentForge(options: {
       const head = headOf(pr);
       if (head !== input.expectedHeadOid)
         return json({ errors: [{ message: "Head SHA did not match" }] });
-      pr.autoMerge = { head, mergeMethod: input.mergeMethod };
+      pr.autoMerge = { mergeMethod: input.mergeMethod };
       return json({ data: { enablePullRequestAutoMerge: { pullRequest: graphPull(pr) } } });
+    }
+    if (/mutation EffectDisableAutoMerge/.test(body.query)) {
+      const input = body.variables.input as { pullRequestId: string };
+      const pr = pulls.find((p) => `PR_${p.number}` === input.pullRequestId);
+      if (!pr) return json({ errors: [{ message: "Could not resolve to a PullRequest" }] });
+      delete pr.autoMerge;
+      return json({ data: { disablePullRequestAutoMerge: { pullRequest: graphPull(pr) } } });
     }
     if (!/query EffectPullRequest/.test(body.query))
       return json({ errors: [{ message: "unsupported GraphQL operation" }] });
@@ -228,7 +237,7 @@ export async function agentForge(options: {
       mergeQueue: null,
       mergeQueueEntry: null,
       state: pr.merged ? "MERGED" : "OPEN",
-      mergeStateStatus: requiredCheck && !requiredCheck.passed ? "BLOCKED" : "CLEAN",
+      mergeStateStatus: pendingCheck(headOf(pr)) ? "BLOCKED" : "CLEAN",
       reviewDecision: null,
       // An expected check has not posted a status yet.
       statusCheckRollup: null,
@@ -353,11 +362,9 @@ export async function agentForge(options: {
         if (pr.draft) return json({ message: "Pull Request is still a draft" }, 405);
         const head = headOf(pr);
         if (body?.sha !== head) return json({ message: "Head branch was modified" }, 409);
-        if (requiredCheck && !requiredCheck.passed)
-          return json(
-            { message: `Required status check "${requiredCheck.name}" is expected` },
-            405,
-          );
+        const pending = pendingCheck(head);
+        if (pending)
+          return json({ message: `Required status check "${pending}" is expected` }, 405);
         mergePull(pr, head);
         return json({ merged: true, sha: head, message: "Pull Request successfully merged" });
       }
@@ -419,14 +426,14 @@ export async function agentForge(options: {
     refSha,
     headOf,
     requireCheck(name: string) {
-      requiredCheck = { name, passed: false };
+      requiredCheck = { name, passedHeads: new Set() };
     },
-    passRequiredCheck() {
+    passRequiredCheck(head: string) {
       if (!requiredCheck) throw new Error("No required check");
-      requiredCheck.passed = true;
-      for (const pr of pulls) {
-        if (pr.autoMerge && pr.autoMerge.head === headOf(pr)) mergePull(pr, pr.autoMerge.head);
-      }
+      requiredCheck.passedHeads.add(head);
+      // A writer can move the head after enabling auto-merge. When CI passes,
+      // GitHub auto-merges the current head.
+      for (const pr of pulls) if (pr.autoMerge && headOf(pr) === head) mergePull(pr, head);
     },
     rejectNextCommentEdit() {
       rejectEdit = true;

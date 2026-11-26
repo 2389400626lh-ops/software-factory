@@ -22,137 +22,183 @@ function queueEntry(value: unknown) {
 const headMoved = () =>
   fail("head_moved", "The pull request head moved. A new version requires a new approval.");
 
-const pendingCheckRefusal = /^Required status check "[^"\r\n]+" is (?:expected|in progress)\.?$/i;
 const passingConclusions = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
-const checkRollup = `statusCheckRollup {
-  contexts(first: 100) {
-    pageInfo { hasNextPage }
-    nodes {
-      ... on CheckRun { isRequired(pullRequestNumber: $number) status conclusion }
-      ... on StatusContext { isRequired(pullRequestNumber: $number) state }
-    }
-  }
-}`;
+const pendingRunStatuses = new Set(["QUEUED", "IN_PROGRESS", "PENDING", "REQUESTED", "WAITING"]);
+// Quoted check names can themselves contain words like "merge conflicts".
+const obviousBlocker =
+  /\b(?:merge conflicts?|conflicting files?|still a draft|draft pull request|approving reviews? (?:is|are) required|requires? (?:an? |\d+ )?(?:approving |code owner )?reviews?)\b/i;
 
-function noFailedRequiredChecks(rollup: unknown): boolean {
-  if (rollup === null) return true;
-  const contexts = object(object(rollup).contexts);
-  // With an incomplete list we cannot rule out a failure among the remaining checks.
-  return (
-    !boolean(object(contexts.pageInfo).hasNextPage) &&
-    array(contexts.nodes).every((node) => {
-      const check = object(node);
-      if (!boolean(check.isRequired)) return true;
-      if (check.state !== undefined)
-        return ["SUCCESS", "PENDING", "EXPECTED"].includes(string(check.state));
-      return (
-        string(check.status) !== "COMPLETED" ||
-        (typeof check.conclusion === "string" && passingConclusions.has(check.conclusion))
-      );
-    })
-  );
+function checkRollup(after?: string) {
+  return `statusCheckRollup {
+    contexts(first: 100${after === undefined ? "" : ", after: $after"}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        ... on CheckRun { name isRequired(pullRequestNumber: $number) status conclusion }
+        ... on StatusContext { context isRequired(pullRequestNumber: $number) state }
+      }
+    }
+  }`;
 }
 
-const mergeResultFields = "merged mergeCommit { oid } autoMergeRequest { mergeMethod }";
+function checkPage(value: unknown) {
+  if (value === null) return { pending: [], failed: [], after: undefined };
+  const contexts = object(object(value).contexts);
+  const page = object(contexts.pageInfo);
+  const pending: string[] = [];
+  const failed: string[] = [];
+  for (const node of array(contexts.nodes)) {
+    const check = object(node);
+    if (!boolean(check.isRequired)) continue;
+    if (check.state !== undefined) {
+      const name = string(check.context);
+      switch (check.state) {
+        case "SUCCESS":
+          break;
+        case "PENDING":
+        case "EXPECTED":
+          pending.push(name);
+          break;
+        case "ERROR":
+        case "FAILURE":
+          failed.push(name);
+          break;
+        default:
+          throw Error();
+      }
+    } else {
+      const name = string(check.name);
+      const status = string(check.status);
+      if (status === "COMPLETED") {
+        if (!passingConclusions.has(string(check.conclusion))) failed.push(name);
+      } else if (pendingRunStatuses.has(status)) pending.push(name);
+      else throw Error();
+    }
+  }
+  return { pending, failed, after: boolean(page.hasNextPage) ? string(page.endCursor) : undefined };
+}
 
-function mergeResult(pr: Record<string, unknown>) {
+function mergeStatus(pr: Record<string, unknown>) {
   return {
+    id: string(pr.id),
     pull: graphPull(pr),
+    base: string(pr.baseRefName),
+    baseSha: string(pr.baseRefOid),
+    draft: boolean(pr.isDraft),
     merged: boolean(pr.merged),
     mergeSha: pr.mergeCommit === null ? undefined : string(object(pr.mergeCommit).oid),
-    autoMethod:
-      pr.autoMergeRequest === null ? undefined : string(object(pr.autoMergeRequest).mergeMethod),
   };
 }
 
 function mergedResult({
   pull,
   mergeSha,
-}: Pick<ReturnType<typeof mergeResult>, "pull" | "mergeSha">) {
+}: Pick<ReturnType<typeof mergeStatus>, "pull" | "mergeSha">) {
   return mergeSha
     ? applied({ ...pull, status: "merged", mergeSha })
     : fail("merge_commit_pending", "GitHub has not returned the merge commit", true);
 }
 
-async function enableAutoMerge(
+function reconcileMerge(
+  status: ReturnType<typeof mergeStatus>,
+  git: NonNullable<Context["request"]["change"]>["git"],
+  alreadyQueued = false,
+) {
+  if (status.pull.headSha !== git.headSha) return headMoved();
+  if (status.base !== branch(git.baseRef))
+    return fail(
+      "base_moved",
+      "The pull request base branch changed. A new version requires a new approval.",
+    );
+  if (status.merged) return mergedResult(status);
+  if (!alreadyQueued && status.baseSha !== git.baseSha)
+    return fail(
+      "base_moved",
+      "The pull request base commit changed. A new version requires a new approval.",
+    );
+}
+
+async function classifyRefusal(
   context: Context,
   number: number,
   git: NonNullable<Context["request"]["change"]>["git"],
-  method: string,
   refusal: string,
 ) {
-  const mergeMethod = method.toUpperCase();
-  const decode = (pr: Record<string, unknown>) => ({
-    ...mergeResult(pr),
-    id: string(pr.id),
-    base: string(pr.baseRefName),
-    baseSha: string(pr.baseRefOid),
-    pendingOnly:
-      pr.state === "OPEN" &&
-      pr.isDraft === false &&
-      pr.mergeStateStatus === "BLOCKED" &&
-      (pr.reviewDecision === null || pr.reviewDecision === "APPROVED") &&
-      noFailedRequiredChecks(pr.statusCheckRollup) &&
-      (pr.potentialMergeCommit === null ||
-        noFailedRequiredChecks(object(pr.potentialMergeCommit).statusCheckRollup)),
-    clean: pr.state === "OPEN" && pr.mergeStateStatus === "CLEAN",
-  });
-  const read = () =>
+  const read = (kind?: "head" | "merge", after?: string) =>
     readPull(
       context,
-      `baseRefName baseRefOid isDraft state mergeStateStatus reviewDecision ${mergeResultFields}
-        ${checkRollup} potentialMergeCommit { ${checkRollup} }`,
-      decode,
+      `baseRefName baseRefOid isDraft state mergeStateStatus reviewDecision merged mergeCommit { oid }
+        ${kind === "merge" ? "" : checkRollup(after)}
+        potentialMergeCommit { oid ${kind === "head" ? "" : checkRollup(after)} }`,
+      (pr) => {
+        const commit =
+          pr.potentialMergeCommit === null ? undefined : object(pr.potentialMergeCommit);
+        return {
+          ...mergeStatus(pr),
+          state: string(pr.state),
+          mergeState: string(pr.mergeStateStatus),
+          review: pr.reviewDecision === null ? null : string(pr.reviewDecision),
+          mergeOid: commit && string(commit.oid),
+          headPage: kind === "merge" ? undefined : checkPage(pr.statusCheckRollup),
+          mergePage: kind === "head" || !commit ? undefined : checkPage(commit.statusCheckRollup),
+        };
+      },
       number,
+      after,
     );
-  const queued = (pull: ReturnType<typeof graphPull>) => applied({ ...pull, status: "queued" });
-  const reconcile = (status: ReturnType<typeof decode>) => {
-    if (status.pull.headSha !== git.headSha) return headMoved();
-    if (status.base !== branch(git.baseRef) || (!status.merged && status.baseSha !== git.baseSha))
-      return fail(
-        "base_moved",
-        "The pull request base changed. A new version requires a new approval.",
-      );
-    if (status.merged) return mergedResult(status);
-    if (!status.pendingOnly) return fail("not_mergeable", refusal, status.clean);
-    if (status.autoMethod === mergeMethod) return queued(status.pull);
-    if (status.autoMethod)
-      return fail("not_mergeable", "Auto-merge is already enabled with a different merge method.");
-  };
-  const current = await read();
-  if (!current.ok) return current;
-  const status = current.value;
-  const recovered = reconcile(status);
-  if (recovered) return recovered;
+  const indeterminate = () =>
+    fail(
+      "merge_state_pending",
+      `GitHub has not confirmed why the direct merge was refused. ${refusal}`,
+      true,
+    );
+  const failure = (names: string[]) =>
+    fail("not_mergeable", `Required checks failed (${names.join(", ")}).`);
 
-  const result = await graphql(
-    context,
-    `mutation EffectEnableAutoMerge($input: EnablePullRequestAutoMergeInput!) {
-      enablePullRequestAutoMerge(input: $input) {
-        pullRequest { number url headRefOid ${mergeResultFields} }
-      }
-    }`,
-    { input: { ...mutationInput(context, status.id), expectedHeadOid: git.headSha, mergeMethod } },
-    (data) => mergeResult(object(object(data.enablePullRequestAutoMerge).pullRequest)),
-  );
-  if (result.ok) {
-    if (result.value.pull.number !== number)
-      return fail("github_response", "GitHub returned an unexpected pull request.");
-    if (result.value.pull.headSha !== git.headSha) return headMoved();
-    if (result.value.merged) return mergedResult(result.value);
-    if (result.value.autoMethod === mergeMethod) return queued(result.value.pull);
-    return fail("not_mergeable", "GitHub did not enable auto-merge with the requested method.");
+  const initial = await read();
+  if (!initial.ok) return { ...initial, retryable: true };
+  const status = initial.value;
+  const resolved = reconcileMerge(status, git);
+  if (resolved) return resolved;
+  if (/\bbase branch was modified\b/i.test(refusal)) return fail("not_mergeable", refusal, true);
+  if (
+    status.state !== "OPEN" ||
+    status.draft ||
+    (status.review !== null && status.review !== "APPROVED") ||
+    ["DIRTY", "BEHIND", "DRAFT"].includes(status.mergeState)
+  )
+    return fail("not_mergeable", refusal);
+
+  const pending = new Set<string>();
+  for (const kind of ["head", "merge"] as const) {
+    let page = kind === "head" ? status.headPage : status.mergePage;
+    const cursors = new Set<string>();
+    while (page) {
+      if (page.failed.length) return failure(page.failed);
+      for (const name of page.pending) pending.add(name);
+      if (!page.after) break;
+      if (cursors.has(page.after)) return indeterminate();
+      cursors.add(page.after);
+      const next = await read(kind, page.after);
+      if (!next.ok) return { ...next, retryable: true };
+      const resolved = reconcileMerge(next.value, git);
+      if (resolved) return resolved;
+      if (
+        next.value.mergeState !== status.mergeState ||
+        next.value.state !== status.state ||
+        next.value.draft !== status.draft ||
+        next.value.review !== status.review ||
+        next.value.mergeOid !== status.mergeOid
+      )
+        return indeterminate();
+      page = kind === "head" ? next.value.headPage : next.value.mergePage;
+    }
   }
-  if (result.error.code !== "github_graphql") return result;
-  if (/^auto[- ]merge is not allowed for this repository\.?$/i.test(result.error.message))
-    return fail(
-      "auto_merge_disabled",
-      'Turn on "Allow auto-merge" in the repository settings or approve after CI is green.',
-    );
-
-  // Reconcile races with a push, a concurrent enable, or CI turning green during the mutation.
-  const after = await read();
-  return after.ok ? (reconcile(after.value) ?? result) : after;
+  if (status.mergeState !== "BLOCKED") return indeterminate();
+  return fail(
+    "checks_pending",
+    pending.size ? `Required checks still pending (${[...pending].join(", ")}).` : refusal,
+    true,
+  );
 }
 
 export async function merge(context: Context) {
@@ -173,42 +219,51 @@ export async function merge(context: Context) {
   if (method !== "merge" && method !== "squash" && method !== "rebase")
     return fail("invalid_params", "The merge method must be merge, squash, or rebase");
 
-  const status = await readPull(
-    context,
-    "baseRefName baseRefOid isDraft merged mergeCommit { oid } mergeQueue { id } mergeQueueEntry { id headCommit { oid } }",
-    (pr) => ({
-      id: string(pr.id),
-      pull: graphPull(pr),
-      base: string(pr.baseRefName),
-      baseSha: string(pr.baseRefOid),
-      draft: boolean(pr.isDraft),
-      merged: boolean(pr.merged),
-      mergeSha: pr.mergeCommit == null ? undefined : string(object(pr.mergeCommit).oid),
-      needsQueue: pr.mergeQueue !== null && !!string(object(pr.mergeQueue).id),
-      entry: pr.mergeQueueEntry === null ? undefined : queueEntry(pr.mergeQueueEntry),
-    }),
-  );
-  if (!status.ok) return status;
-  const { pull, base, merged, mergeSha, needsQueue, entry } = status.value;
-  const { headSha, baseRef } = change.git;
-  if (pull.headSha !== headSha) return headMoved();
-  if (base !== branch(baseRef))
-    return fail(
-      "base_moved",
-      "The pull request base branch changed. A new version requires a new approval.",
+  const read = (number?: number) =>
+    readPull(
+      context,
+      "baseRefName baseRefOid isDraft merged mergeCommit { oid } mergeQueue { id } mergeQueueEntry { id headCommit { oid } } autoMergeRequest { enabledAt }",
+      (pr) => ({
+        ...mergeStatus(pr),
+        needsQueue: pr.mergeQueue !== null && !!string(object(pr.mergeQueue).id),
+        entry: pr.mergeQueueEntry === null ? undefined : queueEntry(pr.mergeQueueEntry),
+        autoMerge: pr.autoMergeRequest !== null,
+      }),
+      number,
     );
-  if (merged) return mergedResult({ pull, mergeSha });
+  let status = await read();
+  if (!status.ok) return status;
+  if (status.value.autoMerge && !status.value.merged) {
+    const disabled = await graphql(
+      context,
+      `mutation EffectDisableAutoMerge($input: DisablePullRequestAutoMergeInput!) {
+        disablePullRequestAutoMerge(input: $input) {
+          pullRequest { autoMergeRequest { enabledAt } }
+        }
+      }`,
+      { input: mutationInput(context, status.value.id) },
+      (data) =>
+        object(object(data.disablePullRequestAutoMerge).pullRequest).autoMergeRequest === null,
+    );
+    // A concurrent disable or merge can make the mutation fail. Reconcile with the PR.
+    status = await read(status.value.pull.number);
+    if (!status.ok) return status;
+    if (status.value.autoMerge && !status.value.merged)
+      return disabled.ok
+        ? fail("auto_merge_active", "GitHub still reports auto-merge enabled.", true)
+        : disabled;
+  }
+  const { pull, needsQueue, entry } = status.value;
+  const { headSha } = change.git;
+  // A queue entry is already pinned to its head; its base may move while queued.
+  const resolved = reconcileMerge(status.value, change.git, entry !== undefined);
+  if (resolved) return resolved;
   if (entry) {
     if (!entry.headSha)
       return fail("queue_head_pending", "GitHub has not returned the queued head", true);
     if (entry.headSha !== headSha) return headMoved();
     return applied({ ...pull, status: "queued", queueEntryId: entry.id });
   }
-  if (status.value.baseSha !== change.git.baseSha)
-    return fail(
-      "base_moved",
-      "The pull request base commit changed. A new version requires a new approval.",
-    );
 
   if (status.value.draft) {
     const ready = await markReadyPull(context, status.value.id, pull.number);
@@ -248,13 +303,10 @@ export async function merge(context: Context) {
   );
   if (!result.ok) {
     if (result.error.status === 405) {
-      if (pendingCheckRefusal.test(result.error.message.trim()))
-        return enableAutoMerge(context, pull.number, change.git, method, result.error.message);
-      return fail(
-        "not_mergeable",
-        result.error.message,
-        /\bbase branch was modified\b/i.test(result.error.message),
-      );
+      const message = result.error.message;
+      if (obviousBlocker.test(message.replace(/"[^"\r\n]*"/g, "")))
+        return fail("not_mergeable", message);
+      return classifyRefusal(context, pull.number, change.git, message);
     }
     if (result.error.status === 409) return headMoved();
     return transportError(result.error);

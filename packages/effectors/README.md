@@ -20,22 +20,22 @@ With `mode: "update_in_place"`, `github.comment` uses a stable marker for the ru
 PR results include `number`, `url` and `headSha`. Successful results set
 `externalUrl` to the URL of the PR or comment. PR-number defaults use the
 change's branch, then the GitHub PR work item. A queued result means GitHub
-accepted the PR into the merge queue or enabled auto-merge. The coordinator
-waits for the observed merge before starting post-merge checks.
+accepted the PR into the merge queue. The coordinator waits for the observed
+merge before starting post-merge checks.
 
-On a branch without a merge queue, the effector enables GitHub auto-merge when
-a direct merge is refused because a required check is pending. It checks the PR's
-merge and review state and the reported required check results before enabling
-it. Failed required checks remain a merge failure. Enable **Allow auto-merge**
-under the repository's **Settings → General → Pull Requests** to use this
-path, or approve after CI is green.
+On a branch without a merge queue, a direct merge refused for pending required
+checks returns the retryable code `checks_pending`. The coordinator retries
+the direct merge once a minute for up to 60 minutes. The effector reads the
+PR's merge and review state and paginates required check results. A required
+failure ends the merge attempt. If it finds an existing auto-merge request,
+the effector disables it before attempting the merge.
 
-Before a new merge, enqueue, or auto-merge, the effector compares the PR's base branch and
-base SHA with the approved change, marks drafts ready, and passes the approved
-head SHA to GitHub. The coordinator checks the head again when it observes a
-deferred merge. GitHub's merge endpoints cannot pin the base SHA atomically.
-Strict required checks or merge queue checks can cover base movement after
-that comparison.
+Before a new merge or enqueue, the effector compares the PR's head, base branch
+and base SHA with the approved change, marks drafts ready, and passes the
+approved head SHA to GitHub. The coordinator checks the head again when it
+observes a merge queue result. GitHub's merge endpoints cannot pin the base SHA
+atomically. Strict required checks or merge queue checks can cover base movement
+after that comparison.
 
 Each delivery reconciles with GitHub before writing. Comment and revert recovery
 checks the configured bot's marker. Revert recovery scans PRs created since
