@@ -227,3 +227,18 @@ Both become subcommands of the same binary: `factory-net egress` and `factory-ne
 - **`/proxy` path versus a standard proxy.** I chose a path-based proxy (`/proxy/http/<host>/<path>`) so the TS side needs no proxy agent. tsnet also offers a SOCKS5 loopback (`Server.Loopback`). If streaming (SSE or WebSocket event sync) needs it, revisit; `httputil.ReverseProxy` already passes streaming responses and upgrades through.
 - **Brief references.** The brief cites "the §8 risk row on Tailscale limits". In the current plan that row is in §10, and §8 is the Warp parity map. I used §10.
 - **Results files.** `latest.json` is gitignored; the dated run JSON and its log are committed as evidence. Phase 0's e2e gate re-runs `run.sh` and can diff against them.
+
+## P2-F18 follow-up · System backend listeners
+
+The system backend binds inbound listeners to the kernel tunnel interface as
+well as the tailnet IP. It uses `IP_BOUND_IF` for IPv4 and `IPV6_BOUND_IF` for
+IPv6 on macOS, and `SO_BINDTODEVICE` on Linux. The LocalAPI must report kernel
+tunnel mode and the chosen address must belong to a unique, up, point-to-point
+interface. Listener creation fails if interface discovery or the socket
+option fails, including when the kernel denies permission to bind the device.
+The system backend is unavailable on other platforms. The embedded backend
+uses its own userspace network stack.
+
+**GO** for interface-bound listeners on macOS and Linux. The Phase 2a live
+check still needs to confirm inbound peer traffic through a real system
+Tailscale tunnel and refusal on the host's other interfaces.

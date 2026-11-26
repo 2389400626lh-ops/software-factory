@@ -7,7 +7,7 @@ Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before t
 Additive (ADR-0018 rule 5):
 
 - **`BlockedReason`** (`common.schema.json`) gains `outcome_unknown`: after three failed lookups, an effect whose outcome can't be settled blocks its run, instead of failing it, until a person retries or settles it.
-- **`BlockedDetail.effect`** (`events.schema.json`, optional): the idempotency key of that effect. `retry` with `effect` set to it re-requests the effect under the same key.
+- **`BlockedDetail.effect`** (`events.schema.json`, optional): the idempotency key of that effect. `retry` with `effect` set to it re-requests the effect under the same key. A `run.status_changed` to `blocked` with reason `outcome_unknown` must carry it (P2-R1a L2).
 
 ## Unreleased (P2-00c, the P2-R0b re-check)
 

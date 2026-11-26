@@ -329,6 +329,43 @@ describe("an empty report", () => {
   });
 });
 
+describe("repeated entries", () => {
+  const window = { from: "2026-11-01T00:00:00.000Z", to: "2026-12-01T00:00:00.000Z" };
+  const report = (entries: readonly LedgerEntry[]) =>
+    renderFindingsJson(mineFindings(entries, window, SENSITIVE));
+
+  it("a file holding the same export twice gives the report of one copy", () => {
+    const once = exportJsonl([...weekLedger(), ...example]);
+    const twice = parseJsonl(once + once);
+    expect(twice.problems).toEqual([]);
+    expect(twice.entries).toHaveLength(2 * parseJsonl(once).entries.length);
+    const one = parseJsonl(once).entries;
+    expect(report(twice.entries)).toBe(report(one));
+    expect(renderFindingsMarkdown(mineFindings(twice.entries, window, SENSITIVE))).toBe(
+      renderFindingsMarkdown(mineFindings(one, window, SENSITIVE)),
+    );
+    expect(mineFindings(twice.entries, window).findings).toEqual(
+      mineFindings(one, window).findings,
+    );
+  });
+
+  it("counts the winning version of an entry, not every version", () => {
+    const newer = example.map((e) => ({
+      ...e,
+      version: e.version + 1,
+      // Ten times the price, by model.
+      cost: {
+        ...e.cost,
+        usd: e.cost.usd * 10,
+        byModel: e.cost.byModel.map((m) => ({ ...m, usd: m.usd * 10 })),
+      },
+    }));
+    expect(report([...example, ...newer])).toBe(report(newer));
+    expect(report([...newer, ...example])).toBe(report(newer));
+    expect(report(newer)).not.toBe(report(example));
+  });
+});
+
 describe("deterministic order", () => {
   it("the same report whatever order the entries come in", () => {
     const entries = [...weekLedger(), ...example];

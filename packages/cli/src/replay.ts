@@ -15,7 +15,7 @@
  * for, with no stored row, lost its projection: a mismatch. Only the others are listed as
  * unprojected, and don't fail the check.
  */
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { EventStore } from "@agentrail/store";
@@ -27,6 +27,7 @@ import {
   simpleBudgetPolicy,
   workflowEngine,
 } from "@agentrail/workflow";
+import { snapshotSqlite } from "./findings-snapshot.ts";
 import type { StoreRuntime } from "./ledger.ts";
 import { REPLAY_EXIT, type ReplayArgs } from "./simulate-args.ts";
 import { defaultStateDir } from "./up.ts";
@@ -79,14 +80,15 @@ export function firstDifference(
   return Object.is(stored, replayed) ? undefined : { pointer: at, stored, replayed };
 }
 
-/** Copies the store file and its journal into a fresh temporary directory. */
-function copyStore(path: string): { copy: string; dispose: () => void } {
+/**
+ * Copies one consistent state of the store (its file and journal, read until two reads agree;
+ * `snapshotSqlite`) into a fresh temporary directory. `factory up` may be writing it.
+ */
+async function copyStore(path: string): Promise<{ copy: string; dispose: () => void }> {
   const dir = mkdtempSync(join(tmpdir(), "factory-replay-"));
   const copy = join(dir, "factory.sqlite");
   try {
-    copyFileSync(path, copy);
-    for (const suffix of ["-journal", "-wal", "-shm"])
-      if (existsSync(path + suffix)) copyFileSync(path + suffix, copy + suffix);
+    await snapshotSqlite(path, copy);
   } catch (error) {
     rmSync(dir, { recursive: true, force: true });
     throw error;
@@ -209,9 +211,9 @@ export async function replayCommand(args: ReplayArgs, rt: StoreRuntime): Promise
     );
     return REPLAY_EXIT.unreadable;
   }
-  let copied: ReturnType<typeof copyStore>;
+  let copied: Awaited<ReturnType<typeof copyStore>>;
   try {
-    copied = copyStore(path);
+    copied = await copyStore(path);
   } catch (error) {
     rt.err(`factory: cannot read ${path}: ${String(error)}\n`);
     return REPLAY_EXIT.unreadable;

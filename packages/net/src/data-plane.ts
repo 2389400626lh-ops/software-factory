@@ -14,6 +14,8 @@ export interface DataPlaneGrant {
   peerId: string;
   /** Absolute Unix time in milliseconds on the coordinator's clock. */
   expiresAt: number;
+  /** Immutable renewal cap in Unix milliseconds. Defaults to expiresAt. */
+  maxExpiresAt?: number;
   gitSessionId?: string;
   modelToken?: string;
 }

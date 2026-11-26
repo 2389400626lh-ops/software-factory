@@ -3,7 +3,12 @@ import { get } from "node:http";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { DATA_PLANE } from "../../sync/src/contract.ts";
-import { listenPrivateUnix, relayGitRemote } from "../src/index.ts";
+import {
+  createDataPlaneClient,
+  type DataPlaneGrant,
+  listenPrivateUnix,
+  relayGitRemote,
+} from "../src/index.ts";
 
 const pathTable = new URL(
   "../../../go/factory-net/internal/relay/testdata/paths.json",
@@ -39,6 +44,51 @@ describe("worker data plane", () => {
       "http://127.0.0.1:4567/git/s_1/test-secret",
     );
     expect(() => relayGitRemote("http://127.0.0.1/sessions", "http://127.0.0.1")).toThrow();
+  });
+
+  it("sends the immutable renewal cap on install and forwards cap refusals", async () => {
+    const dir = await mkdtemp("/tmp/fn-");
+    const requests: unknown[] = [];
+    const listener = await listenPrivateUnix(async (req, res) => {
+      req.setEncoding("utf8");
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      requests.push({ method: req.method, path: req.url, body: JSON.parse(body) });
+      if (req.method === "PUT") {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "bad_request", message: "expiry exceeds cap" } }));
+      } else {
+        res.writeHead(204).end();
+      }
+    }, dir);
+    try {
+      const client = createDataPlaneClient({ socketPath: listener.target.slice("unix:".length) });
+      const expiresAt = Date.now() + 30_000;
+      const maxExpiresAt = expiresAt + 30_000;
+      const grant: DataPlaneGrant = {
+        id: "dp:lease-test",
+        peerId: "worker-test",
+        expiresAt,
+        maxExpiresAt,
+        modelToken: "test-token-model",
+      };
+      expect((await client.installGrant(grant)).ok).toBe(true);
+      expect(await client.renewGrant(grant.id, maxExpiresAt + 1)).toMatchObject({
+        ok: false,
+        error: { code: "bad_request", status: 400 },
+      });
+      expect(requests).toEqual([
+        { method: "POST", path: "/data-plane/grants", body: grant },
+        {
+          method: "PUT",
+          path: "/data-plane/grants/dp%3Alease-test",
+          body: { expiresAt: maxExpiresAt + 1 },
+        },
+      ]);
+    } finally {
+      await listener.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("serves HTTP on an owner-only Unix socket and cleans it up", async () => {

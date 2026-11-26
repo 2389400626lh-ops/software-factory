@@ -16,6 +16,7 @@ type dataGrantRequest struct {
 	ID           string `json:"id"`
 	PeerID       string `json:"peerId"`
 	ExpiresAt    int64  `json:"expiresAt"`
+	MaxExpiresAt int64  `json:"maxExpiresAt,omitempty"`
 	GitSessionID string `json:"gitSessionId,omitempty"`
 	ModelToken   string `json:"modelToken,omitempty"`
 }
@@ -27,13 +28,14 @@ type dataGrantKey struct {
 }
 
 type dataGrant struct {
-	id        string
-	keys      []dataGrantKey
-	expiresAt int64
-	deadline  time.Time
-	ctx       context.Context
-	cancel    context.CancelFunc
-	timer     *time.Timer
+	id           string
+	keys         []dataGrantKey
+	expiresAt    int64
+	maxExpiresAt int64
+	deadline     time.Time
+	ctx          context.Context
+	cancel       context.CancelFunc
+	timer        *time.Timer
 }
 
 var grantID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,256}$`)
@@ -87,6 +89,13 @@ func (s *Server) handleInstallDataGrant(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "data-plane expiry must be in the future")
 		return
 	}
+	if q.MaxExpiresAt == 0 {
+		q.MaxExpiresAt = q.ExpiresAt
+	}
+	if q.MaxExpiresAt < q.ExpiresAt {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "data-plane expiry exceeds grant cap")
+		return
+	}
 	if s.grants[q.ID] != nil {
 		writeError(w, http.StatusConflict, CodeConflict, "data-plane grant already exists")
 		return
@@ -98,7 +107,7 @@ func (s *Server) handleInstallDataGrant(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	g := &dataGrant{id: q.ID, keys: keys, expiresAt: q.ExpiresAt, deadline: now.Add(delay), ctx: ctx, cancel: cancel}
+	g := &dataGrant{id: q.ID, keys: keys, expiresAt: q.ExpiresAt, maxExpiresAt: q.MaxExpiresAt, deadline: now.Add(delay), ctx: ctx, cancel: cancel}
 	s.grants[q.ID] = g
 	for _, k := range keys {
 		s.grantKeys[k] = g
@@ -131,6 +140,10 @@ func (s *Server) handleRenewDataGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	if delay <= 0 {
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "data-plane expiry must be in the future")
+		return
+	}
+	if q.ExpiresAt > g.maxExpiresAt {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "data-plane expiry exceeds grant cap")
 		return
 	}
 	if q.ExpiresAt > g.expiresAt {

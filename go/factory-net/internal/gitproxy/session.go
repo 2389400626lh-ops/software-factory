@@ -199,8 +199,8 @@ func (p *Proxy) Open(r Request) (Remote, error) {
 			s.cancel()
 		}
 	})
-	// Keep expired evidence, and evidence from sessions closed after freeze,
-	// on the management socket for up to one hour.
+	// Keep evidence from expired or revoked sessions on the management
+	// socket for up to one hour.
 	context.AfterFunc(ctx, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -241,10 +241,10 @@ func (p *Proxy) Extend(id string, expiresAt int64) (int64, error) {
 	return s.remote.ExpiresAt, nil
 }
 
-func (p *Proxy) Freeze(id string) error {
+func (p *Proxy) Freeze(ctx context.Context, id string) error {
 	p.mu.Lock()
 	s := p.sessions[id]
-	if s == nil || (!s.frozen && !s.live(time.Now())) {
+	if s == nil {
 		p.mu.Unlock()
 		return ErrMissing
 	}
@@ -254,7 +254,12 @@ func (p *Proxy) Freeze(id string) error {
 	// A forwarded push may already have updated the forge. Wait until its
 	// result has been recorded before letting the caller snapshot evidence.
 	if inFlight != nil {
-		<-inFlight
+		select {
+		case <-inFlight:
+		case <-ctx.Done():
+			// Keep writes frozen even when the caller stops waiting.
+			return ctx.Err()
+		}
 	}
 	return nil
 }
@@ -310,9 +315,6 @@ func (p *Proxy) Revoke(id string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if s := p.sessions[id]; s != nil {
-		if !s.frozen {
-			delete(p.sessions, id)
-		}
 		s.cancel()
 	}
 }

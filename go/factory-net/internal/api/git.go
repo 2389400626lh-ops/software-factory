@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -54,7 +55,7 @@ func GitHandler(proxy *gitproxy.Proxy) http.Handler {
 		writeJSON(w, 200, req)
 	})
 	mux.HandleFunc("POST /git/sessions/{id}/freeze", func(w http.ResponseWriter, r *http.Request) {
-		if err := proxy.Freeze(r.PathValue("id")); err != nil {
+		if err := proxy.Freeze(r.Context(), r.PathValue("id")); err != nil {
 			gitError(w, err)
 			return
 		}
@@ -98,6 +99,8 @@ func gitJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 
 func gitError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusRequestTimeout, CodeUnavailable, "waiting for git push evidence was interrupted")
 	case errors.Is(err, gitproxy.ErrMissing):
 		writeError(w, 404, CodeNotFound, err.Error())
 	case errors.Is(err, gitproxy.ErrConflict):

@@ -97,6 +97,13 @@ func TestGitSessionExtend(t *testing.T) {
 		t.Fatal("session outlived its renewed expiry")
 	}
 	extend(cap.UnixMilli(), 404)
+	sessionPath := "/git/sessions/" + remote.ID
+	gitSessionCall(t, h, "POST", sessionPath+"/freeze", "", 200)
+	w := gitSessionCall(t, h, "GET", sessionPath+"/pushes", "", 200)
+	if strings.TrimSpace(w.Body.String()) != "[]" {
+		t.Fatal("unexpected push evidence after expiry")
+	}
+	gitSessionCall(t, h, "POST", "/git/sessions/unknown/freeze", "", 404)
 }
 
 func TestGitSessionFreeze(t *testing.T) {
@@ -154,4 +161,22 @@ func TestGitSessionFreeze(t *testing.T) {
 	if after.Body.String() != before.Body.String() {
 		t.Fatal("close changed frozen push evidence")
 	}
+}
+
+func TestGitSessionFreezeAfterClose(t *testing.T) {
+	proxy, err := gitproxy.Start(gitproxy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	h := GitHandler(proxy)
+	expiresAt := time.Now().Add(time.Minute).UnixMilli()
+	remote := openGitSession(t, h, "http://127.0.0.1:9", expiresAt, expiresAt)
+	path := "/git/sessions/" + remote.ID
+	gitSessionCall(t, h, "DELETE", path, "", 204)
+	if gitFetchStatus(t, remote) != 404 {
+		t.Fatal("close left session active")
+	}
+	gitSessionCall(t, h, "POST", path+"/freeze", "", 200)
+	gitSessionCall(t, h, "GET", path+"/pushes", "", 200)
 }

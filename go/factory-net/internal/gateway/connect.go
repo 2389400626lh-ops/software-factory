@@ -13,6 +13,8 @@ import (
 	"time"
 )
 
+const defaultConnectPort = "443"
+
 type domainRule struct {
 	name, port string
 	wildcard   bool
@@ -54,6 +56,9 @@ func parsePolicy(allow []string) (connectPolicy, error) {
 		if !domain(name) || (hasPort && !validPort(port)) {
 			return p, errors.New("invalid CONNECT rule")
 		}
+		if !hasPort {
+			port = defaultConnectPort
+		}
 		p.domains = append(p.domains, domainRule{name, port, wildcard})
 	}
 	return p, nil
@@ -89,44 +94,65 @@ func public(ip netip.Addr) bool {
 type lookupFunc func(context.Context, string, string) ([]netip.Addr, error)
 type dialFunc func(context.Context, string, string) (net.Conn, error)
 
-func (p connectPolicy) destination(ctx context.Context, authority string, lookup lookupFunc) (string, bool) {
+func (p connectPolicy) destinations(ctx context.Context, authority string, lookup lookupFunc) []string {
 	host, port, err := net.SplitHostPort(authority)
 	if err != nil || !validPort(port) {
-		return "", false
+		return nil
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ip = ip.Unmap()
-		if public(ip) {
+		if port == defaultConnectPort && public(ip) {
 			for _, cidr := range p.cidrs {
 				if cidr.Contains(ip) {
-					return net.JoinHostPort(ip.String(), port), true
+					return []string{net.JoinHostPort(ip.String(), port)}
 				}
 			}
 		}
-		return "", false
+		return nil
 	}
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	if !domain(host) || strings.HasPrefix(authority, "[") {
-		return "", false
+		return nil
 	}
 	for _, rule := range p.domains {
-		if rule.port != "" && port != rule.port {
+		if port != rule.port {
 			continue
 		}
 		if (!rule.wildcard && host == rule.name) || (rule.wildcard && strings.HasSuffix(host, "."+rule.name)) {
 			ips, err := lookup(ctx, "ip", host+".")
 			if err != nil || len(ips) == 0 {
-				return "", false
+				return nil
 			}
+			addresses := make([]string, 0, len(ips))
 			for _, ip := range ips {
 				if !public(ip) {
-					return "", false
+					return nil
 				}
+				addresses = append(addresses, net.JoinHostPort(ip.Unmap().String(), port))
 			}
-			return net.JoinHostPort(ips[0].Unmap().String(), port), true
+			return addresses
 		}
 	}
-	return "", false
+	return nil
+}
+
+// Divide the remaining time so one unresponsive address cannot consume the
+// entire connection budget before the next address is tried.
+func dialVetted(ctx context.Context, dial dialFunc, addresses []string) net.Conn {
+	deadline, _ := ctx.Deadline()
+	for i, address := range addresses {
+		if ctx.Err() != nil {
+			break
+		}
+		budget := time.Until(deadline) / time.Duration(len(addresses)-i)
+		attempt, cancel := context.WithTimeout(ctx, budget)
+		conn, err := dial(attempt, "tcp", address)
+		cancel()
+		if err == nil {
+			return conn
+		}
+	}
+	return nil
 }
 
 func (p connectPolicy) handler(lookup lookupFunc, dial dialFunc) http.Handler {
@@ -137,13 +163,13 @@ func (p connectPolicy) handler(lookup lookupFunc, dial dialFunc) http.Handler {
 		}
 		ctx, cancel := context.WithTimeout(req.Context(), 10*time.Second)
 		defer cancel()
-		address, ok := p.destination(ctx, req.Host, lookup)
-		if !ok {
+		addresses := p.destinations(ctx, req.Host, lookup)
+		if len(addresses) == 0 {
 			http.Error(w, "factory: egress denied", http.StatusForbidden)
 			return
 		}
-		up, err := dial(ctx, "tcp", address)
-		if err != nil {
+		up := dialVetted(ctx, dial, addresses)
+		if up == nil {
 			http.Error(w, "factory: connection failed", http.StatusBadGateway)
 			return
 		}

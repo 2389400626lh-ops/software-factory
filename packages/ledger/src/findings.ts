@@ -23,6 +23,7 @@
 
 import type { LedgerEntry, LedgerOutcomeValue } from "@agentrail/contracts";
 import { entryTime, inWindow, isAccepted } from "./insights.ts";
+import { mergeEntries } from "./merge.ts";
 
 /** The report's time window: `from` inclusive, `to` exclusive, both RFC 3339. */
 export type FindingsWindow = { readonly from: string; readonly to: string };
@@ -523,6 +524,10 @@ function reverts(entries: readonly LedgerEntry[], t: FindingsThresholds): Findin
  * Mines the entries in `window` for the §5.12 signals and returns every finding that trips its
  * threshold. Pure and deterministic: the same entries, window and thresholds give the same report,
  * whatever order the entries come in.
+ *
+ * Entries that share an id are versions of one run's entry (files exported twice, concatenated,
+ * or holding older versions); they are merged first, with the ledger's own rule (`mergeEntries`),
+ * so each run counts once, as its winning version, and only that version's time decides the window.
  */
 export function mineFindings(
   entries: readonly LedgerEntry[],
@@ -530,9 +535,8 @@ export function mineFindings(
   thresholds: FindingsThresholdsInput = {},
 ): FindingsReport {
   const t = findingsThresholds(thresholds);
-  const scoped = entries
-    .filter((entry) => inWindow(entry, window))
-    .sort((a, b) => byText(a.id, b.id));
+  // mergeEntries sorts by id.
+  const scoped = mergeEntries(entries).filter((entry) => inWindow(entry, window));
   const findings = [
     ...repeatedFailures(scoped, t),
     ...flakyTests(scoped, t),

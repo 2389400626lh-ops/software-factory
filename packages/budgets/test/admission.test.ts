@@ -424,6 +424,39 @@ describe("BudgetPolicy.admit", () => {
       });
     });
 
+    it("adds in micro-dollars, so an exact decimal fit is not over the limit", () => {
+      // In floating point, 0.1 + 0.2 is 0.30000000000000004: over a 0.30 limit.
+      const limit = { factory: { workflows: { [WORKFLOW]: { daily: { max_cost_usd: 0.3 } } } } };
+      const tenCents = [spend("c1", 0.1, NOON)];
+      expect(
+        okOf(admit({ ...base, ...limit, spend: tenCents, expectedUsd: 0.2 })).reservation.usd,
+      ).toBe(0.2);
+      // Three deltas of 0.10 fill the window exactly; a run expecting nothing still starts.
+      const thirty = ["c1", "c2", "c3"].map((id) => spend(id, 0.1, NOON));
+      expect(admit({ ...base, ...limit, spend: thirty, expectedUsd: 0 }).ok).toBe(true);
+      // A reservation's hold counts the same way: 0.25 estimated, 0.15 spent, holds 0.10.
+      const reservations: BudgetReservation[] = [
+        {
+          runId: "r_open",
+          workflow: WORKFLOW,
+          repo: REPO,
+          groups: [],
+          usd: 0.25,
+          spentUsd: 0.15,
+          at: iso(NOON),
+        },
+      ];
+      expect(admit({ ...base, ...limit, reservations, expectedUsd: 0.2 }).ok).toBe(true);
+      // Over, not at: one micro-dollar over is refused.
+      expect(admit({ ...base, ...limit, spend: tenCents, expectedUsd: 0.200001 })).toMatchObject({
+        ok: false,
+        window: "daily",
+        limitUsd: 0.3,
+        spentUsd: 0.1,
+        reservedUsd: 0,
+      });
+    });
+
     it("counts a NaN or negative estimate as nothing", () => {
       expect(okOf(admit({ ...base, expectedUsd: Number.NaN })).reservation.usd).toBe(0);
       expect(okOf(admit({ ...base, expectedUsd: -3 })).reservation.usd).toBe(0);

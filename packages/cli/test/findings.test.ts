@@ -3,16 +3,17 @@
  * from the event store `factory up` writes. The report itself is @agentrail/ledger's, and its
  * golden files are there (packages/ledger/test/findings-golden).
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSqlite } from "@agentrail/store";
 import { afterEach, describe, expect, it } from "vitest";
 import { sqliteOpen } from "../../core/test/stores.ts";
 import { parseArgs } from "../src/args.ts";
-import { findingsWindow } from "../src/findings.ts";
+import { findingsCommand, findingsWindow } from "../src/findings.ts";
 import { parseFindingsArgs, parseSince } from "../src/findings-args.ts";
-import { ledgerImport } from "../src/ledger.ts";
+import { readStoreFile, snapshotSqlite } from "../src/findings-snapshot.ts";
+import { ledgerImport, openLog } from "../src/ledger.ts";
 import { runAsync } from "../src/main.ts";
 
 const repoRoot = join(import.meta.dirname, "../../../");
@@ -184,5 +185,104 @@ describe("factory findings on the event store", () => {
     const out = await findings(dir, "--state-dir", "nowhere");
     expect(out.code).toBe(1);
     expect(out.stderr).toMatch(/no event store in .*nowhere/);
+  });
+
+  it("reads one consistent state while a writer appends to the store", async () => {
+    const dir = tempDir();
+    const stateDir = join(dir, "state");
+    const lines = readFileSync(exampleLedger, "utf8").trimEnd().split("\n");
+    writeFileSync(join(dir, "first.jsonl"), `${lines.slice(0, -1).join("\n")}\n`);
+    const quiet = { openStore, cwd: dir, out: () => {}, err: () => {} };
+    expect(await ledgerImport({ file: "first.jsonl", stateDir, json: false }, quiet)).toBe(0);
+
+    // The writer appends the last entry (a commit, under the store's exclusive lock) just after
+    // findings has read the database file and before it reads the journal.
+    const db = join(stateDir, "factory.sqlite");
+    let wrote = false;
+    let out = "";
+    let err = "";
+    const code = await findingsCommand(
+      {
+        since: { kind: "duration", ms: 7 * 86_400_000, text: "7d" },
+        until: "2026-11-25",
+        ledger: undefined,
+        stateDir: "state",
+        json: false,
+      },
+      {
+        openStore,
+        cwd: dir,
+        out: (t) => (out += t),
+        err: (t) => (err += t),
+        snapshot: {
+          read: async (path) => {
+            const bytes = await readStoreFile(path);
+            if (path === db && !wrote) {
+              wrote = true;
+              const imported = await ledgerImport(
+                { file: exampleLedger, stateDir, json: false },
+                quiet,
+              );
+              expect(imported).toBe(0);
+            }
+            return bytes;
+          },
+          pause: async () => {},
+        },
+      },
+    );
+    expect(wrote).toBe(true);
+    expect({ code, out, err }).toEqual({ code: 0, out: golden("example.md"), err: "" });
+  });
+
+  it("reads the store while `factory up` holds its lock", async () => {
+    const dir = tempDir();
+    const stateDir = join(dir, "state");
+    const quiet = { openStore, cwd: dir, out: () => {}, err: () => {} };
+    expect(await ledgerImport({ file: exampleLedger, stateDir, json: false }, quiet)).toBe(0);
+    // `factory up` keeps the store open, with SQLite's exclusive lock, until it stops.
+    const log = await openLog(quiet, stateDir);
+    try {
+      const md = await findings(dir, "--state-dir", "state", "--until", "2026-11-25");
+      expect(md).toEqual({ code: 0, stdout: golden("example.md"), stderr: "" });
+    } finally {
+      await log.close();
+    }
+  });
+});
+
+describe("snapshotSqlite", () => {
+  const fakeFiles = (versions: string[]) => {
+    let reads = 0;
+    return {
+      read: async (path: string) => {
+        if (!path.endsWith(".sqlite"))
+          return path.endsWith("-journal") ? Buffer.from("j") : undefined;
+        const v = versions[Math.min(reads++, versions.length - 1)];
+        return v === undefined ? undefined : Buffer.from(v);
+      },
+      pause: async () => {},
+    };
+  };
+
+  it("copies the files once two reads in a row agree", async () => {
+    const dir = tempDir();
+    const copy = join(dir, "copy.sqlite");
+    await snapshotSqlite(join(dir, "live.sqlite"), copy, fakeFiles(["a", "b", "c", "c"]));
+    expect(readFileSync(copy, "utf8")).toBe("c");
+    expect(readFileSync(`${copy}-journal`, "utf8")).toBe("j");
+    expect(existsSync(`${copy}-wal`)).toBe(false);
+  });
+
+  it("gives up on files that never stop changing", async () => {
+    const dir = tempDir();
+    const versions = Array.from({ length: 10 }, (_, i) => String(i));
+    await expect(
+      snapshotSqlite(join(dir, "live.sqlite"), join(dir, "copy.sqlite"), {
+        ...fakeFiles(versions),
+        attempts: 5,
+      }),
+    ).rejects.toThrow(/kept changing/);
+    expect(existsSync(join(dir, "copy.sqlite"))).toBe(false);
   });
 });

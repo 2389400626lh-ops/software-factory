@@ -32,10 +32,10 @@ func TestDataGrantsExpireAndCanBeRevoked(t *testing.T) {
 		}
 	}
 	call("POST", "/data-plane", `{"port":81,"modelTarget":"http://127.0.0.1:1"}`, 201)
-	install := func(id string, expiry time.Time, want int) {
+	install := func(id string, expiry time.Time, cap int64, want int) {
 		t.Helper()
 		body, err := json.Marshal(dataGrantRequest{
-			ID: id, PeerID: "worker-a", ExpiresAt: expiry.UnixMilli(), ModelToken: "test-token-model", GitSessionID: "s_test",
+			ID: id, PeerID: "worker-a", ExpiresAt: expiry.UnixMilli(), MaxExpiresAt: cap, ModelToken: "test-token-model", GitSessionID: "s_test",
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -46,8 +46,8 @@ func TestDataGrantsExpireAndCanBeRevoked(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer test-token-model")
 	req.RemoteAddr = "100.64.0.1:55555"
 	const short = 300 * time.Millisecond
-	install("expired", time.Now().Add(-time.Second), 400)
-	install("expiring", time.Now().Add(short), 204)
+	install("expired", time.Now().Add(-time.Second), 0, 400)
+	install("expiring", time.Now().Add(short), 0, 204)
 	expiring := s.dataGrantFor(req)
 	if expiring == nil {
 		t.Fatal("live grant refused")
@@ -62,12 +62,20 @@ func TestDataGrantsExpireAndCanBeRevoked(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("grant did not cancel at expiry")
 	}
-	future := fmt.Sprintf(`{"expiresAt":%d}`, time.Now().Add(time.Minute).UnixMilli())
+	cap := time.Now().Add(time.Minute).UnixMilli()
+	future := fmt.Sprintf(`{"expiresAt":%d}`, cap)
 	call("PUT", "/data-plane/grants/expiring", future, 404)
 	if s.dataGrantFor(req) != nil {
 		t.Fatal("expired grant accepted")
 	}
-	install("renewed", time.Now().Add(short), 204)
+	install("fixed", time.Now().Add(time.Second), 0, 204)
+	call("PUT", "/data-plane/grants/fixed", future, 400)
+	call("DELETE", "/data-plane/grants/fixed", "", 204)
+	initial := time.Now().Add(short)
+	install("invalid-cap", initial, initial.UnixMilli()-1, 400)
+	install("renewed", initial, cap, 204)
+	call("PUT", "/data-plane/grants/renewed", fmt.Sprintf(`{"expiresAt":%d}`, cap+1), 400)
+	call("PUT", "/data-plane/grants/renewed", future, 204)
 	call("PUT", "/data-plane/grants/renewed", future, 204)
 	renewed := s.dataGrantFor(req)
 	if renewed == nil {
