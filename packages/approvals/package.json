@@ -6,6 +6,7 @@
   "type": "module",
   "exports": "./src/index.ts",
   "dependencies": {
+    "@agentrail/directory": "workspace:*",
     "@agentrail/cel": "workspace:*",
     "@agentrail/contracts": "workspace:*",
     "@agentrail/workflow": "workspace:*"

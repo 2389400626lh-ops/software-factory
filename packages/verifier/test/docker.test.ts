@@ -28,6 +28,11 @@ const image = "sf-p1-f2-verifier-fixture:local";
 const runSuite = docker || process.env.CI === "true" ? describe : describe.skip;
 const failToPass = { kind: "builtin.fail_to_pass", enforcement: "hard_mandatory" } as const;
 
+/** A gate context with its own time limit instead of the harness's 30 s. */
+function withTimeout(ctx: ReturnType<typeof gateContext>, timeoutMs: number) {
+  return { ...ctx, gate: { ...ctx.gate, timeoutMs } };
+}
+
 async function fixture(
   baseFiles: Record<string, string>,
   headFiles: Record<string, string>,
@@ -258,7 +263,9 @@ runSuite(
         try {
           const [tests, command] = await Promise.all([
             createFailToPassEvaluator().evaluate(
-              gateContext(failToPass, { ...js, evidence, signal, workspace }),
+              // 90 s, as for the Python gates below: two Vitest runs in containers on a 2-CPU
+              // runner, next to the rest of the suite, took over the harness's 30 s in CI.
+              withTimeout(gateContext(failToPass, { ...js, evidence, signal, workspace }), 90_000),
             ),
             createCommandEvaluator().evaluate(
               gateContext(

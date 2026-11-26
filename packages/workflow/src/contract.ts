@@ -20,6 +20,28 @@
  *
  * Until Wave 7 wires them together, every task codes against these types and tests with fakes.
  *
+ * Phase 2 (docs/phase-2/plan.md, P2-00) adds, at the end of the file and without changing anything
+ * above it except optional fields:
+ *
+ * | Interface                    | Implemented in                         | Task         |
+ * | ---------------------------- | -------------------------------------- | ------------ |
+ * | `CoordinatorAuthority`, `AuthorityState` | @agentrail/core (`engine.authority()`) | P2-01a |
+ * | `EffectAttempt`              | @agentrail/core (`dispatch`)           | P2-01a       |
+ * | `BlobReferences` (runs)      | @agentrail/workflow                    | P2-02        |
+ * | `Effector.guarantee`         | @agentrail/effectors                   | P2-02        |
+ * | `GitProxy.extend`, `freeze`  | go/factory-net + @agentrail/net        | P2-06        |
+ * | `WorkerService`              | @agentrail/workflow (coordinator side) | P2-02        |
+ * | its wire protocol            | @agentrail/sync (`WORKER_ROUTES`)      | P2-02        |
+ * | `DirectoryView`              | @agentrail/directory                   | P2-03        |
+ * | `BudgetPolicy.admit`         | @agentrail/budgets                     | P2-08        |
+ *
+ * P2-00b (the answer to the P2-R0 design review) revised the Phase 2 section before any of it
+ * was implemented. P2-00c (the answer to the P2-R0b re-check) moved coordinator promotion to
+ * Phase 3: Phase 2 has one coordinator per team, the only writer (ADR-0018). Nothing above the
+ * Phase 2 section changed except these optional additions and comments: `Effector.guarantee`,
+ * `GitProxy.extend` and `GitProxy.freeze`, `ApprovalDecisionInput.authenticatedBy`, and
+ * `Coordinator.act`'s `via.authenticatedBy`.
+ *
  * Rules every implementation follows:
  * - Errors are values (`Result`). Throwing is a bug; callers record a throw as an `error`.
  * - Every request carries what makes a retry safe: the stage attempt, an idempotency key, the
@@ -31,24 +53,33 @@
  * Don't change this file in a task branch. If your task needs a change, say so in your report.
  */
 import type {
+  AccessAction,
   Agent,
   ApprovalChannel,
   ApprovalPolicySpec,
   ArtifactType,
   AutonomyMode,
   Binding,
+  Budgets,
   CostEstimate,
   Decision,
+  DirectoryAuthentication,
   ErrorInfo,
+  EventEnvelope,
   EvidenceRef,
+  Group,
   Identifier,
+  Identity,
   IntakeEventReceivedPayload,
   LedgerEntry,
   Limits,
+  NodeId,
   Permissions,
   PoolSpec,
   Principal,
+  PrincipalRef,
   RiskTier,
+  Role,
   RunActionRequest,
   RunnerSpec,
   Sha256,
@@ -56,14 +87,16 @@ import type {
   TaskProfileSpec,
   TemplatePin,
   Usage,
+  User,
   WorkItem,
 } from "@agentrail/contracts";
+import type { Fence } from "@agentrail/core";
 import type { GatePassOutcome } from "@agentrail/gates";
 import type { HarnessEvent, ResumeBundle } from "@agentrail/harness";
 
 export type Result<T, E = ErrorInfo> = { ok: true; value: T } | { ok: false; error: E };
 
-// ─── Artifacts ────────────────────────────────────────────────────────────────────────────────
+// ─── Artifacts ───────────────────────────────────────────────────────────────────────────────────
 
 /**
  * A git change: commits pushed to a run's branch through the git proxy. Its hash is
@@ -122,7 +155,7 @@ export interface BlobStore {
   get(hash: Sha256): Promise<{ content: Uint8Array; mediaType: string } | null>;
 }
 
-// ─── Agent stages ─────────────────────────────────────────────────────────────────────────────
+// ─── Agent stages ────────────────────────────────────────────────────────────────────────────────
 
 /** An agent written in Markdown, `.factory/agents/<name>.md`, after parsing. */
 export type AgentDefinition = {
@@ -239,7 +272,7 @@ export interface AgentStageExecutor {
   run(request: AgentStageRequest, hooks: AgentStageHooks): Promise<AgentStageOutcome>;
 }
 
-// ─── Git proxy ────────────────────────────────────────────────────────────────────────────────
+// ─── Git proxy ───────────────────────────────────────────────────────────────────────────────────
 
 /**
  * The git proxy (factory-net, P1-20) stands between a sandbox and the forge. The sandbox gets a
@@ -263,6 +296,11 @@ export type GitSessionRequest = {
   credential(signal: AbortSignal): Promise<Result<{ token: string; expiresAt: number }>>;
   /** The session stops working at this time (ms since the epoch). */
   expiresAt: number;
+  /**
+   * The latest `extend` may move `expiresAt` to: the attempt's hard cap (ms since the epoch).
+   * Absent: the session's expiry is fixed (P2-06b; ADR-0014, grants renewed with the lease).
+   */
+  maxExpiresAt?: number;
   /**
    * Where the sandbox connects from. `loopback`: the same host or an SSH reverse tunnel.
    * `docker`: a container on this host (`host.docker.internal` or the bridge gateway).
@@ -297,9 +335,23 @@ export interface GitProxy {
   pushes(sessionId: string): Promise<Result<GitPushRecord[]>>;
   /** Revokes the session at once. Safe to call twice. */
   close(sessionId: string): Promise<void>;
+  /**
+   * Phase 2 (ADR-0014, P2-06): moves the session's expiry later, never earlier, and never past the
+   * cap it was opened with. The coordinator calls it on every lease renewal, so a session lapses on
+   * factory-net's own clock when renewals stop, with no help from a coordinator that has stopped.
+   * Absent: Phase 1's fixed expiry.
+   */
+  extend?(sessionId: string, expiresAt: number): Promise<Result<{ expiresAt: number }>>;
+  /**
+   * Phase 2 (ADR-0014, P2-06): stops the session accepting pushes (each later one is refused and
+   * recorded with reason `frozen`); fetches and `pushes` still work. The coordinator freezes a
+   * session before it takes the snapshot a report is checked against, so no push lands after the
+   * evidence was read. Idempotent.
+   */
+  freeze?(sessionId: string): Promise<Result<{ frozen: true }>>;
 }
 
-// ─── Gates ────────────────────────────────────────────────────────────────────────────────────
+// ─── Gates ───────────────────────────────────────────────────────────────────────────────────────
 
 /** One gate pass over a submitted change, run by the 1a gate engine in a fresh verifier box. */
 export type GatePassRequest = {
@@ -329,7 +381,7 @@ export interface GatePassRunner {
   run(request: GatePassRequest, signal: AbortSignal): Promise<Result<GatePassResult>>;
 }
 
-// ─── Approvals ────────────────────────────────────────────────────────────────────────────────
+// ─── Approvals ───────────────────────────────────────────────────────────────────────────────────
 
 /** The parties separation of duties is about, for one approval. */
 export type ApprovalParties = {
@@ -364,6 +416,13 @@ export type ApprovalOpenInput = {
     codeowners?: string;
     changedPaths?: string[];
     teams?: Record<string, Principal[]>;
+    /**
+     * Phase 2 (ADR-0015): the active users holding each role, implications expanded, for
+     * `role:<name>` references. Team mode only. Absent (solo mode, and every Phase 1 caller):
+     * `role:` references stay unresolved, exactly as in Phase 1, so the policy's fallback
+     * applies.
+     */
+    roles?: Partial<Record<Role, Principal[]>>;
     /** The factory's owner in solo mode, the last-resort approver. */
     owner: Principal;
   };
@@ -404,6 +463,14 @@ export type ApprovalDecisionInput = {
   actor: Principal;
   decision: Decision;
   channel: ApprovalChannel;
+  /**
+   * Phase 2 (ADR-0015): the proof the edge authenticated, attached by trusted server code after
+   * authentication, never taken from a request body. In team mode the decision is refused unless
+   * it still resolves to `actor` against the directory read in the decision's transaction, and
+   * unless its kind matches the channel (a GitHub review needs a GitHub identity, with its numeric
+   * id when GitHub sent one). Absent in solo mode.
+   */
+  authenticatedBy?: DirectoryAuthentication;
   /** What the actor saw. A decision whose bindings differ from the approval's is refused. */
   bindsTo: Binding[];
   comment?: string;
@@ -446,7 +513,7 @@ export interface ApprovalPolicies {
   ): ApprovalVerdict;
 }
 
-// ─── Effects ──────────────────────────────────────────────────────────────────────────────────
+// ─── Effects ─────────────────────────────────────────────────────────────────────────────────────
 
 /**
  * One call of an effector. Effectors hold the forge credential (the GitHub App's installation
@@ -486,11 +553,17 @@ export interface Effector {
   readonly name: string;
   /** The engine refuses to request this effect without a satisfied approval bound to `change`. */
   readonly requiresApproval: boolean;
+  /**
+   * Phase 2 (ADR-0018): what a repeated delivery may do (`EffectGuarantee`). Absent: `lookup`.
+   * An effector that requires approval must be `idempotent`. `github.open_pull_request` is
+   * `lookup`: its lookup must find a closed pull request too.
+   */
+  readonly guarantee?: EffectGuarantee;
   /** Never rejects: a throw is reported as a non-retryable failure. */
   apply(request: EffectRequest, signal: AbortSignal): Promise<EffectResult>;
 }
 
-// ─── Budgets ──────────────────────────────────────────────────────────────────────────────────
+// ─── Budgets ─────────────────────────────────────────────────────────────────────────────────────
 
 /** A run's spend against its limits. */
 export type BudgetStatus = {
@@ -507,6 +580,12 @@ export interface BudgetPolicy {
   status(limits: Limits, spent: Usage[], startedAt: number, now: number): BudgetStatus;
   /** What one attempt may still spend, for `AgentStageRequest.limits`. */
   remaining(limits: Limits, status: BudgetStatus): { maxCostUsd?: number; maxMinutes?: number };
+  /**
+   * Phase 2 (P2-08): whether a new run may start under the spend windows of its workflow, the
+   * groups owning its repository, and its repository's factory.yaml. Pure. Absent: no windows
+   * are checked, as in Phase 1.
+   */
+  admit?(input: BudgetAdmissionInput): BudgetAdmission;
 }
 
 /** The shape of a run the estimate is for: its workflow's stages and the work item's class. */
@@ -523,7 +602,7 @@ export interface CostEstimator {
   estimate(input: EstimateInput): CostEstimate;
 }
 
-// ─── Coordinator ──────────────────────────────────────────────────────────────────────────────
+// ─── Coordinator ─────────────────────────────────────────────────────────────────────────────────
 
 /** A request to start work: from intake (an issue), the web app's New work item form, or cron. */
 export type WorkItemRequest = {
@@ -561,7 +640,10 @@ export type WorkItemAccepted = { workItemId: string; runId: string; duplicate: b
  */
 export interface Coordinator {
   submitWorkItem(request: WorkItemRequest): Promise<Result<WorkItemAccepted>>;
-  /** Records what intake saw, matched or not (`intake.event_received`). */
+  /**
+   * Records what intake saw, matched or not (`intake.event_received`). Push intake (ADR-0016)
+   * persists its decision before calling it, and calls it again after a restart.
+   */
   recordIntake(payload: IntakeEventReceivedPayload): Promise<Result<void>>;
   /**
    * A person's action on a run. `key` makes a retried submission land once. Refusals come back
@@ -570,14 +652,535 @@ export interface Coordinator {
    * `via` names where a decision was made when it wasn't the web app, such as a GitHub review
    * (`github_review`). Only trusted server-side code passes it (the review bridge); the HTTP API
    * never does, so a browser can't claim another channel. Default: `web`.
+   *
+   * Phase 2 (ADR-0015, P2-24): `via.authenticatedBy` is the proof the edge authenticated, before
+   * it resolved it to `actor`. Team mode always passes it; only the server and the review bridge
+   * set it, never a request body. The decider resolves it again against the directory read in the
+   * action's own transaction (`DirectoryView.canActAs`) and refuses when it no longer names
+   * `actor`: a binding that moved between authentication and decision grants nothing.
    */
   act(
     runId: string,
     action: RunActionRequest,
     actor: Principal,
     key: string,
-    via?: { channel: ApprovalChannel },
+    via?: { channel: ApprovalChannel; authenticatedBy?: DirectoryAuthentication },
   ): Promise<Result<void>>;
   /** The cost estimate shown before a run starts. */
   estimate(request: WorkItemRequest): Promise<Result<CostEstimate>>;
 }
+
+// ─── Phase 2: the coordinator's identity (P2-00b, P2-00c, ADR-0018) ──────────────────────────────
+
+/**
+ * Who writes the team's log, as every node persists it. Phase 2 has exactly one coordinator per
+ * team, the only writer, for the team's whole life: there is no promotion, handoff or recovery
+ * (Phase 3; ADR-0018's appendix keeps that design). Core (P2-01a) writes the record once, in the
+ * transaction that migrates the store and writes its first commit (`AuthorityChange` `start` in
+ * `@agentrail/sync`), and refuses commands, timers, effect dispatch and lease grants on a node
+ * that doesn't hold it. A replica keeps the record it first followed and refuses any other.
+ *
+ * Terms. The *coordinator epoch* is core's lease `generation`. It is 1 in Phase 2, and a restart
+ * doesn't change it, so a lease granted before a restart still renews after it. The *lease epoch*
+ * is the per-stream counter in `Fence.epoch`, which rises on every claim.
+ */
+export type CoordinatorAuthority = {
+  /** The coordinator epoch (core's lease generation). Always 1 in Phase 2. */
+  epoch: number;
+  /** The node that holds it: its transport identity (the tailnet host name, or the unix id). */
+  coordinator: NodeId;
+  /**
+   * The writer id every commit of this log carries: the node id of the first engine that started
+   * the store (P2-01a), fixed from then on. In a Phase 1 store that is whichever engine ran first,
+   * not necessarily `workflow`. It is a `NodeId`, so every event id
+   * and commit reference built from it passes the envelope's validator, and it is never derived
+   * from anything else, so it can't collide with another writer: the log has no other.
+   */
+  writer: NodeId;
+  /** The coordinator's stable transport key, so another machine can't claim its node id. */
+  key: string;
+  /** How the epoch began. Phase 2 has one way: `factory up` (solo or `--serve-workers`). */
+  how: "initial";
+};
+
+/**
+ * This node's place, as core reports it (`engine.authority()`, P2-01a). Only `coordinator` takes
+ * commands, fires timers, grants leases and dispatches effects; a replica refuses all four
+ * (`not-authority`).
+ */
+export type AuthorityState =
+  | { state: "coordinator"; authority: CoordinatorAuthority }
+  /** A read-only replica, following `following` once it has ingested its first commit. */
+  | { state: "replica"; following?: CoordinatorAuthority };
+
+/**
+ * The blobs an event makes the coordinator read to resume or decide a run: pinned configuration,
+ * triage content, inputs and outputs, resume archives, transcripts, feedback, intake payloads. The
+ * coordinator keeps each one until a tombstone removes it, and a replica's `pin` fetches them so a
+ * run stays readable offline (ADR-0013). P2-02 implements it for the run domain; the directory
+ * domain references none.
+ */
+export type BlobReferences = (event: EventEnvelope) => readonly Sha256[];
+
+// ─── Phase 2: effect guarantees (P2-00b, P2-00c, ADR-0018) ───────────────────────────────────────
+
+/**
+ * What an effector guarantees when the same effect is delivered twice (a restart, a visibility
+ * timeout). Declared on `Effector.guarantee`; absent means `lookup`, Phase 1's assumption.
+ *
+ * - `idempotent`: the receiver refuses or ignores a repeat atomically, by a natural key or a
+ *   conditional write (a merge guarded by the head SHA; marking a pull request ready).
+ *   Redelivered freely.
+ * - `lookup`: the effector looks for an earlier result before acting (a comment's hidden marker;
+ *   a pull request by its head branch and marker, in any state, closed included). A repeat can
+ *   still land when the first call commits at the provider after the lookup, so a redelivery waits
+ *   `EffectAmbiguityMs` on the delivering process's own clock before it looks, and an effect whose
+ *   lookup can't settle it blocks the run (`outcome_unknown`) for a person. Such an effector may
+ *   not require approval. Opening a pull request is `lookup`: GitHub refuses a second open pull
+ *   request per head and base, but not one after the first was closed.
+ * - `at_least_once`: notifications and outbound webhooks. Each carries a key the receiver may
+ *   use to drop repeats; nothing the factory relies on depends on it.
+ *
+ * An effector that `requiresApproval` must be `idempotent`.
+ */
+export type EffectGuarantee = "idempotent" | "lookup" | "at_least_once";
+
+/**
+ * How long a redelivered `lookup` effect waits before it looks. Measured on the delivering
+ * process's monotonic clock, never against a time another process or machine wrote (peers may
+ * differ by up to five minutes): from this process's start, when the previous attempt was an
+ * earlier process's, or from the previous attempt's start, when it was this process's own. Longer
+ * than any effector's request timeout, so the first call has ended on the factory's side. "The
+ * previous attempt" is any attempt of the same effect (its idempotency key, the outbox intent's
+ * `effectKey`), including one on an earlier queue row, a Phase 1 row carried over (P2-F16), and an
+ * effect the Phase 1 history requested in a row that has since finished (P2-F20).
+ */
+export type EffectAmbiguityMs = 120_000;
+
+/**
+ * One delivery attempt of an outbox row, which core (P2-01a) records in the transaction that
+ * takes the row, before `deliver` runs, and passes to it. Attempt `n > 1` is a redelivery: every
+ * earlier attempt may have run. The workflow's `effect_started` command for it is keyed
+ * `effect-start:<row key>:<n>` (Phase 1 reused one key per row, so a redelivery recorded
+ * nothing), and the decider records `effect.started` for each attempt, from `requested` or
+ * `started`.
+ */
+export type EffectAttempt = {
+  /** 1 for the row's first delivery. */
+  n: number;
+  /** The process that took it: core's incarnation id, new at every start. */
+  incarnation: string;
+  /** That process's wall clock when it took the row. Shown; never compared across processes. */
+  at: number;
+};
+
+/**
+ * The `ErrorInfo.code` of an `effect.failed` whose outcome a lookup couldn't settle. A current
+ * effect with this outcome blocks the run (`blocked`, reason `outcome_unknown`, naming the effect)
+ * instead of failing it; any other effect raises an Inbox item. A person's `retry` with `effect`
+ * set (`RunActionRequest` in `api.ts`) re-requests it under the same idempotency key, so its
+ * lookup finds the earlier result if it landed. The block and the retry are commands with their
+ * own keys, so a restart neither loses nor repeats them (ADR-0018).
+ */
+export type OutcomeUnknown = "outcome_unknown";
+
+// ─── Phase 2: workers in other processes (P2-00, P2-00b, P2-00c, ADR-0014) ───────────────────────
+
+/**
+ * Who holds what. Upstream credentials (the forge token, the model API key, MCP grants) stay with
+ * the coordinator. A worker gets, per lease, a git session and a model-proxy token, and relays
+ * the sandbox's git and model traffic to the coordinator (ADR-0014).
+ *
+ * Every grant lapses on the clock of the process that enforces it, so none outlives a coordinator
+ * that has stopped: the git session's expiry is the lease's expiry plus one TTL, moved later on
+ * every renewal (`GitProxy.extend`), within a hard cap; the model proxy and the broker check the
+ * lease table on every use. The coordinator also revokes both when the lease is released,
+ * reclaimed or canceled, within one heartbeat of its expiry, and at startup before its data plane
+ * listens.
+ *
+ * Wire rule. Every `Result` that crosses a process boundary has a JSON value on success, never
+ * `undefined` (JSON would drop it): `{ "ok": true, "value": { … } }`.
+ */
+
+/** A lease id: `<runId>:<stage id>:<attempt>:g<generation>e<lease epoch>`, so it names the fence. */
+export type LeaseId = `${string}:${string}:${number}:g${number}e${number}`;
+
+/** What a worker says about itself when it connects. */
+export type WorkerHello = {
+  /** The worker protocol version it speaks. */
+  protocol: 1;
+  /** The `factory` version, for the node list. */
+  version: string;
+  /** Pools it offers to serve. The coordinator cuts this down to what its grant allows. */
+  pools: string[];
+  /** Sandbox provider types configured here, such as `docker` or `ssh`. */
+  providers: string[];
+  /** Harnesses it can run, such as `claude-code`, `codex`. */
+  harnesses: string[];
+  capacity: { agents: number };
+};
+
+export type WorkerWelcome = {
+  coordinator: NodeId;
+  epoch: number;
+  /** The pools this worker may serve: what it offered, cut down to its grant. */
+  pools: string[];
+  /**
+   * The tags pools match against (`pool.worker_tags`), from the node's grant. A worker can't
+   * declare its own: tags decide where sensitive work may run.
+   */
+  tags: string[];
+  leaseTtlMs: number;
+  heartbeatMs: number;
+  /** The coordinator's clock when it answered (ms since the epoch), for a skew warning only. */
+  serverTime: number;
+};
+
+export type WorkClaim = {
+  /**
+   * Chosen by the worker, unique per claim. The coordinator keeps each assignment it sent, in
+   * memory, keyed by the authenticated worker and this id, until the lease's first renewal. A
+   * claim retried by the same worker with the same id gets that assignment, after the coordinator
+   * has checked that the lease is still live and held by that worker; another worker's claim with
+   * the same id never does. After a coordinator restart the assignment's secrets are gone (only
+   * their ids are stored), so a retried claim for it revokes its access, releases the lease and
+   * answers `stale_fence` (`released`): the worker never started it, and the attempt is offered
+   * again at once.
+   */
+  claimId: string;
+  /** Agent slots free now. */
+  free: number;
+  /** Only these pools, a subset of the welcome's. Omitted: all of them. */
+  pools?: string[];
+  /** Long-poll: the longest the coordinator may hold the request when nothing is ready. */
+  waitMs: number;
+};
+
+/** A lease as the worker holds it. The fence goes back with every renewal and report. */
+export type LeaseGrant = {
+  leaseId: LeaseId;
+  fence: Fence;
+  /** The coordinator's clock; informational. The worker times the lease on its own clocks. */
+  expiresAt: number;
+  ttlMs: number;
+  /**
+   * Milliseconds from the coordinator's final handover check to the earliest confirmed expiry of
+   * the lease, git session, model token or data-plane grant, whichever are present (P2-F25). For
+   * fresh and replayed assignments alike. The worker sets its first deadline from the confirming
+   * claim's send time plus the smaller of `remainingMs` and `ttlMs`, less its margin (ADR-0014).
+   */
+  remainingMs: number;
+  heartbeatMs: number;
+};
+
+/**
+ * What an attempt may reach outside its sandbox, minted for this lease only. Secrets: the worker
+ * holds them in memory and never writes or logs them.
+ */
+export type AttemptAccess = {
+  /**
+   * The git session the coordinator opened for the request's `pushRef` (or fetch only). The
+   * worker routes it through its relay: `http://<relay>/git/<session id>/<secret>` for the
+   * session's `http://<proxy>/<session id>/<secret>` (`DATA_PLANE` in `@agentrail/sync`). Its
+   * `expiresAt` is the current one; renewals move it later.
+   */
+  git?: GitSession;
+  /** The model proxy token for this lease, added by the worker's egress gateway. */
+  model?: { token: string; expiresAt: number };
+};
+
+export type AttemptAssignment = {
+  claimId: string;
+  lease: LeaseGrant;
+  /** Built by the coordinator, as the one-process scheduler builds it today, and kept by it. */
+  request: AgentStageRequest;
+  access: AttemptAccess;
+};
+
+export type LeaseRenewal = { leaseId: LeaseId; expiresAt: number; ttlMs: number };
+
+/**
+ * An attempt's result as a worker reports it. Every blob the outcome names (transcript, resume
+ * archive, content artifacts) is uploaded first, under the same lease. Before recording anything
+ * the coordinator freezes the lease's git session (`GitProxy.freeze`), snapshots its push records,
+ * and checks:
+ *
+ * - each named blob has an upload receipt under this lease's full fence, with the hash and size
+ *   (a PUT of bytes it already held still writes one);
+ * - a `git/change` artifact equals the one the coordinator builds itself: `repo`, `baseRef` and
+ *   `baseSha` from the request it kept, `ref` = its `pushRef`, and `headSha` = the `newSha` of
+ *   the frozen snapshot's last accepted push to that ref, or, when this session pushed nothing to
+ *   it, the run's `AcceptedHead` for that ref (an attempt resumed on a head an earlier lease
+ *   pushed). Any field that differs is `invalid_report`;
+ * - the report validates and is within `SYNC_LIMITS.requestBytes`.
+ *
+ * The receipt is a digest of the worker's request as authenticated (`{ worker, fence, report }`,
+ * canonical JSON), not of the command the coordinator builds from it, so a retry compares with
+ * exactly what the worker sent the first time.
+ */
+export type AttemptReport = { outcome: AgentStageOutcome };
+
+/**
+ * The last head the coordinator accepted for one of a run's push refs, with where it came from.
+ * Written in the transaction that records the snapshot it came from: the frozen snapshot of the
+ * lease whose report was accepted, or of a live lease's session when the coordinator closed it.
+ * A push by a session whose lease had already ended never becomes one.
+ */
+export type AcceptedHead = {
+  runId: string;
+  ref: string;
+  sha: string;
+  /** The lease whose session pushed it, and that session. */
+  leaseId: LeaseId;
+  sessionId: string;
+  /** The accepted push record, from that session's frozen snapshot. */
+  push: GitPushRecord;
+};
+
+/**
+ * The worker's fenced read of its own lease's push records (`WorkerService.pushes`): what the
+ * agent stage's executor reads where Phase 1 called `GitProxy.pushes` (refused pushes, the push
+ * confirmation). Only for a live lease held by the caller; never another lease's session.
+ */
+export type PushEvidence = {
+  leaseId: LeaseId;
+  sessionId: string;
+  pushes: GitPushRecord[];
+  /** The session no longer accepts pushes. */
+  frozen: boolean;
+};
+
+/** The answer to a report. `duplicate`: an identical report under this lease landed before. */
+export type ReportAccepted = { leaseId: LeaseId; duplicate: boolean };
+
+export type ReleaseAccepted = { leaseId: LeaseId };
+
+export type WorkerRefusal = {
+  code: /** The lease isn't current. Stop the attempt; `reason` says why. */
+    | "stale_fence"
+    /** This node is a replica; `coordinator` names where to go. */
+    | "not_coordinator"
+    /** The caller isn't a worker, or may not serve that pool. */
+    | "not_allowed"
+    /** The report names a blob with no upload receipt under this lease. */
+    | "blob_missing"
+    /** The report failed validation, or differs from the report already recorded. */
+    | "invalid_report"
+    /** Try again after `retryAfterMs`. */
+    | "unavailable";
+  message: string;
+  /** For `stale_fence`. */
+  reason?: "expired" | "reclaimed" | "released" | "canceled";
+  epoch?: number;
+  coordinator?: NodeId;
+  retryAfterMs?: number;
+};
+
+/**
+ * The coordinator's side of the worker protocol, implemented by @agentrail/workflow (P2-02) and
+ * carried over the wire by @agentrail/sync (`WORKER_ROUTES`). `worker` is always the node id the
+ * transport authenticated, never one taken from a request body. Solo `factory up` calls the same
+ * interface in-process, so there is one code path.
+ *
+ * - **At most once per lease.** `report` is keyed by the lease id, and its receipt holds the
+ *   digest of the worker's request. An identical retry gets the first answer (`duplicate: true`),
+ *   even after the lease has ended: the receipt is read before the fence (core, P2-01a). A
+ *   different report under the same lease is `invalid_report`. A new report under a fence core
+ *   refuses is `stale_fence`; if another lease was granted for the attempt meanwhile, the
+ *   coordinator records `lease.conflict_detected` naming both leases, once (its key is
+ *   `conflict:<stale lease id>:<current lease id>`).
+ * - **Claims.** A retried claim is answered as `WorkClaim.claimId` says: only to the worker that
+ *   made it, only while its lease is live, with the lease's remaining time.
+ * - **Failure paths.** A grant that fails after the claim (the session or the token) revokes what
+ *   it opened and releases the lease before answering `unavailable`. A lost assignment reply is
+ *   recovered by retrying the claim with its `claimId`; otherwise the lease expires.
+ */
+export interface WorkerService {
+  hello(worker: NodeId, hello: WorkerHello): Promise<Result<WorkerWelcome, WorkerRefusal>>;
+  /** Long-polls for one attempt. `null`: nothing was ready within `waitMs`. */
+  claim(
+    worker: NodeId,
+    claim: WorkClaim,
+    signal: AbortSignal,
+  ): Promise<Result<AttemptAssignment | null, WorkerRefusal>>;
+  renew(worker: NodeId, fence: Fence): Promise<Result<LeaseRenewal, WorkerRefusal>>;
+  /** The lease's push records, read through factory-net's management socket. Live leases only. */
+  pushes(worker: NodeId, fence: Fence): Promise<Result<PushEvidence, WorkerRefusal>>;
+  report(
+    worker: NodeId,
+    fence: Fence,
+    report: AttemptReport,
+  ): Promise<Result<ReportAccepted, WorkerRefusal>>;
+  /** Hands the lease back unfinished (shutdown), so the attempt is offered again at once. */
+  release(
+    worker: NodeId,
+    fence: Fence,
+    reason: "shutdown",
+  ): Promise<Result<ReleaseAccepted, WorkerRefusal>>;
+}
+
+// ─── Phase 2: people (P2-00, P2-00b, P2-00c, ADR-0015) ───────────────────────────────────────────
+
+/**
+ * The read side of the coordinator's directory: who an identity is, what roles they hold, who a
+ * reference names, and whether two principals may be one person. Implemented by
+ * @agentrail/directory (P2-03) over the directory's events, and for solo mode over the owner
+ * alone. Pure over one snapshot of the directory's projection, which keeps every binding ever
+ * made. The run decider reads it from the same transaction as the command it decides (ADR-0015).
+ *
+ * Principal ids (ADR-0015). A directory user is `user:<id>`, where the id always contains `.` or
+ * `_` (`alice.chen`), so it can never be a GitHub login. An identity the directory doesn't bind
+ * is `user:<login>` for GitHub (Phase 1's form) and `user:<kind>/<id>` otherwise
+ * (`user:slack/T0ACME42/U0BOB`). Identity principals never hold roles, bound or not: resolve
+ * them first.
+ *
+ * Present and past. Positive authority (roles, owning a run) comes only from bindings as they
+ * are now. Past bindings only ever add exclusions (`samePerson`).
+ */
+export interface DirectoryView {
+  readonly mode: "solo" | "team";
+  /**
+   * The principal an identity names now: the user it is bound to now, else its identity
+   * principal. A GitHub identity matches a binding by its numeric `id` when both carry one, else by
+   * login, and then only when exactly one user has that login. A privileged user (admin,
+   * maintainer or approver) is reached only when both the binding and the incoming identity carry
+   * the stable subject: a GitHub numeric `id`, a tailnet user `id`, a Slack team and user, a
+   * Linear organization and user. The directory refuses a privileged binding without one
+   * (`unstable_identity`). Login-only bindings of other users still count for exclusions.
+   */
+  resolve(identity: Identity): Principal;
+  /**
+   * Every principal that has named the same person, ever: the principal itself; for an identity
+   * principal, each user it was bound to at any time; for a user, each identity principal bound
+   * to them at any time. Unbinding never removes an alias. For exclusions only: aliases never
+   * grant anything.
+   */
+  aliases(principal: Principal): Principal[];
+  /**
+   * Whether two principals may be one person: their aliases meet. An exclusion check only:
+   * separation of duties excludes on it, so a rebinding can only add exclusions, never remove
+   * one, and it never grants anything. In solo mode it is Phase 1's account comparison (a user
+   * and a bot with one login are one account).
+   */
+  samePerson(a: Principal, b: Principal): boolean;
+  user(id: string): User | undefined;
+  /** Roles with implications expanded. Identity principals, deactivated and unknown users: none. */
+  roles(principal: Principal): Role[];
+  /**
+   * The active users a reference names: `user:x` itself, `team:x` and `group:x` members,
+   * `role:x` holders (implications expanded). Undefined: the reference names nothing known. In
+   * solo mode every `role:` reference is undefined, as in Phase 1, so the policy's fallback
+   * applies.
+   */
+  expand(ref: PrincipalRef): Principal[] | undefined;
+  /**
+   * Whether `principal` may take `action` (ADR-0015's table). `runs.act_own` needs the requester
+   * role, and `principal` must be exactly the requester recorded on the run (the immutable
+   * principal on `work_item.created`): never through an alias, so a Slack identity moved from
+   * Priya to Dev gives Dev nothing on Priya's runs. In solo mode the owner may do everything, and
+   * so may every principal for `approvals.decide` (eligibility is left to the policy, as in
+   * Phase 1).
+   */
+  can(principal: Principal, action: AccessAction, run?: { requester: Principal }): boolean;
+  /**
+   * Team mode: the principal a proof names now. An owner socket or session is the directory's
+   * owner; an identity is `resolve(identity)`. Solo views may omit it.
+   */
+  authenticatedPrincipal?(proof: DirectoryAuthentication): Principal;
+  /**
+   * Team mode: `can`, after checking that `proof` still names `actor`. Call it on the projection
+   * read in the action's own transaction, with the proof from the authenticated edge, so a
+   * binding or role that changed since authentication counts. Solo views may omit it.
+   */
+  canActAs?(
+    proof: DirectoryAuthentication,
+    actor: Principal,
+    action: AccessAction,
+    run?: { requester: Principal },
+  ): boolean;
+  /** The groups owning a repository ("owner/name"), by their `repos` globs. */
+  owners(repo: string): Group[];
+}
+
+// ─── Phase 2: spend windows (P2-00, P2-00b, P2-08) ───────────────────────────────────────────────
+
+/**
+ * One increment of spend, from one usage record, for budget windows. Windows sum deltas, never
+ * cumulative totals, so a run that crosses midnight counts in each day what it spent in it.
+ */
+export type SpendDelta = {
+  /** The usage record's id (the event that recorded it), so one spend is counted once. */
+  id: string;
+  runId: string;
+  workflow: string;
+  repo?: string;
+  /** The groups owning `repo` when the spend was recorded; a later regrouping doesn't move it. */
+  groups: string[];
+  /** This increment, in USD. */
+  usd: number;
+  /** When it was spent (ms since the epoch), which decides its UTC day and month. */
+  at: number;
+};
+
+/**
+ * What a run that hasn't finished holds against the windows: its admitted estimate, less what it
+ * has spent since. It holds `max(usd - spentUsd, 0)` in every window that contains `now`, and
+ * nothing once the run ends.
+ */
+export type BudgetReservation = {
+  runId: string;
+  workflow: string;
+  repo?: string;
+  groups: string[];
+  /** Reserved at admission. */
+  usd: number;
+  /** Spent by the run since its admission (the sum of its deltas). */
+  spentUsd: number;
+  /** When it was admitted. */
+  at: number;
+};
+
+export type BudgetScope =
+  | { kind: "workflow"; name: string }
+  | { kind: "group"; id: string }
+  /** The repository's factory.yaml `budgets.daily` / `budgets.monthly`. */
+  | { kind: "factory" };
+
+/**
+ * Admission is pure. The engine makes it atomic (P2-40): it decides it inside the transaction
+ * that starts the run, over spend and reservations read in that transaction, and records the
+ * reservation there, so two runs starting at once can't both pass one remaining limit.
+ */
+export type BudgetAdmissionInput = {
+  workflow: string;
+  repo?: string;
+  /** The run's repository's factory.yaml budgets. */
+  factory?: Budgets;
+  /** The groups owning the repository (`DirectoryView.owners`), with their budgets. */
+  groups: Group[];
+  /** Spend deltas in the windows that contain `now`: at least this UTC month's. */
+  spend: SpendDelta[];
+  /** The reservations of every run that hasn't finished. */
+  reservations: BudgetReservation[];
+  /** The run's expected cost (the estimate's `expected`), reserved if it is admitted. */
+  expectedUsd?: number;
+  now: number;
+};
+
+export type BudgetAdmission =
+  | {
+      ok: true;
+      /** What to record for the run: `expectedUsd` (0 without one), against these scopes. */
+      reservation: { usd: number; scopes: BudgetScope[] };
+    }
+  | {
+      ok: false;
+      /** The first window, in the order workflow, group, factory, that the run would exceed. */
+      scope: BudgetScope;
+      window: "daily" | "monthly";
+      limitUsd: number;
+      /** Deltas in the window. */
+      spentUsd: number;
+      /** What open reservations hold in the window. */
+      reservedUsd: number;
+    };

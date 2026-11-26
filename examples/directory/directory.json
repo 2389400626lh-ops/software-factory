@@ -1,0 +1,62 @@
+{
+  "owner": "alice.chen",
+  "defaultRole": "viewer",
+  "users": [
+    {
+      "id": "alice.chen",
+      "displayName": "Alice Chen",
+      "roles": ["admin"],
+      "identities": [
+        { "kind": "github", "login": "alice", "id": 1012345 },
+        { "kind": "tailnet", "login": "alice@example.com", "id": "6012345678901" },
+        { "kind": "slack", "team": "T0ACME42", "user": "U0ALICE1" }
+      ],
+      "status": "active"
+    },
+    {
+      "id": "bob.okafor",
+      "displayName": "Bob Okafor",
+      "roles": ["maintainer"],
+      "identities": [
+        { "kind": "github", "login": "Bob-Dev", "id": 2023456 },
+        { "kind": "tailnet", "login": "bob@example.com", "id": "6012345678902" }
+      ],
+      "status": "active"
+    },
+    {
+      "id": "priya.nair",
+      "displayName": "Priya Nair",
+      "roles": ["requester", "approver"],
+      "identities": [
+        { "kind": "slack", "team": "T0ACME42", "user": "U0PRIYA7" },
+        {
+          "kind": "linear",
+          "organization": "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b",
+          "user": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+        }
+      ],
+      "status": "active"
+    },
+    {
+      "id": "carol_d",
+      "roles": ["viewer"],
+      "identities": [{ "kind": "github", "login": "carol" }],
+      "status": "deactivated"
+    }
+  ],
+  "groups": [
+    {
+      "id": "platform",
+      "displayName": "Platform",
+      "members": ["alice.chen", "bob.okafor"],
+      "repos": ["acme/infra", "acme/platform-*"],
+      "budgets": { "daily": { "maxCostUsd": 50 }, "monthly": { "maxCostUsd": 600 } }
+    },
+    {
+      "id": "acme/web-team",
+      "displayName": "Web (mirrors the GitHub team @acme/web-team)",
+      "members": ["bob.okafor", "priya.nair"],
+      "repos": ["acme/web"]
+    }
+  ]
+}

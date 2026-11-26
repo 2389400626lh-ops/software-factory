@@ -335,7 +335,10 @@ const APPROVAL: Record<string, boolean> = {
   "github.revert": false,
 };
 
-/** The built-in 1b effectors, idempotent by key: a second call returns the first call's result. */
+/**
+ * The built-in 1b effectors, idempotent by key: a second call returns the first call's result. So
+ * they declare `idempotent` (ADR-0018), and their redeliveries don't wait.
+ */
 export function scriptedEffectors(script: Record<string, EffectScript[]> = {}): ScriptedEffectors {
   const calls: EffectRequest[] = [];
   const applied = new Map<string, EffectResult>();
@@ -347,6 +350,7 @@ export function scriptedEffectors(script: Record<string, EffectScript[]> = {}): 
     ([name, requiresApproval]): Effector => ({
       name,
       requiresApproval,
+      guarantee: "idempotent",
       async apply(req) {
         calls.push(structuredClone(req));
         const earlier = applied.get(req.idempotencyKey);

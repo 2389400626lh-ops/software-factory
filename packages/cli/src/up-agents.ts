@@ -177,16 +177,26 @@ const fail = (message: string): never => {
   throw new Error(message);
 };
 
-/** The effectors' names and approval needs, without a client (for compile and the engine). */
-const EFFECTOR_SHAPES = createEffectors({
-  client: createGitHubClient({
-    baseUrl: "https://github.invalid",
-    tokenProvider: { readOnly: true, getToken: async () => ({ ok: true, value: "" }) },
-  }),
-  owner: "none",
-  botLogin: "none",
-  runBaseUrl: "http://127.0.0.1",
-}).map((e) => ({ name: e.name, requiresApproval: e.requiresApproval }));
+/**
+ * The effectors' names, approval needs and guarantees, without a client (for compile and the
+ * engine). Every guarantee is carried (M6): the engine reads an undeclared one as `lookup`, and
+ * the scheduler refuses an approval effector (the merge) that doesn't declare `idempotent`.
+ */
+export const EFFECTOR_SHAPES: readonly Pick<Effector, "name" | "requiresApproval" | "guarantee">[] =
+  createEffectors({
+    client: createGitHubClient({
+      baseUrl: "https://github.invalid",
+      tokenProvider: { readOnly: true, getToken: async () => ({ ok: true, value: "" }) },
+    }),
+    owner: "none",
+    botLogin: "none",
+    runBaseUrl: "http://127.0.0.1",
+  }).map((e) => {
+    // ADR-0018: how each effect may be replayed. Without it mark_ready would count as `lookup`,
+    // and the merge (which requires approval) wouldn't start at all.
+    if (e.guarantee === undefined) throw new Error(`${e.name} declares no delivery guarantee`);
+    return { name: e.name, requiresApproval: e.requiresApproval, guarantee: e.guarantee };
+  });
 
 /** The workflows view (`GET workflows`) from the compiled factory. */
 export function workflowsResponse(factory: CompiledFactory): WorkflowsResponse {

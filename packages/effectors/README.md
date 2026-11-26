@@ -9,7 +9,7 @@ GraphQL.
 
 | Effector | Parameters | Result |
 | --- | --- | --- |
-| `github.open_pull_request` | Optional `readinessHeadline`. Requires a git change. | Draft PR or existing open PR for the change's head and base branches |
+| `github.open_pull_request` | Optional `readinessHeadline`. Requires a git change. | Draft PR, the PR this effect opened earlier in any state, or an existing open PR for the change's head and base branches |
 | `github.comment` | Required `body`, optional `number` defaulting to the GitHub issue or PR work item | Comment `id`, target `number`, and comment `url` |
 | `github.mark_ready` | Optional PR `number` | Ready PR |
 | `github.merge_pull_request` | Optional PR `number` and `method` (`squash` by default, `merge`, or `rebase`). Requires approval of the change. | PR with `status: "queued"` (with `queueEntryId` for a merge queue), or `status: "merged"` and `mergeSha` |
@@ -43,6 +43,24 @@ the source PR merged. Keep the marker in the GitHub body for
 recovery. One factory instance serializes overlapping deliveries of a key.
 The outbox should keep one active writer per key across processes because GitHub
 does not offer an atomic marker lookup and create for comments and revert PRs.
+
+## Guarantees
+
+Each effector declares what a repeated delivery may do (`Effector.guarantee`, ADR-0018):
+
+| Effector | Guarantee | Why |
+| --- | --- | --- |
+| `github.open_pull_request` | `lookup` | GitHub refuses a second open PR for a head and base, but not one after the first was closed. The lookup finds the PR carrying this effect's marker in any state, closed included |
+| `github.comment` | `lookup` | It looks for its marker before posting; GitHub has no conditional create |
+| `github.revert` | `lookup` | It looks for a PR carrying its marker, newest first back to the original merge |
+| `github.mark_ready` | `idempotent` | It sets a state |
+| `github.merge_pull_request` | `idempotent` | The merge is guarded by the head SHA |
+
+A `lookup` effect can still duplicate when GitHub commits the first call after the lookup of a
+redelivery. The coordinator waits `EffectAmbiguityMs` (two minutes) on its own clock before
+redelivering one, and an outcome three lookups couldn't settle blocks the run (`outcome_unknown`)
+until a person retries it under the same key. An effector that requires approval must be
+`idempotent`; the scheduler refuses any other at startup.
 
 The shared [workflow contract](../workflow/src/contract.ts) defines the request,
 result, and approval binding.

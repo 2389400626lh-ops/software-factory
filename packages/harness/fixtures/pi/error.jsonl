@@ -1,0 +1,10 @@
+# synthetic fixture (not recorded from a live run) — built from https://pi.dev/docs and https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/json.md (read 2026-11-25)
+{"type":"session","version":3,"id":"019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f","timestamp":"2026-11-25T10:03:00.000Z","cwd":"/workspace/repo"}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":1000,"errorMessage":"429 Too Many Requests: rate limit exceeded"}
+{"type":"auto_retry_end","success":false,"attempt":1}
+{"type":"message_start","message":{"id":"pi_err_1","role":"assistant","model":"claude-sonnet-4-6","content":[]}}
+{"type":"message_end","message":{"id":"pi_err_1","role":"assistant","model":"claude-sonnet-4-6","content":[],"stopReason":"error","errorMessage":"401 Unauthorized: invalid API key"}}
+{"type":"turn_end"}
+{"type":"agent_end","messages":[]}

@@ -8,6 +8,7 @@ import {
   gatewayRelay,
   gatewayRoutes,
   gatewaySocketDir,
+  type McpGateway,
   prepareGateway,
   type ResolveSandboxSecret,
   removeGatewayVolume,
@@ -58,6 +59,9 @@ export function createDockerProvider(options: {
   gatewayImage?: string;
   /** Resolves a run-scoped binding outside the sandbox. */
   resolveSecret?: ResolveSandboxSecret;
+  /** Trusted host-local MCP listener, exposed as gateway.factory.internal:<port>.
+   * Each run must explicitly allow that authority and supply its binding. */
+  mcpGateway?: McpGateway;
 }): SandboxProvider {
   const docker = (args: readonly string[]) => ({ command: "docker", args });
   // Docker refuses `--cpus` above the host's CPU count (a GitHub runner for a private repository
@@ -208,13 +212,13 @@ export function createDockerProvider(options: {
       }
       if (options.untrusted || allowlist)
         args.push("--cap-drop=ALL", "--security-opt=no-new-privileges");
-      if (allowlist) args.push(...emptyProxyEnvironment);
+      if (spec.network?.mode !== "allow-all")
+        args.push(...emptyProxyEnvironment, "--network", "none");
       const pids = spec.resources?.pids ?? (options.untrusted ? 512 : undefined);
       if (pids !== undefined) {
         positiveNumber(pids, "pids");
         args.push("--pids-limit", String(pids));
       }
-      if (allowlist || spec.network?.mode === "deny-all") args.push("--network", "none");
       if (spec.resources?.cpus !== undefined) {
         positiveNumber(spec.resources.cpus, "cpus", false);
         const available = await dockerHostCpus();
@@ -229,8 +233,9 @@ export function createDockerProvider(options: {
 
       await start();
       const invoke = (argv: readonly string[]) => docker(["exec", "-i", name, ...argv]);
-      const routes = await gatewayRoutes(spec, options.resolveSecret);
-      const hasGateway = routes.length > 0;
+      const policy = await gatewayRoutes(spec, options.resolveSecret, options.mcpGateway);
+      const { routes, connect } = policy;
+      const hasGateway = routes.length > 0 || !!connect;
       const seconds = Math.ceil(spec.ttlMs / 1000) + 5;
       let released = false;
       const destroy = async () => {
@@ -255,9 +260,17 @@ export function createDockerProvider(options: {
             gatewayName,
             options.gatewayImage ?? "agentrail-egress-gateway:local",
             ownerLabels,
-            routes,
+            policy,
             seconds,
           );
+          if (connect) {
+            for (const key of ["HTTPS_PROXY", "https_proxy"])
+              args.push("--env", `${key}=http://127.0.0.1:${connect.port}`);
+            for (const key of ["NO_PROXY", "no_proxy"])
+              args.push("--env", `${key}=host.docker.internal,127.0.0.1,gateway.factory.internal`);
+          }
+          if (routes.some((route) => route.host.startsWith("gateway.factory.internal:")))
+            args.push("--add-host", "gateway.factory.internal:127.0.0.1");
           const ready = `${root}-listening`;
           args.push(
             "--add-host",
@@ -273,6 +286,7 @@ export function createDockerProvider(options: {
             String(seconds),
             ready,
             ...routes.map((route) => String(route.port)),
+            ...(connect ? [String(connect.port)] : []),
           );
           await startContainer(args, spec.resources);
           await capture(

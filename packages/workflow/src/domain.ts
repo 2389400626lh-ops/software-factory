@@ -7,7 +7,13 @@
  * - `effect.requested` enqueues one outbox row per request (a retry is a new request with the same
  *   idempotency key). The receiver's result comes back through `completed` as an `effect_result`
  *   command, decided in the transaction that finishes the row: the catalog's `effect.succeeded`
- *   or `effect.failed`, never core's private completion event.
+ *   or `effect.failed`, never core's private completion event. A `lookup` effector's row is
+ *   marked `redeliverAfterMs: EffectAmbiguityMs` (ADR-0018): core redelivers it only once two
+ *   minutes have passed on its own monotonic clock since the previous attempt (or this process's
+ *   start), so the first call has settled at the forge before the lookup looks. The row also
+ *   names its effect (`effectKey`: the idempotency key), because a retry after a failure that
+ *   may have landed is a new row: core holds that row from the earlier row's attempt, as it
+ *   would a redelivery of the same row.
  * - A fired `revert_watch` timer enqueues the revert watch's search as an outbox row (an
  *   `ObserveJob`, not an effect: nothing is applied, so no `effect.*` is recorded). Its result
  *   comes back through `completed` as a `revert_watch_result` command. This works on a run that
@@ -16,7 +22,13 @@
  */
 import { type Actor, validate } from "@agentrail/contracts";
 import type { Domain, Json } from "@agentrail/core";
-import { type DomainDeps, decideRun, type RunCommand } from "./decide.ts";
+import {
+  type DomainDeps,
+  decideRun,
+  EFFECT_AMBIGUITY_MS,
+  guaranteeOf,
+  type RunCommand,
+} from "./decide.ts";
 import { foldRun, type RunView, TERMINAL } from "./state.ts";
 
 export type RunViews = { run: Json; active: Json };
@@ -123,7 +135,18 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
           idempotencyKey: p.idempotencyKey,
           actor: effectActor(p),
         };
-        return { effects: [{ key: `${p.idempotencyKey}@${e.id}`, request: job }] };
+        const lookup = guaranteeOf(deps, p.effect) === "lookup";
+        return {
+          effects: [
+            {
+              key: `${p.idempotencyKey}@${e.id}`,
+              request: job,
+              ...(lookup
+                ? { redeliverAfterMs: EFFECT_AMBIGUITY_MS, effectKey: p.idempotencyKey }
+                : {}),
+            },
+          ],
+        };
       }
       return {};
     },

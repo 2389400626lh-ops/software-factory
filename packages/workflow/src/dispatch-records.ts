@@ -1,0 +1,290 @@
+/**
+ * What the coordinator keeps of each lease it granted, durably, so a restart neither loses nor
+ * repeats anything (ADR-0014, ADR-0018 "Leases and their access"):
+ *
+ * - the access record: the request it built, the ids (never the secrets) of the git session,
+ *   model token and data-plane grant, the hard cap, and the frozen snapshot of the session's
+ *   push records once taken (it survives the session's close);
+ * - an index by fence, by the worker's claim id, and by attempt (every lease granted for it);
+ * - the open leases, whose access the sweep revokes once they are no longer live, and the closed
+ *   ones with a grant whose revocation isn't confirmed (it failed, or this process has no adapter
+ *   for it yet), which the sweep retries until each is revoked or has lapsed, or with tokens no
+ *   upstream can revoke, kept until they lapse;
+ * - an upload receipt per blob a lease uploaded (`UploadReceipt` in `@agentrail/sync`);
+ * - the run's accepted head per push ref, with its provenance; a live lease's close writes it in
+ *   the transaction that checks the lease is still live (R1a-H7).
+ *
+ * They are local to the coordinator's store, in its `lease` bucket beside core's lease rows (whose
+ * keys are run streams, `run:<id>`; none of these keys starts so). A replica never needs them: it
+ * checks no reports.
+ */
+import type { NodeId, Sha256, StageInstance } from "@agentrail/contracts";
+import type { Fence } from "@agentrail/core";
+import type { EventStore, StoreTransaction } from "@agentrail/store";
+import type { AcceptedHead, AgentStageRequest, GitPushRecord, LeaseId } from "./contract.ts";
+
+/** The grants a lease can hold, each revoked on its own. */
+export type GrantKind = "git" | "model" | "dataPlane" | "broker";
+
+export type AccessRecord = {
+  leaseId: LeaseId;
+  fence: Fence;
+  worker: NodeId;
+  claimId: string;
+  runId: string;
+  stage: StageInstance;
+  pool: string;
+  /** The request it was granted with: what a report is checked against. */
+  request: AgentStageRequest;
+  grantedAt: number;
+  /** The latest any grant of this lease may reach (ADR-0018's hard cap). */
+  cap: number;
+  /** The worker shares the coordinator's blob store (the one-process path): no upload receipts. */
+  trusted: boolean;
+  /** The worker renewed it, so it had its assignment. */
+  renewed: boolean;
+  git?: { sessionId: string; frozen: boolean };
+  model?: { id: string };
+  dataPlane?: { grantId: string };
+  /**
+   * The broker was configured when the lease was granted, so it may hold the lease's deadline and
+   * tokens (P2-07): their revocation is owed even by a process started without the broker.
+   * Absent on older records: owed when this process has a broker.
+   */
+  broker?: boolean;
+  /** The frozen session's push records, taken before a report was checked or the lease closed. */
+  snapshot?: { pushes: GitPushRecord[]; at: number };
+  /**
+   * Its access was revoked: why, and when. It leaves the open index once every grant's
+   * revocation succeeded; until then `unrevoked` names those still to retry.
+   */
+  closed?: { at: number; why: "reported" | "released" | "expired" | "canceled" | "failed" };
+  /**
+   * Grants whose revocation isn't confirmed: it failed (an unreachable data plane, a broker that
+   * counted failed upstream revocations), or this process has no adapter for the grant (a restart
+   * without it). The sweep retries each until its own adapter confirms it, or it has lapsed.
+   */
+  unrevoked?: GrantKind[];
+  /**
+   * When a pending grant lapses on its own, where that is later than the hard cap and one TTL
+   * (the broker's upstream tokens: its `pendingUntil`), in ms. A pending broker revocation lapses
+   * only so: without a `pendingUntil` it is owed until the broker confirms it (R1a-H7, R1c-H3).
+   */
+  lapses?: Partial<Record<GrantKind, number>>;
+  /**
+   * Grants revoked as far as they can be, whose remaining tokens no upstream can revoke and lapse
+   * on their own at the time given (the broker's `failed: 0, pending: n` with a future
+   * `pendingUntil`), in ms: kept, and never asked again, until then (R1e).
+   */
+  lapsing?: Partial<Record<GrantKind, number>>;
+};
+
+/** Whether a record still owes something: a revocation to retry, or tokens yet to lapse. */
+export const owes = (r: AccessRecord) =>
+  (r.unrevoked?.length ?? 0) > 0 || Object.keys(r.lapsing ?? {}).length > 0;
+
+/** Whether two fences name the same lease, holder included. */
+export const sameFence = (a: Fence, b: Fence) =>
+  a.stream === b.stream &&
+  a.holder === b.holder &&
+  a.epoch === b.epoch &&
+  a.generation === b.generation;
+
+/** The coordinator's record of one lease upload (`UploadReceipt` in `@agentrail/sync`). */
+export type LeaseUpload = {
+  leaseId: LeaseId;
+  fence: Fence;
+  hash: Sha256;
+  sizeBytes: number;
+  mediaType: string;
+  existing: boolean;
+  at: number;
+};
+
+/** A run's accepted head for one ref, and the head a report in progress would make it. */
+type HeadRecord = { current?: AcceptedHead; pending?: AcceptedHead };
+
+const fenceKey = (f: Fence) => `fence:${JSON.stringify([f.stream, f.generation, f.epoch])}`;
+const claimKey = (worker: string, claimId: string) => `claim:${JSON.stringify([worker, claimId])}`;
+const attemptKey = (runId: string, stage: StageInstance) =>
+  `attempt:${JSON.stringify([runId, stage.id, stage.attempt])}`;
+const uploadKey = (leaseId: string, hash: string) => `upload:${JSON.stringify([leaseId, hash])}`;
+const headKey = (runId: string, ref: string) => `head:${JSON.stringify([runId, ref])}`;
+const accessKey = (leaseId: string) => `access:${leaseId}`;
+const OPEN = "open-leases";
+
+async function read<T>(tx: StoreTransaction, key: string): Promise<T | undefined> {
+  const raw = await tx.get("lease", key);
+  return raw === undefined ? undefined : (JSON.parse(raw) as T);
+}
+const write = (tx: StoreTransaction, key: string, value: unknown) =>
+  tx.put("lease", key, JSON.stringify(value));
+
+/**
+ * Whether `fence` is the stream's current lease at `now`, without renewing it: core's lease row,
+ * read as core's `permits` reads it (`packages/core/src/leases.ts`), inside the caller's
+ * transaction.
+ */
+export async function leaseState(
+  tx: StoreTransaction,
+  fence: Fence,
+  now: number,
+): Promise<{ live: boolean; expires: number }> {
+  const raw = await tx.get("lease", fence.stream);
+  if (raw === undefined) return { live: false, expires: 0 };
+  const lease = JSON.parse(raw) as Fence & { expires: number; grantedAt?: number };
+  const generation = Number((await tx.get("clock", "generation")) ?? 1);
+  const held =
+    lease.holder === fence.holder &&
+    lease.epoch === fence.epoch &&
+    lease.generation === fence.generation &&
+    lease.generation === generation &&
+    lease.expires > now &&
+    (lease.grantedAt === undefined || now >= lease.grantedAt);
+  return { live: held, expires: held ? lease.expires : 0 };
+}
+
+/** A lease's access record, read inside the caller's transaction. */
+export const accessIn = (tx: StoreTransaction, leaseId: string) =>
+  read<AccessRecord>(tx, accessKey(leaseId));
+
+/**
+ * Changes a lease's access record inside the caller's transaction (one under writer authority,
+ * say: `leases.under` in `@agentrail/core`). Returns the record as written; undefined: none.
+ */
+export async function updateIn(
+  t: StoreTransaction,
+  leaseId: string,
+  change: (r: AccessRecord) => AccessRecord,
+): Promise<AccessRecord | undefined> {
+  const r = await read<AccessRecord>(t, accessKey(leaseId));
+  if (!r) return undefined;
+  const next = change(structuredClone(r));
+  await write(t, accessKey(leaseId), next);
+  // A closed lease stays in the open index while it owes something (a revocation to retry,
+  // tokens yet to lapse), and is back in it when a grant that arrived late is owed (R1e).
+  if (next.closed) {
+    const open = (await read<string[]>(t, OPEN)) ?? [];
+    if (!owes(next) && open.includes(leaseId))
+      await write(
+        t,
+        OPEN,
+        open.filter((id) => id !== leaseId),
+      );
+    else if (owes(next) && !open.includes(leaseId)) await write(t, OPEN, [...open, leaseId]);
+  }
+  return next;
+}
+
+export function leaseRecords(store: EventStore) {
+  const tx = <T>(work: (tx: StoreTransaction) => Promise<T>) => store.transaction(work);
+  return {
+    /** Records a grant: the access record and its indexes, and the lease among the open ones. */
+    granted(record: AccessRecord) {
+      return tx(async (t) => {
+        await write(t, accessKey(record.leaseId), record);
+        await write(t, fenceKey(record.fence), record.leaseId);
+        await write(t, claimKey(record.worker, record.claimId), record.leaseId);
+        const attempt = (await read<string[]>(t, attemptKey(record.runId, record.stage))) ?? [];
+        if (!attempt.includes(record.leaseId))
+          await write(t, attemptKey(record.runId, record.stage), [...attempt, record.leaseId]);
+        const open = (await read<string[]>(t, OPEN)) ?? [];
+        if (!open.includes(record.leaseId)) await write(t, OPEN, [...open, record.leaseId]);
+      });
+    },
+    get: (leaseId: string) => tx((t) => read<AccessRecord>(t, accessKey(leaseId))),
+    /**
+     * The lease `fence` names, only when every field of it matches the one granted: the index
+     * leaves out the holder, so another worker's fence with the same epoch finds nothing.
+     */
+    byFence: (fence: Fence) =>
+      tx(async (t) => {
+        const leaseId = await read<string>(t, fenceKey(fence));
+        const r =
+          leaseId === undefined ? undefined : await read<AccessRecord>(t, accessKey(leaseId));
+        return r && sameFence(r.fence, fence) ? r : undefined;
+      }),
+    byClaim: (worker: string, claimId: string) =>
+      tx(async (t) => {
+        const leaseId = await read<string>(t, claimKey(worker, claimId));
+        return leaseId === undefined ? undefined : read<AccessRecord>(t, accessKey(leaseId));
+      }),
+    /** Every lease granted for an attempt, oldest first. */
+    attempt: (runId: string, stage: StageInstance) =>
+      tx(async (t) => (await read<string[]>(t, attemptKey(runId, stage))) ?? []),
+    /** Changes a record in one transaction. Returns the record as written. */
+    update(leaseId: string, change: (r: AccessRecord) => AccessRecord) {
+      return tx((t) => updateIn(t, leaseId, change));
+    },
+    /** The leases whose access hasn't been revoked yet, with their records. */
+    open: () =>
+      tx(async (t) => {
+        const ids = (await read<string[]>(t, OPEN)) ?? [];
+        const out: AccessRecord[] = [];
+        for (const id of ids) {
+          const r = await read<AccessRecord>(t, accessKey(id));
+          if (r && !r.closed) out.push(r);
+        }
+        return out;
+      }),
+    /** Closed leases that still owe something: a revocation to retry, or tokens yet to lapse. */
+    unrevoked: () =>
+      tx(async (t) => {
+        const ids = (await read<string[]>(t, OPEN)) ?? [];
+        const out: AccessRecord[] = [];
+        for (const id of ids) {
+          const r = await read<AccessRecord>(t, accessKey(id));
+          if (r?.closed && owes(r)) out.push(r);
+        }
+        return out;
+      }),
+    upload(receipt: LeaseUpload) {
+      return tx((t) => write(t, uploadKey(receipt.leaseId, receipt.hash), receipt));
+    },
+    uploaded: (leaseId: string, hash: string) =>
+      tx((t) => read<LeaseUpload>(t, uploadKey(leaseId, hash))),
+    /**
+     * The run's accepted head for `ref`: a pending one counts once its lease's outcome is
+     * recorded (`recorded(leaseId)`), so a crash between the two can't lose it.
+     */
+    async head(runId: string, ref: string, recorded: (leaseId: string) => Promise<boolean>) {
+      const h = await tx((t) => read<HeadRecord>(t, headKey(runId, ref)));
+      if (h?.pending && (await recorded(h.pending.leaseId))) return h.pending;
+      return h?.current;
+    },
+    /** Notes the head a report will make the run's, before the report is recorded. */
+    pendingHead(head: AcceptedHead) {
+      return tx(async (t) => {
+        const h = (await read<HeadRecord>(t, headKey(head.runId, head.ref))) ?? {};
+        await write(t, headKey(head.runId, head.ref), { ...h, pending: head });
+      });
+    },
+    /** Settles the pending head: accepted (`true`) or dropped. */
+    settleHead(runId: string, ref: string, leaseId: string, accepted: boolean) {
+      return tx(async (t) => {
+        const h = await read<HeadRecord>(t, headKey(runId, ref));
+        if (!h?.pending || h.pending.leaseId !== leaseId) return;
+        const next: HeadRecord = accepted
+          ? { current: h.pending }
+          : h.current
+            ? { current: h.current }
+            : {};
+        await write(t, headKey(runId, ref), next);
+      });
+    },
+    /**
+     * A live lease's close: its frozen snapshot's last accepted push is the run's head now, only
+     * if `fence` is still the stream's live lease, checked in the same transaction (R1a-H7), so
+     * no lease granted after it ended can have written a head in between. Returns whether it did.
+     */
+    acceptHead(head: AcceptedHead, fence: Fence, clock: () => number) {
+      return tx(async (t) => {
+        if (!(await leaseState(t, fence, clock())).live) return false;
+        await write(t, headKey(head.runId, head.ref), { current: head });
+        return true;
+      });
+    },
+  };
+}
+
+export type LeaseRecords = ReturnType<typeof leaseRecords>;

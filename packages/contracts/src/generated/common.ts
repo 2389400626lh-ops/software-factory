@@ -221,7 +221,8 @@ export type BlockedReason =
   | "no_capacity"
   | "waiting_on_dependency"
   | "policy_denied"
-  | "conflict";
+  | "conflict"
+  | "outcome_unknown";
 
 /**
  * 'approve': a person approves. 'shadow': a person approves and the system records what auto would

@@ -1,6 +1,7 @@
 import cliPackage from "../package.json" with { type: "json" };
 import { parseArgs, USAGE } from "./args.ts";
 import { defaultSeams } from "./defaults.ts";
+import { findingsCommand } from "./findings.ts";
 import { formatHuman, formatJson } from "./format.ts";
 import { init, initAsync } from "./init.ts";
 import type { StoreRuntime } from "./ledger.ts";
@@ -68,8 +69,9 @@ export function run(argv: readonly string[], io: Io): Outcome {
     case "explain":
     case "simulate":
     case "replay":
+    case "findings":
       // Asynchronous: bin.ts runs them with gateRun(), ledgerImport(), plan() and explain(), and
-      // runAsync() runs simulate and replay.
+      // runAsync() runs simulate, replay and findings.
       return {
         code: 2,
         stdout: "",
@@ -94,10 +96,12 @@ export function run(argv: readonly string[], io: Io): Outcome {
 export interface AsyncIo extends Io {
   /** For `replay`: opens a SQLite event store (bin.ts picks the runtime's driver). */
   openStore?: StoreRuntime["openStore"];
+  /** For `findings`: the clock behind the default `--until`. Default: Date.now. */
+  now?: () => number;
 }
 
 /**
- * What the binary runs for `validate`, `init`, `simulate` and `replay`: `run()`, plus the
+ * What the binary runs for `validate`, `init`, `simulate`, `replay` and `findings`: `run()`, plus the
  * asynchronous parts. `validate` and `init` also compile the agent workflow with the engine's
  * `compile` (see validateAndCompile); everything else is `run()`.
  */
@@ -139,6 +143,20 @@ export async function runAsync(argv: readonly string[], io: AsyncIo): Promise<Ou
       if (!openStore)
         return { code: 2, stdout: "", stderr: "factory: replay needs an event store driver\n" };
       return { code: await replayCommand(parsed.args, { ...rt, openStore }), stdout, stderr };
+    }
+    case "findings": {
+      // A ledger file needs no store; the store driver is only called for --state-dir.
+      const openStore =
+        io.openStore ?? (() => Promise.reject(new Error("findings needs an event store driver")));
+      return {
+        code: await findingsCommand(parsed.args, {
+          ...rt,
+          openStore,
+          ...(io.now ? { now: io.now } : {}),
+        }),
+        stdout,
+        stderr,
+      };
     }
     default:
       return run(argv, io);

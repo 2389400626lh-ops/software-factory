@@ -56,5 +56,5 @@ export function fixtureScenario(name: string): FixtureScenario {
 export function fixtureLines(stdout: string): string[] {
   return readFileSync(new URL(stdout, `file://${FIXTURES_DIR}`), "utf8")
     .split("\n")
-    .filter((line) => line.length > 0);
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
 }

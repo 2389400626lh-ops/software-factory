@@ -13,6 +13,7 @@ import (
 
 // BuildInfo names the binary's versions, reported by GET /status.
 type BuildInfo struct {
+	Backend          string
 	Version          string
 	TailscaleVersion string
 }
@@ -21,6 +22,7 @@ type BuildInfo struct {
 // DNS name so the output is stable.
 func StatusFrom(st *ipnstate.Status, bi BuildInfo, controlURL string, exposed []Exposure) Status {
 	out := Status{
+		Backend:          bi.Backend,
 		BackendState:     st.BackendState,
 		Version:          bi.Version,
 		TailscaleVersion: bi.TailscaleVersion,

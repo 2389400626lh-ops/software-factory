@@ -19,8 +19,15 @@ import {
   workSources,
 } from "./work.ts";
 
+export type * from "./contract.ts";
 export { type Cron, nextDue, parseCron, previousDue } from "./cron.ts";
 export { type Connection, reader, repository, type Throttle } from "./github.ts";
+export { openPushAdmissionStore, type PushAdmissionStore } from "./push/admission.ts";
+export { linearAdapter } from "./push/linear.ts";
+export { createPushIntake, type PushIntakeOptions, type PushMatch } from "./push/matcher.ts";
+export { pagerDutyAdapter } from "./push/pagerduty.ts";
+export { sentryAdapter } from "./push/sentry.ts";
+export { slackAdapter } from "./push/slack.ts";
 export {
   CRON_TYPE,
   compileWorkSources,

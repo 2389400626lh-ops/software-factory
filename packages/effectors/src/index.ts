@@ -1,4 +1,4 @@
-import type { Effector, EffectResult } from "@agentrail/workflow";
+import type { EffectGuarantee, Effector, EffectResult } from "@agentrail/workflow";
 import { type Context, type EffectorsOptions, fail } from "./github.ts";
 import { merge } from "./merge.ts";
 import { comment, markReady, openPull, revert } from "./pulls.ts";
@@ -9,10 +9,16 @@ type Handler = (context: Context) => Promise<EffectResult>;
 
 export function createEffectors(options: EffectorsOptions): Effector[] {
   const pending = new Map<string, Promise<EffectResult>>();
-  function register(name: string, requiresApproval: boolean, run: Handler): Effector {
+  function register(
+    name: string,
+    requiresApproval: boolean,
+    guarantee: EffectGuarantee,
+    run: Handler,
+  ): Effector {
     return {
       name,
       requiresApproval,
+      guarantee,
       async apply(request, signal) {
         try {
           if (request.effect !== name)
@@ -74,11 +80,15 @@ export function createEffectors(options: EffectorsOptions): Effector[] {
     };
   }
 
+  // What a repeated delivery may do (ADR-0018). GitHub refuses a second open pull request per
+  // head and base, but not one after the first was closed, so opening one is a lookup: its
+  // lookup finds this effect's pull request in any state. A merge is guarded by the head SHA, and
+  // marking a pull request ready sets a state.
   return [
-    register("github.open_pull_request", false, openPull),
-    register("github.comment", false, comment),
-    register("github.mark_ready", false, markReady),
-    register("github.merge_pull_request", true, merge),
-    register("github.revert", false, revert),
+    register("github.open_pull_request", false, "lookup", openPull),
+    register("github.comment", false, "lookup", comment),
+    register("github.mark_ready", false, "idempotent", markReady),
+    register("github.merge_pull_request", true, "idempotent", merge),
+    register("github.revert", false, "lookup", revert),
   ];
 }

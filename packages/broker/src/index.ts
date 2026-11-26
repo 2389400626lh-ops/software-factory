@@ -18,7 +18,7 @@ export type {
   MissingConnection,
   StartRunResult,
 } from "./broker.ts";
-export { createBroker } from "./broker.ts";
+export { createBroker, createLeaseBroker } from "./broker.ts";
 export type {
   ClientAssertionInput,
   ClientAuthOptions,
@@ -26,6 +26,7 @@ export type {
   ReplayCache,
 } from "./client-auth.ts";
 export { authenticateClient, createReplayCache, signClientAssertion } from "./client-auth.ts";
+export { macosVaultKeychain, openEncryptedVault, type VaultKeychain } from "./encrypted-vault.ts";
 export type {
   AuditEvent,
   ExchangeContext,
@@ -33,11 +34,13 @@ export type {
   TokenExchangeResponse,
 } from "./exchange.ts";
 export { exchangeToken } from "./exchange.ts";
+export { createFileReplayCache, createFileRunStore } from "./files.ts";
 export type { FetchHandler, RunningServer, ServeOptions } from "./http.ts";
 export { serve } from "./http.ts";
 export type { JwksSource, KeyResolver, SigningKey } from "./keys.ts";
 export {
   assertPublicOnly,
+  createSigningKeyRing,
   exportPrivateJwk,
   exportPrivateKeyPem,
   generateSigningKey,
@@ -46,6 +49,7 @@ export {
   publicJwks,
   SIGNING_ALG,
 } from "./keys.ts";
+export { type BrokerLease, leaseCap } from "./lease.ts";
 export type { OAuthError, OAuthErrorCode } from "./oauth.ts";
 export {
   ACCESS_TOKEN_TYPE,
@@ -65,7 +69,14 @@ export type {
   VerifyRunTokenOptions,
 } from "./run-token.ts";
 export { claimsProblem, mintRunToken, RUN_TOKEN_TYP, verifyRunToken } from "./run-token.ts";
-export type { RunRegistration, RunRegistry, RunStatus } from "./runs.ts";
+export type {
+  LeaseRenewal,
+  RunRecord,
+  RunRegistration,
+  RunRegistry,
+  RunStatus,
+  RunStore,
+} from "./runs.ts";
 export { createRunRegistry } from "./runs.ts";
 export { Secret, secret } from "./secret.ts";
 export type {

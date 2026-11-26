@@ -248,5 +248,8 @@ describe("references between examples", () => {
     }
     expect(runners.has((spec.defaults as Json).runner as string)).toBe(true);
     expect(isObject(spec.retention)).toBe(true);
+    for (const name of Object.keys((spec.budgets as Json).workflows as Json)) {
+      expect(workflows.has(name), `budget for workflow '${name}'`).toBe(true);
+    }
   });
 });

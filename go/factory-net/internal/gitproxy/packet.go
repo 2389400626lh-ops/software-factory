@@ -148,6 +148,13 @@ func (u *updateList) reject(reason string) {
 	}
 }
 
+func (u *updateList) freeze() {
+	u.reason = "frozen"
+	for i := range u.updates {
+		u.updates[i].Reason = "frozen"
+	}
+}
+
 // We don't negotiate sideband with the upstream. Read its bounded status
 // list and report only outcomes for the exact commands we sent. In particular
 // HTTP 200 alone does not mean a ref was updated.
@@ -234,6 +241,8 @@ func (u *updateList) readStatus(r io.Reader) bool {
 
 func message(p Push) string {
 	switch p.Reason {
+	case "frozen":
+		return "git session is frozen"
 	case "ref_not_allowed":
 		return p.Ref + " is not this run's branch"
 	case "tag_refused":

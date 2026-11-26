@@ -1,9 +1,11 @@
 import type { EventEnvelope } from "@agentrail/contracts";
 import { Kysely, PostgresDialect, type SqliteDatabase, SqliteDialect, sql } from "kysely";
 import pg from "pg";
-import { lock, migrate, type Tables } from "./migrate.ts";
-import type { EventStore, StoreTransaction } from "./types.ts";
+import { activate, lock, migrate, schemaVersion, type Tables } from "./migrate.ts";
+import type { EventStore, Queue, StoreTransaction } from "./types.ts";
 
+export { type JournalEntry, journal } from "./journal.ts";
+export { PHASE1_SCHEMA } from "./migrate.ts";
 export type * from "./types.ts";
 
 function envelope(row: { body: string }): EventEnvelope {
@@ -12,7 +14,26 @@ function envelope(row: { body: string }): EventEnvelope {
 
 const nextOrdinal = sql<number>`(select coalesce(max(ordinal), 0) + 1 from sf_queue)`;
 
+/** How many due rows `next` reads at a time while it passes excluded keys over. */
+const EXCEPT_PAGE = 1024;
+
 function operations(db: Kysely<Tables>): StoreTransaction {
+  async function due(kind: Queue, through: number, limit: number, offset: number) {
+    const rows = await db
+      .selectFrom("sf_queue")
+      .select(["kind", "key", "due", "body"])
+      .where("kind", "=", kind)
+      .where("done", "=", 0)
+      .where("due", "<=", through)
+      .$if(kind === "timer", (query) => query.orderBy("due"))
+      .orderBy("ordinal")
+      .orderBy("key")
+      .limit(limit)
+      .offset(offset)
+      .execute();
+    // Postgres returns `due` (double precision) as a number; so does SQLite.
+    return rows.map((row) => ({ ...row, due: Number(row.due) }));
+  }
   return {
     async get(bucket, key) {
       const row = await db
@@ -92,19 +113,17 @@ function operations(db: Kysely<Tables>): StoreTransaction {
         })
         .execute();
     },
-    async next(kind, through) {
-      return db
-        .selectFrom("sf_queue")
-        .selectAll()
-        .where("kind", "=", kind)
-        .where("done", "=", 0)
-        .where("due", "<=", through)
-        .$if(kind === "timer", (query) => query.orderBy("due"))
-        .orderBy("ordinal")
-        .orderBy("key")
-        .limit(1)
-        .executeTakeFirst();
+    async next(kind, through, except = []) {
+      // Excluded keys are passed over here, a page at a time. Binding them to the query (`key
+      // not in (…)`) fails once there are more of them than the database takes parameters.
+      const skip = new Set(except);
+      for (let offset = 0, size = skip.size === 0 ? 1 : EXCEPT_PAGE; ; offset += size) {
+        const rows = await due(kind, through, size, offset);
+        const row = rows.find((candidate) => !skip.has(candidate.key));
+        if (row || rows.length < size) return row;
+      }
     },
+    due,
     async deferEffect(key, due) {
       await db
         .updateTable("sf_queue")
@@ -131,6 +150,27 @@ function operations(db: Kysely<Tables>): StoreTransaction {
         .executeTakeFirstOrThrow();
       return row.numUpdatedRows === 1n;
     },
+    async pending() {
+      const rows = await db
+        .selectFrom("sf_queue")
+        .select(["kind", "key", "due", "body"])
+        .where("done", "=", 0)
+        .orderBy("ordinal")
+        .orderBy("kind")
+        .orderBy("key")
+        .execute();
+      // Postgres returns `due` (double precision) as a number; so does SQLite.
+      return rows.map((row) => ({ ...row, due: Number(row.due) }));
+    },
+    entries: (bucket) =>
+      db
+        .selectFrom("sf_state")
+        .select(["key", "value"])
+        .where("bucket", "=", bucket)
+        .orderBy("key")
+        .execute(),
+    schema: () => schemaVersion(db),
+    activateJournal: () => activate(db),
   };
 }
 
@@ -159,17 +199,31 @@ async function initialize(db: Kysely<Tables>, postgres: boolean): Promise<EventS
   }
 }
 
+/** How to open a SQLite file. */
+export interface SqliteOpenOptions {
+  /**
+   * Open the file read-only, without creating it: every write fails with SQLITE_READONLY. The
+   * drivers set SQLite's read-only flag; a `file:` URI with `mode=ro` isn't portable (Bun's own
+   * SQLite build doesn't parse URI filenames).
+   */
+  readOnly?: boolean;
+}
+
 /** Opens one SQLite file (or ":memory:") and returns the driver's handle. */
-export type SqliteOpen = (path: string) => SqliteDatabase;
+export type SqliteOpen = (path: string, options?: SqliteOpenOptions) => SqliteDatabase;
 
 /**
  * Opens a SQLite store with the driver the entry point picked (ADR-0007): `open` from
  * `@agentrail/store/sqlite-bun` under Bun, or from `@agentrail/store/sqlite-node` under Node 24.
  * This package never checks the runtime.
  */
-export async function openSqlite(open: SqliteOpen, path: string): Promise<EventStore> {
+export async function openSqlite(
+  open: SqliteOpen,
+  path: string,
+  options: SqliteOpenOptions = {},
+): Promise<EventStore> {
   return initialize(
-    new Kysely<Tables>({ dialect: new SqliteDialect({ database: open(path) }) }),
+    new Kysely<Tables>({ dialect: new SqliteDialect({ database: open(path, options) }) }),
     false,
   );
 }

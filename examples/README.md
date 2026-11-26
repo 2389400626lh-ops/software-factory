@@ -23,7 +23,7 @@ This directory is laid out like a repo's `.factory/` directory (architecture pla
 | `pools/*.yaml` | `Pool` | A pool defined outside `factory.yaml` |
 | `rubrics/`, `policy/` | — | Files the gates above refer to |
 
-Three directories hold runtime records, which a repo never contains. They have no `kind` field,
+Four directories hold runtime records, which a repo never contains. They have no `kind` field,
 so the file's location says which schema applies:
 
 | Path | Schema | What it shows |
@@ -33,6 +33,7 @@ so the file's location says which schema applies:
 | `read-models/run-summaries.yaml` | `run-summary.schema.json` | A run header, and a run with a live fanout |
 | `read-models/evidence-card.yaml` | `evidence-card.schema.json` | The decision view |
 | `ledger/ledger.jsonl` | `ledger-entry.schema.json` | Run ledger entries as `factory gate run` exports them: one JSON object per line, from a laptop coordinator and a GitHub Action. `factory validate` skips it (not YAML); `packages/ledger` tests it |
+| `directory/directory.json` | `user.schema.json` (`Directory`) | A team-mode directory: users with every role and identity kind, ids with `.` and with `_`, GitHub identities with and without their numeric id, and two groups (one mirrors a GitHub team). It lives on a coordinator, never in a repo. `factory validate` skips it (not YAML); `packages/contracts/test/directory.test.ts` tests it |
 
 `factory validate examples` checks all of it: every file against its schema, the references,
 the overlay against `workflows/dev.issue-to-pr.yaml`, and every CEL expression and `{{ }}`

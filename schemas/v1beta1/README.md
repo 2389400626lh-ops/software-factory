@@ -28,6 +28,7 @@ The rules for naming, compatibility and deprecation are in
 | `run-summary.schema.json` | `RunSummary` | Read model: a run header, with its live fanout if it has one |
 | `evidence-card.schema.json` | `EvidenceCard` | Read model: what a person sees before deciding |
 | `ledger-entry.schema.json` | `LedgerEntry` | Record: one finished run or verification in the run ledger (packages/ledger) |
+| `user.schema.json` | `User` | Record: a person in the coordinator's directory, their roles and identities; also `Group` and `Directory` (ADR-0015) |
 | `common.schema.json` | — | Definitions the others share |
 
 ## Conventions

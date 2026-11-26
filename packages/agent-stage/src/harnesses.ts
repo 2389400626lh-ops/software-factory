@@ -5,6 +5,8 @@ import {
   createExecDriver,
   type ExecDriverOptions,
   type ExecProtocol,
+  opencodeProtocol,
+  piProtocol,
   sandboxProcessRunner,
 } from "@agentrail/harness";
 import type { HarnessFactory } from "./executor.ts";
@@ -13,6 +15,8 @@ import type { HarnessFactory } from "./executor.ts";
 export function defaultHarnessModel(harness: string): string | undefined {
   if (harness === "claude-code") return "anthropic/claude-sonnet-5-5";
   if (harness === "codex") return "openai/gpt-6.2";
+  if (harness === "opencode") return "anthropic/claude-sonnet-5-5";
+  if (harness === "pi") return "anthropic/claude-sonnet-5-5";
   return undefined;
 }
 
@@ -36,7 +40,12 @@ export function execHarness(
   });
 }
 
-/** Claude Code and Codex through their exec drivers, by harness name. */
+/** Claude Code, Codex, OpenCode and Pi through their exec drivers, by harness name. */
 export function defaultHarnesses(): Record<string, HarnessFactory> {
-  return { "claude-code": execHarness(claudeCodeProtocol()), codex: execHarness(codexProtocol()) };
+  return {
+    "claude-code": execHarness(claudeCodeProtocol()),
+    codex: execHarness(codexProtocol()),
+    opencode: execHarness(opencodeProtocol()),
+    pi: execHarness(piProtocol()),
+  };
 }

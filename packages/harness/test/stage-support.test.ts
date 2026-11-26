@@ -200,4 +200,68 @@ describe("isolatedLayout", () => {
     expect(config).toContain("project_doc_max_bytes = 0");
     expect(config).toContain('[mcp_servers."factory.gw"]\nurl = "http://127.0.0.1:9/mcp"');
   });
+
+  it("OpenCode: throwaway HOME/XDG, OPENCODE_CONFIG_DIR, project/claude discovery disabled, remote MCP", () => {
+    const layout = isolatedLayout("opencode", {
+      runDir: "/w/run",
+      cwd: "/w/repo",
+      mcpServers: { factory: "http://127.0.0.1:9/mcp" },
+    });
+    expect(layout).toMatchObject({
+      home: "/w/run/home",
+      configDir: "/w/run/opencode",
+      skillsDir: "/w/run/opencode/skills",
+      env: {
+        HOME: "/w/run/home",
+        XDG_CONFIG_HOME: "/w/run/home/.config",
+        XDG_DATA_HOME: "/w/run/opencode/data",
+        XDG_CACHE_HOME: "/w/run/home/.cache",
+        XDG_STATE_HOME: "/w/run/home/.local/state",
+        OPENCODE_CONFIG_DIR: "/w/run/opencode",
+        OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+        OPENCODE_DISABLE_CLAUDE_CODE: "true",
+        OPENCODE_DISABLE_AUTOUPDATE: "true",
+        OPENCODE_DISABLE_DEFAULT_PLUGINS: "true",
+      },
+      isolation: { configDir: "/w/run/opencode" },
+    });
+    const config = layout.files.find((f) => f.path === "/w/run/opencode/opencode.json");
+    expect(JSON.parse(config?.content ?? "{}")).toEqual({
+      $schema: "https://opencode.ai/config.json",
+      autoupdate: false,
+      share: "disabled",
+      mcp: {
+        factory: { type: "remote", url: "http://127.0.0.1:9/mcp", enabled: true, oauth: false },
+      },
+    });
+  });
+
+  it("Pi: throwaway HOME, PI_CODING_AGENT_DIR, offline/no-update env, settings and skills dir", () => {
+    const layout = isolatedLayout("pi", {
+      runDir: "/w/run",
+      cwd: "/w/repo",
+      mcpServers: { factory: "http://127.0.0.1:9/mcp" },
+    });
+    expect(layout).toMatchObject({
+      home: "/w/run/home",
+      configDir: "/w/run/pi",
+      skillsDir: "/w/run/pi/skills",
+      env: {
+        HOME: "/w/run/home",
+        PI_CODING_AGENT_DIR: "/w/run/pi",
+        PI_SKIP_VERSION_CHECK: "1",
+        PI_OFFLINE: "1",
+      },
+      isolation: {
+        configDir: "/w/run/pi",
+        mcpConfigPath: "/w/run/pi/mcp.json",
+        pluginDirs: ["/w/run/pi/skills"],
+      },
+    });
+    const files = Object.fromEntries(layout.files.map((f) => [f.path, JSON.parse(f.content)]));
+    expect(files["/w/run/pi/settings.json"]).toEqual({ quietStartup: true });
+    expect(files["/w/run/pi/mcp.json"]).toEqual({
+      mcpServers: { factory: { type: "http", url: "http://127.0.0.1:9/mcp" } },
+    });
+  });
 });

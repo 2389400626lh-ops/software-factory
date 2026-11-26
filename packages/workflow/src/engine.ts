@@ -4,8 +4,8 @@
  * its change), loaded from the blob store before each command. Everything else in the package
  * (the scheduler, the coordinator, simulate) talks to the log through this.
  */
-import type { Actor, Principal } from "@agentrail/contracts";
-import { type Command, engine, type Fence, type Json } from "@agentrail/core";
+import type { Actor, Principal, Sha256 } from "@agentrail/contracts";
+import { type Command, type EngineOptions, engine, type Fence, type Json } from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
 import { canonical } from "./canonical.ts";
 import type { ChangeStats } from "./cel.ts";
@@ -35,14 +35,22 @@ export type WorkflowEngineOptions = {
   blobs: BlobStore;
   approvals: EngineApprovalPolicies;
   budget: BudgetPolicy;
-  /** The installed effectors (only `name` and `requiresApproval` are read here). */
-  effectors: readonly Pick<Effector, "name" | "requiresApproval">[];
+  /**
+   * The installed effectors (only `name`, `requiresApproval` and `guarantee` are read here). A
+   * `lookup` effector's redeliveries wait `EffectAmbiguityMs` (ADR-0018); undeclared is `lookup`.
+   */
+  effectors: readonly Pick<Effector, "name" | "requiresApproval" | "guarantee">[];
   identity: DomainDeps["identity"];
   /** The paths and size of a change, for the risk rules and approval resolvers. */
   describeChange?: (change: GitChange) => Promise<ChangeStats | undefined>;
   waitMs?: number;
   effectRetries?: DomainDeps["effectRetries"];
   clock?: () => number;
+  /**
+   * The core engine's own options (P2-01a): this process's monotonic clock, which a redelivery's
+   * wait is measured on (default `performance.now`), and the team-mode identity and role.
+   */
+  core?: EngineOptions;
 };
 
 const MAX_JSON_BYTES = 256 * 1024;
@@ -91,13 +99,14 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     budget: options.budget,
     effectors: {
       requiresApproval: (name) => options.effectors.find((e) => e.name === name)?.requiresApproval,
+      guarantee: (name) => options.effectors.find((e) => e.name === name)?.guarantee,
     },
     identity: options.identity,
     ...(options.waitMs === undefined ? {} : { waitMs: options.waitMs }),
     ...(options.effectRetries === undefined ? {} : { effectRetries: options.effectRetries }),
   };
   const domain = runDomain(deps);
-  const core = engine(options.store, options.node, domain, clock);
+  const core = engine(options.store, options.node, domain, clock, options.core);
 
   async function view(runId: string): Promise<RunView | null> {
     return (await core.projections(runStream(runId))).run as unknown as RunView | null;
@@ -166,13 +175,18 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     return v;
   }
 
-  async function handle(command: Command<Json>, fence?: Fence) {
+  /**
+   * `request`: for a worker's report, the digest of what the worker sent (`{ worker, fence,
+   * report }`, ADR-0014). The receipt keeps it, so a retry of the same bytes gets the first
+   * answer even after the lease ended, whatever command it would be built into now.
+   */
+  async function handle(command: Command<Json>, fence?: Fence, request?: { digest: Sha256 }) {
     // An agent stage's outcome comes only from the worker holding the attempt's lease.
     if (fence === undefined && (command.body as { type?: unknown }).type === "agent_outcome")
       return { ok: false, error: "stale-fence" } as const;
     const runId = runIdOfStream(command.stream);
     if (runId !== undefined) await prepare(runId);
-    return fence ? core.handleWorker(command, fence) : core.handle(command);
+    return fence ? core.handleWorker(command, fence, request) : core.handle(command);
   }
 
   return {

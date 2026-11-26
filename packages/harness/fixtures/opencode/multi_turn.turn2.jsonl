@@ -1,0 +1,4 @@
+# synthetic fixture (not recorded from a live run) — built from https://opencode.ai/docs/cli/ (read 2026-11-25)
+{"type":"step_start","timestamp":1764096030000,"sessionID":"ses_494719016ffe85dkDMj0FPRbHK","part":{"id":"prt_211","sessionID":"ses_494719016ffe85dkDMj0FPRbHK","messageID":"msg_211","type":"step-start"}}
+{"type":"text","timestamp":1764096030400,"sessionID":"ses_494719016ffe85dkDMj0FPRbHK","part":{"id":"prt_212","sessionID":"ses_494719016ffe85dkDMj0FPRbHK","messageID":"msg_211","type":"text","text":"second fixture turn complete"}}
+{"type":"step_finish","timestamp":1764096030500,"sessionID":"ses_494719016ffe85dkDMj0FPRbHK","part":{"id":"prt_213","sessionID":"ses_494719016ffe85dkDMj0FPRbHK","messageID":"msg_211","type":"step-finish","reason":"stop","tokens":{"total":2415,"input":300,"output":15,"reasoning":0,"cache":{"read":2100,"write":0}},"cost":0.0021}}

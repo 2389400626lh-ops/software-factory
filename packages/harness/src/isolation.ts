@@ -30,7 +30,7 @@ export interface IsolatedLayoutInput {
 export interface IsolatedLayout {
   /** A throwaway `HOME`. */
   readonly home: string;
-  /** `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. */
+  /** `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG_DIR` or `PI_CODING_AGENT_DIR`. */
   readonly configDir: string;
   /** Where each skill goes, as `<skillsDir>/<skill name>/SKILL.md`. */
   readonly skillsDir: string;
@@ -88,6 +88,66 @@ export function isolatedLayout(harness: HarnessKind, input: IsolatedLayoutInput)
       files: [{ path: join(configDir, "config.toml"), content: `${lines.join("\n")}\n` }],
       env: { HOME: home },
       isolation: { configDir },
+    };
+  }
+  if (harness === "opencode") {
+    const configDir = join(input.runDir, "opencode");
+    const mcp = Object.fromEntries(
+      servers.map(([name, url]) => [name, { type: "remote", url, enabled: true, oauth: false }]),
+    );
+    // Written by the factory for one run (OpenCode docs, https://opencode.ai/docs/config/, read 2026-11-25).
+    const config = {
+      $schema: "https://opencode.ai/config.json",
+      autoupdate: false,
+      share: "disabled",
+      mcp,
+    };
+    return {
+      home,
+      configDir,
+      skillsDir: join(configDir, "skills"),
+      files: [
+        { path: join(configDir, "opencode.json"), content: `${JSON.stringify(config, null, 2)}\n` },
+      ],
+      env: {
+        HOME: home,
+        XDG_CONFIG_HOME: join(home, ".config"),
+        XDG_DATA_HOME: join(configDir, "data"),
+        XDG_CACHE_HOME: join(home, ".cache"),
+        XDG_STATE_HOME: join(home, ".local", "state"),
+        OPENCODE_CONFIG_DIR: configDir,
+        OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+        OPENCODE_DISABLE_CLAUDE_CODE: "true",
+        OPENCODE_DISABLE_AUTOUPDATE: "true",
+        OPENCODE_DISABLE_DEFAULT_PLUGINS: "true",
+      },
+      isolation: { configDir },
+    };
+  }
+  if (harness === "pi") {
+    const configDir = join(input.runDir, "pi");
+    const skillsDir = join(configDir, "skills");
+    const mcpConfigPath = join(configDir, "mcp.json");
+    const mcpServers = Object.fromEntries(
+      servers.map(([name, url]) => [name, { type: "http", url }]),
+    );
+    // Written by the factory for one run (Pi docs, https://pi.dev/docs, read 2026-11-25).
+    const settings = { quietStartup: true };
+    return {
+      home,
+      configDir,
+      skillsDir,
+      files: [
+        { path: join(configDir, "settings.json"), content: `${JSON.stringify(settings)}\n` },
+        { path: mcpConfigPath, content: `${JSON.stringify({ mcpServers })}\n` },
+      ],
+      env: {
+        HOME: home,
+        PI_CODING_AGENT_DIR: configDir,
+        PI_SKIP_VERSION_CHECK: "1",
+        PI_OFFLINE: "1",
+      },
+      isolation: { configDir, mcpConfigPath, pluginDirs: [skillsDir] },
     };
   }
   // Claude Code, and the fake harness, which follows Claude's layout.

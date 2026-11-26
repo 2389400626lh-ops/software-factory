@@ -11,6 +11,7 @@ import type {
   QuorumGroup,
   RiskTier,
 } from "@agentrail/contracts";
+import type { DirectoryAuthentication, TeamDirectoryView } from "@agentrail/directory";
 import type {
   ApprovalDecisionInput,
   ApprovalOpened,
@@ -19,14 +20,15 @@ import type {
   ApprovalPolicies,
   ApprovalState,
   ApprovalVerdict,
+  DirectoryView,
   Result,
 } from "@agentrail/workflow";
 import { type CelPredicate, celPredicate } from "./cel.ts";
 import { durationMs } from "./duration.ts";
 import {
   accountKey,
-  includesAccount,
   includesPrincipal,
+  sameAccount,
   samePrincipal,
   showPrincipal,
   uniquePrincipals,
@@ -82,9 +84,18 @@ export type AutonomyInput = {
 
 export type ApprovalOpenRequest = ApprovalOpenInput & { autonomy?: AutonomyInput };
 
+export type AuthenticatedDecisionInput = ApprovalDecisionInput & {
+  /** Attached by the authenticated edge. Team decisions re-resolve this inside the transaction. */
+  authenticatedBy?: DirectoryAuthentication;
+};
+
+type ApprovalDirectory = DirectoryView & Partial<Pick<TeamDirectoryView, "authenticatedPrincipal">>;
+
 export type ApprovalPoliciesOptions = {
   /** Evaluates approver `policy` and quorum `when` expressions. Defaults to `@agentrail/cel`. */
   cel?: CelPredicate;
+  /** The directory projection for the command being decided. */
+  directory?: ApprovalDirectory;
 };
 
 const EXCLUSION_ROLE: Record<Exclusion, keyof ApprovalParties> = {
@@ -114,12 +125,16 @@ export function effectiveExclusions(rules: readonly Exclusion[] | undefined): Ex
 export function excludedParties(
   rules: readonly Exclusion[],
   parties: ApprovalParties,
+  directory?: DirectoryView,
 ): Map<string, { principal: Principal; why: Exclusion[] }> {
   const out = new Map<string, { principal: Principal; why: Exclusion[] }>();
   for (const rule of effectiveExclusions(rules)) {
     const principal = parties[EXCLUSION_ROLE[rule]];
     if (!principal) continue;
-    const key = accountKey(principal);
+    const key =
+      directory?.mode === "team" && principal.id.includes("/")
+        ? showPrincipal(principal)
+        : accountKey(principal);
     const entry = out.get(key) ?? { principal, why: [] };
     if (!entry.why.includes(rule)) entry.why.push(rule);
     out.set(key, entry);
@@ -185,14 +200,30 @@ export function autonomyAllows(autonomy: AutonomyInput | undefined): boolean {
   return true;
 }
 
+function comparison(directory?: DirectoryView) {
+  return directory?.mode === "team" ? directory.samePerson : sameAccount;
+}
+function allowedApprover(p: Principal, directory?: DirectoryView) {
+  return !directory || directory.can(p, "approvals.decide");
+}
+function exclusionFor(
+  excluded: ReturnType<typeof excludedParties>,
+  p: Principal,
+  directory?: DirectoryView,
+) {
+  const same = comparison(directory);
+  return [...excluded.values()].find((entry) => same(entry.principal, p));
+}
+
 function describe(
   label: string,
   found: readonly Principal[],
-  excluded: Map<string, { why: Exclusion[] }>,
+  excluded: ReturnType<typeof excludedParties>,
+  directory?: DirectoryView,
 ): string {
   if (!found.length) return `${label} found nobody`;
   const names = found.map((p) => {
-    const why = excluded.get(accountKey(p))?.why;
+    const why = exclusionFor(excluded, p, directory)?.why;
     return why ? `${showPrincipal(p)} (excluded as ${why.join(" and ")})` : showPrincipal(p);
   });
   return `${label} found ${names.join(", ")}`;
@@ -205,27 +236,35 @@ function openGroup(
   input: ApprovalOpenInput,
   excluded: Map<string, { principal: Principal; why: Exclusion[] }>,
   cel: CelPredicate,
+  directory?: DirectoryView,
 ): GroupResult {
-  const resolved = resolveApprovers(group.approvers, input, cel);
+  const resolved = resolveApprovers(group.approvers, input, cel, directory);
   if (isResolveError(resolved)) return { error: resolved };
   const notes = [...resolved.notes];
   const allowed = (list: readonly Principal[]) =>
-    uniquePrincipals(list).filter((p) => !excluded.has(accountKey(p)));
-  const trail = [describe(resolved.source, resolved.principals, excluded)];
+    uniquePrincipals(list).filter(
+      (p) => allowedApprover(p, directory) && !exclusionFor(excluded, p, directory),
+    );
+  const trail = [describe(resolved.source, resolved.principals, excluded, directory)];
   let eligible = allowed(resolved.principals);
   // A resolver that leaves nobody eligible falls back to `fallback`, then to the owner.
   if (eligible.length === 0 && group.approvers.resolver) {
     const { fallback } = group.approvers;
     if (fallback) {
-      const expanded = expandRef(fallback, input.resolverInputs.teams);
+      const expanded = expandRef(
+        fallback,
+        input.resolverInputs.teams,
+        input.resolverInputs.roles,
+        directory,
+      );
       if (isResolveError(expanded)) return { error: expanded };
       notes.push(...expanded.notes);
-      trail.push(describe(`fallback ${fallback}`, expanded.principals, excluded));
+      trail.push(describe(`fallback ${fallback}`, expanded.principals, excluded, directory));
       eligible = allowed(expanded.principals);
     }
     if (eligible.length === 0) {
       const owner = input.resolverInputs.owner;
-      trail.push(describe("the factory owner", [owner], excluded));
+      trail.push(describe("the factory owner", [owner], excluded, directory));
       eligible = allowed(owner.kind === "user" ? [owner] : []);
     }
   }
@@ -242,7 +281,11 @@ function openGroup(
   return { state: { group: group.name, required: group.count, eligible }, notes };
 }
 
-function open(input: ApprovalOpenRequest, cel: CelPredicate): Result<DetailedApprovalOpened> {
+function open(
+  input: ApprovalOpenRequest,
+  cel: CelPredicate,
+  directory?: DirectoryView,
+): Result<DetailedApprovalOpened> {
   const { policy } = input;
   if (policy.quorum && policy.approvers)
     return fail("invalid_policy", "a policy has either `approvers` or `quorum`, not both");
@@ -260,7 +303,17 @@ function open(input: ApprovalOpenRequest, cel: CelPredicate): Result<DetailedApp
       return fail("invalid_policy", `group ${g.name} needs a count of at least 1`);
 
   const rules = effectiveExclusions(policy.exclude);
-  const excluded = excludedParties(rules, input.parties);
+  if (
+    policy.channels?.length &&
+    !policy.channels.some((channel) =>
+      independentChannel(channel, input.parties.requester, { exclude: rules }, directory),
+    )
+  )
+    return fail(
+      "approval_unsatisfiable",
+      "The configured approval channels require a requester bound at intake",
+    );
+  const excluded = excludedParties(rules, input.parties, directory);
   const notes: string[] = [];
   const quorum: QuorumGroupState[] = [];
   const bindings = celBindings(input);
@@ -277,7 +330,7 @@ function open(input: ApprovalOpenRequest, cel: CelPredicate): Result<DetailedApp
         notes.push(`group ${group.name}: when could not be evaluated, so it is required`);
       else if (!applies.value) continue;
     }
-    const opened = openGroup(group, input, excluded, cel);
+    const opened = openGroup(group, input, excluded, cel, directory);
     if ("error" in opened) return { ok: false, error: opened.error };
     quorum.push(opened.state);
     notes.push(...opened.notes.map((n) => `group ${group.name}: ${n}`));
@@ -289,7 +342,7 @@ function open(input: ApprovalOpenRequest, cel: CelPredicate): Result<DetailedApp
     );
 
   const everyone = uniquePrincipals(quorum.flatMap((g) => g.eligible));
-  const seats = assignSeats(quorum, everyone);
+  const seats = assignSeats(quorum, everyone, directory);
   if (seats.filled < seats.total)
     return fail(
       "approval_unsatisfiable",
@@ -341,19 +394,53 @@ function refuse(
   return { accepted: false, code, message };
 }
 
+/** A legacy GitHub requester and a GitHub reviewer can be compared on the same
+ * provider. Other channels need an immutable directory user recorded at intake. */
+function independentChannel(
+  channel: ApprovalChannel,
+  requester: Principal,
+  detail: ApprovalDetail,
+  directory?: DirectoryView,
+) {
+  if (directory?.mode !== "team" || !effectiveExclusions(detail.exclude).includes("requester"))
+    return true;
+  if (requester.kind === "system") return true;
+  if (requester.kind !== "user") return false;
+  if (directory.user(requester.id)) return true;
+  if (channel === "github_review") return /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(requester.id);
+  return channel === "slack" && requester.id.startsWith("slack/");
+}
+
 /** The approvers counted so far (approve and edit), in decision order, excluding excluded. */
-function approvers(state: ApprovalState): Principal[] {
+function approvers(
+  state: ApprovalState,
+  directory?: DirectoryView,
+  requester?: Principal,
+): Principal[] {
   return uniquePrincipals(
     state.decisions
-      .filter((d) => APPROVING.includes(d.decision))
+      .filter(
+        (d) =>
+          APPROVING.includes(d.decision) &&
+          (!requester ||
+            independentChannel(d.channel, requester, state.opened as ApprovalDetail, directory)),
+      )
       .map((d) => d.actor)
-      .filter((a) => !includesAccount(state.opened.excluded, a)),
+      .filter(
+        (a) =>
+          allowedApprover(a, directory) &&
+          !state.opened.excluded.some((p) => comparison(directory)(p, a)),
+      ),
   );
 }
 
 /** Whether every group has its count from distinct, eligible, non-excluded actors. */
-export function quorumMet(state: ApprovalState): boolean {
-  const seats = assignSeats(state.opened.quorum, approvers(state));
+export function quorumMet(
+  state: ApprovalState,
+  directory?: DirectoryView,
+  requester?: Principal,
+): boolean {
+  const seats = assignSeats(state.opened.quorum, approvers(state, directory, requester), directory);
   return seats.filled === seats.total;
 }
 
@@ -361,18 +448,24 @@ function exclusionsOf(
   actor: Principal,
   state: ApprovalState,
   parties: ApprovalParties,
+  directory?: DirectoryView,
 ): Exclusion[] | undefined {
   const detail = state.opened as DetailedApprovalOpened;
   // Without the policy's list (a state built from the event alone), the agent is still excluded.
-  const why = excludedParties(detail.exclude ?? ["agent"], parties).get(accountKey(actor))?.why;
+  const why = exclusionFor(
+    excludedParties(detail.exclude ?? ["agent"], parties, directory),
+    actor,
+    directory,
+  )?.why;
   if (why) return why;
-  return includesAccount(state.opened.excluded, actor) ? [] : undefined;
+  return state.opened.excluded.some((p) => comparison(directory)(p, actor)) ? [] : undefined;
 }
 
 function decide(
   state: ApprovalState,
-  input: ApprovalDecisionInput,
+  input: AuthenticatedDecisionInput,
   parties: ApprovalParties,
+  directory?: ApprovalDirectory,
 ): ApprovalVerdict {
   const detail = state.opened as DetailedApprovalOpened;
   const { actor, decision } = input;
@@ -387,21 +480,54 @@ function decide(
       "the decision was made on a different version of the artifacts than the approval is bound to",
     );
 
-  const isRequester = samePrincipal(actor, parties.requester);
+  if (directory?.mode === "team") {
+    const proof = input.authenticatedBy;
+    const current = proof && directory.authenticatedPrincipal?.(proof);
+    if (!current || current.kind !== actor.kind || current.id !== actor.id)
+      return refuse("not_eligible", "The authenticated identity no longer names this actor");
+    if (
+      (input.channel === "github_review" && proof?.kind !== "github") ||
+      (input.channel === "slack" && proof?.kind !== "slack")
+    )
+      return refuse(
+        "not_eligible",
+        "The authenticated identity does not match the decision channel",
+      );
+  }
+
+  const isRequester =
+    directory?.mode === "team"
+      ? actor.kind === "user" &&
+        parties.requester.kind === "user" &&
+        actor.id === parties.requester.id
+      : samePrincipal(actor, parties.requester);
   // Phase 0 rule: the requester may withdraw their own request (reject), or answer (respond),
   // even when separation of duties keeps them from approving. Neither can satisfy anything.
   const requesterMay = isRequester && (decision === "reject" || decision === "respond");
-  const exclusions = exclusionsOf(actor, state, parties);
+  // A numeric GitHub subject may authenticate under a new login before an admin
+  // updates the binding. Compare the login shown on the review to legacy events too.
+  const github =
+    directory?.mode === "team" && input.authenticatedBy?.kind === "github" && input.authenticatedBy;
+  const exclusions =
+    exclusionsOf(actor, state, parties, directory) ??
+    (github
+      ? exclusionsOf({ kind: "user", id: github.login }, state, parties, directory)
+      : undefined);
   if (exclusions && !requesterMay)
     return refuse(
       "excluded",
       `${showPrincipal(actor)} may not decide this approval` +
         (exclusions.length ? ` (excluded as ${exclusions.join(" and ")})` : ""),
     );
+  if (!requesterMay && !independentChannel(input.channel, parties.requester, detail, directory))
+    return refuse(
+      "not_eligible",
+      "Cross-channel separation of duties needs a requester bound at intake",
+    );
   if (actor.kind !== "user")
     return refuse("not_eligible", `only a person can decide; ${showPrincipal(actor)} is not one`);
   const groups = state.opened.quorum.filter((g) => includesPrincipal(g.eligible, actor));
-  if (!groups.length && !requesterMay)
+  if ((!groups.length || !allowedApprover(actor, directory)) && !requesterMay)
     return refuse("not_eligible", `${showPrincipal(actor)} is not an eligible approver`);
   if (detail.decisions && !detail.decisions.includes(decision) && decision !== "respond")
     return refuse("not_eligible", `the policy does not offer the decision ${decision}`);
@@ -409,7 +535,11 @@ function decide(
     return refuse("not_eligible", `the policy does not accept decisions through ${input.channel}`);
   if (
     decision !== "respond" &&
-    state.decisions.some((d) => d.decision !== "respond" && samePrincipal(d.actor, actor))
+    state.decisions.some(
+      (d) =>
+        d.decision !== "respond" &&
+        (directory?.mode === "team" ? directory.samePerson : samePrincipal)(d.actor, actor),
+    )
   )
     return refuse("already_decided", `${showPrincipal(actor)} has already decided`);
   if (CLOSING[decision] && !input.comment?.trim())
@@ -424,12 +554,12 @@ function decide(
     if (detail.order === "sequential") {
       // An approval counts while it helps fill the groups up to the current one. Seats are
       // re-matched each time, so someone who approved early can move to a later group.
-      const counted = approvers(state);
-      const current = currentSequentialGroup(state.opened.quorum, counted);
+      const counted = approvers(state, directory, parties.requester);
+      const current = currentSequentialGroup(state.opened.quorum, counted, directory);
       if (current) {
         const prefix = state.opened.quorum.slice(0, state.opened.quorum.indexOf(current) + 1);
-        const before = assignSeats(prefix, counted).filled;
-        const after = assignSeats(prefix, [...counted, actor]);
+        const before = assignSeats(prefix, counted, directory).filled;
+        const after = assignSeats(prefix, [...counted, actor], directory);
         if (after.filled <= before)
           return refuse(
             "not_eligible",
@@ -438,8 +568,9 @@ function decide(
         group = after.groupOf[counted.length] ?? group;
       }
     } else {
-      const counted = [...approvers(state), actor];
-      group = assignSeats(state.opened.quorum, counted).groupOf[counted.length - 1] ?? group;
+      const counted = [...approvers(state, directory, parties.requester), actor];
+      group =
+        assignSeats(state.opened.quorum, counted, directory).groupOf[counted.length - 1] ?? group;
     }
   }
 
@@ -454,7 +585,7 @@ function decide(
   const next: ApprovalState = { ...state, decisions: [...state.decisions, record] };
   const closing = CLOSING[decision];
   if (closing) return { accepted: true, state: { ...next, status: closing }, closed: closing };
-  if (APPROVING.includes(decision) && quorumMet(next))
+  if (APPROVING.includes(decision) && quorumMet(next, directory, parties.requester))
     return { accepted: true, state: { ...next, status: "satisfied" }, closed: "satisfied" };
   return { accepted: true, state: next };
 }
@@ -476,26 +607,48 @@ export function escalationApprovers(
   input: ApprovalOpenInput,
   options: ApprovalPoliciesOptions = {},
 ): Result<Principal[]> {
+  const { directory } = options;
   const to = input.policy.timeout?.escalate_to;
   if (!to) return { ok: true, value: [] };
-  const resolved = resolveApprovers(to, input, options.cel ?? defaultCel());
+  const resolved = resolveApprovers(to, input, options.cel ?? defaultCel(), directory);
   if (isResolveError(resolved)) return { ok: false, error: resolved };
-  let found = resolved.principals;
+  let found = resolved.principals.filter((p) => allowedApprover(p, directory));
   if (!found.length && to.fallback) {
-    const expanded = expandRef(to.fallback, input.resolverInputs.teams);
+    const expanded = expandRef(
+      to.fallback,
+      input.resolverInputs.teams,
+      input.resolverInputs.roles,
+      directory,
+    );
     if (isResolveError(expanded)) return { ok: false, error: expanded };
     found = expanded.principals;
   }
-  const excluded = excludedParties(effectiveExclusions(input.policy.exclude), input.parties);
+  const excluded = excludedParties(
+    effectiveExclusions(input.policy.exclude),
+    input.parties,
+    directory,
+  );
   return {
     ok: true,
-    value: uniquePrincipals(found).filter((p) => p.kind === "user" && !excluded.has(accountKey(p))),
+    value: uniquePrincipals(found).filter(
+      (p) =>
+        p.kind === "user" && allowedApprover(p, directory) && !exclusionFor(excluded, p, directory),
+    ),
   };
 }
 
 /** Adds escalated approvers to every group, never an excluded party. */
-export function escalate(state: ApprovalState, to: readonly Principal[]): ApprovalState {
-  const added = to.filter((p) => p.kind === "user" && !includesAccount(state.opened.excluded, p));
+export function escalate(
+  state: ApprovalState,
+  to: readonly Principal[],
+  directory?: DirectoryView,
+): ApprovalState {
+  const added = to.filter(
+    (p) =>
+      p.kind === "user" &&
+      allowedApprover(p, directory) &&
+      !state.opened.excluded.some((e) => comparison(directory)(e, p)),
+  );
   if (!added.length) return state;
   return {
     ...state,
@@ -520,14 +673,22 @@ function defaultCel(): CelPredicate {
  * resolves a timeout's `escalate_to` (`escalation`), which the engine calls when the escalation
  * timer fires.
  */
-export function approvalPolicies(options: ApprovalPoliciesOptions = {}): ApprovalPolicies & {
+export function approvalPolicies(options: ApprovalPoliciesOptions = {}): Omit<
+  ApprovalPolicies,
+  "open" | "decide"
+> & {
   open(input: ApprovalOpenRequest): Result<DetailedApprovalOpened>;
+  decide(
+    state: ApprovalState,
+    input: AuthenticatedDecisionInput,
+    parties: ApprovalParties,
+  ): ApprovalVerdict;
   escalation(input: ApprovalOpenInput): Result<Principal[]>;
 } {
   const cel = options.cel ?? defaultCel();
   return {
-    open: (input) => open(input, cel),
-    decide,
-    escalation: (input) => escalationApprovers(input, { cel }),
+    open: (input) => open(input, cel, options.directory),
+    decide: (state, input, parties) => decide(state, input, parties, options.directory),
+    escalation: (input) => escalationApprovers(input, { ...options, cel }),
   };
 }

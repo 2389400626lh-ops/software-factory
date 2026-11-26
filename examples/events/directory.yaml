@@ -1,0 +1,184 @@
+# Synthetic directory history following ADR-0015.
+id: team:1
+node: team
+seq: 1
+hlc: 001795424405000:0001:team
+type: directory.initialized
+typeVersion: 1
+stream: directory
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  owner: alice.chen
+  user:
+    id: alice.chen
+    roles:
+      - admin
+    status: active
+    identities:
+      - kind: github
+        login: alice
+        id: 101
+---
+id: team:2
+node: team
+seq: 2
+hlc: 001795424405000:0002:team
+type: user.added
+typeVersion: 1
+stream: directory
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  user:
+    id: bob.dev
+    roles:
+      - viewer
+    status: active
+    identities: []
+---
+id: team:3
+node: team
+seq: 3
+hlc: 001795424405000:0003:team
+type: user.updated
+typeVersion: 1
+stream: directory
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  id: bob.dev
+  displayName: Bob
+---
+id: team:4
+node: team
+seq: 4
+hlc: 001795424405000:0004:team
+type: user.roles_set
+typeVersion: 1
+stream: directory
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  id: bob.dev
+  roles:
+    - approver
+---
+id: team:5
+node: team
+seq: 5
+hlc: 001795424405000:0005:team
+type: user.identity_bound
+typeVersion: 1
+stream: directory
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  id: bob.dev
+  identity:
+    kind: slack
+    team: TACME
+    user: UBOB
+  provedBy: admin
+---
+id: team:6
+node: team
+seq: 6
+hlc: 001795424405000:0006:team
+type: user.identity_unbound
+typeVersion: 1
+stream: directory
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  id: bob.dev
+  identity:
+    kind: slack
+    team: TACME
+    user: UBOB
+---
+id: team:7
+node: team
+seq: 7
+hlc: 001795424405000:0007:team
+type: user.deactivated
+typeVersion: 1
+stream: directory
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  id: bob.dev
+  reason: Left the team
+---
+id: team:8
+node: team
+seq: 8
+hlc: 001795424405000:0008:team
+type: user.reactivated
+typeVersion: 1
+stream: directory
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  id: bob.dev
+---
+id: team:9
+node: team
+seq: 9
+hlc: 001795424405000:0009:team
+type: group.put
+typeVersion: 1
+stream: directory
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  group:
+    id: reviewers
+    members:
+      - bob.dev
+---
+id: team:10
+node: team
+seq: 10
+hlc: 001795424405000:0010:team
+type: group.removed
+typeVersion: 1
+stream: directory
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  id: reviewers
+---
+id: team:11
+node: team
+seq: 11
+hlc: 001795424405000:0011:team
+type: directory.default_role_set
+typeVersion: 1
+stream: directory
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  role: viewer

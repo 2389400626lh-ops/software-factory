@@ -421,7 +421,8 @@
         "no_capacity",
         "waiting_on_dependency",
         "policy_denied",
-        "conflict"
+        "conflict",
+        "outcome_unknown"
       ]
     },
     "AutonomyMode": {

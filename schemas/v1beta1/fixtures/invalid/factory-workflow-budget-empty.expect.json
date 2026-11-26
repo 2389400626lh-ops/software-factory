@@ -1,0 +1,11 @@
+{
+  "kind": "Factory",
+  "why": "A workflow budget that sets no limit.",
+  "error": {
+    "pointer": "/spec/budgets/workflows/dev.issue-to-pr",
+    "keyword": "minProperties",
+    "params": {
+      "limit": 1
+    }
+  }
+}

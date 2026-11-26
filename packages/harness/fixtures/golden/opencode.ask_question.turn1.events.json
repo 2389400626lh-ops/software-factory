@@ -1,0 +1,87 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "tool.started",
+    "callId": "call_oc_ask",
+    "name": "mcp__factory__ask",
+    "kind": "question",
+    "input": {
+      "question": "Should the migration target Postgres 16 or 17?"
+    },
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "question.asked",
+    "questionId": "call_oc_ask",
+    "text": "Should the migration target Postgres 16 or 17?",
+    "seq": 4,
+    "turn": 1
+  },
+  {
+    "type": "tool.completed",
+    "callId": "call_oc_ask",
+    "name": "mcp__factory__ask",
+    "status": "ok",
+    "output": "Question recorded.",
+    "seq": 5,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "prt_503",
+    "channel": "text",
+    "text": "I've asked which Postgres version to target.",
+    "seq": 6,
+    "turn": 1
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 2000,
+      "outputTokens": 50,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.004,
+      "source": "reported"
+    },
+    "seq": 7,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "completed",
+    "usage": {
+      "inputTokens": 2000,
+      "outputTokens": 50,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.004,
+      "source": "reported"
+    },
+    "result": "I've asked which Postgres version to target.",
+    "sessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+    "question": {
+      "questionId": "call_oc_ask",
+      "text": "Should the migration target Postgres 16 or 17?"
+    },
+    "seq": 8,
+    "turn": 1
+  }
+]

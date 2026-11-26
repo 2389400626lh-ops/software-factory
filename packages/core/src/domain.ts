@@ -29,7 +29,22 @@ export interface Domain<C extends Json, S extends Views> {
   decide(command: Readonly<Command<C>>, state: Readonly<S>, now: number): readonly Fact[];
   /** Called only for newly emitted local events. Keys must be unique per intent. */
   intents?(event: EventEnvelope): {
-    effects?: readonly { key: string; request: Json }[];
+    /**
+     * `redeliverAfterMs`: how long a redelivery waits. A receiver that can only look for an
+     * earlier call's result needs that call to have settled first (ADR-0018). The engine holds
+     * the row on its own monotonic clock; a first delivery never waits.
+     *
+     * `effectKey`: the stable key of the effect the row delivers, when a domain asks for the
+     * same effect again in a new row (a retry after a failure that may have landed). A delivery
+     * is a redelivery when any row with that key was attempted before, so the new row waits out
+     * the earlier row's attempt. Absent: the row is its own effect.
+     */
+    effects?: readonly {
+      key: string;
+      request: Json;
+      redeliverAfterMs?: number;
+      effectKey?: string;
+    }[];
     timers?: readonly { key: string; due: number; event: Fact }[];
     /** Keys of pending timers that are no longer needed. They never fire. */
     cancelTimers?: readonly string[];
@@ -41,6 +56,12 @@ export interface Domain<C extends Json, S extends Views> {
    * domain records the outcome in its own events (the catalog's `effect.*`).
    */
   completed?(effect: Readonly<Effect>, result: Json | undefined): Command<C> | undefined;
+  /**
+   * Whether `completed` records the outcomes of effects on this stream. Absent: it does on
+   * every stream when `completed` is defined. `composeDomains` sets it, so a domain without
+   * `completed` keeps the engine's own `effect.succeeded` beside one that has it.
+   */
+  ownsOutcomes?(stream: string): boolean;
   /** Called after a timer's event is appended. A returned command is decided in that transaction. */
   fired?(event: EventEnvelope): Command<C> | undefined;
   /** Explicit allowlists for worker-originated commands and replicated events. */
@@ -65,4 +86,8 @@ export interface Effect {
   cause: EventId;
   stream: string;
   correlationId?: string;
+  /** Set by the row's intent: how long a redelivery waits. */
+  redeliverAfterMs?: number;
+  /** Set by the row's intent: the effect this row delivers, across the rows that deliver it. */
+  effectKey?: string;
 }

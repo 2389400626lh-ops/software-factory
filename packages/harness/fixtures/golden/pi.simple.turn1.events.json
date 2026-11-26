@@ -1,0 +1,74 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+    "cwd": "/workspace/repo",
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "pi_msg_1#0",
+    "channel": "text",
+    "text": "fixture ",
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "pi_msg_1#0",
+    "channel": "text",
+    "text": "simple ok",
+    "seq": 4,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "pi_msg_1#0",
+    "channel": "text",
+    "text": "fixture simple ok",
+    "seq": 5,
+    "turn": 1
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 5240,
+      "outputTokens": 8,
+      "cacheReadTokens": 4100,
+      "cacheWriteTokens": 320,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.00501,
+      "source": "reported"
+    },
+    "model": "claude-sonnet-4-6",
+    "seq": 6,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "completed",
+    "usage": {
+      "inputTokens": 5240,
+      "outputTokens": 8,
+      "cacheReadTokens": 4100,
+      "cacheWriteTokens": 320,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.00501,
+      "source": "reported"
+    },
+    "result": "fixture simple ok",
+    "sessionId": "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+    "seq": 7,
+    "turn": 1
+  }
+]

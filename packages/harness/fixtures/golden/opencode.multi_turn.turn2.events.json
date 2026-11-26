@@ -1,0 +1,57 @@
+[
+  {
+    "type": "turn.started",
+    "resumeSessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+    "seq": 1,
+    "turn": 2
+  },
+  {
+    "type": "session.started",
+    "sessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+    "seq": 2,
+    "turn": 2
+  },
+  {
+    "type": "message.completed",
+    "messageId": "prt_212",
+    "channel": "text",
+    "text": "second fixture turn complete",
+    "seq": 3,
+    "turn": 2
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 2400,
+      "outputTokens": 15,
+      "cacheReadTokens": 2100,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.0021,
+      "source": "reported"
+    },
+    "seq": 4,
+    "turn": 2
+  },
+  {
+    "type": "turn.completed",
+    "status": "completed",
+    "usage": {
+      "inputTokens": 2400,
+      "outputTokens": 15,
+      "cacheReadTokens": 2100,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.0021,
+      "source": "reported"
+    },
+    "result": "second fixture turn complete",
+    "sessionId": "ses_494719016ffe85dkDMj0FPRbHK",
+    "seq": 5,
+    "turn": 2
+  }
+]

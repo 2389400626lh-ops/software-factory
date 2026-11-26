@@ -15,6 +15,8 @@
 import type { Limits, Usage } from "@agentrail/contracts";
 import type { BudgetPolicy, BudgetStatus } from "@agentrail/workflow";
 
+import { admit } from "./admission.ts";
+
 const MS_PER_MINUTE = 60_000;
 const MS_PER_HOUR = 3_600_000;
 
@@ -80,6 +82,7 @@ function sumActiveMs(spent: readonly Usage[]): number {
  * - `status(limits, spent, startedAt, now)` sums spend and active time (`activeMs`) and reports
  *   `"cost"` or `"time"` in `exceeded` when a limit is reached (`spentUsd >= limitUsd` or
  *   `elapsedMs >= limitMs`). `elapsedMs` is the active time, never the wall clock.
+ * - `admit(input)` (P2-08) decides whether a run may start under its spend windows; see admission.ts.
  * - `remaining(limits, status)` returns what one attempt may still spend (`maxCostUsd` and/or
  *   `maxMinutes`). When `status` already carries a run-level limit and `limits` carries a tighter
  *   per-stage cap, the smaller of the run's remaining budget and the stage's cap is returned.
@@ -141,5 +144,7 @@ export function budgetPolicy(): BudgetPolicy {
         ...(maxMinutes === undefined ? {} : { maxMinutes }),
       };
     },
+
+    admit,
   };
 }

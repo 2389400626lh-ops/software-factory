@@ -4,6 +4,8 @@ const IDENTIFIER = /^[a-z][a-z0-9_]{0,62}$/;
 const NAME = /^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+/** An effect's idempotency key, as the decider names it: printable ASCII without spaces. */
+const EFFECT_KEY = /^[!-~]{1,512}$/;
 export const SHA256 = /^sha256:[a-f0-9]{64}$/;
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -62,7 +64,8 @@ const actionFields: Record<RunActionRequest["kind"], Fields> = {
   },
   answer: { questionId: matches(ID), text },
   guide: { message: text },
-  retry: {},
+  // With `effect`: re-request that effect under its own key, after its outcome was unknown (H4).
+  retry: { effect: optional(matches(EFFECT_KEY)) },
   cancel: { reason: optional(text) },
   waive_gate: gateBinding,
   resolve_gate: { ...gateBinding, pass: (value) => typeof value === "boolean" },

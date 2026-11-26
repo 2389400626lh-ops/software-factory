@@ -1,0 +1,66 @@
+{
+  "window": {
+    "from": "2026-11-18T00:00:00.000Z",
+    "to": "2026-11-25T00:00:00.000Z"
+  },
+  "entries": 6,
+  "thresholds": {
+    "repeatedFailure": {
+      "count": 5,
+      "withinDays": 7
+    },
+    "flakyTest": {
+      "runs": 3
+    },
+    "editedBeforeMerge": {
+      "runs": 3,
+      "percent": 50
+    },
+    "costPerAccepted": {
+      "usd": 5,
+      "minRuns": 3
+    },
+    "judgeDisagreement": {
+      "runs": 3
+    },
+    "reverted": {
+      "runs": 1
+    }
+  },
+  "findings": [
+    {
+      "id": "reverted/acme%2Fweb/perf",
+      "kind": "reverted",
+      "signal": "reverts traced to runs",
+      "title": "1 change for perf in acme/web reverted after landing",
+      "subject": {
+        "repo": "acme/web",
+        "taskKind": "perf"
+      },
+      "count": 1,
+      "threshold": "1 or more reverted",
+      "measures": {
+        "reverted": 1
+      },
+      "taskKinds": ["perf"],
+      "firstSeen": "2026-11-21T10:58:00.000Z",
+      "lastSeen": "2026-11-21T10:58:00.000Z",
+      "runs": [
+        {
+          "runId": "r_rev1",
+          "entryId": "le_rev1",
+          "at": "2026-11-21T10:58:00.000Z",
+          "outcome": "reverted",
+          "url": "https://github.com/acme/web/pull/913"
+        }
+      ],
+      "proposal": "Tighten: a new gate, or a higher risk tier for those paths."
+    }
+  ],
+  "notMined": [
+    "review comments clustering on one theme",
+    "the same question asked repeatedly (awaiting_input)",
+    "resources.request calls for the same skill or tool",
+    "context packs cut off by their token budget"
+  ]
+}

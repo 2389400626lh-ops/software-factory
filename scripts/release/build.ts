@@ -8,6 +8,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   renameSync,
   rmSync,
   utimesSync,
@@ -34,13 +35,38 @@ function run(command: string, args: string[], cwd: string, env: NodeJS.ProcessEn
   execFileSync(command, args, { cwd, env, stdio: "inherit" });
 }
 
-export function copyGateway(source: string, context: string) {
-  for (const file of [
+/**
+ * The gateway image's build inputs, relative to the factory-net module: what
+ * `Dockerfile.gateway` copies. Every non-test Go file of the two packages it builds, so a file
+ * added there ships without editing a list; nothing else in those directories does.
+ */
+export function gatewayInputs(source: string): string[] {
+  const goFiles = (dir: string) =>
+    readdirSync(join(source, dir))
+      .filter((f) => f.endsWith(".go") && !f.endsWith("_test.go"))
+      .map((f) => `${dir}/${f}`);
+  return [
     "Dockerfile.gateway",
     "go.mod",
-    "internal/gateway/gateway.go",
-    "cmd/egress-image/main.go",
-  ]) {
+    ...goFiles("cmd/egress-image"),
+    ...goFiles("internal/gateway"),
+  ].sort();
+}
+
+/** A release ships only tracked files: refuse a gateway input git doesn't know. */
+function assertTracked(source: string, files: readonly string[]) {
+  const tracked = new Set(
+    execFileSync("git", ["ls-files", "-z", "--", ...files], { cwd: source, encoding: "utf8" })
+      .split("\0")
+      .filter(Boolean),
+  );
+  const untracked = files.filter((f) => !tracked.has(f));
+  if (untracked.length > 0)
+    throw new Error(`release: gateway inputs not tracked by git: ${untracked.join(", ")}`);
+}
+
+export function copyGateway(source: string, context: string) {
+  for (const file of gatewayInputs(source)) {
     const dest = join(context, file === "Dockerfile.gateway" ? "Dockerfile" : file);
     mkdirSync(dirname(dest), { recursive: true });
     cpSync(join(source, file), dest);
@@ -87,6 +113,7 @@ function buildTarget(stage: string, target: Target) {
       run("codesign", ["--force", "--sign", "-", executable], ROOT);
   }
   cpSync(join(WEB_APP, "dist"), join(prefix, paths.web), { recursive: true });
+  assertTracked(GO_MODULE, gatewayInputs(GO_MODULE));
   copyGateway(GO_MODULE, join(prefix, paths.gateway));
   for (const file of ["LICENSE", "NOTICE", "THIRD_PARTY.md", "README.md", "CHANGELOG.md"])
     cpSync(join(ROOT, file), join(prefix, file));

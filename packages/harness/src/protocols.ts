@@ -12,6 +12,9 @@ import { MODEL_PROXY_PLACEHOLDER_KEY, type SessionSpec } from "./driver.ts";
 import type { HarnessKind } from "./events.ts";
 import { createClaudeStreamJsonMapper } from "./mappers/claude.ts";
 import { createCodexExecJsonMapper } from "./mappers/codex.ts";
+import { createOpenCodeJsonMapper } from "./mappers/opencode.ts";
+import { createPiJsonMapper } from "./mappers/pi.ts";
+import { type PermissionPolicy, ruleMatches } from "./permission.ts";
 import type { ProtocolMapper } from "./turn.ts";
 
 export interface InvocationInput {
@@ -225,4 +228,305 @@ export function codexProtocol(): ExecProtocol {
       return [`sessions/**/rollout-*-${sessionId}.jsonl`];
     },
   };
+}
+
+export interface OpenCodeProtocolOptions {
+  /** Pass `--thinking` to include reasoning parts in the JSON stream. Default false. */
+  readonly thinking?: boolean;
+}
+
+export const OPENCODE_EXEC_CAPABILITIES: HarnessCapabilities = {
+  harness: "opencode",
+  driver: "opencode-exec",
+  transport: "exec-jsonl",
+  verified: "docs",
+  turns: {
+    supportsInterrupt: true,
+    interruptMechanism: "signal",
+    supportsSteering: false,
+    supportsQueuedTurns: false,
+    processPerTurn: true,
+    terminalStatusQuality: "strong",
+  },
+  sessions: {
+    supportsResume: true,
+    exposesNativeSessionId: true,
+    resumeAcrossSandboxes: "none",
+    supportsFork: true,
+  },
+  streaming: { assistantText: "message", reasoning: "message", toolOutput: "final" },
+  tools: {
+    emitsToolStarted: true,
+    emitsToolCompleted: true,
+    exposesToolCallIds: true,
+    supportsMcp: true,
+    fileChanges: "derived",
+    commandExitCodes: "native",
+  },
+  approvals: {
+    enforcement: "native",
+    liveCallback: false,
+    reportsDenials: true,
+    toolAllowlist: true,
+  },
+  usage: { tokens: "per-step", costUsd: "reported", cacheTokens: true, reasoningTokens: true },
+  planning: { emitsPlan: true, questions: "mcp-tool" },
+};
+
+export function opencodeProtocol(options: OpenCodeProtocolOptions = {}): ExecProtocol {
+  const thinking = options.thinking ?? false;
+  return {
+    harness: "opencode",
+    driverId: "opencode-exec",
+    binary: "opencode",
+    capabilities: OPENCODE_EXEC_CAPABILITIES,
+    invocation({ spec, prompt, resumeSessionId }) {
+      const args: string[] = ["run", "--format", "json"];
+      if (thinking) args.push("--thinking");
+      const openAiProxy = isOpenAiProxy(spec);
+      if (spec.model) {
+        const model = spec.model.includes("/")
+          ? spec.model
+          : `${openAiProxy ? "openai" : "anthropic"}/${spec.model}`;
+        args.push("--model", model);
+      }
+      if (resumeSessionId) args.push("--session", resumeSessionId);
+
+      const inlineConfig: Record<string, unknown> = {
+        autoupdate: false,
+        share: "disabled",
+        permission: opencodePermissionConfig(spec.permissions),
+      };
+      if (spec.modelProxy) {
+        const providerKey = openAiProxy ? "openai" : "anthropic";
+        inlineConfig.provider = {
+          [providerKey]: { options: { baseURL: spec.modelProxy.baseUrl } },
+        };
+      }
+
+      const env: Record<string, string> = {
+        OPENCODE_DISABLE_AUTOUPDATE: "true",
+        OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+        OPENCODE_DISABLE_CLAUDE_CODE: "true",
+        OPENCODE_DISABLE_DEFAULT_PLUGINS: "true",
+        OPENCODE_CONFIG_CONTENT: JSON.stringify(inlineConfig),
+      };
+      if (spec.isolation?.configDir) {
+        env.OPENCODE_CONFIG_DIR = spec.isolation.configDir;
+        env.XDG_DATA_HOME = `${spec.isolation.configDir.replace(/\/+$/, "")}/data`;
+      }
+      if (spec.modelProxy) {
+        if (openAiProxy) {
+          env.OPENAI_BASE_URL = spec.modelProxy.baseUrl;
+          env.OPENAI_API_KEY = MODEL_PROXY_PLACEHOLDER_KEY;
+        } else {
+          env.ANTHROPIC_BASE_URL = spec.modelProxy.baseUrl;
+          env.ANTHROPIC_API_KEY = MODEL_PROXY_PLACEHOLDER_KEY;
+        }
+      }
+      return { args, env, stdin: prompt };
+    },
+    createMapper(spec) {
+      return createOpenCodeJsonMapper(spec.askTool ? { askTool: spec.askTool } : {});
+    },
+    stateFiles() {
+      // Portability of the SQLite session store requires a live check.
+      return [];
+    },
+  };
+}
+
+export interface PiProtocolOptions {
+  /** Extra thinking level flag (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`). */
+  readonly thinking?: string;
+}
+
+export const PI_EXEC_CAPABILITIES: HarnessCapabilities = {
+  harness: "pi",
+  driver: "pi-exec",
+  transport: "exec-jsonl",
+  verified: "docs",
+  turns: {
+    supportsInterrupt: true,
+    interruptMechanism: "signal",
+    supportsSteering: false,
+    supportsQueuedTurns: false,
+    processPerTurn: true,
+    terminalStatusQuality: "strong",
+  },
+  sessions: {
+    supportsResume: true,
+    exposesNativeSessionId: true,
+    resumeAcrossSandboxes: "native-state-files",
+    supportsFork: true,
+  },
+  streaming: { assistantText: "delta", reasoning: "delta", toolOutput: "final" },
+  tools: {
+    emitsToolStarted: true,
+    emitsToolCompleted: true,
+    exposesToolCallIds: true,
+    supportsMcp: false,
+    fileChanges: "derived",
+    commandExitCodes: "native",
+  },
+  approvals: {
+    enforcement: "whole-tool",
+    liveCallback: false,
+    reportsDenials: false,
+    toolAllowlist: true,
+  },
+  usage: { tokens: "per-step", costUsd: "reported", cacheTokens: true, reasoningTokens: false },
+  planning: { emitsPlan: false, questions: "none" },
+};
+
+export function piProtocol(options: PiProtocolOptions = {}): ExecProtocol {
+  return {
+    harness: "pi",
+    driverId: "pi-exec",
+    binary: "pi",
+    capabilities: PI_EXEC_CAPABILITIES,
+    invocation({ spec, prompt, resumeSessionId }) {
+      const args: string[] = ["--mode", "json", "-p", "--no-extensions", "--no-skills"];
+      if (spec.model) args.push("--model", spec.model);
+      if (options.thinking) args.push("--thinking", options.thinking);
+      const toolArgs = piToolArgs(spec.permissions);
+      if (toolArgs) args.push(...toolArgs);
+      const iso = spec.isolation;
+      if (iso?.configDir) {
+        args.push("--session-dir", `${iso.configDir.replace(/\/+$/, "")}/sessions`);
+      }
+      for (const dir of iso?.pluginDirs ?? []) args.push("--skill", dir);
+      if (resumeSessionId) args.push("--session", resumeSessionId);
+
+      const openAiProxy = isOpenAiProxy(spec);
+      const env: Record<string, string> = {
+        PI_SKIP_VERSION_CHECK: "1",
+        PI_OFFLINE: "1",
+      };
+      if (iso?.configDir) env.PI_CODING_AGENT_DIR = iso.configDir;
+      if (spec.modelProxy) {
+        if (openAiProxy) {
+          env.OPENAI_BASE_URL = spec.modelProxy.baseUrl;
+          env.OPENAI_API_KEY = MODEL_PROXY_PLACEHOLDER_KEY;
+        } else {
+          env.ANTHROPIC_BASE_URL = spec.modelProxy.baseUrl;
+          env.ANTHROPIC_API_KEY = MODEL_PROXY_PLACEHOLDER_KEY;
+        }
+      }
+      return { args, env, stdin: prompt };
+    },
+    createMapper(spec) {
+      return createPiJsonMapper(spec.askTool ? { askTool: spec.askTool } : {});
+    },
+    stateFiles(sessionId) {
+      // Pi writes JSONL sessions to <sessionDir>/--<encoded-cwd>--/<timestamp>_<id>.jsonl.
+      return [`sessions/**/*_${sessionId}.jsonl`];
+    },
+  };
+}
+
+function isOpenAiProxy(spec: SessionSpec): boolean {
+  if (spec.modelProxy && /\/openai(?:\/|$)/i.test(spec.modelProxy.baseUrl)) return true;
+  return spec.model?.startsWith("openai/") === true;
+}
+
+function parseToolRule(rule: string): { readonly tool: string; readonly pattern?: string } {
+  const open = rule.indexOf("(");
+  if (open !== -1 && rule.endsWith(")")) {
+    return { tool: rule.slice(0, open).trim(), pattern: rule.slice(open + 1, -1) };
+  }
+  return { tool: rule.trim() };
+}
+
+function normalizeOpenCodeTool(name: string): string {
+  switch (name.toLowerCase()) {
+    case "write":
+    case "edit":
+    case "multiedit":
+    case "patch":
+    case "apply_patch":
+      return "edit";
+    case "ls":
+      return "list";
+    default:
+      return name.toLowerCase();
+  }
+}
+
+/**
+ * Translates a `PermissionPolicy` into OpenCode's `permission` config object.
+ * Never sets `"ask"`, so headless runs cannot block on an interactive prompt.
+ */
+function opencodePermissionConfig(
+  policy: PermissionPolicy,
+): Record<string, "allow" | "deny" | Record<string, "allow" | "deny">> {
+  const config: Record<string, "allow" | "deny" | Record<string, "allow" | "deny">> = {
+    "*": policy.mode === "allowlist" ? "deny" : "allow",
+  };
+
+  const applyRule = (raw: string, decision: "allow" | "deny"): void => {
+    const parsed = parseToolRule(raw);
+    if (!parsed.tool) return;
+    const key = normalizeOpenCodeTool(parsed.tool);
+    if (parsed.pattern === undefined) {
+      config[key] = decision;
+      return;
+    }
+    const existing = config[key];
+    const table: Record<string, "allow" | "deny"> =
+      typeof existing === "object" && existing !== null
+        ? { ...existing }
+        : { "*": existing ?? (policy.mode === "allowlist" ? "deny" : "allow") };
+    table[parsed.pattern] = decision;
+    config[key] = table;
+  };
+
+  if (policy.mode === "allowlist") {
+    for (const rule of policy.allowTools) applyRule(rule, "allow");
+  }
+  for (const rule of policy.denyTools) applyRule(rule, "deny");
+  return config;
+}
+
+const PI_DEFAULT_TOOLS = ["read", "bash", "edit", "write"] as const;
+const PI_BUILTIN_MAP: Readonly<Record<string, string>> = {
+  read: "read",
+  bash: "bash",
+  edit: "edit",
+  multiedit: "edit",
+  write: "write",
+  grep: "grep",
+  glob: "find",
+  find: "find",
+  ls: "ls",
+  list: "ls",
+};
+
+/** Maps a `PermissionPolicy` to Pi's `--tools` / `--no-tools` CLI flags. */
+function piToolArgs(policy: PermissionPolicy): readonly string[] | undefined {
+  const wholeDenied = new Set<string>();
+  for (const rule of policy.denyTools) {
+    const parsed = parseToolRule(rule);
+    const namePattern = parsed.tool.toLowerCase();
+    for (const [name, mapped] of Object.entries(PI_BUILTIN_MAP)) {
+      if (ruleMatches(namePattern, { tool: name, input: null })) wholeDenied.add(mapped);
+    }
+  }
+
+  if (policy.mode === "allowlist") {
+    const allowed: string[] = [];
+    for (const rule of policy.allowTools) {
+      const parsed = parseToolRule(rule);
+      if (parsed.pattern !== undefined) continue;
+      const mapped = PI_BUILTIN_MAP[parsed.tool.toLowerCase()];
+      if (mapped && !wholeDenied.has(mapped) && !allowed.includes(mapped)) {
+        allowed.push(mapped);
+      }
+    }
+    return allowed.length > 0 ? ["--tools", allowed.join(",")] : ["--no-tools"];
+  }
+
+  if (wholeDenied.size === 0) return undefined;
+  const remaining = PI_DEFAULT_TOOLS.filter((tool) => !wholeDenied.has(tool));
+  return remaining.length > 0 ? ["--tools", remaining.join(",")] : ["--no-tools"];
 }

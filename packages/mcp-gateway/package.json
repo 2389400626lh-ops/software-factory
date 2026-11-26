@@ -1,0 +1,12 @@
+{
+  "name": "@agentrail/mcp-gateway",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@agentrail/contracts": "workspace:*",
+    "yaml": "2.9.1"
+  }
+}

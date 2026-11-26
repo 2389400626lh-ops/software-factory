@@ -452,11 +452,20 @@ describe("leases and crashes", () => {
       "lease.granted:worker-b",
       "lease.released:",
     ]);
-    // Worker A comes back: its report fails the fence and changes nothing.
+    // Worker A comes back: its report fails the fence and changes nothing of the run. Phase 2
+    // (ADR-0014): the attempt ran twice, so the coordinator records that once, naming both leases.
     const before = events.length;
     release?.({ kind: "submitted", artifacts: [], usage: { costUsd: 1 } });
     await new Promise((r) => setTimeout(r, 20));
-    expect((await t.events(runId)).length).toBe(before);
+    const after = await t.events(runId);
+    expect(after.length).toBe(before + 1);
+    const granted = ofType(events, "lease.granted")
+      .filter((e) => e.payload.stage.id === "implement" && e.payload.stage.attempt === 2)
+      .map((e) => e.payload.leaseId);
+    expect(after.at(-1)).toMatchObject({
+      type: "lease.conflict_detected",
+      payload: { stage: { id: "implement", attempt: 2 }, leaseIds: granted },
+    });
     expect(String(errors[0])).toContain("stale-fence");
     expect((await t.checkLog()).matches).toBe(true);
   });

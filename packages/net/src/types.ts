@@ -13,6 +13,7 @@ export type BackendState =
 
 /** GET /status */
 export interface Status {
+  backend?: "embedded" | "system";
   backendState: BackendState | (string & {});
   /** factory-net's own version. */
   version: string;
@@ -81,6 +82,8 @@ export interface ExposeRequest {
   /** "http://127.0.0.1:<port>" or "unix:/abs/path.sock". */
   target: string;
   tls?: TlsMode;
+  /** Require a 0600 Unix socket in a 0700 directory owned by factory-net’s user. */
+  private?: boolean;
 }
 
 export interface Exposure {
@@ -104,7 +107,7 @@ export type ApiErrorCode =
   | "internal";
 
 /** Errors the client adds: the socket didn't answer, or answered nonsense. */
-export type ClientErrorCode = "unreachable" | "timeout" | "bad_response";
+export type ClientErrorCode = "unreachable" | "timeout" | "bad_response" | "aborted";
 
 export interface NetError {
   code: ApiErrorCode | ClientErrorCode | (string & {});

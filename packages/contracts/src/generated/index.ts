@@ -15,5 +15,6 @@ export type * from "./run-summary.ts";
 export type * from "./runner.ts";
 export type * from "./stage.ts";
 export type * from "./task-profile.ts";
+export type * from "./user.ts";
 export type * from "./work-item.ts";
 export type * from "./workflow-template.ts";

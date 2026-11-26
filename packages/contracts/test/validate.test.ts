@@ -36,6 +36,20 @@ describe("validate", () => {
     }
   });
 
+  it("requires the effect's key on a run blocked as outcome_unknown", () => {
+    const ref = "events.schema.json#/$defs/RunStatusChangedPayload";
+    const blocked = {
+      runId: "r_1",
+      from: "applying",
+      to: "blocked",
+      reason: "outcome_unknown",
+      waiting: { owner: { kind: "user", id: "alice" }, deadline: "2026-12-01T00:00:00Z" },
+    };
+    expect(validateRef(ref, { ...blocked, blocked: {} }).ok).toBe(false);
+    const ok = validateRef(ref, { ...blocked, blocked: { effect: "r_1:open_pr:1" } });
+    expect(ok.ok, JSON.stringify(ok)).toBe(true);
+  });
+
   it("reports only the branch that matched, not every branch of a union", () => {
     const result = validate("Stage", { id: "review", kind: "approval", polcy: "one" });
     expect(result.ok ? [] : result.errors.map((error) => [error.pointer, error.keyword])).toEqual([

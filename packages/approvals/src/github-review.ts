@@ -1,5 +1,6 @@
 import type { Binding, Principal } from "@agentrail/contracts";
-import type { ApprovalDecisionInput, GitChange } from "@agentrail/workflow";
+import type { DirectoryView, GitChange } from "@agentrail/workflow";
+import type { AuthenticatedDecisionInput } from "./policies.ts";
 
 /**
  * The fields of a GitHub pull request review (REST `GET /repos/{o}/{r}/pulls/{n}/reviews`, or a
@@ -7,7 +8,7 @@ import type { ApprovalDecisionInput, GitChange } from "@agentrail/workflow";
  */
 export type GitHubReview = {
   id: number;
-  user: { login: string; type?: string } | null;
+  user: { login: string; id?: number; type?: string } | null;
   /** `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED` or `PENDING`. */
   state: string;
   /** The commit the review was submitted on. */
@@ -25,14 +26,16 @@ export type GitHubReviewContext = {
    */
   bindsTo: Binding[];
   change: Pick<GitChange, "headSha">;
-  /** Maps a GitHub login (lowercased) to the factory principal. Default: `user:<login>`. */
+  /** Resolves the current binding by GitHub account id when both sides carry it. */
+  directory?: DirectoryView;
+  /** Phase 1 login mapping. Defaults to the reviewer's GitHub login. */
   identities?: Record<string, Principal>;
   /** The decision time when the review has no `submitted_at`. */
   receivedAt: number;
 };
 
 export type GitHubReviewMapping =
-  | { kind: "decision"; decision: ApprovalDecisionInput }
+  | { kind: "decision"; decision: AuthenticatedDecisionInput }
   | {
       kind: "ignored";
       reason:
@@ -103,12 +106,20 @@ export function decisionFromGitHubReview(
         "the approval binds more than the change; a GitHub review shows only the change, so decide it in the web app",
     };
   const login = review.user.login;
-  const actor = context.identities?.[login.toLowerCase()] ?? { kind: "user", id: login };
+  const identity = {
+    kind: "github" as const,
+    login,
+    ...(review.user.id !== undefined && { id: review.user.id }),
+  };
+  const team = context.directory?.mode === "team" ? context.directory : undefined;
+  const actor = team?.resolve(identity) ??
+    context.identities?.[login.toLowerCase()] ?? { kind: "user", id: login };
   const submitted = review.submitted_at ? Date.parse(review.submitted_at) : Number.NaN;
   const body = review.body?.trim();
-  const decision: ApprovalDecisionInput = {
+  const decision: AuthenticatedDecisionInput = {
     approvalId: context.approvalId,
     actor,
+    ...(team && { authenticatedBy: identity }),
     decision: state === "APPROVED" ? "approve" : "request_changes",
     channel: "github_review",
     bindsTo: context.bindsTo,

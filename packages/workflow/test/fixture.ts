@@ -1,5 +1,6 @@
 import type { FactoryEvent, Principal, RunActionRequest } from "@agentrail/contracts";
 import { validate } from "@agentrail/contracts";
+import type { EngineOptions } from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
 import {
   type AgentScript,
@@ -11,6 +12,7 @@ import {
   compileFactory,
   createCoordinator,
   createScheduler,
+  type Effector,
   type EffectScript,
   type FactoryDocument,
   type GateScript,
@@ -22,6 +24,8 @@ import {
   type ObserverScript,
   type RunView,
   replayStore,
+  type SchedulerOptions,
+  type ScriptedEffectors,
   SIMULATED,
   scriptedEffectors,
   scriptedExecutor,
@@ -117,13 +121,23 @@ export type SetupOptions = {
   observer?: ObserverScript;
   /** Leave the scheduler without a forge observer. */
   noObserver?: boolean;
+  /** Effectors other than the scripted ones (a fake forge's). `t.effectors` is then these. */
+  effectors?: Effector[];
+  /** The wall clock to share, for a restart on the same store. Default: a new one at `START`. */
+  clock?: { now: number };
+  /** The core engine's options, such as a fake monotonic clock (ADR-0018's waits). */
+  core?: EngineOptions;
+  effectRetries?: { max: number; backoffMs: number };
+  /** Phase 2 scheduler options (the dispatcher's access, an in-process worker or none). */
+  scheduler?: Partial<SchedulerOptions>;
 };
 
 export async function setup(options: SetupOptions = {}) {
-  const clock = { now: START };
+  const clock = options.clock ?? { now: START };
   const blobs = options.blobs ?? memoryBlobStore();
   const store = options.store ?? memoryStore();
-  const effectors = scriptedEffectors(options.effects ?? {});
+  const effectors = (options.effectors ??
+    scriptedEffectors(options.effects ?? {})) as ScriptedEffectors;
   const factory = options.factory ?? (await compileWith(options.docs));
   const engine = workflowEngine({
     store,
@@ -134,6 +148,8 @@ export async function setup(options: SetupOptions = {}) {
     budget: options.budget ?? simpleBudgetPolicy(),
     effectors,
     identity: { owner, agent, overrideActors: options.overrideActors ?? [owner] },
+    ...(options.core ? { core: options.core } : {}),
+    ...(options.effectRetries ? { effectRetries: options.effectRetries } : {}),
     describeChange: async () =>
       options.describeChange
         ? options.describeChange(clock)
@@ -177,6 +193,7 @@ export async function setup(options: SetupOptions = {}) {
     onError: (e) => {
       throw e;
     },
+    ...options.scheduler,
   });
   const estimator: CostEstimator = {
     estimate: (input) => ({

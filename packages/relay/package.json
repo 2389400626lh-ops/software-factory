@@ -1,0 +1,14 @@
+{
+  "name": "@agentrail/relay",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@agentrail/intake": "workspace:*",
+    "@agentrail/server": "workspace:*",
+    "@agentrail/store": "workspace:*",
+    "hono": "4.13.21"
+  }
+}

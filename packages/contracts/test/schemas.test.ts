@@ -51,6 +51,7 @@ const RUNTIME = [
   "run-summary",
   "evidence-card",
   "ledger-entry",
+  "user",
 ];
 
 describe("schema files", () => {
@@ -89,7 +90,7 @@ describe("schema files", () => {
 
   it("compile under Ajv strict mode for every kind", () => {
     const kinds = schemas.flatMap((entry) => (entry.kind ? [entry.kind] : []));
-    expect(kinds).toHaveLength(17);
+    expect(kinds).toHaveLength(18);
     for (const kind of kinds) {
       expect(schemaIdFor(kind)).toContain(SCHEMA_BASE_URL);
       expect(validate(kind, null).ok).toBe(false);
@@ -225,6 +226,7 @@ describe("the frozen vocabulary", () => {
       "waiting_on_dependency",
       "policy_denied",
       "conflict",
+      "outcome_unknown",
     ]);
   });
 });

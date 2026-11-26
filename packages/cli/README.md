@@ -188,14 +188,28 @@ projection with the stored one. A run that differs is reported with the first va
 does (`r_…  differs at /status: stored "failed", replayed "succeeded"`), as is a stored row
 with no events behind it and the list of active runs.
 
-It never writes the store: it copies `factory.sqlite` (and its journal) to a temporary
-directory and opens the copy, because opening a store runs its migration and takes its
-lock. So it also works while `factory up` runs. A run stream with no stored projection at
-all was written without the workflow engine (verify-only runs keep none); it is listed and
-doesn't fail the check.
+It never writes the store: it opens `factory.sqlite` read-only, and every read sees one
+state of it. A store that a running `factory up` holds is refused (exit 3): `factory up`
+keeps SQLite's exclusive lock until it stops, so no other process can read a consistent
+state. Stop `factory up` first. A run stream with no stored projection at all was written
+without the workflow engine (verify-only runs keep none); it is listed and doesn't fail the
+check.
 
 Exit codes: 0 every projection matches, 1 one or more differ, 2 usage, 3 the store is
-missing or can't be read.
+missing, held or can't be read.
+
+## `factory findings`
+
+`factory findings [--since 7d] [--until <time>] [--ledger <file.jsonl> | --state-dir <dir>] [--json]`
+prints the weekly findings report (`@agentrail/ledger`'s `mineFindings`) for the ledger in
+the event store `factory up` writes, or in a ledger JSONL file (`--ledger`).
+
+The store is opened read-only, the same way as `factory replay`. A store a running
+`factory up` holds is refused, with exit 1 and no report: stop `factory up`, or pass
+`--ledger <file>` with an exported ledger (`factory gate run --ledger-out`).
+
+Exit codes: 0 the report was printed, 1 the ledger can't be read (or a running `factory up`
+holds the store), 2 usage.
 
 ## `factory up`
 
@@ -320,7 +334,8 @@ Which fields hold CEL is the `FIELDS` table in `src/checks/cel.ts`. `test/cel-fi
 - `test/schema-messages.test.ts`, `test/cel-fields.test.ts`: message rewriting, and the CEL field table against the schemas.
 - `test/init.test.ts`: `factory init` on Bun, npm, Python, Go and empty repositories, both modes; the agent workflow also compiles with `compileFactory`.
 - `test/agents.test.ts`: agent files and agent stages in `validate`, and the compile pass.
-- `test/simulate.test.ts`, `test/replay.test.ts`: `simulate` with and without a scenario; `replay` on SQLite and in-memory stores the engine wrote, as written and tampered.
+- `test/simulate.test.ts`, `test/replay.test.ts`: `simulate` with and without a scenario; `replay` on SQLite and in-memory stores the engine wrote, as written and tampered, and refused while another connection holds the store.
+- `test/findings.test.ts`: `findings` on the example ledger, from a file and from the event store (golden reports), and the stores it refuses: held by `factory up`, left with an unfinished write, or written by an older `factory up`.
 - Both run under Vitest (Node 24) and `bun test`, via the root `bun run check`.
 
 Fixtures are excluded from Biome by `packages/cli/biome.json`, since some are broken YAML on purpose.

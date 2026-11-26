@@ -2,13 +2,13 @@
  * `factory replay` on event stores the workflow engine wrote: a SQLite file (what `factory up`
  * keeps in its state directory) and the in-memory store. A store whose projections match its log
  * passes; one with a tampered projection fails with the first difference; the file is never
- * written.
+ * written; a store another connection holds (a running `factory up`) is refused.
  */
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type EventStore, openSqlite } from "@agentrail/store";
+import { type EventStore, openSqlite, type SqliteOpenOptions } from "@agentrail/store";
 import { memoryStore } from "@agentrail/workflow";
 import { afterEach, describe, expect, it } from "vitest";
 import { sqliteOpen } from "../../core/test/stores.ts";
@@ -27,7 +27,8 @@ function stateDir(): string {
   return dir;
 }
 
-const openStore = (path: string) => openSqlite(sqliteOpen, path);
+const openStore = (path: string, options?: SqliteOpenOptions) =>
+  openSqlite(sqliteOpen, path, options);
 
 /** Two runs through the engine: one merged, one waiting for review. */
 async function writeRuns(store: EventStore): Promise<string[]> {
@@ -74,7 +75,7 @@ describe("factory replay", () => {
     const out = await replay(dir);
     expect(out.stderr).toBe("");
     expect(out.code).toBe(0);
-    expect(out.stdout).toContain(`factory replay: ${file} (read from a copy)`);
+    expect(out.stdout).toContain(`factory replay: ${file} (read-only)`);
     expect(out.stdout).toContain("2 runs: 2 match, 0 differ");
     expect(out.stdout).toContain("ok: every run's stored projection matches its log.");
 
@@ -151,6 +152,35 @@ describe("factory replay", () => {
     ]);
   });
 
+  it("refuses a store that a running `factory up` holds, then reads it once it stops", async () => {
+    const dir = stateDir();
+    const file = join(dir, "factory.sqlite");
+    // `factory up` keeps its store open, with SQLite's exclusive lock, until it stops.
+    const store = await openStore(file);
+    await writeRuns(store);
+    const before = sha(file);
+    try {
+      for (const flags of [[], ["--json"]]) {
+        const out = await replay(dir, ...flags);
+        expect(out).toEqual({
+          code: 3,
+          stdout: "",
+          stderr: `factory: the event store ${file} is held by a running \`factory up\`, so replay can't read it consistently; stop \`factory up\`, then run replay again\n`,
+        });
+      }
+      // The refusal didn't disturb the holder.
+      await store.transaction((tx) => tx.put("clock", "replay-test", "1"));
+    } finally {
+      await store.close();
+    }
+    expect(sha(file)).not.toBe(before);
+    const after = sha(file);
+    const out = await replay(dir);
+    expect(out.code).toBe(0);
+    expect(out.stdout).toContain("2 runs: 2 match, 0 differ");
+    expect(sha(file)).toBe(after);
+  });
+
   it("exits 3 for a missing or unreadable store, and 2 for a bad command line", async () => {
     const dir = stateDir();
     const missing = await replay(dir);
@@ -161,7 +191,7 @@ describe("factory replay", () => {
     writeFileSync(join(broken, "factory.sqlite"), "this is not a SQLite database, just text\n");
     const unreadable = await replay(broken);
     expect(unreadable.code).toBe(3);
-    expect(unreadable.stderr).toMatch(/cannot (open|replay) the event store/);
+    expect(unreadable.stderr).toMatch(/cannot (read|replay) the event store/);
 
     const bad = await runAsync(["replay", "--nope"], { cwd: dir, openStore });
     expect(bad.code).toBe(2);

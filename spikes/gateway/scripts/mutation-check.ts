@@ -88,9 +88,15 @@ const MUTATIONS: readonly Mutation[] = [
     // source refuses to mint for a run it has revoked. Either alone is enough.
     name: "broker: forgets that a run ended (registry and token source)",
     edits: [
+      // Two edits: since P2-F19 the upstream expiry is recorded between these lines.
       {
         file: "packages/broker/src/runs.ts",
-        find: "      entry.ended = true;\n      entry.tokens.clear();",
+        find: "      entry.ended = true;\n",
+        replace: "",
+      },
+      {
+        file: "packages/broker/src/runs.ts",
+        find: "      entry.tokens.clear();\n",
         replace: "",
       },
       {
@@ -263,8 +269,9 @@ const MUTATIONS: readonly Mutation[] = [
     edits: [
       {
         file: "packages/broker/src/broker.ts",
-        find: "      const result = { known, ...(await tokens.revokeRun(runId)) };",
-        replace: "      const result = { known, revoked: 0, failed: 0, pending: 0 };",
+        // Since P2-07 a run's tokens are revoked per scope (the run and each lease): revoke none.
+        find: "      const batches = await Promise.all(scopes.map((scope) => tokens.revokeRun(scope)));",
+        replace: "      const batches = [] as never[];",
       },
     ],
     suite: "unit",

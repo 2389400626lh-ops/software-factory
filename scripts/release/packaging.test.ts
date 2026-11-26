@@ -35,6 +35,7 @@ it("stages only the gateway build inputs even with extra local files", () => {
     "stage/go.mod",
     "stage/internal",
     "stage/internal/gateway",
+    "stage/internal/gateway/connect.go",
     "stage/internal/gateway/gateway.go",
   ]);
 });

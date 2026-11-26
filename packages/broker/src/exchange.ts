@@ -1,5 +1,6 @@
 import { authenticateClient, type ClientRecord, type ReplayCache } from "./client-auth.ts";
 import type { KeyResolver } from "./keys.ts";
+import { leaseScope } from "./lease.ts";
 import {
   ACCESS_TOKEN_TYPE,
   JWT_TOKEN_TYPE,
@@ -32,6 +33,7 @@ export interface ExchangeContext {
   /** The coordinator that signs run tokens. */
   readonly runIssuer: string;
   readonly runKeys: KeyResolver;
+  readonly requireLease?: boolean;
   readonly gateways: ReadonlyMap<string, GatewayClient>;
   readonly replay: ReplayCache;
   readonly runs: RunRegistry;
@@ -120,8 +122,15 @@ export async function exchangeToken(
   const run = { ...who, run_id: claims.run_id, actor: claims.act.sub, resource };
 
   // 4. Is the run still alive, and is this one of its tokens?
-  const status = ctx.runs.status(claims.run_id, claims.jti);
+  if (ctx.requireLease && !claims.lease_id)
+    return deny(ctx, oauthError("invalid_grant", "lease required"), run);
+  const status = ctx.runs.status(claims.run_id, claims.jti, claims.lease_id, claims.exp);
   if (status !== "active") return deny(ctx, oauthError("invalid_grant", `run ${status}`), run);
+
+  const leaseId = claims.lease_id;
+  const deadline = () =>
+    leaseId === undefined ? Infinity : ctx.runs.leaseDeadline(claims.run_id, leaseId);
+  if (deadline() <= ctx.now()) return deny(ctx, oauthError("invalid_grant", "lease expired"), run);
 
   // 5. May this run reach this upstream server at all?
   const allowed = Object.values(claims.allowed).find((server) => server.resource === resource);
@@ -142,7 +151,7 @@ export async function exchangeToken(
 
   // 7. Get the upstream token. The refresh token never leaves the token source.
   const token = await ctx.tokens.get({
-    runId: claims.run_id,
+    runId: leaseId === undefined ? claims.run_id : leaseScope(claims.run_id, leaseId),
     resource: upstream,
     subject: claims.act.sub,
     scopes,
@@ -162,7 +171,7 @@ export async function exchangeToken(
   }
 
   // 8. The run may have ended while the upstream call was in flight.
-  if (ctx.runs.status(claims.run_id, claims.jti) !== "active") {
+  if (ctx.runs.status(claims.run_id, claims.jti, claims.lease_id, claims.exp) !== "active") {
     return deny(ctx, oauthError("invalid_grant", "run ended during exchange"), run);
   }
 
@@ -170,6 +179,7 @@ export async function exchangeToken(
   const expiresIn = Math.min(
     token.value.expiresAt - ctx.now(),
     claims.exp - ctx.now(),
+    deadline() - ctx.now(),
     ctx.maxTokenTtlSeconds,
   );
   if (expiresIn <= 0) return deny(ctx, oauthError("invalid_grant", "no lifetime left"), run);

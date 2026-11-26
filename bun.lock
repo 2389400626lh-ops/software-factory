@@ -60,6 +60,7 @@
       "dependencies": {
         "@agentrail/cel": "workspace:*",
         "@agentrail/contracts": "workspace:*",
+        "@agentrail/directory": "workspace:*",
         "@agentrail/workflow": "workspace:*",
       },
       "devDependencies": {
@@ -151,6 +152,18 @@
         "pg": "^8.16.3",
       },
     },
+    "packages/directory": {
+      "name": "@agentrail/directory",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/core": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+      "devDependencies": {
+        "fast-check": "4.11.0",
+      },
+    },
     "packages/effectors": {
       "name": "@agentrail/effectors",
       "version": "0.0.0",
@@ -236,6 +249,14 @@
         "yaml": "2.9.1",
       },
     },
+    "packages/mcp-gateway": {
+      "name": "@agentrail/mcp-gateway",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "yaml": "2.9.1",
+      },
+    },
     "packages/model-proxy": {
       "name": "@agentrail/model-proxy",
       "version": "0.0.0",
@@ -256,6 +277,16 @@
         "@agentrail/server": "workspace:*",
         "@agentrail/store": "workspace:*",
         "@agentrail/workflow": "workspace:*",
+      },
+    },
+    "packages/relay": {
+      "name": "@agentrail/relay",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/intake": "workspace:*",
+        "@agentrail/server": "workspace:*",
+        "@agentrail/store": "workspace:*",
+        "hono": "4.13.21",
       },
     },
     "packages/sandbox": {
@@ -287,6 +318,20 @@
       },
       "devDependencies": {
         "@types/pg": "^8.15.5",
+      },
+    },
+    "packages/sync": {
+      "name": "@agentrail/sync",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/core": "workspace:*",
+        "@agentrail/net": "workspace:*",
+        "@agentrail/store": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+      "devDependencies": {
+        "fast-check": "4.11.0",
       },
     },
     "packages/telemetry": {
@@ -402,6 +447,8 @@
 
     "@agentrail/core": ["@agentrail/core@workspace:packages/core"],
 
+    "@agentrail/directory": ["@agentrail/directory@workspace:packages/directory"],
+
     "@agentrail/effectors": ["@agentrail/effectors@workspace:packages/effectors"],
 
     "@agentrail/gates": ["@agentrail/gates@workspace:packages/gates"],
@@ -420,11 +467,15 @@
 
     "@agentrail/mac": ["@agentrail/mac@workspace:apps/mac"],
 
+    "@agentrail/mcp-gateway": ["@agentrail/mcp-gateway@workspace:packages/mcp-gateway"],
+
     "@agentrail/model-proxy": ["@agentrail/model-proxy@workspace:packages/model-proxy"],
 
     "@agentrail/net": ["@agentrail/net@workspace:packages/net"],
 
     "@agentrail/redteam": ["@agentrail/redteam@workspace:packages/redteam"],
+
+    "@agentrail/relay": ["@agentrail/relay@workspace:packages/relay"],
 
     "@agentrail/sandbox": ["@agentrail/sandbox@workspace:packages/sandbox"],
 
@@ -439,6 +490,8 @@
     "@agentrail/spike-runtime": ["@agentrail/spike-runtime@workspace:spikes/runtime"],
 
     "@agentrail/store": ["@agentrail/store@workspace:packages/store"],
+
+    "@agentrail/sync": ["@agentrail/sync@workspace:packages/sync"],
 
     "@agentrail/telemetry": ["@agentrail/telemetry@workspace:packages/telemetry"],
 

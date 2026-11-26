@@ -25,6 +25,7 @@ import type {
 import type { Enforcement, GateKind } from "./gate.ts";
 import type { LedgerEntry } from "./ledger-entry.ts";
 import type { StageKind } from "./stage.ts";
+import type { Group, GroupId, Identity, Role, User, UserId } from "./user.ts";
 import type { WorkItem } from "./work-item.ts";
 
 /**
@@ -84,7 +85,18 @@ export type FactoryEvent =
   | BlackboardNoteAppendedEvent
   | ChangeResolvedEvent
   | ChangeRevertedEvent
-  | LedgerEntryImportedEvent;
+  | LedgerEntryImportedEvent
+  | DirectoryInitializedEvent
+  | UserAddedEvent
+  | UserUpdatedEvent
+  | UserRolesSetEvent
+  | UserIdentityBoundEvent
+  | UserIdentityUnboundEvent
+  | UserDeactivatedEvent
+  | UserReactivatedEvent
+  | GroupPutEvent
+  | GroupRemovedEvent
+  | DirectoryDefaultRoleSetEvent;
 
 export type EventType =
   | "intake.event_received"
@@ -138,7 +150,18 @@ export type EventType =
   | "blackboard.note_appended"
   | "change.resolved"
   | "change.reverted"
-  | "ledger.entry_imported";
+  | "ledger.entry_imported"
+  | "directory.initialized"
+  | "user.added"
+  | "user.updated"
+  | "user.roles_set"
+  | "user.identity_bound"
+  | "user.identity_unbound"
+  | "user.deactivated"
+  | "user.reactivated"
+  | "group.put"
+  | "group.removed"
+  | "directory.default_role_set";
 
 /**
  * The exact template a run executes: its name, version and the digest of its effective, merged
@@ -175,6 +198,11 @@ export type BlockedDetail = {
   dependsOn?: WorkItemId;
   conflictsWith?: RunId;
   paths?: string[];
+  /**
+   * The idempotency key of the effect whose outcome a lookup couldn't settle (reason
+   * outcome_unknown). `retry` with this key re-requests it.
+   */
+  effect?: string;
 };
 
 /** A piece of evidence in the blob store, by hash. */
@@ -1234,4 +1262,166 @@ export type LedgerEntryImportedEvent = EventEnvelope & {
   actor: {
     kind: "user" | "system";
   };
+};
+
+export type DirectoryInitializedPayload = {
+  owner: UserId;
+  user: User;
+};
+
+export type DirectoryInitializedEvent = EventEnvelope & {
+  type: "directory.initialized";
+  typeVersion: 1;
+  payload: DirectoryInitializedPayload;
+  actor: {
+    kind: "user";
+  };
+  stream: "directory";
+};
+
+export type UserAddedPayload = {
+  user: User;
+};
+
+export type UserAddedEvent = EventEnvelope & {
+  type: "user.added";
+  typeVersion: 1;
+  payload: UserAddedPayload;
+  actor: {
+    kind: "user";
+  };
+  stream: "directory";
+};
+
+export type UserUpdatedPayload = {
+  id: UserId;
+  displayName: string;
+};
+
+export type UserUpdatedEvent = EventEnvelope & {
+  type: "user.updated";
+  typeVersion: 1;
+  payload: UserUpdatedPayload;
+  actor: {
+    kind: "user";
+  };
+  stream: "directory";
+};
+
+export type UserRolesSetPayload = {
+  id: UserId;
+  roles: Role[];
+};
+
+export type UserRolesSetEvent = EventEnvelope & {
+  type: "user.roles_set";
+  typeVersion: 1;
+  payload: UserRolesSetPayload;
+  actor: {
+    kind: "user";
+  };
+  stream: "directory";
+};
+
+export type UserIdentityBoundPayload = {
+  id: UserId;
+  identity: Identity;
+  provedBy: "admin" | "link" | "github_login";
+};
+
+export type UserIdentityBoundEvent = EventEnvelope & {
+  type: "user.identity_bound";
+  typeVersion: 1;
+  payload: UserIdentityBoundPayload;
+  actor: {
+    kind: "user";
+  };
+  stream: "directory";
+};
+
+export type UserIdentityUnboundPayload = {
+  id: UserId;
+  identity: Identity;
+  reason?: string;
+};
+
+export type UserIdentityUnboundEvent = EventEnvelope & {
+  type: "user.identity_unbound";
+  typeVersion: 1;
+  payload: UserIdentityUnboundPayload;
+  actor: {
+    kind: "user";
+  };
+  stream: "directory";
+};
+
+export type UserDeactivatedPayload = {
+  id: UserId;
+  reason: string;
+};
+
+export type UserDeactivatedEvent = EventEnvelope & {
+  type: "user.deactivated";
+  typeVersion: 1;
+  payload: UserDeactivatedPayload;
+  actor: {
+    kind: "user";
+  };
+  stream: "directory";
+};
+
+export type UserReactivatedPayload = {
+  id: UserId;
+};
+
+export type UserReactivatedEvent = EventEnvelope & {
+  type: "user.reactivated";
+  typeVersion: 1;
+  payload: UserReactivatedPayload;
+  actor: {
+    kind: "user";
+  };
+  stream: "directory";
+};
+
+export type GroupPutPayload = {
+  group: Group;
+};
+
+export type GroupPutEvent = EventEnvelope & {
+  type: "group.put";
+  typeVersion: 1;
+  payload: GroupPutPayload;
+  actor: {
+    kind: "user";
+  };
+  stream: "directory";
+};
+
+export type GroupRemovedPayload = {
+  id: GroupId;
+};
+
+export type GroupRemovedEvent = EventEnvelope & {
+  type: "group.removed";
+  typeVersion: 1;
+  payload: GroupRemovedPayload;
+  actor: {
+    kind: "user";
+  };
+  stream: "directory";
+};
+
+export type DirectoryDefaultRoleSetPayload = {
+  role: "viewer" | null;
+};
+
+export type DirectoryDefaultRoleSetEvent = EventEnvelope & {
+  type: "directory.default_role_set";
+  typeVersion: 1;
+  payload: DirectoryDefaultRoleSetPayload;
+  actor: {
+    kind: "user";
+  };
+  stream: "directory";
 };

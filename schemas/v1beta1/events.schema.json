@@ -738,6 +738,160 @@
       "then": {
         "$ref": "#/$defs/LedgerEntryImportedEvent"
       }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "directory.initialized"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/DirectoryInitializedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "user.added"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/UserAddedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "user.updated"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/UserUpdatedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "user.roles_set"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/UserRolesSetEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "user.identity_bound"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/UserIdentityBoundEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "user.identity_unbound"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/UserIdentityUnboundEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "user.deactivated"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/UserDeactivatedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "user.reactivated"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/UserReactivatedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "group.put"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/GroupPutEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "group.removed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/GroupRemovedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "directory.default_role_set"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/DirectoryDefaultRoleSetEvent"
+      }
     }
   ],
   "$defs": {
@@ -795,7 +949,18 @@
         "blackboard.note_appended",
         "change.resolved",
         "change.reverted",
-        "ledger.entry_imported"
+        "ledger.entry_imported",
+        "directory.initialized",
+        "user.added",
+        "user.updated",
+        "user.roles_set",
+        "user.identity_bound",
+        "user.identity_unbound",
+        "user.deactivated",
+        "user.reactivated",
+        "group.put",
+        "group.removed",
+        "directory.default_role_set"
       ]
     },
     "TemplatePin": {
@@ -884,6 +1049,11 @@
             "minLength": 1
           },
           "minItems": 1
+        },
+        "effect": {
+          "description": "The idempotency key of the effect whose outcome a lookup couldn't settle (reason outcome_unknown). `retry` with this key re-requests it.",
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -1400,6 +1570,25 @@
                     "blocked": {
                       "type": "object",
                       "required": ["conflictsWith"]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "type": "object",
+                  "properties": {
+                    "reason": {
+                      "const": "outcome_unknown"
+                    }
+                  },
+                  "required": ["reason"]
+                },
+                "then": {
+                  "properties": {
+                    "blocked": {
+                      "type": "object",
+                      "required": ["effect"]
                     }
                   }
                 }
@@ -4272,6 +4461,502 @@
               "enum": ["user", "system"]
             }
           }
+        }
+      }
+    },
+    "DirectoryInitializedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owner", "user"],
+      "properties": {
+        "owner": {
+          "$ref": "user.schema.json#/$defs/UserId"
+        },
+        "user": {
+          "$ref": "user.schema.json"
+        }
+      }
+    },
+    "DirectoryInitializedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "directory.initialized"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/DirectoryInitializedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "UserAddedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["user"],
+      "properties": {
+        "user": {
+          "$ref": "user.schema.json"
+        }
+      }
+    },
+    "UserAddedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "user.added"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/UserAddedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "UserUpdatedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "displayName"],
+      "properties": {
+        "id": {
+          "$ref": "user.schema.json#/$defs/UserId"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      }
+    },
+    "UserUpdatedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "user.updated"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/UserUpdatedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "UserRolesSetPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "roles"],
+      "properties": {
+        "id": {
+          "$ref": "user.schema.json#/$defs/UserId"
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "user.schema.json#/$defs/Role"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        }
+      }
+    },
+    "UserRolesSetEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "user.roles_set"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/UserRolesSetPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "UserIdentityBoundPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "identity", "provedBy"],
+      "properties": {
+        "id": {
+          "$ref": "user.schema.json#/$defs/UserId"
+        },
+        "identity": {
+          "$ref": "user.schema.json#/$defs/Identity"
+        },
+        "provedBy": {
+          "type": "string",
+          "enum": ["admin", "link", "github_login"]
+        }
+      }
+    },
+    "UserIdentityBoundEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "user.identity_bound"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/UserIdentityBoundPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "UserIdentityUnboundPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "identity"],
+      "properties": {
+        "id": {
+          "$ref": "user.schema.json#/$defs/UserId"
+        },
+        "identity": {
+          "$ref": "user.schema.json#/$defs/Identity"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "UserIdentityUnboundEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "user.identity_unbound"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/UserIdentityUnboundPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "UserDeactivatedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "reason"],
+      "properties": {
+        "id": {
+          "$ref": "user.schema.json#/$defs/UserId"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "UserDeactivatedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "user.deactivated"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/UserDeactivatedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "UserReactivatedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": {
+          "$ref": "user.schema.json#/$defs/UserId"
+        }
+      }
+    },
+    "UserReactivatedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "user.reactivated"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/UserReactivatedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "GroupPutPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["group"],
+      "properties": {
+        "group": {
+          "$ref": "user.schema.json#/$defs/Group"
+        }
+      }
+    },
+    "GroupPutEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "group.put"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/GroupPutPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "GroupRemovedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": {
+          "$ref": "user.schema.json#/$defs/GroupId"
+        }
+      }
+    },
+    "GroupRemovedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "group.removed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/GroupRemovedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "DirectoryDefaultRoleSetPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role"],
+      "properties": {
+        "role": {
+          "enum": ["viewer", null]
+        }
+      }
+    },
+    "DirectoryDefaultRoleSetEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "directory.default_role_set"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/DirectoryDefaultRoleSetPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
         }
       }
     }

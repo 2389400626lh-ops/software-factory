@@ -15,13 +15,16 @@ import type { EventId, FactoryEvent, Principal } from "@agentrail/contracts";
 import { canonicalJson, sha256Hex } from "@agentrail/gates";
 import { importFacts, parseJsonl, planImport, projectLedger } from "@agentrail/ledger";
 import { type CoreSource, coreSource } from "@agentrail/server";
-import type { EventStore } from "@agentrail/store";
+import type { EventStore, SqliteOpenOptions } from "@agentrail/store";
 import type { LedgerImportArgs } from "./ledger-args.ts";
 import { defaultStateDir } from "./up.ts";
 
 export interface StoreRuntime {
-  /** Opens (or creates) a SQLite event store; ":memory:" for a throwaway one. */
-  openStore: (path: string) => Promise<EventStore>;
+  /**
+   * Opens (or creates) a SQLite event store; ":memory:" for a throwaway one. With `readOnly`, it
+   * opens an existing file read-only and creates nothing.
+   */
+  openStore: (path: string, options?: SqliteOpenOptions) => Promise<EventStore>;
   cwd: string;
   out: (text: string) => void;
   err: (text: string) => void;

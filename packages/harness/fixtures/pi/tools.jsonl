@@ -1,0 +1,27 @@
+# synthetic fixture (not recorded from a live run) — built from https://pi.dev/docs and https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/json.md (read 2026-11-25)
+{"type":"session","version":3,"id":"019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f","timestamp":"2026-11-25T10:01:00.000Z","cwd":"/workspace/repo"}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"id":"pi_msg_10","role":"assistant","model":"claude-sonnet-4-6","content":[]}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Write slug.ts, export it, then run tests."}}
+{"type":"message_end","message":{"id":"pi_msg_10","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"thinking","thinking":"Write slug.ts, export it, then run tests."},{"type":"toolCall","id":"call_pi_1","name":"write","arguments":{"path":"/workspace/repo/src/slug.ts","content":"export const slugify = (s: string) => s.toLowerCase();\n"}},{"type":"toolCall","id":"call_pi_2","name":"edit","arguments":{"path":"/workspace/repo/src/index.ts","oldText":"export {};","newText":"export { slugify } from './slug.ts';"}}],"stopReason":"tool_use","usage":{"input":1500,"output":240,"cacheRead":6000,"cacheWrite":500,"totalTokens":8240,"cost":{"input":0.0045,"output":0.0036,"cacheRead":0.0018,"cacheWrite":0.001875,"total":0.011775}}}}
+{"type":"tool_execution_start","toolCallId":"call_pi_1","toolName":"write","args":{"path":"/workspace/repo/src/slug.ts","content":"export const slugify = (s: string) => s.toLowerCase();\n"}}
+{"type":"tool_execution_end","toolCallId":"call_pi_1","toolName":"write","result":{"content":[{"type":"text","text":"Successfully wrote /workspace/repo/src/slug.ts"}]},"isError":false}
+{"type":"tool_execution_start","toolCallId":"call_pi_2","toolName":"edit","args":{"path":"/workspace/repo/src/index.ts","oldText":"export {};","newText":"export { slugify } from './slug.ts';"}}
+{"type":"tool_execution_end","toolCallId":"call_pi_2","toolName":"edit","result":{"content":[{"type":"text","text":"Successfully edited /workspace/repo/src/index.ts"}]},"isError":false}
+{"type":"turn_end"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"id":"pi_msg_11","role":"assistant","model":"claude-sonnet-4-6","content":[]}}
+{"type":"message_end","message":{"id":"pi_msg_11","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"toolCall","id":"call_pi_3","name":"bash","arguments":{"command":"git status -s"}},{"type":"toolCall","id":"call_pi_4","name":"bash","arguments":{"command":"bun test"}}],"stopReason":"tool_use","usage":{"input":400,"output":80,"cacheRead":7740,"cacheWrite":0,"totalTokens":8220,"cost":{"input":0.0012,"output":0.0012,"cacheRead":0.002322,"cacheWrite":0,"total":0.004722}}}}
+{"type":"tool_execution_start","toolCallId":"call_pi_3","toolName":"bash","args":{"command":"git status -s"}}
+{"type":"tool_execution_update","toolCallId":"call_pi_3","toolName":"bash","partialResult":{"content":[{"type":"text","text":"?? src/slug.ts\n"}]}}
+{"type":"tool_execution_end","toolCallId":"call_pi_3","toolName":"bash","result":{"content":[{"type":"text","text":"?? src/slug.ts\n M src/index.ts\n"}],"details":{"exitCode":0}},"isError":false}
+{"type":"tool_execution_start","toolCallId":"call_pi_4","toolName":"bash","args":{"command":"bun test"}}
+{"type":"tool_execution_end","toolCallId":"call_pi_4","toolName":"bash","result":{"content":[{"type":"text","text":"FAIL: trims dashes\n"}],"details":{"exitCode":1}},"isError":true}
+{"type":"turn_end"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"id":"pi_msg_12","role":"assistant","model":"claude-sonnet-4-6","content":[]}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Added slugify and exported it; one test still fails."}}
+{"type":"message_end","message":{"id":"pi_msg_12","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"Added slugify and exported it; one test still fails."}],"stopReason":"end_turn","usage":{"input":300,"output":30,"cacheRead":8200,"cacheWrite":0,"totalTokens":8530,"cost":{"input":0.0009,"output":0.00045,"cacheRead":0.00246,"cacheWrite":0,"total":0.00381}}}}
+{"type":"turn_end"}
+{"type":"agent_end","messages":[]}

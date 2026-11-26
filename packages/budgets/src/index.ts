@@ -1,6 +1,13 @@
 export type { PriceTable } from "@agentrail/harness";
 export type { BudgetPolicy, BudgetStatus, CostEstimator, EstimateInput } from "@agentrail/workflow";
 export {
+  admit,
+  openReservation,
+  type RunStart,
+  recordSpend,
+  release,
+} from "./admission.ts";
+export {
   assumptionForStageKind,
   DEFAULT_STAGE_ASSUMPTIONS,
   lookupPrice,
@@ -19,3 +26,13 @@ export {
   type StageUsageRecord,
 } from "./estimate.ts";
 export { budgetPolicy, resolveLimitMs, resolveLimitUsd } from "./policy.ts";
+export {
+  ledgerSpendDeltas,
+  nonNegUsd,
+  spendDeltas,
+  type UsageRecord,
+  type UtcWindow,
+  usageSpendDeltas,
+  utcDayWindow,
+  utcMonthWindow,
+} from "./spend.ts";

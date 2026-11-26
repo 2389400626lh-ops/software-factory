@@ -1,0 +1,15 @@
+# synthetic fixture (not recorded from a live run) — built from https://pi.dev/docs and https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/json.md (read 2026-11-25)
+{"type":"session","version":3,"id":"019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f","timestamp":"2026-11-25T10:04:00.000Z","cwd":"/workspace/repo"}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"id":"pi_ask_1","role":"assistant","model":"claude-sonnet-4-6","content":[]}}
+{"type":"message_end","message":{"id":"pi_ask_1","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"toolCall","id":"call_pi_ask","name":"mcp__factory__ask","arguments":{"question":"Should the migration target Postgres 16 or 17?"}}],"stopReason":"tool_use","usage":{"input":900,"output":40,"cacheRead":0,"cacheWrite":0,"totalTokens":940,"cost":{"input":0.0027,"output":0.0006,"cacheRead":0,"cacheWrite":0,"total":0.0033}}}}
+{"type":"tool_execution_start","toolCallId":"call_pi_ask","toolName":"mcp__factory__ask","args":{"question":"Should the migration target Postgres 16 or 17?"}}
+{"type":"tool_execution_end","toolCallId":"call_pi_ask","toolName":"mcp__factory__ask","result":{"content":[{"type":"text","text":"Question recorded."}]},"isError":false}
+{"type":"turn_end"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"id":"pi_ask_2","role":"assistant","model":"claude-sonnet-4-6","content":[]}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"I've asked which Postgres version to target."}}
+{"type":"message_end","message":{"id":"pi_ask_2","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"I've asked which Postgres version to target."}],"stopReason":"end_turn","usage":{"input":100,"output":15,"cacheRead":940,"cacheWrite":0,"totalTokens":1055,"cost":{"input":0.0003,"output":0.000225,"cacheRead":0.000282,"cacheWrite":0,"total":0.000807}}}}
+{"type":"turn_end"}
+{"type":"agent_end","messages":[]}

@@ -2,6 +2,65 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (lead, for P2-02: an effect whose outcome is unknown)
+
+Additive (ADR-0018 rule 5):
+
+- **`BlockedReason`** (`common.schema.json`) gains `outcome_unknown`: after three failed lookups, an effect whose outcome can't be settled blocks its run, instead of failing it, until a person retries or settles it.
+- **`BlockedDetail.effect`** (`events.schema.json`, optional): the idempotency key of that effect. `retry` with `effect` set to it re-requests the effect under the same key. A `run.status_changed` to `blocked` with reason `outcome_unknown` must carry it (P2-R1a L2).
+
+## Unreleased (P2-00c, the P2-R0b re-check)
+
+Additive, on definitions P2-00 added, which nothing outside Phase 2 reads yet.
+
+- **`TailnetIdentity.id`** (`user.schema.json`, optional decimal text): the tailnet's stable user
+  id from WhoIs (`UserProfile.ID`). A login name can be reassigned by the identity provider; the
+  id can't. The directory refuses a privileged user's (admin, maintainer, approver) binding
+  without it, as it refuses one without a GitHub numeric `id` (ADR-0015, `unstable_identity`).
+  The schema keeps both optional: an incoming identity may lack them, and a viewer or requester
+  may keep a login-only binding.
+- **`GithubIdentity` description:** a privileged binding must carry the numeric id. No structural
+  change.
+- **`examples/directory/directory.json`:** the tailnet bindings carry their ids.
+
+## Unreleased (P2-03, the directory's events)
+
+Additive: eleven event types in `events.schema.json`, all in the stream `directory`, by a `user`
+actor (the admin who acted, or the owner for `directory.initialized`), each at `typeVersion` 1,
+with payloads built from `user.schema.json`'s definitions (ADR-0015):
+
+- `directory.initialized` (`owner`, `user`), `directory.default_role_set` (`role`);
+- `user.added` (`user`), `user.updated` (`id`, `displayName`), `user.roles_set` (`id`,
+  `roles`), `user.deactivated` (`id`, `reason`), `user.reactivated` (`id`);
+- `user.identity_bound` (`id`, `identity`, `provedBy`), `user.identity_unbound` (`id`,
+  `identity`, `reason?`);
+- `group.put` (`group`), `group.removed` (`id`).
+
+Their examples are `examples/events/directory.yaml`, and their Timeline sentences are in
+`apps/web/src/data/contract-map.ts`.
+
+## Unreleased (P2-00, Phase 2 contracts)
+
+All additive. v1beta1 is still unfrozen (the `$id` domain is the owner's open question).
+
+- **Added `user.schema.json`** (`User`, a new `validate` kind): a person in the coordinator's
+  directory (team mode, ADR-0015). `User` is `{ id, displayName?, roles, identities, status }`.
+  Its `$defs` add `UserId` (a local id that always contains `.` or `_`, so it can never be a
+  GitHub login), `Role` (`admin`, `maintainer`, `approver`, `requester`, `viewer`), `Identity` (a
+  tagged union of `github`, with an optional numeric `id`, `tailnet`, `slack` and `linear`
+  identities), `Group` (members, owned repositories, budgets), `GroupBudgets`, `SpendLimit`,
+  `Directory` (the whole directory; `defaultRole` may only be `viewer`), and `PublicUser` and
+  `PublicDirectory` (the directory without identities, for callers who may not see them).
+  P2-00b narrowed these before anything used them, after the P2-R0 review (ADR-0015). Runtime records, so fields are camelCase. The
+  coordinator keeps the directory as events; the event types are added by the task that writes
+  them (P2-03), not here. The example is `examples/directory/directory.json`, checked by
+  `packages/contracts/test/directory.test.ts`; `factory validate` doesn't read it, since a
+  repository never holds one.
+- **`Budgets.workflows`** (`factory.schema.json`): spend limits per workflow
+  (`{ <workflow>: { daily?, monthly? } }`, each `{ max_cost_usd }`), over this repository's runs
+  of it. New def `WorkflowBudget`, which must set at least one window. New invalid fixture
+  `factory-workflow-budget-empty`.
+
 ## Unreleased (P1, Wave 8 contracts)
 
 All additive, asked for by the Wave 6 and 7 tasks:
