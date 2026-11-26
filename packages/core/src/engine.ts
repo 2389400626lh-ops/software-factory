@@ -70,6 +70,8 @@ export type EngineOptions = {
   identity?: { coordinator: NodeId; key: string };
   /** Largest commit this engine writes (`COMMIT_LIMITS.commitBytes`). */
   maxCommitBytes?: number;
+  /** Largest commit imported from Phase 1 or ingested (`COMMIT_LIMITS.legacyCommitBytes`). */
+  maxLegacyCommitBytes?: number;
   /** How often `appended` looks for commits another engine on the store wrote. */
   appendPollMs?: number;
 };
@@ -120,6 +122,7 @@ export function engine<C extends Json, S extends Views>(
     role = "coordinator",
     identity,
     maxCommitBytes = COMMIT_LIMITS.commitBytes,
+    maxLegacyCommitBytes = COMMIT_LIMITS.legacyCommitBytes,
     appendPollMs = 250,
   }: EngineOptions = {},
 ) {
@@ -150,7 +153,7 @@ export function engine<C extends Json, S extends Views>(
     try {
       result = await transaction(async (raw) => {
         const now = clock();
-        if (!settled && (await importLegacy(raw, node, now))) {
+        if (!settled && (await importLegacy(raw, node, now, maxLegacyCommitBytes))) {
           await claimStore(raw, self);
           wrote = true;
         }
@@ -206,7 +209,7 @@ export function engine<C extends Json, S extends Views>(
         ...(queue.length ? { queue } : {}),
       },
       // Another node's event, ingested one at a time as Phase 1 did, has no bound of ours.
-      writer === node ? maxCommitBytes : COMMIT_LIMITS.legacyCommitBytes,
+      writer === node ? maxCommitBytes : maxLegacyCommitBytes,
     );
     return true;
   }
@@ -469,7 +472,7 @@ export function engine<C extends Json, S extends Views>(
         const checked = chained(last?.chain ?? genesis(commit.writer), body);
         if (checked.commit.chain !== chain) return { ok: false, error: "chain-mismatch" };
         if (
-          checked.bytes > COMMIT_LIMITS.legacyCommitBytes ||
+          checked.bytes > maxLegacyCommitBytes ||
           !validClock(commit.hlc, commit.writer) ||
           commit.hlc.startsWith("8640000000000000-")
         )

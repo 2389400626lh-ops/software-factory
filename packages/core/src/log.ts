@@ -162,11 +162,15 @@ const RECEIPTS_PER_COMMIT = 500;
  * The store's own flag (`clock/legacy-commits`, set by its schema migration) says whether this
  * is still to do. Returns whether it ran.
  */
-export async function importLegacy(tx: StoreTransaction, node: NodeId, now: number) {
+export async function importLegacy(
+  tx: StoreTransaction,
+  node: NodeId,
+  now: number,
+  limit: number = COMMIT_LIMITS.legacyCommitBytes,
+) {
   if ((await tx.get("clock", "legacy-commits")) !== "pending") return false;
   if (!tx.pending || !tx.entries)
     throw new Error("this store can't list its Phase 1 rows, so its history can't be imported");
-  const limit = COMMIT_LIMITS.legacyCommitBytes;
   const refuse = (what: string, error: unknown) => {
     if (!(error instanceof CommitTooLarge)) return error;
     return new Error(

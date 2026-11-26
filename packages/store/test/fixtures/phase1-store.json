@@ -1,0 +1,139 @@
+{
+  "about": "A Phase 1 store (schema version 2), written by the Phase 1 engine at commit da81607 with the toy domain: generated, not hand-written. Used by the legacy commit migration test.",
+  "version": [
+    {
+      "version": 2
+    }
+  ],
+  "events": [
+    {
+      "position": 1,
+      "id": "test:1",
+      "node": "test",
+      "seq": 1,
+      "body": "{\"type\":\"toy.add\",\"typeVersion\":1,\"payload\":1,\"stream\":\"counter\",\"actor\":{\"kind\":\"user\",\"id\":\"test-user\"},\"seq\":1,\"node\":\"test\",\"id\":\"test:1\",\"hlc\":\"0000000000000100-0000000000-test\",\"occurredAt\":\"1970-01-01T00:00:00.100Z\",\"correlationId\":\"test-trigger\"}"
+    },
+    {
+      "position": 2,
+      "id": "test:2",
+      "node": "test",
+      "seq": 2,
+      "body": "{\"type\":\"toy.add\",\"typeVersion\":1,\"payload\":2,\"stream\":\"counter\",\"actor\":{\"kind\":\"user\",\"id\":\"test-user\"},\"seq\":2,\"node\":\"test\",\"id\":\"test:2\",\"hlc\":\"0000000000000100-0000000001-test\",\"occurredAt\":\"1970-01-01T00:00:00.100Z\",\"correlationId\":\"test-trigger\"}"
+    },
+    {
+      "position": 3,
+      "id": "test:3",
+      "node": "test",
+      "seq": 3,
+      "body": "{\"type\":\"toy.add\",\"typeVersion\":1,\"payload\":3,\"stream\":\"counter\",\"actor\":{\"kind\":\"user\",\"id\":\"test-user\"},\"seq\":3,\"node\":\"test\",\"id\":\"test:3\",\"hlc\":\"0000000000000100-0000000002-test\",\"occurredAt\":\"1970-01-01T00:00:00.100Z\",\"correlationId\":\"test-trigger\"}"
+    },
+    {
+      "position": 4,
+      "id": "test:4",
+      "node": "test",
+      "seq": 4,
+      "body": "{\"type\":\"effect.succeeded\",\"typeVersion\":1,\"payload\":{\"key\":\"send-test:1\",\"result\":\"send-test:1\"},\"stream\":\"counter\",\"actor\":{\"kind\":\"system\",\"component\":\"coordinator\"},\"seq\":4,\"node\":\"test\",\"id\":\"test:4\",\"hlc\":\"0000000000000100-0000000003-test\",\"occurredAt\":\"1970-01-01T00:00:00.100Z\",\"causationId\":\"test:1\",\"correlationId\":\"test-trigger\"}"
+    },
+    {
+      "position": 5,
+      "id": "peer:1",
+      "node": "peer",
+      "seq": 1,
+      "body": "{\"id\":\"peer:1\",\"node\":\"peer\",\"seq\":1,\"hlc\":\"0000000000000120-0000000000-peer\",\"type\":\"toy.add\",\"typeVersion\":1,\"stream\":\"counter\",\"actor\":{\"kind\":\"system\",\"component\":\"test\"},\"occurredAt\":\"1970-01-01T00:00:00.120Z\",\"payload\":5}"
+    },
+    {
+      "position": 6,
+      "id": "test:5",
+      "node": "test",
+      "seq": 5,
+      "body": "{\"type\":\"toy.alarm\",\"typeVersion\":1,\"payload\":null,\"stream\":\"counter\",\"actor\":{\"kind\":\"system\",\"component\":\"coordinator\"},\"seq\":5,\"node\":\"test\",\"id\":\"test:5\",\"hlc\":\"0000000000000200-0000000000-test\",\"occurredAt\":\"1970-01-01T00:00:00.200Z\",\"causationId\":\"test:1\",\"correlationId\":\"test-trigger\"}"
+    }
+  ],
+  "queue": [
+    {
+      "kind": "timer",
+      "key": "alarm-test:1",
+      "due": 200,
+      "ordinal": 2,
+      "done": 1,
+      "body": "{\"cause\":\"test:1\",\"stream\":\"counter\",\"correlationId\":\"test-trigger\",\"event\":{\"type\":\"toy.alarm\",\"typeVersion\":1,\"payload\":null}}"
+    },
+    {
+      "kind": "timer",
+      "key": "alarm-test:2",
+      "due": 200,
+      "ordinal": 4,
+      "done": 0,
+      "body": "{\"cause\":\"test:2\",\"stream\":\"counter\",\"correlationId\":\"test-trigger\",\"event\":{\"type\":\"toy.alarm\",\"typeVersion\":1,\"payload\":null}}"
+    },
+    {
+      "kind": "effect",
+      "key": "send-test:3",
+      "due": 0,
+      "ordinal": 5,
+      "done": 0,
+      "body": "{\"cause\":\"test:3\",\"stream\":\"counter\",\"correlationId\":\"test-trigger\",\"key\":\"send-test:3\",\"request\":3}"
+    },
+    {
+      "kind": "timer",
+      "key": "alarm-test:3",
+      "due": 200,
+      "ordinal": 6,
+      "done": 0,
+      "body": "{\"cause\":\"test:3\",\"stream\":\"counter\",\"correlationId\":\"test-trigger\",\"event\":{\"type\":\"toy.alarm\",\"typeVersion\":1,\"payload\":null}}"
+    },
+    {
+      "kind": "effect",
+      "key": "send-test:1",
+      "due": 110,
+      "ordinal": 7,
+      "done": 1,
+      "body": "{\"cause\":\"test:1\",\"stream\":\"counter\",\"correlationId\":\"test-trigger\",\"key\":\"send-test:1\",\"request\":1}"
+    },
+    {
+      "kind": "effect",
+      "key": "send-test:2",
+      "due": 150,
+      "ordinal": 8,
+      "done": 0,
+      "body": "{\"cause\":\"test:2\",\"stream\":\"counter\",\"correlationId\":\"test-trigger\",\"key\":\"send-test:2\",\"request\":2}"
+    }
+  ],
+  "state": [
+    {
+      "bucket": "clock",
+      "key": "hlc",
+      "value": "0000000000000200-0000000000-test"
+    },
+    {
+      "bucket": "projection",
+      "key": "[\"total\"]",
+      "value": "11"
+    },
+    {
+      "bucket": "projection",
+      "key": "[\"trail\"]",
+      "value": "[\"test:1 toy.add\",\"test:2 toy.add\",\"test:3 toy.add\",\"test:4 effect.succeeded\",\"peer:1 toy.add\",\"test:5 toy.alarm\"]"
+    },
+    {
+      "bucket": "receipt",
+      "key": "one",
+      "value": "{\"command\":{\"key\":\"one\",\"stream\":\"counter\",\"actor\":{\"kind\":\"user\",\"id\":\"test-user\"},\"correlationId\":\"test-trigger\",\"body\":1},\"ids\":[\"test:1\"]}"
+    },
+    {
+      "bucket": "receipt",
+      "key": "three",
+      "value": "{\"command\":{\"key\":\"three\",\"stream\":\"counter\",\"actor\":{\"kind\":\"user\",\"id\":\"test-user\"},\"correlationId\":\"test-trigger\",\"body\":3},\"ids\":[\"test:3\"]}"
+    },
+    {
+      "bucket": "receipt",
+      "key": "two",
+      "value": "{\"command\":{\"key\":\"two\",\"stream\":\"counter\",\"actor\":{\"kind\":\"user\",\"id\":\"test-user\"},\"correlationId\":\"test-trigger\",\"body\":2},\"ids\":[\"test:2\"]}"
+    },
+    {
+      "bucket": "receipt",
+      "key": "zero",
+      "value": "{\"command\":{\"key\":\"zero\",\"stream\":\"counter\",\"actor\":{\"kind\":\"user\",\"id\":\"test-user\"},\"correlationId\":\"test-trigger\",\"body\":0},\"ids\":[]}"
+    }
+  ]
+}
