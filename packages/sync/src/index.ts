@@ -87,10 +87,13 @@ export {
   workerClient,
 } from "./worker-client.ts";
 export {
+  callOf,
   grantOf,
+  type PeerCall,
   REFUSAL_STATUS,
   type Reauthenticate,
   reauthenticateWith,
+  type WorkerProof,
   type WorkerRoutesOptions,
   type WorkerRoutesService,
   workerRoutes,
