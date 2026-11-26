@@ -60,6 +60,7 @@
       "dependencies": {
         "@agentrail/cel": "workspace:*",
         "@agentrail/contracts": "workspace:*",
+        "@agentrail/directory": "workspace:*",
         "@agentrail/workflow": "workspace:*",
       },
       "devDependencies": {
@@ -149,6 +150,18 @@
         "@types/pg": "^8.15.5",
         "fast-check": "^4.3.0",
         "pg": "^8.16.3",
+      },
+    },
+    "packages/directory": {
+      "name": "@agentrail/directory",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/core": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+      "devDependencies": {
+        "fast-check": "4.11.0",
       },
     },
     "packages/effectors": {
@@ -420,6 +433,8 @@
     "@agentrail/contracts": ["@agentrail/contracts@workspace:packages/contracts"],
 
     "@agentrail/core": ["@agentrail/core@workspace:packages/core"],
+
+    "@agentrail/directory": ["@agentrail/directory@workspace:packages/directory"],
 
     "@agentrail/effectors": ["@agentrail/effectors@workspace:packages/effectors"],
 

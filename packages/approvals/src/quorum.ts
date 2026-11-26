@@ -1,5 +1,5 @@
 import type { Principal } from "@agentrail/contracts";
-import type { ApprovalOpened } from "@agentrail/workflow";
+import type { ApprovalOpened, DirectoryView } from "@agentrail/workflow";
 import { includesPrincipal } from "./principal.ts";
 
 export type QuorumGroupState = ApprovalOpened["quorum"][number];
@@ -23,6 +23,39 @@ export type Assignment = {
 export function assignSeats(
   groups: readonly QuorumGroupState[],
   actors: readonly Principal[],
+  directory?: DirectoryView,
+): Assignment {
+  // Historical alias overlap is symmetric but not transitive. If a maximum matching
+  // contains a conflict, every valid assignment must omit at least one endpoint.
+  function search(skip: ReadonlySet<number>): Assignment {
+    const best = maximumMatching(groups, actors, skip);
+    if (directory?.mode !== "team") return best;
+    const matched = actors.map((_, i) => i).filter((i) => best.groupOf[i] !== undefined);
+    for (const [index, a] of matched.entries()) {
+      const b = matched
+        .slice(index + 1)
+        .find((b) => directory.samePerson(actors[a] as Principal, actors[b] as Principal));
+      if (b === undefined) continue;
+      const withoutA = search(new Set([...skip, a]));
+      if (withoutA.filled === best.filled) return withoutA;
+      // The other branch keeps a, so drop all actors conflicting with a.
+      const conflicts = actors
+        .map((_, i) => i)
+        .filter(
+          (i) => i !== a && directory.samePerson(actors[a] as Principal, actors[i] as Principal),
+        );
+      const withA = search(new Set([...skip, ...conflicts]));
+      return withoutA.filled >= withA.filled ? withoutA : withA;
+    }
+    return best;
+  }
+  return search(new Set());
+}
+
+function maximumMatching(
+  groups: readonly QuorumGroupState[],
+  actors: readonly Principal[],
+  skip: ReadonlySet<number>,
 ): Assignment {
   const seats: QuorumGroupState[] = [];
   for (const g of groups) for (let i = 0; i < g.required; i++) seats.push(g);
@@ -43,7 +76,7 @@ export function assignSeats(
     return false;
   }
 
-  for (let a = 0; a < actors.length; a++) place(a, new Set());
+  for (const index of actors.keys()) if (!skip.has(index)) place(index, new Set());
   const groupOf: (string | undefined)[] = actors.map(() => undefined);
   const perGroup = new Map<string, number>(groups.map((g) => [g.group, 0]));
   let filled = 0;
@@ -61,11 +94,12 @@ export function assignSeats(
 export function currentSequentialGroup(
   groups: readonly QuorumGroupState[],
   actors: readonly Principal[],
+  directory?: DirectoryView,
 ): QuorumGroupState | undefined {
   // Sequential approvals fill groups in order, so assigning prefix by prefix is exact.
   for (let i = 0; i < groups.length; i++) {
     const prefix = groups.slice(0, i + 1);
-    const assignment = assignSeats(prefix, actors);
+    const assignment = assignSeats(prefix, actors, directory);
     if (assignment.filled < assignment.total) return groups[i];
   }
   return undefined;
