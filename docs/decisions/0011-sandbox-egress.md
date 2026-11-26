@@ -51,3 +51,18 @@ On Docker Desktop for macOS, Node 24 and Bun each passed all 19 applicable confo
 A standalone Linux installation, rootless Docker, remote Docker engines, Podman and Colima were outside the local verification environment. Tests used fake model and git services. Live provider and forge integration requires the lead's run-token and agent-stage wiring.
 
 **GO** for the local Docker agent stage with the two trusted HTTP proxy authorities and a run-scoped model binding.
+
+## P2-F18 follow-up · CONNECT policy
+
+A hostname rule with no port, including a wildcard rule, defaults to port 443.
+CIDR rules also match only port 443. For a permitted DNS name, the gateway
+checks the full DNS answer and tries the vetted numeric addresses in order.
+
+CONNECT passes the tunnel bytes through without checking TLS SNI. The
+allowlist controls the requested CONNECT authority and the destination IP.
+A permitted destination on shared infrastructure such as a CDN can also
+serve another TLS name and may permit domain fronting. Use this policy where
+that destination-level boundary is acceptable.
+
+**GO** for destination-level allowlists under that boundary. Verification
+used synthetic DNS and local sockets. Live CDN behavior remains unverified.

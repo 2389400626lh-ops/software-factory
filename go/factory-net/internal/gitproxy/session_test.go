@@ -3,6 +3,7 @@ package gitproxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -177,13 +178,42 @@ func TestFreezeDrainsForwardedPush(t *testing.T) {
 		go p.serve(httptest.NewRecorder(), req, false)
 		synctest.Wait()
 
+		freezeCtx, cancelFreeze := context.WithCancel(context.Background())
 		frozen := make(chan error, 1)
-		go func() { frozen <- p.Freeze(remote.ID) }()
+		go func() { frozen <- p.Freeze(freezeCtx, remote.ID) }()
 		synctest.Wait()
 		select {
 		case <-frozen:
 			close(release)
 			t.Fatal("freeze acknowledged a push still upstream")
+		default:
+		}
+		cancelFreeze()
+		synctest.Wait()
+		select {
+		case err := <-frozen:
+			if !errors.Is(err, context.Canceled) {
+				close(release)
+				t.Fatalf("canceled freeze: %v", err)
+			}
+		default:
+			close(release)
+			t.Fatal("freeze ignored request cancellation")
+		}
+		p.mu.Lock()
+		stillFrozen := p.sessions[remote.ID].frozen
+		p.mu.Unlock()
+		if !stillFrozen {
+			close(release)
+			t.Fatal("canceling the wait reopened the write path")
+		}
+
+		go func() { frozen <- p.Freeze(t.Context(), remote.ID) }()
+		synctest.Wait()
+		select {
+		case <-frozen:
+			close(release)
+			t.Fatal("freeze retry skipped the in-flight push")
 		default:
 		}
 		close(release)

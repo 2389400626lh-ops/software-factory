@@ -31,6 +31,9 @@ type Node struct {
 func Detect(ctx context.Context, socket string) (*Node, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	if !interfaceBindingSupported {
+		return nil, errors.New("system Tailscale interface binding is unsupported on this platform; use the embedded backend")
+	}
 	n := &Node{lc: &local.Client{Socket: socket, UseSocketOnly: socket != "", OmitAuth: socket != ""}}
 	if _, err := n.Up(ctx); err != nil {
 		return nil, err
@@ -130,7 +133,7 @@ func (n *Node) Listen(addr string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	return n.listen(st, addr)
+	return n.listen(ctx, st, addr)
 }
 
 func (n *Node) ListenTLS(addr string) (net.Listener, error) {
@@ -143,17 +146,20 @@ func (n *Node) ListenTLS(addr string) (net.Listener, error) {
 	if len(st.CertDomains) == 0 {
 		return nil, errors.New("system Tailscale has no certificate domains")
 	}
-	ln, err := n.listen(st, addr)
+	ln, err := n.listen(ctx, st, addr)
 	if err != nil {
 		return nil, err
 	}
 	return tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: n.lc.GetCertificate}), nil
 }
 
-func (n *Node) listen(st *ipnstate.Status, addr string) (net.Listener, error) {
+func (n *Node) listen(ctx context.Context, st *ipnstate.Status, addr string) (net.Listener, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || host != "" {
 		return nil, errors.New("system listener requires :port")
+	}
+	if !st.TUN {
+		return nil, errors.New("system Tailscale is running without a kernel tunnel")
 	}
 	// Prefer IPv4, falling back to IPv6 for IPv6-only nodes. Never fall
 	// back to wildcard or loopback if the address is not locally bound.
@@ -169,15 +175,19 @@ func (n *Node) listen(st *ipnstate.Status, addr string) (net.Listener, error) {
 	if !bind.IsValid() {
 		return nil, errors.New("system Tailscale has no tailnet address")
 	}
-	ln, err := net.Listen("tcp", net.JoinHostPort(bind.String(), port))
+	iface, err := tunnelInterface(bind)
+	if err != nil {
+		return nil, err
+	}
+	ln, err := listenOnInterface(ctx, iface, bind, port)
 	if err != nil {
 		return nil, fmt.Errorf("bind system tailnet address: %w", err)
 	}
 	return &peerListener{Listener: ln, self: st.TailscaleIPs}, nil
 }
 
-// A host TCP listener can also receive packets from local interfaces. Only
-// remote tailnet addresses may supply the exposed server's caller address.
+// After the kernel checks the inbound interface, exclude the local node
+// and non-tailnet addresses from caller identification.
 type peerListener struct {
 	net.Listener
 	self []netip.Addr

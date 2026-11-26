@@ -133,6 +133,18 @@ if (!hasGo)
         await client.close(id);
         expect((await fetch(url)).status).toBe(404);
         expect(await client.pushes(id)).toEqual(pushes);
+        const unfrozen = await client.open({
+          ...req,
+          stage: { ...req.stage, attempt: 2 },
+          expiresAt: renewedExpiry,
+        });
+        if (!unfrozen.ok) throw new Error(unfrozen.error.message);
+        await client.close(unfrozen.value.id);
+        expect(await client.freeze(unfrozen.value.id)).toEqual({
+          ok: true,
+          value: { frozen: true },
+        });
+        expect(await client.pushes(unfrozen.value.id)).toEqual({ ok: true, value: [] });
         expect(
           logs.includes("test-token") || logs.includes(remoteUrl.split("/").at(-1) ?? remoteUrl),
         ).toBe(false);
