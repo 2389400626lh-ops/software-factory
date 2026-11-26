@@ -381,5 +381,7 @@ export function manualTimers() {
       pending.clear();
       for (const fn of fns) fn();
     },
+    /** How many are set and not yet fired or cleared. */
+    pending: () => pending.size,
   };
 }

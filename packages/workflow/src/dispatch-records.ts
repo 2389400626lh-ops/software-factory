@@ -8,7 +8,8 @@
  * - an index by fence, by the worker's claim id, and by attempt (every lease granted for it);
  * - the open leases, whose access the sweep revokes once they are no longer live, and the closed
  *   ones with a grant whose revocation isn't confirmed (it failed, or this process has no adapter
- *   for it yet), which the sweep retries until each is revoked or has lapsed;
+ *   for it yet), which the sweep retries until each is revoked or has lapsed, or with tokens no
+ *   upstream can revoke, kept until they lapse;
  * - an upload receipt per blob a lease uploaded (`UploadReceipt` in `@agentrail/sync`);
  * - the run's accepted head per push ref, with its provenance; a live lease's close writes it in
  *   the transaction that checks the lease is still live (R1a-H7).
@@ -70,7 +71,17 @@ export type AccessRecord = {
    * only so: without a `pendingUntil` it is owed until the broker confirms it (R1a-H7, R1c-H3).
    */
   lapses?: Partial<Record<GrantKind, number>>;
+  /**
+   * Grants revoked as far as they can be, whose remaining tokens no upstream can revoke and lapse
+   * on their own at the time given (the broker's `failed: 0, pending: n` with a future
+   * `pendingUntil`), in ms: kept, and never asked again, until then (R1e).
+   */
+  lapsing?: Partial<Record<GrantKind, number>>;
 };
+
+/** Whether a record still owes something: a revocation to retry, or tokens yet to lapse. */
+export const owes = (r: AccessRecord) =>
+  (r.unrevoked?.length ?? 0) > 0 || Object.keys(r.lapsing ?? {}).length > 0;
 
 /** Whether two fences name the same lease, holder included. */
 export const sameFence = (a: Fence, b: Fence) =>
@@ -176,15 +187,17 @@ export function leaseRecords(store: EventStore) {
         if (!r) return undefined;
         const next = change(structuredClone(r));
         await write(t, accessKey(leaseId), next);
-        // A closed lease stays in the open index while a revocation is still to retry.
-        if (next.closed && !next.unrevoked?.length) {
+        // A closed lease stays in the open index while it owes something (a revocation to retry,
+        // tokens yet to lapse), and is back in it when a grant that arrived late is owed (R1e).
+        if (next.closed) {
           const open = (await read<string[]>(t, OPEN)) ?? [];
-          if (open.includes(leaseId))
+          if (!owes(next) && open.includes(leaseId))
             await write(
               t,
               OPEN,
               open.filter((id) => id !== leaseId),
             );
+          else if (owes(next) && !open.includes(leaseId)) await write(t, OPEN, [...open, leaseId]);
         }
         return next;
       });
@@ -200,14 +213,14 @@ export function leaseRecords(store: EventStore) {
         }
         return out;
       }),
-    /** Closed leases with a grant whose revocation failed, to retry. */
+    /** Closed leases that still owe something: a revocation to retry, or tokens yet to lapse. */
     unrevoked: () =>
       tx(async (t) => {
         const ids = (await read<string[]>(t, OPEN)) ?? [];
         const out: AccessRecord[] = [];
         for (const id of ids) {
           const r = await read<AccessRecord>(t, accessKey(id));
-          if (r?.closed && r.unrevoked?.length) out.push(r);
+          if (r?.closed && owes(r)) out.push(r);
         }
         return out;
       }),
