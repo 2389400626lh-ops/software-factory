@@ -1,7 +1,9 @@
-// Package gateway serves one run's host HTTP endpoints on private Unix sockets.
+// Package gateway serves one run's HTTP routes and CONNECT policy on private Unix sockets.
 package gateway
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +14,6 @@ import (
 	"net/http/httputil"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -24,25 +25,39 @@ const placeholder = "factory-proxy-placeholder"
 // whole seconds for Docker, with five seconds of provisioning grace.
 const maxTTLSeconds = (1<<31-1)/1000 + 6
 
+type gatewayTLS struct {
+	ServerName string `json:"serverName"`
+	CAPEM      string `json:"caPem"`
+}
+
 type route struct {
-	Host  string `json:"host"`
-	Token string `json:"token,omitempty"`
+	TLS   *gatewayTLS `json:"tls,omitempty"`
+	Host  string      `json:"host"`
+	Token string      `json:"token,omitempty"`
+}
+
+type connectRoute struct {
+	Port  string   `json:"port"`
+	Allow []string `json:"allow"`
 }
 
 type config struct {
-	UpstreamHost string  `json:"upstreamHost"`
-	TTLSeconds   int     `json:"ttlSeconds"`
-	Routes       []route `json:"routes"`
+	Connect      *connectRoute `json:"connect,omitempty"`
+	UpstreamHost string        `json:"upstreamHost"`
+	TTLSeconds   int           `json:"ttlSeconds"`
+	Routes       []route       `json:"routes"`
 }
 
 func (r route) port() (string, error) {
 	host, port, err := net.SplitHostPort(r.Host)
-	n, parseErr := strconv.Atoi(port)
-	if err != nil || parseErr != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port ||
-		(host != "host.docker.internal" && host != "127.0.0.1") {
+	if err != nil || !validPort(port) ||
+		(host != "host.docker.internal" && host != "127.0.0.1" && host != "gateway.factory.internal") {
 		return "", errors.New("invalid gateway authority")
 	}
-	if r.Token == placeholder {
+	if (host == "gateway.factory.internal") != (r.TLS != nil) {
+		return "", errors.New("MCP gateway requires TLS")
+	}
+	if r.Token == placeholder || (host == "gateway.factory.internal" && r.Token == "") {
 		return "", errors.New("unresolved binding")
 	}
 	for _, c := range r.Token {
@@ -72,6 +87,7 @@ func validAuth(h http.Header, bound bool) bool {
 }
 
 func handler(r route, target string, transport http.RoundTripper) http.Handler {
+	mcp := r.TLS != nil
 	proxy := &httputil.ReverseProxy{
 		Transport: transport,
 		ErrorLog:  log.New(io.Discard, "", 0),
@@ -86,7 +102,11 @@ func handler(r route, target string, transport http.RoundTripper) http.Handler {
 			if p.In.Header.Get("X-Api-Key") != "" {
 				out.Header.Set("X-Api-Key", r.Token)
 			}
-			if p.In.Header.Get("Authorization") != "" {
+			if mcp {
+				out.URL.Scheme = "https"
+				out.Host = r.Host
+			}
+			if mcp || p.In.Header.Get("Authorization") != "" {
 				out.Header.Set("Authorization", "Bearer "+r.Token)
 			}
 		},
@@ -95,12 +115,12 @@ func handler(r route, target string, transport http.RoundTripper) http.Handler {
 		authorityMatches := req.Host == r.Host || (strings.HasSuffix(r.Host, ":80") && req.Host+":80" == r.Host)
 		if !authorityMatches || req.URL.IsAbs() || req.URL.Host != "" ||
 			!strings.HasPrefix(req.RequestURI, "/") || strings.HasPrefix(req.RequestURI, "//") ||
-			(req.Method != "GET" && req.Method != "POST") || req.Header.Get("Upgrade") != "" ||
+			(req.Method != "GET" && req.Method != "POST" && !(mcp && req.Method == "DELETE")) || req.Header.Get("Upgrade") != "" ||
 			len(req.Trailer) != 0 || req.Header.Get("Proxy-Authorization") != "" {
 			http.Error(w, "factory: egress denied", http.StatusForbidden)
 			return
 		}
-		if !validAuth(req.Header, r.Token != "") {
+		if !validAuth(req.Header, r.Token != "" && !mcp) {
 			http.Error(w, "factory: invalid gateway credentials", http.StatusForbidden)
 			return
 		}
@@ -118,21 +138,40 @@ func Run(args []string, input io.Reader, ready io.Writer) error {
 	dec := json.NewDecoder(io.LimitReader(input, 1<<20))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&cfg) != nil || dec.Decode(&struct{}{}) != io.EOF || cfg.TTLSeconds <= 0 ||
-		cfg.TTLSeconds > maxTTLSeconds || len(cfg.Routes) == 0 ||
+		cfg.TTLSeconds > maxTTLSeconds || (len(cfg.Routes) == 0 && cfg.Connect == nil) ||
 		(cfg.UpstreamHost != "127.0.0.1" && cfg.UpstreamHost != "host.docker.internal") {
 		return errors.New("invalid gateway configuration")
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	defer transport.CloseIdleConnections()
-	failed := make(chan error, len(cfg.Routes))
-	ports := make(map[string]bool)
+	listeners := make(map[string]http.Handler)
+	if c := cfg.Connect; c != nil {
+		p, err := parsePolicy(c.Allow)
+		if err != nil || !validPort(c.Port) || len(c.Allow) == 0 {
+			return errors.New("invalid CONNECT configuration")
+		}
+		listeners[c.Port] = p.handler(net.DefaultResolver.LookupNetIP, (&net.Dialer{}).DialContext)
+	}
 	for _, r := range cfg.Routes {
 		port, err := r.port()
-		if err != nil || ports[port] {
+		if err != nil || listeners[port] != nil {
 			return errors.New("invalid or duplicate gateway port")
 		}
-		ports[port] = true
+		upstream := transport
+		if r.TLS != nil {
+			roots := x509.NewCertPool()
+			if r.TLS.ServerName == "" || !roots.AppendCertsFromPEM([]byte(r.TLS.CAPEM)) {
+				return errors.New("invalid MCP gateway TLS configuration")
+			}
+			upstream = transport.Clone()
+			upstream.TLSClientConfig = &tls.Config{ServerName: r.TLS.ServerName, RootCAs: roots, MinVersion: tls.VersionTLS12}
+			defer upstream.CloseIdleConnections()
+		}
+		listeners[port] = handler(r, net.JoinHostPort(cfg.UpstreamHost, port), upstream)
+	}
+	failed := make(chan error, len(listeners))
+	for port, h := range listeners {
 		path := filepath.Join("/run/factory-egress", port+".sock")
 		listener, err := net.Listen("unix", path)
 		if err != nil {
@@ -146,7 +185,7 @@ func Run(args []string, input io.Reader, ready io.Writer) error {
 		}
 		server := &http.Server{
 			DisableGeneralOptionsHandler: true,
-			Handler:                      handler(r, net.JoinHostPort(cfg.UpstreamHost, port), transport),
+			Handler:                      h,
 			ErrorLog:                     log.New(io.Discard, "", 0),
 			ReadHeaderTimeout:            10 * time.Second,
 			IdleTimeout:                  time.Minute,
