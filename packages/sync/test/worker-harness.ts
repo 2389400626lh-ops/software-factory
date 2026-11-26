@@ -73,6 +73,11 @@ export async function coordinatorFor(options: { factory?: CompiledFactory; ttlMs
   const git = fakeGitProxy(clock);
   const plane = fakeDataPlane(clock);
   const models = fakeModelTokens(clock);
+  /** The broker's lease deadlines, in epoch seconds (P2-07). */
+  const broker: { renewed: [string, string, number][]; revoked: [string, string][] } = {
+    renewed: [],
+    revoked: [],
+  };
   const errors: unknown[] = [];
   const factory = options.factory ?? (await factoryWith());
   const access: LeaseAccess = {
@@ -86,6 +91,15 @@ export async function coordinatorFor(options: { factory?: CompiledFactory; ttlMs
     },
     model: models.model,
     dataPlane: plane.plane,
+    broker: {
+      renewLease: (runId, leaseId, expiresAt) => {
+        broker.renewed.push([runId, leaseId, expiresAt]);
+        return true;
+      },
+      revokeLease: async (runId, leaseId) => {
+        broker.revoked.push([runId, leaseId]);
+      },
+    },
   };
   const start = (from?: { store: EventStore; blobs: ReturnType<typeof memoryBlobStore> }) =>
     setup({
@@ -103,6 +117,7 @@ export async function coordinatorFor(options: { factory?: CompiledFactory; ttlMs
     git,
     plane,
     models,
+    broker,
     errors,
     get t() {
       return t;
@@ -258,6 +273,8 @@ export function workerFor(
     tags?: string[];
     script?: Step[];
     hello?: Partial<WorkerHello>;
+    /** A person's own machine: the directory user its owner resolved to. */
+    owner?: string;
   } = {},
 ) {
   const identity: PeerIdentity = {
@@ -267,6 +284,7 @@ export function workerFor(
     roles: ["worker"],
     pools: options.pools ?? ["local"],
     tags: options.tags ?? [],
+    ...(options.owner ? { owner: { kind: "user" as const, id: options.owner } } : {}),
   };
   const link = loopback(c.routes, identity);
   const coordinator = { transport: "tailnet" as const, host: "mini" };

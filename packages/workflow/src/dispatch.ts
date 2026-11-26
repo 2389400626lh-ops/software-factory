@@ -89,7 +89,15 @@ export type WorkerGrant = {
   relay: boolean;
   /** It writes the coordinator's own blob store (the one-process path): no upload receipts. */
   trusted: boolean;
+  /**
+   * A person's own machine (its identity has an owner), not a tagged node. It may offer only
+   * sandbox providers that enforce default-deny egress (ADR-0014 "Joining", rule 5).
+   */
+  person?: boolean;
 };
+
+/** The providers whose sandboxes can reach only the relay (Docker's egress gateway; SSH, ADR-0012). */
+const DEFAULT_DENY = new Set(["docker", "ssh"]);
 
 /** The worker of the one-process path: every pool, every tag, the coordinator's own store. */
 export const LOCAL_GRANT: WorkerGrant = {
@@ -722,9 +730,18 @@ export function createDispatcher(options: DispatcherOptions) {
   ): Promise<Result<AttemptAssignment | null, WorkerRefusal>> {
     const waitMs = Math.max(0, Math.min(Number(claim.waitMs) || 0, MAX_WAIT_MS));
     const until = Date.now() + waitMs;
+    // A claim may ask for fewer pools than the welcome's, never more.
+    const asked = Array.isArray(claim.pools)
+      ? {
+          ...said,
+          pools: said.pools.includes("*")
+            ? claim.pools
+            : said.pools.filter((p) => claim.pools?.includes(p)),
+        }
+      : said;
     for (;;) {
       if (!(claim.free >= 1)) return ok(null);
-      const granted = await grantOne(worker, grant, said, claim.claimId);
+      const granted = await grantOne(worker, grant, asked, claim.claimId);
       if (granted) return granted;
       const left = until - Date.now();
       if (signal.aborted || left <= 0) return ok(null);
@@ -960,6 +977,14 @@ export function createDispatcher(options: DispatcherOptions) {
         return refuse("not_coordinator", "This node is a replica.", {
           ...(authority.following ? { coordinator: authority.following.coordinator } : {}),
         });
+      // A person's machine runs nothing whose sandbox could reach the browser API as its owner.
+      const providers = Array.isArray(hello.providers) ? hello.providers : [];
+      const open = providers.filter((p) => !DEFAULT_DENY.has(p));
+      if (grant.person && open.length > 0)
+        return refuse(
+          "not_allowed",
+          `A person's own machine may offer only default-deny sandbox providers (docker, ssh), not ${open.join(", ")}; use a tagged node.`,
+        );
       // Pools and tags come from the grant, never from hello (H8).
       const offered = Array.isArray(hello.pools) ? hello.pools : [];
       const pools = grant.pools === "*" ? offered : offered.filter((p) => grant.pools.includes(p));

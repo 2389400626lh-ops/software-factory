@@ -125,8 +125,22 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
     for (const wake of [...slotWaiters]) wake();
   };
 
+  /** The coordinator this worker follows: bound from its first welcome (ADR-0014 "Joining"). */
+  let coordinator: string | undefined;
+
   async function hello(): Promise<Result<WorkerWelcome, WorkerRefusal>> {
     const r = await service.hello(worker, options.hello);
+    if (r.ok && coordinator !== undefined && r.value.coordinator !== coordinator) {
+      welcome = undefined;
+      return {
+        ok: false,
+        error: {
+          code: "not_allowed",
+          message: `This worker follows ${coordinator}; ${r.value.coordinator} answered at its address.`,
+        },
+      };
+    }
+    if (r.ok) coordinator = r.value.coordinator;
     welcome = r.ok ? r.value : undefined;
     return r;
   }
@@ -416,7 +430,9 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
       if (!welcome) {
         const r = await hello();
         if (!r.ok) {
-          onError(new Error(`${worker}: hello refused: ${r.error.code}: ${r.error.message}`));
+          // Not the coordinator (a replica, a copied store), or not yet: nothing to do here.
+          if (r.error.code !== "not_coordinator" && r.error.code !== "unavailable")
+            onError(new Error(`${worker}: hello refused: ${r.error.code}: ${r.error.message}`));
           return false;
         }
       }

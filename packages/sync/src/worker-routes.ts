@@ -72,6 +72,7 @@ export function grantOf(peer: PeerIdentity): WorkerGrant {
     tags: peer.tags ?? [],
     relay: peer.transport !== "unix",
     trusted: false,
+    person: peer.owner !== undefined,
   };
 }
 

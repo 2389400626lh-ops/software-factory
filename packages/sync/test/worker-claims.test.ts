@@ -128,6 +128,23 @@ describe("hello", () => {
     expect(await gpu.claim("c-1")).toMatchObject({ ok: false, error: { code: "not_allowed" } });
   });
 
+  it("lets a person's own machine offer only default-deny sandbox providers", async () => {
+    const c = await coordinatorFor();
+    const laptop = workerFor(c, "alice-laptop", {
+      owner: "alice",
+      hello: { providers: ["docker", "local"] },
+    });
+    expect(await laptop.hello()).toMatchObject({ ok: false, error: { code: "not_allowed" } });
+    const careful = workerFor(c, "alice-laptop", {
+      owner: "alice",
+      hello: { providers: ["docker"] },
+    });
+    expect((await careful.hello()).ok).toBe(true);
+    // A tagged node may offer any provider.
+    const tagged = workerFor(c, "build-box", { hello: { providers: ["docker", "local"] } });
+    expect((await tagged.hello()).ok).toBe(true);
+  });
+
   it("matches a pool's worker tags against the grant's tags, never the worker's own", async () => {
     const factory = await factoryWith({
       local: {

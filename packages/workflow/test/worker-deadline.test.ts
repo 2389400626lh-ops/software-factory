@@ -344,6 +344,21 @@ describe("the worker runner's deadline", () => {
   });
 });
 
+describe("the coordinator a worker follows", () => {
+  it("is the one its first welcome named; another answering at its address is refused", async () => {
+    const clocks = { wall: 0, mono: 0 };
+    const w = runnerWith(clocks);
+    expect((await w.runner.hello()).ok).toBe(true);
+    const hello = w.service.hello.bind(w.service);
+    w.service.hello = async (worker, h) => {
+      const r = await hello(worker, h);
+      return r.ok ? { ok: true, value: { ...r.value, coordinator: "imposter" } } : r;
+    };
+    expect(await w.runner.hello()).toMatchObject({ ok: false, error: { code: "not_allowed" } });
+    expect(w.runner.welcome()).toBeUndefined();
+  });
+});
+
 describe("the local outbox", () => {
   it("keeps a report while the coordinator is unreachable and sends the same bytes on reconnect", async () => {
     const clocks = { wall: 0, mono: 0 };

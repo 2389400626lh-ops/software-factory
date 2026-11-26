@@ -355,6 +355,44 @@ describe("an outcome a lookup can't settle goes to a person (ADR-0018)", () => {
   });
 });
 
+describe("a store this coordinator may not write", () => {
+  it("dispatches nothing, fires nothing and settles, rather than spinning", async () => {
+    const clock = { now: Date.parse("2026-11-25T10:00:00.000Z") };
+    const forge = fakeForge(clock);
+    forge.failLookups("github.open_pull_request", 1);
+    const first = await setup({
+      clock,
+      effectors: forge.effectors,
+      core: { identity: { coordinator: "mini", key: "test-key-mini" } },
+    });
+    const runId = await first.submit();
+    await first.drain();
+    // A retry of the pull request is due in 30 s.
+    const calls = forge.calls.length;
+    const events = (await first.events()).length;
+    // The same store under another coordinator's identity: a copied store is not a second
+    // coordinator. Core refuses its dispatch, timers and lease grants.
+    const other = await setup({
+      store: first.store,
+      blobs: first.blobs,
+      clock,
+      effectors: forge.effectors,
+      core: { identity: { coordinator: "laptop", key: "test-key-laptop" } },
+    });
+    expect((await other.engine.core.authority()).state).toBe("replica");
+    clock.now += 31_000;
+    expect(await other.engine.core.dispatch(async () => null)).toEqual({
+      status: "idle",
+      refused: "not-authority",
+    });
+    expect(await other.scheduler.tick()).toBe(false);
+    await other.drain();
+    expect(forge.calls.length).toBe(calls);
+    expect((await other.events()).length).toBe(events);
+    expect((await other.view(runId)).current.kind).toBe("effect");
+  });
+});
+
 describe("startup", () => {
   it("refuses an effector declared lookup that requires approval", async () => {
     const t = await setup();

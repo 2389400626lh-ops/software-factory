@@ -329,6 +329,12 @@ describe("renewals", () => {
     expect(c.git.session(session)?.expiresAt).toBe(renewed.value.expiresAt + renewed.value.ttlMs);
     expect(c.git.session(session)?.expiresAt).toBeGreaterThan(before);
     expect(c.plane.grant(`dp:${a.lease.leaseId}`)?.expiresAt).toBe(renewed.value.expiresAt);
+    // The broker's lease deadline moves too, in its own unit (epoch seconds).
+    expect(c.broker.renewed.at(-1)).toEqual([
+      a.request.runId,
+      a.lease.leaseId,
+      Math.floor(renewed.value.expiresAt / 1000),
+    ]);
     expect(c.git.session(session)?.cap).toBeLessThanOrEqual(
       c.clock.now - 30_000 + (a.request.limits.maxMinutes ?? 360) * 60_000 + 600_000,
     );
