@@ -16,6 +16,11 @@
  * may start at the limit. (`status` counts a run's own limit as reached at `>=`; admission refuses
  * only a start that would go over.)
  *
+ * The check adds and compares whole micro-dollars (millionths of a US dollar), not floating-point
+ * dollars, so a run that fills a window exactly fits: $0.10 spent plus $0.20 expected is not over
+ * a $0.30 limit. Each amount (a delta, a reservation's estimate and spend, the expected cost, the
+ * limit) is rounded to the nearest micro-dollar once, before any sum (`toMicros`).
+ *
  * Pure. The engine makes it atomic (P2-40): it runs inside the transaction that starts the run,
  * and records what `admit` returns with `openReservation`.
  */
@@ -56,6 +61,19 @@ function limitValue(value: number | undefined): number | undefined {
   if (value === undefined) return undefined;
   return Number.isNaN(value) || value < 0 ? Number.NaN : value;
 }
+
+/** One millionth of a US dollar: the unit admission adds and compares in. */
+const MICROS_PER_USD = 1_000_000;
+
+/**
+ * Dollars as whole micro-dollars, rounded to the nearest (half away from zero for the amounts
+ * here, which are at least 0). Infinity stays Infinity and NaN stays NaN.
+ */
+function toMicros(usd: number): number {
+  return Math.round(usd * MICROS_PER_USD);
+}
+
+const fromMicros = (micros: number): number => micros / MICROS_PER_USD;
 
 function hasOwnKey<T extends object>(record: T | undefined, key: string): boolean {
   return record !== undefined && Object.hasOwn(record, key);
@@ -98,18 +116,27 @@ function scopeChecks(input: BudgetAdmissionInput): ScopeCheck[] {
   return checks;
 }
 
-/** What a reservation holds against a window: its estimate less what the run has spent since. */
-function heldUsd(reservation: BudgetReservation): number {
-  return atLeastZero(reservation.usd - reservation.spentUsd);
+/**
+ * What a reservation holds against a window, in micro-dollars: its estimate less what the run has
+ * spent since.
+ */
+function heldMicros(reservation: BudgetReservation): number {
+  return atLeastZero(
+    toMicros(atLeastZero(reservation.usd)) - toMicros(atLeastZero(reservation.spentUsd)),
+  );
 }
 
-/** The deltas in `window` that `covers` admits, summed. */
-function spentIn(spend: readonly SpendDelta[], covers: ScopeCheck["covers"], window: UtcWindow) {
+/** The deltas in `window` that `covers` admits, summed, in micro-dollars. */
+function spentMicrosIn(
+  spend: readonly SpendDelta[],
+  covers: ScopeCheck["covers"],
+  window: UtcWindow,
+) {
   let total = 0;
   for (const delta of spend) {
     if (delta.at < window.start || delta.at >= window.end) continue;
     if (!covers(delta)) continue;
-    total += atLeastZero(delta.usd);
+    total += toMicros(atLeastZero(delta.usd));
   }
   return total;
 }
@@ -120,6 +147,7 @@ function spentIn(spend: readonly SpendDelta[], covers: ScopeCheck["covers"], win
  */
 export function admit(input: BudgetAdmissionInput): BudgetAdmission {
   const expectedUsd = atLeastZero(input.expectedUsd ?? 0);
+  const expectedMicros = toMicros(expectedUsd);
   const windows: Record<WindowName, UtcWindow> = {
     daily: utcDayWindow(input.now),
     monthly: utcMonthWindow(input.now),
@@ -127,17 +155,27 @@ export function admit(input: BudgetAdmissionInput): BudgetAdmission {
   const checks = scopeChecks(input);
 
   for (const check of checks) {
-    let reservedUsd = 0;
+    let reservedMicros = 0;
     for (const reservation of input.reservations) {
-      if (check.covers(reservation)) reservedUsd += heldUsd(reservation);
+      if (check.covers(reservation)) reservedMicros += heldMicros(reservation);
     }
 
     for (const name of ["daily", "monthly"] as const) {
       const limitUsd = check.limits[name];
       if (limitUsd === undefined) continue;
-      const spentUsd = spentIn(input.spend, check.covers, windows[name]);
-      if (Number.isNaN(limitUsd) || spentUsd + reservedUsd + expectedUsd > limitUsd) {
-        return { ok: false, scope: check.scope, window: name, limitUsd, spentUsd, reservedUsd };
+      const spentMicros = spentMicrosIn(input.spend, check.covers, windows[name]);
+      if (
+        Number.isNaN(limitUsd) ||
+        spentMicros + reservedMicros + expectedMicros > toMicros(limitUsd)
+      ) {
+        return {
+          ok: false,
+          scope: check.scope,
+          window: name,
+          limitUsd,
+          spentUsd: fromMicros(spentMicros),
+          reservedUsd: fromMicros(reservedMicros),
+        };
       }
     }
   }
