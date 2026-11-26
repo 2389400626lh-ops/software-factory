@@ -1,6 +1,12 @@
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { type Directory, type User, validate, validateRef } from "../src/index.ts";
+import {
+  type Directory,
+  type PublicDirectory,
+  type User,
+  validate,
+  validateRef,
+} from "../src/index.ts";
 import { examplesDir, isObject, readText } from "./support.ts";
 
 /**
@@ -12,7 +18,7 @@ const DIRECTORY = "user.schema.json#/$defs/Directory";
 const example = JSON.parse(readText(join(examplesDir, "directory/directory.json"))) as Directory;
 
 const user = (patch: Record<string, unknown>): Record<string, unknown> => ({
-  id: "alice",
+  id: "alice.chen",
   roles: ["viewer"],
   identities: [],
   status: "active",
@@ -35,9 +41,12 @@ describe("the directory example", () => {
     expect([...roles].sort()).toEqual(["admin", "approver", "maintainer", "requester", "viewer"]);
     const kinds = new Set(example.users.flatMap((u) => u.identities.map((i) => i.kind)));
     expect([...kinds].sort()).toEqual(["github", "linear", "slack", "tailnet"]);
-    // A GitHub login and a local id ('.' or '_'), which can't collide with one.
-    expect(example.users.some((u) => /[._]/.test(u.id))).toBe(true);
-    expect(example.users.some((u) => !/[._]/.test(u.id))).toBe(true);
+    // Both separators, and a GitHub identity with and without its numeric id.
+    expect(example.users.some((u) => u.id.includes("."))).toBe(true);
+    expect(example.users.some((u) => u.id.includes("_"))).toBe(true);
+    const githubs = example.users.flatMap((u) => u.identities.filter((i) => i.kind === "github"));
+    expect(githubs.some((i) => i.id !== undefined)).toBe(true);
+    expect(githubs.some((i) => i.id === undefined)).toBe(true);
   });
 
   it("follows the directory's own rules the schema can't state", () => {
@@ -46,12 +55,8 @@ describe("the directory example", () => {
     for (const group of example.groups) {
       for (const member of group.members) expect(ids.has(member), member).toBe(true);
     }
-    // A user with a GitHub identity has that login, lowercased, as their id.
-    for (const u of example.users) {
-      for (const identity of u.identities) {
-        if (identity.kind === "github") expect(identity.login.toLowerCase()).toBe(u.id);
-      }
-    }
+    // No directory id can be a GitHub login: each has a '.' or an '_' (ADR-0015).
+    for (const u of example.users) expect(u.id, u.id).toMatch(/[._]/);
     // One identity names at most one user.
     const keys = example.users.flatMap((u) =>
       u.identities.map((i) => JSON.stringify(i).toLowerCase()),
@@ -82,9 +87,10 @@ describe("the directory example", () => {
 
 describe("user records", () => {
   const rejects: [string, Record<string, unknown>][] = [
-    ["an id with capitals", user({ id: "Alice" })],
-    ["an id that starts with a hyphen", user({ id: "-alice" })],
-    ["a GitHub-style id longer than 39 characters", user({ id: "a".repeat(40) })],
+    ["an id with capitals", user({ id: "Alice.Chen" })],
+    ["an id that starts with a hyphen", user({ id: "-alice.chen" })],
+    ["an id shaped like a GitHub login", user({ id: "alice" })],
+    ["an id shaped like a hyphenated GitHub login", user({ id: "bob-dev" })],
     ["a local id with a doubled separator", user({ id: "priya..nair" })],
     ["a local id longer than 63 characters", user({ id: `p.${"a".repeat(62)}` })],
     ["no roles", user({ roles: [] })],
@@ -103,6 +109,10 @@ describe("user records", () => {
       "a GitHub login with an underscore",
       user({ identities: [{ kind: "github", login: "alice_c" }] }),
     ],
+    [
+      "a GitHub identity with a non-integer id",
+      user({ identities: [{ kind: "github", login: "alice", id: "1012345" }] }),
+    ],
     ["an unknown status", user({ status: "suspended" })],
   ];
   for (const [what, doc] of rejects) {
@@ -111,8 +121,8 @@ describe("user records", () => {
     });
   }
 
-  it("accepts both id forms", () => {
-    for (const id of ["alice", "bob-dev", "a".repeat(39), "priya.nair", "ops_bot", "j.doe-2"]) {
+  it("accepts local ids with a '.' or an '_'", () => {
+    for (const id of ["alice.chen", "bob_okafor", "priya.nair", "ops_bot", "j.doe-2", "a-b_c"]) {
       const result = validate("User", user({ id }));
       expect(result.ok ? [] : result.errors, id).toEqual([]);
     }
@@ -130,11 +140,28 @@ describe("user records", () => {
     expect(validateRef(ref, group({ id: "Platform" })).ok).toBe(false);
   });
 
-  it("rejects a directory whose default role could decide approvals", () => {
+  it("rejects a default role beyond viewer", () => {
     const users: User[] = [];
-    const base = { owner: "alice", users, groups: [] };
+    const base = { owner: "alice.chen", users, groups: [] };
     expect(validateRef(DIRECTORY, base).ok).toBe(true);
-    expect(validateRef(DIRECTORY, { ...base, defaultRole: "approver" }).ok).toBe(false);
-    expect(validateRef(DIRECTORY, { ...base, defaultRole: "admin" }).ok).toBe(false);
+    expect(validateRef(DIRECTORY, { ...base, defaultRole: "viewer" }).ok).toBe(true);
+    // An unlisted person may never start work or decide: only directory users do (ADR-0015).
+    for (const role of ["requester", "approver", "admin"])
+      expect(validateRef(DIRECTORY, { ...base, defaultRole: role }).ok, role).toBe(false);
+  });
+});
+
+describe("the public directory", () => {
+  const PUBLIC = "user.schema.json#/$defs/PublicDirectory";
+
+  it("is the directory without identities, and refuses them", () => {
+    const { users, ...rest } = example;
+    const view: PublicDirectory = {
+      ...rest,
+      users: users.map(({ identities: _identities, ...u }) => u),
+    };
+    const result = validateRef<PublicDirectory>(PUBLIC, view);
+    expect(result.ok ? [] : result.errors).toEqual([]);
+    expect(validateRef(PUBLIC, example).ok).toBe(false);
   });
 });

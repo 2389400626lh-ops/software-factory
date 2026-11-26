@@ -25,7 +25,7 @@
       "minItems": 1
     },
     "identities": {
-      "description": "Every identity bound to this user. One identity names at most one user. A user with a GitHub identity has an id equal to that login, lowercased.",
+      "description": "Every identity bound to this user now. One identity names at most one user at a time. The directory's events keep every earlier binding, and separation of duties compares against all of them (ADR-0015).",
       "type": "array",
       "items": {
         "$ref": "#/$defs/Identity"
@@ -37,20 +37,10 @@
   },
   "$defs": {
     "UserId": {
-      "description": "A directory user id, and the id of the user's 'user:<id>' principal. Either a GitHub login, lowercased (the user's own, when they have a GitHub identity), or a local id containing '.' or '_', which no GitHub login can, so the two never collide. Phase 1 events name people by GitHub login; they keep their meaning.",
+      "description": "A directory user id, and the id of the user's 'user:<id>' principal. Lowercase letters and digits joined by '.', '_' or '-', with at least one '.' or '_' ('alice.chen', 'ops_bot'). No GitHub login can contain either, so a directory id can never be mistaken for an unbound GitHub login, which stays 'user:<login>' as in Phase 1 (ADR-0015). Ids never change: a rename changes displayName.",
       "type": "string",
-      "anyOf": [
-        {
-          "description": "A GitHub login: letters and digits, single hyphens between them, at most 39 characters.",
-          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-          "maxLength": 39
-        },
-        {
-          "description": "A local id: lowercase letters and digits joined by '.', '_' or '-', with at least one '.' or '_'.",
-          "pattern": "^(?=[a-z0-9._-]*[._])[a-z0-9]+(?:[._-][a-z0-9]+)*$",
-          "maxLength": 63
-        }
-      ]
+      "pattern": "^(?=[a-z0-9._-]*[._])[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+      "maxLength": 63
     },
     "Role": {
       "description": "A factory role (ADR-0015 has the table of what each may do). viewer: read. requester: start work and act on their own runs. approver: decide approvals a policy makes them eligible for. maintainer: operate runs and gates for everyone. admin: the directory, team policy, connections, nodes and promotion.",
@@ -119,7 +109,7 @@
       ]
     },
     "GithubIdentity": {
-      "description": "A GitHub account. Logins compare case-insensitively.",
+      "description": "A GitHub account. Logins compare case-insensitively, but a login can be renamed and then taken by someone else, so a binding should carry the account's numeric id, which never changes. When both sides have an id, the id decides.",
       "type": "object",
       "additionalProperties": false,
       "required": ["kind", "login"],
@@ -131,6 +121,11 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$",
           "maxLength": 39
+        },
+        "id": {
+          "description": "GitHub's numeric user id ('id' on every user object GitHub returns).",
+          "type": "integer",
+          "minimum": 1
         }
       }
     },
@@ -254,6 +249,60 @@
         }
       }
     },
+    "PublicUser": {
+      "description": "A user as people without 'read_restricted' see them in GET users: everything but the bound identities.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "roles", "status"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/UserId"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Role"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "status": {
+          "$ref": "#/$defs/UserStatus"
+        }
+      }
+    },
+    "PublicDirectory": {
+      "description": "The directory without identities, for people without 'read_restricted' (ADR-0015).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owner", "users", "groups"],
+      "properties": {
+        "owner": {
+          "$ref": "#/$defs/UserId"
+        },
+        "defaultRole": {
+          "type": "string",
+          "enum": ["viewer"]
+        },
+        "users": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PublicUser"
+          }
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Group"
+          }
+        }
+      }
+    },
     "Directory": {
       "description": "The whole directory at one point in the log, as the API returns it and as 'factory team export' writes it. Solo mode has no directory: the owner is the only admin and roles aren't checked (ADR-0015).",
       "type": "object",
@@ -261,13 +310,13 @@
       "required": ["owner", "users", "groups"],
       "properties": {
         "owner": {
-          "description": "The user who initialized team mode. The coordinator host's loopback callers act as this user.",
+          "description": "The user who initialized team mode. Requests on the owner's 0600 socket, and browser sessions it opened ('factory login'), act as this user. Plain loopback doesn't (ADR-0015).",
           "$ref": "#/$defs/UserId"
         },
         "defaultRole": {
-          "description": "The role of a person the directory doesn't list who reaches the coordinator through the tailnet or a GitHub login. Absent: none, so they are refused.",
+          "description": "The role of a person the directory doesn't list who reaches the coordinator's API through the tailnet or a GitHub login. Only 'viewer': starting work or deciding needs a directory user, so separation of duties always compares established identities. Absent: none, so they are refused.",
           "type": "string",
-          "enum": ["viewer", "requester"]
+          "enum": ["viewer"]
         },
         "users": {
           "type": "array",

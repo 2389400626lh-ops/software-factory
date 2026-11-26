@@ -16,18 +16,20 @@ export type User = {
    */
   roles: Role[];
   /**
-   * Every identity bound to this user. One identity names at most one user. A user with a GitHub
-   * identity has an id equal to that login, lowercased.
+   * Every identity bound to this user now. One identity names at most one user at a time. The
+   * directory's events keep every earlier binding, and separation of duties compares against all
+   * of them (ADR-0015).
    */
   identities: Identity[];
   status: UserStatus;
 };
 
 /**
- * A directory user id, and the id of the user's 'user:<id>' principal. Either a GitHub login,
- * lowercased (the user's own, when they have a GitHub identity), or a local id containing '.' or
- * '_', which no GitHub login can, so the two never collide. Phase 1 events name people by GitHub
- * login; they keep their meaning.
+ * A directory user id, and the id of the user's 'user:<id>' principal. Lowercase letters and
+ * digits joined by '.', '_' or '-', with at least one '.' or '_' ('alice.chen', 'ops_bot'). No
+ * GitHub login can contain either, so a directory id can never be mistaken for an unbound GitHub
+ * login, which stays 'user:<login>' as in Phase 1 (ADR-0015). Ids never change: a rename changes
+ * displayName.
  */
 export type UserId = string;
 
@@ -53,10 +55,16 @@ export type IdentityKind = "github" | "tailnet" | "slack" | "linear";
  */
 export type Identity = GithubIdentity | TailnetIdentity | SlackIdentity | LinearIdentity;
 
-/** A GitHub account. Logins compare case-insensitively. */
+/**
+ * A GitHub account. Logins compare case-insensitively, but a login can be renamed and then taken
+ * by someone else, so a binding should carry the account's numeric id, which never changes. When
+ * both sides have an id, the id decides.
+ */
 export type GithubIdentity = {
   kind: "github";
   login: string;
+  /** GitHub's numeric user id ('id' on every user object GitHub returns). */
+  id?: number;
 };
 
 /**
@@ -117,18 +125,42 @@ export type SpendLimit = {
 };
 
 /**
+ * A user as people without 'read_restricted' see them in GET users: everything but the bound
+ * identities.
+ */
+export type PublicUser = {
+  id: UserId;
+  displayName?: string;
+  roles: Role[];
+  status: UserStatus;
+};
+
+/** The directory without identities, for people without 'read_restricted' (ADR-0015). */
+export type PublicDirectory = {
+  owner: UserId;
+  defaultRole?: "viewer";
+  users: PublicUser[];
+  groups: Group[];
+};
+
+/**
  * The whole directory at one point in the log, as the API returns it and as 'factory team export'
  * writes it. Solo mode has no directory: the owner is the only admin and roles aren't checked
  * (ADR-0015).
  */
 export type Directory = {
-  /** The user who initialized team mode. The coordinator host's loopback callers act as this user. */
+  /**
+   * The user who initialized team mode. Requests on the owner's 0600 socket, and browser sessions
+   * it opened ('factory login'), act as this user. Plain loopback doesn't (ADR-0015).
+   */
   owner: UserId;
   /**
-   * The role of a person the directory doesn't list who reaches the coordinator through the
-   * tailnet or a GitHub login. Absent: none, so they are refused.
+   * The role of a person the directory doesn't list who reaches the coordinator's API through the
+   * tailnet or a GitHub login. Only 'viewer': starting work or deciding needs a directory user, so
+   * separation of duties always compares established identities. Absent: none, so they are
+   * refused.
    */
-  defaultRole?: "viewer" | "requester";
+  defaultRole?: "viewer";
   users: User[];
   groups: Group[];
 };

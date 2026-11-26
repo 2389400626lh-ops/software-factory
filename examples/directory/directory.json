@@ -1,24 +1,24 @@
 {
-  "owner": "alice",
+  "owner": "alice.chen",
   "defaultRole": "viewer",
   "users": [
     {
-      "id": "alice",
+      "id": "alice.chen",
       "displayName": "Alice Chen",
       "roles": ["admin"],
       "identities": [
-        { "kind": "github", "login": "alice" },
+        { "kind": "github", "login": "alice", "id": 1012345 },
         { "kind": "tailnet", "login": "alice@example.com" },
         { "kind": "slack", "team": "T0ACME42", "user": "U0ALICE1" }
       ],
       "status": "active"
     },
     {
-      "id": "bob-dev",
+      "id": "bob.okafor",
       "displayName": "Bob Okafor",
       "roles": ["maintainer"],
       "identities": [
-        { "kind": "github", "login": "Bob-Dev" },
+        { "kind": "github", "login": "Bob-Dev", "id": 2023456 },
         { "kind": "tailnet", "login": "bob@example.com" }
       ],
       "status": "active"
@@ -38,7 +38,7 @@
       "status": "active"
     },
     {
-      "id": "carol",
+      "id": "carol_d",
       "roles": ["viewer"],
       "identities": [{ "kind": "github", "login": "carol" }],
       "status": "deactivated"
@@ -48,14 +48,14 @@
     {
       "id": "platform",
       "displayName": "Platform",
-      "members": ["alice", "bob-dev"],
+      "members": ["alice.chen", "bob.okafor"],
       "repos": ["acme/infra", "acme/platform-*"],
       "budgets": { "daily": { "maxCostUsd": 50 }, "monthly": { "maxCostUsd": 600 } }
     },
     {
       "id": "acme/web-team",
       "displayName": "Web (mirrors the GitHub team @acme/web-team)",
-      "members": ["bob-dev", "priya.nair"],
+      "members": ["bob.okafor", "priya.nair"],
       "repos": ["acme/web"]
     }
   ]

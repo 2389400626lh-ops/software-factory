@@ -1,55 +1,87 @@
 /**
- * Intake from push sources (ADR-0016): webhooks, Slack Socket Mode and the hosted relay. Owned by
- * the lead (docs/phase-2/plan.md, P2-00). Don't change it in a task branch; ask in your report.
+ * Intake from push sources (ADR-0016): webhooks, Slack Socket Mode and the webhook relay. Owned by
+ * the lead (docs/phase-2/plan.md, P2-00, revised in P2-00b). Don't change it in a task branch; ask
+ * in your report.
  *
  * Every push delivery takes one path, whatever carried it:
  *
- *   transport (webhook route | relay client | Socket Mode) → `InboundDelivery`
- *     → `IntakeAdapter.verify` (the provider's signature, over the raw bytes)
- *     → `IntakeAdapter.parse` → `IntakeObservation`s
- *     → the shared matcher (source `type` and `filter`, `when`, admission, dedupe key; the
- *       requester resolved through `DirectoryView`)
+ *   transport (webhook route | relay client) → `InboundDelivery`, addressed to one source
+ *     → `IntakeAdapter.verify` with that source's secrets → `VerifiedDelivery`
+ *   Socket Mode client → `VerifiedDelivery` with `auth: "connection"` (it never takes the
+ *     signature path)
+ *     → `IntakeAdapter.parse` → `IntakeObservation`s, each carrying the verified source
+ *     → the shared matcher: only the source the delivery was verified for, then its `filter`,
+ *       `when`, admission and dedupe key; the requester resolved through `DirectoryView`
  *     → `Coordinator.recordIntake` for every observation, and `Coordinator.submitWorkItem` for
- *       each one that matches.
+ *       each one that matches. Both are idempotent by key and run again on a redelivery.
+ *     → only then does the transport acknowledge (the HTTP answer, the relay ack, the Socket Mode
+ *       ack), so a crash before it is recovered by the provider's or the relay's retry.
  *
  * Adapters are pure: no I/O, no clock (the caller passes `now`), no secrets kept. Polling sources
- * (GitHub issues, cron, Linear's fallback poller) produce the same observations without the
- * delivery step.
+ * (GitHub issues, cron, Linear's poller) produce the same observations without the delivery step.
  */
 import type { Identity } from "@agentrail/contracts";
 
 /** One inbound delivery, exactly as it arrived. Signatures cover the raw bytes, so keep them. */
 export type InboundDelivery = {
-  /** How it arrived. Relay deliveries were sealed at the relay and opened by the coordinator. */
-  transport: "webhook" | "relay" | "socket_mode";
-  /** The configured source it was addressed to (the webhook route's `:source`), when known. */
-  sourceId?: string;
+  /** How it arrived. Socket Mode deliveries never take this path (`VerifiedDelivery`). */
+  transport: "webhook" | "relay";
   /**
-   * When it arrived (ms since the epoch): at the coordinator for `webhook` and `socket_mode`; at
-   * the relay, as sealed inside the ciphertext, for `relay` (ADR-0017).
+   * The configured source it was addressed to: the webhook route's `:sourceId`, or the source the
+   * relay endpoint was registered for. Verification uses only this source's secrets.
+   */
+  sourceId: string;
+  /**
+   * When it arrived (ms since the epoch): at the coordinator for `webhook`; the relay's own
+   * record for `relay`, which is informational (ADR-0017): freshness comes only from times the
+   * provider signed.
    */
   receivedAt: number;
-  /** Header names lowercased. Socket Mode deliveries carry none. */
+  /** Header names lowercased. */
   headers: Record<string, string>;
   body: Uint8Array;
 };
 
-/** What a source's signature is checked with. Kept by the coordinator, passed per call. */
-export type SourceSecret =
-  /** One or more HMAC secrets (several while a secret is rotated). */
-  | { kind: "hmac"; secrets: string[] }
-  /** Socket Mode: the authenticated WebSocket is the proof; there is no per-message signature. */
-  | { kind: "connection" };
+/** One source's HMAC secrets, kept by the coordinator and passed per call. Several while rotating. */
+export type SourceSecrets = { sourceId: string; secrets: string[] };
+
+/**
+ * A delivery whose origin is proved, bound to the source it was proved for. Built only by
+ * `IntakeAdapter.verify` (`auth: "signature"`) and by the Slack Socket Mode client
+ * (`auth: "connection"`, P2-26). The matcher refuses a `connection` delivery for a source not
+ * configured for Socket Mode, and a `signature` one for a source that is.
+ */
+export type VerifiedDelivery = {
+  sourceId: string;
+  provider: string;
+  auth: "signature" | "connection";
+  transport: "webhook" | "relay" | "socket_mode";
+  /**
+   * The authenticated material that names this event at the provider, from which the dedupe key
+   * is built: a provider event id inside the signed body (PagerDuty's `event.id`), or
+   * `sha256:<hex>` of the signed body when the provider signs no id. Never an unsigned header.
+   */
+  eventKey: string;
+  /** A time the signature covers, ms since the epoch: Slack's timestamp, Linear's body time. */
+  signedAt?: number;
+  /** When the provider says the event happened, from the signed body (PagerDuty's `occurred_at`). */
+  occurredAt?: number;
+  receivedAt: number;
+  headers: Record<string, string>;
+  body: Uint8Array;
+};
 
 export type VerifyResult =
-  | { ok: true }
+  | { ok: true; delivery: VerifiedDelivery }
   | {
       ok: false;
       code:
         | "missing_signature"
         | "bad_signature"
-        /** The signed timestamp is outside the provider's window. */
+        /** A signed time outside the provider's window, or an event older than its maximum age. */
         | "stale"
+        /** An unsigned header that contradicts the signed body (Sentry's resource header). */
+        | "inconsistent"
         /** The adapter can't verify this transport or delivery kind. */
         | "unsupported";
       message: string;
@@ -70,15 +102,18 @@ type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
 /** One thing that happened at a source, ready for matching. */
 export type IntakeObservation = {
+  /** The source the delivery was verified for, and how. The matcher considers no other source. */
+  source: { id: string; provider: string; auth: "signature" | "connection" | "poll" };
   /**
    * The source type, a dotted name the factory's intake `type` matches: for example
    * `sentry.issue_alert`, `pagerduty.incident_triggered`, `linear.issue_assigned`,
-   * `slack.command`.
+   * `slack.command`. Taken from the signed body, never from an unsigned header.
    */
   type: string;
   /**
-   * Deterministic for the same event at the source, so a redelivery (a provider retry, a relay
-   * replay) is recognised and recorded once.
+   * `<source id>:<event key>` (`VerifiedDelivery.eventKey`), plus `:<n>` when one delivery yields
+   * several observations. So a redelivery of the same event to the same source is recognised,
+   * and the same bytes addressed to another source never are.
    */
   deliveryId: string;
   /** The source's id for the subject: the Sentry issue, the PagerDuty incident, the Linear issue. */
@@ -113,18 +148,20 @@ export type ParseResult =
 
 /**
  * One provider's push intake. Verify first, then parse; never parse an unverified delivery.
- * Every verifying comparison is constant-time.
+ * Every verifying comparison is constant-time. ADR-0016 has each provider's signature, signed
+ * time, maximum age and event key.
  */
 export interface IntakeAdapter {
   /** The provider, such as `sentry`, `pagerduty`, `linear`, `slack`. */
   readonly provider: string;
   /** The source types it produces. */
   readonly types: readonly string[];
-  verify(delivery: InboundDelivery, secret: SourceSecret, now: number): VerifyResult;
+  /** Checks the signature with `secrets`, which must be for `delivery.sourceId`. */
+  verify(delivery: InboundDelivery, secrets: SourceSecrets, now: number): VerifyResult;
   /**
    * Zero or more observations. An event the factory doesn't act on (a Sentry issue resolved) is
    * `ok` with none. `reply` carries a synchronous answer: Slack's URL verification challenge, a
    * slash command's acknowledgement.
    */
-  parse(delivery: InboundDelivery): ParseResult;
+  parse(delivery: VerifiedDelivery): ParseResult;
 }

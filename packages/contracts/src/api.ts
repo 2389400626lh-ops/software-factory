@@ -43,6 +43,7 @@ import type {
   InboxItem,
   LedgerEntry,
   Principal,
+  PublicDirectory,
   Role,
   RunSummary,
   Sha256,
@@ -320,7 +321,7 @@ export type WorkflowsResponse = {
   intake: { source: string; filter?: string }[];
 }[];
 
-// ─── Phase 2: people, roles and nodes (P2-00) ─────────────────────────────────────────────────
+// ─── Phase 2: people, roles and nodes (P2-00, revised in P2-00b) ──────────────────────────────
 
 /**
  * Phase 2 routes, kept apart from `API_ROUTES` until the server and the web app both serve and use
@@ -329,7 +330,8 @@ export type WorkflowsResponse = {
  */
 export const TEAM_API_ROUTES = {
   /**
-   * GET: the directory (`DirectoryResponse`); identities only for admins. POST: one change
+   * GET: the directory (`DirectoryResponse`): `view: "full"`, with identities, for callers who
+   * may `read_restricted`; `view: "public"` for everyone else. POST: one change
    * (`DirectoryCommand`), admins only, 202 when accepted. Solo mode answers 404: it has none.
    */
   users: `${API_PREFIX}/users`,
@@ -346,7 +348,11 @@ export const TEAM_API_ROUTES = {
 export type AccessAction =
   /** Every GET route, except restricted artifacts and directory identities. */
   | "read"
-  /** Blobs and artifacts declared `sensitivity: restricted`. */
+  /**
+   * Blobs and artifacts declared `sensitivity: restricted`, directory identities, and holding a
+   * full replica of the log on one's own machine (ADR-0013): whoever holds the log can read all
+   * of it.
+   */
   | "read_restricted"
   /** POST work-items and estimate. */
   | "work_items.create"
@@ -368,14 +374,25 @@ export type AccessAction =
   | "team_policy.manage"
   /** The team's MCP connections (2c). A person's own connections need no role beyond requester. */
   | "connections.manage"
-  /** Node join tokens, retiring nodes, `factory coordinator promote`. */
+  /** Node join tokens, forgetting nodes, `factory coordinator promote` and `resume`. */
   | "nodes.manage";
 
-/** How the server learned who the caller is. */
+/**
+ * How the server learned who the caller is (ADR-0015). Plain loopback proves nothing in team
+ * mode: any local process can reach it.
+ */
 export type AuthChannel =
-  /** Solo mode, or a loopback caller on the coordinator host: the owner. */
+  /** Solo mode only: a loopback caller is the owner, as in Phase 1. */
   | "loopback"
-  /** WhoIs on the tailnet address that sent the request (ADR-0005, ADR-0015). */
+  /** Team mode: the owner's 0600 Unix socket in their state directory (the CLI). */
+  | "owner_socket"
+  /** Team mode: a browser session opened with a one-time code from `factory login`. */
+  | "owner_session"
+  /**
+   * WhoIs on the tailnet address that sent the request. The browser listener behind factory-net
+   * is a 0600 Unix socket only factory-net connects to, so `Factory-Net-Remote-Addr` can't be
+   * forged by a local process.
+   */
   | "tailnet"
   /** A session from a GitHub login (the GitHub App's user authorization). */
   | "github_session";
@@ -396,34 +413,43 @@ export type MeView = {
   identity?: Identity;
 };
 
-/** The node that answered, for the header bar and the replica banner (ADR-0013). */
+/** The node that answered, for the header bar and the replica banner (ADR-0013, ADR-0018). */
 export type NodeView = {
-  /** This node's id, the `<node>` in its event ids. */
+  /** This node's id. */
   id: string;
   /**
    * "solo": coordinator, worker and UI in one process with no peers. "coordinator": the team's
-   * designated coordinator. "replica": a read-only copy of the coordinator's log; actions answer
-   * 403 `read_only_replica` with `coordinator` to go to instead.
+   * designated coordinator. "replica": a read-only copy of the coordinator's log on its owner's
+   * machine; actions answer 403 `read_only_replica` with `coordinator` to go to instead.
    */
   role: "solo" | "coordinator" | "replica";
+  /**
+   * The authority this node holds: "active"; "recovering" (promoted while the old coordinator was
+   * unreachable; effects wait for `factory coordinator resume`); "handing_off"; "retired".
+   */
+  authority?: "active" | "recovering" | "handing_off" | "retired";
   /** The coordinator's node id, and on a replica its address when known. */
   coordinator?: string;
   coordinatorUrl?: string;
-  /** The coordinator epoch this node follows (core's lease generation, ADR-0014). */
+  /** The coordinator epoch this node holds or follows (core's lease generation, ADR-0018). */
   epoch?: number;
   /** Replicas: when the last page from the coordinator arrived, and how far behind it is. */
   syncedAt?: string;
-  lagEvents?: number;
+  lagCommits?: number;
+  /** The standby: whether it could take over now (every commit and referenced blob held). */
+  ready?: boolean;
 };
 
 /** One worker or replica the coordinator has heard from since it started. */
 export type NodeSummary = {
   id: string;
+  /** The stable transport key the node id is bound to (ADR-0013). */
+  key: string;
   roles: ("worker" | "replica" | "standby")[];
   transport: "unix" | "tailnet" | "https";
   /** A person's own machine. Tagged nodes (shared workers) have none. */
   owner?: Principal;
-  /** Workers: the pools they serve, their tags, free and total agent slots. */
+  /** Workers: the pools and tags from their grant, and free and total agent slots. */
   pools?: string[];
   tags?: string[];
   capacity?: { agents: number; free: number };
@@ -438,11 +464,17 @@ export type NodeSummary = {
 /** GET nodes */
 export type NodesResponse = { nodes: NodeSummary[] };
 
-/** GET users. Non-admins get users without `identities`. */
-export type DirectoryResponse = Directory & {
-  /** The id of the last directory event this snapshot includes. */
-  version?: string;
-};
+/**
+ * GET users. `full` (with identities) for callers who may `read_restricted`; `public` for the
+ * rest, which is its own shape, so leaving identities out never breaks the type (P2-R0 H10).
+ */
+export type DirectoryResponse =
+  | (Directory & {
+      view: "full";
+      /** The id of the last directory event this snapshot includes. */
+      version?: string;
+    })
+  | (PublicDirectory & { view: "public"; version?: string });
 
 /**
  * POST users: one directory change. Admins only. The coordinator records it as a directory event
@@ -461,14 +493,12 @@ export type DirectoryCommand =
   | { kind: "reactivate_user"; id: string }
   | { kind: "put_group"; group: Group }
   | { kind: "remove_group"; id: string }
-  | { kind: "set_default_role"; role: "viewer" | "requester" | null };
+  | { kind: "set_default_role"; role: "viewer" | null };
 
 /** Why a directory change was refused (409). */
 export type DirectoryRefusal =
-  /** Another user already has this id, or this identity is bound to another user. */
+  /** Another user already has this id, or this identity is bound to another user now. */
   | "duplicate"
-  /** A user with a GitHub identity must have its login, lowercased, as their id. */
-  | "id_mismatch"
   | "unknown_user"
   /** The change would leave the team with no active admin. */
   | "last_admin"
@@ -488,7 +518,9 @@ export type AccessRefusal =
   /** 403: this node is a read replica; `coordinator` is where to act. */
   | "read_only_replica"
   /** 403: the caller is a tagged node (a worker), which is not a person. */
-  | "not_a_person";
+  | "not_a_person"
+  /** 503: the coordinator is handing off or retired; `coordinator` is where to go. */
+  | "not_coordinator";
 
 export type AccessError = {
   ok: false;
@@ -496,6 +528,6 @@ export type AccessError = {
   code: AccessRefusal;
   /** For `role_required`: any one of these roles would do. */
   needs?: Role[];
-  /** For `read_only_replica`. */
+  /** For `read_only_replica` and `not_coordinator`. */
   coordinator?: { node: string; url?: string };
 };
