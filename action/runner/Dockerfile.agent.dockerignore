@@ -12,6 +12,7 @@
 !packages/cli/package.json
 !packages/contracts/package.json
 !packages/core/package.json
+!packages/directory/package.json
 !packages/effectors/package.json
 !packages/gates/package.json
 !packages/github-app/package.json
@@ -20,12 +21,15 @@
 !packages/intake/package.json
 !packages/judge/package.json
 !packages/ledger/package.json
+!packages/mcp-gateway/package.json
 !packages/model-proxy/package.json
 !packages/net/package.json
 !packages/redteam/package.json
+!packages/relay/package.json
 !packages/sandbox/package.json
 !packages/server/package.json
 !packages/store/package.json
+!packages/sync/package.json
 !packages/telemetry/package.json
 !packages/verifier/package.json
 !packages/verify/package.json

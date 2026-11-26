@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { gatewayInputs } from "./build.ts";
 import { DEFAULT_OUT, hostTarget, layout, ROOT, version } from "./layout.ts";
 
 const CHECKS = join(import.meta.dirname, "check-install.sh");
@@ -81,8 +82,8 @@ function checkInventory(archive: string, root: string, host: ReturnType<typeof l
     `${host.web}/favicon.svg`,
     `${host.web}/index.html`,
     ...assets,
-    ...["Dockerfile", "go.mod", "cmd/egress-image/main.go", "internal/gateway/gateway.go"].map(
-      (f) => `${host.gateway}/${f}`,
+    ...gatewayInputs(join(ROOT, "go/factory-net")).map(
+      (f) => `${host.gateway}/${f === "Dockerfile.gateway" ? "Dockerfile" : f}`,
     ),
   ];
   const expected = new Set<string>();
