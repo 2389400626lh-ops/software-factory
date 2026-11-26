@@ -102,7 +102,6 @@ function fakeService(clocks: { wall: number; mono: number }) {
   const service: WorkerService & {
     renewAnswer: Result<unknown, WorkerRefusal>;
     reportAnswer: Result<unknown, WorkerRefusal>;
-    beforeAnswer?: () => void;
     loseClaims: number;
   } = {
     renewAnswer: { ok: true, value: { leaseId: "r_1:implement:1:g1e1", expiresAt: 0, ttlMs: TTL } },
@@ -126,7 +125,6 @@ function fakeService(clocks: { wall: number; mono: number }) {
     async claim(_w, claim) {
       calls.push(`claim:${claim.claimId}`);
       if (claimed) return { ok: true, value: null };
-      service.beforeAnswer?.();
       if (service.loseClaims > 0) {
         service.loseClaims -= 1;
         return { ok: false, error: { code: "unavailable", message: "the answer was lost" } };
@@ -139,7 +137,7 @@ function fakeService(clocks: { wall: number; mono: number }) {
           fence,
           expiresAt: clocks.wall + TTL,
           ttlMs: TTL,
-          remainingMs: calls.filter((c) => c.startsWith("claim")).length > 1 ? 40_000 : TTL,
+          remainingMs: calls.filter((c) => c.startsWith("claim")).length > 1 ? 45_000 : TTL,
           heartbeatMs: 20_000,
         },
         request: { runId: "r_1", stage: { id: "implement", attempt: 1 }, inputs: [] },
@@ -244,12 +242,55 @@ function runnerWith(clocks: { wall: number; mono: number }) {
 }
 
 describe("the worker runner's deadline", () => {
-  it("releases, unrun, a claim reply that arrived after its own deadline", async () => {
+  it("uses a fresh confirmation after a long poll, preparation and handover", async () => {
     const clocks = { wall: 0, mono: 0 };
     const w = runnerWith(clocks);
-    w.service.beforeAnswer = () => {
-      clocks.wall += 59_000;
-      clocks.mono += 59_000;
+    const claim = w.service.claim.bind(w.service);
+    let assignment: AttemptAssignment | undefined;
+    w.service.claim = async (worker, request, signal) => {
+      if (assignment) {
+        expect(request).toMatchObject({ claimId: assignment.claimId, waitMs: 0 });
+        // The replay was checked 1 s after its send and reached the worker 1 s later.
+        clocks.wall = clocks.mono = 157_000;
+        return {
+          ok: true,
+          value: { ...assignment, lease: { ...assignment.lease, remainingMs: 59_000 } },
+        };
+      }
+      clocks.wall = clocks.mono = 155_000; // 25 s polling, 120 s preparing, 10 s handing over
+      const r = await claim(worker, request, signal);
+      if (r.ok && r.value) assignment = r.value;
+      return r;
+    };
+    expect(await w.runner.poll()).toBe(true);
+    expect(w.agent.started()).toBe(true);
+    const confirmedUntil = 155_000 + 59_000 - leaseMargin(TTL);
+    clocks.wall = clocks.mono = confirmedUntil - 1;
+    w.fireTimers();
+    expect(w.agent.aborted()).toBe(false);
+    clocks.wall = clocks.mono = confirmedUntil;
+    w.fireTimers();
+    expect(w.agent.aborted()).toBe(true);
+    await w.settle();
+  });
+
+  it("releases an unrun lease when the replay arrives after the worker's deadline", async () => {
+    const clocks = { wall: 0, mono: 0 };
+    const w = runnerWith(clocks);
+    const claim = w.service.claim.bind(w.service);
+    let assignment: AttemptAssignment | undefined;
+    w.service.claim = async (worker, request, signal) => {
+      if (assignment) {
+        clocks.wall = clocks.mono = 110_000;
+        return {
+          ok: true,
+          value: { ...assignment, lease: { ...assignment.lease, remainingMs: 40_000 } },
+        };
+      }
+      clocks.wall = clocks.mono = 70_000;
+      const r = await claim(worker, request, signal);
+      if (r.ok && r.value) assignment = r.value;
+      return r;
     };
     await w.runner.poll();
     await w.settle();
@@ -257,7 +298,7 @@ describe("the worker runner's deadline", () => {
     expect(w.calls).toContain("release");
   });
 
-  it("retries a claim whose answer was lost with the same id, and times it from the first send", async () => {
+  it("retries a lost claim with the same id and uses the time confirmed by the retry", async () => {
     const clocks = { wall: 0, mono: 0 };
     const w = runnerWith(clocks);
     w.service.loseClaims = 1;
@@ -267,11 +308,11 @@ describe("the worker runner's deadline", () => {
     await w.runner.poll();
     expect(w.calls.filter((c) => c.startsWith("claim"))).toEqual(["claim:c-1", "claim:c-1"]);
     expect(w.agent.started()).toBe(true);
-    // From the first send (0), less the margin: 54 s, though the answer said 40 s from 20 s (60).
-    clocks.wall = clocks.mono = 53_000;
+    // The retry at 20 s confirms 45 s left, so the deadline is 59 s after subtracting the margin.
+    clocks.wall = clocks.mono = 58_999;
     w.service.renewAnswer = { ok: false, error: { code: "unavailable", message: "offline" } };
     expect(await w.agent.heartbeat()).toBe(true);
-    clocks.wall = clocks.mono = 54_000;
+    clocks.wall = clocks.mono = 59_000;
     expect(await w.agent.heartbeat()).toBe(false);
     expect(w.agent.aborted()).toBe(true);
   });

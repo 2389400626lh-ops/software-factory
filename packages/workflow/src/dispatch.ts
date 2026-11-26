@@ -25,10 +25,11 @@
  *   one-process scheduler did, and opens the lease's access: a git session, a model token, and
  *   for a worker behind the relay a data-plane grant, each lapsing at the lease's expiry (the
  *   session one TTL later) and never past the hard cap.
- * - **The handover** (R1e), from the claim until the assignment is handed out, is bounded by one
- *   deadline: half the TTL, at most 10 s, on the dispatcher's monotonic clock. Every step (the
- *   request's preparation, the grant asked again, each grant opened) runs under it, with the
- *   lease renewed every heartbeat. It ends with one commit: the lease renewed, each grant moved to
+ * - **Request preparation** has its own monotonic deadline (120 s by default). If it runs out,
+ *   the claim is refused and the attempt fails retryably (`request_timeout`).
+ * - **The handover** (R1e) has half the TTL, at most 10 s, from the end of preparation. The lease
+ *   is renewed every heartbeat throughout preparation, the grant re-check and access setup.
+ *   The handover ends with one commit: the lease renewed, each grant moved to
  *   it and every move confirmed (the git session, the model token, the data-plane grant, the
  *   broker's deadline), then one store transaction under writer authority that checks the fence;
  *   the assignment goes out only if, by the clock read once that answered, the deadline hasn't
@@ -39,8 +40,7 @@
  *   closes what was opened, and the sweep records the stall; a passed deadline, too little time
  *   left, a grant gone or access that failed hands the attempt back (`lease.released` first, then
  *   the access revoked and core's lease released). Renewals stop at the deadline, and a grant that
- *   arrives after it is recorded and revoked on arrival. A request whose preparation outlasted
- *   the deadline fails the attempt (`request_timeout`, retryable), as a failed preparation does.
+ *   arrives after it is recorded and revoked on arrival.
  * - **Retried claims** (problem 6) are answered from memory, by authenticated worker and claim id,
  *   until the lease's first renewal: only while the lease is live and held by that worker, and
  *   only through a handover's checks, under a deadline of their own (R1e): the grant and pool as
@@ -252,6 +252,8 @@ export type DispatcherOptions = {
   access?: LeaseAccess;
   /** How often a long-polled claim looks again when nothing wakes it. Default 250 ms. */
   pollMs?: number;
+  /** How long a claimed attempt has to prepare its request. Default 120 s. */
+  requestPrepareMs?: number;
   /**
    * Told when a claim was granted a lease and starts preparing its request (the repository's
    * base, the inputs), which may take a while: the scheduler stops waiting for its own worker's
@@ -260,13 +262,13 @@ export type DispatcherOptions = {
   onPreparing?(worker: NodeId): void;
   /**
    * The timers a lease is renewed with while the dispatcher holds it for its worker: from a
-   * claim until its assignment is handed out, and while a report is checked. A claim's handover
-   * deadline is watched on them too.
+   * claim until its assignment is handed out, and while a report is checked. A claim's
+   * preparation and handover deadlines are watched on them too.
    */
   timers?: DispatchTimers;
   /**
-   * This process's monotonic clock, in ms, which a claim's handover is bounded on (R1e). Default
-   * `performance.now`.
+   * This process's monotonic clock, in ms, for the preparation and handover deadlines.
+   * Default `performance.now`.
    */
   monotonic?: () => number;
   onError?(error: unknown): void;
@@ -338,7 +340,8 @@ export function createDispatcher(options: DispatcherOptions) {
   const access = options.access ?? {};
   const timers = options.timers ?? REAL_TIMERS;
   const mono = options.monotonic ?? (() => performance.now());
-  /** One claim's handover, from its claim until its assignment is handed out (R1e). */
+  const requestPrepareMs = options.requestPrepareMs ?? 120_000;
+  /** The time from prepared request to completed handover (R1e). */
   const handoverMs = Math.max(1, Math.min(Math.floor(ttl / 2), HANDOVER_CAP_MS));
   /** The least an assignment may have left, of its lease and of each grant, when handed out. */
   const minLeftMs = Math.ceil(ttl / 4);
@@ -426,17 +429,16 @@ export function createDispatcher(options: DispatcherOptions) {
   }
 
   /**
-   * A claim's handover, from its claim until its assignment is handed out (R1e), bounded by one
-   * deadline: `handoverMs` from the claim, on the dispatcher's monotonic clock. Until then the
-   * lease is renewed every heartbeat (each renewal armed when the last one answered). It ends for
-   * good, early, when the deadline passes (`deadline`), a renewal finds the fence gone (`stale`),
+   * Holds a claim's lease through preparation and handover, with a monotonic deadline for each
+   * phase. The lease is renewed every heartbeat (each renewal armed when the last one answered).
+   * It ends early when the deadline passes (`deadline`), a renewal finds the fence gone (`stale`),
    * or this node may not renew it (`authority`, which overrides any other reason): renewals stop,
    * `signal` aborts, and a `step` in progress answers at once. What such a step yields when it
    * does arrive goes to its `late`, once the handover is `done` (its own cleanup finished), so a
    * grant opened after the deadline is revoked on arrival.
    */
-  function handover(fence: Fence, expiresAt: number) {
-    const until = mono() + handoverMs;
+  function handover(fence: Fence, expiresAt: number, initialMs = handoverMs) {
+    let until = mono() + initialMs;
     const controller = new AbortController();
     const state: { why?: Ended; renewing: boolean } = { renewing: true };
     let expires = expiresAt;
@@ -506,6 +508,14 @@ export function createDispatcher(options: DispatcherOptions) {
       over,
       end,
       renew,
+      /** Starts the handover while keeping the same renewal loop and fence. */
+      startHandover() {
+        if (over()) return false;
+        timers.clear(deadlineTimer);
+        until = mono() + handoverMs;
+        watch();
+        return true;
+      },
       /** Runs `work` under the deadline: its value, or undefined when the handover ended first. */
       async step<T>(
         work: () => Promise<T>,
@@ -1409,10 +1419,8 @@ export function createDispatcher(options: DispatcherOptions) {
   }
 
   /**
-   * One attempt's handover to `worker` (R1e): from the claim, under one deadline with the lease
-   * renewed, the request is prepared, the grant asked again (H8), the access opened, and the
-   * assignment committed (`commit`). A request whose preparation outlasted the deadline fails
-   * the attempt (`request_timeout`, retryable), as a failed preparation does.
+   * Prepares the request under its own deadline. The grant re-check (H8), access setup and final
+   * commit then share the handover deadline. The lease renews throughout both phases.
    */
   async function grantAttempt(
     worker: NodeId,
@@ -1434,8 +1442,7 @@ export function createDispatcher(options: DispatcherOptions) {
       generation: lease.generation,
     };
     const leaseId = leaseIdOf(v.runId, cur.stage, fence);
-    // The deadline counts from the claim, and the lease is renewed from it (R1d, R1e).
-    const h = handover(fence, lease.expires);
+    const h = handover(fence, lease.expires, requestPrepareMs);
     try {
       const granted = await engine.handle({
         key: `lease:${leaseId}`,
@@ -1476,14 +1483,18 @@ export function createDispatcher(options: DispatcherOptions) {
           },
         };
       }
-      if (built === undefined) {
+      if (built === undefined || !h.startHandover()) {
         if (h.why === "authority") return notCoordinator();
         // The lease ran out meanwhile: nothing of this attempt is the run's; the sweep reclaims it.
         if (h.why === "stale") return undefined;
-        return failRequest(h, it, {
+        const error = {
           code: "request_timeout",
-          message: `The attempt's request wasn't prepared within ${handoverMs} ms.`,
-        });
+          message: `The attempt's request wasn't prepared within ${requestPrepareMs} ms.`,
+        };
+        return (
+          (await failRequest(h, it, error)) ??
+          refuse("unavailable", error.message, { retryAfterMs: heartbeatMs })
+        );
       }
       // Asked once more before anything is handed out (H8): the grant may have gone while the
       // request was prepared. The attempt is offered again at once.

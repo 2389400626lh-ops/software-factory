@@ -49,6 +49,7 @@ import {
   instant,
   type LeaseDeadline,
   leaseDeadline,
+  leaseMargin,
   type WorkerClocks,
 } from "./worker-deadline.ts";
 import { memoryOutbox, type OutboxEntry, type WorkerOutbox } from "./worker-outbox.ts";
@@ -123,7 +124,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
   let welcome: WorkerWelcome | undefined;
   let stopping = false;
   /** The claim whose answer hasn't arrived: retried with the same id. */
-  let pending: { id: string; first: Instant } | undefined;
+  let pending: string | undefined;
 
   const free = () => Math.max(0, capacity - attempts.size);
   const wakeSlots = () => {
@@ -311,16 +312,20 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
     await deliver(entry);
   }
 
-  function start(assignment: AttemptAssignment, first: Instant, answered: Instant) {
+  function releaseUnrun(fence: Fence) {
+    const released = handBack(fence)
+      .catch(onError)
+      .finally(() => releases.delete(released));
+    releases.add(released);
+  }
+
+  function start(assignment: AttemptAssignment, sent: Instant) {
     const lease = assignment.lease;
-    const deadline = clocks ? leaseDeadline(lease, first, answered, options.marginMs) : undefined;
+    const deadline = clocks ? leaseDeadline(lease, sent, sent, options.marginMs) : undefined;
     if (stopping || deadline?.passed(at())) {
       // The reply came after its own deadline, or once this worker was stopping (a claim still
       // in flight at shutdown): hand it back unrun.
-      const released = handBack(lease.fence)
-        .catch(onError)
-        .finally(() => releases.delete(released));
-      releases.add(released);
+      releaseUnrun(lease.fence);
       return false;
     }
     const attempt: Attempt = {
@@ -346,14 +351,29 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
     waitMs: number,
     signal: AbortSignal,
   ): Promise<"started" | "none" | "refused"> {
-    const sent = at();
-    pending ??= { id: newId(), first: sent };
-    const claim = pending;
-    const r = await service.claim(
-      worker,
-      { claimId: claim.id, free: free(), waitMs, ...(welcome ? { pools: welcome.pools } : {}) },
-      signal,
-    );
+    pending ??= newId();
+    const claim = {
+      claimId: pending,
+      free: free(),
+      waitMs,
+      ...(welcome ? { pools: welcome.pools } : {}),
+    };
+    let sent = at();
+    let r = await service.claim(worker, claim, signal);
+    if (clocks && !stopping && r.ok && r.value) {
+      const lease = r.value.lease;
+      const arrived = at();
+      const margin = options.marginMs ?? leaseMargin(lease.ttlMs);
+      if (Math.max(arrived.wall - sent.wall, arrived.mono - sent.mono) > margin) {
+        // A long poll or preparation can use up the send-based deadline. Replay the same claim
+        // to confirm its remaining time against a recent send, without assuming any delivery
+        // time or comparing the coordinator's clock to ours.
+        sent = arrived;
+        r = await service.claim(worker, { ...claim, waitMs: 0 }, signal);
+        if (!r.ok && r.error.code === "unavailable") return "refused";
+        if (!r.ok || r.value === null) releaseUnrun(lease.fence);
+      }
+    }
     // No answer reached us (the transport says `unavailable`): retry with the same id, so a lost
     // assignment comes back with the time left.
     if (!r.ok && r.error.code === "unavailable") return "refused";
@@ -363,7 +383,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
       return r.error.code === "stale_fence" ? "none" : "refused";
     }
     if (r.value === null) return "none";
-    return start(r.value, claim.first, sent) ? "started" : "none";
+    return start(r.value, sent) ? "started" : "none";
   }
 
   /** The executor's git proxy: the lease's own session, through the coordinator. */

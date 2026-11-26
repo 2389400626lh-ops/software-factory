@@ -2,7 +2,7 @@
  * The narrow re-check's findings on dispatch (P2-R1e), across the JSON loopback, with the
  * coordinator's wall and monotonic clocks driven by the test and slow fakes:
  *
- * - A claim's handover is bounded: one deadline, half the TTL (at most 10 s) from the claim on
+ * - A claim's handover is bounded: half the TTL (at most 10 s) from the end of preparation on
  *   the monotonic clock. When it passes, renewals stop, the claim is refused, the lease is handed
  *   back, and every grant is revoked, one that arrives later on its arrival (a stalled model
  *   mint, a delayed data-plane install).
@@ -185,6 +185,72 @@ describe("the final commit (R1d high, R1e)", () => {
   });
 });
 
+describe("request preparation", () => {
+  it("renews a 60 s lease during 60 s of preparation and then hands it over", async () => {
+    const preparation = Promise.withResolvers<void>();
+    let preparing = false;
+    const { c, alice, runId } = await setup({
+      ttlMs: 60_000,
+      preparing: () => {
+        preparing = true;
+        return preparation.promise;
+      },
+    });
+    const claim = alice.claim("c-1");
+    await until(() => preparing);
+    expect(await c.plane.grants()).toEqual([]);
+    for (let i = 0; i < 3; i++) {
+      pass(c, 20_000);
+      await renewals(c);
+    }
+    preparation.resolve();
+    expect(await claim).toMatchObject({
+      ok: true,
+      value: {
+        lease: { remainingMs: 60_000, expiresAt: c.clock.now + 60_000 },
+        request: { runId },
+      },
+    });
+    expect(ofType(await c.t.events(runId), "lease.expired")).toEqual([]);
+  });
+
+  it("refuses a stalled preparation at its own bound and hands the lease back for retry", async () => {
+    const preparation = Promise.withResolvers<void>();
+    let pending: AbortSignal | undefined;
+    const { c, alice, runId } = await setup({
+      ttlMs: 60_000,
+      requestPrepareMs: 30_000,
+      preparing: (signal) => {
+        pending ??= signal;
+        return preparation.promise;
+      },
+    });
+    const claim = alice.claim("c-1");
+    await until(() => pending !== undefined);
+    pass(c, 20_000);
+    await renewals(c);
+    expect(pending?.aborted).toBe(false);
+    pass(c, 10_001);
+    await renewals(c);
+    expect(await claim).toMatchObject({ ok: false, error: { code: "unavailable" } });
+    expect(pending?.aborted).toBe(true);
+    expect(c.leaseTimers.pending()).toBe(0);
+    expect(c.plane.grants()).toEqual([]);
+    const events = await c.t.events(runId);
+    expect(ofType(events, "lease.released")).toHaveLength(1);
+    expect(ofType(events, "lease.expired")).toEqual([]);
+    expect(ofType(events, "stage.completed")).toContainEqual(
+      expect.objectContaining({
+        payload: expect.objectContaining({
+          error: expect.objectContaining({ code: "request_timeout" }),
+        }),
+      }),
+    );
+    preparation.resolve();
+    expect((await claimed(alice, "c-2")).request.stage.attempt).toBe(2);
+  });
+});
+
 describe("a handover's deadline (R1e new high 1)", () => {
   it("refuses a claim whose model mint stalls 24 s on a 6 s lease, leaves nothing live, and revokes the late token", async () => {
     const { c, alice, runId } = await setup({ ttlMs: 6_000 });
@@ -202,7 +268,7 @@ describe("a handover's deadline (R1e new high 1)", () => {
     for (let s = 1; s <= 24; s++) {
       pass(c, 1_000);
       await renewals(c);
-      // Refused at the deadline, half the TTL from the claim, with the mint still in flight.
+      // Refused half a TTL after preparation, with the mint still in flight.
       if (s === 3) {
         await claim;
         expect(answer).toMatchObject({ ok: false, error: { code: "unavailable" } });

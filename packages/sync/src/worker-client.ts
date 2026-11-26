@@ -26,12 +26,14 @@ export type WorkerClientOptions = {
   transport: PeerTransport;
   /** The coordinator, by the one address the worker was given (`--coordinator`). */
   coordinator: PeerAddress;
-  /** Per request. Default 15 s; a claim waits its `waitMs` more. */
+  /** Per request. Default 15 s; claims also allow for polling, preparation and handover. */
   timeoutMs?: number;
 };
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+/** The dispatcher's default 120 s preparation bound plus the 10 s handover cap. */
+const CLAIM_SETUP_MS = 130_000;
 
 /** A transport-level answer as the worker protocol's refusal. */
 function fromSyncError(error: SyncError): WorkerRefusal {
@@ -114,7 +116,11 @@ export function workerClient(options: WorkerClientOptions): WorkerService {
   return {
     hello: (_worker, hello) => call(WORKER_ROUTES.hello, { hello }),
     claim: (_worker, claim, signal) =>
-      call(WORKER_ROUTES.claim, { claim }, { signal, timeoutMs: timeoutMs + claim.waitMs }),
+      call(
+        WORKER_ROUTES.claim,
+        { claim },
+        { signal, timeoutMs: timeoutMs + claim.waitMs + CLAIM_SETUP_MS },
+      ),
     renew: (_worker, fence) => call(WORKER_ROUTES.renew, { fence }),
     pushes: (_worker, fence) => call(WORKER_ROUTES.pushes, { fence }),
     report: (_worker, fence, report) => call(WORKER_ROUTES.report, { fence, report }),

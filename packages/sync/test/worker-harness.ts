@@ -81,6 +81,7 @@ export async function coordinatorFor(
   options: {
     factory?: CompiledFactory;
     ttlMs?: number;
+    requestPrepareMs?: number;
     /** No git proxy at the coordinator: leases get no git session. */
     noGit?: boolean;
     /** The fake git proxy's options (a record limit, no freeze, a slow freeze). */
@@ -90,7 +91,7 @@ export async function coordinatorFor(
     /** The store to start on (one with a hook between transactions). */
     store?: EventStore;
     /** Runs while a claim's request is prepared (the repository's base is resolved). */
-    preparing?: () => void | Promise<void>;
+    preparing?: (signal: AbortSignal) => void | Promise<void>;
   } = {},
 ) {
   const clock = { now: START };
@@ -214,11 +215,14 @@ export async function coordinatorFor(
         access,
         leaseTimers,
         leaseMonotonic: () => mono.now,
+        ...(options.requestPrepareMs === undefined
+          ? {}
+          : { requestPrepareMs: options.requestPrepareMs }),
         onError: (e) => errors.push(e),
         ...(options.preparing
           ? {
-              resolveRepo: async (slug: string) => {
-                await options.preparing?.();
+              resolveRepo: async (slug: string, signal: AbortSignal) => {
+                await options.preparing?.(signal);
                 return {
                   ok: true as const,
                   value: {
