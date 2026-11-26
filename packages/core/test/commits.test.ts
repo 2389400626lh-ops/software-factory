@@ -839,6 +839,115 @@ for (const backend of backends)
     );
 
     it(
+      "a replica's engine binds no coordinator identity, whatever it was configured with: not to a solo store, and not to one solo mode promoted",
+      () =>
+        withPair(backend, async (store, plain) => {
+          const record = (on: typeof store) =>
+            on.transaction(async (tx) => ({
+              role: await tx.get("authority", "role"),
+              head: await tx.get("commit", "head"),
+              generation: await tx.get("clock", "generation"),
+            }));
+          for (const [on, promote] of [
+            [store, true],
+            [plain, false],
+          ] as const) {
+            const solo = engine(on, "writer", notes, () => 100);
+            expect((await solo.handle(add("k0", "solo"))).ok).toBe(true);
+            if (promote) expect(await solo.leases.promote()).toEqual({ ok: true, generation: 2 });
+            const before = await record(on);
+            expect(before.generation).toBe(promote ? "2" : undefined);
+
+            // A replica's process pointed at the store, with the team's identity in its options.
+            const reader = engine(on, "writer", notes, () => 100, {
+              role: "replica",
+              identity: MINI,
+            });
+            expect(await reader.head()).toEqual(await solo.head());
+            expect(await reader.authority()).toEqual({ state: "replica" });
+            expect(await reader.baseline()).toEqual(ZERO);
+            expect((await log(reader)).length).toBe(2);
+            expect(await reader.receipt("k0")).toMatchObject({ key: "k0" });
+            expect(await reader.handle(add("k1", "copy"))).toEqual({
+              ok: false,
+              error: "not-authority",
+            });
+            expect(await reader.dispatch(async () => null)).toEqual({
+              status: "idle",
+              refused: "not-authority",
+            });
+            expect(await reader.leases.claim("board", "w1", 60_000)).toEqual({
+              ok: false,
+              error: "not-authority",
+            });
+            expect(await record(on)).toEqual(before);
+            expect(JSON.parse(before.role ?? "{}").identity).toBeUndefined();
+
+            // Still solo's: bound to the identity, it would refuse the engine that wrote it.
+            expect((await solo.handle(add("k2", "solo again"))).ok).toBe(true);
+            expect(await solo.authority()).toMatchObject({
+              state: "coordinator",
+              authority: { epoch: promote ? 2 : 1, key: "" },
+            });
+          }
+        }),
+      TIMEOUT,
+    );
+
+    it(
+      "a team's coordinator refuses a store that is bound and stands at generation 2, however it was bound: it advertises no epoch its log didn't start",
+      () =>
+        withPair(backend, async (started, boundLater) => {
+          const team = (on: typeof started) =>
+            engine(on, "writer", notes, () => 100, { identity: MINI });
+          const record = (on: typeof started) =>
+            on.transaction(async (tx) => ({
+              role: await tx.get("authority", "role"),
+              head: await tx.get("commit", "head"),
+              generation: await tx.get("clock", "generation"),
+              leases: await tx.entries?.("lease"),
+            }));
+          const denied = { ok: false, error: "not-authority" };
+
+          // One store a team's coordinator started, one a solo engine started and a team's
+          // coordinator was bound to afterwards.
+          expect((await team(started).handle(add("k0", "team"))).ok).toBe(true);
+          expect(
+            (await engine(boundLater, "writer", notes, () => 100).handle(add("k0", "s"))).ok,
+          ).toBe(true);
+          expect((await team(boundLater).handle(add("k1", "team"))).ok).toBe(true);
+          expect(JSON.parse((await record(started)).role ?? "{}").authority.key).toBe(MINI.key);
+          expect(JSON.parse((await record(boundLater)).role ?? "{}").identity).toEqual(MINI);
+
+          for (const store of [started, boundLater]) {
+            const lease = await team(store).leases.claim("board", "w1", 60_000);
+            if (!lease.ok) throw new Error("claim failed");
+            expect(await team(store).authority()).toMatchObject({ authority: { epoch: 1 } });
+            // No call of this version's leaves a bound store here: `promote` is solo mode's.
+            expect(await team(store).leases.promote()).toEqual({ ok: false, error: "not-solo" });
+            await store.transaction((tx) => tx.put("clock", "generation", "2"));
+            const before = await record(store);
+
+            const again = team(store);
+            await expect(again.handle(add("k9", "team"))).rejects.toThrow(
+              /bound to a team's coordinator.*lease generation is 2.*epoch 1/,
+            );
+            await expect(again.authority()).rejects.toBeInstanceOf(PromotedStore);
+            await expect(again.head()).rejects.toBeInstanceOf(PromotedStore);
+            await expect(again.dispatch(async () => null)).rejects.toBeInstanceOf(PromotedStore);
+            await expect(again.fireTimer()).rejects.toBeInstanceOf(PromotedStore);
+            expect(await again.leases.claim("other", "w2", 60_000)).toEqual(denied);
+            expect(await again.leases.renew(lease.lease, 60_000)).toEqual(denied);
+            expect(await again.leases.release(lease.lease)).toEqual(denied);
+            expect(await again.leases.promote()).toEqual(denied);
+            expect(await again.stored()).toEqual({ role: "coordinator", empty: false });
+            expect(await record(store)).toEqual(before);
+          }
+        }),
+      TIMEOUT,
+    );
+
+    it(
       "appended resolves when a commit lands after the cursor, and on abort",
       () =>
         withStores(backend, async (open) => {

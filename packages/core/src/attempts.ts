@@ -64,13 +64,3 @@ export async function legacyEffects(tx: StoreTransaction): Promise<string[]> {
   const raw = await tx.get("clock", "legacy-effects");
   return raw === undefined ? [] : JSON.parse(raw);
 }
-
-/**
- * The effects (by `effectKey`) a Phase 1 store's history asked for, as its events' intents name
- * them now. Phase 1 may have delivered any of them, in a row it has since finished, so a row
- * that asks for one again is no first delivery.
- */
-export async function legacyEffectKeys(tx: StoreTransaction): Promise<string[]> {
-  const raw = await tx.get("clock", "legacy-effect-keys");
-  return raw === undefined ? [] : JSON.parse(raw);
-}

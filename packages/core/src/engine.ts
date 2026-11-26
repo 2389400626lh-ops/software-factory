@@ -13,7 +13,6 @@ import {
   attemptsOf,
   earlierAttempt,
   effectKeyOf,
-  legacyEffectKeys,
   legacyEffects,
   link,
   recordAttempt,
@@ -151,9 +150,13 @@ export function engine<C extends Json, S extends Views>(
   formatEventId(node, 1);
   if (!Number.isSafeInteger(maxPeerSkewMs) || maxPeerSkewMs < 0)
     throw new RangeError("invalid maximum peer skew");
-  const projections = projectionStore(store, domain.projections);
-  const { transaction, state } = projections;
   const self: Self = { node, role, ...(identity ? { identity } : {}) };
+  const projections = projectionStore(
+    store,
+    domain.projections,
+    async (tx) => (await standing(tx, self)).writes,
+  );
+  const { transaction, state } = projections;
   /** This engine instance: new at every start. */
   const incarnation = randomUUID();
   /** This instance's monotonic clock when it started. */
@@ -169,17 +172,43 @@ export function engine<C extends Json, S extends Views>(
    */
   const held = new Map<string, number>();
   /**
-   * What a Phase 1 store's migration kept of its effects, fixed once the store is migrated: the
-   * rows it carried, and the keys of the effects its history asked for.
+   * What a Phase 1 store left of its effects, fixed once the store is migrated. `rows`: the
+   * outbox rows its migration carried. `asked`: the effects (by `effectKey`) its history asked
+   * for, as this engine's domain reads the events now.
+   *
+   * Neither is anything the migrating engine's domain said. A local factory runs two engines on
+   * its store, and whichever opens it first migrates it: when that is the server's catalog
+   * writer, whose domain names no effect, the engine that delivers must still know them. So the
+   * migration keeps only what the store says by itself (the carried rows' keys, and how many
+   * events the baseline holds), and each engine reads the rest with its own domain.
    */
-  let carried: { rows: Set<string>; effects: Set<string> } | undefined;
-  const phase1 = async (tx: StoreTransaction) => {
-    carried ??= {
-      rows: new Set(await legacyEffects(tx)),
-      effects: new Set(await legacyEffectKeys(tx)),
-    };
-    return carried;
+  const phase1: { rows?: Set<string>; asked?: Set<string> } = {};
+  const carriedRows = async (tx: StoreTransaction) => {
+    phase1.rows ??= new Set(await legacyEffects(tx));
+    return phase1.rows;
   };
+  /**
+   * Read once, when a row first needs it: the baseline's events are the store's first ones, in
+   * log order. An event this domain doesn't accept is another engine's, and asks it for nothing.
+   */
+  async function askedBefore(tx: StoreTransaction) {
+    if (phase1.asked) return phase1.asked;
+    const asked = new Set<string>();
+    let left = (await storedRole(tx))?.baseline?.events ?? 0;
+    for (let after: number | string = 0; left > 0; ) {
+      const events = await tx.historyPage(after, Math.min(left, 256));
+      if (events.length === 0) break;
+      left -= events.length;
+      for (const { position, event } of events) {
+        after = position;
+        if (!accepted(event)) continue;
+        for (const { effectKey } of domain.intents?.(event).effects ?? [])
+          if (effectKey !== undefined) asked.add(effectKey);
+      }
+    }
+    phase1.asked = asked;
+    return asked;
+  }
   /** Whether this engine has seen the store past its `start`. */
   let settled = false;
   const waiters = new Set<() => void>();
@@ -218,15 +247,16 @@ export function engine<C extends Json, S extends Views>(
    * commits of whatever Phase 1 left (ADR-0018). One transaction, so a store is either as Phase
    * 1 left it or fully migrated. Returns whether it wrote.
    *
-   * A replica's engine writes nothing here, whatever the store holds. A store becomes a
+   * A replica's engine writes nothing here, whatever the store holds and whatever identity its
+   * options name: it starts no log, migrates nothing and binds nothing. A store becomes a
    * replica's when it first follows a coordinator, and only an empty one does (`adopt`).
    */
   async function open(tx: StoreTransaction, now: number) {
     const stored = await storedRole(tx);
-    if (stored?.role === "replica" || (!stored && role === "replica")) return false;
+    if (role === "replica" || stored?.role === "replica") return false;
     // Before the migration and before any binding: a refused store is left as it was.
-    const generation = await promoted(tx, self, stored);
-    if (generation !== undefined) throw new PromotedStore(generation);
+    const refused = await promoted(tx, self, stored);
+    if (refused) throw new PromotedStore(refused.generation, refused.bound);
     if (stored) {
       // A store started in solo mode takes the first transport identity it is run under.
       const { key, coordinator, writer } = stored.authority;
@@ -234,11 +264,7 @@ export function engine<C extends Json, S extends Views>(
       if (identity && !stored.identity && solo) await storeRole(tx, { ...stored, identity });
       return false;
     }
-    const baseline = await importLegacy(tx, node, now, maxCommitBytes, (event) =>
-      (domain.intents?.(event).effects ?? []).flatMap(({ effectKey }) =>
-        effectKey === undefined ? [] : [effectKey],
-      ),
-    );
+    const baseline = await importLegacy(tx, node, now, maxCommitBytes);
     const authority = initial(self);
     const hlc = await freshClock(tx, node, now);
     const change = { kind: "start", authority, baseline } as const;
@@ -473,7 +499,7 @@ export function engine<C extends Json, S extends Views>(
   async function marked(tx: StoreTransaction, row: Pending) {
     const effect = JSON.parse(row.body) as Effect;
     if (effect.redeliverAfterMs !== undefined) return { effect, legacy: false };
-    if (!(await phase1(tx)).rows.has(row.key)) return { effect, legacy: false };
+    if (!(await carriedRows(tx)).has(row.key)) return { effect, legacy: false };
     const cause = await tx.event(effect.cause);
     const intent = cause && domain.intents?.(cause).effects?.find((e) => e.key === row.key);
     if (intent?.redeliverAfterMs === undefined) return { effect, legacy: false };
@@ -648,6 +674,10 @@ export function engine<C extends Json, S extends Views>(
           return { ok: false, error: "clock-skew", retryAt: wall - maxPeerSkewMs };
 
         const carried: Baseline = role?.legacy ?? { events: 0, receipts: 0, rows: 0 };
+        // Every check that answers with a value has passed, and a refusal from here on leaves
+        // the transaction. A store with no record is taken now, before the commit's events are
+        // applied: taking it clears what a version 1 store left of its projections.
+        if (!role) await adopt(tx, { role: "replica", following, legacy: carried });
         for (const event of commit.events) {
           if (!validEnvelope(event) || !accepted(event)) refuse("invalid-event");
           if (await tx.event(event.id)) refuse("id-conflict");
@@ -690,7 +720,7 @@ export function engine<C extends Json, S extends Views>(
         if (baseline && !isDeepStrictEqual(baseline, carried)) refuse("baseline-mismatch");
         const watermark = await tx.get("clock", "hlc");
         if (!watermark || commit.hlc > watermark) await tx.put("clock", "hlc", commit.hlc);
-        await (role ? storeRole : adopt)(tx, {
+        await storeRole(tx, {
           role: "replica",
           following,
           legacy: carried,
@@ -844,11 +874,14 @@ export function engine<C extends Json, S extends Views>(
             attempts.at(-1) ??
             (effectKey === undefined ? undefined : await earlierAttempt(tx, effectKey, row.key));
           const slot = effectKey === undefined ? `row:${row.key}` : `effect:${effectKey}`;
-          // Phase 1 recorded no attempt: of the row it left pending, or of the effect it asked
-          // for in a row it finished.
-          const unrecorded =
-            legacy || (effectKey !== undefined && (await phase1(tx)).effects.has(effectKey));
-          if (after !== undefined && (previous || unrecorded)) {
+          // A redelivery: after a recorded attempt, or after Phase 1, which recorded none, of
+          // the row it left pending or of the effect it asked for in a row it finished.
+          const again =
+            after !== undefined &&
+            (previous !== undefined ||
+              legacy ||
+              (effectKey !== undefined && (await askedBefore(tx)).has(effectKey)));
+          if (again) {
             const wait = (waits.get(slot) ?? started + after) - mono;
             if (wait > 0) {
               held.set(row.key, mono + wait);

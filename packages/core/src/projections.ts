@@ -4,7 +4,19 @@ import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { Json, Projections, Views } from "./domain.ts";
 import { encode } from "./json.ts";
 
-export function projectionStore<S extends Views>(store: EventStore, definitions: Projections<S>) {
+/**
+ * `converts`: whether the engine may rewrite the store's rows in this transaction. Asked only
+ * while a version 1 store's rows wait to be converted to this version's layout (one row per
+ * projection and stream). Converting is a write, in the layout this engine's domain gives the
+ * rows, so only the engine that writes the store does it: a replica's engine, or any other that
+ * may not write, leaves the rows and their marker as they are, and reads those projections as
+ * if nothing had been applied to them.
+ */
+export function projectionStore<S extends Views>(
+  store: EventStore,
+  definitions: Projections<S>,
+  converts: (tx: StoreTransaction) => Promise<boolean> = async () => true,
+) {
   const names = Object.keys(definitions) as (keyof S & string)[];
   const rowKey = (name: keyof S & string, stream: string) =>
     JSON.stringify(definitions[name].perStream ? [name, stream] : [name]);
@@ -13,7 +25,7 @@ export function projectionStore<S extends Views>(store: EventStore, definitions:
 
   function transaction<T>(work: (tx: StoreTransaction) => Promise<T>) {
     return store.transaction(async (tx) => {
-      if ((await tx.get("clock", "legacy-projections")) === "pending") {
+      if ((await tx.get("clock", "legacy-projections")) === "pending" && (await converts(tx))) {
         const rows = await tx.projectionRows();
         for (const { key } of rows) await tx.removeProjection(key);
         for (const { key, value } of rows) {

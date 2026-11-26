@@ -67,9 +67,17 @@ export async function populated(tx: StoreTransaction) {
  * history, a coordinator's to migrate, and a replica's store is disposable. A store Phase 1
  * created and left empty moves to this version's schema in the same transaction, so a Phase 1
  * binary never opens what a replica writes, and no store is activated without becoming one.
+ *
+ * A store version 1 created may still hold projection rows in that version's layout, waiting to
+ * be converted. On an empty store no event made them, so they say nothing: they are dropped
+ * here, and the rows this replica writes are in this version's layout from the first.
  */
 export async function adopt(tx: StoreTransaction, record: Stored & { role: "replica" }) {
   if ((await tx.schema?.()) === PHASE1_SCHEMA) await tx.activateJournal?.();
+  if ((await tx.get("clock", "legacy-projections")) === "pending") {
+    for (const { key } of await tx.projectionRows()) await tx.removeProjection(key);
+    await tx.put("clock", "legacy-projections", "done");
+  }
   await storeRole(tx, record);
 }
 
@@ -78,25 +86,39 @@ export async function adopt(tx: StoreTransaction, record: Stored & { role: "repl
  * (ADR-0018). A store promoted in solo mode has a higher generation, with leases granted under
  * it, while its `start` commit (written already, or by the migration) says epoch 1. Binding it
  * to a team would have the coordinator advertise one epoch and its journal record another, so a
- * team's coordinator refuses the store instead. The generation, when that is so.
+ * team's coordinator refuses the store instead.
+ *
+ * A store that is bound already is held to the same: nothing in this version moves a bound
+ * store's generation (`promote` is solo mode's), so one above 1 was bound when it should have
+ * been refused, and its coordinator would advertise an epoch its log never started. The
+ * generation, when either is so, and whether the store is `bound`.
  */
 export async function promoted(tx: StoreTransaction, self: Self, stored: Stored | undefined) {
   if (self.role === "replica" || self.identity === undefined) return undefined;
-  if (stored && (stored.role === "replica" || stored.identity || named(stored.authority)))
-    return undefined;
+  if (stored?.role === "replica") return undefined;
   const now = await generation(tx);
-  return now > 1 ? now : undefined;
+  if (now <= 1) return undefined;
+  const bound = stored !== undefined && (stored.identity ?? named(stored.authority)) !== undefined;
+  return { generation: now, bound };
 }
 
-/** A team's coordinator was started on a store that solo mode promoted. Nothing was written. */
+/**
+ * A team's coordinator was started on a store whose lease generation is above 1: one solo mode
+ * promoted, or (`bound`) one that is bound to a team's coordinator all the same. Nothing was
+ * written.
+ */
 export class PromotedStore extends Error {
   readonly generation: number;
-  constructor(generation: number) {
+  readonly bound: boolean;
+  constructor(generation: number, bound = false) {
     super(
-      `this store was promoted in solo mode (its lease generation is ${generation}), and a team's log starts and stays at epoch 1: it can't become a team coordinator's store. Keep running it in solo mode, or start the team's coordinator on a new store.`,
+      bound
+        ? `this store is bound to a team's coordinator, and its lease generation is ${generation}: a team's log starts and stays at epoch 1, so its coordinator would advertise an epoch the log never started. No engine of this version leaves a store so, and none writes it. Start the team's coordinator on a new store.`
+        : `this store was promoted in solo mode (its lease generation is ${generation}), and a team's log starts and stays at epoch 1: it can't become a team coordinator's store. Keep running it in solo mode, or start the team's coordinator on a new store.`,
     );
     this.name = "PromotedStore";
     this.generation = generation;
+    this.bound = bound;
   }
 }
 
@@ -140,7 +162,7 @@ export async function standing(
     held !== undefined &&
     (held.coordinator !== self.identity?.coordinator || held.key !== self.identity.key);
   const bound = held !== undefined || self.identity !== undefined;
-  // A team's coordinator on a store solo mode promoted: it is never bound (`promoted`).
+  // A team's coordinator on a store above generation 1: it is refused (`promoted`).
   if (foreign || self.role === "replica" || (await promoted(tx, self, stored)) !== undefined)
     return { writes: false, bound, state: { state: "replica" } };
   const authority = stored?.authority ?? initial(self);

@@ -176,30 +176,28 @@ export async function commitBytes(tx: StoreTransaction, ref: CommitRef) {
  * Their keys are kept (`clock/legacy-effects`) for `dispatch`, which holds the ones that must wait.
  *
  * So may an effect whose row Phase 1 finished: a failure that may have landed is asked for again
- * in a new row, by a retry timer still pending at the upgrade or by a person. Nothing in the
- * store says which effects those are, so the key of every effect the history asked for
- * (`effectKeys`: an event's effects that name one, as the domain reads the event now) is kept
- * too (`clock/legacy-effect-keys`), and `dispatch` holds a new row of one as it would a redelivery.
+ * in a new row, by a retry timer still pending at the upgrade or by a person. Which effects the
+ * history asked for is what a domain reads in its events, and the engine that migrates a store
+ * need not be the one that delivers its effects (a local factory's catalog writer names none).
+ * So nothing of them is kept here: the baseline's event count says which events Phase 1 wrote,
+ * and the engine that delivers reads them with its own domain (`askedBefore` in engine.ts).
  */
 export async function importLegacy(
   tx: StoreTransaction,
   writer: NodeId,
   now: number,
   limit: number,
-  effectKeys: (event: EventEnvelope) => readonly string[] = () => [],
 ): Promise<Baseline> {
   const baseline: Baseline = { events: 0, receipts: 0, rows: 0 };
   if ((await tx.schema?.()) !== PHASE1_SCHEMA) return baseline;
   if (!tx.pending || !tx.entries || !tx.activateJournal)
     throw new Error("this store can't list its Phase 1 rows, so its history can't be imported");
 
-  const requested = new Set<string>();
   let after: number | string = 0;
   for (;;) {
     const events = await tx.historyPage(after, 256);
     for (const { position, event } of events) {
       after = position;
-      for (const key of effectKeys(event)) requested.add(key);
       const body = { writer, hlc: event.hlc, events: [event], legacy: true as const };
       await appendCommit(tx, body, Number.POSITIVE_INFINITY);
       baseline.events++;
@@ -230,8 +228,6 @@ export async function importLegacy(
   }));
   const effects = pending.filter((row) => row.kind === "effect").map((row) => row.key);
   if (effects.length > 0) await tx.put("clock", "legacy-effects", JSON.stringify(effects));
-  if (requested.size > 0)
-    await tx.put("clock", "legacy-effect-keys", JSON.stringify([...requested]));
   baseline.receipts = receipts.length;
   baseline.rows = rows.length;
 
