@@ -119,7 +119,8 @@ simulate options:
   --title <text>         The work item's title (required).
   --body <text>          Its description.
   --labels <a,b>         Its labels; repeatable. Risk rules read them (factory:high-risk).
-  --repo <owner/name>    Its repository (default acme/app).
+  --repo <owner/name>    Its repository (default: the first of the issue source's filter.repos,
+                         else acme/app).
   --workflow <name>      The workflow, as name or name@version. Default: the one factory.yaml's
                          issue intake source starts, else dev.issue-to-pr.
   --scenario <file>      A YAML file of what happens, each part optional:

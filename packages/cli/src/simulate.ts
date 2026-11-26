@@ -233,6 +233,21 @@ function defaultWorkflow(ws: ReturnType<typeof loadWorkspace>): string {
   return isRec(issue) && typeof issue.workflow === "string" ? issue.workflow : "dev.issue-to-pr";
 }
 
+/** The first repository an issue source for `workflow` names (`filter.repos`), if any. */
+function defaultRepo(ws: ReturnType<typeof loadWorkspace>, workflow: string): string | undefined {
+  const factory = entriesOf(ws, "Factory")[0]?.data;
+  const intake = isRec(factory) && isRec(factory.spec) ? factory.spec.intake : undefined;
+  const sources = isRec(intake) && Array.isArray(intake.sources) ? intake.sources : [];
+  for (const source of sources) {
+    if (!isRec(source) || typeof source.workflow !== "string") continue;
+    if (source.workflow.split("@")[0] !== workflow) continue;
+    const repos = isRec(source.filter) ? source.filter.repos : undefined;
+    const first = Array.isArray(repos) ? repos.find((r) => typeof r === "string") : undefined;
+    if (typeof first === "string" && /^[^/\s]+\/[^/\s]+$/.test(first)) return first;
+  }
+  return undefined;
+}
+
 export async function simulateCommand(args: SimulateArgs, rt: SimulateRuntime): Promise<number> {
   let scenario: Scenario = {};
   if (args.scenario !== undefined) {
@@ -293,7 +308,7 @@ export async function simulateCommand(args: SimulateArgs, rt: SimulateRuntime): 
     return 1;
   }
 
-  const repo = args.repo ?? "acme/app";
+  const repo = args.repo ?? defaultRepo(ws, workflow.pin.name) ?? "acme/app";
   const result = await simulate(
     workflow,
     {

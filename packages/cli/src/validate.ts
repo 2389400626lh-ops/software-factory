@@ -1,7 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
-import { loadAgent } from "@agentrail/agent-stage";
 import { type CompileError, compileFactory, type FactoryDocument } from "@agentrail/workflow";
+import { agentLoader } from "./agent-loader.ts";
 import { agentFiles, agentsApply, checkAgentFiles, checkAgentReferences } from "./checks/agents.ts";
 import { checkCel } from "./checks/cel.ts";
 import {
@@ -187,10 +187,13 @@ export function factoryDocuments(ws: Workspace): FactoryDocument[] {
     .map((e) => ({ file: e.file, data: e.data }));
 }
 
-/** Compiles a workspace's workflows the way the engine does, reading agents from its agents/. */
+/**
+ * Compiles a workspace's workflows the way `factory up` does: agents from its agents/, else the
+ * default agents built into `factory`.
+ */
 export function compileWorkspace(ws: Workspace, options: { builtins?: boolean } = {}) {
   return compileFactory(factoryDocuments(ws), {
-    loadAgent: (name) => loadAgent(ws.root, name),
+    loadAgent: agentLoader(ws.root),
     builtins: options.builtins ?? needsBuiltins(ws),
   });
 }

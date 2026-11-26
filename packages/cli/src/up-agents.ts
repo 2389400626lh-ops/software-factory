@@ -29,11 +29,7 @@ import { join } from "node:path";
 import {
   type AgentStageDeps,
   createGitSkillFetcher,
-  DEFAULT_AGENT_FILES,
-  DEFAULT_AGENTS,
   type HarnessFactory,
-  loadAgent,
-  parseAgent,
   type SkillFetcher,
 } from "@agentrail/agent-stage";
 import { approvalPolicies } from "@agentrail/approvals";
@@ -84,12 +80,12 @@ import {
   type Effector,
   type FactoryDocument,
   type GitProxy,
-  type LoadAgent,
   type Result,
   readFactoryDir,
   type SchedulerOptions,
   workflowEngine,
 } from "@agentrail/workflow";
+import { agentLoader } from "./agent-loader.ts";
 import { gitAuthFor, judgeFrom } from "./gate.ts";
 import type { UpArgs } from "./up-args.ts";
 import { laneExecutor } from "./up-executor.ts";
@@ -174,37 +170,11 @@ export type AgentsStarted = {
   close(): Promise<void>;
 };
 
+export { agentLoader };
+
 const fail = (message: string): never => {
   throw new Error(message);
 };
-
-/** A default agent from the copy built into `factory` (no files on disk needed). */
-async function embeddedAgent(name: keyof typeof DEFAULT_AGENT_FILES) {
-  return parseAgent(new TextEncoder().encode(DEFAULT_AGENT_FILES[name]), {
-    file: `builtin:agents/${name}.md`,
-    name,
-  });
-}
-
-/** Agents from `.factory/agents/`, else the defaults the factory ships. */
-export function agentLoader(factoryDir: string): LoadAgent {
-  return async (name) => {
-    const own = await loadAgent(factoryDir, name);
-    if (own.ok) return own;
-    if (
-      own.error.code === "agent_not_found" &&
-      (DEFAULT_AGENTS as readonly string[]).includes(name)
-    )
-      return embeddedAgent(name as keyof typeof DEFAULT_AGENT_FILES);
-    return {
-      ok: false,
-      error: {
-        code: own.error.code,
-        message: own.error.problems.map((p) => p.message).join("; ") || own.error.code,
-      },
-    };
-  };
-}
 
 /** The effectors' names and approval needs, without a client (for compile and the engine). */
 const EFFECTOR_SHAPES = createEffectors({
