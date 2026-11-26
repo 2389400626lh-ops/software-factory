@@ -85,6 +85,12 @@ function forge(options: { mergeRefusal?: string } = {}) {
           mergeCommit: pull.merged ? { oid: mergeSha } : null,
           mergeQueue: null,
           mergeQueueEntry: null,
+          autoMergeRequest: null,
+          state: pull.merged ? "MERGED" : "OPEN",
+          mergeStateStatus: "CLEAN",
+          reviewDecision: null,
+          statusCheckRollup: null,
+          potentialMergeCommit: null,
         };
         if (String(body.query).includes("markPullRequestReadyForReview")) {
           pull.draft = false;

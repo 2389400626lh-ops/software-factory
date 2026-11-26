@@ -53,7 +53,6 @@ Items marked **(owner)** need the owner's approval or the owner's account.
    3. Check that the App has **Issues: Read and write**. The `1b` preset asks for it, because the factory comments on issues: it explains a rejected label, and keeps one status comment per run. An App created before this preset changed asks only for read; raise it in the App's settings and accept the new permission on the installation.
 5. **(owner) Branch protection on `main`.** It already requires `CI passed` (docs/ci.md); keep that. The App has to be able to merge:
    - allow squash merges (the factory squashes);
-   - turn on **Allow auto-merge** (Settings → General → Pull Requests), so an approval given while `CI passed` is still running waits for it;
    - if pushes to `main` are restricted, add the App;
    - if you require an approving review, approve on GitHub (the factory reads GitHub reviews as approvals too).
 6. **Build what `factory up --agents` needs.** This needs Docker, is local, and needs no approval. Run it from the root of a clean checkout of `main`:
@@ -83,9 +82,9 @@ Items marked **(owner)** need the owner's approval or the owner's account.
 9. **The first issue.** This is a suggestion: keep it small and low risk, such as "Fix a typo in docs/ci.md". A docs-only change is low risk, so it skips the plan, and its gates are quick.
    1. Label it `factory`.
    2. Follow the run in the web app.
-   3. Approve the change in the web app. If `CI passed` is still running, the factory turns on GitHub auto-merge for exactly that head, and GitHub merges once CI is green.
+   3. Approve the change in the web app. If `CI passed` is still running, the coordinator waits and retries the merge with the approved head.
 
-**An approval before `CI passed` is green waits for it.** GitHub refuses a merge while a required check is still running, so the factory enables auto-merge on the approved head instead, and the run ends when GitHub merges. This needs **Allow auto-merge** (step 5); without it, the run fails with a message saying so, and you approve after CI is green. If CI fails or the head moves, GitHub cancels the auto-merge, and the run waits up to a day before it fails: close the pull request or cancel the run to end it sooner.
+**An approval before `CI passed` is green waits for it.** The coordinator retries the direct merge once a minute for up to 60 minutes. Each attempt targets exactly the head you approved. If CI fails, the wait expires, or the head or base moves, the run fails at the merge step. A new head requires a new approval.
 
 ## Pause and stop
 
