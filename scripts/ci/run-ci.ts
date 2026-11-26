@@ -66,7 +66,7 @@ const STEPS: Step[] = [
     argv: [
       "bash",
       "-c",
-      "bun scripts/release/build.ts && FACTORY_SMOKE_SKIP_DOCKER=1 bun scripts/release/smoke.ts",
+      "bun test scripts/release/packaging.test.ts && bun scripts/release/build.ts && FACTORY_SMOKE_SKIP_DOCKER=1 bun scripts/release/smoke.ts",
     ],
   },
   { name: "license:check", argv: ["bun", "run", "license:check"] },
