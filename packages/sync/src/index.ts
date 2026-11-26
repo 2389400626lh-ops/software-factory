@@ -89,6 +89,9 @@ export {
 export {
   grantOf,
   REFUSAL_STATUS,
+  type Reauthenticate,
+  reauthenticateWith,
+  type WorkerRoutesOptions,
   type WorkerRoutesService,
   workerRoutes,
 } from "./worker-routes.ts";
