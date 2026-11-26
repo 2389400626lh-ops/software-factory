@@ -195,6 +195,35 @@ jobs:
         shell: bash
         run: bun run web:build
 
+  release-build:
+    name: Release archive (Linux x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/factory-net/go.mod
+          cache-dependency-path: go/factory-net/go.sum
+
+      - name: Build and smoke-test the archive
+        shell: bash
+        env:
+          FACTORY_SMOKE_SKIP_DOCKER: "1"
+        run: |
+          bun scripts/release/build.ts --targets linux-x64
+          bun scripts/release/smoke.ts
+
   license-check:
     name: Dependency licenses
     runs-on: ubuntu-latest
@@ -429,6 +458,7 @@ jobs:
       - test-node
       - test-bun
       - web-build
+      - release-build
       - license-check
       - store-postgres
       - factory-binary

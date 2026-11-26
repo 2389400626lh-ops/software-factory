@@ -15,6 +15,7 @@ CI lives in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Every job
 | `test-node` | Vitest on Node 24 | always | `bun run test` |
 | `test-bun` | The same tests under Bun's own runner | always | `bun run test:bun` |
 | `web-build` | `apps/web` builds with Vite | always | `bun run web:build` (`cd apps/web && bunx vite build`) |
+| `release-build` | Build and smoke-test an extracted Linux x64 release archive (host platform for local CI) | always | `bun scripts/release/build.ts` and `FACTORY_SMOKE_SKIP_DOCKER=1 bun scripts/release/smoke.ts` |
 | `license-check` | Every installed dependency has an allowed license | always | `bun run license:check` |
 | `store-postgres` | Store tests against a Postgres service container | hook | `scripts/ci/store-postgres.sh` |
 | `factory-binary` | The compiled `factory` binary runs | hook | `scripts/ci/factory-binary-smoke.sh` |

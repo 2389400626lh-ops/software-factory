@@ -7,7 +7,7 @@
  * (as packages/net's binary test does); skipped when neither is available.
  */
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -32,6 +32,36 @@ const found = findFactoryNet(process.env);
 const hasGo = found !== undefined || spawnSync("go", ["version"]).status === 0;
 if (!hasGo)
   console.warn("[packages/cli] skipping the git proxy supervisor test: no factory-net and no Go");
+
+it("resolves the git proxy in override, install, checkout and PATH order", async () => {
+  const root = realpathSync(await mkdtemp(join(tmpdir(), "sf-p1-39-net-")));
+  try {
+    const bin = join(root, "bin");
+    const checkoutRoot = join(root, "checkout");
+    const checkoutBin = join(checkoutRoot, "go/factory-net/bin");
+    const pathBin = join(root, "path");
+    for (const directory of [bin, checkoutBin, pathBin])
+      await mkdir(directory, { recursive: true });
+    const executablePath = join(bin, "factory");
+    await writeFile(executablePath, "");
+    const options = { executablePath, checkoutRoot };
+    const env = { PATH: pathBin };
+    expect(findFactoryNet(env, options)).toBeUndefined();
+    for (const directory of [pathBin, checkoutBin, bin]) {
+      const candidate = join(directory, "factory-net");
+      await writeFile(candidate, "", { mode: 0o755 });
+      expect(findFactoryNet(env, options)).toBe(candidate);
+    }
+    expect(findFactoryNet({ ...env, FACTORY_NET_BIN: join(pathBin, "factory-net") }, options)).toBe(
+      join(pathBin, "factory-net"),
+    );
+    expect(
+      findFactoryNet({ ...env, FACTORY_NET_BIN: join(bin, "missing") }, options),
+    ).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 /** Smart HTTP over `git http-backend` for the repositories under `root`, as the forge. */
 async function httpBackend(root: string) {
