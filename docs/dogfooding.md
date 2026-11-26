@@ -32,7 +32,7 @@ Items marked **(owner)** need the owner's approval or the owner's account.
    | Dollars per run | $10 |
    | Agent time per run | 45 minutes (time waiting for a person doesn't count) |
    | Gate retries per run | 2 |
-   | Dollars per day | $40 |
+   | Dollars per day | $40 (recorded, not enforced in 0.1: watch spend in the web app) |
    | Runs at once | 2 |
 
    The models are Claude Sonnet 5.5 for triage, and Claude Opus 5.5 for plan and implement.
@@ -105,7 +105,7 @@ Items marked **(owner)** need the owner's approval or the owner's account.
   Nothing is lost: the event log stays in `.factory-local/`. The next `factory up --agents` picks each run up where it was. An interrupted attempt starts again from its last saved state, and what it pushed to the run's branch is kept. The money it had spent still counts against the run. Approvals keep waiting.
 - **Remove the label** from an issue, or delete it from the repository, so that no new run starts. A run that has already started goes on; removing the label doesn't cancel it.
 - **Cancel a run** with the Cancel action on its page in the web app. An open pull request stays open; close it on GitHub.
-  - **Not while it is applying.** The factory refuses to cancel a run while it is writing to GitHub. That includes an approved merge that is waiting on GitHub auto-merge or the merge queue, which can last up to a day. To stop a pending merge, close the pull request on GitHub (or, in a merge queue, remove it from the queue). The factory sees that at its next poll and blocks the run, and then Cancel works.
+  - **Not while it is applying.** The factory refuses to cancel a run while it is writing to GitHub. That includes an approved merge that is waiting for required checks (up to 60 minutes) or for a merge queue (up to a day). To stop a pending merge, close the pull request on GitHub (or, in a merge queue, remove it from the queue). The factory sees that at its next poll and blocks the run, and then Cancel works.
   - **Try again** applies only to a blocked run. After a gate failure, it is refused: guide the agent, re-run the gate, waive it, or cancel. A run over its dollar cap can't go on; cancel it, and open a new issue (labelling the same issue again doesn't start a second run).
 - **To stop for good:**
   1. stop `factory up`;

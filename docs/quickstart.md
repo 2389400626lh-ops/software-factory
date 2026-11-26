@@ -18,7 +18,7 @@ How it works inside is in the [architecture plan](architecture-plan.md). You don
 - [ ] **A GitHub account that can create a GitHub App** where your repository lives: your personal account, or an organization you own (or are an App manager of).
 - [ ] **A small repository** in Node, Python or Go, with an issue that is easy to fix. Choose something like a typo, a missing check or a small bug.
 - [ ] **An Anthropic API key.** You pass it to `factory up` in its environment. The factory keeps it in memory and never writes it to a file or gives it to a sandbox.
-- [ ] **A spending cap you're comfortable with.** `factory init` writes a per-run cap into `.factory/workflows/dev.issue-to-pr.yaml` and a daily cap into `.factory/factory.yaml`. Lower them before your first run if you like:
+- [ ] **A spending cap you're comfortable with.** `factory init` writes a per-run cap into `.factory/workflows/dev.issue-to-pr.yaml`, and a daily cap into `.factory/factory.yaml` that release 0.1 records but doesn't enforce yet. Lower the per-run cap before your first run if you like:
   ```yaml
   # .factory/workflows/dev.issue-to-pr.yaml
   defaults:
@@ -27,7 +27,7 @@ How it works inside is in the [architecture plan](architecture-plan.md). You don
   budgets:
     daily: { max_cost_usd: 50 }                                         # per day, all runs
   ```
-  A small fix usually costs well under the per-run cap *(est.)*. When a run reaches its cap, it stops and is marked blocked (`budget_exceeded`). When the daily cap is reached, no new stage starts that day. The model proxy enforces the dollar cap only for models it has a price for, so pass a price table with `--prices <file>` (step 7); without one, a run keeps only its 50-million-token cap, and `factory up` warns you at startup.
+  A small fix usually costs well under the per-run cap *(est.)*. When a run reaches its cap, it stops and is marked blocked (`budget_exceeded`). The daily cap isn't enforced in 0.1, so watch the day's spend in the web app. The model proxy enforces the dollar cap only for models it has a price for, so pass a price table with `--prices <file>` (step 7); without one, a run keeps only its 50-million-token cap, and `factory up` warns you at startup.
 
 ## 2. Install (about 2 minutes, est.)
 

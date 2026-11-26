@@ -89,7 +89,8 @@ ${input.repo ? `          repos: [${q(input.repo)}]\n` : ""}          label: fac
     permissions: read_only
     harness: claude-code
 
-  # Across all runs: no new stage starts once a day's spend reaches the cap.
+  # Across all runs: a daily spending cap. Release 0.1 records it but doesn't enforce it yet
+  # (Phase 2 adds budget admission); the per-run limits in workflows/dev.issue-to-pr.yaml hold.
   budgets:
     daily: { max_cost_usd: 50 }
     max_concurrent_runs: 2

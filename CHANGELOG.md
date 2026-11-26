@@ -23,3 +23,5 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - macOS binaries are signed ad hoc. Notarization is pending, so downloaded archives need `xattr -d com.apple.quarantine` before extraction.
 - Native Linux and rootless Docker or Podman are lightly tested.
 - No live model run has been recorded yet.
+- The daily budget (`budgets.daily` in `factory.yaml`) is recorded but not enforced; per-run limits are. Budget admission comes in Phase 2.
+- In solo mode nobody can waive a gate or settle an inconclusive one on your own issue: only the owner may waive, and separation of duties refuses the owner as requester. Guide the agent, re-run the gate, or cancel instead.

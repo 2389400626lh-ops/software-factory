@@ -65,6 +65,8 @@ spec:
   # tokens in its model proxy. The dollar caps hold only with a price table
   # (`factory up --prices <file>`); without one the proxy enforces the token cap alone, and the
   # `claude` CLI still stops an attempt at the run's dollar cap by its own count.
+  # The daily cap isn't enforced in release 0.1 (Phase 2 adds budget admission). Watch spend in
+  # the web app; the per-run limits in workflows/dev.issue-to-pr.yaml are enforced.
   budgets:
     daily: { max_cost_usd: 40 }
     max_concurrent_runs: 2
