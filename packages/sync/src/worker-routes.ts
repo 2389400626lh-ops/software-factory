@@ -8,13 +8,18 @@
  *
  * `worker` is always the node id the transport proved (`PeerIdentity.node`), never one from a
  * body, and its pools and tags come from its grant: the routes admit the peer's grant into the
- * dispatcher before every call.
+ * dispatcher before every call. With `reauthenticate`, they also give the dispatcher a way to ask
+ * for the grant again when a claim is about to be assigned (R1a-H8): a long-polled claim outlives
+ * the authentication its request started with, and a quiet worker sends nothing else that would
+ * carry a revocation.
  */
 import { createHash } from "node:crypto";
 import type { NodeId } from "@agentrail/contracts";
 import type { Fence } from "@agentrail/core";
+import { REMOTE_ADDR_HEADER } from "@agentrail/net";
 import type {
   Dispatcher,
+  GrantNow,
   Result,
   WorkerGrant,
   WorkerRefusal,
@@ -24,10 +29,13 @@ import {
   type InboundPeerRequest,
   LEASE_HEADER,
   MEDIA_TYPE_HEADER,
+  NODE_HEADER,
+  type PeerAuthenticator,
   type PeerIdentity,
   type PeerResponse,
   SYNC_LIMITS,
   SYNC_ROUTES,
+  type SyncError,
   type SyncErrorBody,
   type SyncErrorCode,
   type SyncRoutes,
@@ -76,6 +84,51 @@ export function grantOf(peer: PeerIdentity): WorkerGrant {
   };
 }
 
+/** Who a peer is now, asked again: refused when it can't be proved (or not now: `unavailable`). */
+export type Reauthenticate = (
+  peer: PeerIdentity,
+  request: InboundPeerRequest,
+) => Promise<Result<PeerIdentity, SyncError>>;
+
+export type WorkerRoutesOptions = {
+  /**
+   * Who the peer is now, asked when one of its claims is about to be assigned (R1a-H8). Without
+   * it, a claim is assigned under the grant its worker's latest call proved.
+   */
+  reauthenticate?: Reauthenticate;
+};
+
+/**
+ * `reauthenticate` for the sync server's own authenticator: a tailnet caller is proved again from
+ * the request it sent (its `Factory-Net-Remote-Addr`, resolved with WhoIs, and the directory as
+ * it stands now). A Unix socket's peer keeps its grant: it is the listener's configuration.
+ */
+export function reauthenticateWith(authenticator: PeerAuthenticator): Reauthenticate {
+  return async (peer, request) => {
+    if (peer.transport !== "tailnet") return { ok: true, value: peer };
+    return authenticator.authenticate({
+      transport: "tailnet",
+      declaredNode: request.headers[NODE_HEADER] ?? peer.node,
+      remoteAddr: request.headers[REMOTE_ADDR_HEADER] ?? "",
+    });
+  };
+}
+
+/**
+ * The dispatcher's `GrantNow` for one call: the same node, under the same key and still a worker,
+ * with its grant as it stands now; nothing when it isn't.
+ */
+function grantNow(reauthenticate: Reauthenticate, peer: PeerIdentity, request: InboundPeerRequest) {
+  const now: GrantNow = async () => {
+    const who = await reauthenticate(peer, request);
+    if (!who.ok) return who.error.code === "unavailable" ? "unavailable" : undefined;
+    const p = who.value;
+    if (p.node !== peer.node || p.key !== peer.key || !p.roles.includes("worker")) return undefined;
+    return grantOf(p);
+  };
+  return now;
+}
+
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -92,7 +145,11 @@ function isFence(v: unknown): v is Fence {
 const BLOBS = WORKER_ROUTES.blob.replace(":hash", "");
 const HASH = /^sha256:[0-9a-f]{64}$/;
 
-export function workerRoutes(service: WorkerRoutesService): SyncRoutes {
+export function workerRoutes(
+  service: WorkerRoutesService,
+  options: WorkerRoutesOptions = {},
+): SyncRoutes {
+  const { reauthenticate } = options;
   async function blob(
     worker: NodeId,
     request: InboundPeerRequest,
@@ -138,7 +195,11 @@ export function workerRoutes(service: WorkerRoutesService): SyncRoutes {
         return syncError(403, "forbidden", "Only a worker may use the worker routes.");
       // Who the transport proved, with its grant: the dispatcher never takes either from a body.
       const worker = peer.node;
-      service.admit(worker, grantOf(peer));
+      service.admit(
+        worker,
+        grantOf(peer),
+        reauthenticate ? grantNow(reauthenticate, peer, request) : undefined,
+      );
       const path = request.path.split("?")[0] ?? "";
       if (path.startsWith(BLOBS))
         return blob(worker, request, decodeURIComponent(path.slice(BLOBS.length)));

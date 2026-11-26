@@ -2,9 +2,13 @@
  * A coordinator serving `WORKER_ROUTES` with fake access (a git proxy, factory-net's data plane,
  * model tokens), and workers reaching it over the JSON loopback, each with its own fake clocks.
  * A coordinator restart is a new engine and dispatcher on the same store, with the same fakes:
- * factory-net and its sessions outlive the coordinator's process.
+ * factory-net and its sessions outlive the coordinator's process. A restart may leave adapters
+ * out, or start under other core options (a copy's solo entry point). The routes re-authenticate
+ * a worker through `directory` when a claim is about to be assigned (R1a-H8): tests change a
+ * worker's `identity` there, with no call from the worker.
  */
 import type { NodeId } from "@agentrail/contracts";
+import type { EngineOptions } from "@agentrail/core";
 import { relayGitRemote } from "@agentrail/net";
 import type { EventStore } from "@agentrail/store";
 import {
@@ -28,7 +32,7 @@ import {
 import { factoryYaml, loadAgent, runnerYaml, START, setup } from "../../workflow/test/fixture.ts";
 import type { PeerIdentity } from "../src/contract.ts";
 import { leaseBlobs, workerClient } from "../src/worker-client.ts";
-import { workerRoutes } from "../src/worker-routes.ts";
+import { reauthenticateWith, workerRoutes } from "../src/worker-routes.ts";
 import {
   type FakeGitProxy,
   fakeDataPlane,
@@ -77,20 +81,34 @@ export async function coordinatorFor(
     noGit?: boolean;
     /** The fake git proxy's options (a record limit, no freeze, a slow freeze). */
     git?: Parameters<typeof fakeGitProxy>[1];
+    /** The core engine's options (team mode: the coordinator's identity). */
+    core?: EngineOptions;
+    /** The store to start on (one with a hook between transactions). */
+    store?: EventStore;
+    /** Runs while a claim's request is prepared (the repository's base is resolved). */
+    preparing?: () => void | Promise<void>;
   } = {},
 ) {
   const clock = { now: START };
   const git = fakeGitProxy(clock, options.git);
   const plane = fakeDataPlane(clock);
   const models = fakeModelTokens(clock);
-  /** The broker's lease deadlines, in epoch seconds (P2-07). */
-  const broker: { renewed: [string, string, number][]; revoked: [string, string][] } = {
-    renewed: [],
-    revoked: [],
-  };
+  /**
+   * The broker's lease deadlines, in epoch seconds (P2-07), and its revocations. `failing`: the
+   * next revocations count a failed upstream revocation, as `RevocationResult` does, with
+   * `pendingUntil` (epoch seconds) when set.
+   */
+  const broker: {
+    renewed: [string, string, number][];
+    revoked: [string, string][];
+    failing: number;
+    pendingUntil?: number;
+  } = { renewed: [], revoked: [], failing: 0 };
+  /** Who each worker is as the transport would prove it now; `down`: WhoIs doesn't answer. */
+  const directory = { peers: new Map<NodeId, PeerIdentity>(), down: false };
   const errors: unknown[] = [];
   const factory = options.factory ?? (await factoryWith());
-  const access: LeaseAccess = {
+  const allAccess: LeaseAccess = {
     ...(options.noGit
       ? {}
       : {
@@ -112,19 +130,75 @@ export async function coordinatorFor(
       },
       revokeLease: async (runId, leaseId) => {
         broker.revoked.push([runId, leaseId]);
+        if (broker.failing === 0) return { revoked: 1, failed: 0, pending: 0 };
+        broker.failing -= 1;
+        return {
+          revoked: 0,
+          failed: 1,
+          pending: 1,
+          ...(broker.pendingUntil === undefined ? {} : { pendingUntil: broker.pendingUntil }),
+        };
       },
     },
   };
-  const start = (from?: { store: EventStore; blobs: ReturnType<typeof memoryBlobStore> }) =>
-    setup({
+  // The sync server's own helper, over an authenticator that reads `directory` (WhoIs and the
+  // directory as they stand now) for the node the request declared.
+  const reauthenticate = reauthenticateWith({
+    async authenticate(caller) {
+      if (directory.down)
+        return { ok: false, error: { code: "unavailable", message: "WhoIs didn't answer" } };
+      const now = directory.peers.get(caller.declaredNode);
+      if (!now || now.roles.length === 0)
+        return {
+          ok: false,
+          error: { code: "forbidden", message: "this node has no factory grant" },
+        };
+      return { ok: true, value: structuredClone(now) };
+    },
+  });
+  type Start = {
+    store?: EventStore;
+    blobs?: ReturnType<typeof memoryBlobStore>;
+    core?: EngineOptions;
+    /** The adapters this process starts without. */
+    without?: (keyof LeaseAccess)[];
+  };
+  const start = (from: Start = {}) => {
+    const access: LeaseAccess = { ...allAccess };
+    for (const name of from.without ?? []) delete access[name];
+    const core = "core" in from ? from.core : options.core;
+    return setup({
       factory,
       clock,
-      ...(from ?? {}),
+      ...(from.store ? { store: from.store } : {}),
+      ...(from.blobs ? { blobs: from.blobs } : {}),
+      ...(core ? { core } : {}),
       ...(options.ttlMs === undefined ? {} : { leaseTtlMs: options.ttlMs }),
-      scheduler: { localWorker: false, access, onError: (e) => errors.push(e) },
+      scheduler: {
+        localWorker: false,
+        access,
+        onError: (e) => errors.push(e),
+        ...(options.preparing
+          ? {
+              resolveRepo: async (slug: string) => {
+                await options.preparing?.();
+                return {
+                  ok: true as const,
+                  value: {
+                    cloneUrl: `https://github.example/${slug}.git`,
+                    baseRef: "main",
+                    baseSha: "a".repeat(40),
+                  },
+                };
+              },
+            }
+          : {}),
+      },
     });
-  let t = await start();
-  let routes = workerRoutes(t.scheduler.workers);
+  };
+  let t = await start(options.store ? { store: options.store } : {});
+  const serve = () => workerRoutes(t.scheduler.workers, { reauthenticate });
+  let routes = serve();
   let runs = 0;
   return {
     clock,
@@ -132,16 +206,30 @@ export async function coordinatorFor(
     plane,
     models,
     broker,
+    directory,
     errors,
     get t() {
       return t;
     },
     routes: () => routes,
-    /** A new coordinator process on the same store; it sweeps before it serves (ADR-0018). */
-    async restart() {
-      t = await start({ store: t.store, blobs: t.blobs });
+    /**
+     * A new coordinator process on the same store; it sweeps before it serves (ADR-0018).
+     * `without`: adapters it starts without; `core`: other core options than the first start's.
+     */
+    async restart(change: Pick<Start, "core" | "without"> = {}) {
+      t = await start({ store: t.store, blobs: t.blobs, ...change });
       await t.scheduler.workers.sweep();
-      routes = workerRoutes(t.scheduler.workers);
+      routes = serve();
+    },
+    /**
+     * Another engine on the same store, under `core`'s options: one with an identity binds a
+     * store started in solo mode to it at its first transaction, so this coordinator (started
+     * without one) may write it no more.
+     */
+    async rival(core: EngineOptions) {
+      const other = await start({ store: t.store, blobs: t.blobs, core });
+      await other.engine.core.authority();
+      return other;
     },
     submit() {
       runs += 1;
@@ -315,6 +403,9 @@ export function workerFor(
     tags: options.tags ?? [],
     ...(options.owner ? { owner: { kind: "user" as const, id: options.owner } } : {}),
   };
+  // The directory holds the same object: a test changes the grant there, and the worker's calls
+  // carry the change too.
+  c.directory.peers.set(node, identity);
   const link = loopback(c.routes, identity);
   const coordinator = { transport: "tailnet" as const, host: "mini" };
   const service = workerClient({ transport: link.transport, coordinator });

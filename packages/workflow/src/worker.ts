@@ -20,7 +20,9 @@
  *   would be refused (M1); only a `blob_missing` answer uploads the blobs and sends it once more.
  *   A refusal of a report from an attempt that had already lost its lease is expected; any other
  *   refusal is reported as an error.
- * - **Shutdown** hands every attempt back unfinished (`release`), so it runs again at once.
+ * - **Shutdown** hands every attempt back unfinished (`release`), so it runs again at once. A
+ *   refused hand-back (a coordinator that may not write the log any more) is reported: that lease
+ *   runs out on its own, and its attempt runs again after it. An ended lease needs no hand-back.
  * - **Git.** The executor's `GitProxy` is this runner's adapter: `open` returns the lease's
  *   session (its URL rewritten for the relay), `pushes` reads the lease's own push records
  *   through `WorkerService.pushes`, and `close` leaves the session to the coordinator.
@@ -130,6 +132,17 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
 
   /** The coordinator this worker follows: bound from its first welcome (ADR-0014 "Joining"). */
   let coordinator: string | undefined;
+
+  /** Hands a lease back at shutdown; a refusal other than an ended lease is reported. */
+  async function handBack(fence: Fence) {
+    const r = await service.release(worker, fence, "shutdown");
+    if (!r.ok && r.error.code !== "stale_fence")
+      onError(
+        new Error(
+          `${worker}: the lease wasn't handed back (${r.error.code}: ${r.error.message}); it runs out on its own.`,
+        ),
+      );
+  }
 
   async function hello(): Promise<Result<WorkerWelcome, WorkerRefusal>> {
     const r = await service.hello(worker, options.hello);
@@ -284,7 +297,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
     attempt.timer = undefined;
     if (stopping && attempt.controller.signal.aborted && !attempt.lost) {
       // Shutdown, not an outcome: hand the attempt back so the next start runs it again.
-      await service.release(worker, lease.fence, "shutdown");
+      await handBack(lease.fence);
       return;
     }
     // Whatever it has, it reports; a lease lost meanwhile makes the report a refused one.
@@ -304,8 +317,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
     if (stopping || deadline?.passed(at())) {
       // The reply came after its own deadline, or once this worker was stopping (a claim still
       // in flight at shutdown): hand it back unrun.
-      const released = service
-        .release(worker, lease.fence, "shutdown")
+      const released = handBack(lease.fence)
         .catch(onError)
         .finally(() => releases.delete(released));
       releases.add(released);
