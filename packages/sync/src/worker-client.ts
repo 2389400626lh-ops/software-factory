@@ -18,7 +18,6 @@ import {
   MEDIA_TYPE_HEADER,
   type PeerAddress,
   type PeerTransport,
-  SYNC_PREFIX,
   type SyncError,
   WORKER_ROUTES,
 } from "./contract.ts";
@@ -67,9 +66,6 @@ const REFUSALS = new Set<string>([
   "unavailable",
 ]);
 
-/** The path under `SYNC_PREFIX`, as `PeerRequest.path` takes it. */
-const under = (route: string) => route.slice(SYNC_PREFIX.length);
-
 export function workerClient(options: WorkerClientOptions): WorkerService {
   const timeoutMs = options.timeoutMs ?? 15_000;
   async function call<T>(
@@ -79,7 +75,8 @@ export function workerClient(options: WorkerClientOptions): WorkerService {
   ): Promise<Result<T, WorkerRefusal>> {
     const sent = await options.transport.request(options.coordinator, {
       method: "POST",
-      path: under(route),
+      // The whole route, prefix included: the transports send the path as given (H2).
+      path: route,
       headers: { "content-type": "application/json" },
       body: encoder.encode(JSON.stringify(body)),
       ...(extra.signal ? { signal: extra.signal } : {}),
@@ -132,8 +129,7 @@ export function workerClient(options: WorkerClientOptions): WorkerService {
 export function leaseBlobs(options: WorkerClientOptions): LeaseBlobs {
   const timeoutMs = options.timeoutMs ?? 120_000;
   return (fence: Fence): BlobStore => {
-    const path = (hash: string) =>
-      under(WORKER_ROUTES.blob.replace(":hash", encodeURIComponent(hash)));
+    const path = (hash: string) => WORKER_ROUTES.blob.replace(":hash", encodeURIComponent(hash));
     const lease = JSON.stringify(fence);
     return {
       async put(content, mediaType) {

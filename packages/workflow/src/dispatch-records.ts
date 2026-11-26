@@ -6,7 +6,8 @@
  *   model token and data-plane grant, the hard cap, and the frozen snapshot of the session's
  *   push records once taken (it survives the session's close);
  * - an index by fence, by the worker's claim id, and by attempt (every lease granted for it);
- * - the open leases, whose access the sweep revokes once they are no longer live;
+ * - the open leases, whose access the sweep revokes once they are no longer live, and the closed
+ *   ones whose revocation failed, which the sweep retries until every grant is gone;
  * - an upload receipt per blob a lease uploaded (`UploadReceipt` in `@agentrail/sync`);
  * - the run's accepted head per push ref, with its provenance.
  *
@@ -18,6 +19,9 @@ import type { NodeId, Sha256, StageInstance } from "@agentrail/contracts";
 import type { Fence } from "@agentrail/core";
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import type { AcceptedHead, AgentStageRequest, GitPushRecord, LeaseId } from "./contract.ts";
+
+/** The grants a lease can hold, each revoked on its own. */
+export type GrantKind = "git" | "model" | "dataPlane" | "broker";
 
 export type AccessRecord = {
   leaseId: LeaseId;
@@ -41,9 +45,21 @@ export type AccessRecord = {
   dataPlane?: { grantId: string };
   /** The frozen session's push records, taken before a report was checked or the lease closed. */
   snapshot?: { pushes: GitPushRecord[]; at: number };
-  /** Its access was revoked: why, and when. It has left the open index. */
+  /**
+   * Its access was revoked: why, and when. It leaves the open index once every grant's
+   * revocation succeeded; until then `unrevoked` names those still to retry.
+   */
   closed?: { at: number; why: "reported" | "released" | "expired" | "canceled" | "failed" };
+  /** Grants whose revocation failed (an unreachable data plane): the sweep retries them. */
+  unrevoked?: GrantKind[];
 };
+
+/** Whether two fences name the same lease, holder included. */
+export const sameFence = (a: Fence, b: Fence) =>
+  a.stream === b.stream &&
+  a.holder === b.holder &&
+  a.epoch === b.epoch &&
+  a.generation === b.generation;
 
 /** The coordinator's record of one lease upload (`UploadReceipt` in `@agentrail/sync`). */
 export type LeaseUpload = {
@@ -92,10 +108,16 @@ export function leaseRecords(store: EventStore) {
       });
     },
     get: (leaseId: string) => tx((t) => read<AccessRecord>(t, accessKey(leaseId))),
+    /**
+     * The lease `fence` names, only when every field of it matches the one granted: the index
+     * leaves out the holder, so another worker's fence with the same epoch finds nothing.
+     */
     byFence: (fence: Fence) =>
       tx(async (t) => {
         const leaseId = await read<string>(t, fenceKey(fence));
-        return leaseId === undefined ? undefined : read<AccessRecord>(t, accessKey(leaseId));
+        const r =
+          leaseId === undefined ? undefined : await read<AccessRecord>(t, accessKey(leaseId));
+        return r && sameFence(r.fence, fence) ? r : undefined;
       }),
     byClaim: (worker: string, claimId: string) =>
       tx(async (t) => {
@@ -112,7 +134,8 @@ export function leaseRecords(store: EventStore) {
         if (!r) return undefined;
         const next = change(structuredClone(r));
         await write(t, accessKey(leaseId), next);
-        if (next.closed) {
+        // A closed lease stays in the open index while a revocation is still to retry.
+        if (next.closed && !next.unrevoked?.length) {
           const open = (await read<string[]>(t, OPEN)) ?? [];
           if (open.includes(leaseId))
             await write(
@@ -132,6 +155,17 @@ export function leaseRecords(store: EventStore) {
         for (const id of ids) {
           const r = await read<AccessRecord>(t, accessKey(id));
           if (r && !r.closed) out.push(r);
+        }
+        return out;
+      }),
+    /** Closed leases with a grant whose revocation failed, to retry. */
+    unrevoked: () =>
+      tx(async (t) => {
+        const ids = (await read<string[]>(t, OPEN)) ?? [];
+        const out: AccessRecord[] = [];
+        for (const id of ids) {
+          const r = await read<AccessRecord>(t, accessKey(id));
+          if (r?.closed && r.unrevoked?.length) out.push(r);
         }
         return out;
       }),

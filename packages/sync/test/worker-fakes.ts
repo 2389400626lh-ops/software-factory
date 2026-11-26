@@ -13,24 +13,35 @@ import {
   type PeerRequest,
   type PeerResponse,
   type PeerTransport,
-  SYNC_PREFIX,
   type SyncRoutes,
 } from "../src/contract.ts";
 
 /**
  * A transport straight into the coordinator's routes, as `identity` (what the transport proved).
- * `lose(n)` makes the next `n` requests reach the coordinator and act, and their answers vanish.
+ * Like the real transports it sends the path as given, so a client that leaves out the route's
+ * prefix fails here as it would in production. `lose(n)` makes the next `n` requests reach the
+ * coordinator and act, and their answers vanish.
  */
 export function loopback(routes: () => SyncRoutes, identity: PeerIdentity) {
   let losing = 0;
   let down = false;
+  /** Per route: the next answers to lose after the coordinator acted, or requests to drop. */
+  const faults: { path: string; n: number; how: "lose" | "drop" }[] = [];
+  const fault = (path: string) => {
+    const f = faults.find((x) => x.n > 0 && path.startsWith(x.path));
+    if (f) f.n -= 1;
+    return f?.how;
+  };
   const requests: string[] = [];
   const transport: PeerTransport = {
     async request(_peer, request: PeerRequest) {
       if (down) return { ok: false, error: { code: "unreachable", message: "coordinator down" } };
+      const how = fault(request.path);
+      if (how === "drop")
+        return { ok: false, error: { code: "unreachable", message: "the request was lost" } };
       const inbound: InboundPeerRequest = {
         method: request.method,
-        path: `${SYNC_PREFIX}${request.path}`,
+        path: request.path,
         headers: Object.fromEntries(
           Object.entries({ ...request.headers, [NODE_HEADER]: identity.node }).map(([k, v]) => [
             k.toLowerCase(),
@@ -42,8 +53,8 @@ export function loopback(routes: () => SyncRoutes, identity: PeerIdentity) {
       };
       requests.push(inbound.path);
       const answer: PeerResponse = await routes().handle(identity, inbound);
-      if (losing > 0) {
-        losing -= 1;
+      if (losing > 0 || how === "lose") {
+        if (how !== "lose") losing -= 1;
         return { ok: false, error: { code: "timeout", message: "the answer was lost" } };
       }
       return {
@@ -61,6 +72,14 @@ export function loopback(routes: () => SyncRoutes, identity: PeerIdentity) {
     requests,
     lose(n = 1) {
       losing = n;
+    },
+    /** The next `n` answers to requests under `path` are lost after the coordinator acted. */
+    loseOn(path: string, n = 1) {
+      faults.push({ path, n, how: "lose" });
+    },
+    /** The next `n` requests under `path` never reach the coordinator. */
+    dropOn(path: string, n = 1) {
+      faults.push({ path, n, how: "drop" });
     },
     /** The coordinator is unreachable (stopped, or the laptop is offline). */
     offline(value = true) {
@@ -86,9 +105,17 @@ const ZERO = "0".repeat(40);
  * factory-net's git proxy, as far as leases go: sessions per attempt, exact refs only, an expiry
  * on its own clock that `extend` moves later (never past the cap), `freeze`, and push records
  * kept after the session closes. `push` is the sandbox pushing through a session's URL.
+ *
+ * Options: `maxRecords` keeps that many records per session and then, as factory-net does, one
+ * summary marked `record_limit`; `freeze: false` is a proxy without `freeze`; `onFreeze` runs
+ * while a freeze is in progress (a slow one).
  */
-export function fakeGitProxy(clock: { now: number }) {
+export function fakeGitProxy(
+  clock: { now: number },
+  options: { maxRecords?: number; freeze?: boolean; onFreeze?: () => void } = {},
+) {
   const sessions = new Map<string, Session>();
+  const dropped = new Map<string, { n: number; at: number }>();
   let n = 0;
   const fail = (code: string, message: string) => ({
     ok: false as const,
@@ -119,7 +146,19 @@ export function fakeGitProxy(clock: { now: number }) {
     },
     async pushes(id) {
       const s = sessions.get(id);
-      return s ? { ok: true, value: structuredClone(s.pushes) } : fail("not_found", "no session");
+      if (!s) return fail("not_found", "no session");
+      const records = structuredClone(s.pushes);
+      const d = dropped.get(id);
+      if (d)
+        records.push({
+          ref: "[omitted]",
+          oldSha: "",
+          newSha: "",
+          at: d.at,
+          accepted: false,
+          reason: `record_limit: ${d.n} updates omitted`,
+        });
+      return { ok: true, value: records };
     },
     async close(id) {
       const s = sessions.get(id);
@@ -136,10 +175,12 @@ export function fakeGitProxy(clock: { now: number }) {
     async freeze(id) {
       const s = sessions.get(id);
       if (!s) return fail("not_found", "no session");
+      options.onFreeze?.();
       s.frozen = true;
       return { ok: true, value: { frozen: true } };
     },
   };
+  if (options.freeze === false) delete (proxy as Partial<typeof proxy>).freeze;
   return {
     proxy,
     session: (id: string) => sessions.get(id),
@@ -173,7 +214,10 @@ export function fakeGitProxy(clock: { now: number }) {
         accepted: reason === undefined,
         ...(reason ? { reason } : {}),
       };
-      s.pushes.push(record);
+      if (options.maxRecords !== undefined && s.pushes.length >= options.maxRecords) {
+        const d = dropped.get(id) ?? { n: 0, at: 0 };
+        dropped.set(id, { n: d.n + 1, at: clock.now });
+      } else s.pushes.push(record);
       if (record.accepted) s.head[ref] = sha;
       return { ok: true, value: record };
     },
@@ -195,7 +239,13 @@ export function fakeDataPlane(clock: { now: number }) {
     }
   >();
   let failing = 0;
+  let ambiguous = 0;
+  let revokeFailing = 0;
   const ok = { ok: true as const, value: undefined };
+  const down = {
+    ok: false as const,
+    error: { code: "unavailable", message: "factory-net is down" },
+  };
   return {
     plane: {
       async installGrant(grant: {
@@ -207,9 +257,14 @@ export function fakeDataPlane(clock: { now: number }) {
       }): Promise<Result<void>> {
         if (failing > 0) {
           failing -= 1;
-          return { ok: false, error: { code: "unavailable", message: "factory-net is down" } };
+          return down;
         }
         grants.set(grant.id, { ...grant, revoked: false });
+        if (ambiguous > 0) {
+          // Installed, but the answer says otherwise (a reply lost after the install).
+          ambiguous -= 1;
+          return down;
+        }
         return ok;
       },
       async renewGrant(id: string, expiresAt: number): Promise<Result<void>> {
@@ -220,12 +275,17 @@ export function fakeDataPlane(clock: { now: number }) {
         return ok;
       },
       async revokeGrant(id: string): Promise<Result<void>> {
+        if (revokeFailing > 0) {
+          revokeFailing -= 1;
+          return down;
+        }
         const g = grants.get(id);
         if (g) g.revoked = true;
         return ok;
       },
     },
     grant: (id: string) => grants.get(id),
+    grants: () => [...grants.entries()].map(([id, g]) => ({ id, ...g })),
     /** Whether a request from `peerId` for the session would be forwarded now. */
     allows(peerId: string, gitSessionId: string) {
       return [...grants.values()].some(
@@ -238,6 +298,14 @@ export function fakeDataPlane(clock: { now: number }) {
     },
     failNext(n = 1) {
       failing = n;
+    },
+    /** The next `n` installs take effect but answer that they failed. */
+    ambiguousNext(n = 1) {
+      ambiguous = n;
+    },
+    /** The next `n` revocations fail, leaving the grant in place. */
+    failRevokes(n = 1) {
+      revokeFailing = n;
     },
   };
 }

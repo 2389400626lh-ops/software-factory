@@ -11,6 +11,7 @@ import {
   type EffectRequest,
   type EffectResult,
   type FactoryDocument,
+  guaranteeOf,
   scriptedEffectors,
 } from "../src/index.ts";
 import { owner, REPO, requester, setup } from "./fixture.ts";
@@ -299,6 +300,34 @@ describe("an outcome a lookup can't settle goes to a person (ADR-0018)", () => {
     expect((await third.t.checkLog()).matches).toBe(true);
   });
 
+  it("resolves a plain retry of a run blocked as outcome_unknown to the stored effect (H4)", async () => {
+    const first = await firstProcess();
+    const { t, forge } = first;
+    forge.failLookups("github.open_pull_request", 3);
+    const runId = await t.submit();
+    await t.drain();
+    first.clock.now += 30_000;
+    await t.drain();
+    first.clock.now += 60_000;
+    await t.drain();
+    const key = `${runId}:open_pr:1:github.open_pull_request`;
+    expect((await t.view(runId)).current).toMatchObject({ reason: "outcome_unknown", effect: key });
+    // A person presses retry without naming the effect: the same key, not a new attempt.
+    expect(await t.coordinator.act(runId, { kind: "retry" }, owner, "plain-retry-1")).toEqual({
+      ok: true,
+      value: undefined,
+    });
+    const requested = (await t.events(runId)).filter((e) => e.type === "effect.requested");
+    expect(requested.at(-1)?.payload).toMatchObject({ idempotencyKey: key });
+    await t.drain();
+    const v = await t.view(runId);
+    expect(v.effects[key]?.status).toBe("succeeded");
+    expect(v.attempts.open_pr).toBe(1);
+    expect(Object.keys(v.effects).some((k) => k.includes(":open_pr:2:"))).toBe(false);
+    expect(forge.written("github.open_pull_request")).toBe(1);
+    expect(v.current).toMatchObject({ kind: "approval", stage: { id: "review" } });
+  });
+
   it("gives a retried effect three more tries before it blocks again", async () => {
     const first = await firstProcess();
     const { t, forge } = first;
@@ -394,15 +423,35 @@ describe("a store this coordinator may not write", () => {
   });
 });
 
-describe("an effector passed without its declaration", () => {
-  it("is idempotent when it requires approval, so a merge keeps its checks_pending wait", async () => {
-    // As `factory up` passes the engine its effectors: names and approval needs only.
+describe("an effector passed without its declaration (M6)", () => {
+  it("is refused at startup when it requires approval; without approval it reads as lookup", async () => {
     const scripted = scriptedEffectors();
     const undeclared = scripted.map(({ guarantee: _g, ...rest }) => rest) as Effector[];
-    const t = await setup({ effectors: undeclared });
+    // As a composition root that drops the declarations would pass them.
+    await expect(setup({ effectors: undeclared })).rejects.toThrow(
+      /github\.merge_pull_request requires approval, so it must declare its guarantee/,
+    );
+    // The engine alone (no scheduler) reads an undeclared approval effector cautiously.
+    const t = await setup();
+    const deps = {
+      effectors: {
+        requiresApproval: (name: string) => name === "custom.deploy",
+        guarantee: () => undefined,
+      },
+    };
+    expect(guaranteeOf(deps, "custom.deploy")).toBe("lookup");
+    expect(guaranteeOf(deps, "custom.note")).toBe("lookup");
+    expect(guaranteeOf(t.engine.deps, "github.merge_pull_request")).toBe("idempotent");
+  });
+
+  it("keeps a declared merge's checks_pending wait, past the three tries a lookup gets", async () => {
+    // As `factory up` passes the engine its effectors: names, approval needs and guarantees.
+    const scripted = scriptedEffectors();
+    const shapes = scripted.map((e) => ({ ...e }) as Effector);
+    const t = await setup({ effectors: shapes });
     t.engine.deps.mergeChecksPollMs = 10_000;
     t.engine.deps.mergeChecksMs = 55_000;
-    const merge = undeclared.find((e) => e.name === "github.merge_pull_request");
+    const merge = shapes.find((e) => e.name === "github.merge_pull_request");
     if (!merge) throw new Error("no merge effector");
     let pending = 4;
     const apply = merge.apply.bind(merge);
