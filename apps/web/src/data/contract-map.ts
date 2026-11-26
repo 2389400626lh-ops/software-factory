@@ -558,6 +558,17 @@ export const NARRATED_EVENT_TYPES = [
   "blackboard.note_appended",
   "change.resolved",
   "change.reverted",
+  "directory.initialized",
+  "user.added",
+  "user.updated",
+  "user.roles_set",
+  "user.identity_bound",
+  "user.identity_unbound",
+  "user.deactivated",
+  "user.reactivated",
+  "group.put",
+  "group.removed",
+  "directory.default_role_set",
   "ledger.entry_imported",
 ] as const satisfies readonly EventType[];
 
@@ -763,6 +774,40 @@ export function narrate(e: FactoryEvent): Narrative {
         kind: "system",
         text: `Change reverted${e.payload.revertSha ? ` in ${e.payload.revertSha.slice(0, 7)}` : ""}`,
         detail: `Detected by ${e.payload.detectedBy.replace("_", " ")}${e.payload.reason ? `: ${e.payload.reason}` : ""}`,
+      };
+    case "directory.initialized":
+      return { kind: "human", text: `Initialized the directory with owner ${e.payload.owner}` };
+    case "user.added":
+      return { kind: "human", text: `Added ${e.payload.user.id} to the directory` };
+    case "user.updated":
+      return { kind: "human", text: `Updated the display name for ${e.payload.id}` };
+    case "user.roles_set":
+      return {
+        kind: "human",
+        text: `Set roles for ${e.payload.id} to ${e.payload.roles.join(", ")}`,
+      };
+    case "user.identity_bound":
+      return {
+        kind: "human",
+        text: `Bound a ${e.payload.identity.kind} identity to ${e.payload.id}`,
+      };
+    case "user.identity_unbound":
+      return {
+        kind: "human",
+        text: `Unbound a ${e.payload.identity.kind} identity from ${e.payload.id}`,
+      };
+    case "user.deactivated":
+      return { kind: "human", text: `Deactivated ${e.payload.id}` };
+    case "user.reactivated":
+      return { kind: "human", text: `Reactivated ${e.payload.id}` };
+    case "group.put":
+      return { kind: "human", text: `Saved directory group ${e.payload.group.id}` };
+    case "group.removed":
+      return { kind: "human", text: `Removed directory group ${e.payload.id}` };
+    case "directory.default_role_set":
+      return {
+        kind: "human",
+        text: `${e.payload.role ? "Set the default role to viewer" : "Cleared the default role"}`,
       };
     case "ledger.entry_imported":
       return {

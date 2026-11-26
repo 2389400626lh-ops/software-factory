@@ -179,6 +179,7 @@ export function codeOwnerPrincipals(
   file: CodeOwners,
   paths: readonly string[],
   teams: Record<string, Principal[]> | undefined,
+  resolveTeam = (slug: string) => teamMembers(teams, slug),
 ): { principals: Principal[]; notes: string[] } {
   const principals: Principal[] = [];
   const notes: string[] = [];
@@ -189,7 +190,7 @@ export function codeOwnerPrincipals(
         principals.push({ kind: "user", id: owner.login });
         continue;
       }
-      const members = teamMembers(teams, owner.slug);
+      const members = resolveTeam(owner.slug);
       if (members) principals.push(...members.filter((m) => m.kind === "user"));
       else unknownTeams.add(owner.slug);
     }
