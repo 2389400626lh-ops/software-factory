@@ -21,6 +21,13 @@ export interface ProxyInit {
   method?: string;
   headers?: Record<string, string>;
   body?: string | Uint8Array;
+  /** Overrides the client's timeout for this request: a long-poll waits longer than 10 s. */
+  timeoutMs?: number;
+  /**
+   * Cancels the request: its connection to factory-net is closed, which ends the proxied call to
+   * the peer, and the result is `aborted`.
+   */
+  signal?: AbortSignal;
 }
 
 /** A response from a tailnet peer, relayed through factory-net. */
@@ -48,7 +55,8 @@ export interface NetClient {
    * Call a tailnet peer through this node, e.g. `http://worker-1/runs`.
    * The host is a MagicDNS name, short hostname or tailnet IP. Any HTTP
    * status the peer returns is `ok: true`; `ok: false` means factory-net
-   * could not deliver the request (policy, offline peer, bad target).
+   * could not deliver the request (policy, offline peer, bad target), or
+   * the caller gave up (`timeout`, or `aborted` by `init.signal`).
    */
   fetch(url: string, init?: ProxyInit): Promise<Result<ProxyResponse>>;
   /** Poll /status until the node is on the tailnet. */
@@ -93,7 +101,8 @@ export function createNetClient(opts: NetClientOptions): NetClient {
         socketPath: opts.socketPath,
         method: init.method ?? "GET",
         path,
-        timeoutMs,
+        timeoutMs: init.timeoutMs ?? timeoutMs,
+        ...(init.signal === undefined ? {} : { signal: init.signal }),
         ...(init.headers === undefined ? {} : { headers: init.headers }),
         ...(init.body === undefined ? {} : { body: init.body }),
       });
