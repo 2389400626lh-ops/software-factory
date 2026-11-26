@@ -9,11 +9,25 @@
  * Setup prepares the checkout; it is not part of the change. What it leaves untracked is added
  * to `.git/info/exclude`, so neither the factory's commit nor the agent's `git status` picks it
  * up, and an attempt whose setup changed a tracked file fails.
+ *
+ * The exclusions are exact. A file name is handled as bytes, each path gets a pattern that
+ * matches that path and no other, and a name no pattern can hold (one with a line break) fails
+ * setup. When there are too many files for a pattern each, their directories are excluded whole
+ * and the list of what setup left is kept (`SetupDirectories`), so the commit still takes the
+ * files the agent adds there.
  */
 import type { Sandbox } from "@agentrail/sandbox";
 import { type CommandResult, OUTPUT_LIMIT, tail } from "./commands.ts";
 import { fail, messageOf, ok, type StageError, type Step } from "./errors.ts";
-import { type Git, head, REPO_DIR } from "./git.ts";
+import {
+  type Git,
+  head,
+  LISTING_LIMIT,
+  REPO_DIR,
+  type SetupDirectories,
+  showPath,
+  untrackedPaths,
+} from "./git.ts";
 
 /** Every way the setup step ends an attempt, a timeout included. */
 export const SETUP_FAILED = "runner_setup_failed";
@@ -131,54 +145,61 @@ export function seconds(ms: number): string {
   return `${(Math.max(0, ms) / 1000).toFixed(1).replace(/\.0$/, "")} s`;
 }
 
-export type SetupChanges = {
-  /** Paths git does not track and does not ignore. */
-  untracked: string[];
-  /** Tracked paths that were modified, deleted, renamed or staged. */
-  tracked: string[];
-};
-
-/** Reads `git status --porcelain=v1 -z`. */
-export function parseStatus(porcelain: string): SetupChanges {
-  const untracked: string[] = [];
-  const tracked: string[] = [];
+/** Reads `git status --porcelain=v1 -z`: the paths of its entries, as text for a message. */
+export function parseStatus(porcelain: string): string[] {
+  const paths: string[] = [];
   const entries = porcelain.split("\0");
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i] as string;
     if (entry.length < 4) continue;
-    const path = entry.slice(3);
-    if (entry.startsWith("??")) {
-      untracked.push(path);
-      continue;
-    }
-    tracked.push(path);
+    paths.push(entry.slice(3));
     // A rename or a copy is followed by the path it came from.
     if (entry[0] === "R" || entry[0] === "C") i++;
   }
-  return { untracked, tracked };
+  return paths;
 }
 
 /**
- * The `.git/info/exclude` line for exactly one path from the repository root. A pattern
- * can't hold a line break, so `?` stands in for one.
+ * The `.git/info/exclude` line that matches exactly one path from the repository root, given
+ * and returned as bytes (one character each, see `unquotePath`). `undefined` when no line can:
+ * git reads the file a line at a time, so a pattern can't hold a line break.
+ *
+ * Every byte stands for itself. The pattern characters are escaped; a carriage return goes in
+ * a bracket, because git drops one at the end of a line; and trailing spaces are escaped,
+ * because git trims them.
  */
-export function excludePattern(path: string): string {
+export function excludePattern(path: string): string | undefined {
+  if (path.includes("\n")) return undefined;
   const escaped = path
     .replace(/[\\*?[\]]/g, "\\$&")
-    .replace(/[\r\n]/g, "?")
+    .replace(/\r/g, "[\r]")
     .replace(/ +$/, (spaces) => "\\ ".repeat(spaces.length));
   return `/${escaped}`;
 }
 
+/** A few of the paths, for a message. A line end in a name shows as `\n` or `\r`. */
 function listed(paths: readonly string[]): string {
-  const shown = paths.slice(0, LISTED_PATHS).map((path) => plain(path).slice(0, 200));
+  const shown = paths
+    .slice(0, LISTED_PATHS)
+    .map((path) => plain(path.replace(/\n/g, "\\n").replace(/\r/g, "\\r")).slice(0, 200));
   const more = paths.length - shown.length;
   return `${shown.join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
 }
 
+function bytesOf(text: string): Uint8Array {
+  return Uint8Array.from(text, (char) => char.charCodeAt(0));
+}
+
+export type SetupLeft = {
+  /** How many paths were added to `.git/info/exclude`. */
+  excluded: number;
+  /** Set when directories were excluded whole: what the commit needs to stay exact. */
+  directories?: SetupDirectories;
+};
+
 /**
  * After the setup commands: fails if they changed the repository, and otherwise appends
- * every untracked path they left to `.git/info/exclude`. Returns how many it excluded.
+ * every untracked path they left to `.git/info/exclude`.
  *
  * Ignored paths (`node_modules/` in most repositories) are not listed and need no line.
  * Nothing here is retryable: the same commands on the same commit leave the same files.
@@ -187,8 +208,13 @@ export async function excludeSetupFiles(
   sandbox: Sandbox,
   git: Git,
   input: { runner: string; start: string },
-): Promise<Step<number>> {
+): Promise<Step<SetupLeft>> {
   const unchanged = "setup must not change the repository, only add untracked or ignored files";
+  const tooMany = fail(
+    SETUP_FAILED,
+    `runner ${input.runner} setup left more untracked paths than can be excluded from the change. Add what it creates to .gitignore`,
+    false,
+  );
   const current = await head(git);
   if (!current.ok) return current;
   if (current.value !== input.start) {
@@ -198,49 +224,77 @@ export async function excludeSetupFiles(
       false,
     );
   }
-  const status = (untracked: "all" | "normal") =>
-    git(["status", "--porcelain=v1", "-z", `--untracked-files=${untracked}`]);
-  // Every file by name, so that only what setup made is excluded. A tree too large to list
-  // that way (a vendored directory the repository does not ignore) is excluded by directory.
-  let listing = await status("all");
-  if (listing.code === 0 && listing.stdout.length >= OUTPUT_LIMIT) listing = await status("normal");
-  if (listing.code !== 0) {
+  const status = await git(["status", "--porcelain=v1", "-z", "--untracked-files=no"]);
+  if (status.code !== 0) {
     return fail(
       "git_failed",
-      `git status failed after runner setup: ${listing.error ?? (tail(listing.stderr) || `exit ${listing.code}`)}`,
+      `git status failed after runner setup: ${status.error ?? (tail(status.stderr) || `exit ${status.code}`)}`,
       true,
     );
   }
-  if (listing.stdout.length >= OUTPUT_LIMIT) {
+  const tracked = parseStatus(status.stdout);
+  if (tracked.length > 0) {
     return fail(
       SETUP_FAILED,
-      `runner ${input.runner} setup left more untracked paths than can be excluded from the change. Add what it creates to .gitignore`,
+      `runner ${input.runner} setup changed tracked files (${listed(tracked)}): ${unchanged}`,
       false,
     );
   }
-  const changes = parseStatus(listing.stdout);
-  if (changes.tracked.length > 0) {
+  // Every file by name, so that only what setup made is excluded.
+  const files = await untrackedPaths(git, ["--exclude-standard"], LISTING_LIMIT);
+  if (!files.ok) return files;
+  if (!files.value) return tooMany;
+  let entries = files.value;
+  let directories: SetupDirectories | undefined;
+  // A pattern for each of very many files would make every `git status` slow. A tree that large
+  // (a vendored directory the repository does not ignore) is excluded by directory, and the
+  // names above are kept to tell setup's files from the ones the agent adds there.
+  if (entries.reduce((size, entry) => size + entry.line.length + 1, 0) >= OUTPUT_LIMIT) {
+    const byDirectory = await untrackedPaths(
+      git,
+      ["--exclude-standard", "--directory", "--no-empty-directory"],
+      OUTPUT_LIMIT,
+    );
+    if (!byDirectory.ok) return byDirectory;
+    if (!byDirectory.value) return tooMany;
+    const left = new Set(entries.map((entry) => entry.path));
+    entries = byDirectory.value;
+    directories = {
+      // A directory that is in the list of files is another repository: git lists it whole.
+      directories: entries
+        .map((entry) => entry.path)
+        .filter((path) => path.endsWith("/") && !left.has(path)),
+      files: left,
+    };
+  }
+  if (entries.length === 0) return ok({ excluded: 0 });
+  const patterns: string[] = [];
+  const unwritable: string[] = [];
+  for (const { path } of entries) {
+    const pattern = excludePattern(path);
+    if (pattern === undefined) unwritable.push(showPath(path));
+    else patterns.push(pattern);
+  }
+  if (unwritable.length > 0) {
     return fail(
       SETUP_FAILED,
-      `runner ${input.runner} setup changed tracked files (${listed(changes.tracked)}): ${unchanged}`,
+      `runner ${input.runner} setup left paths with a line break in their names (${listed(unwritable)}), which git can't exclude from the change exactly. Have setup not create them, or add their directory to .gitignore`,
       false,
     );
   }
-  if (changes.untracked.length === 0) return ok(0);
   try {
-    const bytes = await sandbox.files.read(EXCLUDE_FILE, EXCLUDE_READ_LIMIT);
+    const existing = await sandbox.files.read(EXCLUDE_FILE, EXCLUDE_READ_LIMIT);
     // A longer file would come back cut, and writing it back would drop its other lines.
-    if (bytes.byteLength >= EXCLUDE_READ_LIMIT) throw new Error("the exclude file is too large");
-    let existing = new TextDecoder().decode(bytes);
-    if (existing && !existing.endsWith("\n")) existing += "\n";
-    const lines = [
-      "# Left by the runner's setup commands. Not part of the change.",
-      ...changes.untracked.map(excludePattern),
-    ];
-    await sandbox.files.write(
-      EXCLUDE_FILE,
-      new TextEncoder().encode(`${existing}${lines.join("\n")}\n`),
+    if (existing.byteLength >= EXCLUDE_READ_LIMIT) throw new Error("the exclude file is too large");
+    const unfinished = existing.byteLength > 0 && existing[existing.byteLength - 1] !== 0x0a;
+    // Bytes in, bytes out: a name that is not UTF-8 is excluded as it is, not as text.
+    const added = bytesOf(
+      `${unfinished ? "\n" : ""}# Left by the runner's setup commands. Not part of the change.\n${patterns.join("\n")}\n`,
     );
+    const content = new Uint8Array(existing.byteLength + added.byteLength);
+    content.set(existing);
+    content.set(added, existing.byteLength);
+    await sandbox.files.write(EXCLUDE_FILE, content);
   } catch (error) {
     return fail(
       "sandbox_failed",
@@ -248,5 +302,9 @@ export async function excludeSetupFiles(
       true,
     );
   }
-  return ok(changes.untracked.length);
+  return ok(
+    directories && directories.directories.length > 0
+      ? { excluded: patterns.length, directories }
+      : { excluded: patterns.length },
+  );
 }

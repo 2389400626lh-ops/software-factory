@@ -60,6 +60,7 @@ import {
   push,
   REPO_DIR,
   remoteTip,
+  type SetupDirectories,
   SIGN_OFF_HOOK,
 } from "./git.ts";
 import { defaultHarnessModel } from "./harnesses.ts";
@@ -111,6 +112,7 @@ import {
   setupFailure,
   setupStep,
 } from "./setup.ts";
+import { signOffHistory } from "./sign-off.ts";
 import { type FetchedSkill, fetchSkills, renderSkills, type SkillFetcher } from "./skills.ts";
 
 export type HarnessFactoryContext = {
@@ -394,6 +396,8 @@ class Attempt {
   setupStop: AbortController | undefined;
   /** True from the first setup command until what setup left is excluded from git. */
   setupPending = false;
+  /** Set when setup's files are excluded by directory: what the commit needs to stay exact. */
+  setupDirectories: SetupDirectories | undefined;
   configDir = "";
   baseUsage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
   summary: string | undefined;
@@ -1068,8 +1072,8 @@ class Attempt {
       signal: this.halt.signal,
       redact: (t) => this.guard.redact(t),
     });
-    const boundedGit: Git = (args, stdin) =>
-      this.wait("sandbox_timeout", "run sandbox git command", () => git(args, stdin));
+    const boundedGit: Git = (args, stdin, options) =>
+      this.wait("sandbox_timeout", "run sandbox git command", () => git(args, stdin, options));
     this.git = boundedGit;
     const checked = await checkout(sandbox, boundedGit, {
       remoteUrl: session.remoteUrl,
@@ -1161,9 +1165,11 @@ class Attempt {
       return excluded;
     }
     this.setupPending = false;
+    this.setupDirectories = excluded.value.directories;
+    const count = excluded.value.excluded;
     const left =
-      excluded.value > 0
-        ? ` It left ${excluded.value} untracked path${excluded.value === 1 ? "" : "s"}, excluded from the change.`
+      count > 0
+        ? ` It left ${count} untracked path${count === 1 ? "" : "s"}, excluded from the change.`
         : "";
     this.notes.push(`Runner setup ran ${commandCount} in ${took()}.${left}`);
     return ok(undefined);
@@ -1549,7 +1555,7 @@ class Attempt {
       if (output.kind === "change") {
         const git = this.git;
         if (!git) return fail("internal_error", "no checkout", false);
-        const changed = await changedPaths(git);
+        const changed = await changedPaths(git, this.setupDirectories);
         if (!changed.ok) return changed;
         const current = await head(git);
         if (!current.ok) return current;
@@ -1672,7 +1678,10 @@ class Attempt {
     return ok(undefined);
   }
 
-  /** Commits what the agent left, pushes to `pushRef` and confirms the push with the proxy. */
+  /**
+   * Commits what the agent left, makes every commit pass the DCO rule (`signOffHistory`), pushes
+   * to `pushRef` and confirms the push with the proxy.
+   */
   async pushChange(message: string): Promise<Step<{ headSha: string } | undefined>> {
     this.setStep("push");
 
@@ -1680,15 +1689,31 @@ class Attempt {
     const git = this.git;
     const session = this.gitSession;
     if (!git || !session || !request.pushRef) return ok(undefined);
+    const identity = this.deps.botIdentity ?? DEFAULT_BOT_IDENTITY;
     const committed = await commitAll(git, {
       base: this.checkedOut?.start ?? request.repo.baseSha,
       message,
-      identity: this.deps.botIdentity ?? DEFAULT_BOT_IDENTITY,
+      identity,
+      ...(this.setupDirectories ? { setup: this.setupDirectories } : {}),
     });
     if (!committed.ok) return committed;
-    const headSha = committed.value;
-    if (headSha === request.repo.baseSha) return ok(undefined);
+    if (committed.value === request.repo.baseSha) return ok(undefined);
     const expected = this.checkedOut?.continued;
+    // The DCO rule CI enforces on the pull request, on exactly what is about to be pushed.
+    const signed = await signOffHistory(git, {
+      base: request.repo.baseSha,
+      head: committed.value,
+      identity,
+      ...(expected ? { pushed: expected } : {}),
+    });
+    if (!signed.ok) return signed;
+    if (signed.value.added > 0) {
+      const count = signed.value.added;
+      this.notes.push(
+        `Added the factory's Signed-off-by to ${count} commit${count === 1 ? "" : "s"} the agent made without one.`,
+      );
+    }
+    const headSha = signed.value.head;
     if (headSha === expected) {
       // An up-to-date push creates no receive-pack record in this new session.
       const current = await remoteTip(git, session.remoteUrl, request.pushRef);

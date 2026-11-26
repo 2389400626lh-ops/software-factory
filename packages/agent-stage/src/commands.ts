@@ -40,7 +40,16 @@ async function drain(stream: AsyncIterable<Uint8Array>, limit: number): Promise<
   return text.length > limit ? text.slice(0, limit) : text;
 }
 
-/** The end of a stream, for a command whose last lines say why it failed. */
+/** What `keep: "tail"` returns for a cut stream whose kept end holds no whole line. */
+export const LINE_TOO_LONG = "[output dropped: a line longer than the kept end of the stream]";
+
+/**
+ * The end of a stream, for a command whose last lines say why it failed.
+ *
+ * A cut stream starts in the middle of a line, and that first piece is dropped, never returned:
+ * it may be half a secret, which no redaction can recognise. So what comes back is whole lines
+ * only, and a caller that redacts it sees every secret in it complete.
+ */
 async function drainTail(stream: AsyncIterable<Uint8Array>, limit: number): Promise<string> {
   const decoder = new TextDecoder();
   let text = "";
@@ -56,9 +65,9 @@ async function drainTail(stream: AsyncIterable<Uint8Array>, limit: number): Prom
   text += decoder.decode();
   if (text.length > limit) trim();
   if (!cut) return text;
-  // The first line is now partial. Drop it: half a secret is one no redaction can recognise.
   const lineEnd = text.search(/[\r\n]/);
-  return lineEnd === -1 ? text : text.slice(lineEnd + 1);
+  // No line end: all that is left is the end of one long line, with nothing whole to keep.
+  return lineEnd === -1 ? LINE_TOO_LONG : text.slice(lineEnd + 1);
 }
 
 export async function runCommand(
