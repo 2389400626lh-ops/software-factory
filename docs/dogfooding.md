@@ -38,15 +38,18 @@ Items marked **(owner)** need the owner's approval or the owner's account.
    The models are Claude Sonnet 5.5 for triage, and Claude Opus 5.5 for plan and implement.
 
    **There is no token cap to configure.** `factory up` gives every run a fixed cap of 50,000,000 tokens.
-2. **(owner) `ANTHROPIC_API_KEY`** goes only in the environment of the shell that starts `factory up`: type or paste it there, or use a password manager's run wrapper. Never write it into a file, `.env`, `.factory/` or shell history. The model proxy holds it in memory; sandboxes never see it.
+2. **(owner) `ANTHROPIC_API_KEY`** goes only in the environment of the shell that starts `factory up`. Read it at a hidden prompt (step 7), or start `factory up` through a password manager's run wrapper. Never write it into a file, `.env`, `.factory/` or a command line, where it would land in shell history. The model proxy holds it in memory; sandboxes never see it.
 3. **(owner) A price table**, so the model proxy enforces the dollar caps. Without one, the proxy enforces only the token cap, though the `claude` CLI still stops at the run's remaining dollars by its own count. Save this as `.factory-local/prices.json` (git ignores it), after you check the numbers against Anthropic's pricing page. They are list prices in USD per million tokens, from November 2026:
 
    ```json
    {
      "anthropic/claude-opus-5-5": { "inputPerMTok": 4, "outputPerMTok": 20, "cacheReadPerMTok": 0.2, "cacheWritePerMTok": 5 },
-     "anthropic/claude-sonnet-5-5": { "inputPerMTok": 2, "outputPerMTok": 10, "cacheReadPerMTok": 0.1, "cacheWritePerMTok": 2.5 }
+     "anthropic/claude-sonnet-5-5": { "inputPerMTok": 2, "outputPerMTok": 10, "cacheReadPerMTok": 0.1, "cacheWritePerMTok": 2.5 },
+     "*": { "inputPerMTok": 4, "outputPerMTok": 20, "cacheReadPerMTok": 0.2, "cacheWritePerMTok": 5 }
    }
    ```
+
+   **Why the `"*"` entry.** `factory up` also loads the built-in `dev.issue-to-pr@1`, which this repository's version 2 extends. Its agent stages name no model, so without a fallback price, startup warns `max_cost_usd is set on dev.issue-to-pr@1, which has agent stage(s) without an explicit model and no "*" fallback price`. That warning is about the built-in workflow, not this repository's runs, which name every model. The `"*"` entry, at Opus 5.5's price, silences it and prices any model the table doesn't name.
 4. **(owner) The GitHub App.**
    1. Create it: `bun packages/cli/src/bin.ts github-app create --org agentrail-co --preset 1b`.
    2. Install it on `agentrail-co/software-factory` only.
@@ -74,13 +77,19 @@ Items marked **(owner)** need the owner's approval or the owner's account.
 7. **(owner) Start the factory** from that checkout. It reads `.factory/` from the directory it starts in, so pull `main` and restart it after a configuration change.
 
    ```sh
+   read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
    bun packages/cli/src/bin.ts up --agents --owner <your GitHub login> --prices .factory-local/prices.json
    ```
+
+   - **The key.** The first line waits for you to paste the key and press Enter. Nothing shows as you paste, and the key stays out of your shell history. It lasts until you close the terminal. A password manager's run wrapper, which puts the key in one process's environment, works too.
+   - **A restart applies configuration to new runs only.** A run keeps the workflow, gates and limits it started with. Raising `max_cost_usd` and restarting doesn't help a run that is already over it.
 
    - **Why `--owner` matters.** It makes your label, your GitHub reviews and your web-app actions one person. Without it you can't approve your own plan: the plan approval goes to whoever labelled the issue.
    - **Read the startup warnings.** There should be none about prices, a missing model key or a pool.
 8. **(owner) Create the `factory` label** on the repository. No issue can start a run before it exists.
-9. **The first issue.** This is a suggestion: keep it small and low risk, such as "Fix a typo in docs/ci.md". A docs-only change is low risk, so it skips the plan, and its gates are quick.
+9. **The first issue.** This is a suggestion: a small bug whose fix comes with a regression test. For example: a function in one package that returns the wrong value for an edge case, where the issue says what the right value is. The agent writes a test that fails before the fix and passes after it. That's what `fail_to_pass` checks, so the run can reach your review.
+
+   **Don't start with a docs-only change.** The workflow always runs `fail_to_pass`, and a change with no new or changed test file makes it **inconclusive**. It is `soft_mandatory`, so the run then waits for a person to settle it. Only the owner can settle a gate, through the API's `resolve_gate` action (the web app has no button for it yet), and not on an issue the owner labelled. In solo mode, that means nobody can. **Re-run gate** gives the same result. If a docs-only run reaches that point, cancel it. Its `factory/<run>/…` branch stays, so you can open a pull request from it yourself. Make docs changes by hand until the workflow skips `fail_to_pass` for them.
    1. Label it `factory`.
    2. Follow the run in the web app.
    3. Approve the change in the web app. If `CI passed` is still running, the factory turns on GitHub auto-merge for exactly that head, and GitHub merges once CI is green.
@@ -97,6 +106,8 @@ Items marked **(owner)** need the owner's approval or the owner's account.
   Nothing is lost: the event log stays in `.factory-local/`. The next `factory up --agents` picks each run up where it was. An interrupted attempt starts again from its last saved state, and what it pushed to the run's branch is kept. The money it had spent still counts against the run. Approvals keep waiting.
 - **Remove the label** from an issue, or delete it from the repository, so that no new run starts. A run that has already started goes on; removing the label doesn't cancel it.
 - **Cancel a run** with the Cancel action on its page in the web app. An open pull request stays open; close it on GitHub.
+  - **Not while it is applying.** The factory refuses to cancel a run while it is writing to GitHub. That includes an approved merge that is waiting on GitHub auto-merge or the merge queue, which can last up to a day. To stop a pending merge, close the pull request on GitHub (or, in a merge queue, remove it from the queue). The factory sees that at its next poll and blocks the run, and then Cancel works.
+  - **Try again** applies only to a blocked run. After a gate failure, it is refused: guide the agent, re-run the gate, waive it, or cancel. A run over its dollar cap can't go on; cancel it, and open a new issue (labelling the same issue again doesn't start a second run).
 - **To stop for good:**
   1. stop `factory up`;
   2. delete the label;
