@@ -690,8 +690,9 @@ export type CoordinatorAuthority = {
   /** The node that holds it: its transport identity (the tailnet host name, or the unix id). */
   coordinator: NodeId;
   /**
-   * The writer id every event and commit of this log carries: the store's own node id, fixed when
-   * the store was created (`workflow` for every Phase 1 store). It is a `NodeId`, so every event id
+   * The writer id every commit of this log carries: the node id of the first engine that started
+   * the store (P2-01a), fixed from then on. In a Phase 1 store that is whichever engine ran first,
+   * not necessarily `workflow`. It is a `NodeId`, so every event id
    * and commit reference built from it passes the envelope's validator, and it is never derived
    * from anything else, so it can't collide with another writer: the log has no other.
    */

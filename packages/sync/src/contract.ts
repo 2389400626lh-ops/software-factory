@@ -152,9 +152,10 @@ export const SYNC_LIMITS = {
    */
   pageBytes: 4 * 1024 * 1024,
   /**
-   * Largest commit core writes. A transaction over it is refused (`too-large`), not committed.
-   * The legacy migration splits its receipt and queue commits to fit; one Phase 1 event bigger
-   * than this still becomes one legacy commit, and moves as a stub.
+   * Largest commit core writes, measured over the commit's canonical JSON without `chain`. A
+   * transaction over it is refused (`too-large`), not committed. The legacy migration splits its
+   * receipt and queue commits to fit; one Phase 1 event bigger than this still becomes one legacy
+   * commit, and moves as a stub. Ingest doesn't re-check it: the chain covers what was written.
    */
   commitBytes: 4 * 1024 * 1024,
   /** Longest a long-poll is held (`waitMs` is capped to this). */
@@ -370,7 +371,13 @@ export type LogCommit = {
   chain: Sha256;
   /** The writer's HLC when it committed: its last event's, or a fresh tick for one with none. */
   hlc: string;
-  /** Every event the transaction appended, all by `writer`, with contiguous `seq`s. May be empty. */
+  /**
+   * Every event the transaction appended, in order. May be empty. Most are by `writer`; a Phase 1
+   * store also holds events a second local engine wrote under its own node id (intake and the
+   * server's `local` engine, `coreSource`), and they ride in the commit of the transaction that
+   * appended them. No commit has another *writer*: `writer` and `seq` chain the commits, not the
+   * events. P2-20 gives `factory up` one node id for all its engines, which removes the exception.
+   */
   events: EventEnvelope[];
   receipts?: CommandReceipt[];
   queue?: QueueChange[];
