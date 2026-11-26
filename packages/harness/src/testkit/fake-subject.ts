@@ -12,7 +12,7 @@ import { createExecDriver } from "../exec-driver.ts";
 import { createLocalProcessRunner } from "../local-runner.ts";
 import { DEFAULT_PERMISSION_POLICY } from "../permission.ts";
 import type { ProcessRunner } from "../process.ts";
-import { claudeCodeProtocol, codexProtocol } from "../protocols.ts";
+import { claudeCodeProtocol, codexProtocol, opencodeProtocol, piProtocol } from "../protocols.ts";
 import type { ConformanceScenario, ConformanceSubject, ScenarioSetup } from "./conformance.ts";
 import { FAKE_HARNESS_PATH, type FixtureScenario, fixtureScenario } from "./fixtures.ts";
 
@@ -78,6 +78,60 @@ const CODEX_PLANS: Record<ConformanceScenario, ScenarioPlan> = {
   error_result: { fixture: "codex/turn_failed" },
 };
 
+const OPENCODE_PLANS: Record<ConformanceScenario, ScenarioPlan> = {
+  simple: { fixture: "opencode/simple" },
+  tools: { fixture: "opencode/tools" },
+  multi_turn: { fixture: "opencode/multi_turn" },
+  hang: { fixture: "opencode/tools", knobs: { FAKE_HARNESS_HANG_AFTER: "2" } },
+  hang_ignoring_signals: {
+    fixture: "opencode/tools",
+    knobs: { FAKE_HARNESS_HANG_AFTER: "2", FAKE_HARNESS_IGNORE_SIGNALS: "1" },
+  },
+  crash: {
+    fixture: "opencode/tools",
+    knobs: {
+      FAKE_HARNESS_CRASH_AFTER: "4",
+      FAKE_HARNESS_CRASH_PARTIAL: "1",
+      FAKE_HARNESS_CRASH_CODE: "1",
+    },
+  },
+  malformed: {
+    fixture: "opencode/simple",
+    knobs: { FAKE_HARNESS_MALFORMED_AT: "1", FAKE_HARNESS_CHUNK_BYTES: "29" },
+  },
+  stall: {
+    fixture: "opencode/simple",
+    knobs: { FAKE_HARNESS_HANG_AFTER: "1" },
+    idleTimeoutMs: 300,
+  },
+  error_result: { fixture: "opencode/error" },
+};
+
+const PI_PLANS: Record<ConformanceScenario, ScenarioPlan> = {
+  simple: { fixture: "pi/simple" },
+  tools: { fixture: "pi/tools" },
+  multi_turn: { fixture: "pi/multi_turn" },
+  hang: { fixture: "pi/tools", knobs: { FAKE_HARNESS_HANG_AFTER: "3" } },
+  hang_ignoring_signals: {
+    fixture: "pi/tools",
+    knobs: { FAKE_HARNESS_HANG_AFTER: "3", FAKE_HARNESS_IGNORE_SIGNALS: "1" },
+  },
+  crash: {
+    fixture: "pi/tools",
+    knobs: {
+      FAKE_HARNESS_CRASH_AFTER: "8",
+      FAKE_HARNESS_CRASH_PARTIAL: "1",
+      FAKE_HARNESS_CRASH_CODE: "1",
+    },
+  },
+  malformed: {
+    fixture: "pi/simple",
+    knobs: { FAKE_HARNESS_MALFORMED_AT: "2,4", FAKE_HARNESS_CHUNK_BYTES: "37" },
+  },
+  stall: { fixture: "pi/simple", knobs: { FAKE_HARNESS_HANG_AFTER: "1" }, idleTimeoutMs: 300 },
+  error_result: { fixture: "pi/error" },
+};
+
 export interface FakeExecSubjectOptions {
   readonly runner?: ProcessRunner;
   /** Stage the fake harness at the execution site and return paths as seen there. */
@@ -108,10 +162,41 @@ function localWorkspace(runner = createLocalProcessRunner()): FakeExecWorkspace 
 }
 
 export function fakeExecSubject(
-  harness: "claude-code" | "codex",
+  harness: "claude-code" | "codex" | "opencode" | "pi",
   options: FakeExecSubjectOptions = {},
 ): ConformanceSubject {
-  const plans = harness === "claude-code" ? CLAUDE_PLANS : CODEX_PLANS;
+  const plans =
+    harness === "claude-code"
+      ? CLAUDE_PLANS
+      : harness === "codex"
+        ? CODEX_PLANS
+        : harness === "opencode"
+          ? OPENCODE_PLANS
+          : PI_PLANS;
+  const protocolFor = () => {
+    switch (harness) {
+      case "claude-code":
+        return claudeCodeProtocol();
+      case "codex":
+        return codexProtocol();
+      case "opencode":
+        return opencodeProtocol();
+      case "pi":
+        return piProtocol();
+    }
+  };
+  const modelFor = () => {
+    switch (harness) {
+      case "claude-code":
+        return "claude-sonnet-4-6";
+      case "codex":
+        return "gpt-test-model";
+      case "opencode":
+        return "anthropic/claude-sonnet-4-6";
+      case "pi":
+        return "claude-sonnet-4-6";
+    }
+  };
   return {
     name: `${harness}-exec over the fake harness`,
     bounds: { interruptMs: 5000 },
@@ -122,7 +207,7 @@ export function fakeExecSubject(
         ? await options.workspace(fixture)
         : localWorkspace(options.runner);
       const driver = createExecDriver({
-        protocol: harness === "claude-code" ? claudeCodeProtocol() : codexProtocol(),
+        protocol: protocolFor(),
         runner,
         command,
         extraEnv: { FAKE_HARNESS_SCENARIO: plan.fixture, ...plan.knobs },
@@ -133,7 +218,7 @@ export function fakeExecSubject(
         stageId: "implement",
         cwd,
         env,
-        model: harness === "claude-code" ? "claude-sonnet-4-6" : "gpt-test-model",
+        model: modelFor(),
         modelProxy: { baseUrl: "http://127.0.0.1:55500/model-proxy" },
         permissions: DEFAULT_PERMISSION_POLICY,
         isolation: { configDir },

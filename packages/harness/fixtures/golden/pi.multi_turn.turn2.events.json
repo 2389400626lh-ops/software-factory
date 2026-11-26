@@ -1,0 +1,67 @@
+[
+  {
+    "type": "turn.started",
+    "resumeSessionId": "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+    "seq": 1,
+    "turn": 2
+  },
+  {
+    "type": "session.started",
+    "sessionId": "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+    "cwd": "/workspace/repo",
+    "seq": 2,
+    "turn": 2
+  },
+  {
+    "type": "message.delta",
+    "messageId": "pi_mt_2#0",
+    "channel": "text",
+    "text": "second fixture turn complete",
+    "seq": 3,
+    "turn": 2
+  },
+  {
+    "type": "message.completed",
+    "messageId": "pi_mt_2#0",
+    "channel": "text",
+    "text": "second fixture turn complete",
+    "seq": 4,
+    "turn": 2
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 1450,
+      "outputTokens": 14,
+      "cacheReadTokens": 1200,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.00132,
+      "source": "reported"
+    },
+    "model": "claude-sonnet-4-6",
+    "seq": 5,
+    "turn": 2
+  },
+  {
+    "type": "turn.completed",
+    "status": "completed",
+    "usage": {
+      "inputTokens": 1450,
+      "outputTokens": 14,
+      "cacheReadTokens": 1200,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.00132,
+      "source": "reported"
+    },
+    "result": "second fixture turn complete",
+    "sessionId": "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+    "seq": 6,
+    "turn": 2
+  }
+]

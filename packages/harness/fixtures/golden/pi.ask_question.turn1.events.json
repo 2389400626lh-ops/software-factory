@@ -1,0 +1,97 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+    "cwd": "/workspace/repo",
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "tool.started",
+    "callId": "call_pi_ask",
+    "name": "mcp__factory__ask",
+    "kind": "question",
+    "input": {
+      "question": "Should the migration target Postgres 16 or 17?"
+    },
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "question.asked",
+    "questionId": "call_pi_ask",
+    "text": "Should the migration target Postgres 16 or 17?",
+    "seq": 4,
+    "turn": 1
+  },
+  {
+    "type": "tool.completed",
+    "callId": "call_pi_ask",
+    "name": "mcp__factory__ask",
+    "status": "ok",
+    "output": "Question recorded.",
+    "seq": 5,
+    "turn": 1
+  },
+  {
+    "type": "message.delta",
+    "messageId": "pi_ask_2#0",
+    "channel": "text",
+    "text": "I've asked which Postgres version to target.",
+    "seq": 6,
+    "turn": 1
+  },
+  {
+    "type": "message.completed",
+    "messageId": "pi_ask_2#0",
+    "channel": "text",
+    "text": "I've asked which Postgres version to target.",
+    "seq": 7,
+    "turn": 1
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "inputTokens": 1940,
+      "outputTokens": 55,
+      "cacheReadTokens": 940,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.0041069999999999995,
+      "source": "reported"
+    },
+    "model": "claude-sonnet-4-6",
+    "seq": 8,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "completed",
+    "usage": {
+      "inputTokens": 1940,
+      "outputTokens": 55,
+      "cacheReadTokens": 940,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": 0.0041069999999999995,
+      "source": "reported"
+    },
+    "result": "I've asked which Postgres version to target.",
+    "sessionId": "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+    "question": {
+      "questionId": "call_pi_ask",
+      "text": "Should the migration target Postgres 16 or 17?"
+    },
+    "seq": 9,
+    "turn": 1
+  }
+]

@@ -37,7 +37,7 @@ export interface Terminal {
 }
 
 export interface MappedRecord {
-  /** False when the record's type is not one the mapper knows. Counted, then ignored. */
+  /** False when the record's type is not one the mapper knows. Kept raw and counted. */
   readonly known: boolean;
   readonly events: readonly HarnessEventBody[];
   readonly terminal?: Terminal;
@@ -279,7 +279,12 @@ export function createTurnTracker(options: TurnTrackerOptions): TurnTracker {
         );
         return { events: out };
       }
-      if (!mapped.known) unknownLines += 1;
+      if (!mapped.known) {
+        unknownLines += 1;
+        if (mapped.events.length === 0) {
+          accept({ type: "raw", rawType: parsed.value.type, payload: parsed.value }, out);
+        }
+      }
       for (const body of mapped.events) accept(body, out);
       if (mapped.terminal) {
         if (mapped.terminal.sessionId !== undefined) sessionId = mapped.terminal.sessionId;

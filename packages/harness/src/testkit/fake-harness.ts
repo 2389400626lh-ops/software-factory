@@ -48,7 +48,7 @@ interface ManifestTurn {
 }
 interface ManifestScenario {
   readonly name: string;
-  readonly harness: "claude-code" | "codex";
+  readonly harness: "claude-code" | "codex" | "opencode" | "pi";
   readonly sessionId: string;
   readonly turns: readonly ManifestTurn[];
 }
@@ -124,11 +124,21 @@ if (scenario.harness === "claude-code") {
   }
   if (!args.includes("--verbose")) fail(64, "stream-json in print mode needs --verbose");
   resumeId = flagValue(args, "--resume");
-} else {
+} else if (scenario.harness === "codex") {
   if (args[0] !== "exec") fail(64, "expected the exec subcommand");
   if (!args.includes("--json")) fail(64, "expected --json");
   if (args[args.length - 1] !== "-") fail(64, "expected - (prompt on stdin) as the last argument");
   resumeId = flagValue(args, "resume");
+} else if (scenario.harness === "opencode") {
+  if (args[0] !== "run") fail(64, "expected the run subcommand");
+  if (flagValue(args, "--format") !== "json") fail(64, "expected --format json");
+  resumeId = flagValue(args, "--session") ?? flagValue(args, "-s");
+} else if (scenario.harness === "pi") {
+  if (flagValue(args, "--mode") !== "json") fail(64, "expected --mode json");
+  if (!args.includes("-p") && !args.includes("--print")) fail(64, "expected -p or --print");
+  resumeId = flagValue(args, "--session");
+} else {
+  fail(64, `unsupported harness ${String(scenario.harness)}`);
 }
 
 const prompt = await readStdin();
@@ -170,7 +180,7 @@ if (turn.run !== undefined) {
 }
 const lines = readFileSync(resolve(dirname(manifestPath), turn.stdout), "utf8")
   .split("\n")
-  .filter((line) => line.length > 0);
+  .filter((line) => line.length > 0 && !line.startsWith("#"));
 
 const delayMs = intEnv("FAKE_HARNESS_DELAY_MS") ?? 0;
 const chunkBytes = intEnv("FAKE_HARNESS_CHUNK_BYTES");

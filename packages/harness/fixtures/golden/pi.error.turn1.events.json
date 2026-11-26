@@ -1,0 +1,60 @@
+[
+  {
+    "type": "turn.started",
+    "seq": 1,
+    "turn": 1
+  },
+  {
+    "type": "session.started",
+    "sessionId": "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+    "cwd": "/workspace/repo",
+    "seq": 2,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "rate_limited",
+      "message": "429 Too Many Requests: rate limit exceeded",
+      "fatal": false,
+      "retryable": true
+    },
+    "seq": 3,
+    "turn": 1
+  },
+  {
+    "type": "error",
+    "error": {
+      "code": "auth_failed",
+      "message": "401 Unauthorized: invalid API key",
+      "fatal": true,
+      "retryable": false
+    },
+    "seq": 4,
+    "turn": 1
+  },
+  {
+    "type": "turn.completed",
+    "status": "failed",
+    "usage": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0
+    },
+    "cost": {
+      "usd": null,
+      "source": "unknown"
+    },
+    "sessionId": "019a8f12-3b4c-7d5e-8f90-1a2b3c4d5e6f",
+    "error": {
+      "code": "auth_failed",
+      "message": "401 Unauthorized: invalid API key",
+      "fatal": true,
+      "retryable": false
+    },
+    "seq": 5,
+    "turn": 1
+  }
+]

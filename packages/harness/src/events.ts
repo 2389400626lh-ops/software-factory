@@ -15,7 +15,7 @@
  */
 
 /** Which agent CLI or server runs inside the sandbox. */
-export type HarnessKind = "claude-code" | "codex" | "fake";
+export type HarnessKind = "claude-code" | "codex" | "opencode" | "pi" | "fake";
 
 export type MessageChannel = "text" | "reasoning";
 
@@ -209,6 +209,17 @@ export type HarnessEventBody =
       readonly model?: string;
     }
   | { readonly type: "error"; readonly error: HarnessError }
+  | {
+      /**
+       * A valid JSON record whose `type` (or subtype) the mapper did not recognize.
+       * Kept raw so forward-compatible harness events are never lost or crash a turn.
+       */
+      readonly type: "raw";
+      /** The harness record's `type` string. */
+      readonly rawType: string;
+      /** The parsed JSON object as emitted by the harness. */
+      readonly payload: Readonly<Record<string, unknown>>;
+    }
   | {
       readonly type: "turn.completed";
       readonly status: TurnStatus;

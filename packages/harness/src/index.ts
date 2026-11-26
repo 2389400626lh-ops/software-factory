@@ -49,6 +49,14 @@ export type { ClaudeMapperOptions } from "./mappers/claude.ts";
 export { classifyClaudeTool, claudeUsage, createClaudeStreamJsonMapper } from "./mappers/claude.ts";
 export type { CodexMapperOptions } from "./mappers/codex.ts";
 export { codexUsage, createCodexExecJsonMapper } from "./mappers/codex.ts";
+export type { OpenCodeMapperOptions } from "./mappers/opencode.ts";
+export {
+  classifyOpenCodeTool,
+  createOpenCodeJsonMapper,
+  opencodeUsage,
+} from "./mappers/opencode.ts";
+export type { PiMapperOptions } from "./mappers/pi.ts";
+export { classifyPiTool, createPiJsonMapper, piUsage } from "./mappers/pi.ts";
 export type { PermissionDecision, PermissionPolicy, PermissionRequest } from "./permission.ts";
 export { DEFAULT_PERMISSION_POLICY, decidePermission, ruleMatches } from "./permission.ts";
 export type {
@@ -64,12 +72,18 @@ export type {
   ExecProtocol,
   Invocation,
   InvocationInput,
+  OpenCodeProtocolOptions,
+  PiProtocolOptions,
 } from "./protocols.ts";
 export {
   CLAUDE_CODE_EXEC_CAPABILITIES,
   CODEX_EXEC_CAPABILITIES,
   claudeCodeProtocol,
   codexProtocol,
+  OPENCODE_EXEC_CAPABILITIES,
+  opencodeProtocol,
+  PI_EXEC_CAPABILITIES,
+  piProtocol,
 } from "./protocols.ts";
 export type { SandboxRunnerOptions } from "./sandbox-runner.ts";
 export { sandboxProcessRunner } from "./sandbox-runner.ts";
