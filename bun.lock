@@ -236,6 +236,14 @@
         "yaml": "2.9.1",
       },
     },
+    "packages/mcp-gateway": {
+      "name": "@agentrail/mcp-gateway",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "yaml": "2.9.1",
+      },
+    },
     "packages/model-proxy": {
       "name": "@agentrail/model-proxy",
       "version": "0.0.0",
@@ -430,6 +438,8 @@
     "@agentrail/ledger": ["@agentrail/ledger@workspace:packages/ledger"],
 
     "@agentrail/mac": ["@agentrail/mac@workspace:apps/mac"],
+
+    "@agentrail/mcp-gateway": ["@agentrail/mcp-gateway@workspace:packages/mcp-gateway"],
 
     "@agentrail/model-proxy": ["@agentrail/model-proxy@workspace:packages/model-proxy"],
 
