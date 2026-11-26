@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { SandboxError, type SandboxSpec } from "./index.ts";
 import { capture } from "./transport.ts";
@@ -19,25 +20,74 @@ export const emptyProxyEnvironment = [
   "NO_PROXY",
 ].flatMap((key) => ["--env", `${key}=`, "--env", `${key.toLowerCase()}=`]);
 
-type Route = { host: string; port: number; token?: string };
+/** TLS identity and trust anchor for the host-local MCP gateway. */
+export type McpGateway = { port: number; serverName: string; caPem: string };
+type Route = {
+  host: string;
+  port: number;
+  token?: string;
+  tls?: Pick<McpGateway, "serverName" | "caPem">;
+};
 
-export async function gatewayRoutes(spec: SandboxSpec, resolve?: ResolveSandboxSecret) {
+type GatewayRoutes = { routes: Route[]; connect?: { port: number; allow: string[] } };
+
+function connectRule(entry: string): boolean {
+  if (/[^a-zA-Z0-9.*:/-]/.test(entry)) return false;
+  if (entry.includes("/")) {
+    const [address, bits, extra] = entry.split("/");
+    const family = isIP(address ?? "");
+    return (
+      !!family &&
+      extra === undefined &&
+      /^(0|[1-9]\d*)$/.test(bits ?? "") &&
+      Number(bits) <= (family === 4 ? 32 : 128)
+    );
+  }
+  const [pattern, port, extra] = entry.toLowerCase().split(":");
+  const name = pattern?.replace(/^\*\./, "");
+  return (
+    !!name &&
+    name.length <= 253 &&
+    !/^[0-9.]+$/.test(name) &&
+    name !== "host.docker.internal" &&
+    name !== "gateway.factory.internal" &&
+    name.split(".").every((label) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) &&
+    extra === undefined &&
+    (port === undefined || (/^[1-9]\d{0,4}$/.test(port) && Number(port) <= 65535))
+  );
+}
+
+export async function gatewayRoutes(
+  spec: SandboxSpec,
+  resolve?: ResolveSandboxSecret,
+  mcpGateway?: McpGateway,
+): Promise<GatewayRoutes> {
   const bindings = spec.secretBindings ?? [];
   if (spec.network?.mode !== "allowlist") {
     if (bindings.length)
       throw new SandboxError("invalid", "Secret bindings require allowlist egress");
-    return [];
+    return { routes: [] };
   }
   const routes = new Map<string, Route>();
   const ports = new Set<number>();
+  const allow: string[] = [];
   for (const host of new Set(spec.network.allow)) {
-    const match = /^(?:host\.docker\.internal|127\.0\.0\.1):([1-9]\d{0,4})$/.exec(host);
-    const port = Number(match?.[1]);
-    if (!match || match[0] !== host || port > 65535) {
-      throw new SandboxError(
-        "unsupported",
-        "Docker egress requires an exact host proxy address and port",
+    if (connectRule(host)) {
+      allow.push(host);
+      continue;
+    }
+    const match =
+      /^(?:gateway\.factory\.internal|host\.docker\.internal|127\.0\.0\.1):([1-9]\d{0,4})$/.exec(
+        host,
       );
+    const port = Number(match?.[1]);
+    if (
+      !match ||
+      match[0] !== host ||
+      port > 65535 ||
+      (host.startsWith("gateway.factory.internal:") && port !== mcpGateway?.port)
+    ) {
+      throw new SandboxError("unsupported", "Invalid Docker egress destination");
     }
     if (ports.has(port)) throw new SandboxError("invalid", "Ambiguous gateway port");
     ports.add(port);
@@ -60,7 +110,14 @@ export async function gatewayRoutes(spec: SandboxSpec, resolve?: ResolveSandboxS
     }
     route.token = token;
   }
-  return [...routes.values()];
+  const mcp = routes.get(`gateway.factory.internal:${mcpGateway?.port}`);
+  if (mcp && !mcp.token) throw new SandboxError("invalid", "MCP gateway requires a run binding");
+  if (mcp && mcpGateway) mcp.tls = { serverName: mcpGateway.serverName, caPem: mcpGateway.caPem };
+  if (!allow.length) return { routes: [...routes.values()] };
+  let port = 3128;
+  while (ports.has(port) && port <= 65535) port++;
+  if (port > 65535) throw new SandboxError("invalid", "No available CONNECT listener port");
+  return { routes: [...routes.values()], connect: { port, allow } };
 }
 
 // Docker start receives the config on stdin without a TTY. Its attached CLI lives
@@ -101,7 +158,7 @@ export async function prepareGateway(
   name: string,
   image: string,
   labels: string[],
-  routes: Route[],
+  { routes, connect }: GatewayRoutes,
   ttlSeconds: number,
 ) {
   if (!image || image.startsWith("-")) throw new SandboxError("invalid", "Invalid gateway image");
@@ -134,7 +191,8 @@ export async function prepareGateway(
     startConfigured(name, {
       upstreamHost: desktop ? "host.docker.internal" : "127.0.0.1",
       ttlSeconds,
-      routes: routes.map(({ host, token }) => ({ host, token })),
+      connect: connect && { port: String(connect.port), allow: connect.allow },
+      routes: routes.map(({ host, token, tls }) => ({ host, token, tls })),
     });
 }
 

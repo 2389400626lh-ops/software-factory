@@ -13,6 +13,7 @@ import {
   checked,
   exec,
   gatewayImage,
+  mcpFixture,
   modelFixture,
   runnerImage,
   sendPlaceholder,
@@ -40,9 +41,9 @@ it("rejects unsupported authorities and unresolvable or misplaced bindings", asy
     });
   }
   for (const invalid of [
-    "example.test:443",
-    "0.0.0.0/0",
-    "*.docker.internal:80",
+    "https://example.test",
+    "0.0.0.0/33",
+    "*.docker.internal:0",
     "host.docker.internal",
     "host.docker.internal:65536",
   ]) {
@@ -64,6 +65,26 @@ it("rejects unsupported authorities and unresolvable or misplaced bindings", asy
   ).rejects.toMatchObject({ code: "unavailable", message: "Could not resolve gateway binding" });
 });
 
+it("separates CONNECT rules from credential-bearing destinations", async () => {
+  const allow = ["registry.example", "*.ci.example:443", "8.8.4.0/24", "2606:4700::/32"];
+  const host = "gateway.factory.internal:3128";
+  const tls = { port: 3128, serverName: "gateway.factory.internal", caPem: "fixture" };
+  const spec = {
+    ttlMs: 1000,
+    network: { mode: "allowlist" as const, allow: [...allow, host] },
+    secretBindings: [{ name: "mcp", host }],
+  };
+  await expect(gatewayRoutes(spec, async () => testToken)).rejects.toMatchObject({
+    code: "unsupported",
+  });
+  await expect(
+    gatewayRoutes({ ...spec, secretBindings: [] }, undefined, tls),
+  ).rejects.toMatchObject({ code: "invalid" });
+  const policy = await gatewayRoutes(spec, async () => testToken, tls);
+  expect(policy.connect).toEqual({ port: 3129, allow });
+  expect(policy.routes.map((r) => r.host)).toEqual([host]);
+});
+
 suite("Docker sandbox egress", () => {
   const cleanup: (() => Promise<unknown>)[] = [];
   afterEach(async () => {
@@ -78,12 +99,15 @@ suite("Docker sandbox egress", () => {
     if (failures.length) throw new AggregateError(failures, "Fixture cleanup failed");
   });
 
-  it("reaches only the two host proxies and keeps the binding outside the box", async () => {
+  it("enforces CONNECT and host routes and keeps both tokens outside the box", async () => {
     assert(available, "CI requires a Docker daemon");
     await buildImages();
-    const prefix = `sf-p1-30-test-${randomUUID()}`;
+    const prefix = `sf-p2-10-test-${randomUUID()}`;
     const model = await modelFixture();
     cleanup.push(model.close);
+    const mcp = await mcpFixture();
+    cleanup.push(mcp.close);
+    const mcpHost = `gateway.factory.internal:${mcp.port}`;
     const denied = await modelFixture();
     cleanup.push(denied.close);
     const repo = await forgeRepository();
@@ -134,17 +158,50 @@ suite("Docker sandbox egress", () => {
       image: runnerImage,
       gatewayImage,
       containerNamePrefix: prefix,
+      mcpGateway: mcp.tls,
       resolveSecret: async ({ name, host }) =>
-        name === "run/fixture/model" && host === model.host ? testToken : undefined,
+        name === "run/fixture/mcp" && host === mcpHost
+          ? `${testToken}-mcp`
+          : name === "run/fixture/model" && host === model.host
+            ? testToken
+            : undefined,
     });
     const box = await provider.create({
       ttlMs: 120_000,
-      network: { mode: "allowlist", allow: [model.host, remote.host] },
-      secretBindings: [{ name: "run/fixture/model", host: model.host }],
+      network: {
+        mode: "allowlist",
+        allow: [model.host, remote.host, mcpHost, "*.ci.example:443", "127.0.0.0/8"],
+      },
+      secretBindings: [
+        { name: "run/fixture/model", host: model.host },
+        { name: "run/fixture/mcp", host: mcpHost },
+      ],
     });
     cleanup.push(() => box.destroy());
     const name = `${prefix}-${box.id}`;
     const sidecar = `${name}-gateway`;
+    await checked(box, [
+      "python3",
+      "-c",
+      `
+import http.client,os,sys,urllib.parse
+client = http.client.HTTPConnection(sys.argv[1], timeout=5)
+client.request("POST","/mcp")
+assert client.getresponse().status == 200
+client.close()
+proxy = urllib.parse.urlsplit(os.environ["HTTPS_PROXY"])
+for target in ["127.0.0.1:443","denied.example:443"]:
+    client = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=5)
+    client.request("CONNECT", target)
+    assert client.getresponse().status == 403
+    client.close()
+`,
+      mcpHost,
+    ]);
+    assert(
+      mcp.received.length === 1 && mcp.received[0]?.bearer === `Bearer ${testToken}-mcp`,
+      "MCP binding missing",
+    );
     await sendPlaceholder(box, model.host);
     assert(
       model.received.length === 2 &&
@@ -179,7 +236,7 @@ for headers in ({"Host":"192.0.2.1:"+denied},{"x-api-key":"test-token-client-sup
     assert res.status == 403
     client.close()
 sockets = list(os.scandir("/run/factory-egress"))
-assert len(sockets)==2 and all(stat.S_ISSOCK(s.stat().st_mode) for s in sockets)
+assert len(sockets)==4 and all(stat.S_ISSOCK(s.stat().st_mode) for s in sockets)
 `,
       model.host,
       String(denied.port),
@@ -194,6 +251,16 @@ assert len(sockets)==2 and all(stat.S_ISSOCK(s.stat().st_mode) for s in sockets)
       logs.stdout,
       logs.stderr,
       await checked(box, ["env"]),
+      await checked(box, [
+        "python3",
+        "-c",
+        `
+import glob,sys
+for path in glob.glob("/proc/[0-9]*/cmdline") + glob.glob("/proc/[0-9]*/environ"):
+    try: sys.stdout.buffer.write(open(path,"rb").read())
+    except (FileNotFoundError,PermissionError,ProcessLookupError): pass
+`,
+      ]),
     ]) {
       assert(!output.includes(testToken), "binding leaked in runtime metadata");
     }
@@ -213,10 +280,53 @@ assert len(sockets)==2 and all(stat.S_ISSOCK(s.stat().st_mode) for s in sockets)
     expect(await docker("network", "ls", "-q", "--filter", `name=${prefix}`)).toBe("");
   }, 480_000);
 
+  it("denies Docker egress when the run omits its network policy", async () => {
+    await buildImages();
+    const prefix = `sf-p2-10-default-${randomUUID()}`;
+    const provider = createDockerProvider({ image: runnerImage, containerNamePrefix: prefix });
+    const box = await provider.create({ ttlMs: 30_000 });
+    cleanup.push(() => box.destroy());
+    expect(
+      await docker("inspect", "--format", "{{.HostConfig.NetworkMode}}", `${prefix}-${box.id}`),
+    ).toBe("none");
+  }, 480_000);
+
+  it("withholds the MCP binding when the TLS peer has the wrong identity", async () => {
+    await buildImages();
+    const mcp = await mcpFixture();
+    cleanup.push(mcp.close);
+    const host = `gateway.factory.internal:${mcp.port}`;
+    const provider = createDockerProvider({
+      image: runnerImage,
+      gatewayImage,
+      containerNamePrefix: `sf-p2-10-tls-${randomUUID()}`,
+      resolveSecret: async () => testToken,
+      mcpGateway: { ...mcp.tls, serverName: "other.example" },
+    });
+    const box = await provider.create({
+      ttlMs: 30_000,
+      network: { mode: "allowlist", allow: [host] },
+      secretBindings: [{ name: "mcp", host }],
+    });
+    cleanup.push(() => box.destroy());
+    await checked(box, [
+      "python3",
+      "-c",
+      `
+import http.client,sys
+client=http.client.HTTPConnection(sys.argv[1],timeout=5)
+client.request("POST","/mcp")
+assert client.getresponse().status == 502
+`,
+      host,
+    ]);
+    expect(mcp.received).toHaveLength(0);
+  }, 480_000);
+
   it("removes allocations when the workload image fails to start", async () => {
     assert(available, "CI requires a Docker daemon");
     await buildImages();
-    const prefix = `sf-p1-30-failure-${randomUUID()}`;
+    const prefix = `sf-p2-10-failure-${randomUUID()}`;
     const host = await modelFixture();
     cleanup.push(host.close);
     // The scratch image has no python3 entrypoint.
@@ -236,7 +346,7 @@ assert len(sockets)==2 and all(stat.S_ISSOCK(s.stat().st_mode) for s in sockets)
   it("reaps the containers and sockets left by a killed worker on the next start", async () => {
     assert(available, "CI requires a Docker daemon");
     await buildImages();
-    const prefix = `sf-p1-30-crash-${randomUUID()}`;
+    const prefix = `sf-p2-10-crash-${randomUUID()}`;
     const host = await modelFixture();
     cleanup.push(host.close);
     const provider = createDockerProvider({

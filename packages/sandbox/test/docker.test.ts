@@ -32,7 +32,7 @@ sandboxConformance(
     return createDockerProvider({
       image: runnerImage,
       gatewayImage,
-      containerNamePrefix: "sf-p1-30-conformance",
+      containerNamePrefix: "sf-p2-10-conformance",
       resolveSecret: async ({ name, host }) =>
         name === "model" && host === model?.host ? testToken : undefined,
     });
