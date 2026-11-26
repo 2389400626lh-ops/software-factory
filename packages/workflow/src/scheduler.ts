@@ -4,13 +4,20 @@
  *
  * 1. fires due timers (approval reminders and expiry, wait deadlines, effect retries);
  * 2. dispatches outbox effects to their `Effector` (`effect_started` first, under the effector's
- *    actor and approval; the result is decided in the transaction that finishes the outbox row);
- * 3. walks the active runs: an agent attempt with no worker gets a lease (core's worker lease on
- *    the run stream) and runs through the `AgentStageExecutor` with heartbeats; an attempt whose
- *    lease expired (a crashed worker) is claimed again and re-run, with the last exported resume
- *    bundle; a gate pass runs through the `GatePassRunner`; an approval stage is opened with its
- *    resolver inputs; work for an attempt that is no longer current (a cancel) is aborted;
- * 4. after the merge, looks at the forge through the `ForgeObserver` (observe.ts), at most once
+ *    actor and approval, once per delivery attempt, so the timeline shows every one; the result is
+ *    decided in the transaction that finishes the outbox row). A `lookup` effector's redelivery
+ *    waits on core's monotonic clock (ADR-0018); a store this engine may not write (a replica, a
+ *    clock ahead) leaves the round without dispatching, rather than spinning;
+ * 3. sweeps the leases (dispatch.ts): an attempt whose lease expired (a crashed worker) is
+ *    recorded `stalled` and offered again, with the last exported resume bundle, and every lease
+ *    that is no longer live loses its access;
+ * 4. walks the active runs: a gate pass runs through the `GatePassRunner`; an approval stage is
+ *    opened with its resolver inputs; work for an attempt that is no longer current (a cancel) is
+ *    aborted;
+ * 5. lets the in-process worker claim attempts while it has free slots: every agent attempt is
+ *    granted through `WorkerService` (the dispatcher), here or to a worker in another process
+ *    (ADR-0014), and runs through the `AgentStageExecutor` with heartbeats that renew its lease;
+ * 6. after the merge, looks at the forge through the `ForgeObserver` (observe.ts), at most once
  *    per `observeMs` per subject, in the background: a merge in the merge queue until the queue
  *    merges it (out of the queue counts only when seen twice in a row), each `verify_live` gate
  *    until it has a result, and a rollback's revert pull request until it merges or closes. Only
@@ -19,36 +26,26 @@
  *
  * Agent stages and gate passes run in the background and report when they finish. `run(signal)`
  * loops until the signal aborts, then stops every attempt, hands its lease back (so the next
- * start picks it up at once) and returns.
+ * start picks it up at once) and returns. `workers` is the dispatcher, the `WorkerService` the
+ * worker routes serve (`@agentrail/sync`); `localWorker: false` leaves every attempt to them.
  */
-import type { AgentStage, Principal, StageInstance } from "@agentrail/contracts";
-import type { Effect, Fence, Json } from "@agentrail/core";
-import type { ChangeStats } from "./cel.ts";
+import type { NodeId, Principal, StageInstance } from "@agentrail/contracts";
+import type { Delivered, Json } from "@agentrail/core";
 import type {
   AgentStageExecutor,
-  AgentStageOutcome,
-  AgentStageRequest,
   Effector,
   EffectRequest,
   EffectResult,
   GatePassRunner,
-  GitChange,
-  ProducedArtifact,
   Result,
 } from "./contract.ts";
-import {
-  limitsOf,
-  type OutcomeBody,
-  pullNumberOf,
-  resolveAgent,
-  reviewOutput,
-  runBudget,
-} from "./decide.ts";
+import { pullNumberOf } from "./decide.ts";
+import { createDispatcher, type LeaseAccess, LOCAL_GRANT } from "./dispatch.ts";
+import { errorText, type RepoInfo } from "./dispatch-request.ts";
 import { type EffectJob, effectActor, isObserveJob, type ObserveJob, SYSTEM } from "./domain.ts";
 import { gitChangeOf, runStream, type WorkflowEngine } from "./engine.ts";
 import type { ForgeObserver } from "./observe.ts";
 import {
-  type Current,
   currentChange,
   isIssueStatus,
   isReviewResponse,
@@ -60,8 +57,7 @@ import {
   TERMINAL,
   windowTimerOf,
 } from "./state.ts";
-
-export type RepoInfo = { cloneUrl: string; baseRef: string; baseSha: string };
+import { createWorkerRunner } from "./worker.ts";
 
 export type SchedulerOptions = {
   engine: WorkflowEngine;
@@ -83,7 +79,7 @@ export type SchedulerOptions = {
   observer?: ForgeObserver;
   /** How often one subject (a queued merge, a live gate, a revert PR) is looked at. Default 30 s. */
   observeMs?: number;
-  /** This scheduler's worker id, the lease holder. Unique per process. */
+  /** This scheduler's worker id: the in-process worker's, the lease holder. Unique per process. */
   workerId: string;
   leaseTtlMs?: number;
   heartbeatMs?: number;
@@ -94,63 +90,43 @@ export type SchedulerOptions = {
   /** How often `run` polls when nothing wakes it. */
   pollMs?: number;
   onError?(error: unknown): void;
+  /**
+   * Phase 2 (ADR-0014, ADR-0018): what each lease gets: a git session, a model token, a
+   * data-plane grant for a worker behind the relay, the broker's lease deadline. Without `git` the
+   * executor opens its own sessions, as in Phase 1.
+   */
+  access?: LeaseAccess;
+  /**
+   * Run attempts in this process, through the same `WorkerService` a remote worker calls.
+   * Default true. False: a coordinator that leaves every attempt to its workers.
+   */
+  localWorker?: boolean;
+  /** This coordinator's node id, for the workers' welcome. Default: the engine's. */
+  node?: NodeId;
 };
 
-type Running = {
-  controller: AbortController;
-  runId: string;
-  stage: StageInstance;
-  done: Promise<void>;
-  pool: string;
-};
-
-const AGENT_IO_TIMEOUT_MS = 120_000;
-
-class AgentIOTimeout extends Error {
-  readonly code: string;
-
-  constructor(code: string, step: string) {
-    super(`Timed out during ${step}`);
-    this.code = code;
-  }
+/**
+ * ADR-0018: an effector that requires approval must be `idempotent`. A `lookup` effect can still
+ * duplicate when the forge commits the first call after a redelivery's lookup, so one declared
+ * `lookup` (or `at_least_once`) may never carry an approval, and the scheduler refuses to start.
+ * An undeclared one is accepted, as in Phase 1, so a composition root that passes effectors
+ * without their declarations keeps working; the domain still treats it as `lookup` for its waits.
+ */
+export function checkEffectors(effectors: readonly Effector[]): void {
+  for (const e of effectors)
+    if (e.requiresApproval && e.guarantee !== undefined && e.guarantee !== "idempotent")
+      throw new Error(
+        `${e.name} requires approval, so it must be idempotent, not ${e.guarantee} (ADR-0018)`,
+      );
 }
-
-/** Repository and artifact I/O around the executor also occupies the leased slot. */
-async function agentIO<T>(
-  code: string,
-  step: string,
-  signal: AbortSignal,
-  work: (signal: AbortSignal) => Promise<T>,
-): Promise<T> {
-  signal.throwIfAborted();
-  const timeout = new AbortController();
-  const combined = AbortSignal.any([signal, timeout.signal]);
-  const timer = setTimeout(
-    () => timeout.abort(new AgentIOTimeout(code, step)),
-    AGENT_IO_TIMEOUT_MS,
-  );
-  let aborted: (() => void) | undefined;
-  try {
-    const stopped = new Promise<never>((_, reject) => {
-      aborted = () => reject(combined.reason);
-      combined.addEventListener("abort", aborted, { once: true });
-    });
-    return await Promise.race([stopped, work(combined)]);
-  } finally {
-    clearTimeout(timer);
-    if (aborted) combined.removeEventListener("abort", aborted);
-  }
-}
-
-const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export function createScheduler(options: SchedulerOptions) {
+  checkEffectors(options.effectors);
   const { engine } = options;
   const core = engine.core;
   const ttl = options.leaseTtlMs ?? 60_000;
   const heartbeatMs = options.heartbeatMs ?? Math.max(1000, Math.floor(ttl / 3));
   const maxConcurrent = options.maxConcurrent ?? 2;
-  const agents = new Map<string, Running>();
   const passes = new Map<
     string,
     { controller: AbortController; done: Promise<void>; runId: string }
@@ -168,13 +144,50 @@ export function createScheduler(options: SchedulerOptions) {
   let wake: (() => void) | undefined;
   const report = (e: unknown) => options.onError?.(e);
 
+  // ── Workers ────────────────────────────────────────────────────────────────────────────────
+
+  /** The coordinator's `WorkerService`: every attempt is granted, renewed and reported here. */
+  const workers = createDispatcher({
+    engine,
+    resolveRepo: options.resolveRepo,
+    leaseTtlMs: ttl,
+    heartbeatMs,
+    ...(options.access ? { access: options.access } : {}),
+    ...(options.node ? { node: options.node } : {}),
+    onError: report,
+  });
+  /**
+   * The one-process path: a worker in this process, calling the same service. Its clocks are
+   * the coordinator's, so it keeps no deadline of its own; a lost lease shows as a refused renewal.
+   */
+  const local =
+    options.localWorker === false
+      ? undefined
+      : createWorkerRunner({
+          service: workers,
+          worker: options.workerId,
+          executor: options.executor,
+          hello: {
+            protocol: 1,
+            version: "local",
+            pools: ["*"],
+            providers: ["*"],
+            harnesses: ["*"],
+            capacity: { agents: maxConcurrent },
+          },
+          clocks: false,
+          claimWaitMs: 0,
+          onError: report,
+        });
+  if (local) workers.admit(options.workerId, LOCAL_GRANT);
+
   function kick() {
     wake?.();
   }
 
   // ── Effects ────────────────────────────────────────────────────────────────────────────────
 
-  async function deliver(effect: Effect): Promise<Json> {
+  async function deliver(effect: Delivered): Promise<Json> {
     if (isObserveJob(effect.request)) return searchForRevert(effect.request);
     const job = effect.request as EffectJob;
     const v = await engine.prepare(job.runId);
@@ -188,8 +201,9 @@ export function createScheduler(options: SchedulerOptions) {
         retryable: false,
       };
     const actor = effectActor(fx);
+    // One start per delivery attempt (ADR-0018): a redelivery is recorded too, under its own key.
     await engine.handle({
-      key: `effect-start:${effect.key}`,
+      key: `effect-start:${effect.key}:${effect.attempt.n}`,
       stream: runStream(job.runId),
       actor,
       body: { type: "effect_started", key: job.idempotencyKey },
@@ -405,410 +419,6 @@ export function createScheduler(options: SchedulerOptions) {
     return false;
   }
 
-  // ── Agent stages ───────────────────────────────────────────────────────────────────────────
-
-  async function text(hash: string | undefined, signal: AbortSignal): Promise<string | undefined> {
-    if (hash === undefined) return undefined;
-    const blob = await agentIO("blob_store_timeout", "read attempt inputs", signal, () =>
-      engine.options.blobs.get(hash),
-    );
-    return blob ? new TextDecoder().decode(blob.content) : undefined;
-  }
-
-  async function buildRequest(
-    v: RunView,
-    cur: Extract<Current, { kind: "agent" }>,
-    signal: AbortSignal,
-  ): Promise<Result<AgentStageRequest>> {
-    const config = engine.config(v.configDigest);
-    const stage = config?.definition.spec.stages.find((s) => s.id === cur.stage.id);
-    if (!config || stage?.kind !== "agent")
-      return {
-        ok: false,
-        error: { code: "config_missing", message: "the run's configuration isn't loaded" },
-      };
-    const r = resolveAgent(v, config, engine.deps, stage as AgentStage);
-    const agent = config.agents[r.agentName];
-    const runner = config.runners[r.runner];
-    const poolName = cur.pool ?? r.pool;
-    const pool = config.pools[poolName];
-    if (!agent || !runner || !pool)
-      return {
-        ok: false,
-        error: {
-          code: "config_missing",
-          message: `agent ${r.agentName}, runner ${r.runner} or pool ${poolName} is missing`,
-        },
-      };
-    if (!v.workItem.repo)
-      return {
-        ok: false,
-        error: { code: "no_repo", message: "the work item names no repository" },
-      };
-    const slug = v.workItem.repo;
-    const repo = await agentIO("repo_timeout", "resolve repository", signal, (bounded) =>
-      options.resolveRepo(slug, bounded),
-    );
-    if (!repo.ok) return repo;
-    const decls = config.definition.spec.artifacts ?? {};
-    const inputs: ProducedArtifact[] = [];
-    for (const ref of stage.inputs ?? []) {
-      const a = v.artifacts[ref.split(".").pop() as string];
-      if (!a) continue;
-      const change = a.type === "git/change" ? gitChangeOf(v, a.hash) : undefined;
-      inputs.push(
-        change ?? {
-          name: a.name,
-          type: a.type,
-          hash: a.hash,
-          ...(a.mediaType === undefined ? {} : { mediaType: a.mediaType }),
-          sizeBytes: a.sizeBytes,
-        },
-      );
-    }
-    const outputs = stage.outputs.map((name) => ({
-      name,
-      type: decls[name]?.type ?? "unknown/unknown",
-    }));
-    const response = reviewOutput(v, stage, config);
-    if (response && !stage.outputs.includes(response.name)) outputs.push(response);
-    const pushRef =
-      outputs.some((o) => o.type === "git/change") && r.permissions === "workspace_write"
-        ? `refs/heads/factory/${v.runId}/${stage.id}`
-        : undefined;
-    let feedback: AgentStageRequest["feedback"];
-    const previous = cur.feedback ?? v.reviewFeedback?.[stage.id];
-    if (previous) {
-      const body = previous.text ?? (await text(previous.hash, signal));
-      feedback = {
-        cause: previous.cause,
-        text: body ?? `The previous attempt was sent back (${previous.cause}).`,
-        ...(previous.hash === undefined ? {} : { hash: previous.hash }),
-      };
-    }
-    let resume: AgentStageRequest["resume"];
-    const bundle = await text(cur.resume, signal);
-    if (bundle !== undefined) {
-      try {
-        resume = JSON.parse(bundle);
-      } catch {
-        resume = undefined;
-      }
-    }
-    const limits = v.limits ?? limitsOf(config);
-    const status = runBudget(v, limits, engine.deps.budget, engine.clock());
-    const remaining = engine.deps.budget.remaining(limits, status);
-    const own = stage.limits ?? agent.meta.limits;
-    const cap = (a: number | undefined, b: number | undefined) =>
-      a === undefined ? b : b === undefined ? a : Math.min(a, b);
-    const ownMinutes =
-      own?.max_minutes ?? (own?.max_hours === undefined ? undefined : own.max_hours * 60);
-    const maxCostUsd = cap(remaining.maxCostUsd, own?.max_cost_usd);
-    const maxMinutes = cap(remaining.maxMinutes, ownMinutes);
-    const profileSpec = r.profile === undefined ? undefined : config.profiles[r.profile];
-    return {
-      ok: true,
-      value: {
-        runId: v.runId,
-        stage: cur.stage,
-        agent,
-        harness: r.harness,
-        ...(r.model === undefined ? {} : { model: r.model }),
-        permissions: r.permissions,
-        ...(r.profile !== undefined && profileSpec
-          ? { profile: { name: r.profile, spec: profileSpec } }
-          : {}),
-        runner: { name: r.runner, spec: runner },
-        pool: { name: poolName, spec: pool },
-        workItem: v.workItem,
-        repo: { slug: v.workItem.repo, ...repo.value },
-        ...(pushRef === undefined ? {} : { pushRef }),
-        inputs,
-        outputs,
-        ...(feedback ? { feedback } : {}),
-        ...(cur.answer ? { answer: cur.answer } : {}),
-        ...(resume ? { resume } : {}),
-        limits: {
-          ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
-          ...(maxMinutes === undefined ? {} : { maxMinutes }),
-          ...(agent.meta.max_turns === undefined ? {} : { maxTurns: agent.meta.max_turns }),
-        },
-      },
-    };
-  }
-
-  /** The outcome as the worker command carries it: the resume bundle stored, by hash. */
-  async function toBody(
-    outcome: AgentStageOutcome,
-  ): Promise<{ body: OutcomeBody; change?: ChangeStats }> {
-    const blobs = engine.options.blobs;
-    const store = async (resume: unknown) =>
-      resume === undefined
-        ? undefined
-        : await blobs.put(JSON.stringify(resume), "application/json");
-    switch (outcome.kind) {
-      case "submitted": {
-        await engine.learn(outcome.artifacts);
-        const change = outcome.artifacts.find((a) => a.type === "git/change" && a.git);
-        const stats = change
-          ? await engine.describe(change as ProducedArtifact & { git: GitChange })
-          : undefined;
-        const resume = await store(outcome.resume);
-        const { resume: _r, ...rest } = outcome;
-        return {
-          body: { ...rest, ...(resume ? { resume } : {}) },
-          ...(stats ? { change: stats } : {}),
-        };
-      }
-      case "question":
-      case "budget_exceeded":
-      case "failed": {
-        const resume = await store(outcome.resume);
-        const { resume: _r, ...rest } = outcome;
-        return { body: { ...rest, ...(resume ? { resume } : {}) } as OutcomeBody };
-      }
-      default:
-        return { body: outcome };
-    }
-  }
-
-  async function claim(runId: string) {
-    const stream = runStream(runId);
-    const claimed = await core.leases.claim(stream, options.workerId, ttl);
-    if (!claimed.ok) return undefined;
-    const lease = claimed.lease;
-    const fence: Fence = {
-      stream,
-      holder: lease.holder,
-      epoch: lease.epoch,
-      generation: lease.generation,
-    };
-    return { lease, fence };
-  }
-
-  /** Use the same pinned pool the lease and sandbox request will use, including on recovery. */
-  function agentPool(v: RunView, cur: Extract<Current, { kind: "agent" }>) {
-    const config = engine.config(v.configDigest);
-    const stage = config?.definition.spec.stages.find((s) => s.id === cur.stage.id);
-    if (!config || stage?.kind !== "agent") throw Error("Agent stage configuration is missing");
-    const name = cur.pool ?? resolveAgent(v, config, engine.deps, stage).pool;
-    return { name, limit: config.pools[name]?.max_concurrent_runs };
-  }
-
-  function hasSlot(v: RunView, cur: Extract<Current, { kind: "agent" }>) {
-    if (agents.size >= maxConcurrent) return false;
-    const pool = agentPool(v, cur);
-    return (
-      pool.limit === undefined ||
-      [...agents.values()].filter((a) => a.pool === pool.name).length < pool.limit
-    );
-  }
-
-  async function startAgent(v: RunView, cur: Extract<Current, { kind: "agent" }>) {
-    const claimed = await claim(v.runId);
-    if (!claimed) return false;
-    return grant(v, cur, claimed);
-  }
-
-  /**
-   * An attempt leased to a worker this scheduler isn't running. While its lease is live the
-   * worker may still be at it (another process); once the lease has expired the claim succeeds,
-   * and the run is `stalled` (`lease.expired`) until a worker runs the attempt again: this one at
-   * once when it has a free slot, else whichever scheduler first has one.
-   */
-  async function reclaim(v: RunView, cur: Extract<Current, { kind: "agent" }>) {
-    const old = cur.lease;
-    if (!old) return false;
-    const claimed = await claim(v.runId);
-    if (!claimed) return false;
-    const stalled = await engine.handle({
-      key: `stall:${old.leaseId}`,
-      stream: runStream(v.runId),
-      actor: SYSTEM.scheduler,
-      body: { type: "lease_expired", stage: cur.stage, leaseId: old.leaseId },
-    });
-    const fresh = await engine.view(v.runId);
-    const now = fresh?.current;
-    if (
-      !stalled.ok ||
-      now?.kind !== "agent" ||
-      now.phase !== "ready" ||
-      stageKey(now.stage) !== stageKey(cur.stage) ||
-      !hasSlot(fresh as RunView, now)
-    ) {
-      await core.leases.release(claimed.fence);
-      return stalled.ok;
-    }
-    return grant(fresh as RunView, now, claimed);
-  }
-
-  async function grant(
-    v: RunView,
-    cur: Extract<Current, { kind: "agent" }>,
-    { lease, fence }: NonNullable<Awaited<ReturnType<typeof claim>>>,
-  ) {
-    const key = `${v.runId}/${stageKey(cur.stage)}`;
-    const stream = runStream(v.runId);
-    const leaseId = `${v.runId}:${cur.stage.id}:${cur.stage.attempt}:lease${lease.epoch}`;
-    const granted = await engine.handle({
-      key: `lease:${leaseId}`,
-      stream,
-      actor: SYSTEM.scheduler,
-      body: {
-        type: "lease_granted",
-        stage: cur.stage,
-        leaseId,
-        epoch: lease.epoch,
-        worker: options.workerId,
-        expiresAt: lease.expires,
-        // lease.granted requires at least one second.
-        heartbeatSeconds: Math.max(1, Math.round(heartbeatMs / 1000)),
-      },
-    });
-    if (!granted.ok || granted.ids.length === 0) {
-      await core.leases.release(fence);
-      return false;
-    }
-    const controller = new AbortController();
-    const running: Running = {
-      controller,
-      runId: v.runId,
-      pool: agentPool(v, cur).name,
-      stage: cur.stage,
-      done: Promise.resolve(),
-    };
-    agents.set(key, running);
-    const fresh = (await engine.view(v.runId)) ?? v;
-    const current = fresh.current.kind === "agent" ? fresh.current : cur;
-    running.done = execute(fresh, current, leaseId, fence, controller)
-      .catch(report)
-      .finally(() => {
-        agents.delete(key);
-        kick();
-      });
-    return true;
-  }
-
-  async function execute(
-    v: RunView,
-    cur: Extract<Current, { kind: "agent" }>,
-    leaseId: string,
-    fence: Fence,
-    controller: AbortController,
-  ) {
-    const stream = runStream(v.runId);
-    let lost = false;
-    const renew = async () => {
-      if (lost) return false;
-      const renewed = await core.leases.renew(fence, ttl);
-      if (!renewed.ok) {
-        // Another worker owns the attempt now: stop at once, and nothing of this one counts.
-        lost = true;
-        controller.abort();
-      }
-      return renewed.ok;
-    };
-    // Preparing the request (the repository's base, the inputs) can take a while: the lease is
-    // renewed meanwhile, and checked once more before the executor starts any work.
-    const keepAlive = setInterval(() => void renew().catch(report), heartbeatMs);
-    let built: Result<AgentStageRequest>;
-    try {
-      built = await buildRequest(v, cur, controller.signal);
-    } catch (error) {
-      // Aborted because the lease was lost: nothing of this attempt is the run's.
-      if (lost) return;
-      built = {
-        ok: false,
-        error: {
-          code: error instanceof AgentIOTimeout ? error.code : "request_failed",
-          message: errorText(error),
-        },
-      };
-    } finally {
-      clearInterval(keepAlive);
-    }
-    if (!(await renew())) return;
-    let outcome: AgentStageOutcome;
-    if (!built.ok) {
-      outcome = { kind: "failed", error: built.error, retryable: true, usage: { costUsd: 0 } };
-    } else {
-      try {
-        outcome = await options.executor.run(built.value, {
-          signal: controller.signal,
-          heartbeatMs,
-          heartbeat: renew,
-        });
-      } catch (error) {
-        outcome = {
-          kind: "failed",
-          error: { code: "executor_threw", message: errorText(error) },
-          retryable: false,
-          usage: { costUsd: 0 },
-        };
-      }
-    }
-    if (stopping && controller.signal.aborted) {
-      // Shutdown, not an outcome: hand the attempt back so the next start runs it again.
-      await engine.handle({
-        key: `release:${leaseId}`,
-        stream,
-        actor: SYSTEM.scheduler,
-        body: { type: "lease_released", stage: cur.stage, leaseId },
-      });
-      await core.leases.release(fence);
-      return;
-    }
-    // Another worker owns the attempt now; whatever this one did is not the run's.
-    if (lost) return;
-    // Describing the change (its statistics) and recording the outcome can outlast a lease too:
-    // keep it renewed until the outcome is written, so a finished attempt is never discarded as
-    // a stale fence (red-team note, P1-F9).
-    const finalizing = setInterval(() => void renew().catch(report), heartbeatMs);
-    let reported: Awaited<ReturnType<typeof engine.handle>>;
-    try {
-      let settlement: Awaited<ReturnType<typeof toBody>>;
-      try {
-        settlement = await agentIO(
-          "outcome_timeout",
-          "prepare attempt outcome",
-          controller.signal,
-          () => toBody(outcome),
-        );
-      } catch (error) {
-        if (controller.signal.aborted) return;
-        if (!(error instanceof AgentIOTimeout)) throw error;
-        settlement = {
-          body: {
-            kind: "failed",
-            error: { code: error.code, message: error.message },
-            retryable: true,
-            usage: outcome.usage,
-          },
-        };
-      }
-      const { body, change } = settlement;
-      reported = await engine.handle(
-        {
-          key: `outcome:${leaseId}`,
-          stream,
-          actor: SYSTEM.scheduler,
-          body: {
-            type: "agent_outcome",
-            stage: cur.stage,
-            leaseId,
-            outcome: body,
-            ...(change ? { change } : {}),
-          } as unknown as Json,
-        },
-        fence,
-      );
-    } finally {
-      clearInterval(finalizing);
-      await core.leases.release(fence);
-    }
-    if (!reported.ok) report(new Error(`outcome for ${leaseId} not recorded: ${reported.error}`));
-  }
-
   // ── Gate passes and approvals ──────────────────────────────────────────────────────────────
 
   /**
@@ -947,31 +557,32 @@ export function createScheduler(options: SchedulerOptions) {
     for (;;) {
       const r = await core.dispatch(deliver, options.effectVisibilityMs ?? 300_000);
       if (r.status === "idle") break;
+      // Refused (a replica, or a clock ahead of the log): nothing was delivered, so nothing is
+      // left for another pass of this round to do.
+      if ("refused" in r && r.refused !== undefined) break;
       did = true;
       if (r.status === "retry") break;
     }
+    // Leases that ran out are reclaimed (the run shows `stalled`) and lose their access. An
+    // attempt running in this process learns of a lost lease from its own renewal.
+    const running = () => local?.running() ?? [];
+    const here = new Set(running().map((a) => a.leaseId));
+    if (!stopping && (await workers.sweep({ skip: (leaseId) => here.has(leaseId) }))) did = true;
     for (const runId of await engine.active()) {
       if (stopping) break;
       const v = await engine.view(runId);
       if (!v) continue;
       const cur = v.current;
       // Work for an attempt that is no longer current stops (a cancel, a timeout).
-      for (const running of agents.values()) {
-        if (running.runId !== runId) continue;
-        const still = cur.kind === "agent" && stageKey(cur.stage) === stageKey(running.stage);
-        if (!still && !running.controller.signal.aborted) running.controller.abort();
+      for (const attempt of running()) {
+        if (attempt.runId !== runId) continue;
+        const still = cur.kind === "agent" && stageKey(cur.stage) === stageKey(attempt.stage);
+        if (!still && !attempt.aborted) local?.abort(attempt.leaseId);
       }
-      if (cur.kind === "agent") {
-        const key = `${runId}/${stageKey(cur.stage)}`;
-        if (agents.has(key)) continue;
-        // Leased to a worker that isn't running here: stalled once the lease runs out.
-        if (cur.phase === "leased") {
-          if (await reclaim(v, cur)) did = true;
-          continue;
-        }
-        if (!hasSlot(v, cur)) continue;
-        if (await startAgent(v, cur)) did = true;
-      } else if (cur.kind === "gates") {
+      // An agent attempt is granted through the dispatcher when a worker claims it (below, or in
+      // another process).
+      if (cur.kind === "agent") continue;
+      if (cur.kind === "gates") {
         if (passes.has(cur.passId)) continue;
         if (startPass(v, cur.passId)) did = true;
       } else if (cur.kind === "approval" && cur.approvalId === undefined) {
@@ -979,10 +590,10 @@ export function createScheduler(options: SchedulerOptions) {
       } else if (observeRun(v)) did = true;
     }
     // Work on runs that ended, and gate passes the run has moved past, stops.
-    for (const running of agents.values()) {
-      if (active.includes(running.runId) || running.controller.signal.aborted) continue;
-      const v = await engine.view(running.runId);
-      if (v && v.current.kind !== "agent") running.controller.abort();
+    for (const attempt of running()) {
+      if (active.includes(attempt.runId) || attempt.aborted) continue;
+      const v = await engine.view(attempt.runId);
+      if (v && v.current.kind !== "agent") local?.abort(attempt.leaseId);
     }
     for (const [passId, pass] of passes) {
       if (pass.controller.signal.aborted) continue;
@@ -990,12 +601,16 @@ export function createScheduler(options: SchedulerOptions) {
       const at = v?.current;
       if (at?.kind !== "gates" || at.passId !== passId) pass.controller.abort();
     }
+    // The in-process worker takes what is ready, while it has free slots; a worker in another
+    // process is woken to look.
+    if (!stopping && local && (await local.poll())) did = true;
+    workers.kick();
     return did;
   }
 
-  function inFlight(): Promise<void>[] {
+  function inFlight(): Promise<unknown>[] {
     return [
-      ...[...agents.values()].map((a) => a.done),
+      ...(local?.inFlight() ?? []),
       ...[...passes.values()].map((p) => p.done),
       ...observing.values(),
     ];
@@ -1008,7 +623,14 @@ export function createScheduler(options: SchedulerOptions) {
     rerun(passId: string, gates: string[]) {
       rerun.set(passId, gates);
     },
-    inFlight: () => agents.size + passes.size + observing.size,
+    inFlight: () => (local?.count() ?? 0) + passes.size + observing.size,
+    /**
+     * The coordinator's `WorkerService` (ADR-0014): what the worker routes serve, with `admit`
+     * for the identity the transport proved and `sweep` for startup, before the data plane opens.
+     */
+    workers,
+    /** The in-process worker, when there is one: its `gitProxy` is the executor's (one path). */
+    localWorker: local,
     /** Ticks until nothing is left to do and no work is in flight (tests, simulate). */
     async drain(maxRounds = 10_000) {
       for (let i = 0; i < maxRounds; i++) {
@@ -1042,10 +664,10 @@ export function createScheduler(options: SchedulerOptions) {
         wake = undefined;
       }
       stopping = true;
-      for (const a of agents.values()) a.controller.abort();
+      const stopped = local?.stop();
       for (const p of passes.values()) p.controller.abort();
       observeStop.abort();
-      await Promise.allSettled(inFlight());
+      await Promise.allSettled([...inFlight(), stopped]);
     },
   };
 }
