@@ -250,12 +250,13 @@ describe("factory init", () => {
       expect(read(repo, `.factory/agents/${name}.md`)).toBe(text);
     for (const path of [".factory/agents/triage.md", ".factory/workflows/dev.issue-to-pr.yaml"])
       expect(out.stdout).toContain(`  created   ${path}\n`);
-    // The next steps: the GitHub App, then factory up.
-    expect(out.stdout).toContain("`factory github-app create`");
-    expect(out.stdout).toContain("`factory up`");
+    // The next steps: the GitHub App with the preset that can push and open pull requests, then
+    // factory up with agents (plain `factory up` runs no agent work).
+    expect(out.stdout).toContain("`factory github-app create --preset 1b`");
+    expect(out.stdout).toContain("`factory up --agents`");
     expect(out.stdout).toContain("Label an issue `factory`");
     expect(out.stdout.indexOf("factory github-app create")).toBeLessThan(
-      out.stdout.indexOf("Start the factory: `factory up`"),
+      out.stdout.indexOf("Start the factory with agents: `factory up --agents`"),
     );
   });
 
@@ -304,6 +305,48 @@ describe("factory init", () => {
     ]);
     expect(out.stdout).toContain("commands: none found");
     expect(out.stdout).toContain("No test command was found");
+  });
+
+  it("says what the runner image holds: with agents, also git and the claude CLI", () => {
+    const verify = repoOf(BUN_REPO);
+    const v = init(verify, "--verify-only");
+    expect(v.code).toBe(0);
+    const verifyRunner = read(verify, ".factory/runners/default.yaml");
+    expect(verifyRunner).toContain("# The sandbox the gates run in.");
+    expect(verifyRunner).toContain(
+      "# action/runner/Dockerfile in the software-factory repository is a worked example.",
+    );
+    expect(verifyRunner).not.toContain("claude");
+    expect(v.stdout).toContain(
+      "(the toolchain, the installed dependencies and Python 3.12+; action/runner/Dockerfile in the software-factory repository is a worked example)",
+    );
+    expect(v.stdout).not.toContain("Dockerfile.agent");
+
+    // Without --verify-only the agents run in the same runner, so it needs git and `claude`.
+    const full = repoOf(BUN_REPO);
+    const f = init(full);
+    expect(f.code).toBe(0);
+    const fullRunner = read(full, ".factory/runners/default.yaml");
+    expect(fullRunner).toContain("# The sandbox the gates and the agents run in.");
+    expect(fullRunner).toContain("git and the `claude` CLI at a");
+    expect(fullRunner).toContain("action/runner/Dockerfile.agent is a worked example for agents");
+    expect(fullRunner).toContain("action/runner/Dockerfile one for the gates alone");
+    expect(f.stdout).toContain(
+      "(the toolchain, the installed dependencies, Python 3.12+, git and the `claude` CLI, since the agents run in it too; action/runner/Dockerfile.agent in the software-factory repository is a worked example for agents, action/runner/Dockerfile for the gates alone)",
+    );
+
+    // A stock image (Python's) has none of that either.
+    const python = repoOf(PYTHON_REPO);
+    const p = init(python);
+    expect(p.code).toBe(0);
+    expect(p.stdout).toContain(
+      "The runner uses python:3.13-slim, which has no project dependencies, git or `claude` CLI.",
+    );
+    expect(p.stdout).toContain("action/runner/Dockerfile.agent");
+    const pv = init(repoOf(PYTHON_REPO), "--verify-only");
+    expect(pv.stdout).toContain(
+      "The runner uses python:3.13-slim, which has no project dependencies. Build an image with the toolchain, the installed dependencies and Python 3.12+",
+    );
   });
 
   it("names a devcontainer in the runner and says the verifier needs an image", () => {
