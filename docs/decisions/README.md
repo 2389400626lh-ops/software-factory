@@ -16,3 +16,8 @@ One ADR per open technical question. Copy [0000-template.md](0000-template.md).
 | 0010 | Mac app shell: Electrobun | P1-16 | proposed: go with conditions |
 | 0011 | Docker sandbox egress: no network, one socket per proxy, the run token added outside | P1-30 | accepted: go |
 | 0012 | SSH sandbox egress: attested tunnels-only VMs, reverse tunnels to the proxies | P1-29 | accepted: go with conditions |
+| 0013 | Peer sync: replicas pull the coordinator's log; blobs on first view | P2-00 | proposed: go with conditions |
+| 0014 | Coordinator and worker processes, leases across processes, `coordinator promote` | P2-00 | proposed: go with conditions |
+| 0015 | Users, roles and identity across channels | P2-00 | proposed: go with conditions |
+| 0016 | Intake adapters for push sources (Sentry, PagerDuty, Linear, Slack) | P2-00 | proposed: go |
+| 0017 | Hosted webhook relay: sealed store-and-forward | P2-00 | proposed: go (hosting waits for the owner) |
