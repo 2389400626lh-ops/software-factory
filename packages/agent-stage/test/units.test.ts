@@ -1,9 +1,24 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import type { ResumeBundle } from "@agentrail/harness";
+import type { Sandbox } from "@agentrail/sandbox";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import { describe, expect, it } from "vitest";
+import { type CommandResult, LINE_TOO_LONG, OUTPUT_LIMIT, runCommand } from "../src/commands.ts";
+import {
+  addedUnderSetup,
+  changedPaths,
+  commitAll,
+  type Git,
+  LISTING_LIMIT,
+  type SetupDirectories,
+  showPath,
+  unquotePath,
+} from "../src/git.ts";
 import {
   checkQuestion,
   commitMessage,
@@ -34,10 +49,56 @@ import {
   sandboxSpec,
 } from "../src/sandbox-spec.ts";
 import { createSecretGuard, redactDeep, sessionUrlSecrets } from "../src/secrets.ts";
+import {
+  excludePattern,
+  excludeSetupFiles,
+  outputTail,
+  parseStatus,
+  setupFailure,
+} from "../src/setup.ts";
+import {
+  SIGN_OFF_MISSING,
+  signedOffByAuthor,
+  signOffCommits,
+  signOffHistory,
+} from "../src/sign-off.ts";
 import { fetchSkills } from "../src/skills.ts";
-import { baseRequest, git, memoryBlobs } from "./support.ts";
+import { baseRequest, GIT_ENV, git, memoryBlobs } from "./support.ts";
 
+const exec = promisify(execFile);
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
+
+/** Git on this machine in `cwd`, as the executor's `Git`: the same arguments, stdin and limits. */
+function hostGit(cwd: string): Git {
+  return (args, stdin, options) =>
+    new Promise((resolve) => {
+      const child = spawn("git", [...args], { cwd, env: GIT_ENV });
+      const out: Buffer[] = [];
+      const err: Buffer[] = [];
+      child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+      child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
+      child.on("error", (error) =>
+        resolve({ code: null, stdout: "", stderr: "", error: error.message }),
+      );
+      child.on("close", (code) =>
+        resolve({
+          code,
+          stdout: new TextDecoder()
+            .decode(Buffer.concat(out))
+            .slice(0, options?.outputLimit ?? OUTPUT_LIMIT),
+          stderr: new TextDecoder().decode(Buffer.concat(err)),
+        }),
+      );
+      // A command that reads no stdin may be gone before this is written.
+      child.stdin.on("error", () => {});
+      child.stdin.end(stdin ?? "");
+    });
+}
+
+/** One character per byte, as the sources keep a path. */
+function bytes(text: string): Uint8Array {
+  return Uint8Array.from(text, (char) => char.charCodeAt(0));
+}
 
 describe("skills", () => {
   it("parses '<https URL>#<directory>@<full commit>'", () => {
@@ -740,5 +801,692 @@ describe("question validation, ids and prompts", () => {
     const outsideQuoted = next.replace(`\`\`\`\`text\n${injection}\n\`\`\`\``, "");
     expect(outsideQuoted).not.toContain("Ignore earlier rules");
     expect(outsideQuoted).not.toContain("push to main");
+  });
+});
+
+describe("runner setup", () => {
+  const same = (text: string) => text;
+
+  /** A sandbox whose every command prints the given chunks. */
+  function printing(stdout: string[], stderr: string[] = []): Sandbox {
+    const stream = async function* (chunks: string[]) {
+      for (const chunk of chunks) yield new TextEncoder().encode(chunk);
+    };
+    return {
+      exec: async () => ({
+        stdout: stream(stdout),
+        stderr: stream(stderr),
+        exit: Promise.resolve({ reason: "timeout", code: null }),
+        kill: async () => {},
+      }),
+    } as unknown as Sandbox;
+  }
+
+  it("keeps the end of a long stream, from a whole line, and says why there is no exit code", async () => {
+    const lines = Array.from({ length: 400 }, (_, i) => `line ${i}\n`);
+    const result = await runCommand(printing(lines, ["short\n"]), ["true"], {
+      env: {},
+      keep: "tail",
+      outputLimit: 64,
+    });
+    expect(result.reason).toBe("timeout");
+    expect(result.code).toBeNull();
+    expect(result.stderr).toBe("short\n");
+    expect(result.stdout.endsWith("line 398\nline 399\n")).toBe(true);
+    expect(result.stdout.length).toBeLessThanOrEqual(64);
+    expect(result.stdout.startsWith("line ")).toBe(true);
+    // The default still keeps the start.
+    const head = await runCommand(printing(lines), ["true"], { env: {}, outputLimit: 64 });
+    expect(head.stdout.startsWith("line 0\nline 1\n")).toBe(true);
+  });
+
+  it("never returns the piece of a line a cut left, so no half of a secret survives", async () => {
+    const secret = "token-abcdefgh-ijklmnop";
+    const redact = (text: string) => text.replaceAll(secret, "[redacted]");
+    const half = secret.slice(-12);
+    const tailOf = async (chunks: string[]) =>
+      (await runCommand(printing(chunks), ["true"], { env: {}, keep: "tail", outputLimit: 64 }))
+        .stdout;
+
+    // The cut falls inside the secret, and the stream has no line end after it at all.
+    const oneLine = await tailOf([`${"a".repeat(100)}${secret}${"b".repeat(52)}`]);
+    expect(oneLine).toBe(LINE_TOO_LONG);
+    // The same with the secret split across chunks, and across the earlier cut of a long stream.
+    expect(await tailOf(["a".repeat(100), secret.slice(0, 11), half, "b".repeat(52)])).toBe(
+      LINE_TOO_LONG,
+    );
+    expect(await tailOf(["a".repeat(100), `${secret}${"b".repeat(20)}`, "c".repeat(32)])).toBe(
+      LINE_TOO_LONG,
+    );
+
+    // With a line end after it, the piece goes and the whole lines stay.
+    const lines = await tailOf([`${"a".repeat(100)}${secret}${"b".repeat(20)}\nwhy it failed\n`]);
+    expect(lines).toBe("why it failed\n");
+
+    // A whole secret in what is kept is still there for the redaction to find.
+    const whole = await tailOf([`${"a".repeat(100)}\nkey=${secret}\n`]);
+    expect(whole).toBe(`key=${secret}\n`);
+    for (const stdout of [oneLine, lines, whole]) {
+      const message = outputTail({ code: 1, stdout, stderr: "" }, redact);
+      expect(message).not.toContain(half);
+      expect(message).not.toContain(secret.slice(0, 12));
+    }
+    expect(outputTail({ code: 1, stdout: whole, stderr: "" }, redact)).toBe(
+      "Last output: stdout: key=[redacted]",
+    );
+    // A stream within the limit is not cut, so its only line is whole.
+    expect(await tailOf([`key=${secret}`])).toBe(`key=${secret}`);
+  });
+
+  it("writes a bounded, redacted, single-line tail without terminal control codes", () => {
+    const result: CommandResult = {
+      code: 2,
+      stdout: `${"noise\n".repeat(50)}progress 10%\rprogress 100%\n\u001b[31mfailed\u001b[0m token-abcdefgh\n`,
+      stderr: `${"y".repeat(5000)}\n`,
+    };
+    const tail = outputTail(result, (text) => text.replaceAll("token-abcdefgh", "[redacted]"));
+    expect(tail).toContain("progress 10% | progress 100% | failed [redacted]");
+    expect(tail).not.toContain("\u001b");
+    expect(tail).not.toContain("\n");
+    expect(tail.length).toBeLessThan(2200);
+    expect(outputTail({ code: 1, stdout: "", stderr: " \n" }, same)).toBe("It printed nothing.");
+  });
+
+  it("decides what is worth another attempt", () => {
+    const failure = (result: CommandResult) =>
+      setupFailure({ runner: "ci", index: 0, total: 1, result, timeoutMs: 600_000, redact: same });
+    expect(failure({ code: 0, stdout: "", stderr: "" })).toBeUndefined();
+    expect(failure({ code: 1, stdout: "", stderr: "" })?.retryable).toBe(true);
+    expect(failure({ code: 126, stdout: "", stderr: "" })?.retryable).toBe(false);
+    expect(failure({ code: 127, stdout: "", stderr: "" })?.retryable).toBe(false);
+    expect(failure({ code: null, stdout: "", stderr: "", reason: "timeout" })).toEqual({
+      code: "runner_setup_failed",
+      message: "runner ci setup command 1 of 1 timed out after 600 s. It printed nothing.",
+      retryable: true,
+    });
+    expect(failure({ code: null, stdout: "", stderr: "", reason: "killed" })?.message).toContain(
+      "was killed before it finished",
+    );
+    expect(failure({ code: null, stdout: "", stderr: "", error: "no such sandbox" })).toEqual({
+      code: "runner_setup_failed",
+      message: "runner ci setup command 1 of 1 could not start: no such sandbox",
+      retryable: true,
+    });
+  });
+
+  it("reads git status: the paths that changed, renames included", () => {
+    expect(parseStatus("R  new name.txt\0old.txt\0 M src/a.js\0D  gone.txt\0")).toEqual([
+      "new name.txt",
+      "src/a.js",
+      "gone.txt",
+    ]);
+    expect(parseStatus("")).toEqual([]);
+  });
+
+  it("reads a path back from git's quoting to its exact bytes", () => {
+    expect(unquotePath("src/plain file.txt")).toBe("src/plain file.txt");
+    expect(unquotePath(" lead and trail ")).toBe(" lead and trail ");
+    expect(unquotePath('"a\\nb"')).toBe("a\nb");
+    expect(unquotePath('"tab\\there \\"q\\" back\\\\slash \\r\\a\\b\\f\\v"')).toBe(
+      'tab\there "q" back\\slash \r\u0007\b\f\v',
+    );
+    // UTF-8 comes back as its bytes, and so does what is not UTF-8.
+    expect(unquotePath('"caf\\303\\251"')).toBe("cafÃ©");
+    expect(showPath(unquotePath('"caf\\303\\251"') ?? "")).toBe("café");
+    expect(unquotePath('"bad\\377name"')).toBe("badÿname");
+    // Lines git would not write.
+    for (const line of ['"open', '"', '"bad\\q"', '"lone\\"', '"in"side"', "café", "a\tb", ""])
+      expect(unquotePath(line)).toBeUndefined();
+  });
+
+  it("writes a pattern that matches exactly its path, whatever the bytes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sf-p1-f13-exclude-"));
+    try {
+      await git(dir, ["init", "-q", "--template=", "."]);
+      const names = [
+        "plain.txt",
+        "sp ace.txt",
+        "trailing  ",
+        "star*.txt",
+        "q?.txt",
+        "a?b",
+        "br[ack]et.txt",
+        "back\\slash.txt",
+        "#hash",
+        "!bang",
+        "carriage\rreturn",
+        "ends in a carriage return\r",
+        "tab\there",
+        "dir/nested file.txt",
+        // "café" in UTF-8, and a name that is no UTF-8 at all.
+        "cafÃ©",
+        "badÿname.txt",
+        "vendor/",
+      ];
+      // Near misses a careless pattern would also hide.
+      const others = [
+        "starX.txt",
+        "qq.txt",
+        "aXb",
+        "a\nb",
+        "bra.txt",
+        "back/slash.txt",
+        "carriage\nreturn",
+        "carriageXreturn",
+        "ends in a carriage return",
+        "tab here",
+        "trailing",
+        "trailing ",
+        "dir/other.txt",
+        "sub/plain.txt",
+        "cafeÌ\u0081",
+        "cafï¿½",
+        "badþname.txt",
+        "badï¿½name.txt",
+        "vendor",
+      ];
+      const patterns = names.map(excludePattern);
+      expect(patterns).not.toContain(undefined);
+      await mkdir(join(dir, ".git/info"), { recursive: true });
+      await writeFile(join(dir, ".git/info/exclude"), bytes(`${patterns.join("\n")}\n`));
+      // check-ignore answers for a path as bytes, whether or not this filesystem could hold it.
+      const ignored = async (path: string) => {
+        const child = spawn(
+          "git",
+          ["-c", "core.ignoreCase=false", "check-ignore", "-q", "-z", "--stdin", "--no-index"],
+          { cwd: dir, env: GIT_ENV, stdio: ["pipe", "ignore", "inherit"] },
+        );
+        child.stdin.on("error", () => {});
+        child.stdin.end(bytes(`${path}\0`));
+        return (await new Promise<number | null>((done) => child.on("close", done))) === 0;
+      };
+      for (const name of names) expect([name, await ignored(name)]).toEqual([name, true]);
+      for (const other of others) expect([other, await ignored(other)]).toEqual([other, false]);
+      expect(await ignored("vendor/inside.js")).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("has no pattern for a name with a line break, rather than one that matches other names", () => {
+    expect(excludePattern("a\nb")).toBeUndefined();
+    expect(excludePattern("dir/line\nbreak.txt")).toBeUndefined();
+    expect(excludePattern("a?b")).toBe("/a\\?b");
+  });
+
+  describe("excluding what setup left", () => {
+    const START = "a".repeat(40);
+    const EXCLUDE = "repo/.git/info/exclude";
+    function fixture(listed: {
+      /** `git ls-files --others --exclude-standard`, as git quotes it. */
+      files: string;
+      /** The same with `--directory`. */
+      directories?: string;
+      /** `git status --untracked-files=no`. */
+      tracked?: string;
+      head?: string;
+      exclude?: Uint8Array;
+    }) {
+      const files = new Map<string, Uint8Array>([
+        [EXCLUDE, listed.exclude ?? bytes("/.factory-out/\n")],
+      ]);
+      const calls: string[] = [];
+      const git: Git = async (args) => {
+        calls.push(args.join(" "));
+        if (args[0] === "rev-parse")
+          return { code: 0, stdout: `${listed.head ?? START}\n`, stderr: "" };
+        if (args[0] === "status") return { code: 0, stdout: listed.tracked ?? "", stderr: "" };
+        const stdout = args.includes("--directory") ? (listed.directories ?? "") : listed.files;
+        return { code: 0, stdout, stderr: "" };
+      };
+      const sandbox = {
+        files: {
+          read: async (path: string) => files.get(path) ?? new Uint8Array(),
+          write: async (path: string, data: Uint8Array) => {
+            files.set(path, data);
+          },
+        },
+      } as unknown as Sandbox;
+      return {
+        calls,
+        /** The exclude file, one character per byte. */
+        exclude: () => String.fromCharCode(...(files.get(EXCLUDE) ?? [])),
+        run: () => excludeSetupFiles(sandbox, git, { runner: "ci", start: START }),
+      };
+    }
+
+    it("appends the untracked paths to .git/info/exclude and keeps what was there", async () => {
+      const f = fixture({ files: "deps/a.js\nstamp\n" });
+      expect(await f.run()).toEqual({ ok: true, value: { excluded: 2 } });
+      expect(f.exclude()).toBe(
+        "/.factory-out/\n# Left by the runner's setup commands. Not part of the change.\n/deps/a.js\n/stamp\n",
+      );
+      expect(f.calls).toEqual([
+        "rev-parse --verify -q HEAD^{commit}",
+        "status --porcelain=v1 -z --untracked-files=no",
+        "-c core.quotePath=true ls-files --others --exclude-standard",
+      ]);
+    });
+
+    it("leaves the file alone when setup left nothing untracked", async () => {
+      const f = fixture({ files: "" });
+      expect(await f.run()).toEqual({ ok: true, value: { excluded: 0 } });
+      expect(f.exclude()).toBe("/.factory-out/\n");
+    });
+
+    it("excludes a name that is not UTF-8 by its bytes, and keeps the file's own bytes", async () => {
+      const f = fixture({
+        files: '"bad\\377name.txt"\n"caf\\303\\251"\n',
+        // No final line end, and a line that is not UTF-8 either.
+        exclude: bytes("/.factory-out/\n/theirsþ"),
+      });
+      expect(await f.run()).toEqual({ ok: true, value: { excluded: 2 } });
+      expect(f.exclude()).toBe(
+        "/.factory-out/\n/theirsþ\n# Left by the runner's setup commands. Not part of the change.\n/badÿname.txt\n/cafÃ©\n",
+      );
+    });
+
+    it("fails for a name with a line break, and excludes nothing", async () => {
+      const f = fixture({ files: '"a\\nb"\na?b\n"deps/line\\nbreak.js"\n' });
+      expect(await f.run()).toEqual({
+        ok: false,
+        error: {
+          code: "runner_setup_failed",
+          message:
+            "runner ci setup left paths with a line break in their names (a\\nb, deps/line\\nbreak.js), which git can't exclude from the change exactly. Have setup not create them, or add their directory to .gitignore",
+          retryable: false,
+        },
+      });
+      expect(f.exclude()).toBe("/.factory-out/\n");
+    });
+
+    it("excludes by directory when there are too many files, and keeps the list of them", async () => {
+      const many = Array.from({ length: OUTPUT_LIMIT / 16 }, (_, i) => `vendor/pkg/${i}.js`);
+      const f = fixture({
+        files: `${many.join("\n")}\nnested/\nstamp\n"vendor/line\\nbreak"\n`,
+        directories: "nested/\nstamp\nvendor/\n",
+      });
+      const result = await f.run();
+      expect(result).toMatchObject({ ok: true, value: { excluded: 3 } });
+      expect(f.exclude().endsWith("change.\n/nested/\n/stamp\n/vendor/\n")).toBe(true);
+      const left = result.ok ? result.value.directories : undefined;
+      // `nested/` is in the list of files too: another repository, excluded exactly.
+      expect(left?.directories).toEqual(["vendor/"]);
+      expect(left?.files.size).toBe(many.length + 3);
+      expect(left?.files.has("vendor/pkg/7.js")).toBe(true);
+      expect(left?.files.has("vendor/line\nbreak")).toBe(true);
+      expect(left?.files.has("vendor/agent-wrote-this.js")).toBe(false);
+      expect(f.calls.at(-1)).toBe(
+        "-c core.quotePath=true ls-files --others --exclude-standard --directory --no-empty-directory",
+      );
+    });
+
+    it("fails rather than push files it could not list", async () => {
+      const big = "vendor/x\n".repeat(OUTPUT_LIMIT / 8);
+      const failed = { ok: false, error: { code: "runner_setup_failed", retryable: false } };
+      // Too many even by directory.
+      expect(await fixture({ files: big, directories: big }).run()).toMatchObject(failed);
+      // Too many to keep a list of.
+      const f = fixture({ files: "x".repeat(LISTING_LIMIT), directories: "vendor/\n" });
+      expect(await f.run()).toMatchObject(failed);
+      expect(f.exclude()).toBe("/.factory-out/\n");
+    });
+
+    it("names the tracked files setup changed, a few of them", async () => {
+      const tracked = Array.from({ length: 8 }, (_, i) => ` M src/f${i}.js\0`).join("");
+      const result = await fixture({ files: "new.txt\n", tracked }).run();
+      expect(result).toEqual({
+        ok: false,
+        error: {
+          code: "runner_setup_failed",
+          message:
+            "runner ci setup changed tracked files (src/f0.js, src/f1.js, src/f2.js, src/f3.js, src/f4.js and 3 more): setup must not change the repository, only add untracked or ignored files",
+          retryable: false,
+        },
+      });
+    });
+
+    it("fails when setup moved HEAD", async () => {
+      const result = await fixture({ files: "", head: "b".repeat(40) }).run();
+      expect(result).toMatchObject({
+        ok: false,
+        error: { code: "runner_setup_failed", retryable: false },
+      });
+    });
+  });
+});
+
+describe("the agent's files under directories setup's exclusions hide", () => {
+  const BOT = { name: "agentrail-factory[bot]", email: "factory-bot@agentrail.invalid" };
+
+  it("are committed by name, and setup's own files and ignored files are not", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sf-p1-f13-hidden-"));
+    try {
+      const g = hostGit(dir);
+      await git(dir, ["init", "-q", "-b", "main", "--template=", "."]);
+      await writeFile(join(dir, ".gitignore"), "ignored/\n");
+      await git(dir, ["add", "-A"]);
+      await git(dir, [
+        "-c",
+        "user.name=F",
+        "-c",
+        "user.email=f@example.test",
+        "commit",
+        "-qm",
+        "b",
+      ]);
+      const base = await git(dir, ["rev-parse", "HEAD"]);
+
+      // Setup: a large directory, excluded whole, and the list of what it holds.
+      await mkdir(join(dir, "big/sub"), { recursive: true });
+      await writeFile(join(dir, "big/a.js"), "setup");
+      await writeFile(join(dir, "big/sub/b.js"), "setup");
+      await mkdir(join(dir, ".git/info"), { recursive: true });
+      await writeFile(join(dir, ".git/info/exclude"), "/.factory-out/\n/big/\n");
+      const setup: SetupDirectories = {
+        directories: ["big/"],
+        files: new Set(["big/a.js", "big/sub/b.js"]),
+      };
+      expect(await addedUnderSetup(g, setup)).toEqual({ ok: true, value: [] });
+      expect(await changedPaths(g, setup)).toEqual({ ok: true, value: [] });
+      expect(await commitAll(g, { base, message: "none\n", identity: BOT, setup })).toEqual({
+        ok: true,
+        value: base,
+      });
+
+      // The agent: files next to setup's, one with a line break in its name, one ignored.
+      await writeFile(join(dir, "big/sub/agent file.js"), "agent");
+      await writeFile(join(dir, "big/line\nbreak.js"), "agent");
+      await writeFile(join(dir, "big/a.js"), "setup's file, edited");
+      await mkdir(join(dir, "big/ignored"), { recursive: true });
+      await writeFile(join(dir, "big/ignored/cache"), "agent");
+      await mkdir(join(dir, ".factory-out"), { recursive: true });
+      await writeFile(join(dir, ".factory-out/summary.md"), "agent");
+      // Git alone does not see them.
+      expect(await changedPaths(g)).toEqual({ ok: true, value: [] });
+      expect(await changedPaths(g, setup)).toEqual({
+        ok: true,
+        value: ['"big/line\\nbreak.js"', "big/sub/agent file.js"],
+      });
+
+      const committed = await commitAll(g, { base, message: "work\n", identity: BOT, setup });
+      expect(committed.ok && committed.value).not.toBe(base);
+      expect(await git(dir, ["ls-tree", "-r", "--name-only", "HEAD"])).toBe(
+        '.gitignore\n"big/line\\nbreak.js"\nbig/sub/agent file.js',
+      );
+      // Committed once, they are tracked: a later edit is an ordinary change.
+      expect(await changedPaths(g, setup)).toEqual({ ok: true, value: [] });
+      await writeFile(join(dir, "big/sub/agent file.js"), "agent, again");
+      expect(await changedPaths(g, setup)).toEqual({ ok: true, value: ["big/sub/agent file.js"] });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("DCO sign-off at the push", () => {
+  const BOT = { name: "agentrail-factory[bot]", email: "factory-bot@agentrail.invalid" };
+  const SIGNED = `Signed-off-by: ${BOT.name} <${BOT.email}>`;
+  const CI_SCRIPT = fileURLToPath(new URL("../../../scripts/ci/dco-check.sh", import.meta.url));
+  const DATES = {
+    GIT_AUTHOR_DATE: "2026-01-02T03:04:05+01:00",
+    GIT_COMMITTER_DATE: "2026-02-03T04:05:06+01:00",
+  };
+
+  async function repository() {
+    const dir = await mkdtemp(join(tmpdir(), "sf-p1-f13-dco-"));
+    const run = async (args: string[], input?: Uint8Array | string) => {
+      const child = spawn(
+        "git",
+        ["-c", `user.name=${BOT.name}`, "-c", `user.email=${BOT.email}`, ...args],
+        {
+          cwd: dir,
+          env: { ...GIT_ENV, ...DATES },
+          stdio: ["pipe", "pipe", "inherit"],
+        },
+      );
+      const out: Buffer[] = [];
+      child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+      child.stdin.on("error", () => {});
+      child.stdin.end(input ?? "");
+      const code = await new Promise<number | null>((done) => child.on("close", done));
+      if (code !== 0) throw new Error(`git ${args.join(" ")} exited ${code}`);
+      return Buffer.concat(out).toString("utf8").trim();
+    };
+    await run(["init", "-q", "-b", "main", "--template=", "."]);
+    await run(["commit", "-q", "--allow-empty", "-m", "base"]);
+    const base = await run(["rev-parse", "HEAD"]);
+    // The CI script checks the repository it sits in.
+    await mkdir(join(dir, "scripts/ci"), { recursive: true });
+    await copyFile(CI_SCRIPT, join(dir, "scripts/ci/dco-check.sh"));
+    await writeFile(join(dir, ".git/info/exclude"), "/scripts/\n").catch(async () => {
+      await mkdir(join(dir, ".git/info"), { recursive: true });
+      await writeFile(join(dir, ".git/info/exclude"), "/scripts/\n");
+    });
+    return {
+      dir,
+      base,
+      run,
+      git: hostGit(dir),
+      /** A commit of one new file. `args` go to `git commit`. */
+      async commit(name: string, args: string[], input?: Uint8Array | string) {
+        await writeFile(join(dir, name), name);
+        await run(["add", name]);
+        await run(["commit", "-q", ...args], input);
+        return run(["rev-parse", "HEAD"]);
+      },
+      /** What the CI script says about `base..head`: its exit code. */
+      async ci(head: string) {
+        try {
+          await exec("bash", [join(dir, "scripts/ci/dco-check.sh"), base, head], { env: GIT_ENV });
+          return 0;
+        } catch (error) {
+          return (error as { code?: number }).code ?? -1;
+        }
+      },
+      /** Everything about `base..HEAD` that a sign-off must not change, a line per commit. */
+      shape: async () =>
+        (
+          await run([
+            "log",
+            "--format=%s | %an <%ae> %aI | %cn <%ce> %cI | %T | parents:%p",
+            `${base}..HEAD`,
+          ])
+        )
+          .replace(/parents:.*$/gm, (parents) => `${parents.split(" ").length} parent(s)`)
+          .split("\n")
+          .sort(),
+      /** Each commit's subject and sign-offs, by subject. */
+      signOffs: async () =>
+        (
+          await run([
+            "log",
+            "--format=%s: %(trailers:key=Signed-off-by,valueonly,separator=%x2C)",
+            `${base}..HEAD`,
+          ])
+        )
+          .split("\n")
+          .sort(),
+      dispose: () => rm(dir, { recursive: true, force: true }),
+    };
+  }
+
+  it("applies the CI script's rule: the author's email in a sign-off, whatever the case", () => {
+    expect(signedOffByAuthor("a@example.test", "A <a@example.test>\n")).toBe(true);
+    expect(signedOffByAuthor("A@Example.Test", "B <b@example.test>\nA <a@EXAMPLE.test>\n")).toBe(
+      true,
+    );
+    expect(signedOffByAuthor("a@example.test", "")).toBe(false);
+    expect(signedOffByAuthor("a@example.test", "A <b@example.test>\n")).toBe(false);
+    // The committer's sign-off is not the author's, and a prefix of an address is not the address.
+    expect(signedOffByAuthor("jane@example.test", `${BOT.name} <${BOT.email}>\n`)).toBe(false);
+    expect(signedOffByAuthor("a@example.test", "A <aa@example.test>\n")).toBe(false);
+    expect(signedOffByAuthor("a@example.test", "A a@example.test\n")).toBe(false);
+    // `tr` in the CI shell lowers ASCII letters only.
+    expect(signedOffByAuthor("É@example.test", "E <é@example.test>\n")).toBe(false);
+  });
+
+  it("signs off the bot's commits that have none, merges and all, and changes nothing else", async () => {
+    const r = await repository();
+    try {
+      const first = await r.commit("one.txt", ["--no-verify", "-m", "one", "-m", "With a body."]);
+      await r.commit("two.txt", ["-s", "-m", "two, signed already"]);
+      await r.run(["checkout", "-q", "-b", "side", first]);
+      await r.commit("side.txt", ["-m", "side"]);
+      await r.run(["checkout", "-q", "main"]);
+      await r.run(["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+      const head = await r.commit("three.txt", [
+        "-m",
+        "three",
+        "-m",
+        "Reviewed-by: R <r@example.test>",
+      ]);
+      const shape = await r.shape();
+      expect(await r.ci(head)).toBe(1);
+
+      const commits = await signOffCommits(r.git, r.base, head);
+      expect(
+        commits.ok && Object.fromEntries(commits.value.map((c) => [c.subject, c.signedOff])),
+      ).toEqual({ one: false, "two, signed already": true, side: false, three: false });
+      const signed = await signOffHistory(r.git, { base: r.base, head, identity: BOT });
+      expect(signed).toMatchObject({ ok: true, value: { added: 3 } });
+      const newHead = signed.ok ? signed.value.head : "";
+      expect(newHead).not.toBe(head);
+      // The branch moved to the rewritten history, and the working tree is as it was.
+      expect(await r.run(["rev-parse", "HEAD"])).toBe(newHead);
+      expect(await r.run(["symbolic-ref", "HEAD"])).toBe("refs/heads/main");
+      expect(await r.run(["status", "--porcelain"])).toBe("");
+      // Same authors, committers, dates, trees, subjects and parents; one sign-off each.
+      expect(await r.shape()).toEqual(shape);
+      expect(shape).toHaveLength(5);
+      const bot = `${BOT.name} <${BOT.email}>`;
+      expect(await r.signOffs()).toEqual([
+        "merge side: ",
+        `one: ${bot}`,
+        `side: ${bot}`,
+        `three: ${bot}`,
+        `two, signed already: ${bot}`,
+      ]);
+      expect(await r.run(["log", "-1", "--format=%B", newHead])).toBe(
+        `three\n\nReviewed-by: R <r@example.test>\n${SIGNED}`,
+      );
+      expect(await r.run(["log", "-1", "--format=%B", `${newHead}~3`])).toBe(
+        `one\n\nWith a body.\n\n${SIGNED}`,
+      );
+      expect(await r.ci(newHead)).toBe(0);
+      // Nothing left to do the second time.
+      expect(await signOffHistory(r.git, { base: r.base, head: newHead, identity: BOT })).toEqual({
+        ok: true,
+        value: { head: newHead, added: 0 },
+      });
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("refuses a commit by another author, and names it", async () => {
+    const r = await repository();
+    try {
+      await r.commit("ours.txt", ["--no-verify", "-m", "ours, no sign-off"]);
+      // As a cherry-pick leaves it: Jane's commit, with the committer's sign-off only.
+      const theirs = await r.commit("theirs.txt", [
+        "-s",
+        "--author=Jane Roe <jane@example.test>",
+        "-m",
+        "jane's work",
+      ]);
+      const head = await r.commit("after.txt", ["-s", "-m", "after"]);
+      expect(await r.ci(head)).toBe(1);
+      expect(await signOffHistory(r.git, { base: r.base, head, identity: BOT })).toEqual({
+        ok: false,
+        error: {
+          code: SIGN_OFF_MISSING,
+          message: `commit ${theirs.slice(0, 12)} ("jane's work") by Jane Roe <jane@example.test> has no Signed-off-by from its author, which the repository's DCO check requires on every commit. The factory signs off only its own commits, never for another author. The author must sign off (\`git commit --amend --signoff\`, or \`git rebase --signoff\`), or the change must leave the commit out.`,
+          retryable: false,
+        },
+      });
+      // Nothing was rewritten, the bot's unsigned commit included.
+      expect(await r.run(["rev-parse", "HEAD"])).toBe(head);
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("passes another author's commit that carries their own sign-off", async () => {
+    const r = await repository();
+    try {
+      const head = await r.commit("theirs.txt", [
+        "--author=Jane Roe <Jane@Example.test>",
+        "-m",
+        "jane's work",
+        "-m",
+        "Signed-off-by: Jane Roe <jane@example.test>",
+      ]);
+      expect(await r.ci(head)).toBe(0);
+      expect(await signOffHistory(r.git, { base: r.base, head, identity: BOT })).toEqual({
+        ok: true,
+        value: { head, added: 0 },
+      });
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("does not rewrite what an earlier attempt pushed", async () => {
+    const r = await repository();
+    try {
+      const pushed = await r.commit("pushed.txt", ["--no-verify", "-m", "pushed unsigned"]);
+      const head = await r.commit("new.txt", ["--no-verify", "-m", "new unsigned"]);
+      const refused = await signOffHistory(r.git, { base: r.base, head, identity: BOT, pushed });
+      expect(refused).toMatchObject({ ok: false, error: { code: SIGN_OFF_MISSING } });
+      expect(!refused.ok && refused.error.message).toContain(
+        `commit ${pushed.slice(0, 12)} ("pushed unsigned") by ${BOT.name} <${BOT.email}> has no Signed-off-by`,
+      );
+      expect(!refused.ok && refused.error.message).toContain(
+        "An earlier attempt already pushed it",
+      );
+      expect(await r.run(["rev-parse", "HEAD"])).toBe(head);
+
+      // When what was pushed is signed off, only the commits after it are rewritten.
+      await r.run(["reset", "-q", "--hard", r.base]);
+      const signedPush = await r.commit("pushed.txt", ["-s", "-m", "pushed signed"]);
+      const next = await r.commit("new.txt", ["--no-verify", "-m", "new unsigned"]);
+      const signed = await signOffHistory(r.git, {
+        base: r.base,
+        head: next,
+        identity: BOT,
+        pushed: signedPush,
+      });
+      expect(signed).toMatchObject({ ok: true, value: { added: 1 } });
+      expect(await r.run(["rev-parse", "HEAD~1"])).toBe(signedPush);
+      expect(await r.ci(await r.run(["rev-parse", "HEAD"]))).toBe(0);
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("fails rather than rewrite a commit it can't carry through exactly", async () => {
+    const r = await repository();
+    try {
+      // A message in Latin-1: as text, its bytes would not survive the rewrite.
+      await writeFile(join(r.dir, "latin.txt"), "x");
+      await r.run(["add", "latin.txt"]);
+      await r.run(
+        ["-c", "i18n.commitEncoding=ISO-8859-1", "commit", "-q", "--no-verify", "-F", "-"],
+        Uint8Array.from([0x63, 0x61, 0x66, 0xe9, 0x0a]),
+      );
+      const head = await r.run(["rev-parse", "HEAD"]);
+      const refused = await signOffHistory(r.git, { base: r.base, head, identity: BOT });
+      expect(refused).toMatchObject({
+        ok: false,
+        error: { code: SIGN_OFF_MISSING, retryable: false },
+      });
+      expect(!refused.ok && refused.error.message).toContain(
+        `The factory can't add its sign-off to ${head.slice(0, 12)} without changing the commit otherwise: its text is not UTF-8, or it is too long.`,
+      );
+      expect(await r.run(["rev-parse", "HEAD"])).toBe(head);
+    } finally {
+      await r.dispose();
+    }
   });
 });

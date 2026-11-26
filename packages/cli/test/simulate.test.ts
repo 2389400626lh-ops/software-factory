@@ -2,7 +2,7 @@
  * `factory simulate` on a repository after `factory init`: the stage path and the events, with
  * and without a scenario, and `--json`. Nothing runs and nothing is written.
  */
-import { readdirSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseArgs } from "../src/args.ts";
@@ -219,6 +219,32 @@ approvals:
     expect(path(o)).toEqual(["verify#1"]);
   });
 
+  it("takes the default repository from an issue source for the selected workflow and version", async () => {
+    const repo = await initialized();
+    const file = join(repo.dir, ".factory/factory.yaml");
+    const source = (id: string, type: string, repoName: string, workflow: string) =>
+      `      - id: ${id}\n        type: ${type}\n        filter:\n          repos: ["${repoName}"]\n          label: factory\n        workflow: ${workflow}\n`;
+    writeFileSync(
+      file,
+      readFileSync(file, "utf8").replace(
+        "    sources:\n",
+        `    sources:\n${[
+          // A pull-request source for the same workflow name, listed first: not an issue's intake.
+          source("prs", "github.pull_request", "acme/prs", "dev.issue-to-pr"),
+          source("issues_v2", "github.issue_labeled", "acme/issues", "dev.issue-to-pr@2"),
+          source("issues_v1", "github.issue_labeled", "acme/old", "dev.issue-to-pr@1"),
+        ].join("")}`,
+      ),
+    );
+    const o = await simulateJson(repo, "--title", "x");
+    expect(o.workflow).toMatchObject({ name: "dev.issue-to-pr", version: 2 });
+    expect(o.workItem.repo).toBe("acme/issues");
+    // The built-in version 1: only the source pinned to it matches.
+    const v1 = await simulateJson(repo, "--title", "x", "--workflow", "dev.issue-to-pr@1");
+    expect(v1.workflow).toMatchObject({ name: "dev.issue-to-pr", version: 1 });
+    expect(v1.workItem.repo).toBe("acme/old");
+  });
+
   it("refuses a bad scenario, an unknown workflow and a factory that doesn't compile", async () => {
     const repo = await initialized();
     writeFileSync(join(repo.dir, "bad.yaml"), "gates: [nope]\nreviews: {}\n");
@@ -233,10 +259,21 @@ approvals:
     expect(unknown.stderr).toContain("no workflow nope.flow");
     expect(unknown.stderr).toContain("dev.issue-to-pr@2");
 
+    // An absent default agent is the copy built into `factory`, as in `factory up`...
     repo.remove(".factory/agents/implement.md");
+    expect((await simulate(repo, "--title", "x")).code).toBe(0);
+    // ...but a custom agent that doesn't exist is refused.
+    writeFileSync(
+      join(repo.dir, ".factory/workflows/dev.issue-to-pr.yaml"),
+      readFileSync(join(repo.dir, ".factory/workflows/dev.issue-to-pr.yaml"), "utf8").replace(
+        "    - id: implement\n",
+        "    - { id: notes, kind: agent, agent: coder, outputs: [spec] }\n    - id: implement\n",
+      ),
+    );
     const broken = await simulate(repo, "--title", "x");
     expect(broken.code).toBe(1);
     expect(broken.stderr).toContain("unknown-agent");
+    expect(broken.stderr).toContain('"coder"');
     expect(broken.stdout).toBe("");
   });
 

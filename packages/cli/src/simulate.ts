@@ -233,14 +233,24 @@ function defaultWorkflow(ws: ReturnType<typeof loadWorkspace>): string {
   return isRec(issue) && typeof issue.workflow === "string" ? issue.workflow : "dev.issue-to-pr";
 }
 
-/** The first repository an issue source for `workflow` names (`filter.repos`), if any. */
-function defaultRepo(ws: ReturnType<typeof loadWorkspace>, workflow: string): string | undefined {
+/**
+ * The first repository an issue source (`github.issue*`) for the selected workflow names
+ * (`filter.repos`), if any. The source must start that workflow: its name, and its version when
+ * the source pins one. A pull-request source for the same workflow name is not an issue's intake.
+ */
+function defaultRepo(
+  ws: ReturnType<typeof loadWorkspace>,
+  workflow: { name: string; version: number },
+): string | undefined {
   const factory = entriesOf(ws, "Factory")[0]?.data;
   const intake = isRec(factory) && isRec(factory.spec) ? factory.spec.intake : undefined;
   const sources = isRec(intake) && Array.isArray(intake.sources) ? intake.sources : [];
   for (const source of sources) {
     if (!isRec(source) || typeof source.workflow !== "string") continue;
-    if (source.workflow.split("@")[0] !== workflow) continue;
+    if (typeof source.type !== "string" || !source.type.startsWith("github.issue")) continue;
+    const [name, version] = source.workflow.split("@");
+    if (name !== workflow.name) continue;
+    if (version !== undefined && Number(version) !== workflow.version) continue;
     const repos = isRec(source.filter) ? source.filter.repos : undefined;
     const first = Array.isArray(repos) ? repos.find((r) => typeof r === "string") : undefined;
     if (typeof first === "string" && /^[^/\s]+\/[^/\s]+$/.test(first)) return first;
@@ -308,7 +318,7 @@ export async function simulateCommand(args: SimulateArgs, rt: SimulateRuntime): 
     return 1;
   }
 
-  const repo = args.repo ?? defaultRepo(ws, workflow.pin.name) ?? "acme/app";
+  const repo = args.repo ?? defaultRepo(ws, workflow.pin) ?? "acme/app";
   const result = await simulate(
     workflow,
     {

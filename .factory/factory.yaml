@@ -1,6 +1,11 @@
 # yaml-language-server: $schema=.schemas/factory.schema.json
 # The factory for software-factory: which events start work, where it runs, and the defaults.
-# Written by `factory init --verify-only`. Edit it, then run `factory validate` and `factory plan`.
+# Written by `factory init --verify-only`, then given the agent workflow by hand (P1-40, from what
+# `factory init` writes in agent mode). Edit it, then run `factory validate` and `factory plan`.
+#
+# Nothing here runs by itself. The agent path starts only when the owner runs `factory up
+# --agents` with the GitHub App installed and an issue carries the `factory` label; see
+# docs/dogfooding.md.
 apiVersion: factory/v1beta1
 kind: Factory
 metadata:
@@ -8,6 +13,17 @@ metadata:
 spec:
   intake:
     sources:
+      # An issue labelled `factory` becomes a run of dev.issue-to-pr (workflows/dev.issue-to-pr.yaml).
+      # The person who adds the label must have write access to the repository or more; bots are
+      # ignored. An issue that isn't admitted gets a comment saying why, and every event is
+      # recorded with why it matched or didn't. The label name is the owner's to change.
+      - id: issues
+        type: github.issue_labeled
+        filter:
+          repos: ["agentrail-co/software-factory"]
+          label: factory
+        admission: { requester_roles: [write], ignore_bots: true, on_rejected: notify_requester }
+        workflow: dev.issue-to-pr
       # Verify-only mode: the factory's gates on pull requests that an agent or a person opened.
       # A pull request matches on any listed label or any author; bot pull requests are the
       # point, so this source admits bots.
@@ -20,7 +36,8 @@ spec:
         admission: { ignore_bots: false }
         workflow: verify.pull-request
 
-  # Where sandboxes run: Docker on the machine that runs the factory.
+  # Where sandboxes run: Docker on the machine that runs the factory. At most two runs at once
+  # (the owner may change it; each agent sandbox takes 4 CPUs and 8 GB, see runners/agent.yaml).
   pools:
     local:
       providers: [{ type: docker, isolation: container }]
@@ -30,5 +47,26 @@ spec:
   routing:
     - { default: local }
 
+  # What a run gets unless its workflow or stage says otherwise. The verify path's gates run in
+  # factory-ci; the agent workflow names its own runner (runners/agent.yaml) and models.
+  #
+  # Not like `factory init`'s output: no `limits` here. dev.issue-to-pr@1 sets all three limits in
+  # its own defaults, and a workflow's defaults override these, so a `limits` line here would have
+  # no effect on agent runs. The per-run dollar and time caps are in workflows/dev.issue-to-pr.yaml.
   defaults:
     runner: factory-ci
+    permissions: read_only
+    harness: claude-code
+
+  # Across all runs: no new stage starts once a day's spend reaches the cap, and at most two runs
+  # at once. Conservative values for dogfooding; the owner may change them.
+  #
+  # There is no token cap to set here: `factory up` gives each run a fixed cap of 50,000,000
+  # tokens in its model proxy. The dollar caps hold only with a price table
+  # (`factory up --prices <file>`); without one the proxy enforces the token cap alone, and the
+  # `claude` CLI still stops an attempt at the run's dollar cap by its own count.
+  # The daily cap isn't enforced in release 0.1 (Phase 2 adds budget admission). Watch spend in
+  # the web app; the per-run limits in workflows/dev.issue-to-pr.yaml are enforced.
+  budgets:
+    daily: { max_cost_usd: 40 }
+    max_concurrent_runs: 2

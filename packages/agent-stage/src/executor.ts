@@ -4,7 +4,8 @@
  * 1. Check the request (outputs, push ref, harness, provider) before touching anything.
  * 2. Read the inputs and fetch the agent's skills, outside the sandbox.
  * 3. Open a git proxy session, then create the sandbox with egress only to the proxies.
- * 4. Clone through the session URL at the base commit; work on the push ref's branch.
+ * 4. Clone through the session URL at the base commit; work on the push ref's branch. Run the
+ *    runner's `setup` commands there and exclude what they leave from git.
  * 5. Write the run-owned harness config and skills; start or resume the harness session.
  * 6. Run turns, forwarding events, renewing the lease, watching the budget and the clock.
  * 7. Collect the outputs (follow-up turns for missing or invalid ones), store them, and for a
@@ -45,7 +46,7 @@ import type {
   ProducedArtifact,
   Result,
 } from "@agentrail/workflow";
-import { runCommand } from "./commands.ts";
+import { type CommandResult, runCommand } from "./commands.ts";
 import { within } from "./deadline.ts";
 import { fail, messageOf, ok, type StageError, type Step } from "./errors.ts";
 import {
@@ -59,6 +60,8 @@ import {
   push,
   REPO_DIR,
   remoteTip,
+  type SetupDirectories,
+  SIGN_OFF_HOOK,
 } from "./git.ts";
 import { defaultHarnessModel } from "./harnesses.ts";
 import { gitChangeHash, questionIdFor, sha256Ref } from "./hash.ts";
@@ -99,6 +102,17 @@ import {
   sandboxTtl,
 } from "./sandbox-spec.ts";
 import { createSecretGuard, redactDeep, sessionUrlSecrets } from "./secrets.ts";
+import {
+  DEFAULT_SETUP_MS,
+  excludeSetupFiles,
+  SETUP_FAILED,
+  SETUP_GRACE_MS,
+  SETUP_OUTPUT_LIMIT,
+  seconds,
+  setupFailure,
+  setupStep,
+} from "./setup.ts";
+import { signOffHistory } from "./sign-off.ts";
 import { type FetchedSkill, fetchSkills, renderSkills, type SkillFetcher } from "./skills.ts";
 
 export type HarnessFactoryContext = {
@@ -150,6 +164,8 @@ export type AgentStageDeps = {
     ioMs?: number;
     /** Harness result and event stream. Defaults to the wall limit plus 30 s. */
     turnMs?: number;
+    /** One of the runner's `setup` commands. Default 600 s. */
+    setupMs?: number;
     /** An individual cleanup operation. Default 60 s. */
     cleanupMs?: number;
     /** Setup and cleanup allowance above the wall limit. */
@@ -376,6 +392,12 @@ class Attempt {
   git: Git | undefined;
   checkedOut: Checkout | undefined;
   session: HarnessSession | undefined;
+  /** Stops the runner setup command that is running now. */
+  setupStop: AbortController | undefined;
+  /** True from the first setup command until what setup left is excluded from git. */
+  setupPending = false;
+  /** Set when setup's files are excluded by directory: what the commit needs to stay exact. */
+  setupDirectories: SetupDirectories | undefined;
   configDir = "";
   baseUsage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
   summary: string | undefined;
@@ -430,6 +452,7 @@ class Attempt {
   }
 
   interrupt(): void {
+    this.setupStop?.abort();
     if (this.session)
       void Promise.resolve()
         .then(() => this.session?.interrupt())
@@ -738,6 +761,9 @@ class Attempt {
     );
     if (this.reason) return this.stopped();
     if (!prepared.ok) return this.failed(prepared.error);
+    const setup = await this.runSetup(sandbox, prepared.value);
+    if (this.reason) return this.stopped();
+    if (!setup.ok) return this.failed(setup.error);
 
     // 5. The driver, the run-owned harness config and skills, and the session.
     this.setStep("build harness driver");
@@ -996,7 +1022,7 @@ class Attempt {
     }
     const mkdir = await runCommand(
       sandbox,
-      ["mkdir", "-p", REPO_DIR, `${RUN_DIR}/home`, `${RUN_DIR}/tmp`],
+      ["mkdir", "-p", REPO_DIR, `${RUN_DIR}/home`, `${RUN_DIR}/tmp`, `${RUN_DIR}/hooks`],
       {
         env,
         signal: this.halt.signal,
@@ -1014,7 +1040,8 @@ class Attempt {
       `\tname = ${identity.name}`,
       `\temail = ${identity.email}`,
       "[core]",
-      "\thooksPath = /dev/null",
+      // The agent's git runs only the factory's hooks: the DCO sign-off (SIGN_OFF_HOOK).
+      `\thooksPath = ${runDir}/hooks`,
       "[safe]",
       "\tdirectory = *",
       "[advice]",
@@ -1023,16 +1050,30 @@ class Attempt {
     ].join("\n");
     try {
       await sandbox.files.write(`${RUN_DIR}/home/.gitconfig`, new TextEncoder().encode(gitconfig));
+      await sandbox.files.write(
+        `${RUN_DIR}/hooks/commit-msg`,
+        new TextEncoder().encode(SIGN_OFF_HOOK),
+      );
     } catch (error) {
       return fail("sandbox_failed", `can't write the git config: ${messageOf(error)}`, true);
     }
+    const hookMode = await runCommand(sandbox, ["chmod", "755", `${RUN_DIR}/hooks/commit-msg`], {
+      env,
+      signal: this.halt.signal,
+    });
+    if (hookMode.code !== 0)
+      return fail(
+        "sandbox_failed",
+        `can't install the commit-msg hook: ${hookMode.error ?? hookMode.stderr.trim()}`,
+        true,
+      );
     const git = gitIn(sandbox, {
       env,
       signal: this.halt.signal,
       redact: (t) => this.guard.redact(t),
     });
-    const boundedGit: Git = (args, stdin) =>
-      this.wait("sandbox_timeout", "run sandbox git command", () => git(args, stdin));
+    const boundedGit: Git = (args, stdin, options) =>
+      this.wait("sandbox_timeout", "run sandbox git command", () => git(args, stdin, options));
     this.git = boundedGit;
     const checked = await checkout(sandbox, boundedGit, {
       remoteUrl: session.remoteUrl,
@@ -1044,6 +1085,94 @@ class Attempt {
     if (!checked.ok) return checked;
     this.checkedOut = checked.value;
     return ok(env);
+  }
+
+  /**
+   * The runner's `setup` commands, in order, in the checkout: the sandbox has no network to
+   * install dependencies with, so this is what lets the agent run the repository's tests before
+   * it pushes. Each runs with `/bin/sh -c` in the environment the harness is started from (the
+   * sandbox's, with the throwaway HOME), and nothing of the harness exists yet.
+   *
+   * Two limits apply to a command. The sandbox stops it at `setupMs`, which leaves its output
+   * to report. If the sandbox does not (a stream that never closes), `wait` ends the attempt a
+   * little later, naming the command.
+   */
+  async runSetup(sandbox: Sandbox, env: Readonly<Record<string, string>>): Promise<Step<void>> {
+    const commands = this.request.runner.spec.setup ?? [];
+    if (commands.length === 0) return ok(undefined);
+    const runner = this.request.runner.name;
+    const total = commands.length;
+    const limitMs = Math.min(
+      Math.max(1, this.deps.timeouts?.setupMs ?? DEFAULT_SETUP_MS),
+      2_147_483_647,
+    );
+    const started = this.clock();
+    const took = () => seconds(this.clock() - started);
+    const commandCount = `${total} command${total === 1 ? "" : "s"}`;
+    this.setupPending = true;
+    for (const [index, command] of commands.entries()) {
+      if (this.reason) return ok(undefined);
+      const step = setupStep(index, total);
+      this.setStep(step);
+      // The wall-clock limit and a cancel end the command, not only the attempt.
+      const stop = new AbortController();
+      this.setupStop = stop;
+      let result: CommandResult;
+      try {
+        result = await this.wait(
+          SETUP_FAILED,
+          step,
+          () =>
+            runCommand(sandbox, ["/bin/sh", "-c", command], {
+              cwd: REPO_DIR,
+              env,
+              signal: AbortSignal.any([this.halt.signal, stop.signal]),
+              timeoutMs: limitMs,
+              outputLimit: SETUP_OUTPUT_LIMIT,
+              keep: "tail",
+            }),
+          limitMs + Math.min(limitMs, SETUP_GRACE_MS),
+        );
+      } finally {
+        this.setupStop = undefined;
+      }
+      if (this.reason) return ok(undefined);
+      const error = setupFailure({
+        runner,
+        index,
+        total,
+        result,
+        timeoutMs: limitMs,
+        redact: (text) => this.guard.redact(text),
+      });
+      if (error) {
+        this.notes.push(
+          `Runner setup stopped at command ${index + 1} of ${total} after ${took()}.`,
+        );
+        return { ok: false, error };
+      }
+    }
+    this.setStep("exclude runner setup files");
+    const git = this.git;
+    if (!git) return fail("internal_error", "no checkout", false);
+    const excluded = await excludeSetupFiles(sandbox, git, {
+      runner,
+      start: this.checkedOut?.start ?? this.request.repo.baseSha,
+    });
+    if (this.reason) return ok(undefined);
+    if (!excluded.ok) {
+      this.notes.push(`Runner setup ran ${commandCount} in ${took()}, then failed its checks.`);
+      return excluded;
+    }
+    this.setupPending = false;
+    this.setupDirectories = excluded.value.directories;
+    const count = excluded.value.excluded;
+    const left =
+      count > 0
+        ? ` It left ${count} untracked path${count === 1 ? "" : "s"}, excluded from the change.`
+        : "";
+    this.notes.push(`Runner setup ran ${commandCount} in ${took()}.${left}`);
+    return ok(undefined);
   }
 
   async configureHarness(
@@ -1426,7 +1555,7 @@ class Attempt {
       if (output.kind === "change") {
         const git = this.git;
         if (!git) return fail("internal_error", "no checkout", false);
-        const changed = await changedPaths(git);
+        const changed = await changedPaths(git, this.setupDirectories);
         if (!changed.ok) return changed;
         const current = await head(git);
         if (!current.ok) return current;
@@ -1549,7 +1678,10 @@ class Attempt {
     return ok(undefined);
   }
 
-  /** Commits what the agent left, pushes to `pushRef` and confirms the push with the proxy. */
+  /**
+   * Commits what the agent left, makes every commit pass the DCO rule (`signOffHistory`), pushes
+   * to `pushRef` and confirms the push with the proxy.
+   */
   async pushChange(message: string): Promise<Step<{ headSha: string } | undefined>> {
     this.setStep("push");
 
@@ -1557,15 +1689,31 @@ class Attempt {
     const git = this.git;
     const session = this.gitSession;
     if (!git || !session || !request.pushRef) return ok(undefined);
+    const identity = this.deps.botIdentity ?? DEFAULT_BOT_IDENTITY;
     const committed = await commitAll(git, {
       base: this.checkedOut?.start ?? request.repo.baseSha,
       message,
-      identity: this.deps.botIdentity ?? DEFAULT_BOT_IDENTITY,
+      identity,
+      ...(this.setupDirectories ? { setup: this.setupDirectories } : {}),
     });
     if (!committed.ok) return committed;
-    const headSha = committed.value;
-    if (headSha === request.repo.baseSha) return ok(undefined);
+    if (committed.value === request.repo.baseSha) return ok(undefined);
     const expected = this.checkedOut?.continued;
+    // The DCO rule CI enforces on the pull request, on exactly what is about to be pushed.
+    const signed = await signOffHistory(git, {
+      base: request.repo.baseSha,
+      head: committed.value,
+      identity,
+      ...(expected ? { pushed: expected } : {}),
+    });
+    if (!signed.ok) return signed;
+    if (signed.value.added > 0) {
+      const count = signed.value.added;
+      this.notes.push(
+        `Added the factory's Signed-off-by to ${count} commit${count === 1 ? "" : "s"} the agent made without one.`,
+      );
+    }
+    const headSha = signed.value.head;
     if (headSha === expected) {
       // An up-to-date push creates no receive-pack record in this new session.
       const current = await remoteTip(git, session.remoteUrl, request.pushRef);
@@ -1618,6 +1766,9 @@ class Attempt {
     ) {
       return ok(undefined);
     }
+    // Stopped during runner setup: the agent has done nothing yet, and what setup left is not
+    // excluded from git, so committing now would push setup's files.
+    if (this.setupPending) return ok(undefined);
     const saved = await this.pushChange(
       `factory: work in progress\n\nFactory-Run: ${this.request.runId}\nFactory-Stage: ${this.request.stage.id} (attempt ${this.request.stage.attempt})\n`,
     );

@@ -66,11 +66,8 @@ export function findFactoryNet(
   if (env.FACTORY_NET_BIN) return executable(env.FACTORY_NET_BIN) ? env.FACTORY_NET_BIN : undefined;
   const prefix = installPrefix(options.executablePath);
   const installed = prefix && join(prefix, "bin/factory-net");
-  if (installed && executable(installed)) return installed;
-  const checkout = join(
-    checkoutRoot(prefix, options.checkoutRoot),
-    "go/factory-net/bin/factory-net",
-  );
+  if (installed) return executable(installed) ? installed : undefined;
+  const checkout = join(checkoutRoot(options.checkoutRoot), "go/factory-net/bin/factory-net");
   if (executable(checkout)) return checkout;
   for (const dir of (env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
@@ -81,7 +78,7 @@ export function findFactoryNet(
 }
 
 export const FACTORY_NET_MISSING = isCompiled
-  ? "factory-net was not found. Extract the release archive with bin/factory-net next to factory, put it on PATH, or set FACTORY_NET_BIN."
+  ? "factory-net was not found. Extract the release archive with bin/factory-net next to factory, or set FACTORY_NET_BIN."
   : "factory-net was not found. Build it (cd go/factory-net && go build -o bin/factory-net ./cmd/factory-net), put it on PATH, or set FACTORY_NET_BIN.";
 
 const redactLine = (line: string) => line.replace(/\/[A-Za-z0-9_-]{24,}/g, "/[redacted]");

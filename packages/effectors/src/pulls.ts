@@ -231,17 +231,23 @@ export async function readPull<T>(
   fields: string,
   decode: (pull: Record<string, unknown>) => T,
   number?: number,
+  after?: string,
 ) {
   const target = number ?? (await resolvePullNumber(context));
   if (typeof target !== "number") return target;
   const response = await graphql(
     context,
-    `query EffectPullRequest($owner: String!, $name: String!, $number: Int!) {
+    `query EffectPullRequest($owner: String!, $name: String!, $number: Int!${after === undefined ? "" : ", $after: String"}) {
       repository(owner: $owner, name: $name) {
         pullRequest(number: $number) { ${pullFields} id ${fields} }
       }
     }`,
-    { owner: context.owner, name: context.repo, number: target },
+    {
+      owner: context.owner,
+      name: context.repo,
+      number: target,
+      ...(after === undefined ? {} : { after }),
+    },
     (data) => {
       const pull = data.repository == null ? null : object(data.repository).pullRequest;
       if (pull == null) return null;

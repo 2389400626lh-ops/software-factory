@@ -82,15 +82,15 @@ ${input.repo ? `          repos: [${q(input.repo)}]\n` : ""}          label: fac
     ? `  defaults:
     runner: default
 `
-    : `  # What a run gets unless its workflow or stage says otherwise: the runner, the agent harness,
-  # and the limits a run stops at (a failing gate goes back to the agent at most twice).
+    : `  # What a run gets unless its workflow or stage says otherwise: the runner and the agent
+  # harness. A run's own limits are in workflows/dev.issue-to-pr.yaml.
   defaults:
     runner: default
     permissions: read_only
     harness: claude-code
-    limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }
 
-  # Across all runs: no new stage starts once a day's spend reaches the cap.
+  # Across all runs: a daily spending cap. Release 0.1 records it but doesn't enforce it yet
+  # (Phase 2 adds budget admission); the per-run limits in workflows/dev.issue-to-pr.yaml hold.
   budgets:
     daily: { max_cost_usd: 50 }
     max_concurrent_runs: 2
@@ -192,6 +192,12 @@ metadata:
   description: An issue, triaged, planned when risky, implemented by an agent, gated, reviewed and merged.
 extends: dev.issue-to-pr@1
 spec:
+  # The limits a run stops at: dollars, minutes of agent time (not time waiting for you), and how
+  # many times a failing gate goes back to the agent. They're here, not in factory.yaml, because a
+  # workflow's own defaults override the factory's, and the template sets all three.
+  defaults:
+    limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }
+
   stages:
     - id: implement
       # The gates the change must pass, cheapest first.${commandNote}
@@ -328,12 +334,22 @@ ${commands.join("\n")}`
   #   verify_commands: { test: "make test" }
   # then add a \`command\` gate that runs \`{{ runner.verify_commands.test }}\` (see the README).`;
   const found = stack.evidence.map((e) => `#   ${e}`).join("\n");
-  return `# The sandbox the gates run in. Written by \`factory init\` from what it found here:
+  const installed = `the installed dependencies${stack.commands.install ? ` (\`${stack.commands.install}\`)` : ""}`;
+  const needs = input.verifyOnly
+    ? `# The sandbox has no network and no credentials. So the image must already hold the toolchain,
+# ${installed} and Python 3.12+, which the sandbox's
+# process wrapper needs. Build it from the base branch, outside the sandbox;
+# action/runner/Dockerfile in the software-factory repository is a worked example.`
+    : `# The sandbox has no network and no credentials. So the image must already hold the toolchain,
+# ${installed} and Python 3.12+, which the sandbox's
+# process wrapper needs, and, because the agents run in it too, git and the \`claude\` CLI at a
+# pinned version. Build it from the base branch, outside the sandbox. In the software-factory
+# repository, action/runner/Dockerfile.agent is a worked example for agents, and
+# action/runner/Dockerfile one for the gates alone.`;
+  return `# The sandbox the gates${input.verifyOnly ? "" : " and the agents"} run in. Written by \`factory init\` from what it found here:
 ${found}
 #
-# The sandbox has no network and no credentials. So the image must already hold the toolchain,
-# the installed dependencies${stack.commands.install ? ` (\`${stack.commands.install}\`)` : ""} and Python 3.12+, which the sandbox's
-# process wrapper needs. Build it from the base branch, outside the sandbox.
+${needs}
 apiVersion: factory/v1beta1
 kind: Runner
 metadata: { name: default }

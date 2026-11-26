@@ -1,6 +1,7 @@
 # yaml-language-server: $schema=../.schemas/gate.schema.json
 # Runs the runner's `typecheck` command in a fresh sandbox built from the change. Exit code 0 passes.
-# The command itself is in ../runners/factory-ci.yaml (verify_commands.typecheck).
+# The command is the runner's verify_commands.typecheck: ../runners/factory-ci.yaml for
+# verify.pull-request, ../runners/agent.yaml on the agent path (dev.issue-to-pr).
 apiVersion: factory/v1beta1
 kind: Gate
 metadata: { name: typecheck }

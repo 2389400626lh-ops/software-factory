@@ -9,6 +9,7 @@ import {
   DEFAULT_RUN_MAX_TOKENS,
   findUnpricedModels,
   loadPricesFile,
+  spendOf,
   startModelProxy,
   warnUnpricedModels,
   workflowModels,
@@ -231,6 +232,42 @@ describe("startup warnings for unpriced models with max_cost_usd", () => {
 });
 
 describe("one price table wired to both model proxy and cost estimator", () => {
+  it("after a restart, issues only what is left of the run's caps, by its recorded spend", async () => {
+    const spent = new Map([
+      [
+        "r_restarted",
+        spendOf([{ costUsd: 3 }, { costUsd: 1.5, inputTokens: 300, outputTokens: 100 }]),
+      ],
+    ]);
+    const proxy = await startModelProxy({
+      env: { ANTHROPIC_API_KEY: "test-token-real-key" },
+      prices: { "*": { inputPerMTok: 3, outputPerMTok: 15 } },
+      maxTokensPerRun: 1000,
+      spentBy: async (runId) => spent.get(runId),
+    });
+    try {
+      const models = ["anthropic/claude-sonnet-5-5"];
+      await proxy.tokens.tokenFor("r_restarted", { max_cost_usd: 5 }, models);
+      expect(proxy.registry.maxUsd("r_restarted")).toBeCloseTo(0.5, 9);
+      expect(proxy.registry.maxTokens("r_restarted")).toBe(600);
+      // A run with no recorded spend gets its full caps.
+      await proxy.tokens.tokenFor("r_fresh", { max_cost_usd: 5 }, models);
+      expect(proxy.registry.maxUsd("r_fresh")).toBe(5);
+      expect(proxy.registry.maxTokens("r_fresh")).toBe(1000);
+      // Spend past the cap leaves nothing, never a negative budget.
+      spent.set("r_over", { usd: 9, tokens: 5000 });
+      await proxy.tokens.tokenFor("r_over", { max_cost_usd: 5 }, models);
+      expect(proxy.registry.maxUsd("r_over")).toBe(0);
+      expect(proxy.registry.maxTokens("r_over")).toBe(0);
+    } finally {
+      await proxy.close();
+    }
+    expect(spendOf([{ costUsd: Number.NaN, inputTokens: -1 }, { costUsd: 0.25 }])).toEqual({
+      usd: 0.25,
+      tokens: 0,
+    });
+  });
+
   it("enforces dollar budgets on priced models, keeps token cap on unpriced models, and feeds costEstimator", async () => {
     writeFileSync(
       join(dir, "prices.json"),

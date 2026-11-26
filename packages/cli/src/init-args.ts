@@ -50,7 +50,7 @@ export const INIT_USAGE = `init      Write .factory/ for a repository from what 
 init options:
   --verify-only  Only what verify-only mode needs: the github.pull_request intake source
                  (labels and agent authors), the verify.pull-request workflow, its gates and
-                 the runner. Without it, also dev.issue-to-pr and its profile.
+                 the runner. Without it, also dev.issue-to-pr and its agents.
   --force        Overwrite files that already exist. Without it an existing file is never
                  changed; it is reported as skipped.
   --dry-run      Print what would be written and write nothing.

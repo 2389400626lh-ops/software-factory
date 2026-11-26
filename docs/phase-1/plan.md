@@ -142,6 +142,8 @@ The work that needs no input from the owner. Nothing is published, no GitHub Act
 | P1-38 | Quickstart | `docs/quickstart.md`, `README.md`, one CLI test | Sonnet 5.5 | Get from install to a merged pull request in under 30 minutes. Every command is checked against the CLI, and a test fails when a command in the doc stops parsing |
 | P1-39 | Release packaging | `scripts/release`, the CLI's `up*`/`main` path lookups and version, `ci.yml` (one job), `CHANGELOG.md`, `docs/release.md` | GPT-6.2 Sol | Reproducible archives for darwin and linux on arm64 and x64, plus `SHA256SUMS`. A smoke test runs an extracted archive with no checkout behind it, natively and in a Linux container. A `release-build` CI job. A draft-release workflow kept out of `.github/workflows/` |
 | P1-40 | Dogfooding workflow | `.factory/`, `action/runner/Dockerfile.agent`, `init*` runner hint, `docs/dogfooding.md` | Opus 5.5 | This repository's agent workflow, prepared but inert: issue intake, a v2 overlay, agents, protected paths, solo approvals and caps. The agent runner image. A test that keeps the config valid. The owner's switch-on runbook |
+| P1-41 | Runner setup in agent sandboxes | `packages/agent-stage` | Fable 5.2 | An agent's checkout gets the runner's `setup` commands, as the verifier's does, so the agent can run the repository's checks before it pushes. Each command is bounded. Failures are named and redacted. What setup leaves stays out of the change |
+| P1-42 | Merge waits for required checks | `packages/effectors`, the e2e fake forge | GPT-6.2 Sol | An approval while required checks run turns on GitHub auto-merge for the approved head, instead of failing the run |
 | P1-R3 | Integration review | the whole of Wave 9 | GPT-6.2 Astra | A review of the merged branch before the PR |
 
 ## Rules for Phase 1 tasks
@@ -497,4 +499,56 @@ Everything below was merged into `phase-1/wave-8-contracts`. Every review and re
   - **Red-team diagnostics.** When a run times out, the suite prints the attempt state, the current step, the Docker containers and the last factory log lines, with credentials redacted.
   - **Lead fix.** `factory up`'s synchronous Docker image check is bounded to 15 s.
   - **Not verified.** The cause of the original stall wasn't reproduced.
+
+#### Wave 9 integration notes (lead, 2026-11-25)
+
+Merged into `phase-1/wave-9`. Nothing is published, no GitHub Action is turned on, and nothing ran live.
+
+- **P1-38 (Sonnet 5.5): the quickstart.**
+  - `docs/quickstart.md` estimates 25 to 40 minutes from install to merge. The runner image and the agent decide whether it fits in 30.
+  - `quickstart-doc.test.ts` parses every `factory` line in the doc. The App's own parser runs on a refused setup flow.
+- **P1-39 (GPT-6.2 Sol): release packaging.**
+  - `scripts/release/build.ts --all` builds four archives in about 30 s; two builds give the same `SHA256SUMS`.
+  - `scripts/release/smoke.ts` runs an extracted archive with no checkout behind it, on macOS and in pinned Debian (linux-arm64). It builds the gateway image from the archive.
+  - `release-build` is a CI job.
+  - `scripts/release/github-release.yml` is inactive: it creates a draft release, with provenance, from a tag that matches the CLI version.
+  - The CLI version is 0.1.0, from `packages/cli/package.json`.
+- **P1-40 (Opus 5.5): this repository's dogfooding workflow,** prepared and inert.
+  - The agent workflow: issue intake (label `factory`) and a v2 overlay with gates, models, limits and solo approvals.
+  - Protected paths, now including `bun.lock` and `action/**`.
+  - `action/runner/Dockerfile.agent`: in a container with no network, lint, typecheck and both test runners pass in about 7 minutes.
+  - `dogfood-config.test.ts` and `docs/dogfooding.md`.
+- **P1-41 (Fable 5.2): runner setup in agent sandboxes.**
+  - The new failure code is `runner_setup_failed`, and `timeouts.setupMs` defaults to 600 s per command.
+  - Exit 126 or 127 isn't retried.
+  - Untracked setup output goes to `.git/info/exclude`. Setup that changes a tracked file, or commits, fails the attempt.
+- **P1-42 (GPT-6.2 Sol): merging while checks run.**
+  - A 405 for pending required checks enables auto-merge with `expectedHeadOid`, after a GraphQL read confirms that only pending checks block the merge. The repository needs "Allow auto-merge".
+
+**Lead fixes:**
+- **`--prices` was parsed but never loaded,** so no dollar cap was ever enforced. It's loaded now, and the warning about unpriced capped models prints at startup.
+- **The 1b App preset gets `issues: write`.** The run's status comment and intake's rejection reply are issue comments.
+- **One agent loader** for `factory up`, `validate` and `simulate`, which now fall back to the embedded default agents alike.
+- **`simulate` names the repository** from the issue source's `filter.repos`.
+- **Docker and the gateway image are checked at startup** (`AgentSandboxes.preflight`). An attempt says `docker_unavailable` or `gateway_missing`.
+- **`factory init` writes the run's limits in the workflow overlay.** A workflow's defaults override `factory.yaml`'s, and the template sets them, so `init`'s `factory.yaml` limits never applied.
+- **Every commit an agent run pushes carries a DCO sign-off.** The factory's commit uses `--signoff`, and the agent's git runs a factory `commit-msg` hook.
+- **Clearer messages** when the GitHub App is missing or isn't installed.
+- **Docs and help text:** `factory up --help`, the quickstart's limits and `--prices`, and the auto-merge setting in the quickstart and the runbook.
+
+**Open, for later:**
+- **The per-run token cap** is fixed at 50M. A `max_tokens` limit needs a schema field.
+- **A cancelled auto-merge,** after a failed check or a moved head, leaves the merge stage waiting for `mergeQueueMs` (a day) before it fails. The forge observer (`packages/cli/src/up-reviews.ts`) should end it when GitHub reports the cancellation.
+- **Not verified:**
+  - the x64 archives and the release workflow on GitHub's runners;
+  - an amd64 agent runner image;
+  - auto-merge and the DCO hook against real GitHub.
+- **Needs the owner:**
+  - live runs;
+  - `ANTHROPIC_API_KEY`;
+  - the App;
+  - branch protection with "Allow auto-merge";
+  - the `factory` label;
+  - the dogfooding models and caps;
+  - the release tag.
 

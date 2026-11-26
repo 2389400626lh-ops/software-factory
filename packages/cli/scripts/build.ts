@@ -10,7 +10,16 @@ const outfile = join(root, "dist", process.platform === "win32" ? "factory.exe" 
 mkdirSync(join(root, "dist"), { recursive: true });
 
 const proc = Bun.spawnSync(
-  ["bun", "build", "--compile", join(root, "src", "bin.ts"), "--outfile", outfile],
+  [
+    "bun",
+    "build",
+    "--compile",
+    "--no-compile-autoload-dotenv",
+    "--no-compile-autoload-bunfig",
+    join(root, "src", "bin.ts"),
+    "--outfile",
+    outfile,
+  ],
   { stdout: "inherit", stderr: "inherit" },
 );
 if (proc.exitCode !== 0) process.exit(proc.exitCode ?? 1);

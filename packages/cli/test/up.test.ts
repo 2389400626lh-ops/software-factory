@@ -90,7 +90,7 @@ async function sse(body: ReadableStream<Uint8Array>, count: number, ms = 8000) {
 }
 
 describe("factory up: installed web app", () => {
-  it("follows a symlink to the installed web app and falls back to the checkout", () => {
+  it("follows a symlink to the installed web app even when its assets are missing", () => {
     const bin = join(dir, "prefix", "bin");
     const web = join(dir, "prefix", "share", "factory", "web");
     mkdirSync(bin, { recursive: true });
@@ -100,7 +100,9 @@ describe("factory up: installed web app", () => {
     symlinkSync(factory, symlink);
     const checkout = resolve(import.meta.dirname, "../../../apps/web/dist");
 
-    expect(checkoutWebDir({ executablePath: symlink })).toBe(checkout);
+    expect(checkoutWebDir({ executablePath: symlink })).toBe(
+      join(realpathSync(bin), "../share/factory/web"),
+    );
     mkdirSync(web, { recursive: true });
     writeFileSync(join(web, "index.html"), "installed");
     expect(checkoutWebDir({ executablePath: symlink })).toBe(realpathSync(web));
