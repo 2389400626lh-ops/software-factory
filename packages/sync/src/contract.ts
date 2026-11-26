@@ -267,7 +267,7 @@ export type SyncErrorCode =
   | "too_large"
   /** 400: the peer speaks another protocol version. */
   | "protocol"
-  /** 503: try again after `retryAfterMs` (handing off, draining, starting). */
+  /** 503: try again after `retryAfterMs` (starting, migrating, shutting down). */
   | "unavailable";
 
 export type SyncError = {

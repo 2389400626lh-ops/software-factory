@@ -1,8 +1,8 @@
 # ADR-0016: Intake adapters for push sources
 
 - **Status:** proposed
-- **Date:** 2026-11-25 (revised in P2-00b after the [P2-R0 review](../reviews/p2-r0-design.md))
-- **Task:** P2-00, P2-00b · **Author:** design agent, Claude Opus 5.5
+- **Date:** 2026-11-25 (revised in P2-00b after the [P2-R0 review](../reviews/p2-r0-design.md), and in P2-00c after the [P2-R0b re-check](../reviews/p2-r0b-recheck.md), to match P2-04 as built)
+- **Task:** P2-00, P2-00b, P2-00c · **Author:** design agent, Claude Opus 5.5
 - **Plan sections:** docs/architecture-plan.md §5.1 (intake sources), §5.9 (webhooks in local or peer mode), §5.6 (who acts for alerts), §9 Phase 2 (Slack, Linear `actor=app`, Sentry, PagerDuty)
 - **Related:** ADR-0015 (identities), ADR-0017 (relay)
 
@@ -55,16 +55,25 @@ What one shape lets every provider be written once, tested on recorded deliverie
    - refuses a `connection` observation for a source not configured for Socket Mode, and a `signature` one for a source that is;
    - checks that the source's `type` matches, then applies `filter`, `when`, admission and the dedupe key, as Phase 1's issue intake does;
    - resolves the requester through `DirectoryView`.
-5. **`Coordinator.recordIntake`** for every observation, matched or not, with its reason. **`Coordinator.submitWorkItem`** for each match. Both are idempotent by key: `deliveryId` and the dedupe key.
-6. **The transport acknowledges only after step 5 has committed:** the HTTP answer, the relay ack (ADR-0017), the Socket Mode ack.
-   - A crash before that is recovered by the provider's or the relay's retry.
-   - A redelivery runs steps 2–5 again. `recordIntake` and `submitWorkItem` find their earlier records and change nothing, and a work item interrupted between the two is still submitted.
-   - A redelivery is never short-circuited on "seen before" without running them.
+5. **The durable admission** (problem 11; P2-04, built). Before anything is published, the matcher's decision for each observation is persisted under its delivery id: the `intake.event_received` record and, for a match, the exact `WorkItemRequest`. It lives in a private, fsynced store in the coordinator's state directory (`openPushAdmissionStore`).
+6. **`Coordinator.recordIntake`,** then **`Coordinator.submitWorkItem`** for a match, both idempotent by key (`deliveryId` and the dedupe key). Then the admission is marked complete.
+7. **The transport acknowledges only after step 6:** the HTTP answer, the relay ack (ADR-0017), the Socket Mode ack.
+   - A crash before step 5 is recovered by the provider's or the relay's retry.
+   - A crash after step 5 is recovered without one. At startup, every admission not yet complete is finished (`resumePending`), with no provider retry, directory lookup or clock check. Before P2-00c, a crash after `recordIntake` lost the work whenever the provider's redelivery came after its freshness window.
+   - A redelivery is verified and parsed again. One whose admission is persisted finishes it with the saved decision. Its proof must still match the saved one, the same source, provider and kind (`source_mismatch` otherwise). It is never re-decided.
+
+### Freshness applies only to new decisions
+
+- **A delivery that would make a new decision** is checked against the provider's signed time and the source's maximum age, and refused `stale` outside them.
+- **A signed redelivery of an event whose admission is already persisted** finishes that admission, however late it arrives, because the decision was made while the delivery was fresh.
+- **Signature verification always runs,** for new and saved decisions alike.
 
 ### Secrets
 
 - **Each source's secret lives in the coordinator's secret store,** never in `factory.yaml`: `factory intake secret set <source>`.
 - **They are passed per call** (`SourceSecrets`, for one source). Several HMAC secrets may be live while one is rotated.
+- **Every push source has verification credentials of its own** (problem 11). Two sources of one provider whose secrets match are a configuration error, and intake refuses to start, naming both. The comparison is of an HMAC of each secret, so equivalent keys with different encodings match too (P2-04, built). Otherwise one delivery would verify for both, and the route alone would pick the source: two Sentry sources sharing a client secret would both accept, and give two dedupe keys for, the same alert.
+- **A signed installation discriminator** (Sentry's `installation.uuid`, Linear's `organizationId`) would let two sources share a secret safely. Phase 2 doesn't need it: each integration has its own secret.
 
 ### Providers
 
@@ -104,7 +113,7 @@ They use the existing `IntakeSource` fields; no schema change:
 ## Consequences
 
 - **The contract.** `InboundDelivery`, `SourceSecrets`, `VerifiedDelivery`, `VerifyResult`, `IntakeObservation`, `IntakeAdapter` and `ParseResult` are in `packages/intake/src/contract.ts`, exported from `@agentrail/intake`.
-- **P2-04 builds** the four adapters, the shared matcher and their fixtures. The transports come later:
+- **P2-04 built** the four adapters, the shared matcher, the durable admission store, the shared-secret check and their fixtures. The transports come later:
   - P2-26: Socket Mode, which builds `VerifiedDelivery` for Slack;
   - P2-05: the relay;
   - P2-34: the webhook route and the wiring.
@@ -114,6 +123,7 @@ They use the existing `IntakeSource` fields; no schema change:
 
 - **Every signature and payload format above** comes from vendor documentation read at design time, not from a live delivery: Sentry's resource names and the time fields in its bodies, PagerDuty's v3 envelope, Linear's agent-session events, actor and `webhookId`, and Slack's Socket Mode envelope.
 - **Whether Slack's Socket Mode retries reuse `event_id`.** Assumed; the payload digest is the fallback.
+- **The admission store's durability** across power loss on macOS: it fsyncs the file and its directory, which APFS is assumed to honour.
 - **Sentry's reply deadline** for integration webhooks.
 
 ## Open questions
