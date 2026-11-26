@@ -281,13 +281,16 @@ First save a price table as `.factory-local/prices.json`, so the model proxy can
 }
 ```
 
-Then, from your repository's clone:
+Then, from your repository's clone, put your Anthropic API key in this terminal's environment and start the factory:
 
 ```sh
-ANTHROPIC_API_KEY=… factory up --agents --owner <your-login> --prices .factory-local/prices.json
+read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
+factory up --agents --owner <your-login> --prices .factory-local/prices.json
 ```
 
-Replace `…` with your key and `<your-login>` with your GitHub login. `--owner` makes your labels and reviews on GitHub, and your clicks in the web app, count as one person. Without `--prices`, runs keep only the token cap, and `factory up` says so at startup. Success looks like:
+The first line waits for you to paste the key and press Enter. It shows nothing as you paste, and the key never appears on a command line, so it stays out of your shell history. It lasts until you close this terminal. If your password manager has a run command that puts a secret in one process's environment, you can start `factory up` through that instead. Never type the key inline (`ANTHROPIC_API_KEY=sk-… factory up …`): that line lands in your shell history.
+
+Replace `<your-login>` with your GitHub login. `--owner` makes your labels and reviews on GitHub, and your clicks in the web app, count as one person. Without `--prices`, runs keep only the token cap, and `factory up` says so at startup. Success looks like:
 
 ```
 factory up: serving http://127.0.0.1:7347
@@ -323,19 +326,24 @@ Most messages appear in the `factory up` terminal or in the run's **Timeline** t
 
 | What you see | Why | What to do |
 |---|---|---|
-| `factory up: Docker isn't running, or this user can't reach it` at startup, or a stage fails with it | The Docker daemon isn't answering. | Start Docker. Then open the run and choose **Try again**. |
+| `factory up: Docker isn't running, or this user can't reach it` at startup, or a stage fails with it | The Docker daemon isn't answering. | Start Docker. A run whose gates couldn't run is **blocked (gate_error)**: open it and choose **Try again**. An agent stage that couldn't start is retried once, then the run **fails**, and a failed run can't be resumed: open a new issue for the work. |
 | `factory up: the Docker egress gateway image agentrail-egress-gateway:local isn't built on this machine. Run: docker build …` at startup, or a stage fails with it | The gateway image is missing. | Run the `docker build` command the message gives (step 4). Then open the run and choose **Try again**. |
 | `factory up: factory-net was not found. Build it …, put it on PATH, or set FACTORY_NET_BIN.` | `factory` can't find the git proxy next to itself. | Keep `bin/factory-net` beside `bin/factory`, or set `FACTORY_NET_BIN=/path/to/factory-net`. From source, build it (see [From source](#from-source)). |
-| `factory up: no model API key in the environment (ANTHROPIC_API_KEY or OPENAI_API_KEY): agent stages will fail at their first model call`, and the `agents:` line ends `(no keys)` | The key wasn't in `factory up`'s environment. | Stop the factory and start it again with `ANTHROPIC_API_KEY=… factory up --agents …`. |
+| `factory up: no model API key in the environment (ANTHROPIC_API_KEY or OPENAI_API_KEY): agent stages will fail at their first model call`, and the `agents:` line ends `(no keys)` | The key wasn't in `factory up`'s environment. | Stop the factory, set the key with `read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY` in the same terminal (step 7), and start it again. |
 | `factory up: No GitHub App is stored on this machine` | You haven't created the App on this machine. | Run `factory github-app create --preset 1b` (step 6). |
 | `factory up: The GitHub App <slug> isn't installed yet` | The App exists but isn't installed. | Open the link the message gives and install the App on your repository. |
 | `factory up: Could not list issues for <owner>/<repo>` (repeated) | The App can't read the repository: it's installed elsewhere, or `filter.repos` in `factory.yaml` names the wrong repository. | Install the App on that repository, or fix `filter.repos`. |
 | You labelled an issue, and no run appears after a minute | The issue wasn't admitted. The label must be exactly `factory`, and the issue must be open. Whoever adds the label needs write access or more. A label added by a bot is ignored. | Check those, then remove the label and add it again. When the requester lacks write access, the factory comments on the issue to say so. |
 | `--agents needs a .factory/ directory at or above …` | `factory up` ran outside your clone. | `cd` into the clone that holds `.factory/`. |
-| The run is **blocked (gate_failed)** | A gate kept failing after the agent's two retries. | Open the **Gates** tab: it shows the failing command and its output. Fix the cause (often the runner image: a missing dependency or tool), then choose **Try again**. |
-| The run is **blocked (budget_exceeded)** | The run reached `max_cost_usd`, or the daily budget is spent. | Raise the per-run limit in `.factory/workflows/dev.issue-to-pr.yaml` (or the daily one in `.factory/factory.yaml`) and restart `factory up`. Or wait until the next day. |
+| The run is **blocked (gate_failed)** | A gate kept failing after the agent's two retries. | Open the **Gates** tab: it shows the failing command and its output. **Try again** isn't offered here; the factory refuses it, because the same change would fail the same way. Instead: **Guide the agent**, which sends your message to the agent as one more attempt. Or fix what the gate needs outside the change (often the runner image: a missing dependency or tool), then use **Re-run** on the gate in the **Gates** tab, which checks the same change again. Or **Waive** a failed gate: only a `soft_mandatory` one, with a written reason, and only by the factory's owner (`--owner`) on an issue someone else labelled. Or **Cancel the run**. |
+| The run is waiting with **fail_to_pass: inconclusive** | The change has no new or changed test that fails before it and passes after it, as a docs-only change never does. `fail_to_pass` is `soft_mandatory`, so a person has to settle it. | Only the factory's owner (`--owner`) can settle it, on an issue someone else labelled, through the API's `resolve_gate` action. The web app has no button for that yet, and its **Re-run gate** gives the same result. If you labelled the issue yourself, cancel the run: its branch stays, so you can open a pull request from it yourself. Give the agent work that comes with a regression test. |
+| The run is **blocked (budget_exceeded)** | An agent stage stopped at the run's `max_minutes` (agent time) or `max_cost_usd`. | Over time: choose **Try again**, which gives the agents a fresh time allowance. Over cost: the run can't go on, and **Try again** is refused, because money spent stays spent. A run keeps the limits it started with, so raising `max_cost_usd` in `.factory/workflows/dev.issue-to-pr.yaml` and restarting `factory up` doesn't change a run in progress. Cancel it, then open a new issue for the work: that run starts with the new limit. Labelling the same issue again doesn't start a second run. |
 | `port 7347 on 127.0.0.1 is already in use` | Another program, or another `factory up`, is using the port. | Stop it, or pass `--port <n>` (`--port 0` picks a free one). |
 | `the event store … is in use by another process` | Another `factory up` is running from the same clone. | Stop the other one. |
+
+**Try again** applies to a **blocked** run, once what blocked it is fixed (except after a gate failure, above). A run that **failed** has ended and can't be resumed; start the work again with a new issue.
+
+**A run keeps the configuration it started with.** Its workflow, gates and limits are pinned when it starts. After you change `.factory/` and restart `factory up`, the change applies to new runs only.
 
 For any problem in `.factory/`, run `factory validate`: it names the file and line and says what to change.
 

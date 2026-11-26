@@ -37,6 +37,7 @@ import {
   git,
 } from "../../agent-stage/test/support.ts";
 import { startUp, type UpRuntime, type UpStarted } from "../src/up.ts";
+import { DEFAULT_RUN_MAX_TOKENS, spendOf } from "../src/up-model-proxy.ts";
 import { type AgentForge, agentForge } from "./agent-forge.ts";
 import { sshFakeHarness, sshFixtureConfig, useSshFixture } from "./up-ssh-fixture.ts";
 
@@ -582,6 +583,19 @@ describe("factory up --agents: an issue to a merged pull request", () => {
       outputPerMTok: 15,
     });
     expect(s.warnings.filter((w) => w.includes("Dollar budgets cannot be enforced"))).toEqual([]);
+    // A fresh install has no history: the estimate prices the stages from the same table.
+    const cold = await s.started.agents?.coordinator.estimate({
+      source: { type: "factory.web", deliveryId: "d_estimate" },
+      title: "add() subtracts instead of adding",
+      requester: { kind: "user", id: OWNER },
+      repo: SLUG,
+      dedupeKey: "estimate",
+    });
+    expect(cold?.ok).toBe(true);
+    if (cold?.ok) {
+      expect(cold.value.basis.kind).toBe("prices");
+      expect(cold.value.usd.expected).toBeGreaterThan(0);
+    }
     await s.started.close();
     await s.proxy.stop();
     s = undefined;
@@ -970,5 +984,23 @@ describe("factory up --agents: an issue to a merged pull request", () => {
     );
     const triage = d.events.filter((e) => e.type === "lease.granted").length;
     expect(triage).toBeGreaterThanOrEqual(3);
+
+    // Restarted again with prices: the run's token carries only what is left of its caps, the
+    // limits less the spend its events recorded, not the full limits over again.
+    await s.started.close();
+    s = await setup(dir, FIX, {
+      forge,
+      proxy,
+      prices: JSON.stringify({ "*": { inputPerMTok: 3, outputPerMTok: 15 } }),
+    });
+    const agents = s.started.agents;
+    if (!agents) throw new Error("Missing agents");
+    const view = await agents.engine.view(runId);
+    const spent = spendOf(view?.usage ?? []);
+    expect(spent.usd).toBeGreaterThan(0);
+    expect(spent.tokens).toBeGreaterThan(0);
+    await agents.modelProxy.tokens.tokenFor(runId, { max_cost_usd: 5 });
+    expect(agents.modelProxy.registry.maxUsd(runId)).toBeCloseTo(5 - spent.usd, 9);
+    expect(agents.modelProxy.registry.maxTokens(runId)).toBe(DEFAULT_RUN_MAX_TOKENS - spent.tokens);
   }, 180_000);
 });

@@ -10,6 +10,12 @@
 # protection decide what merges.
 .github/**
 
+# CODEOWNERS in the other places GitHub reads it. `factory up` reads all three
+# (.github/CODEOWNERS first, then these) to decide who reviews a change, so a merged edit to
+# either one would redirect every later review.
+CODEOWNERS
+docs/CODEOWNERS
+
 # The v1beta1 schemas and the shared contracts (AGENTS.md rule 2): every package builds on them,
 # and only their owner changes them.
 schemas/**
@@ -32,6 +38,10 @@ apps/web/src/components/ui/**
 # The CI scripts and the GitHub Action: they run the checks that every pull request is judged by.
 scripts/ci/**
 action/**
+
+# The release scripts: CI runs them (build and smoke test), and they make the archives people
+# install.
+scripts/release/**
 
 # The lockfile: a new or changed dependency is a supply-chain decision, and the sandbox has no
 # network to install one anyway.

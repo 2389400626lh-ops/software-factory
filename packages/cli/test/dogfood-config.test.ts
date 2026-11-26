@@ -11,6 +11,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DEFAULT_AGENT_FILES, DEFAULT_AGENTS, loadAgent } from "@agentrail/agent-stage";
+import { createProtectedPathsEvaluator, type GateSpec } from "@agentrail/gates";
 import { resolveVerifyPlan } from "@agentrail/verify";
 import { compileFactory, readFactoryDir } from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -200,8 +201,72 @@ describe("this repository's .factory/", () => {
       "packages/contracts/src/envelope.ts",
       "packages/contracts/src/api.ts",
       "packages/*/src/contract.ts",
+      "CODEOWNERS",
+      "docs/CODEOWNERS",
+      "scripts/release/**",
+      "bun.lock",
     ])
       expect(globs).toContain(glob);
+  });
+
+  it("the real protected_paths gate, with this policy, fails approval and release controls", async () => {
+    // The gate as dev.issue-to-pr compiles it, reading the policy file at the base revision.
+    const factory = await compiled();
+    const workflow = factory.get("dev.issue-to-pr", 2);
+    const resolved = workflow?.gates.protected_paths;
+    if (!resolved) throw new Error("dev.issue-to-pr@2 has no protected_paths gate");
+    const policy = readFileSync(join(FACTORY, "policy", "protected-paths.txt"));
+    const evaluator = createProtectedPathsEvaluator();
+    const evaluate = (path: string) =>
+      evaluator.evaluate({
+        gate: {
+          name: "protected_paths",
+          spec: resolved as unknown as GateSpec,
+          definitionDigest: `sha256:${"0".repeat(64)}`,
+          timeoutMs: 60_000,
+        },
+        change: {
+          artifactHash: `sha256:${"a".repeat(64)}`,
+          repo: { slug: "agentrail-co/software-factory", url: "https://git.example.test/sf.git" },
+          base: { ref: "main", sha: "b".repeat(40) },
+          head: { ref: "factory/r_1/fix", sha: "c".repeat(40) },
+          files: [{ path, status: "modified", added: 1, removed: 0, binary: false }],
+          author: { login: "factory-bot[bot]", kind: "bot" },
+          labels: [],
+        },
+        reader: {
+          patch: async () => "",
+          readFile: async (rev, file) =>
+            rev === "base" && file === ".factory/policy/protected-paths.txt"
+              ? new Uint8Array(policy)
+              : null,
+        },
+        evidence: {
+          put: async (input) => ({
+            hash: `sha256:${"d".repeat(64)}`,
+            kind: input.kind,
+            label: input.label,
+            mediaType: input.mediaType,
+          }),
+        },
+        signal: new AbortController().signal,
+      });
+    for (const path of [
+      "bun.lock",
+      "CODEOWNERS",
+      "docs/CODEOWNERS",
+      ".github/CODEOWNERS",
+      "scripts/release/build.ts",
+      ".factory/policy/protected-paths.txt",
+      "packages/workflow/src/contract.ts",
+    ]) {
+      const outcome = await evaluate(path);
+      expect({ path, result: outcome.result }).toEqual({ path, result: "fail" });
+    }
+    for (const path of ["packages/x/src/y.ts", "docs/quickstart.md"]) {
+      const outcome = await evaluate(path);
+      expect({ path, result: outcome.result }).toEqual({ path, result: "pass" });
+    }
   });
 
   it("simulates the happy path to merge", async () => {
