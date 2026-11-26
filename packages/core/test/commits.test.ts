@@ -2,7 +2,7 @@
 // ingest; receipts read before the fence; a replica that never writes; pages of whole commits.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { chained, engine, genesis, type LogCommit, requestDigest } from "../src/index.ts";
+import { chained, engine, genesis, type LogCommit, requestDigest, tick } from "../src/index.ts";
 import {
   add,
   authority,
@@ -470,6 +470,40 @@ for (const backend of backends)
         expect(await sync(a, b)).toBe(2);
         expect(await b.history()).toEqual(await a.history());
         expect((await b.projections("board")).notes).toEqual(["hello", "from local", "after"]);
+      }));
+
+    it("an event ingested one at a time, as Phase 1 did, is a commit by its own node that a replica takes too", () =>
+      withPair(backend, async (storeA, storeB) => {
+        const a = engine(storeA, "writer", { ...notes, acceptsPeer: () => true }, () => 100);
+        const b = await replica(storeB, () => 100);
+        await a.handle(add("k1", "local"));
+        const [mine] = await a.history();
+        const theirs = {
+          ...mine,
+          node: "peer",
+          id: "peer:1",
+          hlc: tick("peer", 100),
+          actor: { kind: "system", component: "peer" },
+          payload: { text: "from a peer", silent: true },
+        };
+        expect(await a.ingest(theirs, "peer")).toEqual({ ok: true, inserted: true });
+        expect(await a.ingest(theirs, "peer")).toEqual({ ok: true, inserted: false });
+        // Six minutes ahead: its own code now, with the time it will be acceptable.
+        const ahead = { ...theirs, seq: 2, id: "peer:2", hlc: tick("peer", 100 + 360_000) };
+        expect(await a.ingest(ahead, "peer")).toEqual({
+          ok: false,
+          error: "clock-skew",
+          retryAt: 100 + 60_000,
+        });
+        expect(
+          (await log(a)).map((c) => [`${c.writer}:${c.seq}`, c.events.map((e) => e.id)]),
+        ).toEqual([
+          ["writer:1", ["writer:1"]],
+          ["peer:1", ["peer:1"]],
+        ]);
+        expect(await sync(a, b, { sender: "mini" })).toBe(2);
+        expect(await b.history()).toEqual(await a.history());
+        expect((await b.projections("board")).notes).toEqual(["local", "from a peer"]);
       }));
 
     it("pages whole commits by count and by bytes, and says where a cursor it can't serve stands", () =>

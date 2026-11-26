@@ -420,7 +420,7 @@ export function engine<C extends Json, S extends Views>(
               (value.actor.kind === "user" || !domain.acceptsPeer?.(value))) ||
             value.hlc.startsWith("8640000000000000-") ||
             // A replica's log holds only what its coordinator committed.
-            (await storedRole(tx))?.role === "replica"
+            !(await standing(tx, self)).writes
           )
             return { ok: false, error: "invalid-event" };
           const wall = Number(value.hlc.slice(0, 16));
