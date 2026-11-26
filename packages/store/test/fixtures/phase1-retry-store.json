@@ -1,0 +1,74 @@
+{
+  "about": "A Phase 1 store (schema version 2), written by the Phase 1 engine at commit da81607 with the posts domain (packages/core/test/posts.ts) by packages/core/test/phase1-retry.gen.ts: generated, not hand-written. One post was asked for and its call got a transport error after the forge took the write (forge.written), so the row is finished and only the retry's timer is pending. Used by the legacy migration's retry test.",
+  "version": [
+    {
+      "version": 2
+    }
+  ],
+  "events": [
+    {
+      "position": 1,
+      "id": "test:1",
+      "node": "test",
+      "seq": 1,
+      "body": "{\"type\":\"post.requested\",\"typeVersion\":1,\"payload\":{\"id\":\"p1\",\"text\":\"hello\"},\"stream\":\"wall\",\"actor\":{\"kind\":\"user\",\"id\":\"test-user\"},\"seq\":1,\"node\":\"test\",\"id\":\"test:1\",\"hlc\":\"0000000001000000-0000000000-test\",\"occurredAt\":\"1970-01-01T00:16:40.000Z\"}"
+    },
+    {
+      "position": 2,
+      "id": "test:2",
+      "node": "test",
+      "seq": 2,
+      "body": "{\"type\":\"post.failed\",\"typeVersion\":1,\"payload\":{\"id\":\"p1\",\"result\":{\"ok\":false,\"error\":\"transport: the connection was reset before a reply\"}},\"stream\":\"wall\",\"actor\":{\"kind\":\"system\",\"component\":\"test\"},\"seq\":2,\"node\":\"test\",\"id\":\"test:2\",\"hlc\":\"0000000001000000-0000000001-test\",\"occurredAt\":\"1970-01-01T00:16:40.000Z\",\"causationId\":\"test:1\"}"
+    },
+    {
+      "position": 3,
+      "id": "test:3",
+      "node": "test",
+      "seq": 3,
+      "body": "{\"type\":\"retry.set\",\"typeVersion\":1,\"payload\":{\"id\":\"p1\",\"due\":1030000},\"stream\":\"wall\",\"actor\":{\"kind\":\"system\",\"component\":\"test\"},\"seq\":3,\"node\":\"test\",\"id\":\"test:3\",\"hlc\":\"0000000001000000-0000000002-test\",\"occurredAt\":\"1970-01-01T00:16:40.000Z\",\"causationId\":\"test:1\"}"
+    }
+  ],
+  "queue": [
+    {
+      "kind": "effect",
+      "key": "p1@test:1",
+      "due": 1030000,
+      "ordinal": 2,
+      "done": 1,
+      "body": "{\"cause\":\"test:1\",\"stream\":\"wall\",\"key\":\"p1@test:1\",\"request\":{\"id\":\"p1\",\"text\":\"hello\"}}"
+    },
+    {
+      "kind": "timer",
+      "key": "p1:retry@test:3",
+      "due": 1030000,
+      "ordinal": 3,
+      "done": 0,
+      "body": "{\"cause\":\"test:3\",\"stream\":\"wall\",\"event\":{\"type\":\"retry.fired\",\"typeVersion\":1,\"payload\":{\"id\":\"p1\"}}}"
+    }
+  ],
+  "state": [
+    {
+      "bucket": "clock",
+      "key": "hlc",
+      "value": "0000000001000000-0000000002-test"
+    },
+    {
+      "bucket": "projection",
+      "key": "[\"posts\"]",
+      "value": "{\"p1\":{\"text\":\"hello\",\"status\":\"failed\",\"tries\":1}}"
+    },
+    {
+      "bucket": "receipt",
+      "key": "first",
+      "value": "{\"command\":{\"key\":\"first\",\"stream\":\"wall\",\"actor\":{\"kind\":\"user\",\"id\":\"test-user\"},\"body\":{\"op\":\"post\",\"id\":\"p1\",\"text\":\"hello\"}},\"ids\":[\"test:1\"]}"
+    }
+  ],
+  "forge": {
+    "written": [
+      {
+        "id": "p1",
+        "at": 1000000
+      }
+    ]
+  }
+}

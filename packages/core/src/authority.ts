@@ -9,7 +9,7 @@
  * promotion.
  */
 import type { NodeId } from "@agentrail/contracts";
-import type { StoreTransaction } from "@agentrail/store";
+import { journal, PHASE1_SCHEMA, type StoreTransaction } from "@agentrail/store";
 import type { AuthorityState, Baseline, CoordinatorAuthority } from "./commit.ts";
 
 export type Identity = { coordinator: NodeId; key: string };
@@ -48,6 +48,57 @@ export const storeRole = (tx: StoreTransaction, record: Stored) =>
 
 const generation = async (tx: StoreTransaction) =>
   Number((await tx.get("clock", "generation")) ?? 1);
+
+/**
+ * Whether the store holds anything a log is made of: an event or a commit, or, where the store
+ * can list them, a receipt, a lease or a queue row still pending. With no authority record, that
+ * is history nobody on this store accounts for yet: a Phase 1 store's, before its migration.
+ */
+export async function populated(tx: StoreTransaction) {
+  if ((await journal(tx).head()) || (await tx.historyPage(0, 1)).length > 0) return true;
+  for (const bucket of ["receipt", "lease"] as const)
+    if (((await tx.entries?.(bucket)) ?? []).length > 0) return true;
+  return ((await tx.pending?.()) ?? []).length > 0;
+}
+
+/**
+ * A replica's first write to a store with no authority record: its own record. Only an empty
+ * store is given one (`populated`): a store that holds anything is the only copy of some
+ * history, a coordinator's to migrate, and a replica's store is disposable. A store Phase 1
+ * created and left empty moves to this version's schema in the same transaction, so a Phase 1
+ * binary never opens what a replica writes, and no store is activated without becoming one.
+ */
+export async function adopt(tx: StoreTransaction, record: Stored & { role: "replica" }) {
+  if ((await tx.schema?.()) === PHASE1_SCHEMA) await tx.activateJournal?.();
+  await storeRole(tx, record);
+}
+
+/**
+ * A team's log starts at epoch 1 and stays there, and the epoch is the lease generation
+ * (ADR-0018). A store promoted in solo mode has a higher generation, with leases granted under
+ * it, while its `start` commit (written already, or by the migration) says epoch 1. Binding it
+ * to a team would have the coordinator advertise one epoch and its journal record another, so a
+ * team's coordinator refuses the store instead. The generation, when that is so.
+ */
+export async function promoted(tx: StoreTransaction, self: Self, stored: Stored | undefined) {
+  if (self.role === "replica" || self.identity === undefined) return undefined;
+  if (stored && (stored.role === "replica" || stored.identity || named(stored.authority)))
+    return undefined;
+  const now = await generation(tx);
+  return now > 1 ? now : undefined;
+}
+
+/** A team's coordinator was started on a store that solo mode promoted. Nothing was written. */
+export class PromotedStore extends Error {
+  readonly generation: number;
+  constructor(generation: number) {
+    super(
+      `this store was promoted in solo mode (its lease generation is ${generation}), and a team's log starts and stays at epoch 1: it can't become a team coordinator's store. Keep running it in solo mode, or start the team's coordinator on a new store.`,
+    );
+    this.name = "PromotedStore";
+    this.generation = generation;
+  }
+}
 
 /** A solo `start` names the writer as coordinator, with no key. */
 const named = ({ coordinator, key, writer }: CoordinatorAuthority): Identity | undefined =>
@@ -89,7 +140,8 @@ export async function standing(
     held !== undefined &&
     (held.coordinator !== self.identity?.coordinator || held.key !== self.identity.key);
   const bound = held !== undefined || self.identity !== undefined;
-  if (foreign || self.role === "replica")
+  // A team's coordinator on a store solo mode promoted: it is never bound (`promoted`).
+  if (foreign || self.role === "replica" || (await promoted(tx, self, stored)) !== undefined)
     return { writes: false, bound, state: { state: "replica" } };
   const authority = stored?.authority ?? initial(self);
   return {
@@ -106,11 +158,13 @@ export async function standing(
  * A replica's check of the authority a page carries: the same writer and key pass, anything else
  * is a conflict. Before the replica holds a commit it follows nothing, and the first authority
  * it is given binds it, so the legacy commits before `start` have a writer to be checked against.
+ * `populated`: the store has no authority record and isn't empty, so it is never bound.
  */
 export async function follow(tx: StoreTransaction, self: Self, authority: CoordinatorAuthority) {
   const stored = await storedRole(tx);
   if (stored?.role === "coordinator" || (!stored && self.role !== "replica"))
     return { ok: false, error: "not-replica" } as const;
+  if (!stored && (await populated(tx))) return { ok: false, error: "populated" } as const;
   const now = stored?.following;
   if (
     now &&
@@ -119,11 +173,9 @@ export async function follow(tx: StoreTransaction, self: Self, authority: Coordi
       now.coordinator !== authority.coordinator)
   )
     return { ok: false, error: "conflict" } as const;
-  if (!now)
-    await storeRole(tx, {
-      role: "replica",
-      following: authority,
-      legacy: stored?.legacy ?? { events: 0, receipts: 0, rows: 0 },
-    });
+  if (!now) {
+    const legacy = stored?.legacy ?? { events: 0, receipts: 0, rows: 0 };
+    await (stored ? storeRole : adopt)(tx, { role: "replica", following: authority, legacy });
+  }
   return { ok: true, epoch: authority.epoch } as const;
 }

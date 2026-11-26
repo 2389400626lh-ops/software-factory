@@ -40,9 +40,17 @@ export interface StoreTransaction {
   enqueue(row: Pending): Promise<void>;
   /**
    * The first row due by `through`, in queue order. `except`: keys to pass over, for rows the
-   * caller is holding back without changing them.
+   * caller is holding back without changing them. A caller that may hold many rows back reads
+   * the queue with `due` instead, where the store has it.
    */
   next(kind: Queue, through: number, except?: readonly string[]): Promise<Pending | undefined>;
+  /**
+   * A page of the rows due by `through`, in queue order: at most `limit` of them, after the
+   * first `offset`. Pages line up as long as the caller changes no queue row between them, in
+   * one transaction. The SQL stores have it: however many rows a caller passes over, no query
+   * grows with them.
+   */
+  due?(kind: Queue, through: number, limit: number, offset: number): Promise<Pending[]>;
   deferEffect(key: string, due: number): Promise<void>;
   failTimer(key: string): Promise<void>;
   finish(kind: Queue, key: string): Promise<boolean>;

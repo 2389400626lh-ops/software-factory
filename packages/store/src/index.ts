@@ -2,7 +2,7 @@ import type { EventEnvelope } from "@agentrail/contracts";
 import { Kysely, PostgresDialect, type SqliteDatabase, SqliteDialect, sql } from "kysely";
 import pg from "pg";
 import { activate, lock, migrate, schemaVersion, type Tables } from "./migrate.ts";
-import type { EventStore, StoreTransaction } from "./types.ts";
+import type { EventStore, Queue, StoreTransaction } from "./types.ts";
 
 export { type JournalEntry, journal } from "./journal.ts";
 export { PHASE1_SCHEMA } from "./migrate.ts";
@@ -14,7 +14,26 @@ function envelope(row: { body: string }): EventEnvelope {
 
 const nextOrdinal = sql<number>`(select coalesce(max(ordinal), 0) + 1 from sf_queue)`;
 
+/** How many due rows `next` reads at a time while it passes excluded keys over. */
+const EXCEPT_PAGE = 1024;
+
 function operations(db: Kysely<Tables>): StoreTransaction {
+  async function due(kind: Queue, through: number, limit: number, offset: number) {
+    const rows = await db
+      .selectFrom("sf_queue")
+      .select(["kind", "key", "due", "body"])
+      .where("kind", "=", kind)
+      .where("done", "=", 0)
+      .where("due", "<=", through)
+      .$if(kind === "timer", (query) => query.orderBy("due"))
+      .orderBy("ordinal")
+      .orderBy("key")
+      .limit(limit)
+      .offset(offset)
+      .execute();
+    // Postgres returns `due` (double precision) as a number; so does SQLite.
+    return rows.map((row) => ({ ...row, due: Number(row.due) }));
+  }
   return {
     async get(bucket, key) {
       const row = await db
@@ -95,19 +114,16 @@ function operations(db: Kysely<Tables>): StoreTransaction {
         .execute();
     },
     async next(kind, through, except = []) {
-      return db
-        .selectFrom("sf_queue")
-        .selectAll()
-        .where("kind", "=", kind)
-        .where("done", "=", 0)
-        .where("due", "<=", through)
-        .$if(except.length > 0, (query) => query.where("key", "not in", except))
-        .$if(kind === "timer", (query) => query.orderBy("due"))
-        .orderBy("ordinal")
-        .orderBy("key")
-        .limit(1)
-        .executeTakeFirst();
+      // Excluded keys are passed over here, a page at a time. Binding them to the query (`key
+      // not in (…)`) fails once there are more of them than the database takes parameters.
+      const skip = new Set(except);
+      for (let offset = 0, size = skip.size === 0 ? 1 : EXCEPT_PAGE; ; offset += size) {
+        const rows = await due(kind, through, size, offset);
+        const row = rows.find((candidate) => !skip.has(candidate.key));
+        if (row || rows.length < size) return row;
+      }
     },
+    due,
     async deferEffect(key, due) {
       await db
         .updateTable("sf_queue")
