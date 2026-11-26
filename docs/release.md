@@ -25,6 +25,7 @@ Use Bun 1.4.5 or later, Node 24, Go (with toolchain auto-download enabled), git,
 ```sh
 source ~/.nvm/nvm.sh && nvm use
 bun install --frozen-lockfile
+bun test scripts/release/packaging.test.ts
 bun scripts/release/build.ts
 bun scripts/release/smoke.ts
 ```
@@ -48,8 +49,8 @@ Darwin builds are signed ad hoc. After verifying a downloaded archive, clear its
 1. **Owner.** Confirm the version in `packages/cli/package.json`. Bump it if needed and regenerate `bun.lock` with Bun when the workspace version changes.
 2. **Owner.** Date the changelog entry and confirm it describes what actually ships.
 3. **Owner.** Approve redistribution of the bundled affectUI Pro components, npm dependencies, Bun runtime and Go dependencies. Check that the archive includes the attribution and materials their licenses require. See [NOTICE](../NOTICE) and [THIRD_PARTY.md](../THIRD_PARTY.md).
-4. **Owner.** Move `scripts/release/github-release.yml` into `.github/workflows/` and land the release changes. The template stays inactive until this move.
-5. **Owner.** Push the matching `v<version>` tag on the release commit. The workflow builds and smoke-tests the host archives on macOS and Ubuntu, attests provenance for the archives, and creates a draft release. A manual run must target the same existing tag.
+4. **Owner.** Before activating the workflow, protect `v*` tags with rulesets. Restrict tag creation to release owners. Block updates and deletions in a separate ruleset with no bypass actors. Move `scripts/release/github-release.yml` into `.github/workflows/` and land the release changes. The template stays inactive until this move.
+5. **Owner.** Push the matching `v<version>` tag on a commit in the history of `main`. The workflow builds and smoke-tests the host archives on macOS and Ubuntu, attests provenance for the archives, and creates a draft release. A manual run must target the same existing tag.
 6. **Owner.** Review the draft, verify all four archives, their checksum file and attestations, then publish the draft.
 
 ## macOS notarization

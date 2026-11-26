@@ -296,3 +296,30 @@ it("keeps the recorded owner's authority separate from a moved Slack identity", 
   expect(current.canActAs(moved, priya, "runs.act_own", run)).toBe(false);
   expect(current.canActAs(kept, priya, "runs.act_own", run)).toBe(true);
 });
+
+it("accepts a tailnet binding for a privileged user only with WhoIs's stable user id", () => {
+  const s = initialized();
+  expect(
+    decideDirectory(s, {
+      kind: "bind_identity",
+      id: admin,
+      identity: { kind: "tailnet", login: "alice@example.org" },
+    }),
+  ).toEqual({ ok: false, error: "unstable_identity" });
+  const bound = apply(s, {
+    kind: "bind_identity",
+    id: admin,
+    identity: { kind: "tailnet", login: "alice@example.org", id: "4242" },
+  });
+  const view = directoryView(bound);
+  // The id decides, so a reassigned login can't take the binding over.
+  expect(view.resolve({ kind: "tailnet", login: "alice@example.org", id: "4242" })).toEqual(
+    principal(admin),
+  );
+  expect(view.resolve({ kind: "tailnet", login: "renamed@example.org", id: "4242" })).toEqual(
+    principal(admin),
+  );
+  expect(view.resolve({ kind: "tailnet", login: "alice@example.org", id: "9999" })).not.toEqual(
+    principal(admin),
+  );
+});

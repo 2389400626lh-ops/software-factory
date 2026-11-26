@@ -260,6 +260,10 @@ export type DomainDeps = {
   effectRetries?: { max: number; backoffMs: number };
   /** How long a queued merge may wait for its merge queue before the run blocks. Default 24 h. */
   mergeQueueMs?: number;
+  /** How long to poll required checks before failing a direct merge. Default 60 min. */
+  mergeChecksMs?: number;
+  /** Interval between direct merge attempts while required checks are pending. Default 60 s. */
+  mergeChecksPollMs?: number;
   /** How long after the merge the revert watch looks for a revert. Default 14 days. */
   revertWatchMs?: number;
 };
@@ -2106,6 +2110,39 @@ function effectStarted(m: M, key: string) {
     status(m, "applying", { reason: "effect_started", stage: fx.stage });
 }
 
+const mergeChecksTimerPrefix = (key: string) => `${key}:retry:checks:`;
+
+function mergeChecksWait(m: M, fx: EffectRecord) {
+  if (fx.effect !== "github.merge_pull_request") return undefined;
+  // Closed timers stay in the folded run, so a restart can recover the original start
+  // and exclude these polls from the ordinary retry budget.
+  const prefix = mergeChecksTimerPrefix(fx.key);
+  const timers = Object.keys(m.s.timers).filter((id) => id.startsWith(prefix));
+  const first = timers[0];
+  if (!first) return undefined;
+  const startedAt = Number(first.slice(prefix.length).split(":")[0]);
+  return { startedAt, polls: timers.length };
+}
+
+const mergeChecksDeadline = (m: M, startedAt: number) =>
+  startedAt + (m.deps.mergeChecksMs ?? 3_600_000);
+
+function mergeChecksTimeout(error?: ErrorInfo): ErrorInfo {
+  return {
+    code: "checks_timeout",
+    message: `Timed out waiting for required checks. ${error?.message ?? ""}`.trim().slice(0, 500),
+  };
+}
+
+function failCurrentEffect(m: M, fx: EffectRecord, error: ErrorInfo) {
+  stageCompleted(m, fx.stage, "failed", undefined, error);
+  status(m, "failed", {
+    reason: "effect_failed",
+    detail: `${fx.effect}: ${error.message}`.slice(0, 500),
+    stage: fx.stage,
+  });
+}
+
 function effectResult(m: M, cmd: Extract<RunCommand, { type: "effect_result" }>) {
   const fx = m.s.effects[cmd.key];
   if (!fx || (fx.status !== "started" && fx.status !== "requested")) return;
@@ -2137,15 +2174,24 @@ function effectResult(m: M, cmd: Extract<RunCommand, { type: "effect_result" }>)
     }
     return;
   }
-  const error: ErrorInfo =
+  let error: ErrorInfo =
     r === null
       ? { code: "invalid_result", message: "The effector returned a result JSON can't carry." }
       : r.error;
   const retryable = r?.retryable;
+  const checks = current && fx.effect === "github.merge_pull_request";
+  const pending = checks && retryable && error.code === "checks_pending";
+  const wait = checks ? mergeChecksWait(m, fx) : undefined;
+  const startedAt = wait?.startedAt ?? m.now;
+  const deadline = wait || pending ? mergeChecksDeadline(m, startedAt) : undefined;
+  const timedOut = deadline !== undefined && m.now >= deadline && retryable;
+  if (timedOut) error = mergeChecksTimeout(error);
   const policy = m.deps.effectRetries ?? { max: 3, backoffMs: 30_000 };
+  const tries = fx.tries - (wait?.polls ?? 0);
   const again =
+    !timedOut &&
     retryable &&
-    fx.tries < policy.max &&
+    (pending || tries < policy.max) &&
     (current || fx.stage.id === "revert" || isReviewResponse(fx, m.s.runId));
   emit(m, "effect.failed", {
     runId: m.s.runId,
@@ -2156,22 +2202,22 @@ function effectResult(m: M, cmd: Extract<RunCommand, { type: "effect_result" }>)
     retryable: again,
   });
   if (again) {
+    const delay = pending
+      ? (m.deps.mergeChecksPollMs ?? 60_000)
+      : policy.backoffMs * 2 ** (tries - 1);
     setTimer(
       m,
-      `${cmd.key}:retry:${fx.tries}`,
+      pending
+        ? `${mergeChecksTimerPrefix(cmd.key)}${startedAt}:${fx.tries}`
+        : `${cmd.key}:retry:${fx.tries}`,
       "wait",
-      m.now + policy.backoffMs * 2 ** (fx.tries - 1),
+      Math.min(m.now + delay, deadline ?? Infinity),
       { stage: fx.stage },
     );
     return;
   }
   if (current) {
-    stageCompleted(m, fx.stage, "failed", undefined, error);
-    status(m, "failed", {
-      reason: "effect_failed",
-      detail: `${fx.effect}: ${error.message}`.slice(0, 500),
-      stage: fx.stage,
-    });
+    failCurrentEffect(m, fx, error);
     return;
   }
   // A rollback whose revert couldn't be opened: the merged change still fails its live gate.
@@ -2296,7 +2342,7 @@ function retryEffect(m: M, key: string) {
 function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
   const t = m.s.timers[cmd.timerId];
   if (!t) return;
-  const retry = /^(.*):retry:\d+$/.exec(cmd.timerId);
+  const retry = /^(.*):retry:(?:checks:-?\d+:)?\d+$/.exec(cmd.timerId);
   if (retry) {
     const fx = m.s.effects[retry[1] as string];
     const current = m.s.current.kind === "effect" && m.s.current.key === fx?.key;
@@ -2305,8 +2351,12 @@ function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
       fx.status === "failed" &&
       fx.retryable &&
       (current || fx.stage.id === "revert" || isReviewResponse(fx, m.s.runId))
-    )
-      requestAgain(m, fx);
+    ) {
+      const wait = current ? mergeChecksWait(m, fx) : undefined;
+      if (wait && m.now >= mergeChecksDeadline(m, wait.startedAt))
+        failCurrentEffect(m, fx, mergeChecksTimeout(fx.error));
+      else requestAgain(m, fx);
+    }
     return;
   }
   if (t.purpose === "verify_live_window") return windowClosed(m, t.timerId);

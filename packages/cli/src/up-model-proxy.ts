@@ -9,6 +9,9 @@
  *   with the run's budget: a token cap always, and the run's `max_cost_usd` as a dollar cap when
  *   a price table is supplied. If a model has no price in the table, dollar enforcement fails open
  *   for that model while the token cap stays in force, and a clear warning is printed.
+ * - A run's token after a restart carries only what is left: the cap minus what the run's events
+ *   already recorded (`spentBy`). The engine remembers the spend; without this the proxy's own
+ *   ceiling would start over at the full limit each time `factory up` restarts.
  * - The token is revoked when the run ends (`revokeEnded`, called with the runs still active),
  *   and every token is revoked at shutdown.
  *
@@ -18,7 +21,7 @@
 
 import { resolve } from "node:path";
 import { createSecretGuard, defaultHarnessModel } from "@agentrail/agent-stage";
-import type { Limits } from "@agentrail/contracts";
+import type { Limits, Usage } from "@agentrail/contracts";
 import { type CatalogEntry, KNOWN_AGENT_LOGINS, selectModel } from "@agentrail/judge";
 import {
   type Budget,
@@ -56,7 +59,29 @@ export type ModelProxyOptions = {
   log?: (line: string) => void;
   /** Replaces the upstream fetch (tests). */
   fetch?: typeof fetch;
+  /**
+   * What a run has already spent, by its recorded events, when its token is issued. The token's
+   * budget is the rest of the run's caps. `factory up` reads it from the engine, so a run that
+   * was active before a restart doesn't get its full limit again.
+   */
+  spentBy?: (runId: string) => Promise<RunSpend | undefined>;
 };
+
+/** A run's recorded spend: dollars and model tokens (input plus output). */
+export type RunSpend = { usd: number; tokens: number };
+
+/** Sums a run's recorded usage (`RunView.usage`). Missing or bad numbers count as zero. */
+export function spendOf(usage: readonly Usage[]): RunSpend {
+  const n = (v: number | undefined) =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
+  let usd = 0;
+  let tokens = 0;
+  for (const u of usage) {
+    usd += n(u.costUsd);
+    tokens += n(u.inputTokens) + n(u.outputTokens);
+  }
+  return { usd, tokens };
+}
 
 export type RunTokens = {
   /** The run's token, issued on first use. */
@@ -274,9 +299,11 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
   const issued = new Map<string, Promise<string>>();
   const revoked = new Set<string>();
 
-  function budget(limits: Limits): Budget {
-    const out: Budget = { maxTokens };
-    if (hasPrices && limits.max_cost_usd !== undefined) out.maxUsd = limits.max_cost_usd;
+  /** The run's caps less what it has already spent (after a restart, say). */
+  function budget(limits: Limits, spent: RunSpend | undefined): Budget {
+    const out: Budget = { maxTokens: Math.max(0, maxTokens - (spent?.tokens ?? 0)) };
+    if (hasPrices && limits.max_cost_usd !== undefined)
+      out.maxUsd = Math.max(0, limits.max_cost_usd - (spent?.usd ?? 0));
     return out;
   }
 
@@ -298,13 +325,18 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
       let token = issued.get(runId);
       if (!token) {
         const scoped = models.filter((model) => providers.some((p) => model.startsWith(`${p}/`)));
-        token = registry.issue({
-          runId,
-          providers: providers.filter((p) => scoped.some((model) => model.startsWith(`${p}/`))),
-          models: scoped,
-          budget: budget(limits),
-          expiresAt: expiry(limits),
-        });
+        const spentBy = options.spentBy;
+        token = (async () => {
+          const spent = spentBy ? await spentBy(runId) : undefined;
+          if (revoked.has(runId)) throw new Error(`run ${runId} has ended`);
+          return registry.issue({
+            runId,
+            providers: providers.filter((p) => scoped.some((model) => model.startsWith(`${p}/`))),
+            models: scoped,
+            budget: budget(limits, spent),
+            expiresAt: expiry(limits),
+          });
+        })();
         issued.set(runId, token);
         token.catch(() => issued.delete(runId));
       }

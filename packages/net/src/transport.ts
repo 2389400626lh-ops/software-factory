@@ -10,7 +10,7 @@ export interface RawResponse {
 
 export type RawResult =
   | { ok: true; value: RawResponse }
-  | { ok: false; error: { code: "unreachable" | "timeout"; message: string } };
+  | { ok: false; error: { code: "unreachable" | "timeout" | "aborted"; message: string } };
 
 export interface RawRequest {
   socketPath: string;
@@ -19,17 +19,32 @@ export interface RawRequest {
   headers?: Record<string, string>;
   body?: string | Uint8Array;
   timeoutMs: number;
+  /**
+   * Aborting it destroys the request and its connection, so the server sees the call end, and
+   * the result is `aborted`. An answer that already arrived whole stays the result.
+   */
+  signal?: AbortSignal;
 }
 
 export function send(req: RawRequest): Promise<RawResult> {
+  const aborted: RawResult = {
+    ok: false,
+    error: { code: "aborted", message: `the request to ${req.socketPath} was aborted` },
+  };
+  if (req.signal?.aborted) return Promise.resolve(aborted);
   return new Promise((resolve) => {
     let settled = false;
     const done = (r: RawResult) => {
       if (!settled) {
         settled = true;
         clearTimeout(timer);
+        req.signal?.removeEventListener("abort", abort);
         resolve(r);
       }
+    };
+    const abort = () => {
+      done(aborted);
+      r.destroy();
     };
     const headers: Record<string, string> = { host: "factory-net", ...req.headers };
     if (req.body !== undefined) {
@@ -79,6 +94,7 @@ export function send(req: RawRequest): Promise<RawResult> {
         },
       });
     });
+    req.signal?.addEventListener("abort", abort, { once: true });
     if (req.body !== undefined) r.write(req.body);
     r.end();
   });

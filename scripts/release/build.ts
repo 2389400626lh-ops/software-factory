@@ -34,11 +34,17 @@ function run(command: string, args: string[], cwd: string, env: NodeJS.ProcessEn
   execFileSync(command, args, { cwd, env, stdio: "inherit" });
 }
 
-function copyGateway(context: string) {
-  mkdirSync(context, { recursive: true });
-  for (const file of ["go.mod", "internal/gateway", "cmd/egress-image"])
-    cpSync(join(GO_MODULE, file), join(context, file), { recursive: true });
-  cpSync(join(GO_MODULE, "Dockerfile.gateway"), join(context, "Dockerfile"));
+export function copyGateway(source: string, context: string) {
+  for (const file of [
+    "Dockerfile.gateway",
+    "go.mod",
+    "internal/gateway/gateway.go",
+    "cmd/egress-image/main.go",
+  ]) {
+    const dest = join(context, file === "Dockerfile.gateway" ? "Dockerfile" : file);
+    mkdirSync(dirname(dest), { recursive: true });
+    cpSync(join(source, file), dest);
+  }
 }
 
 function buildTarget(stage: string, target: Target) {
@@ -67,6 +73,8 @@ function buildTarget(stage: string, target: Target) {
     [
       "build",
       "--compile",
+      "--no-compile-autoload-dotenv",
+      "--no-compile-autoload-bunfig",
       `--target=bun-${target}`,
       "packages/cli/src/bin.ts",
       "--outfile",
@@ -79,7 +87,7 @@ function buildTarget(stage: string, target: Target) {
       run("codesign", ["--force", "--sign", "-", executable], ROOT);
   }
   cpSync(join(WEB_APP, "dist"), join(prefix, paths.web), { recursive: true });
-  copyGateway(join(prefix, paths.gateway));
+  copyGateway(GO_MODULE, join(prefix, paths.gateway));
   for (const file of ["LICENSE", "NOTICE", "THIRD_PARTY.md", "README.md", "CHANGELOG.md"])
     cpSync(join(ROOT, file), join(prefix, file));
 }

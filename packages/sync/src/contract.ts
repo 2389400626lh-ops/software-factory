@@ -74,8 +74,10 @@ export const SYNC_ROUTES = {
    */
   log: `${SYNC_PREFIX}/log`,
   /**
-   * GET `/sync/v1/commits/<writer>/<seq>` → one commit's canonical JSON bytes, for a `CommitStub`
-   * in a page: a legacy commit too large to travel inline. Coordinator only.
+   * GET `/sync/v1/commits/<writer>/<seq>?chain=<sha256>` → one commit's canonical JSON bytes, for
+   * a `CommitStub` in a page: a legacy commit too large to travel inline. `chain` is required
+   * (400 without), because core finds a commit only by its full reference (P2-01b). Coordinator
+   * only.
    */
   commit: `${SYNC_PREFIX}/commits/:writer/:seq`,
   /**

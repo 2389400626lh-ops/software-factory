@@ -77,23 +77,42 @@ export interface InitResult {
   next: string[];
 }
 
+/**
+ * What the runner image must hold, and the worked example to start from. With agents, the one
+ * runner `init` writes is also where the agents run, so it needs git and the `claude` CLI too.
+ */
+function runnerNeeds(verifyOnly: boolean): { contents: string; example: string } {
+  return verifyOnly
+    ? {
+        contents: "the toolchain, the installed dependencies and Python 3.12+",
+        example: "action/runner/Dockerfile in the software-factory repository is a worked example",
+      }
+    : {
+        contents:
+          "the toolchain, the installed dependencies, Python 3.12+, git and the `claude` CLI, since the agents run in it too",
+        example:
+          "action/runner/Dockerfile.agent in the software-factory repository is a worked example for agents, action/runner/Dockerfile for the gates alone",
+      };
+}
+
 function nextSteps(
   stack: Stack,
   image: { image: string; placeholder: boolean },
   verifyOnly: boolean,
 ) {
   const steps: string[] = [];
+  const { contents, example } = runnerNeeds(verifyOnly);
   if (stack.devcontainer)
     steps.push(
-      `Build an image from ${stack.devcontainer} and set it as \`environment.image\` in .factory/runners/default.yaml: the verifier can't build a devcontainer yet.`,
+      `Build an image from ${stack.devcontainer} (${contents}) and set it as \`environment.image\` in .factory/runners/default.yaml: the verifier can't build a devcontainer yet.`,
     );
   else if (image.placeholder)
     steps.push(
-      `Build the runner image ${image.image} (the toolchain, the installed dependencies and Python 3.12+; action/runner/Dockerfile in the software-factory repository is a worked example), or set \`environment.image\` in .factory/runners/default.yaml to one you have.`,
+      `Build the runner image ${image.image} (${contents}; ${example}), or set \`environment.image\` in .factory/runners/default.yaml to one you have.`,
     );
   else
     steps.push(
-      `The runner uses ${image.image}, which has no project dependencies. Build an image with them installed and set \`environment.image\` in .factory/runners/default.yaml.`,
+      `The runner uses ${image.image}, which has no project dependencies${verifyOnly ? "" : ", git or `claude` CLI"}. Build an image with ${contents} (${example}), and set \`environment.image\` in .factory/runners/default.yaml.`,
     );
   if (!stack.commands.test)
     steps.push(
@@ -110,10 +129,14 @@ function nextSteps(
   steps.push(
     '`factory simulate --title "Fix the typo in the README"` walks dev.issue-to-pr without running anything; add `--scenario` to try a gate failure or a plan approval.',
   );
+  // The default preset (1a) only reads pull requests; agents push branches and open them.
   steps.push(
-    "Create the factory's GitHub App and install it on this repository: `factory github-app create`.",
+    "Create the factory's GitHub App and install it on this repository: `factory github-app create --preset 1b`.",
   );
-  steps.push("Start the factory: `factory up`. It prints the web app's address.");
+  // Plain `factory up` serves the web app without running agent work.
+  steps.push(
+    "Start the factory with agents: `factory up --agents`, with ANTHROPIC_API_KEY in its environment and Docker running. It prints the web app's address.",
+  );
   steps.push(
     "Label an issue `factory`. Approve the plan (medium and high risk) and the change in the web app; the factory opens the pull request and merges it.",
   );

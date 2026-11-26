@@ -1,5 +1,6 @@
+import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DEFAULT_OUT, hostTarget, layout, ROOT, version } from "./layout.ts";
 
@@ -7,7 +8,7 @@ const CHECKS = join(import.meta.dirname, "check-install.sh");
 // Bookworm slim's linux/arm64 image manifest.
 const DEBIAN =
   "debian:bookworm-slim@sha256:2c7d65beae867ab7d97e2dac88cd42dc17224fe1bc8e763c350bc2ce34962a1f";
-const TAG = "sf-p1-39-gateway:smoke";
+const TAG = "sf-p1-f12-gateway:smoke";
 
 function docker(...args: string[]) {
   execFileSync("docker", args, { stdio: "inherit" });
@@ -27,7 +28,7 @@ function checkGateway(context: string) {
 
 function checkLinuxArm64(archive: string) {
   const linux = layout("linux-arm64");
-  const root = realpathSync(mkdtempSync("/tmp/sf-p1-39-linux-"));
+  const root = realpathSync(mkdtempSync("/tmp/sf-p1-f12-linux-"));
   try {
     cpSync(join(ROOT, "examples"), join(root, "examples"), { recursive: true });
     cpSync(CHECKS, join(root, "check-install.sh"));
@@ -35,7 +36,7 @@ function checkLinuxArm64(archive: string) {
       "run",
       "--rm",
       "--name",
-      `sf-p1-39-linux-arm64-${process.pid}`,
+      `sf-p1-f12-linux-arm64-${process.pid}`,
       "--platform",
       "linux/arm64",
       "--mount",
@@ -61,11 +62,50 @@ function checkLinuxArm64(archive: string) {
   }
 }
 
+/** Only the asset hashes vary between builds of the web app. */
+function checkInventory(archive: string, root: string, host: ReturnType<typeof layout>) {
+  const index = readFileSync(join(root, host.directory, host.web, "index.html"), "utf8");
+  const assets = ["js", "css"].map((extension) => {
+    const match = index.match(new RegExp(`"/(assets/index-[A-Za-z0-9_-]+\\.${extension})"`));
+    assert(match?.[1], `missing ${extension} asset in index.html`);
+    return `${host.web}/${match[1]}`;
+  });
+  const files = [
+    "CHANGELOG.md",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "THIRD_PARTY.md",
+    host.factory,
+    host.factoryNet,
+    `${host.web}/favicon.svg`,
+    `${host.web}/index.html`,
+    ...assets,
+    ...["Dockerfile", "go.mod", "cmd/egress-image/main.go", "internal/gateway/gateway.go"].map(
+      (f) => `${host.gateway}/${f}`,
+    ),
+  ];
+  const expected = new Set<string>();
+  for (const file of files) {
+    let path = join(host.directory, file);
+    while (path !== ".") {
+      expected.add(path);
+      path = dirname(path);
+    }
+  }
+  const actual = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" })
+    .trimEnd()
+    .split("\n")
+    .map((entry) => entry.replace(/\/$/, ""));
+  assert.deepEqual(actual.sort(), [...expected].sort());
+}
+
 function main(archive: string) {
   const host = layout(hostTarget());
-  const root = realpathSync(mkdtempSync("/tmp/sf-p1-39-smoke-"));
+  const root = realpathSync(mkdtempSync("/tmp/sf-p1-f12-smoke-"));
   try {
     execFileSync("tar", ["-xzf", archive, "-C", root], { stdio: "inherit" });
+    checkInventory(archive, root, host);
     cpSync(join(ROOT, "examples"), join(root, "examples"), { recursive: true });
     if (!existsSync(join(root, host.directory, host.factory)))
       throw new Error(`expected ${host.factory} under ${host.directory} in ${archive}`);
