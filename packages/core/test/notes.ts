@@ -2,11 +2,18 @@
 // reminder timer. `completed` records a result as an event, except a `null` result, which
 // settles the outbox row with no event at all (as a revert watch that found nothing does).
 import type { EventStore } from "@agentrail/store";
-import { type Command, type Domain, type EngineOptions, engine, type Json } from "../src/index.ts";
+import {
+  type Command,
+  type Domain,
+  type EngineOptions,
+  engine,
+  type Json,
+  type LogCommit,
+} from "../src/index.ts";
 import { withStores } from "./stores.ts";
 
 export type Note =
-  | { op: "add"; text: string; effect?: string; silent?: boolean }
+  | { op: "add"; text: string; wait?: number; silent?: boolean }
   | { op: "result"; key: string; result: Json }
   | { op: "nothing" };
 type Views = { notes: string[]; results: Json[] };
@@ -32,23 +39,27 @@ export const notes: Domain<Note, Views> = {
     if (b.op === "nothing") return [];
     if (b.op === "result")
       return [{ type: "note.result", typeVersion: 1, payload: { key: b.key, result: b.result } }];
-    const { text, effect, silent } = b;
+    const { text, wait, silent } = b;
     return [
       {
         type: "note.added",
         typeVersion: 1,
-        payload: { text, ...(effect ? { effect } : {}), ...(silent ? { silent } : {}) },
+        payload: {
+          text,
+          ...(wait === undefined ? {} : { wait }),
+          ...(silent ? { silent } : {}),
+        },
       },
     ];
   },
   intents(e) {
     if (e.type !== "note.added") return {};
-    const p = e.payload as { text: string; effect?: string; silent?: boolean };
+    const p = e.payload as { text: string; wait?: number; silent?: boolean };
     if (p.silent) return {};
+    // `wait`: a receiver that can only look for an earlier post lets that call settle first.
+    const wait = p.wait === undefined ? {} : { redeliverAfterMs: p.wait };
     return {
-      effects: [
-        { key: `post-${e.id}`, request: p.text, ...(p.effect ? { effect: p.effect } : {}) },
-      ],
+      effects: [{ key: `post-${e.id}`, request: p.text, ...wait }],
       timers: [
         {
           key: `remind-${e.id}`,
@@ -86,16 +97,19 @@ export function coordinator(store: EventStore, clock: () => number, options: Eng
   return engine(store, "writer", notes, clock, { identity: MINI, ...options });
 }
 /** An engine that follows `mini` and ingests its commits. */
-export async function replica(store: EventStore, clock: () => number) {
-  const app = engine(store, "copy", notes, clock, { role: "replica" });
+export async function replica(store: EventStore, clock: () => number, options: EngineOptions = {}) {
+  const app = engine(store, "copy", notes, clock, { role: "replica", ...options });
   const followed = await app.follow(authority("writer"));
   if (!followed.ok) throw new Error(followed.error);
   return app;
 }
 
-/** Pulls every commit `target` lacks from `source`, page by page. Returns how many it ingested. */
+/**
+ * Pulls every commit `target` lacks from `source`, page by page, fetching a stubbed commit alone
+ * as a replicator does. Returns how many it ingested.
+ */
 export async function sync(
-  source: Pick<Notes, "commits">,
+  source: Pick<Notes, "commits" | "commit">,
   target: Pick<Notes, "head" | "ingestCommit">,
   { limit = 500, maxBytes = 4 * 1024 * 1024, sender = MINI.coordinator } = {},
 ) {
@@ -103,7 +117,13 @@ export async function sync(
   for (;;) {
     const page = await source.commits(await target.head(), limit, maxBytes);
     if ("error" in page) throw new Error(`page refused: ${page.error}`);
-    for (const commit of page.commits) {
+    for (const entry of page.commits) {
+      let commit: unknown = entry;
+      if ("stub" in entry) {
+        const bytes = await source.commit(entry.ref);
+        if (!bytes || bytes.byteLength < entry.sizeBytes) throw new Error("stub not served");
+        commit = JSON.parse(new TextDecoder().decode(bytes));
+      }
       const result = await target.ingestCommit(commit, sender);
       if (!result.ok) throw new Error(`ingest refused: ${result.error}`);
       ingested++;
@@ -112,11 +132,11 @@ export async function sync(
   }
 }
 
-/** Every commit in a log. */
+/** Every commit in a log, whole. */
 export async function log(source: Pick<Notes, "commits">) {
   const page = await source.commits(undefined, 100_000, Number.MAX_SAFE_INTEGER);
   if ("error" in page) throw new Error(page.error);
-  return page.commits;
+  return page.commits as LogCommit[];
 }
 
 /** The queue rows still pending, without what only the coordinator's own delivery changes. */

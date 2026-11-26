@@ -30,11 +30,11 @@ export interface Domain<C extends Json, S extends Views> {
   /** Called only for newly emitted local events. Keys must be unique per intent. */
   intents?(event: EventEnvelope): {
     /**
-     * `effect` names the logical effect a row delivers, when several rows can deliver the same
-     * one (a retry requested again, a reconciliation). Delivery attempts are counted per logical
-     * effect. Absent: the row's key.
+     * `redeliverAfterMs`: how long a redelivery of this row waits. A receiver that can only look
+     * for an earlier call's result needs that call to have settled first (ADR-0018). The engine
+     * holds the row on its own monotonic clock; the first delivery never waits.
      */
-    effects?: readonly { key: string; request: Json; effect?: string }[];
+    effects?: readonly { key: string; request: Json; redeliverAfterMs?: number }[];
     timers?: readonly { key: string; due: number; event: Fact }[];
     /** Keys of pending timers that are no longer needed. They never fire. */
     cancelTimers?: readonly string[];
@@ -76,43 +76,6 @@ export interface Effect {
   cause: EventId;
   stream: string;
   correlationId?: string;
-  /** The logical effect this row delivers, when its intent named one. Absent: `key`. */
-  effect?: string;
-}
-
-/** One delivery of a logical effect, as the engine recorded it before calling the receiver. */
-export interface DeliveryAttempt {
-  /** From 1, counted per logical effect across every row that delivers it. */
-  attempt: number;
-  /** The outbox row this attempt delivered. */
-  key: string;
-  /** This node's clock when the attempt was claimed. */
-  startedAt: number;
-  /** The engine instance that made it. Another instance's unfinished attempt was interrupted. */
-  by: string;
-  /** This node's clock when the delivery ended. Absent: unknown (still running, or it crashed). */
-  endedAt?: number;
-  /**
-   * How it ended. `recorded` and `invalid-result`: the receiver answered and the result was
-   * committed. `threw`: the receiver's call failed here, so it has ended on this side.
-   * `superseded`: another attempt recorded the result first.
-   */
-  outcome?: "recorded" | "invalid-result" | "threw" | "superseded";
-}
-
-/**
- * An attempt as another delivery sees it. `interrupted`: it has no recorded end and another
- * engine instance made it. After a restart that is a process that has stopped, but its call may
- * still be committing at the receiver (ADR-0018).
- */
-export type Attempted = DeliveryAttempt & { interrupted: boolean };
-
-/** What `dispatch` tells the receiver about the delivery it is asked to make. */
-export interface Delivery {
-  /** The logical effect: the intent's `effect`, or the row's key. */
-  effect: string;
-  attempt: number;
-  startedAt: number;
-  /** The attempt before this one. */
-  previous?: Attempted;
+  /** Set by the row's intent: how long a redelivery waits. */
+  redeliverAfterMs?: number;
 }

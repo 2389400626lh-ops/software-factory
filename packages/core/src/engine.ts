@@ -6,42 +6,43 @@ import {
   type EventId,
   formatEventId,
   type NodeId,
+  type Sha256,
 } from "@agentrail/contracts";
 import { type EventStore, journal, type StoreTransaction } from "@agentrail/store";
-import { attemptsSeen, endAttempt, startAttempt } from "./attempts.ts";
-import { claimStore, follow, type Self, standing, storedRole } from "./authority.ts";
+import { attemptsOf, recordAttempt } from "./attempts.ts";
+import {
+  follow,
+  type Identity,
+  initial,
+  type Self,
+  standing,
+  storedRole,
+  storeRole,
+} from "./authority.ts";
 import { tick, validClock } from "./clock.ts";
 import {
+  type Baseline,
   COMMIT_LIMITS,
   type CommandReceipt,
   type CommitRef,
   chained,
   commandDigest,
+  type EffectAttempt,
   genesis,
   type IngestResult,
   type QueueChange,
-  requestDigest,
   validAuthority,
   validCommit,
+  validDigest,
 } from "./commit.ts";
-import type {
-  Attempted,
-  Command,
-  Delivery,
-  Domain,
-  Effect,
-  Fact,
-  Fence,
-  Json,
-  Views,
-} from "./domain.ts";
+import type { Command, Domain, Effect, Fact, Fence, Json, Views } from "./domain.ts";
 import { validEnvelope } from "./envelope.ts";
 import { encode } from "./json.ts";
 import { deadline, leases, permits } from "./leases.ts";
 import {
   appendCommit,
-  baseline,
   CommitTooLarge,
+  commitBytes,
   freshClock,
   head,
   importLegacy,
@@ -58,22 +59,23 @@ export type EngineOptions = {
   coordinatorNode?: string;
   maxPeerSkewMs?: number;
   /**
-   * `replica`: this engine never writes. It follows one coordinator (`follow`) and ingests its
-   * commits (`ingestCommit`). Default `coordinator`.
+   * `replica`: this engine never writes. It follows one coordinator and ingests its commits
+   * (`ingestCommit`). Default `coordinator`.
    */
   role?: "coordinator" | "replica";
   /**
-   * The coordinator's transport identity, in team mode. The store keeps the first one it is
-   * started under, and an engine started under another may not write it: a store copied to a
-   * second machine is not a second coordinator.
+   * The coordinator's transport identity, in team mode. It goes into the log's `start` commit,
+   * or is bound to a store whose `start` was written in solo mode. An engine started under
+   * another may not write the store: a store copied to a second machine is not a second
+   * coordinator.
    */
-  identity?: { coordinator: NodeId; key: string };
+  identity?: Identity;
   /** Largest commit this engine writes (`COMMIT_LIMITS.commitBytes`). */
   maxCommitBytes?: number;
-  /** Largest commit imported from Phase 1 or ingested (`COMMIT_LIMITS.legacyCommitBytes`). */
-  maxLegacyCommitBytes?: number;
   /** How often `appended` looks for commits another engine on the store wrote. */
   appendPollMs?: number;
+  /** This process's monotonic clock, in ms: what a redelivery's wait is measured on. */
+  monotonic?: () => number;
 };
 
 export type Handled =
@@ -91,6 +93,9 @@ export type Handled =
         /** The decision's commit would be over `maxCommitBytes`. Nothing was written. */
         | "too-large";
     };
+
+/** An outbox row as `dispatch` hands it to the receiver, with its delivery attempt. */
+export type Delivered = Effect & { attempt: EffectAttempt; previous?: EffectAttempt };
 
 /** Leaves a transaction, rolling it back, with a result its caller returns. */
 class Refusal extends Error {
@@ -122,8 +127,8 @@ export function engine<C extends Json, S extends Views>(
     role = "coordinator",
     identity,
     maxCommitBytes = COMMIT_LIMITS.commitBytes,
-    maxLegacyCommitBytes = COMMIT_LIMITS.legacyCommitBytes,
     appendPollMs = 250,
+    monotonic = () => performance.now(),
   }: EngineOptions = {},
 ) {
   formatEventId(node, 1);
@@ -132,34 +137,33 @@ export function engine<C extends Json, S extends Views>(
   const projections = projectionStore(store, domain.projections);
   const { transaction, state } = projections;
   const self: Self = { node, role, ...(identity ? { identity } : {}) };
-  /** This engine instance. A delivery another instance left unfinished was interrupted. */
-  const instance = randomUUID();
-  /** Whether this engine has seen the store past any Phase 1 import. */
+  /** This engine instance: new at every start. */
+  const incarnation = randomUUID();
+  /** This instance's monotonic clock when it started, and when it last took each row. */
+  const started = monotonic();
+  const taken = new Map<string, number>();
+  /** Whether this engine has seen the store past its `start`. */
   let settled = false;
   const waiters = new Set<() => void>();
 
   /**
-   * One store transaction. With `writer`, every event appended, receipt written and queue row
-   * enqueued, finished or failed in it is recorded as one commit by that writer, in the same
-   * transaction: all of it lands, or none. Without one (`null`), nothing is recorded: reads, and
-   * state local to this store.
+   * One store transaction. Recorded (the default): every event appended, receipt written and
+   * queue row enqueued, attempted, finished or failed in it becomes one commit, in the same
+   * transaction: all of it lands, or none. Not recorded: reads, and state local to this store.
    */
   async function run<T>(
     work: (tx: StoreTransaction, draft: Draft) => Promise<T>,
-    writer: NodeId | null = node,
+    recorded = true,
   ): Promise<T> {
     let wrote = false;
     let result: T;
     try {
       result = await transaction(async (raw) => {
         const now = clock();
-        if (!settled && (await importLegacy(raw, node, now, maxLegacyCommitBytes))) {
-          await claimStore(raw, self);
-          wrote = true;
-        }
+        if (!settled && (await open(raw, now))) wrote = true;
         const draft: Draft = { now, events: [], receipts: [], queue: [], stored: false };
-        const out = await work(writer === null ? raw : recording(raw, draft), draft);
-        if (writer !== null && (await seal(raw, writer, draft))) wrote = true;
+        const out = await work(recorded ? recording(raw, draft) : raw, draft);
+        if (recorded && (await seal(raw, draft))) wrote = true;
         if (draft.stored) wrote = true;
         return out;
       });
@@ -170,6 +174,30 @@ export function engine<C extends Json, S extends Views>(
     settled = true;
     if (wrote) for (const wake of [...waiters]) wake();
     return result;
+  }
+  /**
+   * A coordinator's first transaction on a store: the log's `start` commit, after the legacy
+   * commits of whatever Phase 1 left (ADR-0018). One transaction, so a store is either as Phase
+   * 1 left it or fully migrated. Returns whether it wrote.
+   */
+  async function open(tx: StoreTransaction, now: number) {
+    const stored = await storedRole(tx);
+    if (stored?.role === "replica" || (!stored && role === "replica")) return false;
+    if (stored) {
+      // A store started in solo mode takes the first transport identity it is run under.
+      const { key, coordinator, writer } = stored.authority;
+      const solo = key === "" && coordinator === writer;
+      if (identity && !stored.identity && solo) await storeRole(tx, { ...stored, identity });
+      return false;
+    }
+    const baseline = await importLegacy(tx, node, now, maxCommitBytes);
+    const authority = initial(self);
+    const hlc = await freshClock(tx, node, now);
+    const change = { kind: "start", authority, baseline } as const;
+    const start = { writer: node, hlc, events: [], authority: change };
+    await appendCommit(tx, start, Number.POSITIVE_INFINITY);
+    await storeRole(tx, { role: "coordinator", authority, baseline });
+    return true;
   }
   function recording(tx: StoreTransaction, draft: Draft): StoreTransaction {
     return {
@@ -194,10 +222,13 @@ export function engine<C extends Json, S extends Views>(
       },
     };
   }
-  async function seal(tx: StoreTransaction, writer: NodeId, draft: Draft) {
+  async function seal(tx: StoreTransaction, draft: Draft) {
     const { events, receipts, queue } = draft;
     if (events.length + receipts.length + queue.length === 0) return false;
-    await claimStore(tx, self);
+    const stored = await storedRole(tx);
+    if (stored?.role !== "coordinator") throw new Error("only a coordinator's store is written");
+    // One log, one writer: the node id the store was started under.
+    const writer = stored.authority.writer;
     const hlc = events.at(-1)?.hlc ?? (await freshClock(tx, writer, draft.now));
     await appendCommit(
       tx,
@@ -208,8 +239,7 @@ export function engine<C extends Json, S extends Views>(
         ...(receipts.length ? { receipts } : {}),
         ...(queue.length ? { queue } : {}),
       },
-      // Another node's event, ingested one at a time as Phase 1 did, has no bound of ours.
-      writer === node ? maxCommitBytes : maxLegacyCommitBytes,
+      maxCommitBytes,
     );
     return true;
   }
@@ -239,9 +269,12 @@ export function engine<C extends Json, S extends Views>(
       stream: e.stream,
       ...(e.correlationId === undefined ? {} : { correlationId: e.correlationId }),
     };
-    for (const { key, request, effect } of intents?.effects ?? []) {
-      const body = { ...origin, key, request, ...(effect === undefined ? {} : { effect }) };
-      await tx.enqueue({ kind: "effect", key, due: 0, body: encode(body) });
+    for (const { key, request, redeliverAfterMs } of intents?.effects ?? []) {
+      if (redeliverAfterMs !== undefined && !(redeliverAfterMs >= 0))
+        throw new RangeError("invalid redelivery wait");
+      const wait = redeliverAfterMs === undefined ? {} : { redeliverAfterMs };
+      const body = encode({ ...origin, key, request, ...wait });
+      await tx.enqueue({ kind: "effect", key, due: 0, body });
     }
     for (const { key, event, due } of intents?.timers ?? []) {
       if (!Number.isSafeInteger(due) || due < 0) throw new RangeError("invalid timer deadline");
@@ -306,12 +339,13 @@ export function engine<C extends Json, S extends Views>(
     command: Command<C>,
     worker: boolean,
     token?: Fence,
-    request?: Json,
+    request?: { digest: Sha256 },
   ): Promise<Handled> {
     const cmd: Command<C> = JSON.parse(encode(command));
     const fence = token && { ...token };
-    const digest =
-      request === undefined ? commandDigest(cmd) : requestDigest(JSON.parse(encode(request)));
+    if (request !== undefined && !validDigest(request.digest))
+      throw new TypeError("invalid request digest");
+    const digest = commandDigest(cmd);
     try {
       return await run<Handled>(async (tx, draft) => {
         const { now } = draft;
@@ -329,8 +363,13 @@ export function engine<C extends Json, S extends Views>(
             if (!(await live())) return { ok: false, error: "stale-fence" };
             if (!domain.workerCommand?.(cmd)) return { ok: false, error: "worker-command-denied" };
           }
-          if (receipt.digest !== digest) return { ok: false, error: "key-conflict" };
-          return { ok: true, ids: receipt.events };
+          // A command built from a request is the same retry when the request is the same,
+          // whatever it would be built into now.
+          const same =
+            request !== undefined && receipt.request !== undefined
+              ? receipt.request === request.digest
+              : receipt.digest === digest;
+          return same ? { ok: true, ids: receipt.events } : { ok: false, error: "key-conflict" };
         }
         const refused = await gate(tx, now);
         if (refused === "not-authority") return { ok: false, error: refused };
@@ -342,6 +381,7 @@ export function engine<C extends Json, S extends Views>(
         const receipt: CommandReceipt = {
           key: cmd.key,
           digest,
+          ...(request ? { request: request.digest } : {}),
           actor: cmd.actor,
           ...(worker && fence ? { worker: fence.holder } : {}),
           events: ids,
@@ -373,22 +413,24 @@ export function engine<C extends Json, S extends Views>(
     return ids;
   }
   return {
+    /** This engine instance's id: new at every start, and named by each attempt it makes. */
+    incarnation,
     leases: leases(store, clock, async (tx) => (await standing(tx, self)).writes),
     /**
-     * `request`: what the caller was sent, when the command was built from it (a worker's
-     * report). The receipt then keeps the request's digest, and a retry of the same request gets
-     * the first answer whatever command it would be built into now.
+     * `request`: the digest of what the caller was sent, when the command was built from it (a
+     * worker's report). The receipt keeps it, and a retry that gives the same one gets the first
+     * answer whatever command it would be built into now.
      */
-    handle: (command: Command<C>, fence?: Fence, request?: Json) =>
+    handle: (command: Command<C>, fence?: Fence, request?: { digest: Sha256 }) =>
       handle(command, fence !== undefined, fence, request),
-    handleWorker: (command: Command<C>, fence: Fence, request?: Json) =>
+    handleWorker: (command: Command<C>, fence: Fence, request?: { digest: Sha256 }) =>
       handle(command, true, fence, request),
     /** The receipt of a decided command, on any node that holds its commit. */
     receipt: (key: string) =>
       run(async (tx) => {
         const raw = await tx.get("receipt", key);
         return raw === undefined ? undefined : (JSON.parse(raw) as CommandReceipt);
-      }, null),
+      }, false),
     async ingest(input: unknown, sender: string) {
       let value: unknown;
       try {
@@ -406,7 +448,7 @@ export function engine<C extends Json, S extends Views>(
           }
         | { ok: false; error: "clock-skew"; retryAt: number };
       try {
-        // Recorded as a commit by the event's own node, so the log stays whole for replicas.
+        // Recorded in a commit of this store's, so the log stays whole for replicas.
         return await run<Ingested>(async (tx, { now }) => {
           const existing = await tx.event(value.id);
           if (existing)
@@ -431,7 +473,7 @@ export function engine<C extends Json, S extends Views>(
           if (last && value.hlc <= last.hlc) return { ok: false, error: "clock-regression" };
           await append(tx, value, false);
           return { ok: true, inserted: true };
-        }, value.node);
+        });
       } catch (error) {
         if (error instanceof CommitTooLarge) return { ok: false, error: "invalid-event" } as const;
         throw error;
@@ -439,10 +481,11 @@ export function engine<C extends Json, S extends Views>(
     },
     /**
      * A replica's ingest: one commit of the coordinator it follows, in one transaction. The
-     * commit's chain and place in its writer's sequence are checked, its events go through the
-     * per-event checks, its receipts are stored and its queue changes are applied to queues this
-     * engine never runs. If any check fails, nothing of the commit is kept. Holding the commit
-     * already is a no-op.
+     * commit's writer, its chain and its place in the sequence are checked, its events go
+     * through the per-event checks, its receipts are stored and its queue changes are applied to
+     * queues this engine never runs. `start` binds the authority if nothing did, and its
+     * baseline must be what the legacy commits before it carried. If any check fails, nothing of
+     * the commit is kept. Holding the commit already is a no-op.
      */
     async ingestCommit(input: unknown, sender: NodeId): Promise<IngestResult> {
       let commit: unknown;
@@ -458,9 +501,18 @@ export function engine<C extends Json, S extends Views>(
       };
       return run<IngestResult>(async (tx, draft) => {
         const role = await storedRole(tx);
-        const following = role?.role === "replica" ? role.following : undefined;
-        if (!following || sender !== following.coordinator)
+        if (role?.role === "coordinator" || (!role && self.role !== "replica"))
           return { ok: false, error: "invalid-commit" };
+        const start = commit.authority?.authority;
+        // Nothing followed yet: only `start` can say whom to follow.
+        const following = role?.following ?? start;
+        if (
+          !following ||
+          commit.writer !== following.writer ||
+          sender !== following.coordinator ||
+          (start && start.writer !== following.writer)
+        )
+          return { ok: false, error: "not-followed" };
         const log = journal(tx);
         const held = await log.find(commit.writer, commit.seq);
         if (held)
@@ -471,29 +523,30 @@ export function engine<C extends Json, S extends Views>(
         if (commit.seq !== (last?.seq ?? 0) + 1) return { ok: false, error: "sequence-gap" };
         const checked = chained(last?.chain ?? genesis(commit.writer), body);
         if (checked.commit.chain !== chain) return { ok: false, error: "chain-mismatch" };
+        const final = commit.events.at(-1);
         if (
-          checked.bytes > maxLegacyCommitBytes ||
-          !validClock(commit.hlc, commit.writer) ||
-          commit.hlc.startsWith("8640000000000000-")
+          // Legacy commits come first, then `start`, once, then everything else.
+          (role?.baseline ? commit.legacy || start : !commit.legacy && !start) ||
+          (commit.legacy && start) ||
+          commit.hlc.startsWith("8640000000000000-") ||
+          // A commit's clock is its last event's, or the writer's own tick.
+          (final ? final.hlc !== commit.hlc : !validClock(commit.hlc, commit.writer))
         )
           return { ok: false, error: "invalid-commit" };
         const wall = Number(commit.hlc.slice(0, 16));
         if (wall > draft.now + maxPeerSkewMs)
           return { ok: false, error: "clock-skew", retryAt: wall - maxPeerSkewMs };
 
+        const carried: Baseline = role?.legacy ?? { events: 0, receipts: 0, rows: 0 };
         for (const event of commit.events) {
-          if (!validEnvelope(event) || event.node !== commit.writer || !accepted(event))
-            refuse("invalid-event");
+          if (!validEnvelope(event) || !accepted(event)) refuse("invalid-event");
           if (await tx.event(event.id)) refuse("id-conflict");
           const prior = await tx.latest(event.node);
           if (event.seq !== (prior?.seq ?? 0) + 1) refuse("sequence-gap");
           if (prior && event.hlc <= prior.hlc) refuse("clock-regression");
-          // A commit's clock is its last event's, so no event of it is later.
           if (event.hlc > commit.hlc) refuse("invalid-commit");
           await append(tx, event, false);
         }
-        const final = commit.events.at(-1);
-        if (final && final.hlc !== commit.hlc) refuse("invalid-commit");
         for (const receipt of commit.receipts ?? [])
           await tx.put("receipt", receipt.key, JSON.stringify(receipt));
         for (const change of commit.queue ?? []) {
@@ -501,24 +554,44 @@ export function engine<C extends Json, S extends Views>(
           try {
             if (change.op === "enqueue") await tx.enqueue(change.row);
             else if (change.op === "finish") applied = await tx.finish(change.kind, change.key);
-            else await tx.failTimer(change.key);
+            else if (change.op === "fail") await tx.failTimer(change.key);
+            else {
+              const n = (await attemptsOf(tx, change.key)).length + 1;
+              applied = change.attempt.n === n;
+              await recordAttempt(tx, change.key, change.attempt);
+              await tx.deferEffect(change.key, change.due);
+            }
           } catch {
             applied = false;
           }
-          // A row enqueued twice, or settled when it isn't pending: not this log's next commit.
+          // A row enqueued twice, settled when it isn't pending, or an attempt out of turn: not
+          // this log's next commit.
           if (!applied) refuse("invalid-commit");
         }
+        if (commit.legacy) {
+          carried.events += commit.events.length;
+          carried.receipts += commit.receipts?.length ?? 0;
+          carried.rows += commit.queue?.length ?? 0;
+        }
+        const baseline = commit.authority?.baseline;
+        if (baseline && !isDeepStrictEqual(baseline, carried)) refuse("baseline-mismatch");
         const watermark = await tx.get("clock", "hlc");
         if (!watermark || commit.hlc > watermark) await tx.put("clock", "hlc", commit.hlc);
-        // A Phase 1 baseline is whole once its last commit, the one with `queue`, is held.
-        if (commit.legacy)
-          await tx.put("clock", "legacy-commits", commit.queue ? "done" : "partial");
+        await storeRole(tx, {
+          role: "replica",
+          following,
+          legacy: carried,
+          ...(baseline ? { baseline } : role?.baseline ? { baseline: role.baseline } : {}),
+        });
         await storeCommit(tx, commit, checked.bytes);
         draft.stored = true;
         return { ok: true, inserted: true };
-      }, null);
+      }, false);
     },
-    /** Makes this store a replica of `authority`'s coordinator (see `follow` in authority.ts). */
+    /**
+     * A replica's check of the authority a page carries (see `follow` in authority.ts). The
+     * first one binds it.
+     */
     async follow(input: unknown) {
       let authority: unknown;
       try {
@@ -527,19 +600,26 @@ export function engine<C extends Json, S extends Views>(
         return { ok: false, error: "invalid-authority" } as const;
       }
       if (!validAuthority(authority)) return { ok: false, error: "invalid-authority" } as const;
-      return run((tx) => follow(tx, self, authority), null);
+      return run((tx) => follow(tx, self, authority), false);
     },
     /** This engine's place on its store. */
-    authority: () => run(async (tx) => (await standing(tx, self)).state, null),
+    authority: () => run(async (tx) => (await standing(tx, self)).state, false),
+    /**
+     * What the migration carried into this log, once its `start` commit is held: zeros for a
+     * store that never ran Phase 1. Undefined until then, and a replica serves nothing before.
+     */
+    baseline: () => run(async (tx) => (await storedRole(tx))?.baseline, false),
     /** The last commit in the log. */
-    head: () => run((tx) => head(tx), null),
+    head: () => run((tx) => head(tx), false),
     /**
      * The commits after `after` (from the start when absent), with the log's head read in the
-     * same transaction. Whole commits only: at most `limit`, and within `maxBytes` except that a
-     * page always carries its first commit.
+     * same transaction. Whole commits only: at most `limit`, stopping before the one that would
+     * cross `maxBytes`. A commit larger than `maxBytes` on its own is a `CommitStub`.
      */
     commits: (after: CommitRef | undefined, limit: number, maxBytes: number) =>
-      run((tx) => page(tx, after, limit, maxBytes), null),
+      run((tx) => page(tx, after, limit, maxBytes), false),
+    /** One commit as canonical JSON bytes, for a stub. Undefined when this log doesn't hold it. */
+    commit: (ref: CommitRef) => run((tx) => commitBytes(tx, ref), false),
     /** Resolves once the log holds a commit after `after`, or when `signal` aborts. */
     async appended(after: CommitRef | undefined, signal: AbortSignal) {
       const beyond = () =>
@@ -549,7 +629,7 @@ export function engine<C extends Json, S extends Views>(
           const at = await locate(tx, after);
           // A commit this log doesn't hold: let the caller ask for the page and learn why.
           return "error" in at || at.position < end.position;
-        }, null);
+        }, false);
       while (!signal.aborted) {
         // Listen first, then look: a commit landing in between still wakes this.
         let wake: () => void = () => {};
@@ -569,10 +649,8 @@ export function engine<C extends Json, S extends Views>(
         }
       }
     },
-    /** Whether the store's Phase 1 history is in the log: none to import, part of it, or all. */
-    baseline: () => run((tx) => baseline(tx), null),
-    /** Every delivery attempt recorded for a logical effect, oldest first. */
-    attempts: (effect: string) => run((tx) => attemptsSeen(tx, effect, instance), null),
+    /** An outbox row's delivery attempts, oldest first. */
+    attempts: (key: string) => run((tx) => attemptsOf(tx, key), false),
     history: () => store.transaction((tx) => tx.history()),
     projections: (stream: string) => transaction((tx) => state(tx, stream)),
     replay: () => transaction(projections.replay),
@@ -605,56 +683,51 @@ export function engine<C extends Json, S extends Views>(
       }
     },
     /**
-     * Delivers the next due effect. Before the call, the claim transaction records a delivery
-     * attempt for the row's logical effect, and `deliver` is told its number and what is known
-     * of the attempt before it.
+     * Delivers the next due effect. The transaction that takes the row records the delivery
+     * attempt first, in the log, and `deliver` is given it with the attempt before it.
      *
-     * `defer` is asked first, inside the claim: given the effect, its attempts so far and this
-     * node's clock, it may return a later time. The row then waits until then and no attempt is
-     * recorded, which is how a receiver that must let an interrupted call settle waits it out.
+     * A row whose intent set `redeliverAfterMs` is held back from a redelivery until that long
+     * has passed on this process's own monotonic clock: since its own previous attempt, or since
+     * this process started when an earlier process made that attempt. No time another process
+     * wrote is compared (ADR-0018). A held row is skipped, never slept on.
      */
-    async dispatch(
-      deliver: (effect: Effect, delivery: Delivery) => Promise<Json>,
-      visibilityMs = 30000,
-      options: {
-        defer?: (effect: Effect, attempts: readonly Attempted[], now: number) => number | undefined;
-      } = {},
-    ) {
-      type Claim =
-        | { refused: "not-authority" | "clock-ahead" }
-        | { deferred: { key: string; until: number } }
-        | { job: Effect; delivery: Delivery }
-        | undefined;
-      const claim = await run<Claim>(async (tx, { now }) => {
+    async dispatch(deliver: (effect: Delivered) => Promise<Json>, visibilityMs = 30000) {
+      type Claim = { refused: "not-authority" | "clock-ahead" } | { job: Delivered } | undefined;
+      const claim = await run<Claim>(async (tx, draft) => {
+        const { now } = draft;
         const refused = await gate(tx, now);
         if (refused) return { refused };
-        const row = await tx.next("effect", now);
-        if (!row) return;
-        const job = JSON.parse(row.body) as Effect;
-        const effect = job.effect ?? job.key;
-        const until = options.defer
-          ? options.defer(structuredClone(job), await attemptsSeen(tx, effect, instance), now)
-          : undefined;
-        if (until !== undefined && until > now) {
-          if (!Number.isSafeInteger(until)) throw new RangeError("invalid deferral");
-          await tx.deferEffect(row.key, until);
-          return { deferred: { key: row.key, until } };
+        for (;;) {
+          const row = await tx.next("effect", now);
+          if (!row) return;
+          const effect = JSON.parse(row.body) as Effect;
+          const attempts = await attemptsOf(tx, row.key);
+          const previous = attempts.at(-1);
+          if (previous && effect.redeliverAfterMs !== undefined) {
+            const own = previous.incarnation === incarnation ? taken.get(row.key) : undefined;
+            const wait = (own ?? started) + effect.redeliverAfterMs - monotonic();
+            if (wait > 0) {
+              // Not yet: look again when the wait should be over, and take the next row.
+              await tx.deferEffect(row.key, deadline(now, Math.ceil(wait)));
+              continue;
+            }
+          }
+          const attempt: EffectAttempt = { n: attempts.length + 1, incarnation, at: now };
+          const due = deadline(now, visibilityMs);
+          await recordAttempt(tx, row.key, attempt);
+          await tx.deferEffect(row.key, due);
+          draft.queue.push({ op: "attempt", kind: "effect", key: row.key, attempt, due });
+          taken.set(row.key, monotonic());
+          return { job: { ...effect, attempt, ...(previous ? { previous } : {}) } };
         }
-        const delivery = await startAttempt(tx, effect, row.key, now, instance);
-        await tx.deferEffect(row.key, deadline(now, visibilityMs));
-        return { job, delivery };
-      }, null);
+      });
       if (!claim) return { status: "idle" } as const;
       if ("refused" in claim) return { status: "idle", refused: claim.refused } as const;
-      if ("deferred" in claim) return { status: "deferred", ...claim.deferred } as const;
-      const { job, delivery } = claim;
+      const { attempt: _attempt, previous: _previous, ...job } = claim.job;
       let result: Json;
       try {
-        result = await deliver(structuredClone(job), delivery);
+        result = await deliver(structuredClone(claim.job));
       } catch {
-        // The call ended on this side. If this can't be recorded, the attempt stays open,
-        // which is the cautious reading.
-        await run((tx, { now }) => endAttempt(tx, delivery, "threw", now), null).catch(() => {});
         return { status: "retry", key: job.key } as const;
       }
       let valid: Json | undefined;
@@ -674,10 +747,8 @@ export function engine<C extends Json, S extends Views>(
       return run(async (tx, { now }) => {
         const refused = await gate(tx, now);
         if (refused) return { status: "retry", key: job.key, refused } as const;
-        if (!(await tx.finish("effect", job.key))) {
-          await endAttempt(tx, delivery, "superseded", now);
-          return { status: "already-recorded" } as const;
-        }
+        if (!(await tx.finish("effect", job.key))) return { status: "already-recorded" } as const;
+        taken.delete(job.key);
         if (!own) {
           const { stream, correlationId, cause } = job;
           await emit(
@@ -687,7 +758,6 @@ export function engine<C extends Json, S extends Views>(
         } else if (reaction)
           await decideAndAppend(tx, JSON.parse(encode(reaction)), now, job.cause);
         const status = valid === undefined ? "invalid-result" : "recorded";
-        await endAttempt(tx, delivery, status, now);
         return { status, key: job.key } as const;
       });
     },

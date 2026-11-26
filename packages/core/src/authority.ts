@@ -1,43 +1,72 @@
 /**
- * A store's role: a coordinator's store, which its engines write, or a replica's, which only
- * ingests the commits of the coordinator it follows. The role is recorded in the store the first
- * time either happens and never changes, so a replica's copy can't start writing and a
- * coordinator's store can't be turned into a copy of another.
+ * A store's one authority record (ADR-0018). A coordinator's store holds the authority its
+ * `start` commit carries; a replica's holds the one it follows. The record is written once and
+ * the role never changes, so a replica's copy can't start writing and a coordinator's store
+ * can't be turned into a copy of another.
  *
  * Phase 3: this is all the authority Phase 2 has. One coordinator writes a team's log, for good;
- * replicas never promote. Handoff, retirement, recovery, epochs that change hands and writer ids
- * per tenure (ADR-0018) come with promotion.
+ * replicas never promote. Handoff, retirement, recovery and epochs that change hands come with
+ * promotion.
  */
 import type { NodeId } from "@agentrail/contracts";
 import type { StoreTransaction } from "@agentrail/store";
-import type { AuthorityState, CoordinatorAuthority } from "./commit.ts";
+import type { AuthorityState, Baseline, CoordinatorAuthority } from "./commit.ts";
 
-type Stored =
-  /** `coordinator`: the transport identity it was first started under, when it was given one. */
-  | { role: "coordinator"; coordinator?: NodeId; key?: string }
-  | { role: "replica"; following?: CoordinatorAuthority };
+export type Identity = { coordinator: NodeId; key: string };
+export type Stored =
+  | {
+      role: "coordinator";
+      /** As the `start` commit carries it. */
+      authority: CoordinatorAuthority;
+      baseline: Baseline;
+      /** The transport identity, when the store was first given one after its `start`. */
+      identity?: Identity;
+    }
+  | {
+      role: "replica";
+      following?: CoordinatorAuthority;
+      /** Set once the `start` commit is held. */
+      baseline?: Baseline;
+      /** What the legacy commits ingested so far carried. */
+      legacy: Baseline;
+    };
 
 export type Self = {
-  /** The engine's node id: the writer id of its events and commits. */
+  /** The engine's node id. */
   node: NodeId;
   role: "coordinator" | "replica";
   /** The coordinator's transport identity (team mode). Absent in solo mode. */
-  identity?: { coordinator: NodeId; key: string };
+  identity?: Identity;
 };
 
 export async function storedRole(tx: StoreTransaction): Promise<Stored | undefined> {
   const raw = await tx.get("authority", "role");
   return raw === undefined ? undefined : JSON.parse(raw);
 }
+export const storeRole = (tx: StoreTransaction, record: Stored) =>
+  tx.put("authority", "role", JSON.stringify(record));
 
 const generation = async (tx: StoreTransaction) =>
   Number((await tx.get("clock", "generation")) ?? 1);
 
+/** A solo `start` names the writer as coordinator, with no key. */
+const named = ({ coordinator, key, writer }: CoordinatorAuthority): Identity | undefined =>
+  key === "" && coordinator === writer ? undefined : { coordinator, key };
+
+/** The authority a new store's `start` commit carries. */
+export const initial = (self: Self): CoordinatorAuthority => ({
+  epoch: 1,
+  coordinator: self.identity?.coordinator ?? self.node,
+  writer: self.node,
+  key: self.identity?.key ?? "",
+  how: "initial",
+});
+
 /**
- * Whether this engine may write the store, and what it is. An engine may write when the store is
- * a coordinator's (or new, and the engine isn't a replica) and, when both the store and the
- * engine name a coordinator identity, they name the same one. A store copied to another machine
- * and started there as coordinator fails that check: it would be a second writer.
+ * Whether this engine may write the store, and what it is. An engine may write a coordinator's
+ * store (or a new one, unless it is a replica) when the store and the engine don't name
+ * different coordinator identities. A store copied to another machine and started there as
+ * coordinator fails that check: it would be a second writer.
  */
 export async function standing(
   tx: StoreTransaction,
@@ -49,50 +78,44 @@ export async function standing(
       writes: false,
       state: { state: "replica", ...(stored.following ? { following: stored.following } : {}) },
     };
-  // The store names one coordinator identity and this engine was started under another.
+  const held = stored && (stored.identity ?? named(stored.authority));
   const foreign =
-    stored?.coordinator !== undefined &&
+    held !== undefined &&
     self.identity !== undefined &&
-    (stored.coordinator !== self.identity.coordinator || stored.key !== self.identity.key);
+    (held.coordinator !== self.identity.coordinator || held.key !== self.identity.key);
   if (foreign || self.role === "replica") return { writes: false, state: { state: "replica" } };
+  const authority = stored?.authority ?? initial(self);
   return {
     writes: true,
     state: {
       state: "coordinator",
-      authority: {
-        epoch: await generation(tx),
-        coordinator: self.identity?.coordinator ?? stored?.coordinator ?? self.node,
-        writer: self.node,
-        key: self.identity?.key ?? stored?.key ?? "",
-        how: "initial",
-      },
+      authority: { ...authority, ...(held ?? self.identity), epoch: await generation(tx) },
     },
   };
 }
 
-/** Records that this store is a coordinator's, with its identity once one is known. */
-export async function claimStore(tx: StoreTransaction, self: Self) {
-  const stored = await storedRole(tx);
-  if (stored?.role === "replica") throw new Error("a replica's store can't be written locally");
-  if (stored && (stored.coordinator !== undefined || !self.identity)) return;
-  const record: Stored = { role: "coordinator", ...self.identity };
-  await tx.put("authority", "role", JSON.stringify(record));
-}
-
 /**
- * Makes the store a replica of `authority`'s coordinator. A replica follows one coordinator for
- * good: the same coordinator (by identity and key) may be followed again at the same epoch or a
- * later one; another is a conflict a person must resolve, by starting from an empty store.
+ * A replica's check of the authority a page carries: the same writer and key pass, anything else
+ * is a conflict. Before the replica holds a commit it follows nothing, and the first authority
+ * it is given binds it, so the legacy commits before `start` have a writer to be checked against.
  */
 export async function follow(tx: StoreTransaction, self: Self, authority: CoordinatorAuthority) {
   const stored = await storedRole(tx);
   if (stored?.role === "coordinator" || (!stored && self.role !== "replica"))
     return { ok: false, error: "not-replica" } as const;
   const now = stored?.following;
-  if (now && (now.coordinator !== authority.coordinator || now.key !== authority.key))
+  if (
+    now &&
+    (now.writer !== authority.writer ||
+      now.key !== authority.key ||
+      now.coordinator !== authority.coordinator)
+  )
     return { ok: false, error: "conflict" } as const;
-  if (now && authority.epoch < now.epoch) return { ok: false, error: "stale-epoch" } as const;
-  const record: Stored = { role: "replica", following: authority };
-  await tx.put("authority", "role", JSON.stringify(record));
+  if (!now)
+    await storeRole(tx, {
+      role: "replica",
+      following: authority,
+      legacy: stored?.legacy ?? { events: 0, receipts: 0, rows: 0 },
+    });
   return { ok: true, epoch: authority.epoch } as const;
 }

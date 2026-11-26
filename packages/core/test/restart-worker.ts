@@ -4,16 +4,17 @@
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openPostgres, openSqlite } from "@agentrail/store";
-import type { Attempted, Delivery, Effect } from "../src/index.ts";
-import { add, authority, coordinator, log, notes, pendingKeys, sync } from "./notes.ts";
+import type { Delivered } from "../src/index.ts";
+import { add, authority, coordinator, log, type Note, notes, pendingKeys, sync } from "./notes.ts";
 import { sqliteOpen } from "./stores.ts";
 
 const [root, backend, schema, stage] = process.argv.slice(2);
 if (!root) throw Error("missing test directory");
 const dir: string = root;
-/** This process's own clock when it started: what a wait after a restart is timed from. */
-const opened = Date.now();
-/** How long a lookup waits for an interrupted call to settle. Two minutes in production. */
+/**
+ * How long a lookup's redelivery waits for an earlier call to settle. Two minutes in production.
+ * The engine times it on this process's own monotonic clock, from this process's start.
+ */
 const AMBIGUITY_MS = 300;
 const KINDS = ["idempotent", "lookup", "notify"] as const;
 
@@ -32,16 +33,15 @@ const db =
         options: `-c search_path=${schema}`,
       });
 const app = coordinator(db, Date.now);
-const kindOf = (effect: Effect) => String(effect.request);
 
-async function deliver(effect: Effect, delivery: Delivery) {
-  const kind = kindOf(effect);
-  appendFileSync(join(dir, `calls-${kind}`), `${delivery.attempt}\n`);
+async function deliver(effect: Delivered) {
+  const kind = String(effect.request);
+  appendFileSync(join(dir, `calls-${kind}`), `${effect.attempt.n}\n`);
   await checkpoint(`claimed:${kind}`);
   if (kind === "idempotent") {
     // The receiver refuses a repeat by its key: creating the directory twice is one directory.
     try {
-      mkdirSync(join(dir, `done-${delivery.effect}`));
+      mkdirSync(join(dir, `done-${effect.key}`));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
@@ -55,32 +55,32 @@ async function deliver(effect: Effect, delivery: Delivery) {
     }
   } else appendFileSync(join(dir, "notified"), "sent\n");
   await checkpoint(`acted:${kind}`);
-  return { kind, attempt: delivery.attempt };
+  return { kind, attempt: effect.attempt.n };
 }
-/** A lookup lets an unfinished earlier call settle first, timed on this process's own clock. */
-function defer(effect: Effect, attempts: readonly Attempted[]) {
-  const last = attempts.at(-1);
-  if (kindOf(effect) !== "lookup" || !last || last.endedAt !== undefined) return undefined;
-  return Math.max(last.startedAt, last.interrupted ? opened : 0) + AMBIGUITY_MS;
-}
-
 try {
   // The restart sends the same commands again: their receipts answer.
   for (const kind of KINDS) {
-    const decided = await app.handle(add(`c-${kind}`, kind));
+    // Only the lookup's intent asks for the wait; the others are redelivered at once.
+    const body: Note = {
+      op: "add",
+      text: kind,
+      ...(kind === "lookup" ? { wait: AMBIGUITY_MS } : {}),
+    };
+    const decided = await app.handle({ ...add(`c-${kind}`, kind), body });
     if (!decided.ok) throw Error(decided.error);
   }
   await checkpoint("committed");
+  let waiting = false;
   for (;;) {
-    const result = await app.dispatch(deliver, 50, { defer });
+    const result = await app.dispatch(deliver, 50);
     if (result.status === "recorded") {
       const kind = KINDS[Number(result.key.split(":")[1]) - 1];
       await checkpoint(`recorded:${kind}`);
-    } else if (result.status === "deferred") {
-      process.stdout.write(`DEFERRED ${result.key}\n`);
-      await sleep(Math.max(0, result.until - Date.now()));
     } else if (result.status === "idle") {
       if (!(await pendingKeys(db)).some((row) => row.startsWith("effect "))) break;
+      // Rows are pending and none may be taken: a redelivery is being held.
+      if (!waiting) process.stdout.write("WAITING\n");
+      waiting = true;
       await sleep(10);
     }
   }

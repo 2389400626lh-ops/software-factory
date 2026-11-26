@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { EventEnvelope } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
-import type { Attempted } from "../src/index.ts";
+import type { EffectAttempt } from "../src/index.ts";
 import { type Backend, backends, withStores } from "./stores.ts";
 
 const KINDS = ["idempotent", "lookup", "notify"] as const;
@@ -77,8 +77,9 @@ for (const backend of backends)
             await worker(dir, backend, schema, stage);
             const output = await worker(dir, backend, schema, "recover", (line) => {
               // The provider commits the interrupted post late: after the restart first reached
-              // the effect, which is when a redelivery that didn't wait would have looked.
-              if (stage !== "sent:lookup" || !line.startsWith("DEFERRED ")) return;
+              // the effect and held it, which is when a redelivery that didn't wait would have
+              // looked and posted again.
+              if (stage !== "sent:lookup" || line !== "WAITING") return;
               if (existsSync(join(dir, "marker"))) return;
               appendFileSync(join(dir, "posts"), "post\n");
               writeFileSync(join(dir, "marker"), "");
@@ -90,7 +91,7 @@ for (const backend of backends)
                 ?.slice(7) ?? "null",
             ) as {
               history: EventEnvelope[];
-              attempts: Record<Kind, Attempted[]>;
+              attempts: Record<Kind, EffectAttempt[]>;
               pending: string[];
               replay: boolean;
               replica: boolean;
@@ -112,11 +113,10 @@ for (const backend of backends)
             for (const kind of KINDS) {
               const attempts = result.attempts[kind];
               const cut = interrupted && kind === hit;
-              expect(attempts.map((a) => a.outcome ?? "unknown")).toEqual(
-                cut ? ["unknown", "recorded"] : ["recorded"],
-              );
+              expect(attempts.map((a) => a.n)).toEqual(cut ? [1, 2] : [1]);
               expect(lines(join(dir, `calls-${kind}`))).toBe(attempts.length);
-              if (cut) expect(attempts[0]?.endedAt).toBeUndefined();
+              // The redelivery was another process's: a new incarnation.
+              if (cut) expect(attempts[1]?.incarnation).not.toBe(attempts[0]?.incarnation);
             }
 
             // idempotent: the receiver keeps one result, however often it is asked.
