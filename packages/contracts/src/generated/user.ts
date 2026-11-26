@@ -57,8 +57,9 @@ export type Identity = GithubIdentity | TailnetIdentity | SlackIdentity | Linear
 
 /**
  * A GitHub account. Logins compare case-insensitively, but a login can be renamed and then taken
- * by someone else, so a binding should carry the account's numeric id, which never changes. When
- * both sides have an id, the id decides.
+ * by someone else, so a binding must carry the account's numeric id, which never changes, and an
+ * identity matches a binding only by that id (ADR-0015). The id stays optional here because an
+ * incoming identity may lack it; it then matches no binding.
  */
 export type GithubIdentity = {
   kind: "github";
@@ -69,12 +70,18 @@ export type GithubIdentity = {
 
 /**
  * A tailnet user, as WhoIs reports the owner of a user node: its login name, such as
- * 'alice@example.com' or 'alice@github'. Tagged nodes (workers) carry no user and never resolve to
- * one.
+ * 'alice@example.com' or 'alice@github', and its stable user id. Tagged nodes (workers) carry no
+ * user and never resolve to one.
  */
 export type TailnetIdentity = {
   kind: "tailnet";
   login: string;
+  /**
+   * The tailnet's stable user id ('UserProfile.ID' in WhoIs), as decimal text so a 64-bit id
+   * survives JSON. A login name can be reassigned by the identity provider; the id can't. A
+   * binding needs it (ADR-0015).
+   */
+  id?: string;
 };
 
 /** A Slack user in one workspace (or Enterprise Grid organization). */

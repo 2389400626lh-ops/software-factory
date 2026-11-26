@@ -5,6 +5,7 @@ import type { CoordinatorAuthority } from "@agentrail/workflow";
 import { describe, expect, it } from "vitest";
 import {
   type CommitRef,
+  type CommitStub,
   DATA_PLANE,
   type InboundPeerRequest,
   LEASE_HEADER,
@@ -32,7 +33,7 @@ import {
 /**
  * The contract has no behaviour of its own. These tests pin its constants, show that the commit
  * chain is implementable exactly as specified, and that its shapes travel as JSON: what P2-01a,
- * P2-01b and P2-02 build on.
+ * P2-01b and P2-02 build on. Phase 2 has one writer (ADR-0018), so every commit here is `mini`'s.
  */
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -53,6 +54,7 @@ function canonical(value: unknown): string {
   }
   return JSON.stringify(value);
 }
+const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const sha256 = (text: string) =>
   `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
 const genesis = (writer: string) => sha256(`agentrail-commits/v1|${writer}`);
@@ -95,17 +97,45 @@ const first = chained(genesis("mini"), {
       actor: { kind: "system", component: "scheduler" },
       events: [event(1).id],
     },
+    // A Phase 1 receipt the migration carried over: a retry of its key still gets its answer.
+    {
+      key: "act:r_0:k_1",
+      digest: sha256('{"actor":{},"body":{},"stream":"run:r_0"}'),
+      actor: { kind: "user", id: "alice" },
+      events: [],
+      legacy: true,
+    },
   ],
   queue: [{ op: "enqueue", row: { kind: "timer", key: "r_1:expiry", due: 1, body: "{}" } }],
-  authority: { kind: "start", authority },
+  authority: { kind: "start", authority, baseline: { events: 0, receipts: 1, rows: 0 } },
 });
-// A commit with no event: a revert watch that found nothing still settles its outbox row.
+// A commit with no event: a revert watch that found nothing still settles its outbox row, and a
+// redelivery's attempt is recorded before it runs.
 const second = chained(first.chain, {
   writer: "mini",
   seq: 2,
   hlc: "0001795424406000-0000000000-mini",
   events: [],
-  queue: [{ op: "finish", kind: "effect", key: "r_1:revert_watch:1@mini:1" }],
+  queue: [
+    { op: "finish", kind: "effect", key: "r_1:revert_watch:1@mini:1" },
+    {
+      op: "attempt",
+      kind: "effect",
+      key: "fx:r_1:comment@mini:1",
+      attempt: { n: 2, incarnation: "i_7f3a", at: 1_795_424_406_000 },
+      due: 1_795_424_436_000,
+    },
+  ],
+  receipts: [
+    {
+      key: "outcome:r_1:implement:1:g1e1",
+      digest: sha256('{"enriched":true}'),
+      request: sha256('{"fence":{},"report":{},"worker":"alice-mbp"}'),
+      actor: { kind: "system", component: "worker" },
+      worker: "alice-mbp",
+      events: [],
+    },
+  ],
 });
 
 /** A loopback transport: requests go straight to one set of route groups, through JSON bytes. */
@@ -177,10 +207,9 @@ describe("the sync contract", () => {
   it("keeps its limits sane", () => {
     expect(SYNC_LIMITS.pageCommits).toBeGreaterThan(0);
     expect(SYNC_LIMITS.pageBytes).toBeLessThanOrEqual(SYNC_LIMITS.requestBytes);
+    // Every commit core writes fits a page; only a legacy one can need a stub.
     expect(SYNC_LIMITS.commitBytes).toBeLessThanOrEqual(SYNC_LIMITS.pageBytes);
-    expect(SYNC_LIMITS.legacyCommitBytes).toBeGreaterThan(SYNC_LIMITS.pageBytes);
     expect(SYNC_LIMITS.waitMs).toBeLessThan(60_000);
-    expect(SYNC_LIMITS.standbys).toBe(1);
     // Core's default maximum peer skew is five minutes.
     expect(SYNC_LIMITS.skewMs).toBe(300_000);
   });
@@ -194,7 +223,19 @@ describe("the sync contract", () => {
     const forged = chained(genesis("mini"), { ...body, hlc: `${body.hlc.slice(0, -1)}x` });
     expect(forged.chain).not.toBe(first.chain);
     // The same content under another writer: another chain.
-    expect(chained(genesis("mini.e2"), body).chain).not.toBe(first.chain);
+    expect(chained(genesis("workflow"), body).chain).not.toBe(first.chain);
+  });
+
+  it("uses the store's node id as the writer id, so every id it builds passes the validator", () => {
+    // The longest node id the envelope allows, and the largest seq: still a valid event id.
+    const longest = `n${"a".repeat(62)}`;
+    expect(formatEventId(longest, Number.MAX_SAFE_INTEGER)).toBe(
+      `${longest}:${Number.MAX_SAFE_INTEGER}`,
+    );
+    // A writer id derived from a node id (the first design's `<node>.e<epoch>`) could overflow
+    // the validator, and could equal another node's id. Phase 2 derives none.
+    expect(() => formatEventId(`${longest}.e2`, 1)).toThrow(RangeError);
+    expect(authority.writer).toBe(event(1).node);
   });
 
   it("carries a page of commits and a handshake as JSON, with envelopes unchanged", async () => {
@@ -205,7 +246,6 @@ describe("the sync contract", () => {
       protocol: SYNC_PROTOCOL,
       version: "0.2.0",
       roles: ["replica"],
-      epochSeen: 1,
       clock: Date.parse("2026-11-25T09:00:00Z"),
     } satisfies SyncHello;
     const log: SyncRoutes = {
@@ -274,7 +314,8 @@ describe("the sync contract", () => {
     if (!got.ok) throw new Error(got.error.message);
     const received = JSON.parse(decoder.decode(got.value.body)) as { ok: true; value: LogPage };
     expect(received.value.commits).toEqual([first, second]);
-    expect(received.value.commits[1]?.events).toEqual([]);
+    const settled = received.value.commits[1];
+    expect(settled && "events" in settled ? settled.events : undefined).toEqual([]);
     const ahead = await transport.request(to, {
       method: "GET",
       path: `${SYNC_ROUTES.log}?after=mini:9&chain=${encodeURIComponent(second.chain)}`,
@@ -283,12 +324,40 @@ describe("the sync contract", () => {
     expect(ahead.value.status).toBe(409);
   });
 
+  it("moves a commit too large for a page as a stub, fetched alone and checked by its chain", () => {
+    // A legacy commit: one Phase 1 event bigger than a page.
+    const big: EventEnvelope = {
+      ...event(3),
+      payload: { runId: "r_1", from: "queued", to: "provisioning", detail: "x".repeat(64) },
+    };
+    const large = chained(second.chain, {
+      writer: "mini",
+      seq: 3,
+      hlc: big.hlc,
+      events: [big],
+      legacy: true,
+    });
+    const ref: CommitRef = { writer: "mini", seq: 3, chain: large.chain };
+    const bytes = encoder.encode(canonical(large));
+    const stub = { stub: true, ref, sizeBytes: bytes.byteLength } satisfies CommitStub;
+    const page = wire({ commits: [stub], head: ref, more: false, authority } satisfies LogPage);
+    expect(page.commits[0]).toEqual(stub);
+    expect(SYNC_ROUTES.commit.replace(":writer", ref.writer).replace(":seq", `${ref.seq}`)).toBe(
+      `${SYNC_PREFIX}/commits/mini/3`,
+    );
+    // The replica re-chains what it fetched: equal to the stub's ref, or it stops (`fork`).
+    const fetched = JSON.parse(decoder.decode(bytes)) as LogCommit;
+    const { chain: _chain, ...body } = fetched;
+    expect(chained(second.chain, body).chain).toBe(stub.ref.chain);
+    expect(fetched.legacy).toBe(true);
+  });
+
   it("puts a lease's fence in one header, as JSON", () => {
     const fence = {
       stream: "run:r_1",
       holder: "alice-mbp",
       epoch: 3,
-      generation: 2,
+      generation: 1,
     } satisfies Fence;
     const header = { [LEASE_HEADER]: JSON.stringify(fence) };
     expect(JSON.parse(header[LEASE_HEADER] as string)).toEqual(fence);

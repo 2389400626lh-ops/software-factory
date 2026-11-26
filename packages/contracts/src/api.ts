@@ -12,8 +12,9 @@
  * Phase 2 (docs/phase-2/plan.md, P2-00) adds, again without changing anything above: who the
  * viewer is and what they may do (`MeResponse`'s roles, ADR-0015), the node serving the request
  * (`HealthResponse.node`: solo, coordinator or read replica, ADR-0013), the team directory and the
- * node list (`TEAM_API_ROUTES`), and 401/403 refusals (`AccessError`). Peer sync and workers
- * don't use this API: they speak `@agentrail/sync`'s protocol on its own listener.
+ * node list (`TEAM_API_ROUTES`), 401/403/503 refusals (`AccessError`), the event disclosure table
+ * (`EventDisclosureRule`), and `retry`'s optional `effect`. Peer sync and workers don't use this
+ * API: they speak `@agentrail/sync`'s protocol on its own listener.
  *
  * Rules every route follows:
  * - JSON bodies. Errors are `{ ok: false, error, code? }` with a 4xx/5xx status. A refused action
@@ -263,8 +264,12 @@ export type RunActionRequest =
   | { kind: "answer"; questionId: string; text: string }
   /** Send the agent back to work with guidance (does not use a gate retry). */
   | { kind: "guide"; message: string }
-  /** Try again after a block or a failed stage. */
-  | { kind: "retry" }
+  /**
+   * Try again after a block or a failed stage. Phase 2 (ADR-0018): with `effect`, re-request that
+   * effect under its own idempotency key, after its outcome was unknown (`outcome_unknown`): its
+   * lookup runs first, so it finds the earlier result if the first call landed.
+   */
+  | { kind: "retry"; effect?: string }
   | { kind: "cancel"; reason?: string }
   /** Waive a failed gate on this version. Needs an override actor and a reason. */
   | { kind: "waive_gate"; gate: string; artifactHash: Sha256; reason: string }
@@ -321,7 +326,7 @@ export type WorkflowsResponse = {
   intake: { source: string; filter?: string }[];
 }[];
 
-// ─── Phase 2: people, roles and nodes (P2-00, revised in P2-00b) ──────────────────────────────
+// ─── Phase 2: people, roles and nodes (P2-00, revised in P2-00b and P2-00c) ──────────────────────
 
 /**
  * Phase 2 routes, kept apart from `API_ROUTES` until the server and the web app both serve and use
@@ -374,7 +379,7 @@ export type AccessAction =
   | "team_policy.manage"
   /** The team's MCP connections (2c). A person's own connections need no role beyond requester. */
   | "connections.manage"
-  /** Node join tokens, forgetting nodes, `factory coordinator promote` and `resume`. */
+  /** Node join tokens and forgetting nodes. */
   | "nodes.manage";
 
 /**
@@ -419,25 +424,24 @@ export type NodeView = {
   id: string;
   /**
    * "solo": coordinator, worker and UI in one process with no peers. "coordinator": the team's
-   * designated coordinator. "replica": a read-only copy of the coordinator's log on its owner's
-   * machine; actions answer 403 `read_only_replica` with `coordinator` to go to instead.
+   * coordinator, its only writer. "replica": a read-only copy of the coordinator's log on its
+   * owner's machine; actions answer 403 `read_only_replica` with `coordinator` to go to instead.
+   * Phase 2 has no standby: a replica never takes over (ADR-0018).
    */
   role: "solo" | "coordinator" | "replica";
-  /**
-   * The authority this node holds: "active"; "recovering" (promoted while the old coordinator was
-   * unreachable; effects wait for `factory coordinator resume`); "handing_off"; "retired".
-   */
-  authority?: "active" | "recovering" | "handing_off" | "retired";
   /** The coordinator's node id, and on a replica its address when known. */
   coordinator?: string;
   coordinatorUrl?: string;
-  /** The coordinator epoch this node holds or follows (core's lease generation, ADR-0018). */
+  /** The coordinator epoch this node holds or follows (core's lease generation; 1 in Phase 2). */
   epoch?: number;
   /** Replicas: when the last page from the coordinator arrived, and how far behind it is. */
   syncedAt?: string;
   lagCommits?: number;
-  /** The standby: whether it could take over now (every commit and referenced blob held). */
-  ready?: boolean;
+  /**
+   * Replicas: "copying" until it holds the coordinator's `start` commit, and so the whole baseline
+   * of history; meanwhile every other route answers 503 `replica_syncing`. Then "complete".
+   */
+  baseline?: "copying" | "complete";
 };
 
 /** One worker or replica the coordinator has heard from since it started. */
@@ -445,7 +449,7 @@ export type NodeSummary = {
   id: string;
   /** The stable transport key the node id is bound to (ADR-0013). */
   key: string;
-  roles: ("worker" | "replica" | "standby")[];
+  roles: ("worker" | "replica")[];
   transport: "unix" | "tailnet" | "https";
   /** A person's own machine. Tagged nodes (shared workers) have none. */
   owner?: Principal;
@@ -495,6 +499,26 @@ export type DirectoryCommand =
   | { kind: "remove_group"; id: string }
   | { kind: "set_default_role"; role: "viewer" | null };
 
+/**
+ * What the server proved about a caller, in the form the directory checks (ADR-0015): an identity
+ * from a channel, or the owner's 0600 socket or `factory login` session. Trusted server code
+ * attaches it after authentication (`ApprovalDecisionInput.authenticatedBy`, `Coordinator.act`'s
+ * `via`, `AuthenticatedDirectoryCommand`); no request body may carry it.
+ */
+export type DirectoryAuthentication =
+  | Identity
+  | { kind: "owner_socket" }
+  | { kind: "owner_session" };
+
+/**
+ * A directory change as the coordinator decides it: the POST body, plus the proof the server
+ * attached. The directory domain re-checks the proof against its projection in the command's
+ * transaction (`DirectoryView.canActAs`), so a role revoked since authentication counts.
+ */
+export type AuthenticatedDirectoryCommand = DirectoryCommand & {
+  authenticatedBy: DirectoryAuthentication;
+};
+
 /** Why a directory change was refused (409). */
 export type DirectoryRefusal =
   /** Another user already has this id, or this identity is bound to another user now. */
@@ -503,7 +527,13 @@ export type DirectoryRefusal =
   /** The change would leave the team with no active admin. */
   | "last_admin"
   /** A group names a user the directory doesn't have. */
-  | "unknown_member";
+  | "unknown_member"
+  /**
+   * A privileged user (admin, maintainer, approver) with a binding that lacks the identity's
+   * stable subject: a GitHub identity without its numeric `id`, a tailnet identity without its
+   * user `id` (ADR-0015). Logins can be renamed and reused; those ids can't.
+   */
+  | "unstable_identity";
 
 /** Why a request was refused before any action rule ran: 401, 403 or 503. */
 export type AccessRefusal =
@@ -519,8 +549,11 @@ export type AccessRefusal =
   | "read_only_replica"
   /** 403: the caller is a tagged node (a worker), which is not a person. */
   | "not_a_person"
-  /** 503: the coordinator is handing off or retired; `coordinator` is where to go. */
-  | "not_coordinator";
+  /**
+   * 503: this replica is still copying the coordinator's baseline of history, so anything it
+   * answered could be partial; `coordinator` is where to read meanwhile.
+   */
+  | "replica_syncing";
 
 export type AccessError = {
   ok: false;
@@ -528,6 +561,24 @@ export type AccessError = {
   code: AccessRefusal;
   /** For `role_required`: any one of these roles would do. */
   needs?: Role[];
-  /** For `read_only_replica` and `not_coordinator`. */
+  /** For `read_only_replica` and `replica_syncing`. */
   coordinator?: { node: string; url?: string };
 };
+
+/**
+ * How an event is shown to a viewer who may `read` but not `read_restricted` (ADR-0015, "Event
+ * disclosure"). The coordinator applies it to every route that returns events: `GET events`,
+ * `runs/:id/events`, and SSE on both, deciding per event as it sends, with the viewer's roles as
+ * the directory stands after that event, not when the stream opened. An omitted event leaves a gap
+ * in the ids a client never needs to fill: `Last-Event-ID` resumes after the id it names.
+ * - `as_stored`: unchanged.
+ * - `omitted`: not sent.
+ * - `identities_removed`: sent with every `User.identities` in its payload replaced by `[]`.
+ */
+export type EventDisclosure = "as_stored" | "omitted" | "identities_removed";
+
+/**
+ * One row of the disclosure table, which P2-03 exports beside the permission table and P2-21
+ * applies. Event types the table doesn't name are `as_stored`.
+ */
+export type EventDisclosureRule = { type: string; withoutRestricted: EventDisclosure };

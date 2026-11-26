@@ -8,7 +8,7 @@
       "roles": ["admin"],
       "identities": [
         { "kind": "github", "login": "alice", "id": 1012345 },
-        { "kind": "tailnet", "login": "alice@example.com" },
+        { "kind": "tailnet", "login": "alice@example.com", "id": "6012345678901" },
         { "kind": "slack", "team": "T0ACME42", "user": "U0ALICE1" }
       ],
       "status": "active"
@@ -19,7 +19,7 @@
       "roles": ["maintainer"],
       "identities": [
         { "kind": "github", "login": "Bob-Dev", "id": 2023456 },
-        { "kind": "tailnet", "login": "bob@example.com" }
+        { "kind": "tailnet", "login": "bob@example.com", "id": "6012345678902" }
       ],
       "status": "active"
     },
