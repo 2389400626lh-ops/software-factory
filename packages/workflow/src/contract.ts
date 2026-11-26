@@ -864,9 +864,10 @@ export type LeaseGrant = {
   expiresAt: number;
   ttlMs: number;
   /**
-   * What was left of the lease when the coordinator answered: `ttlMs` on a fresh grant, less on a
-   * retried claim. The worker's first deadline is the earlier of the first send of its `claimId`
-   * plus `ttlMs` and this answer's send plus `remainingMs`, each less the margin (ADR-0014).
+   * Milliseconds from the coordinator's final handover check to the earliest confirmed expiry of
+   * the lease, git session, model token or data-plane grant, whichever are present (P2-F25). For
+   * fresh and replayed assignments alike. The worker sets its first deadline from the confirming
+   * claim's send time plus the smaller of `remainingMs` and `ttlMs`, less its margin (ADR-0014).
    */
   remainingMs: number;
   heartbeatMs: number;
