@@ -752,7 +752,8 @@ export type EffectGuarantee = "idempotent" | "lookup" | "at_least_once";
  * earlier process's, or from the previous attempt's start, when it was this process's own. Longer
  * than any effector's request timeout, so the first call has ended on the factory's side. "The
  * previous attempt" is any attempt of the same effect (its idempotency key, the outbox intent's
- * `effectKey`), including one on an earlier queue row and a Phase 1 row carried over (P2-F16).
+ * `effectKey`), including one on an earlier queue row, a Phase 1 row carried over (P2-F16), and an
+ * effect the Phase 1 history requested in a row that has since finished (P2-F20).
  */
 export type EffectAmbiguityMs = 120_000;
 

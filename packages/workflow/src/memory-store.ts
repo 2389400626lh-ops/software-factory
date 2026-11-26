@@ -19,6 +19,17 @@ export function memoryStore(): EventStore {
 
   const sk = (bucket: string, key: string) => `${bucket}\u0000${key}`;
   const qk = (kind: string, key: string) => `${kind}\u0000${key}`;
+
+  /** Undone rows of a kind due by `through`, in queue order (timers by due first). */
+  const dueRows = (kind: string, through: number) =>
+    [...queue.values()]
+      .filter((r) => r.kind === kind && r.done === 0 && r.due <= through)
+      .sort(
+        (a, b) =>
+          (kind === "timer" ? a.due - b.due : 0) ||
+          a.ordinal - b.ordinal ||
+          (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+      );
   const nextOrdinal = () => Math.max(0, ...[...queue.values()].map((r) => r.ordinal)) + 1;
 
   const tx: StoreTransaction = {
@@ -72,17 +83,14 @@ export function memoryStore(): EventStore {
     async next(kind, through, except = []) {
       // `except`: rows core holds in memory (an ambiguity hold, P2-F16), passed over, not moved.
       const skip = new Set(except);
-      const rows = [...queue.values()].filter(
-        (r) => r.kind === kind && r.done === 0 && r.due <= through && !skip.has(r.key),
-      );
-      rows.sort(
-        (a, b) =>
-          (kind === "timer" ? a.due - b.due : 0) ||
-          a.ordinal - b.ordinal ||
-          (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
-      );
-      const row = rows[0];
+      const row = dueRows(kind, through).find((r) => !skip.has(r.key));
       return row && { kind: row.kind, key: row.key, due: row.due, body: row.body };
+    },
+    // Due rows in queue order, a page at a time (P2-F20): core skips held rows in memory.
+    async due(kind, through, limit, offset) {
+      return dueRows(kind, through)
+        .slice(offset, offset + limit)
+        .map((r) => ({ kind: r.kind, key: r.key, due: r.due, body: r.body }));
     },
     async deferEffect(key, due) {
       const row = queue.get(qk("effect", key));

@@ -79,6 +79,8 @@ Not supported in Phase 2. It is a recovery, and recovery is Phase 3. What Phase 
   4. start the outbox, under the ambiguity wait (below).
 - **Leases still within their TTL** renew as soon as the coordinator is back. The default TTL of 60 s covers a process restart, not a reboot.
 - **Timers fire late, never twice:** a timer row is finished in the transaction that appends its event.
+- **A promoted solo store can't become a team store** (P2-F20): a team coordinator on a store whose lease generation is above 1 gets `PromotedStore` from every engine call, before binding or migrating; the store keeps working in solo mode.
+- **A replica never writes a store it hasn't adopted** (P2-F20): `stored()` only reads; a replica refuses a populated, unowned store (`populated`) before any schema activation or role binding, and activates an empty Phase 1 store in the transaction that writes its replica record.
 - **A bound store refuses an engine with no identity** (P2-F16, P2-R1a H9). Once a store is bound to a coordinator identity, an engine started without one is refused, like one with a different identity, so a copy of a team store can't be reopened as a solo writer. A store that was never bound keeps solo behaviour. Every engine of `factory up` gets the same identity (P2-20).
 
 ### Upgrading a Phase 1 store (problem 4, M2)
@@ -137,7 +139,7 @@ A store that never ran Phase 1 writes only the `start` commit, with a zero basel
 
    **A redelivery is any later delivery of the same effect** (P2-F16, P2-R1a H3): a new queue row for it after an ambiguous failure (the intent names the effect, `effectKey`), and a Phase 1 row carried over by the migration (whose keys the migration records). The hold is **in memory only**: core passes held rows over (`next(…, except)`) and never moves a replicated row's `due` without a journal entry (P2-R1a M3).
 
-   **Not closed:** a lookup that Phase 1 failed ambiguously, whose retry timer fires after the upgrade, gets a new row with no recorded earlier attempt and isn't held. Closing it would mean holding every lookup's first delivery for two minutes after an upgrade.
+   **Phase 1 effects (P2-F20, P2-R1c):** the migration keeps the key of every effect the Phase 1 history requested, and a new row of such an effect is held like a redelivery, from this process's start, until it has a recorded attempt. That covers a lookup Phase 1 failed ambiguously whose retry timer fires after the upgrade. The cost: a Phase 1 effect requested again is held up to two minutes after each start until it has an attempt. Holds are read in pages (`due(kind, through, limit, offset)`), never as a bound list of held keys.
 5. **An outcome a lookup can't settle goes to a person, durably.** After three failed lookups, the effect fails with `outcome_unknown`. Phase 1 would fail the run on any non-retryable failure of its current effect; this one doesn't.
    - A current effect blocks the run instead: `blocked`, reason `outcome_unknown`, with `blocked.effect` naming the effect's idempotency key.
    - Any other effect (a revert, an issue comment) raises an Inbox item naming it.
