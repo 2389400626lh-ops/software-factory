@@ -178,8 +178,8 @@ export const REPLAY_USAGE_LINE = "factory replay [dir] [--state-dir <dir>] [--js
 
 export const REPLAY_USAGE = `replay    Fold the event log of a factory state directory from scratch and compare every run's
           projection with the one stored, as the workflow engine's replay does. Reports each run
-          that differs and the first value that does. The store is read from a copy, so the
-          original is never written, and it works while \`factory up\` runs.
+          that differs and the first value that does. The store is opened read-only and never
+          written. A store a running \`factory up\` holds is refused (exit 3): stop it first.
 
 replay options:
   --state-dir <dir>  The state directory (default: the \`factory up\` one, .factory-local/ next
@@ -188,5 +188,5 @@ replay options:
                      unprojected[], active }.
 
 replay exit codes: 0 every projection matches, 1 one or more differ, 2 usage, 3 the store is
-missing or can't be read.
+missing, held or can't be read.
 `;
