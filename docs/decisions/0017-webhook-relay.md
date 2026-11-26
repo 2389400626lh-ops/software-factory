@@ -1,8 +1,8 @@
 # ADR-0017: The webhook relay
 
 - **Status:** proposed
-- **Date:** 2026-11-25 (revised in P2-00b after the [P2-R0 review](../reviews/p2-r0-design.md))
-- **Task:** P2-00, P2-00b · **Author:** design agent, Claude Opus 5.5
+- **Date:** 2026-11-25 (revised in P2-00b after the [P2-R0 review](../reviews/p2-r0-design.md), and in P2-00c after the [P2-R0b re-check](../reviews/p2-r0b-recheck.md), to match P2-05 as built)
+- **Task:** P2-00, P2-00b, P2-00c · **Author:** design agent, Claude Opus 5.5
 - **Plan sections:** docs/architecture-plan.md §5.9 (webhooks in local or peer mode, option 4), §5.1 (relay), §10 (webhook ingress risk)
 - **Related:** ADR-0016 (intake adapters)
 
@@ -57,7 +57,10 @@ It promised more than it could keep (P2-R0 H11):
 
 ### Handing over
 
-- **Pull:** `GET /v1/endpoints/<id>/deliveries?after=<seq>&waitMs=<ms>`. It is a long-poll, and the answer is `{ deliveries: [{ seq, receivedAt, headers, body }], next, dropped }`.
+- **Pull:** `GET /v1/endpoints/<id>/deliveries?after=<seq>&waitMs=<ms>`. It is a long-poll, and the answer is `{ deliveries: [{ seq, receivedAt, headers, body }], next, missing, dropped }`, bodies in base64:
+  - `next` is the highest sequence number the page accounts for, delivered or missing;
+  - `missing` is a list of `{ from, through }` ranges, inclusive, of relay sequence numbers this endpoint lost to retention between the ack floor and the end of the page. The relay keeps its sequence counter, its ack floor and its retention deletions in one transaction, so every absent number between the floor and the counter is a known eviction, even after a relay restart (P2-05's SQLite store);
+  - `dropped` is the endpoint's total of evicted deliveries, for display only.
 - **Ack:** `POST /v1/endpoints/<id>/ack` with `{ through }`. It deletes everything up to that sequence number.
 - **Every pull and ack is signed** with the endpoint's Ed25519 key, over this text:
 
@@ -78,8 +81,17 @@ It promised more than it could keep (P2-R0 H11):
   - the nonce unseen within that window. It keeps the nonces for the window, so a captured request can't be replayed.
 
   The body digest covers `through`, so an ack can't be changed in transit.
-- **Ack only after durable, contiguous processing.** The coordinator acks `through = n` only once every delivery up to `n` has been verified, parsed, matched and recorded by intake (`recordIntake`, and `submitWorkItem` for each match), and those records have committed. A rejected delivery is still recorded as rejected, and so counts as processed. A crash before the ack means a re-pull and an idempotent re-run (ADR-0016). It never skips past an unprocessed delivery.
-- **Retention:** 7 days, or 1,000 deliveries and 50 MiB per endpoint. The oldest are dropped first and counted in `dropped`, so the coordinator can say "the relay dropped 3 deliveries while you were away". Each delivery is deleted on ack.
+- **Ack only after durable, contiguous processing.** The coordinator keeps a durable cursor per endpoint, and acks `through = n` only once every sequence number up to `n` is accounted for:
+  - a delivery is accounted for once intake's durable admission for it is persisted (ADR-0016). A rejected delivery is still recorded as rejected, and so counts;
+  - a lost range is accounted for once its loss is recorded (below).
+
+  A crash before the ack means a re-pull and an idempotent re-run (ADR-0016). An unexplained gap, a missing number the relay didn't report as `missing`, stops acknowledgement there: the client never skips past it.
+- **A loss is recorded durably, then passed** (problem 10). For each `missing` range that starts at the cursor, the coordinator records it through intake before moving on (`commitLoss` in P2-05's client):
+  - `recordIntake` with `outcome: "rejected"`, `reason: "relay_lost"`, `deliveryId: "<source id>:relay-lost:<from>-<through>"`, and the source's type;
+  - idempotent by that id, so a crash and a re-pull record it once.
+
+  The cursor then moves to `through`, processing resumes at `through + 1`, and the next ack may pass the range. The Intake page and the source's status show the loss: "the relay lost deliveries 41–43 of `sentry_prod` before the coordinator could fetch them". Before P2-00c, a cumulative `dropped` count couldn't say which range was gone, and an evicted next delivery made every later ack impossible.
+- **Retention:** 7 days, or 1,000 deliveries and 50 MiB per endpoint. The oldest are dropped first, reported in `missing` and counted in `dropped`. Each delivery is deleted on ack.
 
 ### Threats
 
@@ -89,7 +101,7 @@ It promised more than it could keep (P2-R0 H11):
 | The relay forges a delivery | No: it doesn't hold the provider's secret, and the coordinator checks the signature over the original bytes |
 | The relay replays a delivery the coordinator processed | Dropped: delivery ids are scoped to the source and deduplicated against the log, forever |
 | The relay withholds a genuine delivery, then releases it late | Accepted if the event is within its maximum age (PagerDuty's signed `occurred_at`; Sentry's signed body time where there is one), refused as `stale` otherwise. A Sentry resource without a signed time is accepted late: it is still a genuine, deduplicated alert |
-| The relay delays, drops or reorders | Possible, as on any webhook path. Gaps in `seq` and `dropped` make drops visible |
+| The relay delays, drops or reorders | Possible, as on any webhook path. Retention drops arrive as `missing` ranges and are recorded as losses. A gap the relay doesn't report stops acknowledgement, and the source's status says so |
 | Someone replays a captured pull or ack | Refused: the nonce and the timestamp window |
 | A leaked endpoint URL | Anyone can post junk to it; it fails verification at the coordinator. The relay rate-limits each endpoint |
 | A leaked endpoint key | Anyone holding it can pull and ack that endpoint's deliveries, and so read or delete them. Register a new endpoint and change the provider's URL |
@@ -99,8 +111,10 @@ It promised more than it could keep (P2-R0 H11):
 - **A new package, `packages/relay`** (P2-05):
   - the server (Hono, runtime-neutral);
   - a storage interface with memory and SQLite adapters;
-  - the coordinator client (register, pull, ack), with the request signing;
+  - the coordinator client (register, pull, ack, and `process`, which commits each delivery and each loss before acking), with the request signing;
   - the nonce cache.
+
+  P2-05 is merged. `InboundDelivery` didn't change.
 - **The crypto** is Ed25519 signing and SHA-256, through `node:crypto`, which Node and Bun both provide. A WebCrypto adapter twin is the fallback, as AGENTS.md requires.
 
 ## Consequences

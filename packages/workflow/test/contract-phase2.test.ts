@@ -10,8 +10,10 @@ import type {
   BudgetReservation,
   DirectoryView,
   EffectAmbiguityMs,
+  EffectAttempt,
   LeaseGrant,
   LeaseId,
+  PushEvidence,
   ReportAccepted,
   Result,
   SpendDelta,
@@ -21,25 +23,27 @@ import type {
 } from "../src/index.ts";
 
 /**
- * The Phase 2 additions to contract.ts (P2-00, revised in P2-00b) have no behaviour of their own.
+ * The Phase 2 additions to contract.ts (P2-00, revised in P2-00b and P2-00c) have no behaviour of their own.
  * These tests show that each can be implemented as written, with complete fixtures (no casts),
  * and that every value survives the JSON wire, success bodies included. P2-02, P2-03 and P2-08
  * build the real ones; the fakes here hold the rules those tasks must keep.
  */
 const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
+// Phase 2 has one coordinator, so the coordinator epoch (core's generation) is always 1.
 const fence = {
   stream: "run:r_1",
   holder: "alice-mbp",
   epoch: 1,
-  generation: 2,
+  generation: 1,
 } satisfies Fence;
-const leaseId = "r_1:implement:1:g2e1" satisfies LeaseId;
+const leaseId = "r_1:implement:1:g1e1" satisfies LeaseId;
 const lease = {
   leaseId,
   fence,
   expiresAt: 1_000_060_000,
   ttlMs: 60_000,
+  remainingMs: 60_000,
   heartbeatMs: 20_000,
 } satisfies LeaseGrant;
 
@@ -107,14 +111,19 @@ const noOp = {
 describe("WorkerService", () => {
   /**
    * One lease, one report, over a fake clock. It keeps the contract's rules: the full fence is
-   * checked (stream too), release ends the lease, a recorded report's receipt is read before the
-   * fence, and a claim retried with its id gets the same assignment.
+   * checked (stream too), release ends the lease, a recorded report's receipt holds the digest of
+   * the worker's request and is read before the fence, and a claim retried with its id gets the
+   * same assignment only from the same worker, only while the lease is live, with the time left.
    */
   function fake(clock: { now: number }) {
     let live = true;
-    let receipt: { body: string; answer: ReportAccepted } | undefined;
+    let receipt: { request: string; answer: ReportAccepted } | undefined;
     const claims = new Map<string, AttemptAssignment>();
     let reports = 0;
+    const granted = clock.now;
+    /** The receipt's `request` digest stands in as the canonical JSON it is taken over. */
+    const requestOf = (worker: string, f: Fence, report: AttemptReport) =>
+      JSON.stringify({ fence: f, report, worker });
     const same = (f: Fence) =>
       f.stream === fence.stream &&
       f.holder === fence.holder &&
@@ -129,7 +138,7 @@ describe("WorkerService", () => {
           ok: true,
           value: {
             coordinator: "mini",
-            epoch: 2,
+            epoch: 1,
             pools: hello.pools.filter((p) => p === "laptop"),
             tags: ["macos"],
             leaseTtlMs: 60_000,
@@ -139,28 +148,52 @@ describe("WorkerService", () => {
         };
       },
       async claim(worker, claim) {
-        const earlier = claims.get(claim.claimId);
-        if (earlier) return { ok: true, value: earlier };
+        // Kept by the authenticated worker and the claim id, never by the claim id alone.
+        const earlier = claims.get(`${worker}|${claim.claimId}`);
+        if (earlier) {
+          // The live fence first: an ended lease's credentials are never handed out again.
+          if (!current(earlier.lease.fence)) return refuse("stale_fence", "expired");
+          const remainingMs = lease.expiresAt - clock.now;
+          return { ok: true, value: { ...earlier, lease: { ...earlier.lease, remainingMs } } };
+        }
         if (worker !== fence.holder || claim.free < 1 || claims.size > 0)
           return { ok: true, value: null };
         const given = { ...assignment, claimId: claim.claimId };
-        claims.set(claim.claimId, given);
+        claims.set(`${worker}|${claim.claimId}`, given);
         return { ok: true, value: given };
       },
       async renew(worker, f) {
         if (worker !== f.holder || !current(f)) return refuse("stale_fence", "expired");
         return { ok: true, value: { leaseId, expiresAt: clock.now + 60_000, ttlMs: 60_000 } };
       },
+      async pushes(worker, f) {
+        if (worker !== f.holder || !current(f)) return refuse("stale_fence", "expired");
+        const evidence = {
+          leaseId,
+          sessionId: "s_1",
+          pushes: [
+            {
+              ref: request.pushRef,
+              oldSha: request.repo.baseSha,
+              newSha: "2222222222222222222222222222222222222222",
+              at: granted + 1_000,
+              accepted: true,
+            },
+          ],
+          frozen: false,
+        } satisfies PushEvidence;
+        return { ok: true, value: evidence };
+      },
       async report(worker, f, report) {
-        const body = JSON.stringify(report);
+        const sent = requestOf(worker, f, report);
         // The receipt first: an identical retry gets the first answer, whatever the lease's state.
         if (receipt && worker === f.holder && same(f)) {
-          if (receipt.body !== body) return refuse("invalid_report");
+          if (receipt.request !== sent) return refuse("invalid_report");
           return { ok: true, value: { ...receipt.answer, duplicate: true } };
         }
         if (worker !== f.holder || !current(f)) return refuse("stale_fence", "expired");
         reports += 1;
-        receipt = { body, answer: { leaseId, duplicate: false } };
+        receipt = { request: sent, answer: { leaseId, duplicate: false } };
         return { ok: true, value: receipt.answer };
       },
       async release(worker, f) {
@@ -179,7 +212,6 @@ describe("WorkerService", () => {
     providers: ["docker"],
     harnesses: ["claude-code"],
     capacity: { agents: 2 },
-    epochSeen: 2,
   } satisfies WorkerHello;
 
   it("carries every success and refusal as JSON with an explicit value", async () => {
@@ -248,7 +280,7 @@ describe("WorkerService", () => {
     const { service } = fake({ now: 1_000_000_000 });
     for (const other of [
       { ...fence, stream: "run:r_2" },
-      { ...fence, generation: 1 },
+      { ...fence, generation: 2 },
       { ...fence, epoch: 2 },
     ] satisfies Fence[])
       expect(await service.renew("alice-mbp", other)).toMatchObject({
@@ -257,16 +289,50 @@ describe("WorkerService", () => {
     expect(await service.renew("bob-mbp", fence)).toMatchObject({ error: { code: "stale_fence" } });
   });
 
-  it("answers a claim retried with its id with the same assignment", async () => {
-    const { service } = fake({ now: 1_000_000_000 });
+  it("answers a claim retried with its id, from the same worker, with the time left", async () => {
+    const clock = { now: 1_000_000_000 };
+    const { service } = fake(clock);
     const signal = new AbortController().signal;
     const claim = { claimId: "claim-7", free: 1, waitMs: 0 };
     const first = await service.claim("alice-mbp", claim, signal);
-    const again = await service.claim("alice-mbp", wire(claim), signal);
-    expect(again).toEqual(first);
+    clock.now += 15_000;
+    const again = wire(await service.claim("alice-mbp", wire(claim), signal));
+    if (!first.ok || !first.value || !again.ok || !again.value) throw new Error("no assignment");
+    expect(again.value.lease.leaseId).toBe(first.value.lease.leaseId);
+    expect(again.value.lease.remainingMs).toBe(45_000);
+    // Another worker's claim with the same id never gets the first worker's credentials.
+    expect(await service.claim("bob-mbp", claim, signal)).toEqual({ ok: true, value: null });
     expect(await service.claim("alice-mbp", { ...claim, claimId: "claim-8" }, signal)).toEqual({
       ok: true,
       value: null,
+    });
+    // Once the lease has ended, the retry is refused, credentials and all.
+    clock.now = lease.expiresAt + 1;
+    expect(await service.claim("alice-mbp", claim, signal)).toMatchObject({
+      ok: false,
+      error: { code: "stale_fence" },
+    });
+  });
+
+  it("times the worker's first deadline from the first send of its claim id", () => {
+    const margin = (ttlMs: number) => Math.max(2_000, ttlMs / 10);
+    // The first claim was sent at 0 and its reply lost; the retry went at 15 s.
+    const firstSend = 0;
+    const retrySend = 15_000;
+    const deadline = (g: LeaseGrant) =>
+      Math.min(firstSend + g.ttlMs, retrySend + g.remainingMs) - margin(g.ttlMs);
+    // The coordinator granted at 1 s and answered the retry with 44 s left.
+    expect(deadline({ ...lease, remainingMs: 44_000 })).toBe(53_000);
+    // Never later than the coordinator's own expiry, at 61 s.
+    expect(deadline({ ...lease, remainingMs: 44_000 })).toBeLessThan(61_000);
+  });
+
+  it("reads a live lease's own push records, and no one else's", async () => {
+    const { service } = fake({ now: 1_000_000_000 });
+    const evidence = wire(await service.pushes("alice-mbp", fence));
+    expect(evidence).toMatchObject({ ok: true, value: { leaseId, sessionId: "s_1" } });
+    expect(await service.pushes("bob-mbp", fence)).toMatchObject({
+      error: { code: "stale_fence" },
     });
   });
 
@@ -274,8 +340,8 @@ describe("WorkerService", () => {
     const format = (runId: string, stage: { id: string; attempt: number }, f: Fence): LeaseId =>
       `${runId}:${stage.id}:${stage.attempt}:g${f.generation}e${f.epoch}`;
     expect(format("r_1", request.stage, fence)).toBe(leaseId);
-    // A standby with an empty lease table issues lease epoch 1 again, at a new generation.
-    expect(format("r_1", request.stage, { ...fence, generation: 3 })).not.toBe(leaseId);
+    // A reclaim raises the lease epoch, so the next lease of the attempt has another id.
+    expect(format("r_1", request.stage, { ...fence, epoch: 2 })).not.toBe(leaseId);
   });
 });
 
@@ -350,10 +416,19 @@ describe("DirectoryView", () => {
       can(p, action, run) {
         const roles = view.roles(p);
         if (action === "read") return roles.includes("viewer");
+        // Exactly the requester recorded on the run: never through an alias.
         if (action === "runs.act_own")
-          return roles.includes("requester") && !!run && view.samePerson(run.requester, p);
+          return roles.includes("requester") && !!run && key(run.requester) === key(p);
         if (action === "approvals.decide") return roles.includes("approver");
         return roles.includes("admin");
+      },
+      authenticatedPrincipal: (proof) =>
+        proof.kind === "owner_socket" || proof.kind === "owner_session"
+          ? { kind: "user", id: "alice.chen" }
+          : view.resolve(proof),
+      canActAs(proof, actor, action, run) {
+        const now = view.authenticatedPrincipal?.(proof);
+        return !!now && key(now) === key(actor) && view.can(actor, action, run);
       },
       owners: () => [],
     };
@@ -423,6 +498,25 @@ describe("DirectoryView", () => {
     expect(dir.samePerson({ kind: "user", id: "alice" }, { kind: "user", id: "alice.chen" })).toBe(
       true,
     );
+  });
+
+  it("grants a moved identity's new owner nothing on the old owner's runs", () => {
+    const priya = { kind: "user", id: "priya.nair" } satisfies Principal;
+    const dev = { kind: "user", id: "dev.ops" } satisfies Principal;
+    // A run Priya requested while the Slack identity was hers records her, immutably.
+    const run = { requester: priya };
+    // Their aliases meet forever, so each is excluded from approving the other's work…
+    expect(dir.samePerson(priya, dev)).toBe(true);
+    // …but owning a run is an exact comparison, so Dev may not act on Priya's run as its owner.
+    expect(dir.can(dev, "runs.act_own", run)).toBe(false);
+    expect(dir.can(priya, "runs.act_own", run)).toBe(true);
+    // Authenticated as the Slack identity now: it names Dev, so it can't act as Priya.
+    expect(dir.canActAs?.(borrowed, priya, "runs.act_own", run)).toBe(false);
+    expect(dir.canActAs?.(slack, { kind: "user", id: "alice.chen" }, "read")).toBe(true);
+    expect(dir.authenticatedPrincipal?.({ kind: "owner_socket" })).toEqual({
+      kind: "user",
+      id: "alice.chen",
+    });
   });
 
   it("expands role references with implications, skipping deactivated users", () => {
@@ -513,6 +607,30 @@ describe("BudgetPolicy.admit", () => {
 });
 
 describe("effect guarantees", () => {
+  /**
+   * When a redelivered `lookup` effect may look, on the delivering process's own monotonic clock.
+   * `startedMono` is when this process started; `ownStarts` maps its own attempts to when they
+   * started. Another process's wall time (`attempt.at`) is never read.
+   */
+  const lookAt = (
+    previous: EffectAttempt,
+    me: { incarnation: string; startedMono: number; ownStarts: Map<number, number> },
+    wait: EffectAmbiguityMs,
+  ) =>
+    (previous.incarnation === me.incarnation
+      ? (me.ownStarts.get(previous.n) ?? me.startedMono)
+      : me.startedMono) + wait;
+
+  it("times the ambiguity wait on its own clock, whatever the earlier attempt's wall clock said", () => {
+    const wait: EffectAmbiguityMs = 120_000;
+    const me = { incarnation: "i_b", startedMono: 5_000, ownStarts: new Map([[3, 40_000]]) };
+    // An attempt by the process before the restart, whose wall clock ran four minutes ahead.
+    const before = wire({ n: 2, incarnation: "i_a", at: Date.now() + 240_000 }) as EffectAttempt;
+    expect(lookAt(before, me, wait)).toBe(125_000);
+    // This process's own attempt 3 timed out: the wait runs from when it started.
+    expect(lookAt({ n: 3, incarnation: "i_b", at: 0 }, me, wait)).toBe(160_000);
+  });
+
   it("explains why a lookup effect waits before it looks", () => {
     const wait: EffectAmbiguityMs = 120_000;
     /** A provider that commits a POST some time after it was sent. */

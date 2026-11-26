@@ -37,10 +37,12 @@ var ErrPeerNotFound = errors.New("no tailnet node has that address")
 
 // Config configures a Server.
 type Config struct {
-	GitProxy   *gitproxy.Proxy
-	Tailnet    Tailnet
-	ControlURL string
-	Build      BuildInfo
+	GitProxy *gitproxy.Proxy
+	// GitDataPort is the fixed loopback TCP port used by the embedded Git proxy.
+	GitDataPort int
+	Tailnet     Tailnet
+	ControlURL  string
+	Build       BuildInfo
 	// Logf logs one line per notable event. Defaults to discarding.
 	Logf func(format string, args ...any)
 	// DialTimeout bounds outbound proxy dials. Defaults to 5s.
@@ -50,6 +52,7 @@ type Config struct {
 // Server serves the local API.
 type Server struct {
 	gitProxy    *gitproxy.Proxy
+	gitDataPort int
 	tn          Tailnet
 	controlURL  string
 	build       BuildInfo
@@ -57,20 +60,27 @@ type Server struct {
 	dialTimeout time.Duration
 	proxy       *outboundProxy
 
-	mu      sync.Mutex
-	exposed map[int]*exposure
+	mu        sync.Mutex
+	exposed   map[int]*exposure
+	dataPlane *exposure
+	grants    map[string]*dataGrant
+	grantKeys map[dataGrantKey]*dataGrant
+	closing   bool
 }
 
 // New returns a Server. Call Handler for its routes and Close on shutdown.
 func New(c Config) *Server {
 	s := &Server{
 		gitProxy:    c.GitProxy,
+		gitDataPort: c.GitDataPort,
 		tn:          c.Tailnet,
 		controlURL:  c.ControlURL,
 		build:       c.Build,
 		logf:        c.Logf,
 		dialTimeout: c.DialTimeout,
 		exposed:     map[int]*exposure{},
+		grants:      map[string]*dataGrant{},
+		grantKeys:   map[dataGrantKey]*dataGrant{},
 	}
 	if s.logf == nil {
 		s.logf = func(string, ...any) {}
@@ -89,6 +99,11 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("/git/", GitHandler(s.gitProxy))
 	}
 	mux.HandleFunc("GET /status", s.handleStatus)
+	mux.HandleFunc("POST /data-plane", s.handleDataPlane)
+	mux.HandleFunc("DELETE /data-plane", s.handleStopDataPlane)
+	mux.HandleFunc("POST /data-plane/grants", s.handleInstallDataGrant)
+	mux.HandleFunc("PUT /data-plane/grants/{id}", s.handleRenewDataGrant)
+	mux.HandleFunc("DELETE /data-plane/grants/{id}", s.handleRevokeDataGrant)
 	mux.HandleFunc("GET /whois", s.handleWhoIs)
 	mux.HandleFunc("GET /expose", s.handleListExposed)
 	mux.HandleFunc("POST /expose", s.handleExpose)
@@ -97,7 +112,7 @@ func (s *Server) Handler() http.Handler {
 	// Everything else gets a JSON error, like the rest of the API.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		switch p := r.URL.Path; {
-		case p == "/status" || p == "/whois" || p == "/expose" || strings.HasPrefix(p, "/expose/"):
+		case p == "/status" || p == "/data-plane" || p == "/whois" || p == "/expose" || strings.HasPrefix(p, "/expose/"):
 			writeError(w, http.StatusMethodNotAllowed, CodeMethodNotAllowed, r.Method+" is not allowed on "+p)
 		default:
 			writeError(w, http.StatusNotFound, CodeNotFound, "no such endpoint: "+r.Method+" "+p)

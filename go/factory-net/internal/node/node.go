@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 
 	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/apitype"
@@ -27,8 +28,9 @@ type Options struct {
 	Tags       []string
 	// AuthKey enrolls the node the first time it starts. Ignored once the
 	// state dir holds an enrolled node.
-	AuthKey   string
-	Ephemeral bool
+	AuthKey      string
+	ClientSecret string
+	Ephemeral    bool
 	// Port is the UDP port for WireGuard. Zero picks one.
 	Port uint16
 	// Logf receives tsnet's verbose backend logs. Nil discards them.
@@ -52,6 +54,25 @@ func Start(o Options) (*Node, error) {
 	if o.StateDir == "" || o.Hostname == "" {
 		return nil, errors.New("state dir and hostname are required")
 	}
+	if o.ControlURL == "" {
+		o.ControlURL = os.Getenv("TS_CONTROL_URL")
+	}
+	if o.AuthKey == "" {
+		o.AuthKey = os.Getenv("TS_AUTHKEY")
+		if o.AuthKey == "" {
+			o.AuthKey = os.Getenv("TS_AUTH_KEY")
+		}
+	}
+	if strings.HasPrefix(o.AuthKey, "tskey-client-") {
+		return nil, errors.New("use the OAuth client secret input for OAuth enrollment")
+	}
+	if o.ClientSecret == "" {
+		o.ClientSecret = os.Getenv("TS_CLIENT_SECRET")
+	}
+	secret, err := oauthSecret(o)
+	if err != nil {
+		return nil, err
+	}
 	if !o.UploadLogs {
 		envknob.SetNoLogsNoSupport()
 	}
@@ -67,6 +88,7 @@ func Start(o Options) (*Node, error) {
 		Hostname:      o.Hostname,
 		ControlURL:    o.ControlURL,
 		AuthKey:       o.AuthKey,
+		ClientSecret:  secret,
 		AdvertiseTags: o.Tags,
 		Ephemeral:     o.Ephemeral,
 		Port:          o.Port,
@@ -76,6 +98,9 @@ func Start(o Options) (*Node, error) {
 		s.Logf = o.Logf
 	}
 	if err := s.Start(); err != nil {
+		if secret != "" {
+			return nil, errors.New("start tsnet with hosted OAuth enrollment failed")
+		}
 		return nil, fmt.Errorf("start tsnet: %w", err)
 	}
 	tlc, err := s.LocalClient()

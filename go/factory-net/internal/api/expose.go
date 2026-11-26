@@ -10,9 +10,12 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"tailscale.com/ipn/ipnstate"
@@ -40,9 +43,16 @@ func (s *Server) Expose(req ExposeRequest) (Exposure, error) {
 		return Exposure{}, &apiError{http.StatusBadRequest, CodeBadRequest, err.Error()}
 	}
 
+	if req.Private {
+		if err := checkPrivateSocket(target.unix); err != nil {
+			return Exposure{}, &apiError{http.StatusBadRequest, CodeBadRequest, err.Error()}
+		}
+		target.private = true
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.exposed[req.Port]; ok {
+	if s.closing || s.exposed[req.Port] != nil || (s.dataPlane != nil && s.dataPlane.info.Port == req.Port) {
 		return Exposure{}, &apiError{http.StatusConflict, CodeConflict, fmt.Sprintf("tailnet port %d is already exposed", req.Port)}
 	}
 	listen := s.tn.Listen
@@ -89,11 +99,13 @@ func (s *Server) Unexpose(ctx context.Context, port int) bool {
 // Close stops every exposure.
 func (s *Server) Close(ctx context.Context) {
 	s.mu.Lock()
+	s.closing = true
 	ports := make([]int, 0, len(s.exposed))
 	for p := range s.exposed {
 		ports = append(ports, p)
 	}
 	s.mu.Unlock()
+	s.stopDataPlane()
 	for _, p := range ports {
 		s.Unexpose(ctx, p)
 	}
@@ -171,8 +183,9 @@ func (s *Server) handleUnexpose(w http.ResponseWriter, r *http.Request) {
 
 // target is where an exposure forwards requests.
 type target struct {
-	origin *url.URL // scheme and host used on the outgoing request
-	unix   string   // socket path, when the target is a Unix socket
+	origin  *url.URL // scheme and host used on the outgoing request
+	unix    string   // socket path, when the target is a Unix socket
+	private bool
 }
 
 // parseTarget accepts a loopback HTTP origin or "unix:/abs/path". Anything
@@ -207,6 +220,11 @@ func (t *target) reverseProxy(logf func(string, ...any)) http.Handler {
 	if t.unix != "" {
 		path := t.unix
 		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if t.private {
+				if err := checkPrivateSocket(path); err != nil {
+					return nil, err
+				}
+			}
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", path)
 		}
@@ -226,6 +244,26 @@ func (t *target) reverseProxy(logf func(string, ...any)) http.Handler {
 			writeError(w, http.StatusBadGateway, CodeUnavailable, "the local server behind this port did not answer")
 		},
 	}
+}
+
+func checkPrivateSocket(path string) error {
+	if path == "" || filepath.Clean(path) != path {
+		return errors.New("private exposure requires a Unix socket with a clean absolute path")
+	}
+	dir, err := os.Lstat(filepath.Dir(path))
+	if err != nil || !dir.IsDir() || dir.Mode().Perm() != 0o700 || !ownedByUser(dir) {
+		return errors.New("private exposure requires an owner-only 0700 socket directory")
+	}
+	sock, err := os.Lstat(path)
+	if err != nil || sock.Mode().Type() != os.ModeSocket || sock.Mode().Perm() != 0o600 || !ownedByUser(sock) {
+		return errors.New("private exposure requires an owner-only 0600 socket")
+	}
+	return nil
+}
+
+func ownedByUser(fi os.FileInfo) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Geteuid()
 }
 
 type apiError struct {

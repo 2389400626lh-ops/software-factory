@@ -1,10 +1,11 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createGitProxyClient, createNetClient } from "../src/index.ts";
+import { createGitProxyClient, createNetClient, listenPrivateUnix } from "../src/index.ts";
 
 // Runs the real factory-net binary with an unreachable control server (no
 // Docker, no tailnet), so it exercises the socket API while the node waits
@@ -22,6 +23,22 @@ if (!built) {
   );
 }
 
+function fakeControlEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const key of [
+    "TS_AUTHKEY",
+    "TS_AUTH_KEY",
+    "TS_CLIENT_SECRET",
+    "TS_CONTROL_URL",
+    "FACTORY_NET_AUTHKEY",
+    "FACTORY_NET_CONTROL_URL",
+    "FACTORY_NET_OAUTH_CLIENT_SECRET",
+  ]) {
+    delete env[key];
+  }
+  return env;
+}
+
 (built ? describe : describe.skip)("factory-net binary", () => {
   let dir: string;
   let child: ChildProcess;
@@ -30,10 +47,6 @@ if (!built) {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "fnb-"));
     stderr = "";
-    const env = { ...process.env };
-    delete env.TS_AUTHKEY;
-    delete env.TS_AUTH_KEY;
-    delete env.FACTORY_NET_AUTHKEY;
     child = spawn(
       bin,
       [
@@ -46,7 +59,7 @@ if (!built) {
         "--control-url",
         "http://127.0.0.1:58099",
       ],
-      { env, stdio: ["ignore", "ignore", "pipe"] },
+      { env: fakeControlEnv(), stdio: ["ignore", "ignore", "pipe"] },
     );
     child.stderr?.on("data", (c: Buffer) => {
       stderr += c.toString();
@@ -54,7 +67,7 @@ if (!built) {
   });
 
   afterEach(async () => {
-    if (child.exitCode === null) {
+    if (child.exitCode === null && child.signalCode === null) {
       const exited = new Promise((r) => child.once("exit", r));
       child.kill("SIGTERM");
       await exited;
@@ -125,4 +138,38 @@ if (!built) {
     expect(await exited).toBe(0);
     expect(existsSync(join(dir, "state", "factory-net.sock"))).toBe(false);
   });
+});
+
+(built ? it : it.skip)("shuts down cleanly while probing system LocalAPI", async () => {
+  const dir = mkdtempSync("/tmp/fnb-");
+  const socket = join(dir, "factory-net.sock");
+  const probing = Promise.withResolvers<void>();
+  const localAPI = await listenPrivateUnix(() => {
+    // Leave the probe pending so SIGTERM arrives while startup is in progress.
+    probing.resolve();
+  }, dir);
+  const child = spawn(
+    bin,
+    ["node", "--socket", socket, "--tailscaled-socket", localAPI.target.slice("unix:".length)],
+    { env: fakeControlEnv(), stdio: "ignore" },
+  );
+  const exited = once(child, "exit");
+  try {
+    await Promise.race([
+      probing.promise,
+      exited.then(() => {
+        throw new Error("factory-net exited before probing LocalAPI");
+      }),
+    ]);
+    child.kill("SIGTERM");
+    expect(await exited).toEqual([0, null]);
+    expect(existsSync(socket)).toBe(false);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await exited;
+    }
+    await localAPI.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

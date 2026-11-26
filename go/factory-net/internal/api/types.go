@@ -8,6 +8,7 @@ import "encoding/json"
 
 // Status is the response of GET /status.
 type Status struct {
+	Backend string `json:"backend,omitempty"`
 	// BackendState is Tailscale's backend state: NoState, NeedsLogin,
 	// NeedsMachineAuth, Stopped, Starting or Running.
 	BackendState string `json:"backendState"`
@@ -97,6 +98,8 @@ type ExposeRequest struct {
 	Target string `json:"target"`
 	// TLS is "none" (default) or "tailnet-cert".
 	TLS string `json:"tls,omitempty"`
+	// Private requires an owner-only Unix socket in an owner-only directory.
+	Private bool `json:"private,omitempty"`
 }
 
 // Exposure is a local server reachable over the tailnet.

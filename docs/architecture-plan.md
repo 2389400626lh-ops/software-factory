@@ -224,6 +224,7 @@ queued → provisioning → running → verifying → awaiting_approval → appr
 - `waiting_on_dependency` (another work item)
 - `policy_denied`
 - `conflict` (an overlapping path reservation)
+- `outcome_unknown` (an effect whose outcome a lookup couldn't settle; a person retries or settles it; ADR-0018)
 
 ### 2.5 Artifacts: storage, sharing and access
 

@@ -164,6 +164,12 @@ export const BLOCKED: Record<BlockedReason, BlockedMeta> = {
     action: { id: "view_conflict", label: "View conflict" },
     glyph: "⇄",
   },
+  outcome_unknown: {
+    label: "outcome unknown",
+    ownerRole: "workflow_maintainer",
+    action: { id: "retry", label: "Check, then retry" },
+    glyph: "?",
+  },
 };
 
 /** Columns of the Runs board, left to right. */

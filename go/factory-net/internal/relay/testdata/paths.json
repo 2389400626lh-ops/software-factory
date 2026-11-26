@@ -1,0 +1,25 @@
+{ "source": "Synthetic from ADR-0014 and the DATA_PLANE contract.",
+  "cases": [
+    {"method":"POST","path":"/model/anthropic/v1/messages?beta=1","target":"/anthropic/v1/messages?beta=1"},
+    {"method":"POST","path":"/model/openai/v1/chat/completions","target":"/openai/v1/chat/completions"},
+    {"method":"GET","path":"/model/openai/","target":"/openai/"},
+    {"method":"GET","path":"/git/s_1/test-secret/info/refs?service=git-upload-pack","target":"/s_1/test-secret/info/refs?service=git-upload-pack"},
+    {"method":"GET","path":"/git/s_1/test-secret/info/refs?service=git-receive-pack","target":"/s_1/test-secret/info/refs?service=git-receive-pack"},
+    {"method":"POST","path":"/git/s_1/test-secret/git-upload-pack","target":"/s_1/test-secret/git-upload-pack"},
+    {"method":"POST","path":"/git/s_1/test-secret/git-receive-pack","target":"/s_1/test-secret/git-receive-pack"},
+    {"method":"GET","path":"/git/sessions","target":null},
+    {"method":"GET","path":"/git/sessions/s_1/pushes","target":null},
+    {"method":"GET","path":"/git//test-secret/git-upload-pack","target":null},
+    {"method":"POST","path":"/git/s_1/test-secret/git-upload-pack/","target":null},
+    {"method":"GET","path":"/git/s_1/test-secret/info/refs?service=other","target":null},
+    {"method":"GET","path":"/git/s_1/test-secret/info/refs?service=git-upload-pack&service=git-receive-pack","target":null},
+    {"method":"POST","path":"/git/s_1/test-secret/git-upload-pack?extra=1","target":null},
+    {"method":"GET","path":"/model/other/v1","target":null},
+    {"method":"GET","path":"/model/anthropic","target":null},
+    {"method":"GET","path":"/model/openai/../api","target":null},
+    {"method":"GET","path":"/model/openai/%2e%2e/api","target":null},
+    {"method":"GET","path":"/model/openai%2Fv1/chat","target":null},
+    {"method":"GET","path":"/api/v0/runs","target":null},
+    {"method":"GET","path":"/sync/v1/hello","target":null}
+  ]
+}

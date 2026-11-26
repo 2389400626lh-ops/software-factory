@@ -23,6 +23,7 @@ export {
   type ApprovalDetail,
   type ApprovalOpenRequest,
   type ApprovalPoliciesOptions,
+  type AuthenticatedDecisionInput,
   type AutonomyInput,
   approvalPolicies,
   approvalTimers,
