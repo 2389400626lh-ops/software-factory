@@ -28,29 +28,45 @@
  * - **Request preparation** has its own monotonic deadline (120 s by default). If it runs out,
  *   the claim is refused and the attempt fails retryably (`request_timeout`).
  * - **The handover** (R1e) has half the TTL, at most 10 s, from the end of preparation. The lease
- *   is renewed every heartbeat throughout preparation, the grant re-check and access setup.
- *   The handover ends with one commit: the lease renewed, each grant moved to
- *   it and every move confirmed (the git session, the model token, the data-plane grant, the
- *   broker's deadline), then one store transaction under writer authority that checks the fence;
- *   the assignment goes out only if, by the clock read once that answered, the deadline hasn't
- *   passed and the lease and each grant have a quarter of the TTL left, and it names the expiries
+ *   is renewed every heartbeat throughout preparation, the grant re-check and access setup. Each
+ *   access operation (the git session's open, the model token's mint, the data-plane grant's
+ *   install, each grant's move) runs just after writer authority and the fence are checked, in
+ *   the transaction that records it (P2-F27): the model token's id and the data-plane grant's are
+ *   ours, scoped to the lease, so the node that may write the store can revoke one whose answer
+ *   this node never saw. The handover ends with one commit: the lease renewed, each grant moved
+ *   to it and every move confirmed (the git session, the model token, the data-plane grant, and
+ *   the broker's deadline, which says what it did: `renewed`, `no_token` or `ended`), then one
+ *   store transaction under writer authority that reads the lease without moving it, checks the
+ *   fence, and checks the run's current attempt and lease id are still the lease's (a cancel
+ *   during setup is never handed out); the assignment goes out only if, by the clock read once
+ *   that answered, the deadline hasn't passed and the lease and each grant, the broker's deadline
+ *   among them, have a quarter of the TTL left, in milliseconds, and it names the expiries
  *   confirmed. Anything else hands nothing out, and who cleans up depends on why: lost authority
- *   (`not-authority` from a renewal, the commit or the log) answers `not_coordinator` and touches
- *   nothing, since the node that may write the store owns the cleanup; a fence gone (`stale_fence`)
- *   closes what was opened, and the sweep records the stall; a passed deadline, too little time
- *   left, a grant gone or access that failed hands the attempt back (`lease.released` first, then
- *   the access revoked and core's lease released). Renewals stop at the deadline, and a grant that
- *   arrives after it is recorded and revoked on arrival.
+ *   (`not-authority` from a renewal, a check, the commit or the log) answers `not_coordinator`
+ *   and touches nothing, since the node that may write the store owns the cleanup; a fence gone
+ *   (`stale_fence`) closes what was opened, and the sweep records the stall; a passed deadline,
+ *   too little time left, a grant gone, access that failed or an attempt no longer the run's
+ *   hands the attempt back (`lease.released` first, then the lease closed). A release the log
+ *   refuses stops there and is passed on: the lease runs out, and the sweep records the stall.
+ *   Renewals stop at the deadline, and a grant that arrives after it is recorded and revoked on
+ *   arrival, by the node that may write the store at that moment.
+ * - **A close never holds capacity** (P2-F27): the lease's record is marked closed, owing every
+ *   grant it holds, before any adapter is asked, so the pool's count drops at once; a handover's
+ *   reserved slot is freed and core's lease released before the adapters too (after a live
+ *   lease's head). Each grant's revocation settles its own debt as its adapter answers, callers
+ *   wait at most one heartbeat, and the sweep retries what is owed, never one still in flight.
  * - **Retried claims** (problem 6) are answered from memory, by authenticated worker and claim id,
  *   until the lease's first renewal: only while the lease is live and held by that worker, and
  *   only through a handover's checks, under a deadline of their own (R1e): the grant and pool as
  *   they stand now (a grant that no longer allows the attempt hands it back), and the commit,
- *   which keeps the time the lease has (`remainingMs`). The answer is installed before anything
- *   is awaited, so a retry racing its original gets the same assignment (H5). After a restart the
- *   reply is gone; a retried claim whose lease was never renewed records its release, revokes its
- *   access and releases it (`stale_fence`, `released`).
+ *   which reads the lease and never moves it (core's leases never shorten either), and refuses a
+ *   replay whose assignment a renewal took up meanwhile (P2-F27). The answer is installed before
+ *   anything is awaited, so a retry racing its original gets the same assignment (H5). After a
+ *   restart the reply is gone; a retried claim whose lease was never renewed records its release,
+ *   closes it (`stale_fence`, `released`).
  * - **Renewals** move the access with the lease, later only and within the cap. A renewal of an
- *   attempt that is no longer the run's (a cancel) closes the lease (`stale_fence`, `canceled`).
+ *   attempt that is no longer the run's (a cancel) closes the lease (`stale_fence`, `canceled`);
+ *   a closed lease is renewed no more.
  * - **Reports** (problem 7) are answered from their receipt first: the same bytes get the first
  *   answer (`duplicate`) even after the lease ended, other bytes are `invalid_report`. A new
  *   report needs a live fence. The dispatcher freezes the lease's git session, snapshots its push
@@ -211,7 +227,8 @@ export type LeaseAccess = {
    * Model-proxy tokens per lease (P2-20). `id` is the dispatcher's, scoped to the lease
    * (`mt:<leaseId>`), and recorded under writer authority before the mint (P2-F27): the proxy
    * keys the token by it, so the node that may write the store can revoke a token whose mint's
-   * answer it never saw.
+   * answer it never saw. A proxy should keep a revoked id, so a mint that arrives after its
+   * revocation mints nothing.
    */
   model?: {
     mint(lease: {

@@ -14,7 +14,7 @@
 import type { NodeId } from "@agentrail/contracts";
 import type { EngineOptions } from "@agentrail/core";
 import { relayGitRemote } from "@agentrail/net";
-import type { EventStore } from "@agentrail/store";
+import type { EventStore, StoreTransaction } from "@agentrail/store";
 import {
   type AgentStageExecutor,
   type AgentStageRequest,
@@ -29,6 +29,7 @@ import {
   type LeaseAccess,
   memoryBlobStore,
   memoryOutbox,
+  memoryStore,
   sha256Hex,
   type WorkClaim,
   type WorkerHello,
@@ -126,10 +127,12 @@ export async function coordinatorFor(
   const leaseTimers = manualTimers();
   /**
    * Each runs once, the next time its step runs, before the step answers: `checking` in a grant
-   * check (WhoIs), `minting` in a model token's mint, `installing` in a data-plane grant's install.
+   * check (WhoIs), `minting` in a model token's mint, `installing` in a data-plane grant's install,
+   * `closing` in a git session's close (one that throws makes the close fail).
    */
-  const hooks: Partial<Record<"checking" | "minting" | "installing", () => void | Promise<void>>> =
-    {};
+  const hooks: Partial<
+    Record<"checking" | "minting" | "installing" | "closing", () => void | Promise<void>>
+  > = {};
   const once = async (name: keyof typeof hooks) => {
     const hook = hooks[name];
     delete hooks[name];
@@ -142,7 +145,13 @@ export async function coordinatorFor(
       ? {}
       : {
           git: {
-            proxy: git.proxy,
+            proxy: {
+              ...git.proxy,
+              close: async (id: string) => {
+                await once("closing");
+                return git.proxy.close(id);
+              },
+            },
             credential: async () => ({
               ok: true as const,
               value: { token: "test-token-forge", expiresAt: clock.now + 3_600_000 },
@@ -300,6 +309,45 @@ export async function coordinatorFor(
 }
 
 export type Coordinator = Awaited<ReturnType<typeof coordinatorFor>>;
+
+/**
+ * A store whose answer to one transaction that reads or writes core's lease row (a claim, a
+ * renewal, a confirmation, a release) is slow: `after` runs once the transaction committed and
+ * before its caller hears of it, on the `skip + 1`-th such transaction from when it was set.
+ */
+export function slowAnswers() {
+  const inner = memoryStore();
+  const hook: { skip: number; after: (() => void) | undefined } = { skip: 0, after: undefined };
+  const store: EventStore = {
+    close: () => inner.close(),
+    async transaction<T>(work: (tx: StoreTransaction) => Promise<T>) {
+      let leased = false;
+      const out = await inner.transaction((tx) =>
+        work({
+          ...tx,
+          get(bucket, key) {
+            if (bucket === "lease" && key.startsWith("run:")) leased = true;
+            return tx.get(bucket, key);
+          },
+          put(bucket, key, value) {
+            if (bucket === "lease" && key.startsWith("run:")) leased = true;
+            return tx.put(bucket, key, value);
+          },
+        }),
+      );
+      if (leased && hook.after) {
+        if (hook.skip > 0) hook.skip -= 1;
+        else {
+          const after = hook.after;
+          hook.after = undefined;
+          after();
+        }
+      }
+      return out;
+    },
+  };
+  return { store, hook };
+}
 
 export type Step =
   | "push"
