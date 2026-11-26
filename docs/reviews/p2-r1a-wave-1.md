@@ -166,3 +166,26 @@ The fixes are merged into `phase-2/wave-1`. Each one has a test that fails witho
 - a long poll that doesn't see a grant revocation for up to 30 s;
 - the 256-record push evidence limit;
 - one identity for every local engine.
+
+## Re-checks (P2-R1c to P2-R1g)
+
+GPT-6.2 Astra re-checked the fixes five more times. Each re-check fed a fix round:
+
+| Re-check | Fix round | Tasks |
+|---|---|---|
+| P2-R1c | 3 | P2-F20, P2-F21, P2-F22 |
+| P2-R1d | 4 | P2-F23, P2-F24 |
+| P2-R1e | 5 | P2-F25, the handover rebuilt; P2-F26b |
+| P2-R1f | 6 | P2-F27 |
+| P2-R1g | (final) | none |
+
+**Where it ended.** By P2-R1g:
+- every finding on the solo path is closed;
+- every R1a finding above is closed, or narrowed to a remote/team-only remainder;
+- the remainders are recorded as P2-20 blockers in `docs/phase-2/plan.md`, under "Integration notes".
+
+**Notable decisions:**
+- **`factory findings` and `factory replay` refuse a store a running `factory up` holds** (R1a-M8). No outside copy of an exclusively locked SQLite store is guaranteed consistent.
+- **The migration's effect keys are read by the delivering domain from the baseline,** whichever engine migrated (R1a-H3).
+- **The handover was rebuilt with bounded steps** (ADR-0014).
+
