@@ -82,13 +82,12 @@ ${input.repo ? `          repos: [${q(input.repo)}]\n` : ""}          label: fac
     ? `  defaults:
     runner: default
 `
-    : `  # What a run gets unless its workflow or stage says otherwise: the runner, the agent harness,
-  # and the limits a run stops at (a failing gate goes back to the agent at most twice).
+    : `  # What a run gets unless its workflow or stage says otherwise: the runner and the agent
+  # harness. A run's own limits are in workflows/dev.issue-to-pr.yaml.
   defaults:
     runner: default
     permissions: read_only
     harness: claude-code
-    limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }
 
   # Across all runs: no new stage starts once a day's spend reaches the cap.
   budgets:
@@ -192,6 +191,12 @@ metadata:
   description: An issue, triaged, planned when risky, implemented by an agent, gated, reviewed and merged.
 extends: dev.issue-to-pr@1
 spec:
+  # The limits a run stops at: dollars, minutes of agent time (not time waiting for you), and how
+  # many times a failing gate goes back to the agent. They're here, not in factory.yaml, because a
+  # workflow's own defaults override the factory's, and the template sets all three.
+  defaults:
+    limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }
+
   stages:
     - id: implement
       # The gates the change must pass, cheapest first.${commandNote}

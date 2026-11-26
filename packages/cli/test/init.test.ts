@@ -239,8 +239,13 @@ describe("factory init", () => {
     expect(factory).toContain("workflow: dev.issue-to-pr");
     expect(factory).toContain("type: github.pull_request");
     expect(factory).toContain("harness: claude-code");
-    expect(factory).toContain("limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }");
+    // The run's limits are in the overlay: a workflow's defaults override factory.yaml's, and the
+    // template sets all three, so a limits line in factory.yaml would never apply.
+    expect(factory).not.toContain("limits:");
     const dev = read(repo, ".factory/workflows/dev.issue-to-pr.yaml");
+    expect(dev).toContain(
+      "  defaults:\n    limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }\n",
+    );
     expect(dev).toContain("extends: dev.issue-to-pr@1");
     expect(dev).toContain("version: 2");
     expect(dev).toContain("        - tests\n        - typecheck\n        - lint\n");

@@ -50,7 +50,7 @@ Items marked **(owner)** need the owner's approval or the owner's account.
 4. **(owner) The GitHub App.**
    1. Create it: `bun packages/cli/src/bin.ts github-app create --org agentrail-co --preset 1b`.
    2. Install it on `agentrail-co/software-factory` only.
-   3. In the App's settings, set **Issues** to *Read and write*, then accept the new permission on the installation. The `1b` preset asks only for read, but the factory comments on issues: it explains a rejected label, and keeps one status comment per run.
+   3. Check that the App has **Issues: Read and write**. The `1b` preset asks for it, because the factory comments on issues: it explains a rejected label, and keeps one status comment per run. An App created before this preset changed asks only for read; raise it in the App's settings and accept the new permission on the installation.
 5. **(owner) Branch protection on `main`.** It already requires `CI passed` (docs/ci.md); keep that. The App has to be able to merge:
    - allow squash merges (the factory squashes);
    - if pushes to `main` are restricted, add the App;

@@ -18,18 +18,19 @@ merged pull request:
 - `factory.yaml` gets an issue intake source (`github.issue_labeled`, label `factory`,
   admission `requester_roles: [write]`, bots ignored, a comment when an issue isn't
   admitted), the pull-request source of verify-only mode, the Docker pool, the default
-  runner, the `claude-code` harness and default limits and budgets.
+  runner, the `claude-code` harness and the daily budget.
 - `workflows/dev.issue-to-pr.yaml` is a small overlay that `extends: dev.issue-to-pr@1`,
   the built-in template: the implement stage's gate list (the static gates, then `tests`,
   `typecheck` and `lint` for the commands it found, then `fail_to_pass`) and the policy
-  file added to `protected_paths`. `required_checks` and `ai_review` are left out with a
+  file added to `protected_paths`, plus the run's limits (a workflow's defaults override
+  factory.yaml's, and the template sets them). `required_checks` and `ai_review` are left out with a
   note, since they need the repository's CI check names and a judge model. The overlay is
   version 2, so it doesn't shadow the version 1 it extends and is the one a run picks.
 - `agents/triage.md`, `plan.md` and `implement.md`: the default agents, from the copies
   embedded in `@agentrail/agent-stage`, so the compiled binary needs no files on disk.
 
-It prints the next steps: `factory simulate`, `factory github-app create`, then
-`factory up`, then label an issue.
+It prints the next steps: `factory simulate`, `factory github-app create --preset 1b`,
+then `factory up --agents`, then label an issue.
 
 Use `factory init --verify-only` for PR verification only. Its intake matches a PR with
 the `factory:verify` label or a listed bot author and selects a single gate-stage

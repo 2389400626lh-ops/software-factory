@@ -18,14 +18,16 @@ How it works inside is in the [architecture plan](architecture-plan.md). You don
 - [ ] **A GitHub account that can create a GitHub App** where your repository lives: your personal account, or an organization you own (or are an App manager of).
 - [ ] **A small repository** in Node, Python or Go, with an issue that is easy to fix. Choose something like a typo, a missing check or a small bug.
 - [ ] **An Anthropic API key.** You pass it to `factory up` in its environment. The factory keeps it in memory and never writes it to a file or gives it to a sandbox.
-- [ ] **A spending cap you're comfortable with.** `factory init` writes these defaults to `.factory/factory.yaml`. Lower them before your first run if you like:
+- [ ] **A spending cap you're comfortable with.** `factory init` writes a per-run cap into `.factory/workflows/dev.issue-to-pr.yaml` and a daily cap into `.factory/factory.yaml`. Lower them before your first run if you like:
   ```yaml
+  # .factory/workflows/dev.issue-to-pr.yaml
   defaults:
     limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }  # per run
+  # .factory/factory.yaml
   budgets:
     daily: { max_cost_usd: 50 }                                         # per day, all runs
   ```
-  A small fix usually costs well under the per-run cap *(est.)*. When a run reaches its cap, it stops and is marked blocked (`budget_exceeded`). When the daily cap is reached, no new stage starts that day. The factory starts each agent session with the run's dollar cap, and its model proxy also stops a run at 50 million tokens.
+  A small fix usually costs well under the per-run cap *(est.)*. When a run reaches its cap, it stops and is marked blocked (`budget_exceeded`). When the daily cap is reached, no new stage starts that day. The model proxy enforces the dollar cap only for models it has a price for, so pass a price table with `--prices <file>` (step 7); without one, a run keeps only its 50-million-token cap, and `factory up` warns you at startup.
 
 ## 2. Install (about 2 minutes, est.)
 
@@ -105,8 +107,8 @@ Run these in a clone of your repository, on its default branch.
 
    | File | What it is |
    |---|---|
-   | `.factory/factory.yaml` | Which events start work (an issue labelled `factory`), who may start it, where sandboxes run (Docker on this machine), and the limits and budgets. |
-   | `.factory/workflows/dev.issue-to-pr.yaml` | The issue-to-PR workflow, as a small overlay on the built-in one. It lists the gates your change must pass, and turns on solo mode, so you can approve your own issue's change. |
+   | `.factory/factory.yaml` | Which events start work (an issue labelled `factory`), who may start it, where sandboxes run (Docker on this machine), and the daily budget. |
+   | `.factory/workflows/dev.issue-to-pr.yaml` | The issue-to-PR workflow, as a small overlay on the built-in one. It sets the per-run limits, lists the gates your change must pass, and turns on solo mode, so you can approve your own issue's change. |
    | `.factory/workflows/verify.pull-request.yaml` | Verify-only mode: the same gates on pull requests that other agents or people open. |
    | `.factory/agents/` | `triage.md`, `plan.md` and `implement.md`: what each agent is told. Edit them like any Markdown file. |
    | `.factory/gates/` | One file per gate: `protected_paths`, `diff_limits`, `secret_scan`, and `tests`, `typecheck` and `lint` when those commands exist. |
@@ -269,13 +271,22 @@ When GitHub refuses the merge, the run stops at `merge` with `not_mergeable`.
 
 ## 7. Start the factory (under a minute)
 
-From your repository's clone:
+First save a price table as `.factory-local/prices.json`, so the model proxy can enforce each run's dollar cap. Prices are USD per million tokens. These are Anthropic's list prices as of November 2026; check them against Anthropic's pricing page. The `"*"` entry prices any model the table doesn't name, which covers stages that don't set a model:
 
-```sh
-ANTHROPIC_API_KEY=… factory up --agents --owner <your-login>
+```json
+{
+  "anthropic/claude-sonnet-5-5": { "inputPerMTok": 2, "outputPerMTok": 10 },
+  "*": { "inputPerMTok": 4, "outputPerMTok": 20 }
+}
 ```
 
-Replace `…` with your key and `<your-login>` with your GitHub login. `--owner` makes your labels and reviews on GitHub, and your clicks in the web app, count as one person. Success looks like:
+Then, from your repository's clone:
+
+```sh
+ANTHROPIC_API_KEY=… factory up --agents --owner <your-login> --prices .factory-local/prices.json
+```
+
+Replace `…` with your key and `<your-login>` with your GitHub login. `--owner` makes your labels and reviews on GitHub, and your clicks in the web app, count as one person. Without `--prices`, runs keep only the token cap, and `factory up` says so at startup. Success looks like:
 
 ```
 factory up: serving http://127.0.0.1:7347
@@ -321,7 +332,7 @@ Most messages appear in the `factory up` terminal or in the run's **Timeline** t
 | You labelled an issue, and no run appears after a minute | The issue wasn't admitted. The label must be exactly `factory`, and the issue must be open. Whoever adds the label needs write access or more. A label added by a bot is ignored. | Check those, then remove the label and add it again. When the requester lacks write access, the factory comments on the issue to say so. |
 | `--agents needs a .factory/ directory at or above …` | `factory up` ran outside your clone. | `cd` into the clone that holds `.factory/`. |
 | The run is **blocked (gate_failed)** | A gate kept failing after the agent's two retries. | Open the **Gates** tab: it shows the failing command and its output. Fix the cause (often the runner image: a missing dependency or tool), then choose **Try again**. |
-| The run is **blocked (budget_exceeded)** | The run reached `max_cost_usd`, or the daily budget is spent. | Raise the limit in `.factory/factory.yaml` and restart `factory up`. Or wait until the next day. |
+| The run is **blocked (budget_exceeded)** | The run reached `max_cost_usd`, or the daily budget is spent. | Raise the per-run limit in `.factory/workflows/dev.issue-to-pr.yaml` (or the daily one in `.factory/factory.yaml`) and restart `factory up`. Or wait until the next day. |
 | `port 7347 on 127.0.0.1 is already in use` | Another program, or another `factory up`, is using the port. | Stop it, or pass `--port <n>` (`--port 0` picks a free one). |
 | `the event store … is in use by another process` | Another `factory up` is running from the same clone. | Stop the other one. |
 
