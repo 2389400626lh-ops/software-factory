@@ -15,7 +15,12 @@ import {
   startServer,
 } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
-import { checkoutRoot, type InstallPathOptions, installPrefix } from "./install-paths.ts";
+import {
+  checkoutRoot,
+  type InstallPathOptions,
+  installPrefix,
+  isCompiled,
+} from "./install-paths.ts";
 import { VERSION } from "./main.ts";
 import { type AgentsRuntime, type AgentsStarted, prepareAgents } from "./up-agents.ts";
 import type { UpArgs } from "./up-args.ts";
@@ -62,12 +67,11 @@ export interface UpStarted {
   close(): Promise<void>;
 }
 
-/** Prefer the installed web app and fall back to the checkout build. */
+/** Resolve the web app relative to the executable or the source module. */
 export function checkoutWebDir(options: InstallPathOptions = {}): string {
   const prefix = installPrefix(options.executablePath);
-  const installed = prefix && join(prefix, "share/factory/web");
-  if (installed && existsSync(join(installed, "index.html"))) return installed;
-  return join(checkoutRoot(prefix, options.checkoutRoot), "apps/web/dist");
+  if (prefix) return join(prefix, "share/factory/web");
+  return join(checkoutRoot(options.checkoutRoot), "apps/web/dist");
 }
 
 /** .factory-local/ beside the nearest .factory/ at or above `cwd`, else in `cwd`. */
@@ -122,6 +126,12 @@ export async function startUp(
   const webDir = candidate && existsSync(join(candidate, "index.html")) ? candidate : undefined;
   if (args.webDir && !webDir)
     return { ok: false, message: `--web-dir ${args.webDir}: no index.html there` };
+
+  if (isCompiled && !webDir)
+    return {
+      ok: false,
+      message: `Missing installed web app at ${candidate}. Extract the full release archive or set --web-dir.`,
+    };
 
   // Store.
   let storePath = ":memory:";

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,7 +8,6 @@ import { describe, expect, it } from "vitest";
 import {
   DOCKER_NOT_RUNNING,
   dockerGatewaySandboxes,
-  GATEWAY_BUILD,
   gatewayBuild,
 } from "../src/up-docker-gateway.ts";
 
@@ -86,7 +86,7 @@ describe("factory up --agents on Docker: the egress gateway", () => {
       new AbortController().signal,
     );
     expect(lane).toMatchObject({ ok: false, error: { code: "gateway_missing" } });
-    if (!lane.ok) expect(lane.error.message).toContain(GATEWAY_BUILD);
+    if (!lane.ok) expect(lane.error.message).toContain(gatewayBuild().command);
   });
 
   it("says Docker isn't running instead of calling the image missing", async () => {
@@ -106,7 +106,7 @@ describe("factory up --agents on Docker: the egress gateway", () => {
     expect(setup(true, false).sandboxes.preflight?.()).toEqual([DOCKER_NOT_RUNNING]);
     const missing = setup(false, true).sandboxes.preflight?.() ?? [];
     expect(missing).toHaveLength(1);
-    expect(missing[0]).toContain(GATEWAY_BUILD);
+    expect(missing[0]).toContain(gatewayBuild().command);
   });
 });
 
@@ -120,7 +120,9 @@ it("uses the shipped gateway context and reports its build command", async () =>
     const checkout = gatewayBuild({ executablePath: null });
     expect(checkout).toEqual({
       context: resolve(import.meta.dirname, "../../../go/factory-net"),
-      command: GATEWAY_BUILD,
+      command: expect.stringContaining(
+        resolve(import.meta.dirname, "../../../go/factory-net/Dockerfile.gateway"),
+      ),
     });
     const command = `docker build -t agentrail-egress-gateway:local ${installed}`;
     expect(gatewayBuild({ executablePath })).toEqual({ context: installed, command });
@@ -143,4 +145,23 @@ it("uses the shipped gateway context and reports its build command", async () =>
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+it("passes absolute gateway paths to the shell from an unrelated directory", () => {
+  const checkoutRoot = "/tmp/operator's checkout";
+  const build = gatewayBuild({ executablePath: null, checkoutRoot });
+  const args = execFileSync("sh", ["-c", `docker() { printf '%s\\n' "$@"; }; ${build.command}`], {
+    cwd: tmpdir(),
+    encoding: "utf8",
+  })
+    .trimEnd()
+    .split("\n");
+  expect(args).toEqual([
+    "build",
+    "-f",
+    join(checkoutRoot, "go/factory-net/Dockerfile.gateway"),
+    "-t",
+    "agentrail-egress-gateway:local",
+    join(checkoutRoot, "go/factory-net"),
+  ]);
 });

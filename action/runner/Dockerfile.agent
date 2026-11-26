@@ -35,16 +35,12 @@ RUN ln -s /usr/local/bin/bun /usr/local/bin/bunx && \
     ln -s /opt/claude-code/bin/claude /usr/local/bin/claude && \
     mkdir -p /opt/software-factory
 WORKDIR /opt/software-factory
-# Every package.json (root and workspaces) and bun.lock, then a frozen install with no scripts.
+# Dockerfile.agent.dockerignore admits only bun.lock and the root and workspace manifests.
 # An agent (and each gate) copies these node_modules trees into its checkout (agent.yaml's setup).
 RUN --mount=type=bind,source=.,target=/context \
-    cd /context && \
-    find . -name package.json -not -path '*/node_modules/*' -not -path './.git/*' -print > /tmp/manifests && \
-    echo ./bun.lock >> /tmp/manifests && \
-    tar -cf - -T /tmp/manifests | tar -xf - -C /opt/software-factory && \
-    cd /opt/software-factory && \
+    cp -R /context/. /opt/software-factory/ && \
     HOME=/tmp bun install --frozen-lockfile --ignore-scripts && \
-    rm -rf /tmp/manifests /tmp/.bun
+    rm -rf /tmp/.bun
 # The factory sets HOME to the run's own directory in the sandbox; this is the fallback.
 RUN useradd --uid 10001 --user-group --create-home --shell /bin/sh agent
 USER agent
