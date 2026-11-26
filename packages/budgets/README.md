@@ -7,6 +7,24 @@ Run budget enforcement math and pre-run cost/duration estimation for the softwar
 - `budgetPolicy(): BudgetPolicy`
   - `status(limits, spent, startedAt, now)` sums `spent` (`Usage[]`): its cost, and its active time as `elapsedMs` (the sum of `Usage.activeMs`, "time spent working, excluding waits on people"), resolving `max_cost_usd` and `max_minutes` / `max_hours`. Time spent waiting for a person (a plan approval, a review, a question) uses none of the time budget, and `startedAt`/`now` don't enter the sum; an attempt in flight is bounded by the `maxMinutes` `remaining` gave it. A usage record without `activeMs` adds no time. Exact on boundaries (`spentUsd >= limitUsd` → `exceeded: "cost"`, `elapsedMs >= limitMs` → `exceeded: "time"`). When both are reached at once, `"cost"` is reported.
   - `remaining(limits, status)` computes `{ maxCostUsd?, maxMinutes? }` for `AgentStageRequest.limits`. When `status` already carries a run-level limit and `limits` supplies a tighter per-stage cap, the smaller of the remaining run budget and the stage cap is returned.
+- `admit(input): BudgetAdmission` (P2-08, `BudgetPolicy.admit`) decides whether a run may start under its spend windows. It is pure: the engine calls it inside the transaction that starts the run (P2-40).
+  - Scopes are checked in this order, each daily then monthly, and the first window the run would go over is reported (`{ ok: false, scope, window, limitUsd, spentUsd, reservedUsd }`):
+    1. `workflow`: the repository's `budgets.workflows[name]`, over that repository's runs of the workflow;
+    2. `group`: each group in `input.groups` (the groups owning the repository), over every run whose spend was recorded with that group;
+    3. `factory`: the repository's `budgets.daily` / `budgets.monthly`, over that repository's runs.
+  - A window is the UTC day or the UTC calendar month containing `now`, with the start inclusive and the end exclusive. It holds its spend deltas in the window, plus what every open reservation in the scope still holds: `max(usd - spentUsd, 0)`, whichever day the run was admitted. So a run that crosses midnight counts in each day what it spent in it, and keeps holding its unspent estimate.
+  - A run starts when `spentUsd + reservedUsd + expectedUsd` is not over the limit. A run may fill a window exactly; a run with no `expectedUsd` takes nothing over, so it may start at the limit.
+  - An admitted run returns `reservation: { usd, scopes }`, where `usd` is `expectedUsd` (0 without one) and `scopes` lists the scopes that have a limit. Record it with `openReservation(run, admission)`.
+  - Fails closed: a limit that isn't a number of at least 0 refuses every run in its window; a NaN or negative estimate counts as 0; an infinite estimate is over any limit.
+- `openReservation(run, admission)`: the reservation an admitted run holds, with `spentUsd` 0.
+- `recordSpend(reservations, deltas)`: adds each delta to its run's `spentUsd`. Pass each delta once: a reservation keeps no ids.
+- `release(reservations, runId)`: removes a finished run's reservation. A run holds nothing once it ends; its spend stays in the windows.
+- Spend deltas (`SpendDelta`, from `@agentrail/workflow`). Windows sum increments, never cumulative totals.
+  - `usageSpendDeltas(records)`: one delta per usage record (a stage attempt's `Usage`), with the id of the event that recorded it. A repeated id is counted once.
+  - `ledgerSpendDeltas(entries, usageDeltas, groupsOf)`: for each finished ledger entry (the highest version of each id), the part of its run's `cost.usd` that the usage deltas don't cover, as one delta with id `ledger:<entry id>` at `finishedAt`. Pending entries add nothing. This covers runs whose usage events this node doesn't hold, such as an imported ledger.
+  - `spendDeltas({ usage, ledger?, groupsOf })`: both together, each id once. A run with usage records and a ledger entry is counted once.
+  - Costs that are negative, NaN or infinite count as nothing, as in `status`.
+  - `utcDayWindow(now)`, `utcMonthWindow(now)`: the UTC windows `admit` uses.
 - `costEstimator({ prices?, minHistoryRuns?, stageAssumptions? }): CostEstimator`
   - `estimate(input)` returns a `CostEstimate` (`usd`, `minutes`, `basis`, `byStage`).
   - **History (class):** with at least 5 finished (`outcome.value !== "pending"`) runs of the same workflow name and task class (classified via `@agentrail/ledger`'s `classifyTask`), computes 10th / 50th / 90th nearest-rank percentiles (`@agentrail/ledger`'s `percentile`), `basis: { kind: "history", runs, class }`. Minutes are active agent time (`time.agentActiveMs`), the unit the time budget counts; a run that recorded only its wall clock (which holds its waits for people) doesn't count toward the minutes, and with none that measured active time the minutes come from the stage-kind assumptions.
