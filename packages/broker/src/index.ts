@@ -69,7 +69,14 @@ export type {
   VerifyRunTokenOptions,
 } from "./run-token.ts";
 export { claimsProblem, mintRunToken, RUN_TOKEN_TYP, verifyRunToken } from "./run-token.ts";
-export type { RunRecord, RunRegistration, RunRegistry, RunStatus, RunStore } from "./runs.ts";
+export type {
+  LeaseRenewal,
+  RunRecord,
+  RunRegistration,
+  RunRegistry,
+  RunStatus,
+  RunStore,
+} from "./runs.ts";
 export { createRunRegistry } from "./runs.ts";
 export { Secret, secret } from "./secret.ts";
 export type {
