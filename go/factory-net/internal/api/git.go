@@ -38,6 +38,30 @@ func GitHandler(proxy *gitproxy.Proxy) http.Handler {
 		}
 		w.WriteHeader(204)
 	})
+	mux.HandleFunc("POST /git/sessions/{id}/extend", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ExpiresAt int64 `json:"expiresAt"`
+		}
+		if !gitJSON(w, r, &req) {
+			return
+		}
+		expiresAt, err := proxy.Extend(r.PathValue("id"), req.ExpiresAt)
+		if err != nil {
+			gitError(w, err)
+			return
+		}
+		req.ExpiresAt = expiresAt
+		writeJSON(w, 200, req)
+	})
+	mux.HandleFunc("POST /git/sessions/{id}/freeze", func(w http.ResponseWriter, r *http.Request) {
+		if err := proxy.Freeze(r.PathValue("id")); err != nil {
+			gitError(w, err)
+			return
+		}
+		writeJSON(w, 200, struct {
+			Frozen bool `json:"frozen"`
+		}{true})
+	})
 	mux.HandleFunc("GET /git/sessions/{id}/pushes", func(w http.ResponseWriter, r *http.Request) {
 		records, err := proxy.Pushes(r.PathValue("id"))
 		if err != nil {
@@ -53,7 +77,7 @@ func GitHandler(proxy *gitproxy.Proxy) http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		path := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		if len(path) >= 2 && path[0] == "git" && path[1] == "sessions" &&
-			(len(path) <= 3 || len(path) == 4 && (path[3] == "credential" || path[3] == "pushes")) {
+			(len(path) <= 3 || len(path) == 4 && (path[3] == "credential" || path[3] == "pushes" || path[3] == "extend" || path[3] == "freeze")) {
 			writeError(w, 405, CodeMethodNotAllowed, "method not allowed on this git session endpoint")
 			return
 		}
@@ -80,6 +104,8 @@ func gitError(w http.ResponseWriter, err error) {
 		writeError(w, 409, CodeConflict, err.Error())
 	case errors.Is(err, gitproxy.ErrDocker):
 		writeError(w, 503, CodeUnavailable, err.Error())
+	case errors.Is(err, gitproxy.ErrExpiry):
+		writeError(w, 400, CodeBadRequest, err.Error())
 	default:
 		writeError(w, 400, CodeBadRequest, gitproxy.ErrInvalid.Error())
 	}

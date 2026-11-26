@@ -24,6 +24,7 @@ var (
 	ErrMissing  = errors.New("git session not found or expired")
 	ErrConflict = errors.New("this stage attempt already has a different git session")
 	ErrDocker   = errors.New("docker bridge gateway unavailable")
+	ErrExpiry   = errors.New("git session expiry must stay between its current expiry and its original cap")
 )
 
 type Stage struct {
@@ -37,14 +38,16 @@ type Credential struct {
 	ExpiresAt int64  `json:"expiresAt"`
 }
 type Request struct {
-	RunID      string     `json:"runId"`
-	Stage      Stage      `json:"stage"`
-	Repo       string     `json:"repo"`
-	Upstream   string     `json:"upstream"`
-	PushRefs   []string   `json:"pushRefs"`
-	ExpiresAt  int64      `json:"expiresAt"`
-	Reach      string     `json:"reach"`
-	Credential Credential `json:"credential"`
+	RunID     string   `json:"runId"`
+	Stage     Stage    `json:"stage"`
+	Repo      string   `json:"repo"`
+	Upstream  string   `json:"upstream"`
+	PushRefs  []string `json:"pushRefs"`
+	ExpiresAt int64    `json:"expiresAt"`
+	// Omit the cap to open a fixed-expiry session.
+	MaxExpiresAt int64      `json:"maxExpiresAt,omitempty"`
+	Reach        string     `json:"reach"`
+	Credential   Credential `json:"credential"`
 }
 type Remote struct {
 	ID        string `json:"id"`
@@ -65,8 +68,8 @@ type attempt struct {
 	stage Stage
 }
 
-// Scope is immutable. The credential and records are accessed under the
-// registry lock. Canceling ctx also interrupts in-flight upstream requests.
+// Mutable session state is accessed under the registry lock. Canceling ctx
+// also interrupts in-flight upstream requests.
 type session struct {
 	// Serialize pushes for this session so evidence follows upstream update order.
 	receiveMu     sync.Mutex
@@ -77,6 +80,12 @@ type session struct {
 	reach         string
 	secret        string
 	remote        Remote
+	initialExpiry int64
+	maxExpiresAt  int64
+	deadline      time.Time
+	timer         *time.Timer
+	frozen        bool
+	pushInFlight  chan struct{}
 	credential    Credential
 	pushes        []Push
 	dropped       uint64
@@ -140,6 +149,12 @@ func randomKey(n int) string {
 }
 
 func (p *Proxy) Open(r Request) (Remote, error) {
+	if r.MaxExpiresAt == 0 {
+		r.MaxExpiresAt = r.ExpiresAt
+	}
+	if r.MaxExpiresAt < r.ExpiresAt {
+		return Remote{}, ErrExpiry
+	}
 	if !validRequest(r) {
 		return Remote{}, ErrInvalid
 	}
@@ -156,8 +171,12 @@ func (p *Proxy) Open(r Request) (Remote, error) {
 	refs := slices.Clone(r.PushRefs)
 	slices.Sort(refs)
 	refs = slices.Compact(refs)
-	if s := p.attempts[key]; s != nil && s.ctx.Err() == nil {
-		if s.upstream != r.Upstream || s.reach != r.Reach || !slices.Equal(s.refs, refs) || s.remote.ExpiresAt != r.ExpiresAt {
+	now := time.Now()
+	if now.UnixMilli() >= r.ExpiresAt {
+		return Remote{}, ErrInvalid
+	}
+	if s := p.attempts[key]; s != nil && s.live(now) {
+		if s.upstream != r.Upstream || s.reach != r.Reach || !slices.Equal(s.refs, refs) || s.initialExpiry != r.ExpiresAt || s.maxExpiresAt != r.MaxExpiresAt {
 			return Remote{}, ErrConflict
 		}
 		if r.Credential.ExpiresAt >= s.credential.ExpiresAt {
@@ -166,15 +185,26 @@ func (p *Proxy) Open(r Request) (Remote, error) {
 		return s.remote, nil
 	}
 	id, secret := randomKey(16), randomKey(32)
-	ctx, cancel := context.WithDeadline(p.ctx, time.UnixMilli(r.ExpiresAt))
+	ctx, cancel := context.WithCancel(p.ctx)
 	remote := Remote{id, "http://" + addr + "/" + id + "/" + secret, r.ExpiresAt}
-	s := &session{ctx: ctx, cancel: cancel, upstream: r.Upstream, refs: refs, reach: r.Reach, secret: secret, remote: remote, credential: r.Credential}
+	s := &session{ctx: ctx, cancel: cancel, upstream: r.Upstream, refs: refs, reach: r.Reach, secret: secret, remote: remote, credential: r.Credential,
+		initialExpiry: r.ExpiresAt, maxExpiresAt: r.MaxExpiresAt, deadline: now.Add(time.UnixMilli(r.ExpiresAt).Sub(now))}
 	p.sessions[id], p.attempts[key] = s, s
-	// Keep expired sessions' evidence on the socket until explicitly deleted
-	// or for one hour after expiration. Drop all capabilities immediately.
+	s.timer = time.AfterFunc(time.Until(s.deadline), func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		// A timer callback already queued when Extend reset the timer may
+		// still run. Check the current deadline before canceling the session.
+		if !s.live(time.Now()) {
+			s.cancel()
+		}
+	})
+	// Keep expired evidence, and evidence from sessions closed after freeze,
+	// on the management socket for up to one hour.
 	context.AfterFunc(ctx, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
+		s.timer.Stop()
 		s.credential = Credential{}
 		s.secret = ""
 		s.remote.RemoteURL = ""
@@ -188,6 +218,47 @@ func (p *Proxy) Open(r Request) (Remote, error) {
 	return remote, nil
 }
 
+func (s *session) live(now time.Time) bool {
+	return s.ctx.Err() == nil && now.UnixMilli() < s.remote.ExpiresAt && now.Before(s.deadline)
+}
+
+func (p *Proxy) Extend(id string, expiresAt int64) (int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.sessions[id]
+	now := time.Now()
+	if s == nil || !s.live(now) {
+		return 0, ErrMissing
+	}
+	if expiresAt < s.remote.ExpiresAt || expiresAt > s.maxExpiresAt {
+		return 0, ErrExpiry
+	}
+	if expiresAt > s.remote.ExpiresAt {
+		s.remote.ExpiresAt = expiresAt
+		s.deadline = now.Add(time.UnixMilli(expiresAt).Sub(now))
+		s.timer.Reset(time.Until(s.deadline))
+	}
+	return s.remote.ExpiresAt, nil
+}
+
+func (p *Proxy) Freeze(id string) error {
+	p.mu.Lock()
+	s := p.sessions[id]
+	if s == nil || (!s.frozen && !s.live(time.Now())) {
+		p.mu.Unlock()
+		return ErrMissing
+	}
+	s.frozen = true
+	inFlight := s.pushInFlight
+	p.mu.Unlock()
+	// A forwarded push may already have updated the forge. Wait until its
+	// result has been recorded before letting the caller snapshot evidence.
+	if inFlight != nil {
+		<-inFlight
+	}
+	return nil
+}
+
 func (p *Proxy) Update(id string, c Credential) error {
 	if !validCredential(c) {
 		return ErrInvalid
@@ -195,7 +266,7 @@ func (p *Proxy) Update(id string, c Credential) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.sessions[id]
-	if s == nil || s.ctx.Err() != nil {
+	if s == nil || !s.live(time.Now()) {
 		return ErrMissing
 	}
 	s.credential = c
@@ -239,7 +310,9 @@ func (p *Proxy) Revoke(id string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if s := p.sessions[id]; s != nil {
-		delete(p.sessions, id)
+		if !s.frozen {
+			delete(p.sessions, id)
+		}
 		s.cancel()
 	}
 }
@@ -248,7 +321,7 @@ func (p *Proxy) authenticate(id, secret string, bridge bool) *session {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.sessions[id]
-	if s == nil || s.ctx.Err() != nil || time.Now().UnixMilli() >= s.remote.ExpiresAt || (bridge && s.reach != "docker") || subtle.ConstantTimeCompare([]byte(s.secret), []byte(secret)) != 1 || !validCredential(s.credential) {
+	if s == nil || !s.live(time.Now()) || (bridge && s.reach != "docker") || subtle.ConstantTimeCompare([]byte(s.secret), []byte(secret)) != 1 || !validCredential(s.credential) {
 		return nil
 	}
 	return s

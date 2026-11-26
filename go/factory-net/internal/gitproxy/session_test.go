@@ -3,12 +3,14 @@ package gitproxy
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -136,6 +138,65 @@ func TestCancelInFlight(t *testing.T) {
 		t.Fatal("revoke did not cancel upstream")
 	}
 	<-done
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestFreezeDrainsForwardedPush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		p := &Proxy{
+			ctx:          ctx,
+			registry:     registry{sessions: map[string]*session{}, attempts: map[attempt]*session{}},
+			config:       Config{MaxPackBytes: 1024},
+			client:       &http.Client{},
+			loopAddr:     "127.0.0.1:9",
+			receiveSlots: make(chan struct{}, 1),
+		}
+		release := make(chan struct{})
+		p.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			r.Body.Close()
+			<-release
+			var result bytes.Buffer
+			writePacket(&result, "unpack ok\n")
+			writePacket(&result, "ok "+branch+"\n")
+			result.WriteString("0000")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/x-git-receive-pack-result"}},
+				Body:       io.NopCloser(&result),
+			}, nil
+		})
+		remote := open(t, p, request("http://127.0.0.1"))
+		line := fmt.Sprintf("%s %s %s\x00report-status", strings.Repeat("a", 40), strings.Repeat("b", 40), branch)
+		req := httptest.NewRequest("POST", remote.RemoteURL+"/git-receive-pack", strings.NewReader(fmt.Sprintf("%04x%s0000PACK", len(line)+4, line)))
+		req.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+		go p.serve(httptest.NewRecorder(), req, false)
+		synctest.Wait()
+
+		frozen := make(chan error, 1)
+		go func() { frozen <- p.Freeze(remote.ID) }()
+		synctest.Wait()
+		select {
+		case <-frozen:
+			close(release)
+			t.Fatal("freeze acknowledged a push still upstream")
+		default:
+		}
+		close(release)
+		if err := <-frozen; err != nil {
+			t.Fatal(err)
+		}
+		records, err := p.Pushes(remote.ID)
+		if err != nil || len(records) != 1 || !records[0].Accepted {
+			t.Fatal("freeze returned before the accepted push was recorded")
+		}
+		p.Revoke(remote.ID)
+		synctest.Wait()
+	})
 }
 
 func TestRedirectsAndSensitiveResponses(t *testing.T) {
