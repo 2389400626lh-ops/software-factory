@@ -16,15 +16,21 @@
  *   grant as the transport proves it when the attempt is ready for it, and once more before the
  *   assignment is handed out (H8; a quiet worker's long-polled claim makes no other call that
  *   would carry a revocation), its tags, its sandbox providers and harnesses, and the pool's cap.
- *   A grant gone while the request was prepared hands the attempt back (`lease.released`,
- *   `not_allowed`). Admission reads a pool's count and reserves its slot with no other admission
- *   between the two (H5). The grant claims core's lease (holder = the worker), records
- *   `lease.granted` with a lease id naming the full fence, builds the request as the one-process
- *   scheduler did, and opens the lease's access: a git session, a model token, and for a worker
- *   behind the relay a data-plane grant, each lapsing at the lease's expiry (the session one TTL
- *   later) and never past the hard cap. A grant that fails after the claim revokes what it opened
- *   (the data-plane grant too when its install answered as failed) and releases the lease
- *   (`unavailable`).
+ *   A worker behind the relay (a tailnet peer) is assigned work only under its grant as proved
+ *   then: admitted with no way to ask again, its claims are refused, never served from the grant
+ *   its call carried (R1a-H8). A grant gone while the request was prepared hands the attempt back
+ *   (`lease.released`, `not_allowed`). Admission reads a pool's count and reserves its slot with
+ *   no other admission between the two (H5). The grant claims core's lease (holder = the worker),
+ *   records `lease.granted` with a lease id naming the full fence, builds the request as the
+ *   one-process scheduler did, and opens the lease's access: a git session, a model token, and
+ *   for a worker behind the relay a data-plane grant, each lapsing at the lease's expiry (the
+ *   session one TTL later) and never past the hard cap. The lease is renewed every heartbeat from
+ *   its claim until the assignment is handed out (the request's preparation, the grant asked
+ *   again and the access opened can each outlast it), and its fence is renewed once more, last
+ *   (R1d): a lease that ran out meanwhile closes what was opened and refuses (`stale_fence`), so
+ *   no worker starts on a lease the coordinator may already reassign. A grant that fails after
+ *   the claim revokes what it opened (the data-plane grant too when its install answered as
+ *   failed) and releases the lease (`unavailable`).
  * - **Retried claims** (problem 6) are answered from memory, by authenticated worker and claim id,
  *   until the lease's first renewal: only while the lease is live and held by that worker, with
  *   the time left (`remainingMs`). The answer is installed before anything is awaited, so a retry
@@ -51,7 +57,9 @@
  *   worker stopped renewing), and retries every revocation not yet confirmed (H7, R1c): one that
  *   failed (a refusal, or the broker's count of failed upstream revocations), or whose adapter this
  *   process wasn't started with, stays in the lease's record until its own adapter confirms it or
- *   the grant has lapsed (the hard cap and one TTL, or the broker's `pendingUntil`).
+ *   the grant has lapsed: the hard cap and one TTL, except the broker's, whose upstream tokens
+ *   outlive the cap. A broker revocation is kept until the broker confirms it, or until the
+ *   `pendingUntil` it gave for its tokens (R1a-H7, R1c-H3).
  */
 import type { NodeId, Sha256, StageInstance } from "@agentrail/contracts";
 import { type Fence, type Json, requestDigest } from "@agentrail/core";
@@ -127,12 +135,32 @@ export type WorkerGrant = {
 };
 
 /**
- * The worker's grant as the transport proves it now, asked again when one of its claims is about
+ * How to ask the transport for a worker's grant as it stands now, when one of its claims is about
  * to be assigned (R1a-H8): a long-polled claim outlives the authentication its request started
- * with, and a quiet worker makes no other call that would carry a revocation. Undefined: it holds
- * no worker grant now. `unavailable`: that can't be told now (factory-net didn't answer).
+ * with, and a quiet worker makes no other call that would carry a revocation.
+ *
+ * The dispatcher keeps one per worker, from its latest call, so it is plain data (R1d): `proof`
+ * is what the transport proves the worker again from (its identity and the transport fields its
+ * call carried, never the call, whose body may be a 256 MiB upload), and `ask` is the transport's
+ * check, one for every call, so it holds nothing of any one call. `ask` answers undefined when
+ * the worker holds no worker grant now, and `unavailable` when that can't be told now
+ * (factory-net didn't answer).
  */
-export type GrantNow = () => Promise<WorkerGrant | undefined | "unavailable">;
+export type GrantCheck<P = unknown> = {
+  proof: P;
+  ask(proof: P): Promise<WorkerGrant | undefined | "unavailable">;
+};
+
+/** Timers, for tests that drive time. Default `setTimeout`/`clearTimeout`. */
+export type DispatchTimers = {
+  set(fn: () => void, ms: number): unknown;
+  clear(handle: unknown): void;
+};
+
+const REAL_TIMERS: DispatchTimers = {
+  set: (fn, ms) => setTimeout(fn, ms),
+  clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
 
 /** The providers whose sandboxes can reach only the relay (Docker's egress gateway; SSH, ADR-0012). */
 const DEFAULT_DENY = new Set(["docker", "ssh"]);
@@ -211,6 +239,11 @@ export type DispatcherOptions = {
    * claim then (M7).
    */
   onPreparing?(worker: NodeId): void;
+  /**
+   * The timers a lease is renewed with while the dispatcher holds it for its worker: from a
+   * claim until its assignment is handed out, and while a report is checked.
+   */
+  timers?: DispatchTimers;
   onError?(error: unknown): void;
 };
 
@@ -263,9 +296,10 @@ export function createDispatcher(options: DispatcherOptions) {
   const ttl = options.leaseTtlMs ?? 60_000;
   const heartbeatMs = options.heartbeatMs ?? Math.max(1000, Math.floor(ttl / 3));
   const access = options.access ?? {};
+  const timers = options.timers ?? REAL_TIMERS;
   const onError = (e: unknown) => options.onError?.(e);
   /** Each worker's grant as its latest call proved it, and how to ask for it again. */
-  const grants = new Map<NodeId, { grant: WorkerGrant; now?: GrantNow }>();
+  const grants = new Map<NodeId, { grant: WorkerGrant; check?: GrantCheck }>();
   const welcomed = new Map<NodeId, { hello: WorkerHello; pools: readonly string[] }>();
   /** Assignments answered, by worker and claim id, until the lease's first renewal. */
   const replies = new Map<string, Promise<Result<AttemptAssignment | null, WorkerRefusal>>>();
@@ -291,6 +325,55 @@ export function createDispatcher(options: DispatcherOptions) {
    */
   function live(fence: Fence): Promise<{ live: boolean; expires: number }> {
     return store.transaction((tx) => leaseState(tx, fence, clock()));
+  }
+
+  /**
+   * Holds a lease for its worker while the dispatcher works on it: renewed every heartbeat
+   * (each renewal armed when the last one answered, so two never overlap) until `stop`. `renew`
+   * renews it now as well. Once a renewal is refused the lease is `lost`, and `signal` aborts.
+   * `expires`: the latest expiry a renewal gave.
+   */
+  function hold(fence: Fence, expiresAt: number) {
+    const controller = new AbortController();
+    let lost = false;
+    let stopped = false;
+    let expires = expiresAt;
+    let timer: unknown;
+    const renew = async () => {
+      if (lost) return false;
+      const renewed = await core.leases.renew(fence, ttl);
+      if (!renewed.ok) {
+        lost = true;
+        controller.abort();
+        return false;
+      }
+      expires = Math.max(expires, renewed.lease.expires);
+      return true;
+    };
+    const arm = () => {
+      timer = timers.set(() => {
+        void renew()
+          .catch(onError)
+          .finally(() => {
+            if (!stopped && !lost) arm();
+          });
+      }, heartbeatMs);
+    };
+    arm();
+    return {
+      signal: controller.signal,
+      renew,
+      get lost() {
+        return lost;
+      },
+      get expires() {
+        return expires;
+      },
+      stop() {
+        stopped = true;
+        timers.clear(timer);
+      },
+    };
   }
 
   /**
@@ -348,12 +431,13 @@ export function createDispatcher(options: DispatcherOptions) {
    * Opens the lease's access. Each grant's id is kept in the lease's record as it is opened, the
    * data-plane grant's before it is installed (its id is ours, so an install whose answer was lost
    * is revoked too); on any failure the caller closes the lease, which revokes what the record
-   * names and keeps retrying what it couldn't revoke.
+   * names and keeps retrying what it couldn't revoke. Each grant lapses at `expires()` as it
+   * stands when that grant is opened: the lease is renewed while the access is opened.
    */
   async function openAccess(
     record: AccessRecord,
     grant: WorkerGrant,
-    expiresAt: number,
+    expires: () => number,
   ): Promise<Result<AttemptAccess>> {
     const { request, leaseId, cap } = record;
     let git: GitSession | undefined;
@@ -372,7 +456,7 @@ export function createDispatcher(options: DispatcherOptions) {
           upstream: request.repo.cloneUrl,
           pushRefs: request.pushRef ? [request.pushRef] : [],
           credential: (signal) => g.credential(request.repo.slug, signal),
-          expiresAt: Math.min(expiresAt + ttl, cap),
+          expiresAt: Math.min(expires() + ttl, cap),
           maxExpiresAt: cap,
           reach: g.reach(request, grant),
         });
@@ -388,7 +472,7 @@ export function createDispatcher(options: DispatcherOptions) {
           runId: request.runId,
           leaseId,
           stage: request.stage,
-          expiresAt: Math.min(expiresAt, cap),
+          expiresAt: Math.min(expires(), cap),
           cap,
         });
         if (!minted.ok) return failed("mint the model token", minted.error);
@@ -401,7 +485,7 @@ export function createDispatcher(options: DispatcherOptions) {
         const installed = await access.dataPlane.installGrant({
           id,
           peerId: grant.key,
-          expiresAt: Math.min(expiresAt, cap),
+          expiresAt: Math.min(expires(), cap),
           // Without it factory-net fixes the grant's expiry, and no renewal could move it.
           maxExpiresAt: cap,
           ...(git ? { gitSessionId: git.id } : {}),
@@ -549,10 +633,16 @@ export function createDispatcher(options: DispatcherOptions) {
 
   /**
    * When a pending grant has lapsed on its own clock: past the hard cap and the session's one TTL
-   * after it, or the later time its adapter gave (the broker's upstream tokens).
+   * after it, or the later time its adapter gave. Never the broker's on the cap alone (R1a-H7,
+   * R1c-H3): its upstream tokens keep their own expiry, past the lease's cap, so a broker
+   * revocation is owed until the broker confirms it, or gave the time its tokens lapse
+   * (`pendingUntil`) and that time has come. A broker absent at the close is asked when it is back.
    */
-  const lapsed = (r: AccessRecord, kind: GrantKind, now: number) =>
-    now >= Math.max(r.cap + ttl, r.lapses?.[kind] ?? 0);
+  const lapsed = (r: AccessRecord, kind: GrantKind, now: number) => {
+    const until = r.lapses?.[kind];
+    if (kind === "broker") return until !== undefined && now >= until;
+    return now >= Math.max(r.cap + ttl, until ?? 0);
+  };
 
   /** Marks a lease closed with the grants still to revoke; closed once, its first reason kept. */
   async function closed(
@@ -730,16 +820,26 @@ export function createDispatcher(options: DispatcherOptions) {
   }
 
   /**
-   * The worker's grant as it stands now (H8): asked again through the transport when the routes
-   * gave a way to (`GrantNow`), else the grant its latest call proved.
+   * The worker's grant as it stands now (H8): asked again through the transport (`GrantCheck`).
+   * Only a worker that isn't behind the relay (this process's own, a Unix socket's: the grant is
+   * the listener's configuration) may be admitted without one, and keeps the grant its call
+   * proved. A tailnet peer's grant is the directory's, which changes with no call of its own, so
+   * without a check its claims are refused, never assigned under a cached grant (R1a-H8).
    */
   async function grantNow(worker: NodeId): Promise<Result<WorkerGrant, WorkerRefusal>> {
     const admitted = grants.get(worker);
     if (!admitted) return refuse("not_allowed", `${worker} holds no worker grant here.`);
-    if (!admitted.now) return ok(admitted.grant);
-    let now: Awaited<ReturnType<GrantNow>>;
+    const { check } = admitted;
+    if (!check) {
+      if (!admitted.grant.relay) return ok(admitted.grant);
+      return refuse(
+        "not_allowed",
+        `${worker} reaches this coordinator over the tailnet, and its grant can't be proved again here, so it is assigned nothing.`,
+      );
+    }
+    let now: WorkerGrant | undefined | "unavailable";
     try {
-      now = await admitted.now();
+      now = await check.ask(check.proof);
     } catch (error) {
       onError(error);
       now = "unavailable";
@@ -838,130 +938,143 @@ export function createDispatcher(options: DispatcherOptions) {
     }
     const fresh = (await engine.view(v.runId)) ?? v;
     const attempt = fresh.current.kind === "agent" ? fresh.current : cur;
-    // Preparing the request (the repository's base, the inputs) can take a while: the lease is
-    // renewed meanwhile, and checked once more before anything is handed out.
-    let lost = false;
-    let expires = lease.expires;
-    const controller = new AbortController();
-    const renew = async () => {
-      if (lost) return false;
-      const renewed = await core.leases.renew(fence, ttl);
-      if (!renewed.ok) {
-        lost = true;
-        controller.abort();
-        return false;
-      }
-      expires = renewed.lease.expires;
-      return true;
+    // From here until the assignment is handed out the lease is renewed every heartbeat (R1d):
+    // preparing the request (the repository's base, the inputs), asking for the grant again and
+    // opening the access can each take longer than the lease.
+    const held = hold(fence, lease.expires);
+    /** Gives the lease back, renewed no more: the attempt is offered again at once. */
+    const handBack = async () => {
+      held.stop();
+      await engine.handle({
+        key: `release:${leaseId}`,
+        stream,
+        actor: SYSTEM.scheduler,
+        body: { type: "lease_released", stage: attempt.stage, leaseId },
+      });
+      await core.leases.release(fence);
     };
-    const keepAlive = setInterval(() => void renew().catch(onError), heartbeatMs);
+    const ranOut = () =>
+      refuse("stale_fence", "The lease ran out before its assignment was handed out.", {
+        reason: "expired",
+      });
     options.onPreparing?.(worker);
-    let built: Result<AgentStageRequest>;
     try {
-      built = await buildRequest(engine, options.resolveRepo, fresh, attempt, controller.signal);
-    } catch (error) {
-      // Aborted because the lease was lost: nothing of this attempt is the run's.
-      if (lost) return undefined;
-      built = {
-        ok: false,
-        error: {
-          code: error instanceof AgentIOTimeout ? error.code : "request_failed",
-          message: errorText(error),
-        },
-      };
-    } finally {
-      clearInterval(keepAlive);
-    }
-    if (!(await renew())) return undefined;
-    // Asked once more before anything is handed out (H8): the grant may have gone while the
-    // request was prepared. The attempt is offered again at once.
-    const still = await grantNow(worker);
-    if (!still.ok || !fits(still.value, said, spec)) {
-      await engine.handle({
-        key: `release:${leaseId}`,
-        stream,
-        actor: SYSTEM.scheduler,
-        body: { type: "lease_released", stage: attempt.stage, leaseId },
-      });
-      await core.leases.release(fence);
-      kick();
-      return still.ok
-        ? refuse("not_allowed", `${worker}'s grant no longer allows pool ${pool}.`)
-        : still;
-    }
-    const grant = still.value;
-    if (!built.ok) {
-      // As in Phase 1: an attempt whose request can't be built fails, and may be retried.
-      const outcome = {
-        kind: "failed",
-        error: built.error,
-        retryable: true,
-        usage: { costUsd: 0 },
-      };
-      const recorded = await engine.handle(
-        {
-          key: `outcome:${leaseId}`,
-          stream,
-          actor: SYSTEM.scheduler,
-          body: {
-            type: "agent_outcome",
-            stage: attempt.stage,
-            leaseId,
-            outcome,
-          } as unknown as Json,
-        },
+      let built: Result<AgentStageRequest>;
+      try {
+        built = await buildRequest(engine, options.resolveRepo, fresh, attempt, held.signal);
+      } catch (error) {
+        // Aborted because the lease was lost: nothing of this attempt is the run's.
+        if (held.lost) return undefined;
+        built = {
+          ok: false,
+          error: {
+            code: error instanceof AgentIOTimeout ? error.code : "request_failed",
+            message: errorText(error),
+          },
+        };
+      }
+      if (!(await held.renew())) return undefined;
+      // Asked once more before anything is handed out (H8): the grant may have gone while the
+      // request was prepared. The attempt is offered again at once.
+      const still = await grantNow(worker);
+      if (!still.ok || !fits(still.value, said, spec)) {
+        await handBack();
+        kick();
+        return still.ok
+          ? refuse("not_allowed", `${worker}'s grant no longer allows pool ${pool}.`)
+          : still;
+      }
+      const grant = still.value;
+      if (!built.ok) {
+        // As in Phase 1: an attempt whose request can't be built fails, and may be retried.
+        const outcome = {
+          kind: "failed",
+          error: built.error,
+          retryable: true,
+          usage: { costUsd: 0 },
+        };
+        const recorded = await engine.handle(
+          {
+            key: `outcome:${leaseId}`,
+            stream,
+            actor: SYSTEM.scheduler,
+            body: {
+              type: "agent_outcome",
+              stage: attempt.stage,
+              leaseId,
+              outcome,
+            } as unknown as Json,
+          },
+          fence,
+        );
+        held.stop();
+        await core.leases.release(fence);
+        if (!recorded.ok)
+          onError(new Error(`outcome for ${leaseId} not recorded: ${recorded.error}`));
+        return undefined;
+      }
+      // The fence before anything is opened: the grant check may have outlasted the lease.
+      if (!(await held.renew())) return ranOut();
+      const request = built.value;
+      const now = clock();
+      const record: AccessRecord = {
+        leaseId,
         fence,
-      );
-      await core.leases.release(fence);
-      if (!recorded.ok)
-        onError(new Error(`outcome for ${leaseId} not recorded: ${recorded.error}`));
-      return undefined;
+        worker,
+        claimId,
+        runId: v.runId,
+        stage: attempt.stage,
+        pool,
+        request,
+        grantedAt: now,
+        cap: hardCap(now, request),
+        trusted: grant.trusted,
+        renewed: false,
+        broker: access.broker !== undefined,
+      };
+      await records.granted(record);
+      const openedFrom = held.expires;
+      // Each grant lapses where the lease stands when it is opened (the renewals go on meanwhile).
+      const opened = await openAccess(record, grant, () => held.expires);
+      if (!opened.ok) {
+        held.stop();
+        await close((await records.get(leaseId)) ?? record, "failed", false);
+        await handBack();
+        return refuse(
+          "unavailable",
+          `The attempt's access couldn't be granted: ${opened.error.message}`,
+          { retryAfterMs: heartbeatMs },
+        );
+      }
+      // The fence last, renewed, just before the assignment is handed out (R1d): a worker never
+      // starts on a lease the coordinator is already free to reassign. A lease that ran out
+      // closes everything opened for it.
+      const verified = async () => {
+        if (await held.renew()) return true;
+        await close((await records.get(leaseId)) ?? record, "expired", false);
+        return false;
+      };
+      if (!(await verified())) return ranOut();
+      // An opening slower than a heartbeat moves the access on with the lease, as a renewal
+      // would, so it outlasts the worker's first renewal (which moves it again); the fence is
+      // then renewed once more. A grant that isn't moved is reported, as a renewal's is.
+      if (held.expires - openedFrom > heartbeatMs) {
+        await extendAccess((await records.get(leaseId)) ?? record, held.expires);
+        if (!(await verified())) return ranOut();
+      }
+      const expires = held.expires;
+      const leaseGrant: LeaseGrant = {
+        leaseId,
+        fence,
+        expiresAt: expires,
+        ttlMs: ttl,
+        remainingMs: Math.max(0, expires - clock()),
+        heartbeatMs,
+      };
+      return ok({ claimId, lease: leaseGrant, request, access: opened.value });
+    } finally {
+      held.stop();
     }
-    const request = built.value;
-    const now = clock();
-    const record: AccessRecord = {
-      leaseId,
-      fence,
-      worker,
-      claimId,
-      runId: v.runId,
-      stage: attempt.stage,
-      pool,
-      request,
-      grantedAt: now,
-      cap: hardCap(now, request),
-      trusted: grant.trusted,
-      renewed: false,
-      broker: access.broker !== undefined,
-    };
-    await records.granted(record);
-    const opened = await openAccess(record, grant, expires);
-    if (!opened.ok) {
-      await close((await records.get(leaseId)) ?? record, "failed", false);
-      await engine.handle({
-        key: `release:${leaseId}`,
-        stream,
-        actor: SYSTEM.scheduler,
-        body: { type: "lease_released", stage: attempt.stage, leaseId },
-      });
-      await core.leases.release(fence);
-      return refuse(
-        "unavailable",
-        `The attempt's access couldn't be granted: ${opened.error.message}`,
-        {
-          retryAfterMs: heartbeatMs,
-        },
-      );
-    }
-    const leaseGrant: LeaseGrant = {
-      leaseId,
-      fence,
-      expiresAt: expires,
-      ttlMs: ttl,
-      remainingMs: Math.max(0, expires - clock()),
-      heartbeatMs,
-    };
-    return ok({ claimId, lease: leaseGrant, request, access: opened.value });
   }
 
   /** A claim retried with an id this process answered: the same assignment, while it is live. */
@@ -1175,19 +1288,7 @@ export function createDispatcher(options: DispatcherOptions) {
     // The fence first, renewed: a new report needs a live lease, kept alive while it is checked.
     const first = await core.leases.renew(fence, ttl);
     if (!first.ok) return staleReport(rec);
-    let lost = false;
-    const controller = new AbortController();
-    const finalizing = setInterval(() => {
-      void core.leases
-        .renew(fence, ttl)
-        .then((r) => {
-          if (!r.ok && !lost) {
-            lost = true;
-            controller.abort();
-          }
-        })
-        .catch(onError);
-    }, heartbeatMs);
+    const held = hold(fence, first.lease.expires);
     try {
       const snapshot = await freezeAndSnapshot(rec);
       if (!snapshot.ok) return snapshot;
@@ -1227,14 +1328,11 @@ export function createDispatcher(options: DispatcherOptions) {
         });
       let settlement: Awaited<ReturnType<typeof toBody>>;
       try {
-        settlement = await agentIO(
-          "outcome_timeout",
-          "prepare attempt outcome",
-          controller.signal,
-          () => toBody(engine, outcome),
+        settlement = await agentIO("outcome_timeout", "prepare attempt outcome", held.signal, () =>
+          toBody(engine, outcome),
         );
       } catch (error) {
-        if (controller.signal.aborted) return staleReport(rec);
+        if (held.signal.aborted) return staleReport(rec);
         if (!(error instanceof AgentIOTimeout)) throw error;
         settlement = {
           body: {
@@ -1281,7 +1379,7 @@ export function createDispatcher(options: DispatcherOptions) {
       await core.leases.release(fence);
       return ok({ leaseId, duplicate: false });
     } finally {
-      clearInterval(finalizing);
+      held.stop();
     }
   }
 
@@ -1624,11 +1722,14 @@ export function createDispatcher(options: DispatcherOptions) {
     ...service,
     /**
      * Who the transport proved a worker is, and what its grant allows. Called before each call.
-     * `now`: how to ask for its grant again when one of its claims is about to be assigned (H8).
+     * `check`: how to ask for its grant again when one of its claims is about to be assigned (H8);
+     * required for a worker behind the relay, whose claims are refused without one.
      */
-    admit(worker: NodeId, grant: WorkerGrant, now?: GrantNow) {
-      grants.set(worker, now ? { grant, now } : { grant });
+    admit<P>(worker: NodeId, grant: WorkerGrant, check?: GrantCheck<P>) {
+      grants.set(worker, check ? { grant, check } : { grant });
     },
+    /** What is kept for a worker between its calls: its grant and its check (tests, the node list). */
+    admitted: (worker: NodeId) => grants.get(worker),
     sweep,
     blobs,
     kick,
