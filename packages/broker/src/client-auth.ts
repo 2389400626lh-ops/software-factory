@@ -104,7 +104,9 @@ export async function authenticateClient(
   if (typeof jti !== "string" || jti.length === 0 || jti.length > 256) {
     return err(oauthError("invalid_client", "client assertion has no usable jti"));
   }
-  if (!options.replay.claim(`${client.clientId}\n${jti}`, exp + 5, options.now)) {
+  if (
+    !options.replay.claim(JSON.stringify(["client", client.clientId, jti]), exp + 5, options.now)
+  ) {
     return err(oauthError("invalid_client", "client assertion replayed"));
   }
   return ok(client);

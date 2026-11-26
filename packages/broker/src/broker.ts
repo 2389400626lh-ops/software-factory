@@ -1,6 +1,6 @@
 import type { JSONWebKeySet } from "jose";
 import { type AdminCommand, type RequiredConnection, verifyAdminCommand } from "./admin.ts";
-import { createReplayCache } from "./client-auth.ts";
+import { createReplayCache, type ReplayCache } from "./client-auth.ts";
 import {
   type AuditEvent,
   type ExchangeContext,
@@ -8,6 +8,7 @@ import {
   type GatewayClient,
 } from "./exchange.ts";
 import { type KeyResolver, publicJwks, type SigningKey } from "./keys.ts";
+import { leaseScope } from "./lease.ts";
 import { jsonResponse, oauthError, oauthErrorResponse, TOKEN_EXCHANGE_GRANT } from "./oauth.ts";
 import { createRunRegistry, type RunRegistry } from "./runs.ts";
 import type { Secret } from "./secret.ts";
@@ -26,6 +27,7 @@ export interface BrokerConfig {
   /** The coordinator that signs run tokens and admin commands. */
   readonly runIssuer: string;
   readonly runKeys: KeyResolver;
+  readonly replay?: ReplayCache;
   /** Gateways allowed to exchange tokens. */
   readonly gateways: readonly GatewayClient[];
   /** Upstream MCP servers the broker can mint tokens for. */
@@ -98,6 +100,10 @@ export interface Broker {
    * that have not been acknowledged yet.
    */
   endRun(runId: string): Promise<EndRunResult>;
+  revokeLease(runId: string, leaseId: string): Promise<RevocationResult>;
+  /** Resolve the token's lease from its registered jti and revoke all access on that lease. */
+  revokeLeaseByTokenId(jti: string): Promise<EndRunResult>;
+  renewLease(runId: string, leaseId: string, expiresAt: number): boolean;
   /** The broker's public keys, for upstream authorization servers. */
   jwks(): JSONWebKeySet;
 }
@@ -105,6 +111,24 @@ export interface Broker {
 const MAX_BODY_BYTES = 64 * 1024;
 
 export function createBroker(config: BrokerConfig): Broker {
+  return buildBroker(config);
+}
+
+/** Phase 2 entry point. Supply separate coordinator verification sets for the two purposes. */
+export function createLeaseBroker(
+  config: BrokerConfig & {
+    adminKeys: KeyResolver;
+    runs: RunRegistry;
+    vault: GrantVault;
+    replay: ReplayCache;
+  },
+): Broker {
+  if (!config.adminKeys || config.adminKeys === config.runKeys)
+    throw new TypeError("separate run and admin keys required");
+  return buildBroker(config, config.adminKeys);
+}
+
+function buildBroker(config: BrokerConfig, adminKeys?: KeyResolver): Broker {
   const now = config.now ?? (() => Math.floor(Date.now() / 1000));
   const audit = config.audit ?? (() => undefined);
   const vault = config.vault ?? createMemoryVault();
@@ -126,14 +150,15 @@ export function createBroker(config: BrokerConfig): Broker {
     runIssuer: config.runIssuer,
     runKeys: config.runKeys,
     gateways: new Map(config.gateways.map((gateway) => [gateway.clientId, gateway])),
-    replay: createReplayCache(),
+    requireLease: adminKeys !== undefined,
+    replay: config.replay ?? createReplayCache(),
     runs,
     resources,
     tokens,
     maxTokenTtlSeconds: config.maxTokenTtlSeconds ?? 300,
     audit,
   };
-  const adminReplay = createReplayCache();
+  const adminReplay = config.replay ?? createReplayCache();
 
   const broker: Broker = {
     async connect(key, grant) {
@@ -202,7 +227,17 @@ export function createBroker(config: BrokerConfig): Broker {
         });
         return { status: "needs_connection", missing };
       }
-      if (runs.register({ runId: run.id, jti: run.jti, exp: run.exp }) === "ended") {
+      if (
+        (adminKeys && !run.lease) ||
+        (run.lease &&
+          (run.lease.startedAt > now() || run.lease.expiresAt <= now() || run.exp <= now())) ||
+        runs.register({
+          runId: run.id,
+          jti: run.jti,
+          exp: run.exp,
+          ...(run.lease && { lease: run.lease }),
+        }) === "ended"
+      ) {
         audit({ at: now(), event: "run.start_refused", run_id: run.id, reason: "run_ended" });
         return { status: "run_ended" };
       }
@@ -210,12 +245,32 @@ export function createBroker(config: BrokerConfig): Broker {
       return { status: "registered" };
     },
 
+    renewLease(runId, leaseId, expiresAt) {
+      return runs.renewLease(runId, leaseId, expiresAt, now());
+    },
+    async revokeLeaseByTokenId(jti) {
+      const leases = runs.leasesForToken(jti);
+      return {
+        known: leases.length > 0,
+        ...combineRevocations(
+          await Promise.all(leases.map(({ runId, leaseId }) => broker.revokeLease(runId, leaseId))),
+        ),
+      };
+    },
+    async revokeLease(runId, leaseId) {
+      runs.revokeLease(runId, leaseId);
+      return tokens.revokeRun(leaseScope(runId, leaseId));
+    },
     async endRun(runId) {
       // Mark the run dead first, so nothing new is issued while tokens are revoked.
       const known = runs.end(runId);
       const result = { known, ...(await tokens.revokeRun(runId)) };
-      audit({ at: now(), event: "run.ended", run_id: runId, detail: result });
-      return result;
+      const batches = await Promise.all(
+        runs.leaseIds(runId).map((id) => tokens.revokeRun(leaseScope(runId, id))),
+      );
+      const summary = { known, ...combineRevocations([result, ...batches]) };
+      audit({ at: now(), event: "run.ended", run_id: runId, detail: summary });
+      return summary;
     },
 
     jwks() {
@@ -280,7 +335,7 @@ export function createBroker(config: BrokerConfig): Broker {
         : await verifyAdminCommand(token, {
             issuer: config.runIssuer,
             brokerIssuer: issuer,
-            keys: config.runKeys,
+            keys: adminKeys ?? config.runKeys,
             replay: adminReplay,
             now: now(),
           });
@@ -291,11 +346,43 @@ export function createBroker(config: BrokerConfig): Broker {
     if (command.value.cmd === "run.end") {
       return jsonResponse(200, { status: "ended", ...(await broker.endRun(command.value.run.id)) });
     }
+    if (command.value.cmd === "lease.revoke_by_token") {
+      return jsonResponse(200, {
+        status: "revoked",
+        ...(await broker.revokeLeaseByTokenId(command.value.tokenId)),
+      });
+    }
+    if (command.value.cmd === "lease.renew") {
+      const { id, leaseId, expiresAt } = command.value.run;
+      const renewed = broker.renewLease(id, leaseId, expiresAt);
+      return jsonResponse(renewed ? 200 : 409, { renewed });
+    }
+    if (command.value.cmd === "lease.revoke") {
+      return jsonResponse(200, {
+        status: "revoked",
+        ...(await broker.revokeLease(command.value.run.id, command.value.run.leaseId)),
+      });
+    }
     const started = await broker.startRun(command.value.run);
     return jsonResponse(started.status === "registered" ? 200 : 409, started);
   }
 
   return broker;
+}
+
+function combineRevocations(batches: RevocationResult[]): RevocationResult {
+  let revoked = 0,
+    failed = 0,
+    pending = 0;
+  let pendingUntil: number | undefined;
+  for (const batch of batches) {
+    revoked += batch.revoked;
+    failed += batch.failed;
+    pending += batch.pending;
+    if (batch.pendingUntil !== undefined)
+      pendingUntil = Math.max(pendingUntil ?? 0, batch.pendingUntil);
+  }
+  return { revoked, failed, pending, ...(pendingUntil !== undefined && { pendingUntil }) };
 }
 
 /** Reads a request body as text, refusing anything over the limit. */

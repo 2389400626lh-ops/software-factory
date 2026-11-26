@@ -1,4 +1,5 @@
 import type { Secret } from "./secret.ts";
+import type { IssuanceJournal } from "./upstream.ts";
 
 /** A connection is identified the way the plan says (§5.6): issuer, subject, resource. */
 export interface GrantKey {
@@ -22,6 +23,7 @@ export interface Grant {
  * Async because real backends are: the OS keychain, an age file or a KMS.
  */
 export interface GrantVault {
+  readonly journal?: IssuanceJournal;
   get(key: GrantKey): Promise<Grant | undefined>;
   put(key: GrantKey, grant: Grant): Promise<void>;
   delete(key: GrantKey): Promise<void>;
