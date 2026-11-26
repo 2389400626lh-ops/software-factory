@@ -5,6 +5,7 @@ import { cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
+import { parse, stringify } from "yaml";
 import { PORTS } from "../../../spikes/gateway/src/config.ts";
 import { generateGatewayConfig, lintGatewayConfig, PINNED_GATEWAY_IMAGE } from "../src/index.ts";
 import { spikeDeployment } from "./fixtures.ts";
@@ -54,6 +55,20 @@ async function stage(root: string, cwd: string) {
         .replaceAll(/127\.0\.0\.1:\d+:(\d+)/g, "127.0.0.1::$1")
         .replaceAll("../../node_modules:", `\${SF_P2_GATEWAY_REPO}/node_modules:`)
         .replaceAll("../../packages/broker:", `\${SF_P2_GATEWAY_REPO}/packages/broker:`);
+    }
+    if (path === "docker-compose.yaml") {
+      // Put the mock MCP endpoints and gateway on the same loopback interface.
+      // Keep the spike's resource IDs and DNS names for the broker and negative controls.
+      const compose = parse(source, { merge: true });
+      const owner = compose.services["upstream-tracker"];
+      owner.networks = { default: { aliases: ["upstream-wiki", "gateway"] } };
+      for (const name of ["upstream-wiki", "gateway"]) {
+        const service = compose.services[name];
+        owner.ports.push(...service.ports);
+        delete service.ports;
+        service.network_mode = "service:upstream-tracker";
+      }
+      source = stringify(compose);
     }
     await writeFile(join(cwd, path), source);
   }
@@ -114,7 +129,7 @@ async function runSuite() {
       const address = run(`discover ${service} port`, "docker", [
         ...stack,
         "port",
-        service,
+        key === "wiki" || key === "gateway" ? services.tracker : service,
         String(port),
       ]);
       const bound = /^127\.0\.0\.1:([1-9]\d*)$/.exec(address);

@@ -60,8 +60,8 @@ export interface GatewaySupervisorOptions {
   readonly network: string;
   /** Host path to the gateway client's broker signing key, provided by the coordinator. */
   readonly signingKeyFile: string;
-  /** Loopback port. Omit or use 0 for Docker to choose a free port. */
-  readonly hostPort?: number;
+  /** Fixed loopback port shared by every supervised launch. */
+  readonly hostPort: number;
   /** Defaults to the ADR-0006 pin. Any other reference is rejected. */
   readonly image?: string;
 }
@@ -103,6 +103,7 @@ export async function superviseGateway(
   options: GatewaySupervisorOptions,
   docker: GatewayDockerRunner,
   signal: AbortSignal,
+  now = () => performance.now(),
 ): Promise<GatewayResult<undefined, SupervisorCode>> {
   const image = options.image ?? PINNED_GATEWAY_IMAGE;
   // Keep one session key for this configuration across supervised restarts.
@@ -110,14 +111,14 @@ export async function superviseGateway(
   const runtime = lintGatewayRuntime({ image, env });
   if (!runtime.ok) return runtime;
 
-  const hostPort = options.hostPort ?? 0;
+  const hostPort = options.hostPort;
   if (
     !DOCKER_NAME.test(options.name) ||
     !DOCKER_NAME.test(options.network) ||
     !isAbsolute(options.signingKeyFile) ||
     /[\0\r\n]/.test(options.signingKeyFile) ||
     !Number.isInteger(hostPort) ||
-    hostPort < 0 ||
+    hostPort < 1 ||
     hostPort > 65535
   ) {
     return { ok: false, error: { code: "invalid_launch" } };
@@ -153,12 +154,14 @@ export async function superviseGateway(
       return { ok: false, error: { code: "start_failed" } };
     }
 
+    const started = now();
     let waitFailed = false;
     try {
       if (!signal.aborted) await docker.wait(id, signal);
     } catch {
       waitFailed = !signal.aborted;
     }
+    if (now() - started >= 60_000) exits = 0;
     try {
       await docker.remove(id);
     } catch {

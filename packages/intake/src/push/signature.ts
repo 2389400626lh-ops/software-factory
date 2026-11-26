@@ -110,6 +110,7 @@ type AdapterOptions = {
 export type PushAdapter = Omit<IntakeAdapter, "verify"> & {
   verify(delivery: InboundDelivery, secrets: SourceSecrets, now: number): VerifyResult;
   authenticate(delivery: InboundDelivery, secrets: SourceSecrets): VerifyResult;
+  readonly defaultMaxAgeMs?: number;
   freshness(delivery: VerifiedDelivery, now: number, maxAgeMs?: number): Refusal | undefined;
 };
 
@@ -157,7 +158,12 @@ export function signedAdapter(options: AdapterOptions): PushAdapter {
         ? epochSeconds(Number(timestamp))
         : proof.signedAt;
     const claimed = inbound.headers["sentry-hook-resource"];
-    if (options.provider === "sentry" && claimed !== undefined && claimed !== resource)
+    if (
+      options.provider === "sentry" &&
+      resource !== undefined &&
+      claimed !== undefined &&
+      claimed !== resource
+    )
       return refuse("inconsistent", "Sentry resource header disagrees with the signed payload");
 
     return {
@@ -200,6 +206,7 @@ export function signedAdapter(options: AdapterOptions): PushAdapter {
   return {
     provider: options.provider,
     types: options.types,
+    ...(options.maxAgeMs !== undefined && { defaultMaxAgeMs: options.maxAgeMs }),
     authenticate,
     freshness,
     verify(delivery, secrets, now) {

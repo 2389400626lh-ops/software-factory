@@ -52,6 +52,10 @@ for (const kind of ["memory", "sqlite"]) {
     return { app, sweep, conn, clock, post, endpoint, url, client: relayClient(conn, endpoint) };
   }
   describe(kind, () => {
+    it("stops when the durable cursor exceeds the relay head", async () => {
+      const w = await world();
+      await expect(w.client.pull(1)).rejects.toThrow("ahead");
+    });
     it("round trips original bytes, source and provider headers through a long poll", async () => {
       const w = await world(),
         bytes = Uint8Array.from([0, 255, 128, 13, 10]);
@@ -224,6 +228,7 @@ for (const kind of ["memory", "sqlite"]) {
       s.sweep(1 + retention.ageMs);
       expect(s.pull("a", 0, 1 + retention.ageMs)).toEqual({
         deliveries: [],
+        head: 1051,
         dropped: 51,
         missing: [{ from: 1002, through: 1051 }],
       });
@@ -277,7 +282,12 @@ it("SQLite keeps endpoint sequences, deliveries, drops and replay protection acr
       ).through,
     ).toBe(2);
     expect(events).toEqual(["loss 1-1", "delivery 2"]);
-    expect(next.pull(endpointId, 0, now())).toEqual({ deliveries: [], missing: [], dropped: 1 });
+    expect(next.pull(endpointId, 0, now())).toEqual({
+      head: 2,
+      deliveries: [],
+      missing: [],
+      dropped: 1,
+    });
     next.append(endpointId, p);
     expect(next.pull(endpointId, 0, 0).deliveries[0]?.seq).toBe(3);
   } finally {
@@ -327,6 +337,7 @@ it("halts at a gap inside a page even if the relay advertises a larger next curs
         }
         return Response.json({
           deliveries: [1, 3].map((seq) => ({ seq, receivedAt: 0, headers: {}, body: "" })),
+          head: 3,
           next: 99,
           missing: [],
           dropped: 0,
@@ -344,4 +355,41 @@ it("halts at a gap inside a page even if the relay advertises a larger next curs
   ).toEqual({ through: 1, gap: 2, dropped: 0 });
   expect(committed).toEqual([1]);
   expect(acks).toEqual([{ through: 1 }]);
+});
+
+it("refuses non-loopback HTTP before sending a registration credential", async () => {
+  let sent = false;
+  await expect(
+    registerEndpoint(
+      {
+        origin: "http://127.0.0.1.example.test",
+        fetch: () => {
+          sent = true;
+          return Response.json({});
+        },
+      },
+      "source",
+      accountToken,
+    ),
+  ).rejects.toThrow("HTTPS");
+  expect(sent).toBe(false);
+});
+it("limits a streamed page before attempting JSON parsing", async () => {
+  let cancelled = false,
+    chunks = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(c) {
+      if (++chunks > 40) c.close();
+      else c.enqueue(new Uint8Array(1024 * 1024));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const client = relayClient(
+    { origin, fetch: () => new Response(stream) },
+    { endpointId: "1".repeat(32), sourceId: "source", privateKey: generateRelayKeys().privateKey },
+  );
+  await expect(client.pull(0)).rejects.toThrow("too large");
+  expect(cancelled).toBe(true);
 });

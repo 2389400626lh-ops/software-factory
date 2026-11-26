@@ -306,3 +306,37 @@ describe("push source matcher", () => {
     }
   });
 });
+
+it("prunes completed admissions past the configured age and retains pending work", async () => {
+  const intake = matcher([
+    { ...pdSource, workflow: "dev.issue-to-pr", filter: { ...pdSource.filter, maxAge: "2m" } },
+  ]);
+  const delivery = inbound("checkout_pd", pagerduty, "pagerduty");
+  const event = observation(intake, delivery);
+  const root = mkdtempSync(join(tmpdir(), "intake-age-"));
+  try {
+    const store = openPushAdmissionStore(root);
+    const { coordinator } = await setup();
+    const pending = intake.match(
+      { ...event, deliveryId: `${event.deliveryId}-pending` },
+      directory,
+    );
+    store.commit(pending);
+    expect((await intake.processDelivery(delivery, now, directory, coordinator, store)).ok).toBe(
+      true,
+    );
+    expect(store.get(event.deliveryId)?.completed).toBe(true);
+    const result = await intake.processDelivery(
+      delivery,
+      now + 120001,
+      directory,
+      coordinator,
+      store,
+    );
+    expect(result).toMatchObject({ ok: false, error: { code: "stale" } });
+    expect(store.get(event.deliveryId)).toBeUndefined();
+    expect([...store.pending()]).toEqual([pending]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

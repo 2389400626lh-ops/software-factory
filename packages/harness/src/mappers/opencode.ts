@@ -266,6 +266,7 @@ export function createOpenCodeJsonMapper(options: OpenCodeMapperOptions = {}): P
   };
 
   return {
+    emitUnknownRecords: true,
     map(rec) {
       switch (rec.type) {
         case "step_start":

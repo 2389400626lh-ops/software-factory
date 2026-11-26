@@ -1,7 +1,7 @@
 import type { InboundDelivery } from "@agentrail/intake";
+import { readBytes } from "./body.ts";
 import { generateRelayKeys, signedHeaders } from "./signing.ts";
-
-import type { MissingRange } from "./storage.ts";
+import { type MissingRange, pageSize } from "./storage.ts";
 
 export type RelayLoss = MissingRange & { endpointId: string; sourceId: string };
 type FetchRelay = (req: Request) => Promise<Response> | Response;
@@ -20,6 +20,16 @@ async function send(
   url: URL,
   init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal },
 ) {
+  if (
+    url.protocol !== "https:" &&
+    !(
+      url.protocol === "http:" &&
+      (url.hostname === "localhost" ||
+        url.hostname === "[::1]" ||
+        /^127(?:\.\d{1,3}){3}$/.test(url.hostname))
+    )
+  )
+    throw Error("Relay requires HTTPS outside loopback");
   const response = await (conn.fetch ?? fetch)(
     new Request(url.href, { ...init, redirect: "error" }),
   );
@@ -28,6 +38,11 @@ async function send(
     throw Error(`Relay returned HTTP ${response.status}`);
   }
   return response;
+}
+async function boundedJson(response: Response, limit: number) {
+  const bytes = await readBytes(response, limit);
+  if (!bytes) throw Error("Relay response too large");
+  return JSON.parse(bytes.toString("utf8"));
 }
 export async function registerEndpoint(
   conn: RelayConnection,
@@ -40,7 +55,7 @@ export async function registerEndpoint(
     headers: { authorization: `Bearer ${accountToken}`, "content-type": "application/json" },
     body: JSON.stringify({ publicKey }),
   });
-  const { endpointId, url } = (await response.json()) as Record<string, unknown>;
+  const { endpointId, url } = (await boundedJson(response, 4096)) as Record<string, unknown>;
   if (
     typeof endpointId !== "string" ||
     !/^[0-9a-f]{32}$/.test(endpointId) ||
@@ -76,20 +91,28 @@ export function relayClient(conn: RelayConnection, endpoint: RelayEndpoint) {
       undefined,
       signal,
     );
-    const page = (await response.json()) as Record<string, unknown>;
+    // Up to sixteen 1 MiB bodies, base64 encoded, plus headers and JSON framing.
+    const page = (await boundedJson(response, 24 * 1024 * 1024)) as Record<string, unknown>;
     if (
       !Array.isArray(page?.deliveries) ||
+      page.deliveries.length > pageSize ||
+      typeof page.head !== "number" ||
+      !Number.isSafeInteger(page.head) ||
+      page.head < 0 ||
       typeof page.dropped !== "number" ||
       !Number.isSafeInteger(page.dropped) ||
       page.dropped < 0
     )
       throw Error("Invalid relay page");
+    if (after > page.head) throw Error("Coordinator cursor is ahead of relay head");
+    const head = page.head;
     const deliveries: { seq: number; delivery: InboundDelivery }[] = page.deliveries.map(
       (d: Record<string, unknown>) => {
         if (
           typeof d?.seq !== "number" ||
           !Number.isSafeInteger(d.seq) ||
           d.seq < 1 ||
+          d.seq > head ||
           typeof d.receivedAt !== "number" ||
           !Number.isSafeInteger(d.receivedAt) ||
           typeof d.body !== "string" ||
@@ -121,6 +144,7 @@ export function relayClient(conn: RelayConnection, endpoint: RelayEndpoint) {
         !Number.isSafeInteger(range?.from) ||
         !Number.isSafeInteger(range.through) ||
         range.from <= last ||
+        range.through > head ||
         range.through < range.from ||
         deliveries.some((d) => d.seq >= range.from && d.seq <= range.through)
       )

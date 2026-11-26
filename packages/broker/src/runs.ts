@@ -11,7 +11,7 @@ export interface RunRegistration {
 
 export interface RunRegistry {
   register(run: RunRegistration): "registered" | "ended";
-  end(runId: string): boolean;
+  end(runId: string, upstreamExpiry?: number): boolean;
   status(runId: string, jti: string, leaseId?: string, exp?: number): RunStatus;
   revokeLease(runId: string, leaseId: BrokerLease["id"]): void;
   leaseIds(runId: string): string[];
@@ -22,6 +22,7 @@ export interface RunRegistry {
 
 export interface RunRecord {
   ended: boolean;
+  upstreamExpiry?: number;
   tokens: Map<string, { exp: number; leaseId?: string }>;
   leases: { id: string; cap: number; expiresAt: number; revoked: boolean; tokenIds: string[] }[];
 }
@@ -46,8 +47,10 @@ export function createRunRegistry(store: RunStore = new Map<string, RunRecord>()
         const cap = leaseCap(lease);
         const previous = entry.leases.find(({ id }) => id === lease.id);
         if (exp > cap || previous?.revoked || (previous && previous.cap !== cap)) return "ended";
-        if (previous && previous.expiresAt !== Math.min(cap, lease.expiresAt)) return "ended";
-        if (!previous)
+        if (previous) {
+          previous.expiresAt = Math.max(previous.expiresAt, Math.min(cap, lease.expiresAt));
+          if (!previous.tokenIds.includes(jti)) previous.tokenIds.push(jti);
+        } else
           entry.leases.push({
             id: lease.id,
             cap,
@@ -55,19 +58,19 @@ export function createRunRegistry(store: RunStore = new Map<string, RunRecord>()
             revoked: false,
             tokenIds: [jti],
           });
-        else if (!previous.tokenIds.includes(jti)) previous.tokenIds.push(jti);
       }
       const previous = entry.tokens.get(jti);
-      if (previous)
-        return previous.leaseId === lease?.id && previous.exp === exp ? "registered" : "ended";
+      if (previous && (previous.leaseId !== lease?.id || previous.exp !== exp)) return "ended";
       entry.tokens.set(jti, { exp, ...(lease && { leaseId: lease.id }) });
       store.set(runId, entry);
       return "registered";
     },
-    end(runId) {
+    end(runId, upstreamExpiry) {
       const known = store.get(runId) !== undefined;
       const entry = read(runId);
       entry.ended = true;
+      if (upstreamExpiry)
+        entry.upstreamExpiry = Math.max(entry.upstreamExpiry ?? 0, upstreamExpiry);
       entry.tokens.clear();
       store.set(runId, entry);
       return known;

@@ -10,7 +10,7 @@ profiles without MCP grants.
 trusted deployment. It rejects extra fields, duplicate YAML keys and aliases.
 `lintGatewayRuntime` checks the image pin and launch environment, including
 `SESSION_KEY`. The broker token endpoint uses the HTTP exchange configuration
-from ADR-0006.
+from ADR-0006. MCP endpoint URLs require HTTPS outside loopback.
 
 `superviseGateway(options, runner, signal)` generates and lints the config
 before launching the pinned agentgateway image. The injected Docker runner
@@ -19,8 +19,8 @@ waits on and removes containers by ID. The runner should make the key readable
 by the container user and keep launch data out of diagnostics. The supervisor
 removes an exited container before allowing up to three restarts, keeps the
 session key across those restarts and removes the current container when
-cancelled. Supply a fixed loopback port if callers need the same address across
-restarts. With port 0, discover the assigned port on each launch.
+cancelled. Supply a fixed loopback port for all launches. A minute of uninterrupted
+uptime resets the restart budget.
 
 ## Verification
 

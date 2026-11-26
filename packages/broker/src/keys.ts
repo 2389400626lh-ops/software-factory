@@ -83,7 +83,7 @@ export type JwksSource =
       readonly fetch?: (url: string, init: RequestInit) => Promise<Response>;
     };
 
-export type KeyResolver = JWTVerifyGetKey;
+export type KeyResolver = JWTVerifyGetKey & { readonly jwks?: () => JSONWebKeySet | undefined };
 
 export function keyResolver(source: JwksSource): KeyResolver {
   if ("jwks" in source) {
@@ -139,6 +139,6 @@ export function createSigningKeyRing(
       current = next;
     },
     jwks,
-    resolve,
+    resolve: Object.assign(resolve, { jwks }),
   };
 }

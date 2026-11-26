@@ -404,6 +404,7 @@ function independentChannel(
 ) {
   if (directory?.mode !== "team" || !effectiveExclusions(detail.exclude).includes("requester"))
     return true;
+  if (requester.kind === "system") return true;
   if (requester.kind !== "user") return false;
   if (directory.user(requester.id)) return true;
   if (channel === "github_review") return /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(requester.id);
@@ -498,8 +499,7 @@ function decide(
     directory?.mode === "team"
       ? actor.kind === "user" &&
         parties.requester.kind === "user" &&
-        actor.id === parties.requester.id &&
-        directory.user(actor.id)?.status === "active"
+        actor.id === parties.requester.id
       : samePrincipal(actor, parties.requester);
   // Phase 0 rule: the requester may withdraw their own request (reject), or answer (respond),
   // even when separation of duties keeps them from approving. Neither can satisfy anything.

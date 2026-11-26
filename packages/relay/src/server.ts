@@ -1,31 +1,11 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { Hono } from "hono";
+import { readBytes } from "./body.ts";
 import { authenticate, publicEd25519 } from "./signing.ts";
 import type { RelayStore } from "./storage.ts";
 
 const mib = 1024 * 1024;
-async function readBytes(req: Request, limit: number) {
-  if (Number(req.headers.get("content-length")) > limit) return;
-  const reader = req.body?.getReader();
-  if (!reader) return Buffer.alloc(0);
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return Buffer.concat(chunks, size);
-      size += value.byteLength;
-      if (size > limit) {
-        void reader.cancel().catch(() => {});
-        return;
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
 function json(bytes: Uint8Array) {
   try {
     return JSON.parse(Buffer.from(bytes).toString());
@@ -127,6 +107,7 @@ export function createRelayApp(options: RelayOptions) {
     const deadline = performance.now() + Number(wait);
     let page = store.pull(id, Number(after), now());
     while (
+      Number(after) <= page.head &&
       !page.deliveries.length &&
       !page.missing.length &&
       performance.now() < deadline &&
@@ -145,6 +126,7 @@ export function createRelayApp(options: RelayOptions) {
         ...d,
         body: Buffer.from(d.body).toString("base64"),
       })),
+      head: page.head,
       next: Math.max(
         page.deliveries.at(-1)?.seq ?? Number(after),
         page.missing.at(-1)?.through ?? Number(after),

@@ -109,7 +109,7 @@ function compile(
     workflowName,
     socket,
     repo: repo === undefined ? undefined : repository(repo),
-    maxAgeMs,
+    maxAgeMs: maxAgeMs ?? adapter.defaultMaxAgeMs,
     when: source.when,
     predicates,
     labels: (labels as string[] | undefined)?.map((label) => label.toLowerCase()) ?? [],
@@ -336,6 +336,7 @@ export function createPushIntake(options: PushIntakeOptions) {
     directory: RequesterDirectory,
     coordinator: PushCoordinator,
     store: PushAdmissionStore,
+    eventTime = observation.occurredAt ? Date.parse(observation.occurredAt) : undefined,
   ): Promise<Result<PushMatch>> {
     const existing = store.get(observation.deliveryId);
     if (existing) {
@@ -358,7 +359,7 @@ export function createPushIntake(options: PushIntakeOptions) {
       }
       return apply(existing, coordinator, store);
     }
-    return apply(store.commit(match(observation, directory)), coordinator, store);
+    return apply(store.commit(match(observation, directory), eventTime), coordinator, store);
   }
 
   /** Replays durable decisions without a provider retry, directory lookup or clock check. */
@@ -385,6 +386,7 @@ export function createPushIntake(options: PushIntakeOptions) {
     const verified = authenticate(delivery);
     if (!verified.ok)
       return { ok: false, error: { code: verified.code, message: verified.message } };
+    store.prune(now, (id) => byId.get(id)?.maxAgeMs);
     const parsed = parse(verified.delivery);
     if (!parsed.ok) return { ok: false, error: { code: parsed.code, message: parsed.message } };
 
@@ -397,7 +399,13 @@ export function createPushIntake(options: PushIntakeOptions) {
     }
     const matches: PushMatch[] = [];
     for (const observation of parsed.observations) {
-      const result = await recordAndSubmit(observation, directory, coordinator, store);
+      const result = await recordAndSubmit(
+        observation,
+        directory,
+        coordinator,
+        store,
+        verified.delivery.occurredAt ?? verified.delivery.signedAt,
+      );
       if (!result.ok) return result;
       matches.push(result.value);
     }

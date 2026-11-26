@@ -14,7 +14,7 @@ import { createClaudeStreamJsonMapper } from "./mappers/claude.ts";
 import { createCodexExecJsonMapper } from "./mappers/codex.ts";
 import { createOpenCodeJsonMapper } from "./mappers/opencode.ts";
 import { createPiJsonMapper } from "./mappers/pi.ts";
-import type { PermissionPolicy } from "./permission.ts";
+import { type PermissionPolicy, ruleMatches } from "./permission.ts";
 import type { ProtocolMapper } from "./turn.ts";
 
 export interface InvocationInput {
@@ -251,7 +251,7 @@ export const OPENCODE_EXEC_CAPABILITIES: HarnessCapabilities = {
   sessions: {
     supportsResume: true,
     exposesNativeSessionId: true,
-    resumeAcrossSandboxes: "native-state-files",
+    resumeAcrossSandboxes: "none",
     supportsFork: true,
   },
   streaming: { assistantText: "message", reasoning: "message", toolOutput: "final" },
@@ -330,14 +330,8 @@ export function opencodeProtocol(options: OpenCodeProtocolOptions = {}): ExecPro
       return createOpenCodeJsonMapper(spec.askTool ? { askTool: spec.askTool } : {});
     },
     stateFiles() {
-      // OpenCode writes JSON session/message/part files under $XDG_DATA_HOME/opencode/storage/.
-      // Note: OpenCode 1.2+ also stores sessions in SQLite (opencode.db), which is binary;
-      // archiveState currently expects UTF-8 JSON/JSONL files.
-      return [
-        "data/opencode/storage/session/**/*.json",
-        "data/opencode/storage/message/**/*.json",
-        "data/opencode/storage/part/**/*.json",
-      ];
+      // Portability of the SQLite session store requires a live check.
+      return [];
     },
   };
 }
@@ -376,7 +370,7 @@ export const PI_EXEC_CAPABILITIES: HarnessCapabilities = {
     commandExitCodes: "native",
   },
   approvals: {
-    enforcement: "native",
+    enforcement: "whole-tool",
     liveCallback: false,
     reportsDenials: false,
     toolAllowlist: true,
@@ -513,15 +507,17 @@ function piToolArgs(policy: PermissionPolicy): readonly string[] | undefined {
   const wholeDenied = new Set<string>();
   for (const rule of policy.denyTools) {
     const parsed = parseToolRule(rule);
-    if (parsed.pattern !== undefined) continue;
-    const mapped = PI_BUILTIN_MAP[parsed.tool.toLowerCase()];
-    if (mapped) wholeDenied.add(mapped);
+    const namePattern = parsed.tool.toLowerCase();
+    for (const [name, mapped] of Object.entries(PI_BUILTIN_MAP)) {
+      if (ruleMatches(namePattern, { tool: name, input: null })) wholeDenied.add(mapped);
+    }
   }
 
   if (policy.mode === "allowlist") {
     const allowed: string[] = [];
     for (const rule of policy.allowTools) {
       const parsed = parseToolRule(rule);
+      if (parsed.pattern !== undefined) continue;
       const mapped = PI_BUILTIN_MAP[parsed.tool.toLowerCase()];
       if (mapped && !wholeDenied.has(mapped) && !allowed.includes(mapped)) {
         allowed.push(mapped);

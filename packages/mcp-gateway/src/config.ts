@@ -50,6 +50,17 @@ function httpUrl(value: string): URL | undefined {
   }
 }
 
+function secureEndpoint(value: string) {
+  const url = httpUrl(value);
+  return (
+    url &&
+    (url.protocol === "https:" ||
+      url.hostname === "localhost" ||
+      url.hostname === "[::1]" ||
+      /^127(?:\.\d{1,3}){3}$/.test(url.hostname))
+  );
+}
+
 function configFor(input: GatewayDeployment): GatewayResult<unknown, "invalid_deployment"> {
   const { port, grants, upstreams, coordinator, broker } = input;
   const tokenEndpoint = httpUrl(broker.tokenEndpoint);
@@ -89,7 +100,7 @@ function configFor(input: GatewayDeployment): GatewayResult<unknown, "invalid_de
     if (
       !upstream ||
       !httpUrl(upstream.resource) ||
-      !httpUrl(upstream.endpoint ?? upstream.resource)
+      !secureEndpoint(upstream.endpoint ?? upstream.resource)
     ) {
       return { ok: false, error: { code: "invalid_deployment", path: `grants[${index}].server` } };
     }

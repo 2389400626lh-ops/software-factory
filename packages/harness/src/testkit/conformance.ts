@@ -160,7 +160,7 @@ export function runHarnessConformance(subject: ConformanceSubject, api?: TestApi
           expect(caps.sessions.supportsResume).toBe(true);
           expect(caps.turns.terminalStatusQuality).not.toBe("none");
           // Never blocking on a permission prompt means the policy is enforced without a human.
-          expect(["native", "driver"]).toContain(caps.approvals.enforcement);
+          expect(["native", "whole-tool", "driver"]).toContain(caps.approvals.enforcement);
         }),
       timeout,
     );

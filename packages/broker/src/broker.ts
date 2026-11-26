@@ -114,7 +114,8 @@ export function createBroker(config: BrokerConfig): Broker {
   return buildBroker(config);
 }
 
-/** Phase 2 entry point. Supply separate coordinator verification sets for the two purposes. */
+/** Both resolvers must expose populated public JWKS snapshots at startup, including
+ * any keys retained during rotation. Local resolvers and signing rings expose them directly. */
 export function createLeaseBroker(
   config: BrokerConfig & {
     adminKeys: KeyResolver;
@@ -123,7 +124,14 @@ export function createLeaseBroker(
     replay: ReplayCache;
   },
 ): Broker {
-  if (!config.adminKeys || config.adminKeys === config.runKeys)
+  const runKeys = config.runKeys.jwks?.()?.keys;
+  const adminKeys = config.adminKeys?.jwks?.()?.keys;
+  if (
+    !runKeys?.length ||
+    !adminKeys?.length ||
+    runKeys.some((key) => !key.kid) ||
+    adminKeys.some((admin) => !admin.kid || runKeys.some((run) => run.kid === admin.kid))
+  )
     throw new TypeError("separate run and admin keys required");
   return buildBroker(config, config.adminKeys);
 }
@@ -263,12 +271,10 @@ function buildBroker(config: BrokerConfig, adminKeys?: KeyResolver): Broker {
     },
     async endRun(runId) {
       // Mark the run dead first, so nothing new is issued while tokens are revoked.
-      const known = runs.end(runId);
-      const result = { known, ...(await tokens.revokeRun(runId)) };
-      const batches = await Promise.all(
-        runs.leaseIds(runId).map((id) => tokens.revokeRun(leaseScope(runId, id))),
-      );
-      const summary = { known, ...combineRevocations([result, ...batches]) };
+      const scopes = [runId, ...runs.leaseIds(runId).map((id) => leaseScope(runId, id))];
+      const known = runs.end(runId, tokens.latestExpiry(scopes));
+      const batches = await Promise.all(scopes.map((scope) => tokens.revokeRun(scope)));
+      const summary = { known, ...combineRevocations(batches) };
       audit({ at: now(), event: "run.ended", run_id: runId, detail: summary });
       return summary;
     },

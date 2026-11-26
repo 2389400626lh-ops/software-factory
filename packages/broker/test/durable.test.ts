@@ -85,10 +85,10 @@ it("creates a 0600 file key and rejects permissive or symlinked keys", async () 
   await expect(openEncryptedVault(path, { keyFile })).rejects.toThrow();
 });
 
-async function setup(refreshGate?: () => Promise<void>) {
+async function setup(refreshGate?: () => Promise<void>, sharedKeys = false) {
   const world = await createWorld(refreshGate ? { refreshGate } : {});
   const runKeys = createSigningKeyRing(world.keys.coordinator, world.now);
-  const adminKey = await generateSigningKey();
+  const adminKey = sharedKeys ? world.keys.coordinator : await generateSigningKey();
   const adminKeys = keyResolver({ jwks: publicJwks(adminKey) });
   const lease: BrokerLease = {
     id: "r:implement:1:g2e1",
@@ -350,4 +350,43 @@ it("revokes an opaque lease using only the persisted token ID after a restart", 
   ).toMatchObject({ known: true, revoked: 1 });
   expect((await b.exchange(next.token)).status).toBe(400);
   expect((await b.exchange()).status).toBe(200);
+});
+
+it("detects overlapping key ids across independent resolvers", async () => {
+  await expect(setup(undefined, true)).rejects.toThrow("separate");
+});
+it("registers another token under a renewed lease without shortening the deadline", async () => {
+  const b = await setup();
+  const expiresAt = b.input.now + 90;
+  expect(
+    (await b.admin({ cmd: "lease.renew", run: { id: "r", leaseId: b.lease.id, expiresAt } }))
+      .status,
+  ).toBe(200);
+  const next = await mintRunToken(b.runKeys.current(), b.input);
+  expect(
+    (await b.admin({ ...b.start, run: { ...b.start.run, jti: next.claims.jti } })).status,
+  ).toBe(200);
+  b.world.advance(50);
+  expect((await b.exchange(next.token)).status).toBe(200);
+});
+it("prunes durable tombstones after the lease cap and replay window", () => {
+  let now = 10;
+  const store = createFileRunStore(join(dir, "runs"), () => now);
+  const runs = createRunRegistry(store);
+  const lease = { id: "lease", startedAt: now, expiresAt: 20, timeLimitSeconds: 200000 };
+  runs.register({ runId: "old", jti: "token", exp: 100, lease });
+  runs.end("old");
+  const upstreamExpiry = leaseCap(lease) + 1000;
+  runs.end("pending-revocation", upstreamExpiry);
+  now += 86401;
+  runs.register({ runId: "active", jti: "t", exp: 300000 });
+  expect(store.get("old")?.ended).toBe(true);
+  now = leaseCap(lease) + 1;
+  runs.register({ runId: "another", jti: "t2", exp: 300000 });
+  expect(store.get("old")).toBeUndefined();
+  expect(store.get("pending-revocation")?.ended).toBe(true);
+  now = upstreamExpiry;
+  runs.end("another");
+  expect(store.get("pending-revocation")).toBeUndefined();
+  expect(store.get("active")?.ended).toBe(false);
 });

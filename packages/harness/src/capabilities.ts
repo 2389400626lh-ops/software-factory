@@ -72,9 +72,10 @@ export interface HarnessCapabilities {
   readonly approvals: {
     /**
      * `native`: the harness enforces the policy from flags we pass at spawn.
+     * `whole-tool`: native flags can restrict entire tools only.
      * `driver`: the driver answers each request through a live callback.
      */
-    readonly enforcement: "native" | "driver";
+    readonly enforcement: "native" | "whole-tool" | "driver";
     /** The driver can answer a permission request while the turn runs. */
     readonly liveCallback: boolean;
     /** Denials show up in the stream (so `permission.requested` events are possible). */
