@@ -137,7 +137,7 @@ The first design (ADR-0014's "promotion") failed the P2-R0 review on all four:
 | `github.open_pull_request` | idempotent | GitHub allows one open pull request per head and base; a repeat finds the first |
 | `github.merge_pull_request` | idempotent | The merge is guarded by the head SHA; a second merge is refused and finds the merged one |
 | `github.mark_ready` | idempotent | It sets a state |
-| `github.revert` | lookup | It looks for its branch and its pull request before creating them |
+| `github.revert` | lookup | It looks, newest first back to the original merge, for a pull request carrying its hidden marker before opening one |
 | `github.comment` | lookup | It looks for its hidden marker before posting; GitHub has no conditional create |
 | Linear comments, Slack posts (P2-27, P2-26) | lookup | A marker, or message metadata |
 | Outbound webhooks, web push (P2-25) | at least once | The receiver may ignore `Idempotency-Key` |
