@@ -175,8 +175,8 @@ up options:
   --owner <login>    Your GitHub login, so your labels, reviews and web-app actions are one person.
   --dev-unsafe-local-sandbox
                      Development only: run agents on this machine WITHOUT a sandbox, as you, with
-                     your files and network. Docker sandboxes need the egress gateway, which this
-                     build doesn't have, so without this flag agents don't start.
+                     your files and network. Without it, agents run only in Docker (through the
+                     egress gateway image) or SSH pools.
   --github-token     Use GITHUB_TOKEN even when an App is stored. Requires checks:write.
   --demo             Serve demo verification runs from an in-memory store. Nothing is
                      written to the state directory.

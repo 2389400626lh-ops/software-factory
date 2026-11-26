@@ -76,7 +76,7 @@ alias factory="bun $PWD/packages/cli/src/bin.ts"
 docker build -f go/factory-net/Dockerfile.gateway -t agentrail-egress-gateway:local go/factory-net
 ```
 
-A checkout prints version `0.0.0`.
+A checkout prints the version it was built from (`0.1.0` for this release).
 
 </details>
 
@@ -311,7 +311,8 @@ Most messages appear in the `factory up` terminal or in the run's **Timeline** t
 
 | What you see | Why | What to do |
 |---|---|---|
-| The first agent stage fails: `the Docker egress gateway image agentrail-egress-gateway:local isn't built on this machine` | The gateway image is missing, or Docker isn't running: the factory can't tell these two apart. | Start Docker. If it is running, build the gateway (step 4). Then open the run and choose **Try again**. |
+| `factory up: Docker isn't running, or this user can't reach it` at startup, or a stage fails with it | The Docker daemon isn't answering. | Start Docker. Then open the run and choose **Try again**. |
+| `factory up: the Docker egress gateway image agentrail-egress-gateway:local isn't built on this machine. Run: docker build …` at startup, or a stage fails with it | The gateway image is missing. | Run the `docker build` command the message gives (step 4). Then open the run and choose **Try again**. |
 | `factory up: factory-net was not found. Build it …, put it on PATH, or set FACTORY_NET_BIN.` | `factory` can't find the git proxy next to itself. | Keep `bin/factory-net` beside `bin/factory`, or set `FACTORY_NET_BIN=/path/to/factory-net`. From source, build it (see [From source](#from-source)). |
 | `factory up: no model API key in the environment (ANTHROPIC_API_KEY or OPENAI_API_KEY): agent stages will fail at their first model call`, and the `agents:` line ends `(no keys)` | The key wasn't in `factory up`'s environment. | Stop the factory and start it again with `ANTHROPIC_API_KEY=… factory up --agents …`. |
 | `factory up: No GitHub App is stored on this machine` | You haven't created the App on this machine. | Run `factory github-app create --preset 1b` (step 6). |

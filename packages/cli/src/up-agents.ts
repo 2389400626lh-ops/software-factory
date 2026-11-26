@@ -323,6 +323,14 @@ export async function prepareAgents(input: {
   if (pools.size > 0 && refusals.every((r) => r !== undefined))
     fail(`no pool can run agents here:\n${refusals.map((r) => `  ${r}`).join("\n")}`);
   for (const r of refusals) if (r) warn(r);
+  // Docker and the gateway image, checked now rather than at the first agent stage.
+  if (
+    rt.gateway?.preflight &&
+    [...pools.values()].some((spec) =>
+      spec.providers.some((p) => rt.gateway?.types.includes(p.type)),
+    )
+  )
+    for (const problem of rt.gateway.preflight()) warn(problem);
   if (args.devUnsafeLocalSandbox)
     warn(
       "--dev-unsafe-local-sandbox: agents run on this machine without isolation, as you, with your files and network. Use it only for development.",

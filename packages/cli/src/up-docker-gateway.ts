@@ -45,6 +45,8 @@ export type DockerGatewayOptions = InstallPathOptions & {
   gatewayImage?: string;
   /** Whether a local image exists (tests inject). */
   hasImage?: (image: string) => boolean;
+  /** Whether the Docker daemon answers (tests inject). */
+  dockerUp?: () => boolean;
   /** Builds the provider with the resolver (tests inject). */
   provider?: (resolveSecret: Resolve) => SandboxProvider;
 };
@@ -63,6 +65,19 @@ function dockerImageExists(image: string): boolean {
   return result.status === 0;
 }
 
+/** Whether the Docker daemon answers, bounded the same way. */
+function dockerRunning(): boolean {
+  const result = spawnSync("docker", ["info", "--format", "{{.ServerVersion}}"], {
+    stdio: "ignore",
+    timeout: 15_000,
+    killSignal: "SIGKILL",
+  });
+  return result.status === 0;
+}
+
+export const DOCKER_NOT_RUNNING =
+  "Docker isn't running, or this user can't reach it (`docker info` failed). Start Docker; agent stages in Docker pools fail until it answers";
+
 const SANDBOX_ENV = {
   PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
   LANG: "C.UTF-8",
@@ -77,16 +92,23 @@ export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): Agen
     return binding && binding.authority === host ? binding.token : undefined;
   };
   let provider: SandboxProvider | undefined;
+  const hasImage = options.hasImage ?? dockerImageExists;
+  const dockerUp = options.dockerUp ?? dockerRunning;
+  const missingImage = () =>
+    `the Docker egress gateway image ${gatewayImage} isn't built on this machine. Run: ${gatewayBuild(options, gatewayImage).command}`;
   return {
     types: ["docker"],
+    preflight() {
+      if (!dockerUp()) return [DOCKER_NOT_RUNNING];
+      return hasImage(gatewayImage) ? [] : [missingImage()];
+    },
     async open(context) {
-      if (!(options.hasImage ?? dockerImageExists)(gatewayImage))
+      if (!hasImage(gatewayImage))
         return {
           ok: false,
-          error: {
-            code: "gateway_missing",
-            message: `the Docker egress gateway image ${gatewayImage} isn't built on this machine. Run: ${gatewayBuild(options, gatewayImage).command}`,
-          },
+          error: dockerUp()
+            ? { code: "gateway_missing", message: missingImage() }
+            : { code: "docker_unavailable", message: DOCKER_NOT_RUNNING },
         };
       provider ??= (
         options.provider ??
