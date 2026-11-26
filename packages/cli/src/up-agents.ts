@@ -100,6 +100,7 @@ import {
 import {
   loadPricesFile,
   type ModelProxy,
+  spendOf,
   startModelProxy,
   warnUnpricedModels,
 } from "./up-model-proxy.ts";
@@ -388,6 +389,12 @@ export async function prepareAgents(input: {
     env,
     log: warn,
     ...(prices ? { prices } : {}),
+    // A run active before a restart keeps only what is left of its caps: the engine's log
+    // remembers its spend, so the proxy's ceiling doesn't start over at the full limit.
+    async spentBy(runId) {
+      const view = await engine.view(runId);
+      return view ? spendOf(view.usage) : undefined;
+    },
     ...(rt.modelFetch ? { fetch: rt.modelFetch } : {}),
     now,
   });
@@ -575,7 +582,9 @@ export async function prepareAgents(input: {
   const coordinator = createCoordinator({
     engine,
     factory,
-    estimator: costEstimator(),
+    // The same normalised table the proxy enforces, so a cold estimate (no history yet) prices
+    // its stages instead of saying $0.
+    estimator: costEstimator({ prices: modelProxy.prices }),
     history: () => source.ledger(),
     scheduler,
   });
