@@ -1,3 +1,4 @@
+export * from "./blob-refs.ts";
 export * from "./canonical.ts";
 export * from "./cel.ts";
 export * from "./compile.ts";
