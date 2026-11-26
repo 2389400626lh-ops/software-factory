@@ -160,6 +160,8 @@ export type LeaseAccess = {
       id: string;
       peerId: string;
       expiresAt: number;
+      /** The latest a renewal may move it to, fixed at install: the lease's hard cap. */
+      maxExpiresAt?: number;
       gitSessionId?: string;
       modelToken?: string;
     }): Promise<Result<void>>;
@@ -371,6 +373,8 @@ export function createDispatcher(options: DispatcherOptions) {
           id,
           peerId: grant.key,
           expiresAt: Math.min(expiresAt, cap),
+          // Without it factory-net fixes the grant's expiry, and no renewal could move it.
+          maxExpiresAt: cap,
           ...(git ? { gitSessionId: git.id } : {}),
           ...(model ? { modelToken: model.token } : {}),
         });

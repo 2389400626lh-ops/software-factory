@@ -226,13 +226,18 @@ export function fakeGitProxy(
 
 export type FakeGitProxy = ReturnType<typeof fakeGitProxy>;
 
-/** factory-net's data plane grants (P2-06): a lease's relay access, on factory-net's clock. */
+/**
+ * factory-net's data plane grants (P2-06): a lease's relay access, on factory-net's clock. As
+ * factory-net does, a renewal never moves a grant past the `maxExpiresAt` it was installed with
+ * (without one, past its first expiry).
+ */
 export function fakeDataPlane(clock: { now: number }) {
   const grants = new Map<
     string,
     {
       peerId: string;
       expiresAt: number;
+      maxExpiresAt: number;
       gitSessionId?: string;
       modelToken?: string;
       revoked: boolean;
@@ -252,6 +257,7 @@ export function fakeDataPlane(clock: { now: number }) {
         id: string;
         peerId: string;
         expiresAt: number;
+        maxExpiresAt?: number;
         gitSessionId?: string;
         modelToken?: string;
       }): Promise<Result<void>> {
@@ -259,7 +265,10 @@ export function fakeDataPlane(clock: { now: number }) {
           failing -= 1;
           return down;
         }
-        grants.set(grant.id, { ...grant, revoked: false });
+        const maxExpiresAt = grant.maxExpiresAt ?? grant.expiresAt;
+        if (maxExpiresAt < grant.expiresAt)
+          return { ok: false, error: { code: "bad_request", message: "cap before expiry" } };
+        grants.set(grant.id, { ...grant, maxExpiresAt, revoked: false });
         if (ambiguous > 0) {
           // Installed, but the answer says otherwise (a reply lost after the install).
           ambiguous -= 1;
@@ -269,8 +278,10 @@ export function fakeDataPlane(clock: { now: number }) {
       },
       async renewGrant(id: string, expiresAt: number): Promise<Result<void>> {
         const g = grants.get(id);
-        if (!g || g.revoked)
+        if (!g || g.revoked || clock.now >= g.expiresAt)
           return { ok: false, error: { code: "not_found", message: "no grant" } };
+        if (expiresAt > g.maxExpiresAt)
+          return { ok: false, error: { code: "bad_request", message: "past the grant's cap" } };
         if (expiresAt > g.expiresAt) g.expiresAt = expiresAt;
         return ok;
       },

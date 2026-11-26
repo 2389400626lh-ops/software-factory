@@ -11,12 +11,27 @@
  *   long poll too, not the pools of the welcome.
  * - M1: a report whose reply was lost is answered from its receipt after its lease ended, though
  *   its uploads would be refused now.
+ * - The data-plane grant is installed with the lease's hard cap as its `maxExpiresAt` (P2-F18), so
+ *   renewals move it with the lease, and never past the cap.
  */
 import type { FactoryEvent } from "@agentrail/contracts";
-import { type AgentStageOutcome, type AttemptAssignment, gitChangeHash } from "@agentrail/workflow";
+import {
+  type AgentStageOutcome,
+  type AttemptAssignment,
+  compileFactory,
+  gitChangeHash,
+} from "@agentrail/workflow";
 import { describe, expect, it } from "vitest";
+import { factoryYaml, loadAgent, runnerYaml } from "../../workflow/test/fixture.ts";
 import { WORKER_ROUTES } from "../src/contract.ts";
-import { coordinatorFor, shaFor, tick, type Worker, workerFor } from "./worker-harness.ts";
+import {
+  coordinatorFor,
+  implementFlow,
+  shaFor,
+  tick,
+  type Worker,
+  workerFor,
+} from "./worker-harness.ts";
 
 const ofType = (events: FactoryEvent[], type: string) => events.filter((e) => e.type === type);
 
@@ -228,5 +243,47 @@ describe("a report replayed after its lease ended (M1)", () => {
     expect(alice.errors).toEqual([]);
     await tick(c);
     expect((await c.t.view(runId)).status).toBe("succeeded");
+  });
+});
+
+describe("the data-plane grant's renewals (P2-F18)", () => {
+  it("move with the lease up to the hard cap, and never past it", async () => {
+    // A one-minute attempt: its hard cap is ten minutes after that.
+    const spec = implementFlow.data as { spec: { stages: Record<string, unknown>[] } };
+    const flow = {
+      ...implementFlow,
+      data: {
+        ...spec,
+        spec: {
+          ...spec.spec,
+          stages: spec.spec.stages.map((st) => ({ ...st, limits: { max_minutes: 1 } })),
+        },
+      },
+    };
+    const compiled = await compileFactory([factoryYaml(), runnerYaml, flow], { loadAgent });
+    if (!compiled.ok) throw new Error(JSON.stringify(compiled.error));
+    const { c, alice } = await one({ factory: compiled.value });
+    const granted = c.clock.now;
+    const a = await claimed(alice, "c-1");
+    expect(a.request.limits.maxMinutes).toBe(1);
+    const cap = granted + 660_000;
+    const grant = () => c.plane.grant(`dp:${a.lease.leaseId}`);
+    expect(grant()?.maxExpiresAt).toBe(cap);
+    const seen: number[] = [];
+    // Every 45 s until the last renewal before the cap, whose lease outlasts the cap.
+    while (c.clock.now + 45_000 < cap) {
+      c.clock.now += 45_000;
+      const renewed = await alice.service.renew("alice-mbp", a.lease.fence);
+      if (!renewed.ok) throw new Error(`renewal refused: ${JSON.stringify(renewed)}`);
+      seen.push(grant()?.expiresAt ?? 0);
+      // Before the cap, the grant moves with the lease; at the cap, it stays there.
+      expect(grant()?.expiresAt).toBe(Math.min(renewed.value.expiresAt, cap));
+    }
+    expect(Math.max(...seen)).toBe(cap);
+    expect(seen.length).toBe(14);
+    expect(c.errors.map(String)).toEqual([]);
+    expect(c.plane.allows("stable-alice-mbp", a.access.git?.id ?? "")).toBe(true);
+    c.clock.now = cap;
+    expect(c.plane.allows("stable-alice-mbp", a.access.git?.id ?? "")).toBe(false);
   });
 });
