@@ -22,13 +22,17 @@ async function blocked() {
   const effectors = scripted.map((e) =>
     e.name === "github.open_pull_request" ? ({ ...e, guarantee: "lookup" } as Effector) : e,
   );
-  const t = await setup({ effectors });
+  // Lookup retries are held two minutes on core's monotonic clock (P2-F16): move it with the wall.
+  const mono = { now: 0 };
+  const t = await setup({ effectors, core: { monotonic: () => mono.now } });
+  const advance = async (ms: number) => {
+    t.clock.now += ms;
+    mono.now += ms;
+    await t.drain();
+  };
   const runId = await t.submit();
   await t.drain();
-  t.clock.now += 30_000;
-  await t.drain();
-  t.clock.now += 60_000;
-  await t.drain();
+  for (const ms of [30_000, 90_000, 60_000, 60_000]) await advance(ms);
   const key = `${runId}:open_pr:1:github.open_pull_request`;
   expect((await t.view(runId)).current).toMatchObject({
     kind: "blocked",
@@ -56,15 +60,15 @@ async function blocked() {
         body: JSON.stringify(body),
       }),
     );
-  return { t, runId, key, act, scripted };
+  return { t, runId, key, act, scripted, advance };
 }
 
 describe("retrying an effect whose outcome is unknown, through the action endpoint", () => {
   it("accepts retry with effect, and re-requests that effect under its own key", async () => {
-    const { t, runId, key, act } = await blocked();
+    const { t, runId, key, act, advance } = await blocked();
     const res = await act({ kind: "retry", effect: key });
     expect(res.status).toBe(202);
-    await t.drain();
+    await advance(120_000);
     const v = await t.view(runId);
     expect(v.effects[key]?.status).toBe("succeeded");
     expect(v.attempts.open_pr).toBe(1);
@@ -72,10 +76,10 @@ describe("retrying an effect whose outcome is unknown, through the action endpoi
   });
 
   it("resolves a plain retry to the stored effect, not a new attempt of the stage", async () => {
-    const { t, runId, key, act, scripted } = await blocked();
+    const { t, runId, key, act, scripted, advance } = await blocked();
     const res = await act({ kind: "retry" });
     expect(res.status).toBe(202);
-    await t.drain();
+    await advance(120_000);
     const v = await t.view(runId);
     expect(v.effects[key]?.status).toBe("succeeded");
     expect(v.attempts.open_pr).toBe(1);

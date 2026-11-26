@@ -585,7 +585,7 @@ export type PeerAddress =
 
 export type PeerRequest = {
   method: "GET" | "POST" | "PUT";
-  /** The path under `SYNC_PREFIX`, with its query string. */
+  /** The full request path, `SYNC_PREFIX` included (`SYNC_ROUTES`, `WORKER_ROUTES`), with its query string. */
   path: string;
   headers?: Record<string, string>;
   body?: Uint8Array;

@@ -386,10 +386,8 @@ describe("an outcome a lookup can't settle goes to a person (ADR-0018)", () => {
     forge.failLookups("github.open_pull_request", 3);
     const runId = await t.submit();
     await t.drain();
-    first.clock.now += 30_000;
-    await t.drain();
-    first.clock.now += 60_000;
-    await t.drain();
+    // The tries' backoffs, each after the two-minute hold since the try before (P2-F16).
+    for (const ms of [30_000, 90_000, 60_000, 60_000]) await first.advance(ms);
     const key = `${runId}:open_pr:1:github.open_pull_request`;
     expect((await t.view(runId)).current).toMatchObject({ reason: "outcome_unknown", effect: key });
     // A person presses retry without naming the effect: the same key, not a new attempt.
@@ -399,7 +397,8 @@ describe("an outcome a lookup can't settle goes to a person (ADR-0018)", () => {
     });
     const requested = (await t.events(runId)).filter((e) => e.type === "effect.requested");
     expect(requested.at(-1)?.payload).toMatchObject({ idempotencyKey: key });
-    await t.drain();
+    // The retried row is held two minutes from the effect's last try, like any redelivery.
+    await first.advance(120_000);
     const v = await t.view(runId);
     expect(v.effects[key]?.status).toBe("succeeded");
     expect(v.attempts.open_pr).toBe(1);
