@@ -86,7 +86,7 @@ async function held(c: Coordinator, a: AttemptAssignment) {
     frozen: c.git.session(session)?.frozen,
     git: c.git.works(session),
     plane: c.plane.allows("stable-alice-mbp", session),
-    model: c.models.valid("m_1"),
+    model: c.models.valid(c.models.nth(1)),
     broker: c.broker.revoked.length,
   };
 }
@@ -135,7 +135,7 @@ describe("a coordinator without writer authority (new high 2)", () => {
       expect(sessions).toHaveLength(1);
       expect(sessions.every((s) => !s.closed && !s.frozen)).toBe(true);
       expect(c.plane.grants().every((g) => !g.revoked)).toBe(true);
-      expect(c.models.token("m_1")?.revoked).toBe(false);
+      expect(c.models.token(c.models.nth(1))?.revoked).toBe(false);
       expect(c.broker.revoked).toEqual([]);
     };
     expect(await alice.claim("c-1")).toMatchObject({

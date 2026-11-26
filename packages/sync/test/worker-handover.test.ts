@@ -88,7 +88,7 @@ describe("a claim's lease until its assignment is handed out (R1d new high)", ()
     expect(a.lease.expiresAt).toBe(c.clock.now + 1_000);
     // Its access lapses with it, and it is alice's and live.
     expect(c.plane.grant(`dp:${a.lease.leaseId}`)?.expiresAt).toBe(a.lease.expiresAt);
-    expect(c.models.valid("m_1")).toBe(true);
+    expect(c.models.valid(c.models.nth(1))).toBe(true);
     expect((await c.t.engine.core.leases.renew(a.lease.fence, 1_000)).ok).toBe(true);
     expect(ofType(await c.t.events(runId), "lease.expired")).toEqual([]);
   });
@@ -107,7 +107,7 @@ describe("a claim's lease until its assignment is handed out (R1d new high)", ()
     });
     expect(c.git.sessions()).toEqual([]);
     expect(c.plane.grants()).toEqual([]);
-    expect(c.models.token("m_1")).toBeUndefined();
+    expect(c.models.token(c.models.nth(1))).toBeUndefined();
     // The sweep reclaims the attempt, and it is offered again.
     during.prepare = () => {};
     await tick(c, 1);
@@ -132,7 +132,7 @@ describe("a claim's lease until its assignment is handed out (R1d new high)", ()
     const sessions = c.git.sessions();
     expect(sessions).toHaveLength(1);
     expect(sessions[0]?.closed).toBe(true);
-    expect(c.models.token("m_1")?.revoked).toBe(true);
+    expect(c.models.token(c.models.nth(1))?.revoked).toBe(true);
     expect(c.plane.grant(`dp:${leaseId}`)?.revoked).toBe(true);
     expect(c.broker.revoked).toEqual([[runId, leaseId]]);
     const rec = await c.t.scheduler.workers.lease(leaseId);
@@ -155,11 +155,11 @@ describe("a claim's lease until its assignment is handed out (R1d new high)", ()
     // when the grant was opened.
     expect(c.git.session(session)?.expiresAt).toBe(a.lease.expiresAt + 1_000);
     expect(c.plane.grant(`dp:${a.lease.leaseId}`)?.expiresAt).toBe(a.lease.expiresAt);
-    expect(c.models.token("m_1")?.expiresAt).toBe(a.lease.expiresAt);
+    expect(c.models.token(c.models.nth(1))?.expiresAt).toBe(a.lease.expiresAt);
     c.clock.now = a.lease.expiresAt - 1;
     expect(c.git.works(session)).toBe(true);
     expect(c.plane.allows("stable-alice-mbp", session)).toBe(true);
-    expect(c.models.valid("m_1")).toBe(true);
+    expect(c.models.valid(c.models.nth(1))).toBe(true);
   });
 });
 

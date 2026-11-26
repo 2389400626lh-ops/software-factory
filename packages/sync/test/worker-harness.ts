@@ -19,6 +19,7 @@ import {
   type AgentStageExecutor,
   type AgentStageRequest,
   type BlobStore,
+  type BrokerRenewal,
   type CompiledFactory,
   compileFactory,
   createWorkerRunner,
@@ -101,18 +102,24 @@ export async function coordinatorFor(
   const plane = fakeDataPlane(clock);
   const models = fakeModelTokens(clock);
   /**
-   * The broker's lease deadlines, in epoch seconds (P2-07), and its revocations. `failing`: the
-   * next revocations count a failed upstream revocation, as `RevocationResult` does, with
-   * `pendingUntil` (epoch seconds) when set. `expiring`: the next revocations leave a token no
-   * upstream can revoke (`failed: 0, pending: 1`), lapsing at `pendingUntil`.
+   * The broker's lease deadlines, in epoch seconds (P2-07), and its revocations. A renewal
+   * answers as the broker's registry does (P2-F27): `no_token` for a lease no token was
+   * registered under, `renewed` with the deadline in force for one in `deadlines` (a test
+   * registers one there), `ended` once it was revoked; `answer` answers instead when set (the
+   * broker's own registry). `failing`: the next revocations count a failed upstream revocation,
+   * as `RevocationResult` does, with `pendingUntil` (epoch seconds) when set. `expiring`: the
+   * next revocations leave a token no upstream can revoke (`failed: 0, pending: 1`), lapsing at
+   * `pendingUntil`.
    */
   const broker: {
     renewed: [string, string, number][];
     revoked: [string, string][];
+    deadlines: Map<string, number>;
+    answer?: (runId: string, leaseId: string, expiresAt: number) => BrokerRenewal;
     failing: number;
     expiring: number;
     pendingUntil?: number;
-  } = { renewed: [], revoked: [], failing: 0, expiring: 0 };
+  } = { renewed: [], revoked: [], deadlines: new Map(), failing: 0, expiring: 0 };
   /** Who each worker is as the transport would prove it now; `down`: WhoIs doesn't answer. */
   const directory = { peers: new Map<NodeId, PeerIdentity>(), down: false };
   /** The dispatcher's renewal timers (one per lease it holds), fired by the test. */
@@ -158,9 +165,15 @@ export async function coordinatorFor(
       },
     },
     broker: {
-      renewLease: (runId, leaseId, expiresAt) => {
+      renewLease: (runId, leaseId, expiresAt): BrokerRenewal => {
         broker.renewed.push([runId, leaseId, expiresAt]);
-        return true;
+        if (broker.answer) return broker.answer(runId, leaseId, expiresAt);
+        if (broker.revoked.some(([, id]) => id === leaseId)) return { status: "ended" };
+        const deadline = broker.deadlines.get(leaseId);
+        if (deadline === undefined) return { status: "no_token" };
+        const next = Math.max(deadline, expiresAt);
+        broker.deadlines.set(leaseId, next);
+        return { status: "renewed", expiresAt: next };
       },
       revokeLease: async (runId, leaseId) => {
         broker.revoked.push([runId, leaseId]);

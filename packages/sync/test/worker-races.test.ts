@@ -54,7 +54,7 @@ async function held(c: Coordinator, a: AttemptAssignment) {
     frozen: c.git.session(session)?.frozen,
     git: c.git.works(session),
     plane: c.plane.allows("stable-alice-mbp", session),
-    model: c.models.valid("m_1"),
+    model: c.models.valid(c.models.nth(1)),
   };
 }
 

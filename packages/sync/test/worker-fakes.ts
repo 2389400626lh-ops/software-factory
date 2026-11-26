@@ -321,14 +321,18 @@ export function fakeDataPlane(clock: { now: number }) {
   };
 }
 
-/** The model proxy's per-lease tokens (P2-20). */
+/**
+ * The model proxy's per-lease tokens (P2-20), keyed by the id the dispatcher gives each
+ * (`mt:<leaseId>`, recorded before the mint, P2-F27). `minted`: their ids, in mint order.
+ */
 export function fakeModelTokens(clock: { now: number }) {
   const tokens = new Map<string, { token: string; expiresAt: number; revoked: boolean }>();
+  const minted: string[] = [];
   let n = 0;
   let failing = 0;
   return {
     model: {
-      async mint(lease: { leaseId: string; expiresAt: number }) {
+      async mint(lease: { id: string; leaseId: string; expiresAt: number }) {
         if (failing > 0) {
           failing -= 1;
           return {
@@ -337,10 +341,10 @@ export function fakeModelTokens(clock: { now: number }) {
           };
         }
         n += 1;
-        const id = `m_${n}`;
         const token = `test-token-model-${n}`;
-        tokens.set(id, { token, expiresAt: lease.expiresAt, revoked: false });
-        return { ok: true as const, value: { id, token, expiresAt: lease.expiresAt } };
+        tokens.set(lease.id, { token, expiresAt: lease.expiresAt, revoked: false });
+        minted.push(lease.id);
+        return { ok: true as const, value: { token, expiresAt: lease.expiresAt } };
       },
       async renew(id: string, expiresAt: number) {
         const t = tokens.get(id);
@@ -353,6 +357,8 @@ export function fakeModelTokens(clock: { now: number }) {
       },
     },
     token: (id: string) => tokens.get(id),
+    /** The id of the `k`-th token minted (from 1); "" before it is. */
+    nth: (k: number) => minted[k - 1] ?? "",
     valid: (id: string) => {
       const t = tokens.get(id);
       return !!t && !t.revoked && clock.now < t.expiresAt;

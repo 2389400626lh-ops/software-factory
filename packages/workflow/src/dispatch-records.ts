@@ -144,6 +144,38 @@ export async function leaseState(
   return { live: held, expires: held ? lease.expires : 0 };
 }
 
+/** A lease's access record, read inside the caller's transaction. */
+export const accessIn = (tx: StoreTransaction, leaseId: string) =>
+  read<AccessRecord>(tx, accessKey(leaseId));
+
+/**
+ * Changes a lease's access record inside the caller's transaction (one under writer authority,
+ * say: `leases.under` in `@agentrail/core`). Returns the record as written; undefined: none.
+ */
+export async function updateIn(
+  t: StoreTransaction,
+  leaseId: string,
+  change: (r: AccessRecord) => AccessRecord,
+): Promise<AccessRecord | undefined> {
+  const r = await read<AccessRecord>(t, accessKey(leaseId));
+  if (!r) return undefined;
+  const next = change(structuredClone(r));
+  await write(t, accessKey(leaseId), next);
+  // A closed lease stays in the open index while it owes something (a revocation to retry,
+  // tokens yet to lapse), and is back in it when a grant that arrived late is owed (R1e).
+  if (next.closed) {
+    const open = (await read<string[]>(t, OPEN)) ?? [];
+    if (!owes(next) && open.includes(leaseId))
+      await write(
+        t,
+        OPEN,
+        open.filter((id) => id !== leaseId),
+      );
+    else if (owes(next) && !open.includes(leaseId)) await write(t, OPEN, [...open, leaseId]);
+  }
+  return next;
+}
+
 export function leaseRecords(store: EventStore) {
   const tx = <T>(work: (tx: StoreTransaction) => Promise<T>) => store.transaction(work);
   return {
@@ -182,25 +214,7 @@ export function leaseRecords(store: EventStore) {
       tx(async (t) => (await read<string[]>(t, attemptKey(runId, stage))) ?? []),
     /** Changes a record in one transaction. Returns the record as written. */
     update(leaseId: string, change: (r: AccessRecord) => AccessRecord) {
-      return tx(async (t) => {
-        const r = await read<AccessRecord>(t, accessKey(leaseId));
-        if (!r) return undefined;
-        const next = change(structuredClone(r));
-        await write(t, accessKey(leaseId), next);
-        // A closed lease stays in the open index while it owes something (a revocation to retry,
-        // tokens yet to lapse), and is back in it when a grant that arrived late is owed (R1e).
-        if (next.closed) {
-          const open = (await read<string[]>(t, OPEN)) ?? [];
-          if (!owes(next) && open.includes(leaseId))
-            await write(
-              t,
-              OPEN,
-              open.filter((id) => id !== leaseId),
-            );
-          else if (owes(next) && !open.includes(leaseId)) await write(t, OPEN, [...open, leaseId]);
-        }
-        return next;
-      });
+      return tx((t) => updateIn(t, leaseId, change));
     },
     /** The leases whose access hasn't been revoked yet, with their records. */
     open: () =>

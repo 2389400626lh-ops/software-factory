@@ -99,9 +99,9 @@ async function grants(c: Coordinator, runId: string) {
 const NOTHING_LIVE = { git: false, model: false, plane: false, broker: true };
 
 /**
- * A store whose answer to one transaction that writes a lease row (a claim, a renewal, a
- * release) is slow: `after` runs once the transaction committed and before its caller hears of
- * it, on the `skip + 1`-th such transaction from when it was set.
+ * A store whose answer to one transaction that reads or writes core's lease row (a claim, a
+ * renewal, a confirmation, a release) is slow: `after` runs once the transaction committed and
+ * before its caller hears of it, on the `skip + 1`-th such transaction from when it was set.
  */
 function slowAnswers() {
   const inner = memoryStore();
@@ -113,6 +113,10 @@ function slowAnswers() {
       const out = await inner.transaction((tx) =>
         work({
           ...tx,
+          get(bucket, key) {
+            if (bucket === "lease" && key.startsWith("run:")) leased = true;
+            return tx.get(bucket, key);
+          },
           put(bucket, key, value) {
             if (bucket === "lease" && key.startsWith("run:")) leased = true;
             return tx.put(bucket, key, value);
@@ -284,14 +288,17 @@ describe("a handover's deadline (R1e new high 1)", () => {
     const { record } = await granted(c, runId);
     if (!record) throw new Error("no lease record");
     expect((await c.t.engine.core.leases.renew(record.fence, 6_000)).ok).toBe(false);
-    expect(record.model).toBeUndefined();
+    // The token's id is ours, recorded under writer authority before the mint (P2-F27).
+    const token = `mt:${record.leaseId}`;
+    expect(record.model).toEqual({ id: token });
+    expect(c.models.token(token)).toBeUndefined();
     expect(c.git.session(record.git?.sessionId ?? "")?.closed).toBe(true);
     expect(c.plane.grants()).toEqual([]);
-    // The mint answers at last: its token is recorded on the lease and revoked on arrival.
+    // The mint answers at last: the token it made is revoked on arrival.
     unstall();
-    await until(() => c.models.token("m_1")?.revoked === true);
+    await until(() => c.models.token(token)?.revoked === true);
     const after = await c.t.scheduler.workers.lease(record.leaseId);
-    expect(after?.model).toEqual({ id: "m_1" });
+    expect(after?.model).toEqual({ id: token });
     expect(after?.unrevoked).toBeUndefined();
     // The attempt is offered again at once.
     expect((await claimed(alice, "c-2")).lease.remainingMs).toBe(6_000);
@@ -362,7 +369,7 @@ describe("a handover's deadline (R1e new high 1)", () => {
     expect(a.lease.expiresAt).toBe(c.clock.now + 6_000);
     // The reply's expiries are those the adapters confirmed, none in the past.
     expect(a.access.model?.expiresAt).toBe(a.lease.expiresAt);
-    expect(c.models.token("m_1")?.expiresAt).toBe(a.lease.expiresAt);
+    expect(c.models.token(c.models.nth(1))?.expiresAt).toBe(a.lease.expiresAt);
     expect(a.access.git?.expiresAt).toBe(a.lease.expiresAt + 6_000);
     expect(c.git.session(a.access.git?.id ?? "")?.expiresAt).toBe(a.lease.expiresAt + 6_000);
     expect(c.plane.grant(`dp:${a.lease.leaseId}`)?.expiresAt).toBe(a.lease.expiresAt);
@@ -390,7 +397,7 @@ describe("lost authority during a handover (R1e new high 2)", () => {
     // Nothing revoked or marked: the coordinator that may write the store owns the cleanup.
     expect(record.closed).toBeUndefined();
     expect(c.git.works(record.git?.sessionId ?? "")).toBe(true);
-    expect(c.models.valid("m_1")).toBe(true);
+    expect(c.models.valid(c.models.nth(1))).toBe(true);
     expect(c.plane.grants().every((g) => !g.revoked)).toBe(true);
     expect(c.broker.revoked).toEqual([]);
     expect(ofType(await c.t.events(runId), "lease.released")).toEqual([]);
@@ -411,7 +418,7 @@ describe("lost authority during a handover (R1e new high 2)", () => {
     const { record } = await granted(c, runId);
     expect(record?.closed).toBeUndefined();
     expect(c.git.works(record?.git?.sessionId ?? "")).toBe(true);
-    expect(c.models.valid("m_1")).toBe(true);
+    expect(c.models.valid(c.models.nth(1))).toBe(true);
     expect(c.broker.revoked).toEqual([]);
   });
 });
