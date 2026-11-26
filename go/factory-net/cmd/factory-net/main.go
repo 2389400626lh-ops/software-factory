@@ -16,10 +16,13 @@ import (
 	"syscall"
 	"time"
 
+	"tailscale.com/ipn/ipnstate"
+
 	"github.com/agentrail-co/software-factory/go/factory-net/internal/api"
 	"github.com/agentrail-co/software-factory/go/factory-net/internal/gateway"
 	"github.com/agentrail-co/software-factory/go/factory-net/internal/gitproxy"
 	"github.com/agentrail-co/software-factory/go/factory-net/internal/node"
+	"github.com/agentrail-co/software-factory/go/factory-net/internal/system"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -30,6 +33,7 @@ const usage = `factory-net: the software factory's network sidecar
 Usage:
   factory-net node [flags]   join a tailnet and serve the local API
   factory-net git-proxy [flags]   serve Git and its local control API without a tailnet
+  factory-net relay [flags]  forward sandbox Git and model traffic to the coordinator
   factory-net gateway            serve sandbox egress using configuration on stdin
   factory-net version        print versions
 
@@ -49,6 +53,8 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "relay":
+		os.Exit(runRelay(os.Args[2:]))
 	case "git-proxy":
 		os.Exit(runGit(os.Args[2:]))
 	case "version", "--version", "-v":
@@ -89,21 +95,30 @@ func (e *exposeFlag) Set(v string) error {
 	return nil
 }
 
+type runningNode interface {
+	api.Tailnet
+	Up(context.Context) (*ipnstate.Status, error)
+	Close() error
+}
+
 func runNode(args []string) int {
 	fs := flag.NewFlagSet("node", flag.ContinueOnError)
 	var (
-		controlURL  = fs.String("control-url", os.Getenv("FACTORY_NET_CONTROL_URL"), "coordination server URL, e.g. a Headscale (env FACTORY_NET_CONTROL_URL; empty means Tailscale's hosted control plane)")
-		stateDir    = fs.String("state-dir", "", "directory for this node's keys and state (required, one per node)")
-		hostname    = fs.String("hostname", "", "hostname on the tailnet (required)")
-		socket      = fs.String("socket", "", "Unix socket for the local API (default <state-dir>/factory-net.sock)")
-		authKeyFile = fs.String("authkey-file", "", "file holding the auth key; otherwise env FACTORY_NET_AUTHKEY or TS_AUTHKEY")
-		ephemeral   = fs.Bool("ephemeral", false, "register as an ephemeral node, removed when it goes offline")
-		udpPort     = fs.Uint("port", 0, "UDP port for WireGuard (0 picks one)")
-		verbose     = fs.Bool("verbose", false, "log tsnet's backend logs to stderr")
-		uploadLogs  = fs.Bool("upload-logs", false, "send tsnet logs to Tailscale's log service (off by default)")
-		tags        listFlag
-		expose      = &exposeFlag{tls: api.TLSNone}
-		exposeTLS   = &exposeFlag{tls: api.TLSTailnetCert}
+		backend          = fs.String("backend", "auto", "auto, embedded, or system; auto probes LocalAPI when no embedded node settings are supplied")
+		tailscaledSocket = fs.String("tailscaled-socket", "", "override the system LocalAPI Unix socket")
+		oauthStdin       = fs.Bool("oauth-client-secret-stdin", false, "read a hosted OAuth client secret from stdin instead of FACTORY_NET_OAUTH_CLIENT_SECRET or TS_CLIENT_SECRET")
+		controlURL       = fs.String("control-url", os.Getenv("FACTORY_NET_CONTROL_URL"), "coordination server URL, e.g. a Headscale (env FACTORY_NET_CONTROL_URL; empty means Tailscale's hosted control plane)")
+		stateDir         = fs.String("state-dir", "", "directory for this node's keys and state (required, one per node)")
+		hostname         = fs.String("hostname", "", "hostname on the tailnet (required for the embedded backend)")
+		socket           = fs.String("socket", "", "Unix socket for the local API (default <state-dir>/factory-net.sock)")
+		authKeyFile      = fs.String("authkey-file", "", "file holding the auth key; otherwise env FACTORY_NET_AUTHKEY or TS_AUTHKEY")
+		ephemeral        = fs.Bool("ephemeral", false, "register as an ephemeral node, removed when it goes offline")
+		udpPort          = fs.Uint("port", 0, "UDP port for WireGuard (0 picks one)")
+		verbose          = fs.Bool("verbose", false, "log tsnet's backend logs to stderr")
+		uploadLogs       = fs.Bool("upload-logs", false, "send tsnet logs to Tailscale's log service (off by default)")
+		tags             listFlag
+		expose           = &exposeFlag{tls: api.TLSNone}
+		exposeTLS        = &exposeFlag{tls: api.TLSTailnetCert}
 	)
 	gitConfig := gitFlags(fs)
 	fs.Var(&tags, "tag", "tag to advertise, e.g. tag:worker (repeat or comma-separate)")
@@ -113,8 +128,8 @@ func runNode(args []string) int {
 		return 2
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil)).With("node", *hostname)
-	if *stateDir == "" || *hostname == "" {
-		fmt.Fprintln(os.Stderr, "factory-net node: --state-dir and --hostname are required")
+	if *stateDir == "" && *socket == "" {
+		fmt.Fprintln(os.Stderr, "factory-net node: --state-dir or --socket is required")
 		return 2
 	}
 	if *udpPort > 65535 {
@@ -122,7 +137,7 @@ func runNode(args []string) int {
 		return 2
 	}
 	for _, t := range tags {
-		if !strings.HasPrefix(t, "tag:") {
+		if suffix, ok := strings.CutPrefix(t, "tag:"); !ok || suffix == "" {
 			fmt.Fprintf(os.Stderr, "factory-net node: tag %q must start with \"tag:\"\n", t)
 			return 2
 		}
@@ -136,32 +151,76 @@ func runNode(args []string) int {
 		return 1
 	}
 
+	clientSecret, err := readClientSecret(*oauthStdin, os.Stdin)
+	if err != nil {
+		log.Error("read OAuth client secret", "err", err)
+		return 1
+	}
+	embeddedSettings := *controlURL != "" || *authKeyFile != "" || authKey != "" || clientSecret != "" ||
+		len(tags) != 0 || *ephemeral || *udpPort != 0 || *uploadLogs ||
+		envAny("TS_AUTHKEY", "TS_AUTH_KEY", "TS_CONTROL_URL")
+	if *backend != "auto" && *backend != "embedded" && *backend != "system" {
+		fmt.Fprintln(os.Stderr, "factory-net node: --backend must be auto, embedded, or system")
+		return 2
+	}
+	if *tailscaledSocket != "" && (*backend == "embedded" || embeddedSettings) {
+		fmt.Fprintln(os.Stderr, "factory-net node: --tailscaled-socket requires the system backend")
+		return 2
+	}
+	if *backend == "system" && embeddedSettings {
+		fmt.Fprintln(os.Stderr, "factory-net node: enrollment and embedded network settings require the embedded backend")
+		return 2
+	}
+
 	ln, err := node.ListenUnix(*socket)
 	if err != nil {
 		log.Error("listen on socket", "socket", *socket, "err", err)
 		return 1
 	}
-	defer os.Remove(*socket)
+	defer ln.Close()
 
 	opts := node.Options{
-		ControlURL: *controlURL,
-		StateDir:   *stateDir,
-		Hostname:   *hostname,
-		Tags:       tags,
-		AuthKey:    authKey,
-		Ephemeral:  *ephemeral,
-		Port:       uint16(*udpPort),
-		UploadLogs: *uploadLogs,
-		UserLogf:   func(f string, a ...any) { log.Info("tsnet: " + fmt.Sprintf(f, a...)) },
+		ControlURL:   *controlURL,
+		StateDir:     *stateDir,
+		Hostname:     *hostname,
+		Tags:         tags,
+		AuthKey:      authKey,
+		ClientSecret: clientSecret,
+		Ephemeral:    *ephemeral,
+		Port:         uint16(*udpPort),
+		UploadLogs:   *uploadLogs,
+		UserLogf:     func(f string, a ...any) { log.Info("tsnet: " + fmt.Sprintf(f, a...)) },
 	}
 	if *verbose {
 		opts.Logf = func(f string, a ...any) { log.Debug("tsnet: " + fmt.Sprintf(f, a...)) }
 		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})).With("node", *hostname)
 	}
-	n, err := node.Start(opts)
-	if err != nil {
-		log.Error("start node", "err", err)
-		return 1
+	var n runningNode
+	build := api.BuildInfo{Version: version, TailscaleVersion: tailscaleModuleVersion()}
+	probeSystem := *backend == "system" || (*backend == "auto" && !embeddedSettings && (*hostname == "" || *tailscaledSocket != ""))
+	if probeSystem {
+		detected, err := system.Detect(context.Background(), *tailscaledSocket)
+		if err == nil {
+			n = detected
+			build.Backend = "system"
+			*controlURL = detected.ControlURL(context.Background())
+		} else if *backend == "system" || *tailscaledSocket != "" {
+			log.Error("detect system Tailscale", "err", err)
+			return 1
+		}
+	}
+	if n == nil {
+		if *stateDir == "" || *hostname == "" {
+			fmt.Fprintln(os.Stderr, "factory-net node: embedded backend requires --state-dir and --hostname")
+			return 2
+		}
+		embedded, err := node.Start(opts)
+		if err != nil {
+			log.Error("start node", "err", err)
+			return 1
+		}
+		n = embedded
+		build.Backend = "embedded"
 	}
 
 	git, err := gitproxy.Start(*gitConfig)
@@ -172,11 +231,12 @@ func runNode(args []string) int {
 	}
 	defer git.Close()
 	apiSrv := api.New(api.Config{
-		GitProxy:   git,
-		Tailnet:    n,
-		ControlURL: *controlURL,
-		Build:      api.BuildInfo{Version: version, TailscaleVersion: tailscaleModuleVersion()},
-		Logf:       func(f string, a ...any) { log.Info(fmt.Sprintf(f, a...)) },
+		GitProxy:    git,
+		GitDataPort: gitConfig.Port,
+		Tailnet:     n,
+		ControlURL:  *controlURL,
+		Build:       build,
+		Logf:        func(f string, a ...any) { log.Info(fmt.Sprintf(f, a...)) },
 	})
 	httpSrv := &http.Server{Handler: apiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
@@ -184,7 +244,7 @@ func runNode(args []string) int {
 			log.Error("api server stopped", "err", err)
 		}
 	}()
-	log.Info("local API listening", "socket", *socket, "control_url", *controlURL, "tags", tags.String())
+	log.Info("local API listening", "socket", *socket, "control_url", *controlURL, "tags", tags.String(), "backend", build.Backend)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -200,7 +260,11 @@ func runNode(args []string) int {
 		for _, ip := range st.TailscaleIPs {
 			ips = append(ips, ip.String())
 		}
-		log.Info("joined tailnet", "dns_name", strings.TrimSuffix(st.Self.DNSName, "."), "ips", strings.Join(ips, ","))
+		var dnsName string
+		if st.Self != nil {
+			dnsName = strings.TrimSuffix(st.Self.DNSName, ".")
+		}
+		log.Info("joined tailnet", "dns_name", dnsName, "ips", strings.Join(ips, ","))
 		for _, r := range append(expose.reqs, exposeTLS.reqs...) {
 			if _, err := apiSrv.Expose(r); err != nil {
 				log.Error("expose", "port", r.Port, "target", r.Target, "err", err)

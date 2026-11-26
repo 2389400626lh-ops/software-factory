@@ -6,7 +6,11 @@ export type {
   WaitOptions,
 } from "./client.ts";
 export { callerAddress, createNetClient, isStatus, isWhoIs } from "./client.ts";
+export type { DataPlaneGrant, DataPlaneRequest, RelayEndpoints } from "./data-plane.ts";
+export { createDataPlaneClient, relayGitRemote } from "./data-plane.ts";
 export { createGitProxyClient } from "./git-proxy.ts";
+export type { PrivateUnixListener } from "./private-unix.ts";
+export { listenPrivateUnix } from "./private-unix.ts";
 export type {
   ApiErrorCode,
   BackendState,

@@ -1,0 +1,85 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"tailscale.com/client/tailscale/apitype"
+	"tailscale.com/tailcfg"
+)
+
+func TestDataGrantsExpireAndCanBeRevoked(t *testing.T) {
+	tn := newFake(runningStatus())
+	for ip, id := range map[string]tailcfg.StableNodeID{"100.64.0.1": "worker-a", "100.64.0.2": "worker-b"} {
+		tn.whois[ip] = &apitype.WhoIsResponse{
+			Node: &tailcfg.Node{StableID: id}, CapMap: tailcfg.PeerCapMap{factoryCapability: {`{"role":"worker"}`}},
+		}
+	}
+	s := New(Config{Tailnet: tn, GitDataPort: 1})
+	t.Cleanup(func() { s.Close(context.Background()) })
+	h := s.Handler()
+	call := func(method, path, jsonBody string, want int) {
+		t.Helper()
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, httptest.NewRequest(method, path, strings.NewReader(jsonBody)))
+		if res.Code != want {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, path, res.Code, want, res.Body.String())
+		}
+	}
+	call("POST", "/data-plane", `{"port":81,"modelTarget":"http://127.0.0.1:1"}`, 201)
+	install := func(id string, expiry time.Time, want int) {
+		t.Helper()
+		body, err := json.Marshal(dataGrantRequest{
+			ID: id, PeerID: "worker-a", ExpiresAt: expiry.UnixMilli(), ModelToken: "test-token-model", GitSessionID: "s_test",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		call("POST", "/data-plane/grants", string(body), want)
+	}
+	req := httptest.NewRequest("POST", "/model/openai/v1/responses", nil)
+	req.Header.Set("Authorization", "Bearer test-token-model")
+	req.RemoteAddr = "100.64.0.1:55555"
+	const short = 300 * time.Millisecond
+	install("expired", time.Now().Add(-time.Second), 400)
+	install("expiring", time.Now().Add(short), 204)
+	expiring := s.dataGrantFor(req)
+	if expiring == nil {
+		t.Fatal("live grant refused")
+	}
+	req.RemoteAddr = "100.64.0.2:55555"
+	if s.dataGrantFor(req) != nil {
+		t.Fatal("accepted another worker's token")
+	}
+	req.RemoteAddr = "100.64.0.1:55555"
+	select {
+	case <-expiring.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("grant did not cancel at expiry")
+	}
+	future := fmt.Sprintf(`{"expiresAt":%d}`, time.Now().Add(time.Minute).UnixMilli())
+	call("PUT", "/data-plane/grants/expiring", future, 404)
+	if s.dataGrantFor(req) != nil {
+		t.Fatal("expired grant accepted")
+	}
+	install("renewed", time.Now().Add(short), 204)
+	call("PUT", "/data-plane/grants/renewed", future, 204)
+	renewed := s.dataGrantFor(req)
+	if renewed == nil {
+		t.Fatal("renewed grant refused")
+	}
+	select {
+	case <-renewed.Done():
+		t.Fatal("renewal failed to move the deadline")
+	case <-time.After(2 * short):
+	}
+	call("DELETE", "/data-plane/grants/renewed", "", 204)
+	if renewed.Err() == nil || s.dataGrantFor(req) != nil {
+		t.Fatal("revocation left grant active")
+	}
+}

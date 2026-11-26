@@ -35,6 +35,7 @@ type proxyTarget struct {
 	host    string // MagicDNS name or IP, used for Host and TLS SNI
 	port    string
 	dialIP  netip.Addr
+	path    string
 	rawPath string
 }
 
@@ -63,7 +64,8 @@ func newOutboundProxy(s *Server) *outboundProxy {
 			pr.Out.URL = &url.URL{
 				Scheme:   t.scheme,
 				Host:     net.JoinHostPort(t.host, t.port),
-				Path:     "/" + t.rawPath,
+				Path:     t.path,
+				RawPath:  t.rawPath,
 				RawQuery: pr.In.URL.RawQuery,
 			}
 			pr.Out.Host = pr.Out.URL.Host
@@ -109,7 +111,10 @@ func (p *outboundProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	t := &proxyTarget{scheme: scheme, host: name, port: port, dialIP: ip, rawPath: r.PathValue("rest")}
+	t := &proxyTarget{scheme: scheme, host: name, port: port, dialIP: ip, path: "/" + r.PathValue("rest")}
+	if parts := strings.SplitN(r.URL.EscapedPath(), "/", 5); len(parts) == 5 {
+		t.rawPath = "/" + parts[4]
+	}
 	p.rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), proxyTargetKey{}, t)))
 }
 
