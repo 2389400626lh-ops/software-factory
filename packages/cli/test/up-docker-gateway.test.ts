@@ -1,7 +1,10 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { modelBindingName } from "@agentrail/agent-stage";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import { describe, expect, it } from "vitest";
-import { dockerGatewaySandboxes, GATEWAY_BUILD } from "../src/up-docker-gateway.ts";
+import { dockerGatewaySandboxes, GATEWAY_BUILD, gatewayBuild } from "../src/up-docker-gateway.ts";
 
 type Resolve = (binding: { name: string; host: string }) => Promise<string | undefined>;
 
@@ -79,4 +82,35 @@ describe("factory up --agents on Docker: the egress gateway", () => {
     expect(lane).toMatchObject({ ok: false, error: { code: "gateway_missing" } });
     if (!lane.ok) expect(lane.error.message).toContain(GATEWAY_BUILD);
   });
+});
+
+it("uses the shipped gateway context and reports its build command", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "sf-p1-39-gateway-")));
+  try {
+    const executablePath = join(root, "bin", "factory");
+    mkdirSync(join(root, "bin"));
+    writeFileSync(executablePath, "");
+    const installed = join(root, "share/factory/gateway");
+    const checkout = gatewayBuild({ executablePath: null });
+    expect(checkout).toEqual({
+      context: resolve(import.meta.dirname, "../../../go/factory-net"),
+      command: GATEWAY_BUILD,
+    });
+    const command = `docker build -t agentrail-egress-gateway:local ${installed}`;
+    expect(gatewayBuild({ executablePath })).toEqual({ context: installed, command });
+    const sandboxes = dockerGatewaySandboxes({ executablePath, hasImage: () => false });
+    const lane = await sandboxes.open(
+      context("r_1", "sfrun_test-one"),
+      new AbortController().signal,
+    );
+    expect(lane).toMatchObject({
+      ok: false,
+      error: {
+        code: "gateway_missing",
+        message: expect.stringContaining(command),
+      },
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -1,3 +1,4 @@
+import cliPackage from "../package.json" with { type: "json" };
 import { parseArgs, USAGE } from "./args.ts";
 import { defaultSeams } from "./defaults.ts";
 import { formatHuman, formatJson } from "./format.ts";
@@ -9,7 +10,7 @@ import type { Seams } from "./seams.ts";
 import { simulateCommand } from "./simulate.ts";
 import { validateAndCompile, validateFactory } from "./validate.ts";
 
-export const VERSION = "0.0.0";
+export const VERSION = cliPackage.version;
 
 export interface Io {
   cwd: string;

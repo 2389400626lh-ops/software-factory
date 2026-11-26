@@ -18,4 +18,8 @@ fi
 actionlint
 # The example workflow a repository copies to run the factory's gates (action/README).
 actionlint action/examples/*.yml
+# The release workflow stays here until the owner activates it.
+if [ -f scripts/release/github-release.yml ]; then
+  actionlint scripts/release/github-release.yml
+fi
 echo "workflows: ok"

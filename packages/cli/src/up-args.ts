@@ -22,6 +22,8 @@ export interface UpArgs {
   demo: boolean;
   /** Print one JSON line on stdout once the server listens (`--ready-json`). */
   readyJson?: boolean;
+  /** Packaging smoke diagnostic. */
+  printPaths?: boolean;
   /** Stop when this process exits (`--parent-pid`). */
   parentPid?: number;
 }
@@ -94,6 +96,10 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         if (inline !== undefined) return { ok: false, message: "--demo takes no value" };
         args.demo = true;
         break;
+      case "--print-paths":
+        if (inline !== undefined) return { ok: false, message: "--print-paths takes no value" };
+        args.printPaths = true;
+        break;
       case "--ready-json":
         if (inline !== undefined) return { ok: false, message: "--ready-json takes no value" };
         args.readyJson = true;
@@ -156,7 +162,7 @@ up options:
   --port <n>         Port on 127.0.0.1 (default ${DEFAULT_PORT}; 0 picks a free port).
   --state-dir <dir>  Where the event store lives (default: .factory-local/ next to the
                      nearest .factory/ at or above the current directory, else in it).
-  --web-dir <dir>    The built web app (default: apps/web/dist of this checkout).
+  --web-dir <dir>    The built web app (default: the installed web app or apps/web/dist).
   --verify           Poll pull requests. --repo owner/name is repeatable; --app selects a stored App.
   --agents           Run agent work: labelled issues, schedules and the New work item form become
                      runs of the factory's workflows (dev.issue-to-pr). Starts the workflow engine,

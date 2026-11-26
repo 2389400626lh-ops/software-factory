@@ -14,20 +14,34 @@
  * Without it, an attempt is refused with that command instead of starting a box with open egress.
  */
 import { spawnSync } from "node:child_process";
+import { join } from "node:path";
 import { modelBindingName } from "@agentrail/agent-stage";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import { createDockerProvider } from "@agentrail/sandbox/docker";
+import { checkoutRoot, type InstallPathOptions, installPrefix } from "./install-paths.ts";
 import type { AgentSandboxes } from "./up-sandboxes.ts";
 
 export const GATEWAY_IMAGE = "agentrail-egress-gateway:local";
 export const GATEWAY_BUILD =
   "docker build -f go/factory-net/Dockerfile.gateway -t agentrail-egress-gateway:local go/factory-net";
+export function gatewayBuild(options: InstallPathOptions = {}, image = GATEWAY_IMAGE) {
+  const prefix = installPrefix(options.executablePath);
+  if (!prefix)
+    return {
+      context: join(checkoutRoot(prefix, options.checkoutRoot), "go/factory-net"),
+      command: GATEWAY_BUILD.replace(GATEWAY_IMAGE, image),
+    };
+  const context = join(prefix, "share/factory/gateway");
+  const argument = /^[\w./-]+$/.test(context) ? context : `'${context.replaceAll("'", "'\\''")}'`;
+  return { context, command: `docker build -t ${image} ${argument}` };
+}
+
 /** Used only when a runner names no image: a runner for agents should always name one. */
 export const DEFAULT_AGENT_IMAGE = "agentrail-agent-runner:local";
 
 type Resolve = NonNullable<Parameters<typeof createDockerProvider>[0]["resolveSecret"]>;
 
-export type DockerGatewayOptions = {
+export type DockerGatewayOptions = InstallPathOptions & {
   gatewayImage?: string;
   /** Whether a local image exists (tests inject). */
   hasImage?: (image: string) => boolean;
@@ -71,7 +85,7 @@ export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): Agen
           ok: false,
           error: {
             code: "gateway_missing",
-            message: `the Docker egress gateway image ${gatewayImage} isn't built on this machine. From the repository's root, run: ${GATEWAY_BUILD}`,
+            message: `the Docker egress gateway image ${gatewayImage} isn't built on this machine. Run: ${gatewayBuild(options, gatewayImage).command}`,
           },
         };
       provider ??= (
