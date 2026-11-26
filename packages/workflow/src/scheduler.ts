@@ -44,7 +44,12 @@ import type {
   Result,
 } from "./contract.ts";
 import { pullNumberOf } from "./decide.ts";
-import { createDispatcher, type LeaseAccess, LOCAL_GRANT } from "./dispatch.ts";
+import {
+  createDispatcher,
+  type DispatchTimers,
+  type LeaseAccess,
+  LOCAL_GRANT,
+} from "./dispatch.ts";
 import { errorText, type RepoInfo } from "./dispatch-request.ts";
 import { type EffectJob, effectActor, isObserveJob, type ObserveJob, SYSTEM } from "./domain.ts";
 import { gitChangeOf, runStream, type WorkflowEngine } from "./engine.ts";
@@ -87,6 +92,12 @@ export type SchedulerOptions = {
   workerId: string;
   leaseTtlMs?: number;
   heartbeatMs?: number;
+  /**
+   * The timers the dispatcher renews a lease with while it holds it for a worker (a claim until
+   * its assignment is handed out, a report while it is checked), for tests that drive time.
+   * Default `setTimeout`/`clearTimeout`.
+   */
+  leaseTimers?: DispatchTimers;
   /** Agent stages run at once. */
   maxConcurrent?: number;
   /** How long a claimed effect is hidden from other dispatches. */
@@ -165,6 +176,7 @@ export function createScheduler(options: SchedulerOptions) {
     heartbeatMs,
     ...(options.access ? { access: options.access } : {}),
     ...(options.node ? { node: options.node } : {}),
+    ...(options.leaseTimers ? { timers: options.leaseTimers } : {}),
     onPreparing: (worker) => {
       if (worker === options.workerId) preparing?.();
     },

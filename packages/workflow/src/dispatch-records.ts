@@ -66,7 +66,8 @@ export type AccessRecord = {
   unrevoked?: GrantKind[];
   /**
    * When a pending grant lapses on its own, where that is later than the hard cap and one TTL
-   * (the broker's upstream tokens: its `pendingUntil`), in ms.
+   * (the broker's upstream tokens: its `pendingUntil`), in ms. A pending broker revocation lapses
+   * only so: without a `pendingUntil` it is owed until the broker confirms it (R1a-H7, R1c-H3).
    */
   lapses?: Partial<Record<GrantKind, number>>;
 };

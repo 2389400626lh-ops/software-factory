@@ -5,7 +5,10 @@
  * factory-net and its sessions outlive the coordinator's process. A restart may leave adapters
  * out, or start under other core options (a copy's solo entry point). The routes re-authenticate
  * a worker through `directory` when a claim is about to be assigned (R1a-H8): tests change a
- * worker's `identity` there, with no call from the worker.
+ * worker's `identity` there, with no call from the worker. The dispatcher renews the leases it
+ * holds (a claim until its assignment is handed out, a report while it is checked) on
+ * `leaseTimers`, which fire only when a test fires them; `hooks` run once, inside a grant check
+ * or an access step, so a test can make it slow on the coordinator's clock.
  */
 import type { NodeId } from "@agentrail/contracts";
 import type { EngineOptions } from "@agentrail/core";
@@ -106,6 +109,19 @@ export async function coordinatorFor(
   } = { renewed: [], revoked: [], failing: 0 };
   /** Who each worker is as the transport would prove it now; `down`: WhoIs doesn't answer. */
   const directory = { peers: new Map<NodeId, PeerIdentity>(), down: false };
+  /** The dispatcher's renewal timers (one per lease it holds), fired by the test. */
+  const leaseTimers = manualTimers();
+  /**
+   * Each runs once, the next time its step runs, before the step answers: `checking` in a grant
+   * check (WhoIs), `minting` in a model token's mint, `installing` in a data-plane grant's install.
+   */
+  const hooks: Partial<Record<"checking" | "minting" | "installing", () => void | Promise<void>>> =
+    {};
+  const once = async (name: keyof typeof hooks) => {
+    const hook = hooks[name];
+    delete hooks[name];
+    await hook?.();
+  };
   const errors: unknown[] = [];
   const factory = options.factory ?? (await factoryWith());
   const allAccess: LeaseAccess = {
@@ -121,8 +137,20 @@ export async function coordinatorFor(
             reach: () => "docker" as const,
           },
         }),
-    model: models.model,
-    dataPlane: plane.plane,
+    model: {
+      ...models.model,
+      mint: async (lease) => {
+        await once("minting");
+        return models.model.mint(lease);
+      },
+    },
+    dataPlane: {
+      ...plane.plane,
+      installGrant: async (grant) => {
+        await once("installing");
+        return plane.plane.installGrant(grant);
+      },
+    },
     broker: {
       renewLease: (runId, leaseId, expiresAt) => {
         broker.renewed.push([runId, leaseId, expiresAt]);
@@ -145,6 +173,7 @@ export async function coordinatorFor(
   // directory as they stand now) for the node the request declared.
   const reauthenticate = reauthenticateWith({
     async authenticate(caller) {
+      await once("checking");
       if (directory.down)
         return { ok: false, error: { code: "unavailable", message: "WhoIs didn't answer" } };
       const now = directory.peers.get(caller.declaredNode);
@@ -177,6 +206,7 @@ export async function coordinatorFor(
       scheduler: {
         localWorker: false,
         access,
+        leaseTimers,
         onError: (e) => errors.push(e),
         ...(options.preparing
           ? {
@@ -207,6 +237,8 @@ export async function coordinatorFor(
     models,
     broker,
     directory,
+    leaseTimers,
+    hooks,
     errors,
     get t() {
       return t;

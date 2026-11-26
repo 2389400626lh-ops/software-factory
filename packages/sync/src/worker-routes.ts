@@ -8,10 +8,13 @@
  *
  * `worker` is always the node id the transport proved (`PeerIdentity.node`), never one from a
  * body, and its pools and tags come from its grant: the routes admit the peer's grant into the
- * dispatcher before every call. With `reauthenticate`, they also give the dispatcher a way to ask
- * for the grant again when a claim is about to be assigned (R1a-H8): a long-polled claim outlives
- * the authentication its request started with, and a quiet worker sends nothing else that would
- * carry a revocation.
+ * dispatcher before every call, with a way to ask for it again when a claim is about to be
+ * assigned (R1a-H8): a long-polled claim outlives the authentication its request started with,
+ * and a quiet worker sends nothing else that would carry a revocation. That way is plain data the
+ * dispatcher keeps until the worker's next call: the peer's identity and the two transport fields
+ * it is proved again from, never the request (a blob upload's body may be 256 MiB). Without
+ * `reauthenticate` a worker over the tailnet is assigned nothing (its claims are refused, never
+ * served from the grant its call carried); a Unix socket's worker keeps its configured grant.
  */
 import { createHash } from "node:crypto";
 import type { NodeId } from "@agentrail/contracts";
@@ -19,7 +22,7 @@ import type { Fence } from "@agentrail/core";
 import { REMOTE_ADDR_HEADER } from "@agentrail/net";
 import type {
   Dispatcher,
-  GrantNow,
+  GrantCheck,
   Result,
   WorkerGrant,
   WorkerRefusal,
@@ -84,49 +87,81 @@ export function grantOf(peer: PeerIdentity): WorkerGrant {
   };
 }
 
+/**
+ * The transport fields a peer's call carried that it is proved again from, copied out of the
+ * request: never the request itself.
+ */
+export type PeerCall = {
+  /** The node id the call declared (`NODE_HEADER`). */
+  declaredNode: string;
+  /** factory-net's `Factory-Net-Remote-Addr` (on the tailnet; empty otherwise). */
+  remoteAddr: string;
+};
+
+/** The transport fields of one call (`PeerCall`), and nothing else of it. */
+export function callOf(peer: PeerIdentity, request: InboundPeerRequest): PeerCall {
+  return {
+    declaredNode: request.headers[NODE_HEADER] ?? peer.node,
+    remoteAddr: request.headers[REMOTE_ADDR_HEADER] ?? "",
+  };
+}
+
 /** Who a peer is now, asked again: refused when it can't be proved (or not now: `unavailable`). */
 export type Reauthenticate = (
   peer: PeerIdentity,
-  request: InboundPeerRequest,
+  call: PeerCall,
 ) => Promise<Result<PeerIdentity, SyncError>>;
 
 export type WorkerRoutesOptions = {
   /**
-   * Who the peer is now, asked when one of its claims is about to be assigned (R1a-H8). Without
-   * it, a claim is assigned under the grant its worker's latest call proved.
+   * Who the peer is now, asked when one of its claims is about to be assigned (R1a-H8). Required
+   * to serve workers over the tailnet: without it their claims are refused, never assigned under
+   * the grant a worker's latest call proved. A Unix socket's worker keeps its configured grant.
    */
   reauthenticate?: Reauthenticate;
 };
 
 /**
  * `reauthenticate` for the sync server's own authenticator: a tailnet caller is proved again from
- * the request it sent (its `Factory-Net-Remote-Addr`, resolved with WhoIs, and the directory as
- * it stands now). A Unix socket's peer keeps its grant: it is the listener's configuration.
+ * the transport fields its call carried (its `Factory-Net-Remote-Addr`, resolved with WhoIs, and
+ * the directory as it stands now). A Unix socket's peer keeps its grant: it is the listener's
+ * configuration. Any other transport can't be proved again here, so it holds no grant now.
  */
 export function reauthenticateWith(authenticator: PeerAuthenticator): Reauthenticate {
-  return async (peer, request) => {
-    if (peer.transport !== "tailnet") return { ok: true, value: peer };
+  return async (peer, call) => {
+    if (peer.transport === "unix") return { ok: true, value: peer };
+    if (peer.transport !== "tailnet")
+      return {
+        ok: false,
+        error: {
+          code: "forbidden",
+          message: `A peer over ${peer.transport} can't be proved again here.`,
+        },
+      };
     return authenticator.authenticate({
       transport: "tailnet",
-      declaredNode: request.headers[NODE_HEADER] ?? peer.node,
-      remoteAddr: request.headers[REMOTE_ADDR_HEADER] ?? "",
+      declaredNode: call.declaredNode,
+      remoteAddr: call.remoteAddr,
     });
   };
 }
 
+/** What the dispatcher keeps to prove a worker again: its identity and its call's fields. */
+export type WorkerProof = { peer: PeerIdentity; call: PeerCall };
+
 /**
- * The dispatcher's `GrantNow` for one call: the same node, under the same key and still a worker,
- * with its grant as it stands now; nothing when it isn't.
+ * The dispatcher's `GrantCheck` ask, one for the route group (so it holds nothing of any one
+ * call): the same node, under the same key and still a worker, with its grant as it stands now;
+ * nothing when it isn't.
  */
-function grantNow(reauthenticate: Reauthenticate, peer: PeerIdentity, request: InboundPeerRequest) {
-  const now: GrantNow = async () => {
-    const who = await reauthenticate(peer, request);
+function asker(reauthenticate: Reauthenticate): GrantCheck<WorkerProof>["ask"] {
+  return async ({ peer, call }) => {
+    const who = await reauthenticate(peer, call);
     if (!who.ok) return who.error.code === "unavailable" ? "unavailable" : undefined;
     const p = who.value;
     if (p.node !== peer.node || p.key !== peer.key || !p.roles.includes("worker")) return undefined;
     return grantOf(p);
   };
-  return now;
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -149,7 +184,7 @@ export function workerRoutes(
   service: WorkerRoutesService,
   options: WorkerRoutesOptions = {},
 ): SyncRoutes {
-  const { reauthenticate } = options;
+  const ask = options.reauthenticate ? asker(options.reauthenticate) : undefined;
   async function blob(
     worker: NodeId,
     request: InboundPeerRequest,
@@ -195,10 +230,12 @@ export function workerRoutes(
         return syncError(403, "forbidden", "Only a worker may use the worker routes.");
       // Who the transport proved, with its grant: the dispatcher never takes either from a body.
       const worker = peer.node;
+      // Without a way to prove a tailnet worker again, it is admitted with none, and the
+      // dispatcher assigns it nothing (R1a-H8).
       service.admit(
         worker,
         grantOf(peer),
-        reauthenticate ? grantNow(reauthenticate, peer, request) : undefined,
+        ask ? { proof: { peer, call: callOf(peer, request) }, ask } : undefined,
       );
       const path = request.path.split("?")[0] ?? "";
       if (path.startsWith(BLOBS))

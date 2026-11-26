@@ -31,7 +31,7 @@ import {
   type TransportCaller,
   WORKER_ROUTES,
 } from "../src/contract.ts";
-import { reauthenticateWith } from "../src/worker-routes.ts";
+import { callOf, reauthenticateWith } from "../src/worker-routes.ts";
 import {
   type Coordinator,
   coordinatorFor,
@@ -409,7 +409,7 @@ describe("a claim and the grant as it stands now (R1a-H8)", () => {
     expect((await claimed(alice, "c-2")).lease.fence.holder).toBe("alice-mbp");
   });
 
-  it("proves a tailnet peer again from the request it sent, and keeps a Unix peer's grant", async () => {
+  it("proves a tailnet peer again from its call's transport fields, and keeps a Unix peer's grant", async () => {
     const seen: TransportCaller[] = [];
     const tailnet: PeerIdentity = {
       transport: "tailnet",
@@ -431,7 +431,14 @@ describe("a claim and the grant as it stands now (R1a-H8)", () => {
       body: new Uint8Array(),
       signal: new AbortController().signal,
     };
-    expect(await again(tailnet, request)).toEqual({ ok: true, value: { ...tailnet, pools: [] } });
+    expect(callOf(tailnet, request)).toEqual({
+      declaredNode: "alice-mbp",
+      remoteAddr: "100.64.0.7:41641",
+    });
+    expect(await again(tailnet, callOf(tailnet, request))).toEqual({
+      ok: true,
+      value: { ...tailnet, pools: [] },
+    });
     expect(seen).toEqual([
       { transport: "tailnet", declaredNode: "alice-mbp", remoteAddr: "100.64.0.7:41641" },
     ]);
@@ -442,7 +449,13 @@ describe("a claim and the grant as it stands now (R1a-H8)", () => {
       roles: ["worker"],
       pools: ["local"],
     };
-    expect(await again(unix, request)).toEqual({ ok: true, value: unix });
+    expect(await again(unix, callOf(unix, request))).toEqual({ ok: true, value: unix });
+    // No other transport keeps a cached grant: this authenticator can't prove it again.
+    const https: PeerIdentity = { ...tailnet, transport: "https" };
+    expect(await again(https, callOf(https, request))).toMatchObject({
+      ok: false,
+      error: { code: "forbidden" },
+    });
     expect(seen).toHaveLength(1);
   });
 });
