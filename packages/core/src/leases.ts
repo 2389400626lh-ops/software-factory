@@ -47,10 +47,16 @@ export async function permits(
     lease.expires > now
   );
 }
-export function leases(store: EventStore, clock: () => number) {
+/** `grants`: whether this engine may grant leases on the store (it is the coordinator). */
+export function leases(
+  store: EventStore,
+  clock: () => number,
+  grants: (tx: StoreTransaction) => Promise<boolean> = async () => true,
+) {
   return {
     claim(stream: string, holder: string, ttl: number) {
       return store.transaction(async (tx) => {
+        if (!(await grants(tx))) return { ok: false, error: "not-authority" } as const;
         const now = clock();
         const previous = await current(tx, stream, now);
         const gen = await generation(tx);
@@ -69,6 +75,7 @@ export function leases(store: EventStore, clock: () => number) {
     },
     renew(fence: Fence, ttl: number) {
       return store.transaction(async (tx) => {
+        if (!(await grants(tx))) return { ok: false, error: "not-authority" } as const;
         const now = clock();
         if (!(await permits(tx, fence.stream, fence, now)))
           return { ok: false, error: "stale-fence" } as const;

@@ -1,0 +1,554 @@
+// The commit journal (ADR-0013): one commit per transaction, chained per writer and checked on
+// ingest; receipts read before the fence; a replica that never writes; pages of whole commits.
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import { chained, engine, genesis, type LogCommit, requestDigest } from "../src/index.ts";
+import {
+  add,
+  authority,
+  coordinator,
+  log,
+  type Note,
+  notes,
+  pendingKeys,
+  replica,
+  sync,
+  withPair,
+} from "./notes.ts";
+import { backends, withStores } from "./stores.ts";
+
+const shape = (c: LogCommit) => [
+  `${c.writer}:${c.seq}`,
+  c.events.map((e) => e.type),
+  (c.receipts ?? []).map((r) => r.key),
+  (c.queue ?? []).map((q) =>
+    q.op === "enqueue" ? `enqueue ${q.row.kind} ${q.row.key}` : `${q.op} ${q.kind} ${q.key}`,
+  ),
+];
+const nothing = (key: string) => ({ ...add(key, ""), body: { op: "nothing" } as Note });
+
+for (const backend of backends)
+  describe(`commits on ${backend}`, () => {
+    it("records each transaction as one commit: its events, receipt and queue changes", () =>
+      withStores(backend, async (open) => {
+        const store = await open();
+        try {
+          let now = 100;
+          const app = coordinator(store, () => now);
+          expect(await app.head()).toBeUndefined();
+          await app.handle(add("k1", "hello"));
+          await app.handle(nothing("k2"));
+          expect((await app.dispatch(async () => ({ posted: true }))).status).toBe("recorded");
+          await app.handle(add("k3", "again"));
+          // A receiver that found nothing: the row is settled, and no event records it.
+          expect((await app.dispatch(async () => null)).status).toBe("recorded");
+          now = 1000;
+          expect(await app.fireTimer()).toBe(true);
+          expect(await app.fireTimer()).toBe(true);
+          const commits = await log(app);
+          expect(commits.map(shape)).toEqual([
+            [
+              "writer:1",
+              ["note.added"],
+              ["k1"],
+              ["enqueue effect post-writer:1", "enqueue timer remind-writer:1"],
+            ],
+            ["writer:2", [], ["k2"], []],
+            ["writer:3", ["note.result"], [], ["finish effect post-writer:1"]],
+            [
+              "writer:4",
+              ["note.added"],
+              ["k3"],
+              ["enqueue effect post-writer:3", "enqueue timer remind-writer:3"],
+            ],
+            ["writer:5", [], [], ["finish effect post-writer:3"]],
+            ["writer:6", ["note.reminded"], [], ["finish timer remind-writer:1"]],
+            ["writer:7", ["note.reminded"], [], ["finish timer remind-writer:3"]],
+          ]);
+          // Each commit chains to the one before it, exactly as the contract's rule says.
+          let previous = genesis("writer");
+          for (const commit of commits) {
+            const { chain, ...body } = commit;
+            expect(chained(previous, body).commit.chain).toBe(chain);
+            previous = chain;
+          }
+          // A commit's clock is its last event's; one with no event still moves the clock on.
+          const clocks = commits.map((c) => c.hlc);
+          expect(clocks).toEqual([...clocks].sort());
+          expect(new Set(clocks).size).toBe(clocks.length);
+          for (const commit of commits)
+            if (commit.events.length) expect(commit.hlc).toBe(commit.events.at(-1)?.hlc);
+          expect(commits.flatMap((c) => c.events)).toEqual(await app.history());
+          const head = await app.head();
+          expect(head).toEqual({ writer: "writer", seq: 7, chain: previous });
+
+          // What changes nothing records nothing.
+          await app.handle(add("k1", "hello"));
+          await app.projections("board");
+          expect((await app.dispatch(async () => null)).status).toBe("idle");
+          expect(await app.fireTimer()).toBe(false);
+          expect(await app.leases.claim("board", "w", 10)).toMatchObject({ ok: true });
+          expect(await app.head()).toEqual(head);
+        } finally {
+          await store.close();
+        }
+      }));
+
+    it("two engines: a replica that ingests every commit holds the same projections, receipts and pending queue rows", async () => {
+      const op = fc.oneof(
+        fc.record({
+          t: fc.constant("add"),
+          text: fc.string({ maxLength: 12 }),
+          side: fc.boolean(),
+        }),
+        fc.record({ t: fc.constant("nothing") }),
+        fc.record({ t: fc.constant("repeat") }),
+        fc.record({
+          t: fc.constant("deliver"),
+          how: fc.constantFrom("ok", "null", "throw", "nan"),
+        }),
+        fc.record({ t: fc.constant("timer") }),
+        fc.record({ t: fc.constant("tick"), ms: fc.integer({ min: 0, max: 600 }) }),
+        fc.record({
+          t: fc.constant("sync"),
+          limit: fc.integer({ min: 1, max: 4 }),
+          maxBytes: fc.integer({ min: 1, max: 2000 }),
+        }),
+      );
+      await fc.assert(
+        fc.asyncProperty(fc.array(op, { maxLength: 30 }), (ops) =>
+          withPair(backend, async (storeA, storeB) => {
+            let now = 100;
+            const a = coordinator(storeA, () => now);
+            const b = await replica(storeB, () => now);
+            const keys: string[] = [];
+            for (const [i, o] of ops.entries()) {
+              if (o.t === "add" || o.t === "nothing") {
+                const key = `k${i}`;
+                keys.push(key);
+                const stream = "side" in o && o.side ? "side" : "board";
+                const command = o.t === "add" ? add(key, o.text, { stream }) : nothing(key);
+                expect((await a.handle(command)).ok).toBe(true);
+              } else if (o.t === "repeat") {
+                const key = keys.at(-1);
+                const receipt = key === undefined ? undefined : await a.receipt(key);
+                if (receipt) expect(receipt.key).toBe(key);
+              } else if (o.t === "deliver") {
+                await a.dispatch(async () => {
+                  if (o.how === "throw") throw new Error("offline");
+                  return o.how === "ok" ? { ok: i } : o.how === "null" ? null : Number.NaN;
+                }, 10);
+              } else if (o.t === "timer") await a.fireTimer();
+              else if (o.t === "tick") now += o.ms;
+              else await sync(a, b, o);
+            }
+            await sync(a, b);
+            expect(await b.head()).toEqual(await a.head());
+            expect(await b.history()).toEqual(await a.history());
+            for (const stream of ["board", "side"])
+              expect(await b.projections(stream)).toEqual(await a.projections(stream));
+            expect((await b.replay()).matches).toBe(true);
+            for (const key of keys) expect(await b.receipt(key)).toEqual(await a.receipt(key));
+            const pending = await pendingKeys(storeA);
+            expect(await pendingKeys(storeB)).toEqual(pending);
+            // The replica's queues are dormant: asking it to run them changes nothing.
+            now += 100_000;
+            expect(await b.fireTimer()).toBe(false);
+            expect(await b.dispatch(async () => null)).toEqual({
+              status: "idle",
+              refused: "not-authority",
+            });
+            expect(await pendingKeys(storeB)).toEqual(pending);
+            expect(await sync(a, b)).toBe(0);
+          }),
+        ),
+        { numRuns: backend === "sqlite" ? 40 : 6 },
+      );
+    }, 120_000);
+
+    it("checks the chain on ingest: a changed byte, a gap, a fork and a bad commit are refused whole", () =>
+      withPair(backend, async (storeA, storeB) => {
+        const a = coordinator(storeA, () => 100);
+        const b = await replica(storeB, () => 100);
+        await a.handle(add("k1", "hello"));
+        await a.handle(add("k2", "world"));
+        await a.dispatch(async () => null);
+        const [first, second, third] = (await log(a)) as [LogCommit, LogCommit, LogCommit];
+        const untouched = async (events: number) => {
+          expect((await b.history()).length).toBe(events);
+          expect((await b.head())?.seq).toBe(events === 0 ? undefined : events);
+        };
+
+        const tampered = structuredClone(first) as LogCommit & {
+          events: { payload: { text: string } }[];
+        };
+        (tampered.events[0] as { payload: { text: string } }).payload.text = "hellp";
+        expect(await b.ingestCommit(tampered, "mini")).toEqual({
+          ok: false,
+          error: "chain-mismatch",
+        });
+        expect(await b.ingestCommit(second, "mini")).toEqual({ ok: false, error: "sequence-gap" });
+        expect(await b.ingestCommit(first, "laptop")).toEqual({
+          ok: false,
+          error: "invalid-commit",
+        });
+        expect(await b.ingestCommit({ ...first, extra: 1 }, "mini")).toEqual({
+          ok: false,
+          error: "invalid-commit",
+        });
+        expect(await b.ingestCommit("commit", "mini")).toEqual({
+          ok: false,
+          error: "invalid-commit",
+        });
+        await untouched(0);
+
+        expect(await b.ingestCommit(first, "mini")).toEqual({ ok: true, inserted: true });
+        expect(await b.ingestCommit(first, "mini")).toEqual({ ok: true, inserted: false });
+        // The same reference with other content: a fork, however well it is chained.
+        const { chain: _chain, ...body } = first;
+        const forged = chained(genesis("writer"), { ...body, receipts: [] }).commit;
+        expect(await b.ingestCommit(forged, "mini")).toEqual({
+          ok: false,
+          error: "chain-mismatch",
+        });
+        // The next commit, chained to something other than what this log holds.
+        const { chain: _c, ...next } = second;
+        expect(await b.ingestCommit(chained(genesis("writer"), next).commit, "mini")).toEqual({
+          ok: false,
+          error: "chain-mismatch",
+        });
+        await untouched(1);
+
+        // Well chained, but its second event skips a sequence number: none of it is kept.
+        const event = second.events[0] as LogCommit["events"][number];
+        const skipped = { ...event, seq: 9, id: "writer:9" as const };
+        const split = chained(first.chain, {
+          writer: "writer",
+          seq: 2,
+          hlc: event.hlc,
+          events: [event, skipped],
+        }).commit;
+        expect(await b.ingestCommit(split, "mini")).toEqual({ ok: false, error: "sequence-gap" });
+        // Well chained, but it settles a queue row this log doesn't hold pending.
+        const settles = chained(first.chain, {
+          writer: "writer",
+          seq: 2,
+          hlc: event.hlc,
+          events: [event],
+          queue: [{ op: "finish", kind: "effect", key: "never-enqueued" }],
+        }).commit;
+        expect(await b.ingestCommit(settles, "mini")).toEqual({
+          ok: false,
+          error: "invalid-commit",
+        });
+        await untouched(1);
+        expect((await b.projections("board")).notes).toEqual(["hello"]);
+
+        expect(await b.ingestCommit(second, "mini")).toEqual({ ok: true, inserted: true });
+        expect(await b.ingestCommit(third, "mini")).toEqual({ ok: true, inserted: true });
+        expect(await b.head()).toEqual(await a.head());
+      }));
+
+    it("refuses a commit over the limit before anything is written", () =>
+      withStores(backend, async (open) => {
+        const store = await open();
+        try {
+          const app = coordinator(store, () => 100, { maxCommitBytes: 1500 });
+          expect(await app.handle(add("big", "x".repeat(4000)))).toEqual({
+            ok: false,
+            error: "too-large",
+          });
+          expect(await app.history()).toEqual([]);
+          expect(await app.head()).toBeUndefined();
+          expect(await app.receipt("big")).toBeUndefined();
+          expect(await pendingKeys(store)).toEqual([]);
+          expect((await app.projections("board")).notes).toEqual([]);
+          // The key was not spent, and a result too large for a commit is one the log can't carry.
+          expect(await app.handle(add("big", "small"))).toEqual({ ok: true, ids: ["writer:1"] });
+          expect(await app.dispatch(async () => "y".repeat(5000))).toEqual({
+            status: "invalid-result",
+            key: "post-writer:1",
+          });
+          expect((await app.history()).length).toBe(1);
+        } finally {
+          await store.close();
+        }
+      }));
+
+    it("holds a commit six minutes ahead (clock-skew, retryAt); a coordinator six minutes ahead of its own clock stops writing (clock-ahead)", () =>
+      withPair(backend, async (storeA, storeB) => {
+        const start = 10_000_000;
+        let nowA = start + 360_000;
+        let nowB = start;
+        const a = coordinator(storeA, () => nowA);
+        const b = await replica(storeB, () => nowB);
+        await a.handle(add("k1", "early"));
+        const [commit] = await log(a);
+        expect(await b.ingestCommit(commit, "mini")).toEqual({
+          ok: false,
+          error: "clock-skew",
+          retryAt: start + 60_000,
+        });
+        expect(await b.head()).toBeUndefined();
+        nowB = start + 60_000;
+        expect(await b.ingestCommit(commit, "mini")).toEqual({ ok: true, inserted: true });
+
+        // The coordinator's clock is corrected: its HLC is now six minutes ahead of it.
+        nowA = start;
+        expect(await a.handle(add("k2", "late"))).toEqual({ ok: false, error: "clock-ahead" });
+        expect(await a.dispatch(async () => null)).toEqual({
+          status: "idle",
+          refused: "clock-ahead",
+        });
+        expect(await a.fireTimer()).toBe(false);
+        expect((await a.history()).length).toBe(1);
+        // A retry of what was already decided is still answered.
+        expect(await a.handle(add("k1", "early"))).toEqual({ ok: true, ids: ["writer:1"] });
+        nowA = start + 60_000;
+        expect((await a.handle(add("k2", "late"))).ok).toBe(true);
+        expect(await sync(a, b)).toBe(1);
+        // Solo mode has no replica to protect: it writes on, as Phase 1 did.
+        nowA = start;
+        const solo = engine(storeA, "writer", notes, () => nowA);
+        expect((await solo.handle(add("k3", "solo"))).ok).toBe(true);
+      }));
+
+    it("answers an identical command from its receipt after the lease ended; a different one is a key conflict", () =>
+      withStores(backend, async (open) => {
+        const store = await open();
+        try {
+          let now = 100;
+          const app = coordinator(store, () => now);
+          const claimed = await app.leases.claim("board", "w1", 50);
+          if (!claimed.ok) throw new Error("claim failed");
+          const report = add("report", "done");
+          const first = await app.handleWorker(report, claimed.lease);
+          expect(first).toEqual({ ok: true, ids: ["writer:1"] });
+
+          now = 1000;
+          expect(await app.handleWorker(add("fresh", "late"), claimed.lease)).toEqual({
+            ok: false,
+            error: "stale-fence",
+          });
+          expect(await app.handleWorker(report, claimed.lease)).toEqual(first);
+          // Superseded by another worker's lease, and released: still its first answer.
+          const next = await app.leases.claim("board", "w2", 500);
+          if (!next.ok) throw new Error("reclaim failed");
+          expect(await app.handleWorker(report, claimed.lease)).toEqual(first);
+          expect(await app.handleWorker(add("report", "changed"), claimed.lease)).toEqual({
+            ok: false,
+            error: "key-conflict",
+          });
+          // Another worker, with a live lease, may not take the answer under that key.
+          expect(await app.handleWorker(report, next.lease)).toEqual({
+            ok: false,
+            error: "key-conflict",
+          });
+          expect(await app.receipt("report")).toEqual({
+            key: "report",
+            digest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+            actor: { kind: "user", id: "test-user" },
+            worker: "w1",
+            events: ["writer:1"],
+          });
+
+          // A report is enriched before it is decided. The receipt keeps the request's digest,
+          // so the same request gets its first answer whatever it would be enriched into now.
+          const request = { attempt: 3, summary: "pushed" };
+          const enriched = await app.handleWorker(add("r2", "head abc"), next.lease, request);
+          expect(enriched).toEqual({ ok: true, ids: ["writer:2"] });
+          now = 5000;
+          expect(await app.handleWorker(add("r2", "head unknown"), next.lease, request)).toEqual(
+            enriched,
+          );
+          expect(
+            await app.handleWorker(add("r2", "head abc"), next.lease, { ...request, attempt: 4 }),
+          ).toEqual({ ok: false, error: "key-conflict" });
+          expect((await app.receipt("r2"))?.digest).toBe(requestDigest(request));
+
+          // The coordinator's own command has no worker: a worker needs its lease to ask for it.
+          expect((await app.handle(add("own", "note"))).ok).toBe(true);
+          expect(await app.handleWorker(add("own", "note"), next.lease)).toEqual({
+            ok: false,
+            error: "stale-fence",
+          });
+          const live = await app.leases.claim("board", "w3", 500);
+          if (!live.ok) throw new Error("claim failed");
+          expect(await app.handleWorker(add("own", "note"), live.lease)).toEqual({
+            ok: true,
+            ids: ["writer:3"],
+          });
+          expect((await app.history()).length).toBe(3);
+        } finally {
+          await store.close();
+        }
+      }));
+
+    it("gates: a replica takes no command, fires no timer, dispatches nothing and grants no lease", () =>
+      withPair(backend, async (storeA, storeB) => {
+        let now = 100;
+        const a = coordinator(storeA, () => now);
+        const b = await replica(storeB, () => now);
+        await a.handle(add("k1", "hello"));
+        const fence = await a.leases.claim("board", "w1", 60_000);
+        if (!fence.ok) throw new Error("claim failed");
+        await sync(a, b);
+        now = 5000;
+
+        const refused = { ok: false, error: "not-authority" };
+        expect(await b.handle(add("k2", "mine"))).toEqual(refused);
+        expect(await b.handleWorker(add("k2", "mine"), fence.lease)).toEqual(refused);
+        expect(await b.fireTimer()).toBe(false);
+        expect(await b.dispatch(async () => null)).toEqual({
+          status: "idle",
+          refused: "not-authority",
+        });
+        expect(await b.leases.claim("board", "w1", 10)).toEqual(refused);
+        expect(await b.leases.renew(fence.lease, 10)).toEqual(refused);
+        expect(await b.history()).toEqual(await a.history());
+        // Any node that holds a commit answers a retry of what it decided.
+        expect(await b.handle(add("k1", "hello"))).toEqual({ ok: true, ids: ["writer:1"] });
+        expect(await b.ingest((await a.history())[0], "writer")).toEqual({
+          ok: true,
+          inserted: false,
+        });
+        expect(await b.ingest({ ...(await a.history())[0], node: "x", id: "x:1" }, "x")).toEqual({
+          ok: false,
+          error: "invalid-event",
+        });
+
+        expect(await a.authority()).toEqual({
+          state: "coordinator",
+          authority: authority("writer"),
+        });
+        expect(await b.authority()).toEqual({ state: "replica", following: authority("writer") });
+        // A replica follows one coordinator, for good.
+        expect(await b.follow({ ...authority("writer"), coordinator: "other" })).toEqual({
+          ok: false,
+          error: "conflict",
+        });
+        expect(await b.follow({ ...authority("writer"), key: "another-key" })).toEqual({
+          ok: false,
+          error: "conflict",
+        });
+        expect(await b.follow(authority("writer", 2))).toEqual({ ok: true, epoch: 2 });
+        expect(await b.follow(authority("writer", 1))).toEqual({ ok: false, error: "stale-epoch" });
+        expect(await b.follow({ epoch: 1 })).toEqual({ ok: false, error: "invalid-authority" });
+
+        // A coordinator's store is never a copy of another's.
+        const [commit] = await log(a);
+        expect(await a.ingestCommit(commit, "mini")).toEqual({
+          ok: false,
+          error: "invalid-commit",
+        });
+        expect(await a.follow(authority("writer"))).toEqual({ ok: false, error: "not-replica" });
+        // The store copied to another machine and started there: a second writer, refused.
+        const copy = engine(storeA, "writer", notes, () => now, {
+          identity: { coordinator: "laptop", key: "test-key-laptop" },
+        });
+        expect(await copy.handle(add("k3", "elsewhere"))).toEqual(refused);
+        expect(await copy.leases.claim("side", "w", 10)).toEqual(refused);
+        expect(await copy.authority()).toEqual({ state: "replica" });
+        // A replica that follows no one yet ingests nothing.
+        const lost = engine(storeA, "copy", notes, () => now, { role: "replica" });
+        expect(await lost.handle(add("k3", "elsewhere"))).toEqual(refused);
+
+        // Another engine of the same process writes under its own node id: its own chain in the
+        // same log, which the replica takes from the same coordinator.
+        const local = engine(storeA, "local", notes, () => now);
+        expect(await local.handle(add("k4", "from local"))).toEqual({ ok: true, ids: ["local:1"] });
+        expect(await local.authority()).toEqual({
+          state: "coordinator",
+          authority: authority("local"),
+        });
+        expect((await a.handle(add("k5", "after"))).ok).toBe(true);
+        expect((await log(a)).map((c) => `${c.writer}:${c.seq}`)).toEqual([
+          "writer:1",
+          "local:1",
+          "writer:2",
+        ]);
+        expect(await sync(a, b)).toBe(2);
+        expect(await b.history()).toEqual(await a.history());
+        expect((await b.projections("board")).notes).toEqual(["hello", "from local", "after"]);
+      }));
+
+    it("pages whole commits by count and by bytes, and says where a cursor it can't serve stands", () =>
+      withStores(backend, async (open) => {
+        const store = await open();
+        try {
+          const app = coordinator(store, () => 100);
+          expect(await app.commits(undefined, 10, 1000)).toEqual({ commits: [] });
+          for (let i = 1; i <= 5; i++) await app.handle(add(`k${i}`, `note ${i}`));
+          const all = await log(app);
+          const refs = all.map(({ writer, seq, chain }) => ({ writer, seq, chain }));
+          const head = refs[4];
+          expect(await app.commits(undefined, 2, 1_000_000)).toEqual({
+            commits: all.slice(0, 2),
+            head,
+          });
+          // A page always carries its first commit, whatever its size, and stops before the
+          // commit that would cross the byte limit.
+          expect(await app.commits(refs[1], 10, 1)).toEqual({ commits: [all[2]], head });
+          const size = ({ chain: _chain, ...body }: LogCommit) =>
+            chained(genesis("writer"), body).bytes;
+          const fits = size(all[2] as LogCommit) + size(all[3] as LogCommit);
+          expect(await app.commits(refs[1], 10, fits)).toEqual({ commits: all.slice(2, 4), head });
+          expect(await app.commits(refs[1], 10, fits - 1)).toEqual({ commits: [all[2]], head });
+          expect(await app.commits(head, 10, 1_000_000)).toEqual({ commits: [], head });
+          expect(await app.commits(refs[2], 0, 1_000_000)).toEqual({ commits: [], head });
+
+          const chain = `sha256:${"0".repeat(64)}`;
+          expect(await app.commits({ writer: "nobody", seq: 1, chain }, 10, 1000)).toEqual({
+            error: "fork",
+          });
+          expect(await app.commits({ writer: "writer", seq: 2, chain }, 10, 1000)).toEqual({
+            error: "fork",
+          });
+          expect(await app.commits({ writer: "writer", seq: 6, chain }, 10, 1000)).toEqual({
+            error: "ahead",
+          });
+        } finally {
+          await store.close();
+        }
+      }));
+
+    it("appended resolves when a commit lands after the cursor, and on abort", () =>
+      withStores(backend, async (open) => {
+        const store = await open();
+        try {
+          const app = coordinator(store, () => 100, { appendPollMs: 20 });
+          const settled = (promise: Promise<void>) => {
+            let done = false;
+            promise.then(() => {
+              done = true;
+            });
+            return async () => {
+              await new Promise((resolve) => setTimeout(resolve, 60));
+              return done;
+            };
+          };
+          const stop = new AbortController();
+          const first = app.appended(undefined, stop.signal);
+          const firstDone = settled(first);
+          expect(await firstDone()).toBe(false);
+          await app.handle(add("k1", "one"));
+          await first;
+          const head = await app.head();
+          // Nothing after the head yet; a commit by another engine on the store is seen too.
+          const second = app.appended(head, stop.signal);
+          const secondDone = settled(second);
+          expect(await secondDone()).toBe(false);
+          await engine(store, "local", notes, () => 100).handle(add("k2", "two"));
+          await second;
+          // A cursor this log doesn't hold resolves at once, so the caller asks and learns why.
+          await app.appended({ writer: "nobody", seq: 1, chain: "sha256:00" }, stop.signal);
+          const third = app.appended(await app.head(), stop.signal);
+          const thirdDone = settled(third);
+          expect(await thirdDone()).toBe(false);
+          stop.abort();
+          await third;
+        } finally {
+          await store.close();
+        }
+      }));
+  });
