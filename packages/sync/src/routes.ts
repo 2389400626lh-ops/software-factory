@@ -192,9 +192,12 @@ export function syncRoutes(options: SyncRoutesOptions): SyncRoutes {
       const replica = peer.roles.includes("replica");
       if (pathname === SYNC_ROUTES.hello)
         return request.method === "POST" ? hello(peer, request) : invalid("hello is a POST");
-      if (request.method !== "GET") return invalid("this route is a GET");
-      if (pathname === SYNC_ROUTES.log)
+      const get = request.method === "GET";
+      const wrongMethod = () => invalid("this route is a GET");
+      if (pathname === SYNC_ROUTES.log) {
+        if (!get) return wrongMethod();
         return replica ? page(peer, request, search) : forbidden("only a replica may read the log");
+      }
       const rest = pathname.startsWith(`${SYNC_PREFIX}/`)
         ? pathname.slice(SYNC_PREFIX.length + 1).split("/")
         : [];
@@ -204,14 +207,18 @@ export function syncRoutes(options: SyncRoutesOptions): SyncRoutes {
       } catch {
         return invalid("malformed path");
       }
-      if (parts.length === 3 && parts[0] === "commits")
+      if (parts.length === 3 && parts[0] === "commits") {
+        if (!get) return wrongMethod();
         return replica
           ? commit(parts[1] ?? "", parts[2] ?? "", search)
           : forbidden("only a replica may read commits");
-      if (parts.length === 2 && parts[0] === "blobs")
+      }
+      if (parts.length === 2 && parts[0] === "blobs") {
+        if (!get) return wrongMethod();
         return replica
           ? blob(parts[1] ?? "")
           : forbidden("only a replica reads blobs here; a worker reads them under its lease");
+      }
       return errorResponse(syncError("not_found", "no such sync route"));
     },
   };

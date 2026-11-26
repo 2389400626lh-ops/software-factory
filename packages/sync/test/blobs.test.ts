@@ -110,6 +110,65 @@ describe("the blob route", () => {
         const welcome = await call("POST", SYNC_ROUTES.hello, hello);
         expect(welcome.status).toBe(200);
         expect(body<{ value: { granted: string[] } }>(welcome).value.granted).toEqual(["worker"]);
+        // Paths no group serves are 404 whatever the method, and a route's wrong method is 400.
+        expect((await call("POST", "/sync/v1/worker/claim", {})).status).toBe(404);
+        expect((await call("GET", "/sync/v1/nothing")).status).toBe(404);
+        expect((await call("GET", "/api/v0/events")).status).toBe(404);
+        expect((await call("POST", SYNC_ROUTES.log, {})).status).toBe(400);
+        expect((await call("GET", SYNC_ROUTES.hello)).status).toBe(400);
+        // A worker group mounted beside these takes the paths under its longer prefix.
+        const both = syncServer({
+          authenticator: unixAuthenticator({ roles: ["worker"] }),
+          routes: [
+            syncRoutes({ log: sourceLog(w.coordinator, "mini"), clock: w.clock }),
+            {
+              prefix: SYNC_ROUTES.worker,
+              handle: async (peer, request) => ({
+                status: 200,
+                headers: {},
+                body: new TextEncoder().encode(`${peer.node} ${request.path}`),
+              }),
+            },
+          ],
+        });
+        const routed = await both(
+          { transport: "unix", declaredNode: "worker-1" },
+          {
+            method: "POST",
+            path: "/sync/v1/worker/claim",
+            headers: {},
+            body: new Uint8Array(),
+            signal: new AbortController().signal,
+          },
+        );
+        expect(new TextDecoder().decode(routed.body)).toBe("worker-1 /sync/v1/worker/claim");
+        // A route that throws is a 503 without its details.
+        const errors: unknown[] = [];
+        const broken = syncServer({
+          authenticator: unixAuthenticator({ roles: ["worker"] }),
+          routes: [
+            {
+              prefix: "/sync/v1",
+              handle: async () => {
+                throw new Error("test-token-not-for-the-wire");
+              },
+            },
+          ],
+          onError: (error) => errors.push(error),
+        });
+        const failed = await broken(
+          { transport: "unix", declaredNode: "worker-1" },
+          {
+            method: "GET",
+            path: SYNC_ROUTES.log,
+            headers: {},
+            body: new Uint8Array(),
+            signal: new AbortController().signal,
+          },
+        );
+        expect(failed.status).toBe(503);
+        expect(new TextDecoder().decode(failed.body)).not.toContain("test-token");
+        expect(errors.length).toBe(1);
         // A caller the transport can't name is refused before any route.
         const unnamed = await handle(
           { transport: "unix", declaredNode: "", uid: 501 },
