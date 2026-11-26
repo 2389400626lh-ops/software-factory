@@ -47,12 +47,21 @@ export async function permits(
     lease.expires > now
   );
 }
-/** `grants`: whether this engine may grant leases on the store (it is the coordinator). */
+/**
+ * `standing`: what this engine may do on the store. `writes`: it is the store's coordinator, so
+ * it may grant, renew and release leases. `solo`: it also runs in Phase 1's solo mode, the only
+ * one in which the lease generation moves (`promote`): a team's log keeps generation 1, its
+ * authority's epoch (ADR-0018).
+ */
 export function leases(
   store: EventStore,
   clock: () => number,
-  grants: (tx: StoreTransaction) => Promise<boolean> = async () => true,
+  standing: (tx: StoreTransaction) => Promise<{ writes: boolean; solo: boolean }> = async () => ({
+    writes: true,
+    solo: true,
+  }),
 ) {
+  const grants = async (tx: StoreTransaction) => (await standing(tx)).writes;
   return {
     claim(stream: string, holder: string, ttl: number) {
       return store.transaction(async (tx) => {
@@ -87,6 +96,7 @@ export function leases(
     /** Gives a current lease back, so the stream can be claimed at once. */
     release(fence: Fence) {
       return store.transaction(async (tx) => {
+        if (!(await grants(tx))) return { ok: false, error: "not-authority" } as const;
         const now = clock();
         if (!(await permits(tx, fence.stream, fence, now)))
           return { ok: false, error: "stale-fence" } as const;
@@ -96,11 +106,18 @@ export function leases(
         return { ok: true } as const;
       });
     },
+    /**
+     * Phase 1's fencing bump: every lease granted before it stops permitting. Solo mode only.
+     * In team mode nothing promotes (Phase 3), and the generation stays what `start` recorded.
+     */
     promote() {
       return store.transaction(async (tx) => {
+        const { writes, solo } = await standing(tx);
+        if (!writes) return { ok: false, error: "not-authority" } as const;
+        if (!solo) return { ok: false, error: "not-solo" } as const;
         const gen = deadline(await generation(tx), 1);
         await tx.put("clock", "generation", String(gen));
-        return gen;
+        return { ok: true, generation: gen } as const;
       });
     },
   };

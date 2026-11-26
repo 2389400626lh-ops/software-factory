@@ -9,6 +9,7 @@ import {
   authority,
   coordinator,
   log,
+  MINI,
   type Note,
   notes,
   pendingKeys,
@@ -355,10 +356,20 @@ for (const backend of backends)
           nowA = begin + 60_000;
           expect((await a.handle(add("k2", "late"))).ok).toBe(true);
           expect(await sync(a, b)).toBe(1);
-          // Solo mode has no replica to protect: it writes on, as Phase 1 did.
-          nowA = begin;
-          const solo = engine(storeA, "writer", notes, () => nowA);
-          expect((await solo.handle(add("k3", "solo"))).ok).toBe(true);
+          // Solo mode has no replica to protect: it writes on, as Phase 1 did. (On its own
+          // store: an engine under no identity doesn't write a team's.)
+          await withStores(backend, async (open) => {
+            const store = await open();
+            try {
+              let now = begin + 360_000;
+              const solo = engine(store, "writer", notes, () => now);
+              expect((await solo.handle(add("k1", "early"))).ok).toBe(true);
+              now = begin;
+              expect((await solo.handle(add("k2", "solo"))).ok).toBe(true);
+            } finally {
+              await store.close();
+            }
+          });
         }),
       TIMEOUT,
     );
@@ -516,9 +527,24 @@ for (const backend of backends)
             error: "not-replica",
           });
 
+          // The solo entry point on a copy of the team's store names no identity at all. The
+          // store is bound, so it writes nothing either: no command, effect, timer or lease.
+          const before = (await a.history()).length;
+          const unnamed = engine(storeA, "local", notes, () => now);
+          expect(await unnamed.handle(add("k3", "elsewhere"))).toEqual(refused);
+          expect(await unnamed.dispatch(async () => null)).toEqual({
+            status: "idle",
+            refused: "not-authority",
+          });
+          expect(await unnamed.fireTimer()).toBe(false);
+          expect(await unnamed.leases.claim("side", "w", 10)).toEqual(refused);
+          expect(await unnamed.authority()).toEqual({ state: "replica" });
+          expect((await a.history()).length).toBe(before);
+
           // Phase 1 runs a second engine of the same process on the store, under its own node
-          // id. Its events ride in the store's one chain; no commit has another writer.
-          const local = engine(storeA, "local", notes, () => now);
+          // id. In team mode it is given the coordinator's identity, like the first. Its events
+          // ride in the store's one chain; no commit has another writer.
+          const local = engine(storeA, "local", notes, () => now, { identity: MINI });
           expect(await local.handle(add("k4", "from local"))).toEqual({
             ok: true,
             ids: ["local:1"],
@@ -635,6 +661,100 @@ for (const backend of backends)
     );
 
     it(
+      "checks a commit it already holds against the one held: a replay with another body under the original chain is refused",
+      () =>
+        withPair(backend, async (storeA, storeB) => {
+          const a = coordinator(storeA, () => 100);
+          const b = await replica(storeB, () => 100);
+          await a.handle(add("k1", "hello"));
+          await sync(a, b);
+          const [start, commit] = await log(a);
+          if (!start || !commit) throw new Error("no commits");
+          const head = await b.head();
+          // The same commits again: held, nothing to do.
+          expect(await b.ingestCommit(start, "mini")).toEqual({ ok: true, inserted: false });
+          expect(await b.ingestCommit(commit, "mini")).toEqual({ ok: true, inserted: false });
+          // The original chain string with another body: an altered event, an altered receipt,
+          // a dropped queue change, and a `start` with another baseline.
+          const [event] = commit.events;
+          const [receipt] = commit.receipts ?? [];
+          if (!event || !receipt) throw new Error("the commit has no event or receipt");
+          const mismatch = { ok: false, error: "chain-mismatch" };
+          for (const forged of [
+            { ...commit, events: [{ ...event, payload: { text: "forged" } }] },
+            { ...commit, receipts: [{ ...receipt, events: [] }] },
+            { ...commit, queue: commit.queue?.slice(1) },
+            {
+              ...start,
+              authority: { ...start.authority, baseline: { events: 9, receipts: 0, rows: 0 } },
+            },
+          ])
+            expect(await b.ingestCommit(forged, "mini")).toEqual(mismatch);
+          expect(await b.head()).toEqual(head);
+          expect(await b.history()).toEqual(await a.history());
+        }),
+      TIMEOUT,
+    );
+
+    it(
+      "gates every lease mutator: an engine refused the store releases no lease and moves no generation, and a team's generation stays 1",
+      () =>
+        withPair(backend, async (store, single) => {
+          {
+            const now = 100;
+            const a = coordinator(store, () => now);
+            await a.handle(add("k0", "started"));
+            const granted = await a.leases.claim("board", "w1", 60_000);
+            if (!granted.ok) throw new Error("claim failed");
+            const refused = { ok: false, error: "not-authority" };
+            const others = [
+              // The store started elsewhere, the solo entry point on it, and a replica's engine.
+              engine(store, "writer", notes, () => now, {
+                identity: { coordinator: "laptop", key: "test-key-laptop" },
+              }),
+              engine(store, "local", notes, () => now),
+              engine(store, "copy", notes, () => now, { role: "replica" }),
+            ];
+            for (const other of others) {
+              expect(await other.leases.release(granted.lease)).toEqual(refused);
+              expect(await other.leases.promote()).toEqual(refused);
+            }
+            // The lease is still its holder's, under the generation it was granted in.
+            expect((await a.leases.renew(granted.lease, 60_000)).ok).toBe(true);
+            // Nothing promotes in team mode, the coordinator included.
+            expect(await a.leases.promote()).toEqual({ ok: false, error: "not-solo" });
+            expect(await a.authority()).toEqual({
+              state: "coordinator",
+              authority: authority("writer"),
+            });
+            expect((await a.leases.renew(granted.lease, 60_000)).ok).toBe(true);
+            expect(await a.leases.release(granted.lease)).toEqual({ ok: true });
+          }
+          // Solo mode keeps Phase 1's bump: it fences every lease granted before it.
+          {
+            const solo = engine(single, "writer", notes, () => 100);
+            const granted = await solo.leases.claim("board", "w1", 60_000);
+            if (!granted.ok) throw new Error("claim failed");
+            expect(await solo.leases.promote()).toEqual({ ok: true, generation: 2 });
+            expect(await solo.leases.renew(granted.lease, 60_000)).toEqual({
+              ok: false,
+              error: "stale-fence",
+            });
+            // Once a coordinator identity is bound to it, the store is a team's: an engine
+            // that names none no longer writes it.
+            const bound = engine(single, "writer", notes, () => 100, { identity: MINI });
+            expect((await bound.handle(add("k1", "team"))).ok).toBe(true);
+            expect(await solo.handle(add("k2", "solo"))).toEqual({
+              ok: false,
+              error: "not-authority",
+            });
+            expect(await solo.leases.promote()).toEqual({ ok: false, error: "not-authority" });
+          }
+        }),
+      TIMEOUT,
+    );
+
+    it(
       "appended resolves when a commit lands after the cursor, and on abort",
       () =>
         withStores(backend, async (open) => {
@@ -663,7 +783,9 @@ for (const backend of backends)
             const second = app.appended(await app.head(), stop.signal);
             const secondDone = settled(second);
             expect(await secondDone()).toBe(false);
-            await engine(store, "local", notes, () => 100).handle(add("k2", "two"));
+            await engine(store, "local", notes, () => 100, { identity: MINI }).handle(
+              add("k2", "two"),
+            );
             await second;
             // A cursor this log doesn't hold resolves at once, so the caller asks and learns why.
             await app.appended({ writer: "nobody", seq: 1, chain: "sha256:00" }, stop.signal);

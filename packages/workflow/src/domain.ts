@@ -10,7 +10,10 @@
  *   or `effect.failed`, never core's private completion event. A `lookup` effector's row is
  *   marked `redeliverAfterMs: EffectAmbiguityMs` (ADR-0018): core redelivers it only once two
  *   minutes have passed on its own monotonic clock since the previous attempt (or this process's
- *   start), so the first call has settled at the forge before the lookup looks.
+ *   start), so the first call has settled at the forge before the lookup looks. The row also
+ *   names its effect (`effectKey`: the idempotency key), because a retry after a failure that
+ *   may have landed is a new row: core holds that row from the earlier row's attempt, as it
+ *   would a redelivery of the same row.
  * - A fired `revert_watch` timer enqueues the revert watch's search as an outbox row (an
  *   `ObserveJob`, not an effect: nothing is applied, so no `effect.*` is recorded). Its result
  *   comes back through `completed` as a `revert_watch_result` command. This works on a run that
@@ -138,7 +141,9 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
             {
               key: `${p.idempotencyKey}@${e.id}`,
               request: job,
-              ...(lookup ? { redeliverAfterMs: EFFECT_AMBIGUITY_MS } : {}),
+              ...(lookup
+                ? { redeliverAfterMs: EFFECT_AMBIGUITY_MS, effectKey: p.idempotencyKey }
+                : {}),
             },
           ],
         };

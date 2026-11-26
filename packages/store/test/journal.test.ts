@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { backends, pgUrl, sqliteOpen, withStores } from "../../core/test/stores.ts";
 import { journal } from "../src/index.ts";
 import { migrate, type Tables } from "../src/migrate.ts";
+import { phase1 } from "./phase1.ts";
 
 const chain = (n: number) => `sha256:${String(n).padStart(64, "0")}`;
 
@@ -117,7 +118,7 @@ for (const backend of backends)
         }
       }));
 
-    it("marks a version 2 store for the legacy commit import, once, and a new store not at all", () =>
+    it("leaves a version 2 store as Phase 1 left it until the journal is activated, in the caller's transaction", () =>
       withStores(backend, async (_open, schema) => {
         const dialect =
           backend === "postgres"
@@ -126,29 +127,72 @@ for (const backend of backends)
               })
             : new SqliteDialect({ database: sqliteOpen(":memory:") });
         const db = new Kysely<Tables>({ dialect });
-        const flag = () =>
-          db
-            .selectFrom("sf_state")
-            .select("value")
-            .where("bucket", "=", "clock")
-            .where("key", "=", "legacy-commits")
-            .execute();
+        const version = () => db.selectFrom("sf_version").select("version").execute();
+        const state = () => db.selectFrom("sf_state").selectAll().execute();
         try {
           await migrate(db, backend === "postgres");
-          expect(await db.selectFrom("sf_version").select("version").execute()).toEqual([
-            { version: 3 },
-          ]);
-          expect(await flag()).toEqual([]);
-          // What Phase 1 left: the same tables at version 2.
+          expect(await version()).toEqual([{ version: 3 }]);
+          expect(await state()).toEqual([]);
+          // What Phase 1 left: the same tables at version 2. Opening it writes nothing, however
+          // often, so a Phase 1 binary still opens it.
           await db.updateTable("sf_version").set({ version: 2 }).execute();
           await migrate(db, backend === "postgres");
           await migrate(db, backend === "postgres");
-          expect(await db.selectFrom("sf_version").select("version").execute()).toEqual([
-            { version: 3 },
-          ]);
-          expect(await flag()).toEqual([{ value: "pending" }]);
+          expect(await version()).toEqual([{ version: 2 }]);
+          expect(await state()).toEqual([]);
         } finally {
           await db.destroy();
+        }
+      }));
+
+    it("activates the journal of a Phase 1 store in the caller's transaction, or not at all", () =>
+      phase1(backend, async (open) => {
+        const store = await open();
+        try {
+          expect(await store.transaction(async (tx) => tx.schema?.())).toBe(2);
+          await expect(
+            store.transaction(async (tx) => {
+              await tx.activateJournal?.();
+              expect(await tx.schema?.()).toBe(3);
+              throw new Error("crash");
+            }),
+          ).rejects.toThrow("crash");
+          expect(await store.transaction(async (tx) => tx.schema?.())).toBe(2);
+          await store.transaction(async (tx) => tx.activateJournal?.());
+          expect(await store.transaction(async (tx) => tx.schema?.())).toBe(3);
+        } finally {
+          await store.close();
+        }
+        // It stays activated, and a store made by this version needs no activation.
+        const again = await open();
+        try {
+          expect(await again.transaction(async (tx) => tx.schema?.())).toBe(3);
+        } finally {
+          await again.close();
+        }
+      }));
+
+    it("passes over the rows a caller is holding, and changes none of them", () =>
+      withStores(backend, async (open) => {
+        const store = await open();
+        try {
+          await store.transaction(async (tx) => {
+            for (const key of ["a", "b", "c"])
+              await tx.enqueue({ kind: "effect", key, due: 0, body: key });
+            await tx.enqueue({ kind: "timer", key: "a", due: 0, body: "timer" });
+            const before = await tx.pending?.();
+            expect((await tx.next("effect", 10))?.key).toBe("a");
+            expect((await tx.next("effect", 10, []))?.key).toBe("a");
+            expect((await tx.next("effect", 10, ["a"]))?.key).toBe("b");
+            expect((await tx.next("effect", 10, ["b", "a"]))?.key).toBe("c");
+            expect(await tx.next("effect", 10, ["a", "b", "c"])).toBeUndefined();
+            // The keys are those of the queue asked for.
+            expect(await tx.next("timer", 10, ["a"])).toBeUndefined();
+            expect((await tx.next("timer", 10, ["b"]))?.key).toBe("a");
+            expect(await tx.pending?.()).toEqual(before);
+          });
+        } finally {
+          await store.close();
         }
       }));
   });
