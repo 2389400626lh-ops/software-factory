@@ -1,13 +1,17 @@
 // The executor on the local sandbox provider, with the fake harness replaying recorded Claude
 // Code and Codex output, a local bare repository as the forge and a fake git proxy in front of it.
-import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { MODEL_PROXY_PLACEHOLDER_KEY } from "@agentrail/harness";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import type { AgentDefinition, AgentStageOutcome, AgentStageRequest } from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { LINE_TOO_LONG } from "../src/commands.ts";
 import {
   type AgentStageDeps,
   createAgentStageExecutor,
@@ -18,6 +22,7 @@ import {
   questionIdFor,
   type SkillFetcher,
 } from "../src/index.ts";
+import { SETUP_OUTPUT_LIMIT } from "../src/setup.ts";
 import { type FakeGitProxy, startFakeGitProxy } from "./fake-git-proxy.ts";
 import {
   baseRequest,
@@ -28,6 +33,7 @@ import {
   type FakeTurn,
   fakeHarness,
   forgeRepository,
+  GIT_ENV,
   git,
   hooks,
   memoryBlobs,
@@ -39,6 +45,42 @@ const MODEL_PROXY = "http://127.0.0.1:55519";
 /** Each attempt starts processes and a sandbox; a loaded 2-CPU CI runner needs room. */
 const TIMEOUT_MS = 60_000;
 const test = (name: string, fn: () => Promise<void>) => it(name, fn, TIMEOUT_MS);
+const BOT = "agentrail-factory[bot] <factory-bot@agentrail.invalid>";
+
+/**
+ * What CI's DCO check (`scripts/ci/dco-check.sh`) says about `base..head` in the forge: its exit
+ * code and what it printed. The script checks the repository it sits in, so it is copied there.
+ */
+async function dcoCheck(head: string): Promise<{ code: number; output: string }> {
+  const script = join(forge.bare, "scripts/ci/dco-check.sh");
+  await mkdir(join(forge.bare, "scripts/ci"), { recursive: true });
+  await copyFile(
+    fileURLToPath(new URL("../../../scripts/ci/dco-check.sh", import.meta.url)),
+    script,
+  );
+  try {
+    const { stdout } = await promisify(execFile)("bash", [script, forge.baseSha, head], {
+      env: GIT_ENV,
+    });
+    return { code: 0, output: stdout.trim() };
+  } catch (error) {
+    const failed = error as { code?: number; stderr?: string };
+    return { code: failed.code ?? -1, output: (failed.stderr ?? "").trim() };
+  }
+}
+
+/** Whether this filesystem takes a file name that is not UTF-8: ext4 does, APFS refuses it. */
+function takesAnyFileName(): boolean {
+  const probe = mkdtempSync(join(tmpdir(), "sf-p1-f13-names-"));
+  try {
+    writeFileSync(Buffer.concat([Buffer.from(`${probe}/bad`), Buffer.from([0xff])]), "");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(probe, { recursive: true, force: true });
+  }
+}
 
 let dir: string;
 let forge: Awaited<ReturnType<typeof forgeRepository>>;
@@ -676,6 +718,100 @@ describe("implement", () => {
     expect(signOffs).toEqual(
       Array(3).fill("agentrail-factory[bot] <factory-bot@agentrail.invalid>"),
     );
+    // Nothing needed fixing at the push, and CI's own check agrees with the history.
+    expect(outcome.notes).toBeUndefined();
+    expect(await dcoCheck(head)).toEqual({ code: 0, output: "dco: 3 commit(s) signed off" });
+    expectCleanedUp();
+  });
+
+  test("signs off a commit the agent made with the hook skipped, before the push", async () => {
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_DOCS,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: "claude/edit_files.jsonl",
+          run: [
+            "echo one > one.txt && git add one.txt",
+            'GIT_AUTHOR_DATE=2026-01-02T03:04:05+01:00 git commit -q --no-verify -m "skipped the hook" -m "With a body."',
+            'echo two > two.txt && git add two.txt && git commit -q -m "with the hook"',
+            "echo three > three.txt",
+          ].join(" && "),
+        },
+      ],
+    });
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(implementRequest(), hooks()),
+      "submitted",
+    );
+    const head = outcome.artifacts[0]?.git?.headSha ?? "";
+    // What was pushed is what the artifact names: the history after the sign-off was added.
+    expect(await forge.refSha("refs/heads/factory/r_test1/implement")).toBe(head);
+    const pushes = await proxy.pushes("gs_1");
+    expect(pushes.ok && pushes.value).toMatchObject([{ newSha: head, accepted: true }]);
+    const log = (format: string) =>
+      git(forge.bare, ["log", `--format=${format}`, `${forge.baseSha}..${head}`]);
+    expect((await log("%s")).split("\n")).toEqual([
+      "Added slugify and exported it; one test still fails (trims dashes).",
+      "with the hook",
+      "skipped the hook",
+    ]);
+    expect(
+      (await log("%(trailers:key=Signed-off-by,valueonly,separator=%x2C)")).split("\n"),
+    ).toEqual(Array(3).fill(BOT));
+    // The commit is the agent's as it made it, with the trailer added and nothing else changed.
+    expect(await git(forge.bare, ["log", "-1", "--format=%an <%ae> %aI%n%B", `${head}~2`])).toBe(
+      `${BOT} 2026-01-02T03:04:05+01:00\nskipped the hook\n\nWith a body.\n\nSigned-off-by: ${BOT}`,
+    );
+    expect((await git(forge.bare, ["ls-tree", "-r", "--name-only", head])).split("\n")).toEqual([
+      "README.md",
+      "one.txt",
+      "package.json",
+      "src/math.js",
+      "three.txt",
+      "two.txt",
+    ]);
+    expect(outcome.notes).toEqual([
+      "Added the factory's Signed-off-by to 1 commit the agent made without one.",
+    ]);
+    expect(await dcoCheck(head)).toEqual({ code: 0, output: "dco: 3 commit(s) signed off" });
+    expectCleanedUp();
+  });
+
+  test("fails the attempt for a cherry-picked commit by another author, and pushes nothing", async () => {
+    const fake = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_DOCS,
+      turns: [
+        {
+          prompt: HEADINGS.workItem,
+          stdout: "claude/edit_files.jsonl",
+          run: [
+            // Someone else's commit on another branch, picked onto the working branch.
+            "git checkout -q -b theirs",
+            "echo jane > jane.txt && git add jane.txt",
+            `git commit -q --author='Jane Roe <jane@example.test>' -m "jane's work"`,
+            "git checkout -q -",
+            "echo mine > mine.txt && git add mine.txt && git commit -q -m mine",
+            "git cherry-pick theirs >/dev/null",
+            "echo left > left.txt",
+          ].join(" && "),
+        },
+      ],
+    });
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(implementRequest(), hooks()),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: false, error: { code: "sign_off_missing" } });
+    expect(outcome.error.message).toMatch(
+      /^commit [a-f0-9]{12} \("jane's work"\) by Jane Roe <jane@example\.test> has no Signed-off-by from its author, which the repository's DCO check requires on every commit\. The factory signs off only its own commits, never for another author\. /,
+    );
+    expect(await forge.refSha("refs/heads/factory/r_test1/implement")).toBeUndefined();
+    const pushes = await proxy.pushes("gs_1");
+    expect(pushes.ok && pushes.value).toEqual([]);
+    expect(outcome.transcript).toBeDefined();
     expectCleanedUp();
   });
 
@@ -1835,6 +1971,143 @@ describe("runner setup", () => {
     expectCleanedUp();
   });
 
+  test("excludes exactly setup's file, not the agent's files with nearly its name", async () => {
+    const fake = await implementHarness(
+      [
+        change,
+        // What a `?` in a pattern would also match, and a name with a line break of the agent's own.
+        "echo agent > aXb",
+        `echo agent > "$(printf 'a\\nb')"`,
+        "echo agent > 'setup stamp 1.txt'",
+      ].join(" && "),
+    );
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(
+        withSetup(implementRequest(), ["echo setup > 'a?b' && echo setup > 'setup stamp ?.txt'"]),
+        hooks(),
+      ),
+      "submitted",
+    );
+    const head = outcome.artifacts[0]?.git?.headSha ?? "";
+    expect((await git(forge.bare, ["ls-tree", "-r", "--name-only", head])).split("\n")).toEqual([
+      "README.md",
+      '"a\\nb"',
+      "aXb",
+      "package.json",
+      "setup stamp 1.txt",
+      "src/math.js",
+      "test/math.test.js",
+    ]);
+    expectCleanedUp();
+  });
+
+  test("fails setup for a file name with a line break, which no exclusion can match exactly", async () => {
+    const fake = await countedHarness();
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(
+        // Next to a real `a?b`: the pattern for the line break must not be one that hides it.
+        withSetup(implementRequest(), [`echo setup > "$(printf 'a\\nb')" && echo setup > 'a?b'`]),
+        hooks(),
+      ),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: false, error: { code: "runner_setup_failed" } });
+    expect(outcome.error.message).toBe(
+      "runner ci setup left paths with a line break in their names (a\\nb), which git can't exclude from the change exactly. Have setup not create them, or add their directory to .gitignore",
+    );
+    expect(outcome.notes).toEqual([
+      expect.stringMatching(/^Runner setup ran 1 command in .* s, then failed its checks\.$/),
+    ]);
+    expect(fake.built).toBe(0);
+    expect(await forge.refSha(PUSH_REF)).toBeUndefined();
+    expectCleanedUp();
+  });
+
+  const unlessNamesAreText = takesAnyFileName()
+    ? test
+    : (name: string, _fn: () => Promise<void>) =>
+        it.skip(`${name} (skipped: this filesystem refuses file names that are not UTF-8)`, () => {});
+
+  unlessNamesAreText(
+    "excludes a setup file whose name is not UTF-8 by its exact bytes",
+    async () => {
+      const seen = join(dir, "agent-status.txt");
+      const fake = await implementHarness(
+        [
+          `test -f "$(printf 'bad\\377name.txt')"`,
+          `git status --porcelain --untracked-files=all > ${JSON.stringify(seen)}`,
+          change,
+          // One byte away from setup's name, and the name its bytes decode to as text.
+          `echo agent > "$(printf 'bad\\376name.txt')"`,
+          `echo agent > "$(printf 'bad\\357\\277\\275name.txt')"`,
+        ].join(" && "),
+      );
+      const outcome = kind(
+        await createAgentStageExecutor(deps(fake.factory)).run(
+          withSetup(implementRequest(), [`echo setup > "$(printf 'bad\\377name.txt')"`]),
+          hooks(),
+        ),
+        "submitted",
+      );
+      expect(await readFile(seen, "utf8")).toBe("");
+      const head = outcome.artifacts[0]?.git?.headSha ?? "";
+      expect((await git(forge.bare, ["ls-tree", "-r", "--name-only", head])).split("\n")).toEqual([
+        "README.md",
+        '"bad\\357\\277\\275name.txt"',
+        '"bad\\376name.txt"',
+        "package.json",
+        "src/math.js",
+        "test/math.test.js",
+      ]);
+      expect(outcome.notes).toEqual([
+        expect.stringMatching(/It left 1 untracked path, excluded from the change\.$/),
+      ]);
+      expectCleanedUp();
+    },
+  );
+
+  test("pushes a file the agent adds under a setup directory too large to exclude file by file", async () => {
+    const seen = join(dir, "agent-status.txt");
+    // Over 1 MiB of names: 5200 files of about 200 characters each.
+    const long = "x".repeat(190);
+    const fake = await implementHarness(
+      [
+        `test -f vendor/pkg/0-${long}`,
+        `git status --porcelain --untracked-files=all > ${JSON.stringify(seen)}`,
+        // The agent's whole change is under setup's directory, next to setup's files.
+        "echo 'export const made = true;' > vendor/pkg/agent-source.js",
+        "mkdir -p vendor/new && echo agent > vendor/new/also.js",
+        `echo edited > vendor/pkg/1-${long}`,
+      ].join(" && "),
+    );
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(
+        withSetup(implementRequest(), [
+          `mkdir -p vendor/pkg && i=0 && while [ $i -lt 5200 ]; do : > vendor/pkg/$i-${long}; i=$((i+1)); done`,
+          "echo stamp > stamp.txt",
+        ]),
+        hooks(),
+      ),
+      "submitted",
+    );
+    expect(await readFile(seen, "utf8")).toBe("");
+    const head = outcome.artifacts[0]?.git?.headSha ?? "";
+    expect(await forge.refSha(PUSH_REF)).toBe(head);
+    // The agent's two files, and none of setup's 5201, the one the agent edited included.
+    expect((await git(forge.bare, ["ls-tree", "-r", "--name-only", head])).split("\n")).toEqual([
+      "README.md",
+      "package.json",
+      "src/math.js",
+      "vendor/new/also.js",
+      "vendor/pkg/agent-source.js",
+    ]);
+    expect(await git(forge.bare, ["rev-list", "--count", `${forge.baseSha}..${head}`])).toBe("1");
+    expect(outcome.notes).toEqual([
+      expect.stringMatching(/It left 2 untracked paths, excluded from the change\.$/),
+    ]);
+    expectCleanedUp();
+  });
+
   test("setup alone is not a change: the agent still has to make one", async () => {
     const fake = await fakeHarness({
       dir,
@@ -1912,6 +2185,39 @@ describe("runner setup", () => {
     const everything = JSON.stringify([outcome, h.events, [...blobs.stored.values()]]);
     expect(everything).not.toMatch(/\/s\/[a-f0-9]{32}\//);
     expect(everything).not.toContain(token);
+    expectCleanedUp();
+  });
+
+  test("shows no piece of a secret that the cut of a long stream fell inside", async () => {
+    const token = `ghp_${"0123456789abcdefghijklmnopqrstuvwxyz"}`;
+    // The kept end of stdout starts 20 characters before the end of the token.
+    const after = SETUP_OUTPUT_LIMIT - 20;
+    const run = async (rest: string) => {
+      const fake = await countedHarness();
+      const h = hooks();
+      const outcome = kind(
+        await createAgentStageExecutor(deps(fake.factory)).run(
+          withSetup(triageRequest(), [
+            `head -c 1000 /dev/zero | tr '\\0' a; printf 'key=%s' ${token}; ${rest}; exit 1`,
+          ]),
+          h,
+        ),
+        "failed",
+      );
+      const everything = JSON.stringify([outcome, h.events, [...blobs.stored.values()]]);
+      for (let i = 0; i + 8 <= token.length; i++)
+        expect(everything).not.toContain(token.slice(i, i + 8));
+      return outcome.error.message;
+    };
+    // One long line and no line end: nothing whole is left to show.
+    expect(await run(`head -c ${after} /dev/zero | tr '\\0' b`)).toBe(
+      `runner ci setup command 1 of 1 failed with exit code 1. Last output: stdout: ${LINE_TOO_LONG}`,
+    );
+    // With lines after it, the cut line goes and the lines that say why stay.
+    const why = "no lockfile here";
+    expect(
+      await run(`head -c ${after - why.length - 2} /dev/zero | tr '\\0' b; echo; echo '${why}'`),
+    ).toBe(`runner ci setup command 1 of 1 failed with exit code 1. Last output: stdout: ${why}`);
     expectCleanedUp();
   });
 
