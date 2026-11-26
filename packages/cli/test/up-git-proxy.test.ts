@@ -33,7 +33,7 @@ const hasGo = found !== undefined || spawnSync("go", ["version"]).status === 0;
 if (!hasGo)
   console.warn("[packages/cli] skipping the git proxy supervisor test: no factory-net and no Go");
 
-it("resolves the git proxy in override, install, checkout and PATH order", async () => {
+it("resolves the git proxy from the installation or an explicit override when compiled", async () => {
   const root = realpathSync(await mkdtemp(join(tmpdir(), "sf-p1-39-net-")));
   try {
     const bin = join(root, "bin");
@@ -50,7 +50,10 @@ it("resolves the git proxy in override, install, checkout and PATH order", async
     for (const directory of [pathBin, checkoutBin, bin]) {
       const candidate = join(directory, "factory-net");
       await writeFile(candidate, "", { mode: 0o755 });
-      expect(findFactoryNet(env, options)).toBe(candidate);
+      expect(findFactoryNet(env, options)).toBe(directory === bin ? candidate : undefined);
+      expect(findFactoryNet(env, { executablePath: null, checkoutRoot })).toBe(
+        directory === pathBin ? candidate : join(checkoutBin, "factory-net"),
+      );
     }
     expect(findFactoryNet({ ...env, FACTORY_NET_BIN: join(pathBin, "factory-net") }, options)).toBe(
       join(pathBin, "factory-net"),

@@ -17,10 +17,8 @@ jobs:
     name: Build archives (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
+    outputs:
+      commit: ${{ steps.revision.outputs.commit }}
     strategy:
       matrix:
         include:
@@ -34,7 +32,9 @@ jobs:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -53,7 +53,8 @@ jobs:
           go-version-file: go/factory-net/go.mod
           cache-dependency-path: go/factory-net/go.sum
 
-      - name: Require a tag matching the CLI version
+      - name: Require a release commit on main with a matching version tag
+        id: revision
         shell: bash
         run: |
           version="$(node -p 'require("./packages/cli/package.json").version')"
@@ -61,6 +62,8 @@ jobs:
             echo "Run this workflow on the existing tag v$version." >&2
             exit 1
           fi
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Install, build and smoke-test the host archive
         shell: bash
@@ -69,13 +72,9 @@ jobs:
           FACTORY_SMOKE_SKIP_DOCKER: "1"
         run: |
           bun install --frozen-lockfile
+          bun test scripts/release/packaging.test.ts
           bun scripts/release/build.ts --targets "$TARGETS"
           bun scripts/release/smoke.ts
-
-      - name: Attest archive provenance
-        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
-        with:
-          subject-path: dist/release/*.tar.gz
 
       - name: Upload release files
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -87,9 +86,30 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  attest:
+    name: Attest the uploaded archives
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download both builds
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: factory-release-*
+          path: artifacts
+
+      - name: Attest archive provenance
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: artifacts/factory-release-*/*.tar.gz
+
   release:
     name: Create draft GitHub Release
-    needs: build
+    needs: [build, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -101,10 +121,8 @@ jobs:
           pattern: factory-release-*
           path: artifacts
 
-      - name: Verify archives and create a draft
+      - name: Verify archives
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir release
           for os in darwin linux; do
@@ -117,6 +135,23 @@ jobs:
           cd release
           export LC_ALL=C
           sha256sum ./*.tar.gz | sed 's|  \./|  |' > SHA256SUMS
+
+      - name: Confirm the release tag and create a draft
+        id: draft
+        shell: bash
+        env:
+          BUILT_COMMIT: ${{ needs.build.outputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release
+          gh auth setup-git
+          git init -q "$RUNNER_TEMP/tag-check"
+          git -C "$RUNNER_TEMP/tag-check" fetch --quiet --no-tags --depth=1 \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_REF"
+          if [[ "$(git -C "$RUNNER_TEMP/tag-check" rev-parse 'FETCH_HEAD^{commit}')" != "$BUILT_COMMIT" ]]; then
+            echo "Release tag moved after the build." >&2
+            exit 1
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --draft --title "$GITHUB_REF_NAME" --generate-notes \
             ./*.tar.gz SHA256SUMS

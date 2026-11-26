@@ -25,6 +25,10 @@ factory validate --json | jq -e '.ok and .problems == []'
 factory simulate --title "Fix the typo" --json | jq -e '.ok and .status == "succeeded" and .replayMatches'
 echo "smoke: validated examples and initialized, validated and simulated a project"
 
+# FACTORY_NET_BIN is observable without starting any proxy. A malformed bunfig
+# would fail during Bun startup if the compiled runtime tried to parse it.
+printf '%s\n' 'FACTORY_NET_BIN=/bin/sh' > .env
+printf '%s\n' '[unclosed' > bunfig.toml
 factory up --print-paths |
   jq -e --arg prefix "$prefix" '
     .webDir == ($prefix + "/share/factory/web") and
@@ -72,3 +76,24 @@ wait "$pid"
 trap - EXIT
 grep -q '^factory up: stopped$' "$root/up.out"
 echo "smoke: served health and the installed index.html, then stopped cleanly"
+
+# A partial install still resolves against its own prefix, even inside a checkout.
+mkdir -p go/factory-net/bin apps/web/dist nested
+touch go/factory-net/Dockerfile.gateway apps/web/dist/index.html
+ln -s /bin/sh go/factory-net/bin/factory-net
+mv "$prefix/bin/factory-net" "$root/factory-net.saved"
+mv "$prefix/share/factory/web" "$root/web.saved"
+cd nested
+PATH="$root/project/go/factory-net/bin:$PATH" factory up --print-paths |
+  jq -e --arg prefix "$prefix" '.factoryNet == null and .webDir == ($prefix + "/share/factory/web")'
+factory up --demo --port 0 > "$root/missing.out" 2>&1 &
+pid=$!
+trap cleanup EXIT
+for _ in $(seq 1 10); do
+  if ! kill -0 "$pid" 2>/dev/null; then break; fi
+  sleep 1
+done
+if kill -0 "$pid" 2>/dev/null || wait "$pid"; then exit 1; fi
+trap - EXIT
+grep -F "Missing installed web app at $prefix/share/factory/web" "$root/missing.out"
+echo "smoke: ignored local configuration and rejected the partial installation"

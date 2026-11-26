@@ -22,18 +22,20 @@ import { checkoutRoot, type InstallPathOptions, installPrefix } from "./install-
 import type { AgentSandboxes } from "./up-sandboxes.ts";
 
 export const GATEWAY_IMAGE = "agentrail-egress-gateway:local";
-export const GATEWAY_BUILD =
-  "docker build -f go/factory-net/Dockerfile.gateway -t agentrail-egress-gateway:local go/factory-net";
+function shellArgument(value: string): string {
+  return /^[\w./:-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 export function gatewayBuild(options: InstallPathOptions = {}, image = GATEWAY_IMAGE) {
   const prefix = installPrefix(options.executablePath);
-  if (!prefix)
-    return {
-      context: join(checkoutRoot(prefix, options.checkoutRoot), "go/factory-net"),
-      command: GATEWAY_BUILD.replace(GATEWAY_IMAGE, image),
-    };
-  const context = join(prefix, "share/factory/gateway");
-  const argument = /^[\w./-]+$/.test(context) ? context : `'${context.replaceAll("'", "'\\''")}'`;
-  return { context, command: `docker build -t ${image} ${argument}` };
+  const context = prefix
+    ? join(prefix, "share/factory/gateway")
+    : join(checkoutRoot(options.checkoutRoot), "go/factory-net");
+  const file = prefix ? "" : ` -f ${shellArgument(join(context, "Dockerfile.gateway"))}`;
+  return {
+    context,
+    command: `docker build${file} -t ${shellArgument(image)} ${shellArgument(context)}`,
+  };
 }
 
 /** Used only when a runner names no image: a runner for agents should always name one. */

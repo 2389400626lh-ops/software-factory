@@ -69,13 +69,14 @@ cd software-factory
 bun install
 bun run web:build
 (cd go/factory-net && go build -o bin/factory-net ./cmd/factory-net)
+export FACTORY_CHECKOUT_DIR="$PWD"
 alias factory="bun $PWD/packages/cli/src/bin.ts"
 ```
 
 `factory` then finds the web app in `apps/web/dist` and factory-net in `go/factory-net/bin/`. In step 4, build the gateway from the checkout instead:
 
 ```sh
-docker build -f go/factory-net/Dockerfile.gateway -t agentrail-egress-gateway:local go/factory-net
+docker build -f "$FACTORY_CHECKOUT_DIR/go/factory-net/Dockerfile.gateway" -t agentrail-egress-gateway:local "$FACTORY_CHECKOUT_DIR/go/factory-net"
 ```
 
 A checkout prints the version it was built from (`0.1.0` for this release).
