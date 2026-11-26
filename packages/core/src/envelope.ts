@@ -5,7 +5,10 @@ import addFormats from "ajv-formats";
 import { validClock } from "./clock.ts";
 
 const string = { type: "string", minLength: 1 };
-const object = (properties: Record<string, unknown>, required = Object.keys(properties)) => ({
+export const object = (
+  properties: Record<string, unknown>,
+  required = Object.keys(properties),
+) => ({
   type: "object",
   properties,
   required,
@@ -14,6 +17,16 @@ const object = (properties: Record<string, unknown>, required = Object.keys(prop
 const actor = (kind: string, fields: string[]) =>
   object({ kind: { const: kind }, ...Object.fromEntries(fields.map((k) => [k, string])) });
 const id = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}:[1-9][0-9]{0,15}$" };
+export const eventIdSchema = id;
+export const nodeIdSchema = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$" };
+export const actorSchema = {
+  oneOf: [
+    actor("system", ["component"]),
+    actor("user", ["id"]),
+    actor("agent", ["runId", "harness"]),
+    actor("effector", ["name", "approvalId"]),
+  ],
+};
 const ajv = new Ajv();
 addFormats(ajv);
 const validate = ajv.compile(
@@ -26,14 +39,7 @@ const validate = ajv.compile(
       type: string,
       typeVersion: { type: "integer", minimum: 1 },
       stream: string,
-      actor: {
-        oneOf: [
-          actor("system", ["component"]),
-          actor("user", ["id"]),
-          actor("agent", ["runId", "harness"]),
-          actor("effector", ["name", "approvalId"]),
-        ],
-      },
+      actor: actorSchema,
       occurredAt: { type: "string", format: "date-time" },
       causationId: id,
       correlationId: string,

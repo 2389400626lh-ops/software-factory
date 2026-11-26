@@ -30,7 +30,11 @@ export async function migrate(db: Kysely<Tables>, postgres: boolean) {
       .addColumn("version", "integer", (c) => c.primaryKey())
       .execute();
     const version = await tx.selectFrom("sf_version").selectAll().executeTakeFirst();
-    if (version?.version === 2) return;
+    if (version?.version === SCHEMA_VERSION) return;
+    if (version?.version === 2) {
+      await legacyCommits(tx);
+      return;
+    }
     if (version?.version === 1) {
       await schema
         .alterTable("sf_queue")
@@ -53,7 +57,7 @@ export async function migrate(db: Kysely<Tables>, postgres: boolean) {
         .insertInto("sf_state")
         .values({ bucket: "clock", key: "legacy-projections", value: "pending" })
         .execute();
-      await tx.updateTable("sf_version").set({ version: 2 }).execute();
+      await legacyCommits(tx);
       return;
     }
     if (version) throw new Error("Unsupported event store schema version");
@@ -89,6 +93,22 @@ export async function migrate(db: Kysely<Tables>, postgres: boolean) {
       .columns(["kind", "done", "due", "ordinal", "key"])
       .execute();
     await schema.createIndex("sf_ordinal").on("sf_queue").column("ordinal").execute();
-    await tx.insertInto("sf_version").values({ version: 2 }).execute();
+    await tx.insertInto("sf_version").values({ version: SCHEMA_VERSION }).execute();
   });
+}
+
+/**
+ * Version 3 adds the commit journal (ADR-0013). It needs no new table: the journal's rows are
+ * `sf_state` rows in the `commit` bucket. What changes is that every transaction now records a
+ * commit, so a store written by Phase 1 (versions 1 and 2) holds history with none. This marks
+ * it; the engine imports that history as legacy commits in its first transaction, in one piece.
+ * A Phase 1 binary refuses a version 3 store, so it can never append events without commits.
+ */
+const SCHEMA_VERSION = 3;
+async function legacyCommits(tx: Kysely<Tables>) {
+  await tx
+    .insertInto("sf_state")
+    .values({ bucket: "clock", key: "legacy-commits", value: "pending" })
+    .execute();
+  await tx.updateTable("sf_version").set({ version: SCHEMA_VERSION }).execute();
 }

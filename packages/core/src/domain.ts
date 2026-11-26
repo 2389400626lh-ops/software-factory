@@ -29,7 +29,12 @@ export interface Domain<C extends Json, S extends Views> {
   decide(command: Readonly<Command<C>>, state: Readonly<S>, now: number): readonly Fact[];
   /** Called only for newly emitted local events. Keys must be unique per intent. */
   intents?(event: EventEnvelope): {
-    effects?: readonly { key: string; request: Json }[];
+    /**
+     * `redeliverAfterMs`: how long a redelivery of this row waits. A receiver that can only look
+     * for an earlier call's result needs that call to have settled first (ADR-0018). The engine
+     * holds the row on its own monotonic clock; the first delivery never waits.
+     */
+    effects?: readonly { key: string; request: Json; redeliverAfterMs?: number }[];
     timers?: readonly { key: string; due: number; event: Fact }[];
     /** Keys of pending timers that are no longer needed. They never fire. */
     cancelTimers?: readonly string[];
@@ -41,6 +46,12 @@ export interface Domain<C extends Json, S extends Views> {
    * domain records the outcome in its own events (the catalog's `effect.*`).
    */
   completed?(effect: Readonly<Effect>, result: Json | undefined): Command<C> | undefined;
+  /**
+   * Whether `completed` records the outcomes of effects on this stream. Absent: it does on
+   * every stream when `completed` is defined. `composeDomains` sets it, so a domain without
+   * `completed` keeps the engine's own `effect.succeeded` beside one that has it.
+   */
+  ownsOutcomes?(stream: string): boolean;
   /** Called after a timer's event is appended. A returned command is decided in that transaction. */
   fired?(event: EventEnvelope): Command<C> | undefined;
   /** Explicit allowlists for worker-originated commands and replicated events. */
@@ -65,4 +76,6 @@ export interface Effect {
   cause: EventId;
   stream: string;
   correlationId?: string;
+  /** Set by the row's intent: how long a redelivery waits. */
+  redeliverAfterMs?: number;
 }
