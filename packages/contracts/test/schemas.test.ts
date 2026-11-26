@@ -226,6 +226,7 @@ describe("the frozen vocabulary", () => {
       "waiting_on_dependency",
       "policy_denied",
       "conflict",
+      "outcome_unknown",
     ]);
   });
 });

@@ -198,6 +198,11 @@ export type BlockedDetail = {
   dependsOn?: WorkItemId;
   conflictsWith?: RunId;
   paths?: string[];
+  /**
+   * The idempotency key of the effect whose outcome a lookup couldn't settle (reason
+   * outcome_unknown). `retry` with this key re-requests it.
+   */
+  effect?: string;
 };
 
 /** A piece of evidence in the blob store, by hash. */

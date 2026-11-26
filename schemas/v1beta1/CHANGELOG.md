@@ -2,6 +2,13 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (lead, for P2-02: an effect whose outcome is unknown)
+
+Additive (ADR-0018 rule 5):
+
+- **`BlockedReason`** (`common.schema.json`) gains `outcome_unknown`: after three failed lookups, an effect whose outcome can't be settled blocks its run, instead of failing it, until a person retries or settles it.
+- **`BlockedDetail.effect`** (`events.schema.json`, optional): the idempotency key of that effect. `retry` with `effect` set to it re-requests the effect under the same key.
+
 ## Unreleased (P2-00c, the P2-R0b re-check)
 
 Additive, on definitions P2-00 added, which nothing outside Phase 2 reads yet.
