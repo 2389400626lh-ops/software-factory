@@ -243,17 +243,11 @@ export async function wireMcp(options: McpWireOptions) {
         stateId,
       }));
     const brokerHost = runtime.brokerHost;
-    const hostPins =
-      !options.gateway || options.gatewayLookup
-        ? await pinGatewayHosts(
-            targets.upstreams
-              .filter(({ server }) => selected.has(server))
-              .map(({ resource, endpoint }) => endpoint ?? resource),
-            options.gatewayLookup,
-          )
-        : undefined;
-    if (hostPins?.some(({ hostname }) => hostname.replace(/\.$/, "") === brokerHost))
-      throw new Error("MCP upstream hostname conflicts with the broker");
+    const docker = runtime.docker;
+    const endpoints = targets.upstreams
+      .filter(({ server }) => selected.has(server))
+      .map(({ resource, endpoint }) => endpoint ?? resource);
+    let pinFailure: unknown;
     const [runKey, adminKey, gatewayKey] = await Promise.all([
       generateSigningKey(),
       generateSigningKey(),
@@ -321,11 +315,30 @@ export async function wireMcp(options: McpWireOptions) {
         },
         name: runtime.name,
         network: runtime.network,
-        ...(hostPins && { hostPins }),
         signingKeyFile,
         hostPort,
       },
-      runtime.docker,
+      {
+        async start(launch) {
+          if (options.gateway && !options.gatewayLookup) return docker.start(launch);
+          // Docker's hosts file is built at container creation. Check the current DNS answers
+          // before each launch, including restarts, so we never reuse a stale peer.
+          const hostPins = await pinGatewayHosts(endpoints, options.gatewayLookup)
+            .then((pins) => {
+              if (pins.some(({ hostname }) => hostname.replace(/\.$/, "") === brokerHost))
+                throw new Error("MCP upstream hostname conflicts with the broker");
+              return pins;
+            })
+            .catch((error: unknown) => {
+              pinFailure = error;
+              throw error;
+            });
+          stop.signal.throwIfAborted();
+          return docker.start({ ...launch, hostPins });
+        },
+        wait: docker.wait.bind(docker),
+        remove: docker.remove.bind(docker),
+      },
       stop.signal,
     ).then((result) => {
       gatewayDown = true;
@@ -337,6 +350,7 @@ export async function wireMcp(options: McpWireOptions) {
     await Promise.race([
       waitForMcpGateway(hostPort, stop.signal),
       supervised.then((result) => {
+        if (pinFailure) throw pinFailure;
         throw new Error(
           `MCP gateway stopped during startup${result.ok ? "" : ` (${result.error.code})`}`,
         );
@@ -368,7 +382,7 @@ export async function wireMcp(options: McpWireOptions) {
       check: {
         async check({ actor, needs, runId }, signal) {
           try {
-            signal.throwIfAborted();
+            checkGateway(signal);
             const personal = await requesterSubject(
               runId,
               needs.map(({ resource }) => resource),
@@ -381,7 +395,7 @@ export async function wireMcp(options: McpWireOptions) {
                 subject: grantSubject(resource, personal) ?? actor,
               })),
             );
-            signal.throwIfAborted();
+            checkGateway(signal);
             return {
               ok: true,
               value: missing.map(({ missingScopes, ...item }) => ({
