@@ -12,18 +12,20 @@ export interface ConnectArgs {
 
 export function parseConnect(args: readonly string[]) {
   if (args.includes("--help") || args.includes("-h")) return { command: "help" } as const;
-  const [server, ...flags] = args;
-  if (!server || !/^[a-z][a-z0-9-]{0,62}$/.test(server))
-    return { command: "error", message: CONNECT_USAGE } as const;
-  const result: ConnectArgs = { server, team: false, device: false };
-  for (let i = 0; i < flags.length; i++) {
-    const flag = flags[i];
-    if (flag === "--team") result.team = true;
-    else if (flag === "--device") result.device = true;
-    else if (flag === "--socket" && flags[i + 1] && !flags[i + 1]?.startsWith("-"))
-      result.socket = flags[++i] as string;
+  let server: string | undefined;
+  let team = false;
+  let device = false;
+  let socket: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--team") team = true;
+    else if (arg === "--device") device = true;
+    else if (arg === "--socket" && args[i + 1] && !args[i + 1]?.startsWith("-")) socket = args[++i];
+    else if (!server && arg && /^[a-z][a-z0-9-]{0,62}$/.test(arg)) server = arg;
     else return { command: "error", message: CONNECT_USAGE } as const;
   }
+  if (!server) return { command: "error", message: CONNECT_USAGE } as const;
+  const result: ConnectArgs = { server, team, device, ...(socket && { socket }) };
   return { command: "connect", args: result } as const;
 }
 

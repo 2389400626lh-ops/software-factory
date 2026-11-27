@@ -5,7 +5,11 @@ import { SandboxError, type SandboxSpec } from "./index.ts";
 import { capture } from "./transport.ts";
 
 type Binding = NonNullable<SandboxSpec["secretBindings"]>[number];
-export type ResolveSandboxSecret = (binding: Binding) => Promise<string | undefined>;
+export type ResolveSandboxSecret = {
+  (binding: Binding): Promise<string | undefined>;
+  /** True for a model binding on the shared worker relay authority. */
+  relayModel?(binding: Binding): boolean;
+};
 
 export const gatewaySocketDir = "/run/factory-egress";
 const docker = (args: readonly string[]) => capture({ command: "docker", args });
@@ -26,6 +30,7 @@ type Route = {
   host: string;
   port: number;
   token?: string;
+  relay?: true;
   tls?: Pick<McpGateway, "serverName" | "caPem">;
 };
 
@@ -101,6 +106,7 @@ export async function gatewayRoutes(
     // Resolver errors can contain their inputs, including secret-store responses.
     let token: string | undefined;
     try {
+      if (resolve.relayModel?.(binding)) route.relay = true;
       token = await resolve(binding);
     } catch {
       throw new SandboxError("unavailable", "Could not resolve gateway binding");
@@ -112,6 +118,7 @@ export async function gatewayRoutes(
   }
   const mcp = routes.get(`gateway.factory.internal:${mcpGateway?.port}`);
   if (mcp && !mcp.token) throw new SandboxError("invalid", "MCP gateway requires a run binding");
+  if (mcp?.relay) throw new SandboxError("invalid", "MCP gateway cannot share the worker relay");
   if (mcp && mcpGateway) mcp.tls = { serverName: mcpGateway.serverName, caPem: mcpGateway.caPem };
   if (!allow.length) return { routes: [...routes.values()] };
   let port = 3128;
@@ -192,7 +199,7 @@ export async function prepareGateway(
       upstreamHost: desktop ? "host.docker.internal" : "127.0.0.1",
       ttlSeconds,
       connect: connect && { port: String(connect.port), allow: connect.allow },
-      routes: routes.map(({ host, token, tls }) => ({ host, token, tls })),
+      routes: routes.map(({ host, token, relay, tls }) => ({ host, token, relay, tls })),
     });
 }
 

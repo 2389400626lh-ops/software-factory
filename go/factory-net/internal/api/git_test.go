@@ -17,12 +17,12 @@ import (
 
 const sessionRef = "refs/heads/factory/run-1/implement"
 
-func gitSessionCall(t *testing.T, handler http.Handler, method, path, body string, want int) *httptest.ResponseRecorder {
+func callAPI(t *testing.T, handler http.Handler, method, path, body string, want int) *httptest.ResponseRecorder {
 	t.Helper()
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
 	if w.Code != want {
-		t.Fatalf("%s git session endpoint: status %d, want %d", method, w.Code, want)
+		t.Fatalf("%s %s: status %d, want %d", method, path, w.Code, want)
 	}
 	return w
 }
@@ -34,7 +34,7 @@ func openGitSession(t *testing.T, handler http.Handler, upstream string, expiry,
 		"repo":"owner/project","upstream":%q,"pushRefs":[%q],"reach":"loopback",
 		"expiresAt":%d,"maxExpiresAt":%d,"credential":{"token":"test-token-git","expiresAt":%d}
 	}`, upstream+"/owner/project.git", sessionRef, expiry, cap, time.Now().Add(time.Minute).UnixMilli())
-	w := gitSessionCall(t, handler, "POST", "/git/sessions", body, 201)
+	w := callAPI(t, handler, "POST", "/git/sessions", body, 201)
 	var remote gitproxy.Remote
 	if err := json.Unmarshal(w.Body.Bytes(), &remote); err != nil {
 		t.Fatal("invalid open response")
@@ -71,7 +71,7 @@ func TestGitSessionExtend(t *testing.T) {
 	extend := func(expiry int64, status int) {
 		t.Helper()
 		body := fmt.Sprintf(`{"expiresAt":%d}`, expiry)
-		w := gitSessionCall(t, h, "POST", path, body, status)
+		w := callAPI(t, h, "POST", path, body, status)
 		if status == 200 {
 			var reply struct{ ExpiresAt int64 }
 			if json.Unmarshal(w.Body.Bytes(), &reply) != nil || reply.ExpiresAt != expiry {
@@ -88,7 +88,7 @@ func TestGitSessionExtend(t *testing.T) {
 	if reopened.ID != remote.ID || reopened.ExpiresAt != extended.UnixMilli() {
 		t.Fatal("replaying open replaced or shortened the extended session")
 	}
-	gitSessionCall(t, h, "GET", path, "", 405)
+	callAPI(t, h, "GET", path, "", 405)
 	time.Sleep(time.Until(initial))
 	if gitFetchStatus(t, remote) != 200 {
 		t.Fatal("session lapsed at its original expiry")
@@ -99,12 +99,12 @@ func TestGitSessionExtend(t *testing.T) {
 	}
 	extend(cap.UnixMilli(), 404)
 	sessionPath := "/git/sessions/" + remote.ID
-	gitSessionCall(t, h, "POST", sessionPath+"/freeze", "", 200)
-	w := gitSessionCall(t, h, "GET", sessionPath+"/pushes", "", 200)
+	callAPI(t, h, "POST", sessionPath+"/freeze", "", 200)
+	w := callAPI(t, h, "GET", sessionPath+"/pushes", "", 200)
 	if strings.TrimSpace(w.Body.String()) != "[]" {
 		t.Fatal("unexpected push evidence after expiry")
 	}
-	gitSessionCall(t, h, "POST", "/git/sessions/unknown/freeze", "", 404)
+	callAPI(t, h, "POST", "/git/sessions/unknown/freeze", "", 404)
 }
 
 func TestGitSessionFreeze(t *testing.T) {
@@ -130,7 +130,7 @@ func TestGitSessionFreeze(t *testing.T) {
 	remote := openGitSession(t, h, up.URL, expiresAt, expiresAt)
 	path := "/git/sessions/" + remote.ID
 	for range 2 {
-		w := gitSessionCall(t, h, "POST", path+"/freeze", "", 200)
+		w := callAPI(t, h, "POST", path+"/freeze", "", 200)
 		var reply struct{ Frozen bool }
 		if json.Unmarshal(w.Body.Bytes(), &reply) != nil || !reply.Frozen {
 			t.Fatal("freeze did not acknowledge the frozen state")
@@ -149,16 +149,16 @@ func TestGitSessionFreeze(t *testing.T) {
 	if readErr != nil || res.StatusCode != 200 || !strings.Contains(string(body), "ng "+sessionRef) || !strings.Contains(string(body), "frozen") || writes.Load() != 0 {
 		t.Fatal("push was not refused at the proxy")
 	}
-	before := gitSessionCall(t, h, "GET", path+"/pushes", "", 200)
+	before := callAPI(t, h, "GET", path+"/pushes", "", 200)
 	var records []gitproxy.Push
 	if json.Unmarshal(before.Body.Bytes(), &records) != nil || len(records) != 1 || records[0].Ref != sessionRef || records[0].Accepted || records[0].Reason != "frozen" {
 		t.Fatal("missing frozen push evidence")
 	}
-	gitSessionCall(t, h, "DELETE", path, "", 204)
+	callAPI(t, h, "DELETE", path, "", 204)
 	if gitFetchStatus(t, remote) != 404 {
 		t.Fatal("close did not revoke the frozen session")
 	}
-	after := gitSessionCall(t, h, "GET", path+"/pushes", "", 200)
+	after := callAPI(t, h, "GET", path+"/pushes", "", 200)
 	if after.Body.String() != before.Body.String() {
 		t.Fatal("close changed frozen push evidence")
 	}
@@ -174,12 +174,12 @@ func TestGitSessionFreezeAfterClose(t *testing.T) {
 	expiresAt := time.Now().Add(time.Minute).UnixMilli()
 	remote := openGitSession(t, h, "http://127.0.0.1:9", expiresAt, expiresAt)
 	path := "/git/sessions/" + remote.ID
-	gitSessionCall(t, h, "DELETE", path, "", 204)
+	callAPI(t, h, "DELETE", path, "", 204)
 	if gitFetchStatus(t, remote) != 404 {
 		t.Fatal("close left session active")
 	}
-	gitSessionCall(t, h, "POST", path+"/freeze", "", 200)
-	gitSessionCall(t, h, "GET", path+"/pushes", "", 200)
+	callAPI(t, h, "POST", path+"/freeze", "", 200)
+	callAPI(t, h, "GET", path+"/pushes", "", 200)
 }
 
 func TestGitSessionNamedOpen(t *testing.T) {
@@ -198,11 +198,11 @@ func TestGitSessionNamedOpen(t *testing.T) {
 			"reach":"loopback","expiresAt":%d,"maxExpiresAt":%d,
 			"credential":{"token":"test-token-git","expiresAt":%d}
 		}`, id, attempt, expiry.UnixMilli(), cap.UnixMilli(), now.Add(time.Minute).UnixMilli())
-		return gitSessionCall(t, h, "POST", "/git/sessions", body, want).Body.Bytes()
+		return callAPI(t, h, "POST", "/git/sessions", body, want).Body.Bytes()
 	}
 	cap := now.Add(time.Minute)
 	const id = "gs:run-1.implement"
-	for _, bad := range []string{"", "bad/id", strings.Repeat("a", 129)} {
+	for _, bad := range []string{"", ".", "..", "bad/id", strings.Repeat("a", 129)} {
 		open(bad, 1, cap, cap, 400)
 	}
 	first := open(id, 1, cap, cap, 201)
@@ -211,8 +211,26 @@ func TestGitSessionNamedOpen(t *testing.T) {
 	}
 	open(id, 2, cap, cap, 409)
 	open("gs:different", 1, cap, cap, 409)
-	gitSessionCall(t, h, "DELETE", "/git/sessions/"+id, "", 204)
+	callAPI(t, h, "DELETE", "/git/sessions/"+id, "", 204)
 	open(id, 1, cap, cap, 409)
+}
+
+func TestGitSessionRevokeBeforeOpen(t *testing.T) {
+	proxy, err := gitproxy.Start(gitproxy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	h := GitHandler(proxy)
+	callAPI(t, h, "DELETE", "/git/sessions/gs:delayed", "", 204)
+	expiry := time.Now().Add(time.Minute).UnixMilli()
+	body := fmt.Sprintf(`{
+		"id":"gs:delayed","runId":"run-1","stage":{"id":"implement","attempt":1},
+		"repo":"owner/project","upstream":"https://example.invalid/owner/project.git",
+		"reach":"loopback","expiresAt":%d,
+		"credential":{"token":"test-token-git","expiresAt":%d}
+	}`, expiry, expiry)
+	callAPI(t, h, "POST", "/git/sessions", body, 409)
 }
 
 func TestGitSessionFreezeCanceledRequest(t *testing.T) {
@@ -232,5 +250,5 @@ func TestGitSessionFreezeCanceledRequest(t *testing.T) {
 	if w.Code != http.StatusRequestTimeout {
 		t.Fatalf("canceled freeze returned %d", w.Code)
 	}
-	gitSessionCall(t, h, "POST", path, "", 200)
+	callAPI(t, h, "POST", path, "", 200)
 }

@@ -47,10 +47,16 @@ export function connectionHandler(host: ConnectionHost) {
               fail("Connection permission revoked");
             return broker;
           },
-        }).then((result) => {
-          send(result.ok ? { connected: true } : { error: result.error });
-          if (!abort.signal.aborted) controller.close();
-        });
+        })
+          .then((result) => {
+            if (signal.aborted) {
+              controller.error(signal.reason);
+              return;
+            }
+            send(result.ok ? { connected: true } : { error: result.error });
+            controller.close();
+          })
+          .catch(() => controller.error(new Error("Connection stream failed")));
       },
       cancel() {
         abort.abort();

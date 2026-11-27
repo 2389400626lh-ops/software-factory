@@ -62,9 +62,21 @@ function failure(code: string, message: string, retryable: boolean): EffectResul
   return { ok: false, error: { code, message }, retryable };
 }
 
-function unsettled(error: LinearError): EffectResult {
-  // The workflow treats outcome_unknown as a request to block immediately. Keep transient
-  // failures retryable so the outbox waits and tries the lookup before escalating.
+/**
+ * A read before the write. Nothing was sent, so the failure is reported as itself: a refused
+ * read (no token, HTTP 401 or 403) is `linear_refused`. A transient one stays retryable, and the
+ * workflow decides when lookups that keep failing leave an earlier attempt unsettled (ADR-0018).
+ */
+function readFailed(error: LinearError): EffectResult {
+  return failure(error.code, error.message, error.retryable);
+}
+
+/**
+ * The write itself. A transient failure may have landed: it stays retryable, so the retry waits
+ * the ambiguity window and looks first. A refusal may be Linear rejecting a caller-supplied ID
+ * an earlier attempt already created, so it can't be told apart from success: outcome_unknown.
+ */
+function writeFailed(error: LinearError): EffectResult {
   return failure(error.retryable ? error.code : "outcome_unknown", error.message, error.retryable);
 }
 
@@ -107,7 +119,7 @@ export function createLinearEffectors(
         );
 
       const sessionResponse = await client.graphql(sessionQuery, { id: sessionId }, signal);
-      if (!sessionResponse.ok) return unsettled(sessionResponse.error);
+      if (!sessionResponse.ok) return readFailed(sessionResponse.error);
       const session = object(sessionResponse.value.agentSession);
       if (
         !matchesInstallation(sessionResponse.value, installation) ||
@@ -129,7 +141,7 @@ export function createLinearEffectors(
 
       const id = effectId(installation, shape.name, request.idempotencyKey);
       const existing = await client.graphql(isComment ? findComment : findActivity, { id }, signal);
-      if (!existing.ok) return unsettled(existing.error);
+      if (!existing.ok) return readFailed(existing.error);
       const page = readPage(existing.value[isComment ? "comments" : "agentActivities"]);
       const resultKey = isComment ? "commentId" : "activityId";
       if (!page || page.next || page.nodes.length > 1)
@@ -155,7 +167,7 @@ export function createLinearEffectors(
         },
         signal,
       );
-      if (!result.ok) return unsettled(result.error);
+      if (!result.ok) return writeFailed(result.error);
       const payload = object(result.value[isComment ? "commentCreate" : "agentActivityCreate"]);
       const record = object(payload?.[isComment ? "comment" : "agentActivity"]);
       if (payload?.success !== true || record?.id !== id)

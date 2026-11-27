@@ -27,10 +27,15 @@ export interface PushSubscriptions {
   remove(userId: string, registrationId: string): void;
 }
 
+export const maxSubscriptions = 16;
+
 type Row = PushRegistration & { userId: string };
 
 /** Coordinator-local storage. The containing directory must be private to the coordinator. */
-export function createFilePushSubscriptions(path: string): PushSubscriptions {
+export function createFilePushSubscriptions(
+  path: string,
+  options: { loopbackTest?: boolean } = {},
+): PushSubscriptions {
   function load(): Row[] {
     try {
       return JSON.parse(readFileSync(path, "utf8"));
@@ -70,7 +75,7 @@ export function createFilePushSubscriptions(path: string): PushSubscriptions {
     },
     async put(userId, subscription) {
       if (!userId) throw new TypeError("A Web Push subscription requires a user");
-      const endpoint = deliveryEndpoint(subscription.endpoint).href;
+      const endpoint = deliveryEndpoint(subscription.endpoint, options.loopbackTest).href;
       const keys = { p256dh: subscription.keys.p256dh, auth: subscription.keys.auth };
       await importPushKeys(keys);
 
@@ -78,6 +83,8 @@ export function createFilePushSubscriptions(path: string): PushSubscriptions {
       // One browser subscription belongs to one account, including on a shared browser.
       const registration = { endpoint, keys, registrationId: crypto.randomUUID() };
       const rows = load().filter((row) => row.endpoint !== endpoint);
+      if (rows.filter((row) => row.userId === userId).length >= maxSubscriptions)
+        throw new RangeError("Web Push subscription limit reached");
       rows.push({ ...registration, userId });
       save(rows);
       return registration;

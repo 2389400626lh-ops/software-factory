@@ -36,7 +36,7 @@ describe("factory connect", () => {
       server.once("error", reject).listen(path, resolve),
     );
     try {
-      const parsed = parseArgs(["connect", "tracker", "--team", "--device", "--socket", path]);
+      const parsed = parseArgs(["connect", "--team", "--socket", path, "tracker", "--device"]);
       if (parsed.command !== "connect") throw new Error("connect did not parse");
       const outcome = await connectCommand(
         parsed.args,

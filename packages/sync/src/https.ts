@@ -2,7 +2,6 @@ import type { KeyObject } from "node:crypto";
 import { createServer, request as tlsRequest } from "node:https";
 import { errorResponse, isHash, okResponse, parseJson, syncError } from "./codec.ts";
 import {
-  type InboundPeerRequest,
   type NodeGrant,
   type PeerAuthenticator,
   type PeerListener,
@@ -11,9 +10,10 @@ import {
   type PeerTransport,
   SYNC_LIMITS,
   SYNC_PREFIX,
+  WORKER_ROUTES,
 } from "./contract.ts";
 import { deviceVerifier, signDeviceRequest } from "./device.ts";
-import { serveHttp } from "./http.ts";
+import { serveAdmittedHttp } from "./http.ts";
 import type { Reauthenticate } from "./worker-routes.ts";
 
 export const DEVICE_ROUTES = {
@@ -21,6 +21,17 @@ export const DEVICE_ROUTES = {
   join: `${SYNC_PREFIX}/device/join`,
   retire: `${SYNC_PREFIX}/device/retire`,
 };
+const BLOB_PREFIX = WORKER_ROUTES.blob.replace(":hash", "");
+
+function isWorkerBlob(path: string) {
+  const route = path.split("?", 1)[0] ?? "";
+  if (!route.startsWith(BLOB_PREFIX)) return false;
+  try {
+    return isHash(decodeURIComponent(route.slice(BLOB_PREFIX.length)));
+  } catch {
+    return false;
+  }
+}
 type Binding = { node: string; key: string };
 export interface DeviceMembership {
   grant(binding: Binding): Promise<NodeGrant | undefined>;
@@ -81,47 +92,62 @@ export function httpsListener(options: {
     async listen(handle, signal) {
       const verifier = deviceVerifier(options.now);
       const advertised = options.advertisedOrigin && httpsOrigin(options.advertisedOrigin);
-      async function receive(_: unknown, req: InboundPeerRequest) {
-        if (req.method === "GET" && req.path === DEVICE_ROUTES.challenge)
-          return okResponse(verifier.challenge);
-        const signed = verifier.verify(req);
+      const receive = serveAdmittedHttp(async (head) => {
+        if (head.method === "GET" && head.path === DEVICE_ROUTES.challenge)
+          return { limit: 0, receive: async () => okResponse(verifier.challenge) };
+        const signed = verifier.verifyHeaders(head);
         if (!signed)
           return errorResponse(
             syncError("unauthenticated", "invalid or replayed device signature"),
           );
         const proof = signed.caller;
         const binding = { node: proof.declaredNode, key: proof.key };
-        if (req.path !== DEVICE_ROUTES.join) {
-          if (!(await options.directory.grant(binding)))
+        const joining = head.path === DEVICE_ROUTES.join;
+        const retiring = head.path === DEVICE_ROUTES.retire;
+        if ((joining || retiring) && head.method !== "POST")
+          return errorResponse(syncError("invalid", "device changes require POST"));
+        const blobUpload = head.method === "PUT" && isWorkerBlob(head.path);
+        if (!joining) {
+          const grant = await options.directory.grant(binding);
+          if (!grant || (blobUpload && grant.role !== "worker"))
             return errorResponse(syncError("forbidden", "unknown or inactive device"));
           if (!signed.acceptNonce())
             return errorResponse(
               syncError("unauthenticated", "expired or replayed device signature"),
             );
         }
-        if (req.path === DEVICE_ROUTES.join || req.path === DEVICE_ROUTES.retire) {
-          if (req.method !== "POST")
-            return errorResponse(syncError("invalid", "device changes require POST"));
-          try {
-            if (req.path === DEVICE_ROUTES.join) {
-              const token = parseJson(req.body)?.value;
-              if (typeof token !== "string" || token.length > 256)
-                return errorResponse(syncError("invalid", "expected a join token"));
-              await options.directory.join(binding, token);
-            } else await options.directory.retire(binding);
-          } catch (e) {
-            if (e instanceof Error && e.name === "DeviceRefusal")
-              return errorResponse(syncError("forbidden", "device change refused"));
-            throw e;
-          }
-          return okResponse(binding);
-        }
-        return handle(proof, req);
-      }
+        return {
+          // Joining has no directory grant yet. At most 256 JSON-escaped characters fit here.
+          limit: joining ? 2048 : blobUpload ? SYNC_LIMITS.blobBytes : SYNC_LIMITS.requestBytes,
+          async receive(req) {
+            if (!signed.matchesBody(req.body))
+              return errorResponse(syncError("unauthenticated", "invalid or expired signed body"));
+            if (joining || retiring) {
+              try {
+                if (joining) {
+                  const token = parseJson(req.body)?.value;
+                  if (typeof token !== "string" || token.length > 256)
+                    return errorResponse(syncError("invalid", "expected a join token"));
+                  await options.directory.join(binding, token);
+                } else await options.directory.retire(binding);
+              } catch (e) {
+                if (e instanceof Error && e.name === "DeviceRefusal")
+                  return errorResponse(syncError("forbidden", "device change refused"));
+                throw e;
+              }
+              return okResponse(binding);
+            }
+            if (req.body.byteLength > 0 && !(await options.directory.grant(binding)))
+              return errorResponse(syncError("forbidden", "unknown or inactive device"));
+            return handle(proof, req);
+          },
+        };
+      });
       const server = createServer(
         { cert: options.cert, key: options.key, minVersion: "TLSv1.2" },
-        serveHttp(receive, () => ({ transport: "https", declaredNode: "", key: "" })),
+        receive,
       );
+      server.on("checkContinue", receive);
       await new Promise<void>((resolve, reject) => {
         server.once("error", reject);
         server.listen(options.port, options.host, () => {

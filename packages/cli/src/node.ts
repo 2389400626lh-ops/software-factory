@@ -62,7 +62,9 @@ export async function nodeCommand(
     let expectedBinding: { node: string; key: string } | undefined;
     if (args.kind === "forget" || args.kind === "token") {
       const payload =
-        args.kind === "forget" ? { node: args.node } : { role: args.role, pools: args.pools };
+        args.kind === "forget"
+          ? { node: args.node }
+          : { role: args.role, pools: args.pools, tags: args.tags ?? [] };
       response = await requestOverUnix(join(dir, "node-admin.sock"), {
         timeoutMs: 10_000,
         path: `/nodes/${args.kind}`,
@@ -125,7 +127,11 @@ export async function nodeCommand(
         } catch (e) {
           if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
         }
-      } else await rm(active, { force: true });
+      } else {
+        await rm(active, { force: true });
+        await rm(join(dir, "device-origin.json"), { force: true });
+        await rm(join(dir, "device-key.pem"), { force: true });
+      }
     }
     if (args.kind === "token") {
       if (typeof result.value !== "string") return fail("invalid token response");

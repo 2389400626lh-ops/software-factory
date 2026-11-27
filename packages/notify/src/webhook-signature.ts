@@ -41,7 +41,8 @@ export async function createWebhookVerifier(secret: Uint8Array) {
       !webhookIdPattern.test(id) ||
       !timestampText ||
       !/^(0|[1-9][0-9]*)$/.test(timestampText) ||
-      !signatures
+      !signatures ||
+      signatures.length > 4096
     )
       return { ok: false, error: "invalid_headers" };
 
@@ -54,8 +55,10 @@ export async function createWebhookVerifier(secret: Uint8Array) {
     )
       return { ok: false, error: "outside_window" };
 
+    const candidates = signatures.split(/ +/, 9);
+    if (candidates.length > 8) return { ok: false, error: "invalid_headers" };
     const input = signedBytes(id, timestamp, body);
-    for (const signature of signatures.split(/ +/)) {
+    for (const signature of candidates) {
       // A v1 SHA-256 MAC has exactly 32 bytes and Standard Webhooks uses padded base64.
       if (!/^v1,[A-Za-z0-9+/]{43}=$/.test(signature)) continue;
       if (await crypto.subtle.verify(hmac, key, fromBase64(signature.slice(3)), input))

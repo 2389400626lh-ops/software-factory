@@ -24,6 +24,9 @@ const sessionFields = `
   comment { body }
 `;
 
+// Both queries expect Linear's connection order for `orderBy: createdAt`: newest first. Paging
+// stops at the first node older than the window, so the poll refuses any page or page sequence
+// that isn't newest first rather than stop early and miss newer sessions or prompts.
 const sessionsQuery = `query PollSessions($after: String) {
   viewer { id app }
   organization { id }
@@ -89,6 +92,7 @@ export async function pollLinearSessions(
   for (const kind of ["agentSessions", "agentActivities"] as const) {
     const scanningPrompts = kind === "agentActivities";
     const cursors = new Set<string>();
+    let newest = Number.POSITIVE_INFINITY;
     let after: string | undefined;
     do {
       const result = await client.graphql(
@@ -121,15 +125,17 @@ export async function pollLinearSessions(
         const item = object(node);
         const occurredAt = timestamp(item?.createdAt);
         if (!item || occurredAt === undefined) return badResponse("Invalid Linear poll timestamp");
+        if (occurredAt > newest) return badResponse("Linear poll results are not newest first");
+        newest = occurredAt;
         if (occurredAt < window.since) {
           reachedLowerBound = true;
           continue;
         }
         if (occurredAt >= window.through) continue;
         const session = scanningPrompts ? object(item.agentSession) : item;
-        const appId = uuid(object(session?.appUser)?.id);
-        if (!session || !appId) return badResponse("Invalid Linear polled session");
-        if (appId !== window.appUserId) continue;
+        if (!session) return badResponse("Invalid Linear polled session");
+        // The workspace holds other apps' sessions too, and sessions with no app user.
+        if (uuid(object(session.appUser)?.id) !== window.appUserId) continue;
         if (scanningPrompts && item.signal === "stop") continue;
         const activityId = scanningPrompts ? uuid(item.id) : undefined;
         const content = object(item.content);

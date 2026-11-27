@@ -5,11 +5,11 @@ import {
   errorResponse,
   httpsAuthenticator,
   httpsListener,
-  httpsReauthenticate,
   isNodeId,
   okResponse,
   parseJson,
   type Reauthenticate,
+  reauthenticateWith,
   type SyncRoutes,
   syncError,
   syncServer,
@@ -34,6 +34,7 @@ export async function listenNodeAdmin(
     const input = parseJson(req.body)?.value;
     if (req.method !== "POST" || !input || typeof input !== "object")
       return errorResponse(syncError("invalid", "expected a node command"));
+    const tags = "tags" in input ? input.tags : [];
     try {
       if (req.path === "/nodes/forget" && "node" in input && isNodeId(input.node)) {
         await directory.forget(admin, input.node);
@@ -45,10 +46,12 @@ export async function listenNodeAdmin(
         (input.role === "worker" || input.role === "replica") &&
         "pools" in input &&
         Array.isArray(input.pools) &&
-        input.pools.every((p) => typeof p === "string")
+        input.pools.every((p) => typeof p === "string") &&
+        Array.isArray(tags) &&
+        tags.every((tag) => typeof tag === "string" && tag.length > 0)
       ) {
         return okResponse(
-          await directory.mint(admin, { role: input.role, pools: input.pools, tags: [] }),
+          await directory.mint(admin, { role: input.role, pools: input.pools, tags }),
         );
       }
       return errorResponse(syncError("invalid", "invalid node command"));
@@ -71,7 +74,7 @@ export async function wireDeviceCoordinator(options: {
   const authenticator = httpsAuthenticator(directory);
   const server = syncServer({
     authenticator,
-    routes: options.routes(httpsReauthenticate(authenticator)),
+    routes: options.routes(reauthenticateWith(authenticator)),
   });
   const stop = new AbortController();
   const signal = AbortSignal.any([options.signal, stop.signal]);

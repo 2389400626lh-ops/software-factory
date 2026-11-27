@@ -80,9 +80,10 @@ export async function createWebhookSender(options: {
   endpoint: string;
   secret: Uint8Array;
   transport: NotificationTransport;
+  loopbackTest?: boolean;
   clock?: WebhookClock;
 }): Promise<WebhookSender> {
-  const url = deliveryEndpoint(options.endpoint);
+  const url = deliveryEndpoint(options.endpoint, options.loopbackTest);
   const key = await importWebhookKey(options.secret, "sign");
   const clock = options.clock ?? wallClock;
   const aborted = { ok: false, error: { code: "aborted" }, retryable: false } as const;
