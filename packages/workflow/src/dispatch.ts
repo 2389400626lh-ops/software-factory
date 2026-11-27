@@ -1753,6 +1753,13 @@ export function createDispatcher(options: DispatcherOptions) {
 
   // ── Claims ─────────────────────────────────────────────────────────────────────────────────
 
+  type MatchingGrant = Pick<WorkerGrant, "pools" | "tags" | "trusted">;
+
+  function offeredPools(hello: WorkerHello, grant: MatchingGrant) {
+    const offered = Array.isArray(hello.pools) ? hello.pools : [];
+    return grant.pools === "*" ? offered : offered.filter((p) => grant.pools.includes(p));
+  }
+
   /**
    * Whether `pool` is one this worker may serve now: the pools it was welcomed for, intersected
    * with the grant the transport proved for this very call (H8), so a pool removed from its grant
@@ -1762,30 +1769,74 @@ export function createDispatcher(options: DispatcherOptions) {
    * gateway (P2-R3d M6): the pool must offer Docker, and so must the worker. A worker's `mcp`
    * says its Docker front started; a machine offering SSH as well never runs MCP over SSH.
    */
-  function fits(
-    grant: WorkerGrant,
+  function mismatch(
+    grant: MatchingGrant,
     said: { hello: WorkerHello; pools: readonly string[] },
     pool: ReturnType<typeof agentPool>,
-  ) {
+  ): string | undefined {
     const pools = said.pools;
-    if (!pools.includes("*") && !pools.includes(pool.name)) return false;
-    if (grant.pools !== "*" && !grant.pools.includes(pool.name)) return false;
+    if (!pools.includes("*") && !pools.includes(pool.name))
+      return `Worker does not offer pool ${pool.name}.`;
+    if (grant.pools !== "*" && !grant.pools.includes(pool.name))
+      return `Worker grant does not include pool ${pool.name}.`;
     const tags = pool.spec?.worker_tags ?? [];
-    if (grant.tags !== "*" && !tags.every((t) => grant.tags.includes(t))) return false;
+    if (grant.tags !== "*" && !tags.every((t) => grant.tags.includes(t)))
+      return `Pool ${pool.name} requires worker tags: ${tags.join(", ")}.`;
     const providers = said.hello.providers;
     if (
       !providers.includes("*") &&
       !(pool.spec?.providers ?? []).some((p) => providers.includes(p.type))
     )
-      return false;
+      return `Pool ${pool.name} needs a provider in common with the worker (${providers.join(", ")}).`;
     const harnesses = said.hello.harnesses;
-    if (!harnesses.includes("*") && !harnesses.includes(pool.harness)) return false;
-    if (!pool.mcp) return true;
+    if (!harnesses.includes("*") && !harnesses.includes(pool.harness))
+      return `Worker does not offer harness ${pool.harness}.`;
+    if (!pool.mcp) return;
     // An attempt whose profile names MCP servers (Wave 3b): only a worker whose sandboxes reach
     // the coordinator's MCP gateway, as its hello says, or the coordinator's own local worker,
     // and only through Docker, in a pool and on a worker that both offer it (P2-R3d M6).
     const docker = providers.includes("*") || providers.includes(MCP_PROVIDER);
-    return poolRunsMcp(pool.spec) && docker && (said.hello.mcp === true || grant.trusted);
+    if (!(poolRunsMcp(pool.spec) && docker && (said.hello.mcp === true || grant.trusted)))
+      return "The stage profile names MCP servers and requires an MCP-enabled Docker worker.";
+  }
+
+  function fits(
+    grant: WorkerGrant,
+    said: { hello: WorkerHello; pools: readonly string[] },
+    pool: ReturnType<typeof agentPool>,
+  ) {
+    return mismatch(grant, said, pool) === undefined;
+  }
+
+  /** Check the current attempts (including a pinned pool), or the next agent stage while
+   * waiting. A hold is rechecked against the actual attempts as the run advances. */
+  async function ineligibleFor(view: RunView, grant: MatchingGrant, hello: WorkerHello) {
+    if (!(await engine.loadConfig(view.configDigest))) return "Run configuration is unavailable.";
+    const said = { hello, pools: offeredPools(hello, grant) };
+    const attempts = agentAttempts(view);
+    if (attempts.length === 0) {
+      const stages = engine.config(view.configDigest)?.definition.spec.stages ?? [];
+      const current = ("stage" in view.current && view.current.stage?.id) || view.cursor;
+      const start = Math.max(
+        0,
+        stages.findIndex((s) => s.id === current),
+      );
+      const stage = stages.slice(start).find((s) => s.kind === "agent" || s.kind === "fanout");
+      if (!stage) return "The run has no remaining agent stage.";
+      attempts.push({
+        kind: "agent",
+        phase: "ready",
+        stage: {
+          id: stage.id,
+          attempt: 1,
+          ...(stage.kind === "fanout" && { branch: "b1" }),
+        },
+      });
+    }
+    for (const attempt of attempts) {
+      const reason = mismatch(grant, said, agentPool(engine, view, attempt));
+      if (reason) return reason;
+    }
   }
 
   /** Leases open per pool, with the grants in progress that have no record yet. */
@@ -2874,8 +2925,7 @@ export function createDispatcher(options: DispatcherOptions) {
           `A person's own machine may offer only default-deny sandbox providers (docker, ssh), not ${open.join(", ")}; use a tagged node.`,
         );
       // Pools and tags come from the grant, never from hello (H8).
-      const offered = Array.isArray(hello.pools) ? hello.pools : [];
-      const pools = grant.pools === "*" ? offered : offered.filter((p) => grant.pools.includes(p));
+      const pools = offeredPools(hello, grant);
       if (pools.length === 0)
         return refuse("not_allowed", `${worker}'s grant allows none of the pools it offers.`);
       welcomed.set(worker, { hello, pools });
@@ -3294,6 +3344,7 @@ export function createDispatcher(options: DispatcherOptions) {
 
   return {
     ...service,
+    ineligibleFor,
     /**
      * Who the transport proved a worker is, and what its grant allows. Called before each call.
      * `check`: how to ask for its grant again when one of its claims is about to be assigned (H8);

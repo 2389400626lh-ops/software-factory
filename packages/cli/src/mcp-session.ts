@@ -113,12 +113,20 @@ async function post(
     body: JSON.stringify(body),
   });
   let data: unknown;
-  if (response.status === 201) data = await response.json();
+  if (response.status === 201 || response.status === 422) data = await response.json();
   else await response.body?.cancel();
   return { ok: true, value: { status: response.status, body: data } };
 }
 
-function refused(status: number): Outcome {
+function refused(status: number, body?: unknown): Outcome {
+  if (
+    status === 422 &&
+    body &&
+    typeof body === "object" &&
+    "error" in body &&
+    typeof body.error === "string"
+  )
+    return failure(body.error);
   if (status === 403)
     return failure(
       "Use the team's owner socket (--state-dir) or the solo coordinator's loopback port (--port).",
@@ -182,7 +190,7 @@ export async function mcpSessionCommand(args: McpSessionArgs, cwd: string): Prom
   try {
     const response = await post(args, cwd, TEAM_API_ROUTES.factoryMcpSessions, args.request);
     if (!response.ok) return failure(response.error.message);
-    if (response.value.status !== 201) return refused(response.value.status);
+    if (response.value.status !== 201) return refused(response.value.status, response.value.body);
     const parsed = sessionResponse.safeParse(response.value.body);
     if (!parsed.success) return failure("Factory MCP returned an invalid session.");
     const session = parsed.data;

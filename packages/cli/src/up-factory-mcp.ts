@@ -4,6 +4,7 @@ import {
   type ClaimRun,
   factoryMcpHandler,
   factorySessions,
+  sessionMismatch,
   sessionRequest,
   sessionRevoke,
 } from "@agentrail/factory-mcp";
@@ -35,7 +36,9 @@ export function wireFactoryMcp(opts: {
   claimRun?: ClaimRun;
 }) {
   const { engine } = opts;
-  const sessions = factorySessions(engine.options.store, engine.clock);
+  const sessions = factorySessions(engine.options.store, engine.clock, (view) =>
+    sessionMismatch(opts.dispatcher, view),
+  );
   return {
     sessions,
     heldFor: sessions.heldFor,
@@ -49,6 +52,8 @@ export function wireFactoryMcp(opts: {
       const expiresAt = engine.clock() + ttlSeconds * 1000;
       const result = await sessions.issueHeld({ runId, scopes, expiresAt });
       if (!result.ok) {
+        if (result.error === "ineligible")
+          return Response.json({ ok: false, error: result.message }, { status: 422 });
         if (result.error === "already_held")
           return Response.json(
             { ok: false, error: "Another session holds this run" },
