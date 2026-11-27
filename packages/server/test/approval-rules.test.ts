@@ -113,3 +113,28 @@ it("shows the high-risk review, withdrawal and escalation in the server demo", a
   expect(merged?.run.stages.map((s) => s.id).slice(-3)).toEqual(["review", "mark_ready", "merge"]);
   expect(validate("RunSummary", merged?.run).ok).toBe(true);
 });
+
+it("advertises Slack for unrestricted pinned approvals only on a configured factory", async () => {
+  const { seed, live } = demoAgent(NOW, OWNER);
+  const digest = `sha256:${"c".repeat(64)}`;
+  const events = toEvents([...seed, ...live.map((f) => ({ ...f, at: NOW }))]).map((event) =>
+    event.type === "run.created"
+      ? { ...event, payload: { ...event.payload, configDigest: digest } }
+      : event,
+  );
+  const policies = staticPolicies({ [digest]: { review: { decisions: ["approve"] } } });
+  const source = memorySource(events, { now: () => NOW, policies });
+  const channels = async (s: typeof source) =>
+    (await s.inbox()).find((i) => i.kind === "approval")?.approval.friction.channels;
+  expect(await channels(source)).toEqual(["web", "github_review"]);
+  expect(
+    await channels(memorySource(events, { now: () => NOW, policies, slackEnabled: true })),
+  ).toEqual(["web", "github_review", "slack"]);
+  source.enableSlack?.();
+  source.enableSlack?.();
+  expect(await channels(source)).toEqual(["web", "github_review", "slack"]);
+  source.usePolicies?.(staticPolicies({ [digest]: { review: { channels: ["github_review"] } } }));
+  expect(await channels(source)).toEqual(["github_review"]);
+  source.usePolicies?.(policies);
+  expect(await channels(source)).toEqual(["web", "github_review", "slack"]);
+});

@@ -33,8 +33,17 @@ export function normalizeLinkCode(code: string): string {
   return code.toUpperCase().replace(/[\s-]/g, "").replace(/[IL]/g, "1").replace(/O/g, "0");
 }
 
-function digest(code: string) {
-  return createHash("sha256").update(`agentrail.slack.link:${code}`).digest("hex");
+export function linkCodeDigest(code: string) {
+  return createHash("sha256")
+    .update(`agentrail.slack.link:${normalizeLinkCode(code)}`)
+    .digest("hex");
+}
+
+export function generateLinkCode(bytes: (n: number) => Uint8Array = randomBytes): string {
+  const random = bytes(LENGTH);
+  let code = "";
+  for (let i = 0; i < LENGTH; i++) code += ALPHABET[(random[i] ?? 0) & 31];
+  return `${code.slice(0, 5)}-${code.slice(5)}`;
 }
 
 export function memoryLinkCodes(
@@ -65,22 +74,20 @@ export function memoryLinkCodes(
       const previous = byIdentity.get(identityKey(identity));
       if (previous) byDigest.delete(previous);
       if (byDigest.size >= maxOutstanding) throw Error("Too many outstanding link codes");
-      let code = "";
-      const random = bytes(LENGTH);
-      for (let i = 0; i < LENGTH; i++) code += ALPHABET[(random[i] ?? 0) & 31];
+      const code = generateLinkCode(bytes);
       const expiresAt = now + ttlMs;
-      const key = digest(code);
+      const key = linkCodeDigest(code);
       byDigest.set(key, {
         identity: { kind: "slack", team: identity.team, user: identity.user },
         expiresAt,
       });
       byIdentity.set(identityKey(identity), key);
-      return { code: `${code.slice(0, 5)}-${code.slice(5)}`, expiresAt };
+      return { code, expiresAt };
     },
     redeem(code, now) {
       const normalized = normalizeLinkCode(code);
       if (normalized.length !== LENGTH) return undefined;
-      const key = digest(normalized);
+      const key = linkCodeDigest(normalized);
       const entry = byDigest.get(key);
       if (!entry) return undefined;
       byDigest.delete(key);
