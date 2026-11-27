@@ -11,9 +11,7 @@
  *     user's configuration directory (`installationDir`), never in or beside the store. The store
  *     records only the digest, so a state directory copied to another machine carries nothing
  *     that produces the key there: that machine has its own id, and the store is refused.
- *   - A store bound by the first version's key (`legacyMachineKey`, derived from the machine's id
- *     and the user) is moved to the installation's key the first time its own machine starts it
- *     (`admitCoordinator`). Nothing else ever rebinds a store.
+ *   - A store bound to any other identity is refused (`admitCoordinator`). Nothing rebinds a store.
  * - **The sockets** live in the 0700 state directory, found the way `factory up` finds it
  *   (`--state-dir`, else the default): `sync.sock` serves the sync and worker routes (ADR-0013),
  *   `owner.sock` is the owner's socket that the server listens on in team mode and replica mode
@@ -22,7 +20,6 @@
  *   and its model proxy's loopback address, which a sandbox on this host reaches directly
  *   (ADR-0014, "On one host"). No secret is in it.
  */
-import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -41,9 +38,10 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { homedir, hostname, userInfo } from "node:os";
+import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import type { NodeId } from "@agentrail/contracts";
+import { type Stored, storedRole } from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
 
 export const SYNC_SOCKET = "sync.sock";
@@ -80,49 +78,6 @@ export function nodeIdFromHost(host: string): NodeId {
   return cleaned || "coordinator";
 }
 
-/** This machine's own id, where the OS keeps one, else its host name. */
-function machineId(): string {
-  for (const file of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
-    try {
-      const id = readFileSync(file, "utf8").trim();
-      if (id) return id;
-    } catch {
-      // Not Linux, or not there.
-    }
-  }
-  if (process.platform === "darwin") {
-    try {
-      const out = execFileSync("ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], {
-        encoding: "utf8",
-        timeout: 5000,
-      });
-      const uuid = /"IOPlatformUUID"\s*=\s*"([^"]+)"/.exec(out)?.[1];
-      if (uuid) return uuid;
-    } catch {
-      // ioreg unavailable: fall back to the host name.
-    }
-  }
-  return hostname();
-}
-
-/**
- * The first version's key: the machine's id and the user, hashed. Two machines provisioned alike
- * can share it, and an OS reinstall or a failed lookup changes it (P2-R2a M10), so no store is
- * bound by it any more. It is computed only to recognise a store this machine bound with it, once
- * (`admitCoordinator`).
- */
-export function legacyMachineKey(): string {
-  let user = String(process.getuid?.() ?? "");
-  try {
-    user = `${user}:${userInfo().username}`;
-  } catch {
-    // No passwd entry: the uid alone.
-  }
-  const digest = createHash("sha256").update(`${machineId()}\n${user}`).digest("hex");
-  return `machine:${digest.slice(0, 32)}`;
-}
-
-export const isLegacyKey = (key: string) => key.startsWith("machine:");
 export const isInstallationKey = (key: string) => /^install:[0-9a-f]{64}$/.test(key);
 
 /** The installation id's file name in `installationDir()`. */
@@ -321,55 +276,39 @@ export type StoreBinding =
   | { kind: "coordinator"; identity: CoordinatorIdentity }
   | { kind: "replica"; following?: NodeId };
 
-/** Core's record (`Stored` in packages/core/src/authority.ts), as far as this module reads it. */
-type AuthorityRecord = {
-  role?: unknown;
-  authority?: { coordinator?: unknown; writer?: unknown; key?: unknown };
-  identity?: { coordinator?: unknown; key?: unknown };
-  following?: { coordinator?: unknown };
-};
-
-const AUTHORITY_UNREADABLE = "the store's authority record isn't one this version can read";
-
-function parseBinding(raw: string | undefined): {
-  record?: AuthorityRecord;
-  binding: StoreBinding;
-} {
-  if (raw === undefined) return { binding: { kind: "unbound" } };
-  let record: AuthorityRecord;
-  try {
-    record = JSON.parse(raw) as AuthorityRecord;
-  } catch {
-    throw new Error(AUTHORITY_UNREADABLE);
+/** Core's record (`storedRole`), as a binding. Throws on a record that isn't one of core's. */
+function bindingOf(stored: Stored | undefined): StoreBinding {
+  if (stored === undefined) return { kind: "unbound" };
+  if (stored.role === "replica") {
+    const following = stored.following?.coordinator;
+    return { kind: "replica", ...(typeof following === "string" ? { following } : {}) };
   }
-  if (typeof record !== "object" || record === null) throw new Error(AUTHORITY_UNREADABLE);
-  if (record.role === "replica") {
-    const following = record.following?.coordinator;
-    return {
-      record,
-      binding: { kind: "replica", ...(typeof following === "string" ? { following } : {}) },
-    };
+  if (stored.role === "coordinator") {
+    const { coordinator, writer, key } = stored.authority;
+    if (stored.identity === undefined) {
+      // A solo `start` names the writer as coordinator, with no key.
+      if (key === "" && typeof coordinator === "string" && coordinator === writer)
+        return { kind: "unbound" };
+    }
+    const held = stored.identity ?? { coordinator, key };
+    if (typeof held.coordinator === "string" && typeof held.key === "string")
+      return { kind: "coordinator", identity: { coordinator: held.coordinator, key: held.key } };
   }
-  const { coordinator, writer, key } = record.authority ?? {};
-  if (record.role !== "coordinator" || typeof coordinator !== "string" || typeof key !== "string")
-    throw new Error(AUTHORITY_UNREADABLE);
-  if (record.identity !== undefined) {
-    const held = record.identity;
-    if (typeof held?.coordinator !== "string" || typeof held.key !== "string")
-      throw new Error(AUTHORITY_UNREADABLE);
-    return {
-      record,
-      binding: { kind: "coordinator", identity: { coordinator: held.coordinator, key: held.key } },
-    };
-  }
-  // A solo `start` names the writer as coordinator, with no key.
-  if (key === "" && coordinator === writer) return { record, binding: { kind: "unbound" } };
-  return { record, binding: { kind: "coordinator", identity: { coordinator, key } } };
+  throw new Error("neither a coordinator's record nor a replica's");
 }
 
-/** What `store` is bound to. Throws when its authority record can't be read. */
+/**
+ * What `store` is bound to, from core's own record of it. Throws when the record can't be read
+ * as one: a store whose standing isn't known is never started.
+ */
 export function storeBinding(store: EventStore): Promise<StoreBinding> {
-  return store.transaction(async (tx) => parseBinding(await tx.get("authority", "role")).binding);
+  return store.transaction(async (tx) => {
+    try {
+      return bindingOf(await storedRole(tx));
+    } catch {
+      throw new Error("the store's authority record isn't one this version can read");
+    }
+  });
 }
 
 const named = (identity: CoordinatorIdentity) =>
@@ -378,56 +317,23 @@ const named = (identity: CoordinatorIdentity) =>
 /**
  * Whether this coordinator may start `store`, checked before any engine opens it. An unbound
  * store is admitted (core binds it in its first transaction), and so is a store bound to this
- * identity. Anything else is refused with both identities named, and the store is left exactly as
- * it was: a store is never rebound to whoever happens to start it.
- *
- * One exception, once per store: a store bound by the first version's machine-derived key, on
- * the machine that still derives that key and under the same node id, has its binding moved to
- * this installation's key, in the transaction that checked it. After that the derived key opens
- * nothing. Replicas hold the old key and stop (`fork`) until rebuilt: `migratedFrom` says so.
+ * identity. Anything else is refused with both identities named. This only reads: a store is
+ * never rebound to whoever happens to start it.
  */
 export async function admitCoordinator(
   store: EventStore,
   identity: CoordinatorIdentity,
-  options: { legacyKey?: () => string } = {},
-): Promise<{ ok: true; migratedFrom?: string } | { ok: false; error: string }> {
-  return store.transaction(async (tx) => {
-    const { record, binding } = parseBinding(await tx.get("authority", "role"));
-    if (binding.kind === "unbound") return { ok: true as const };
-    if (binding.kind === "replica")
-      return {
-        ok: false as const,
-        error: "this store is a replica's copy, and a replica never writes",
-      };
-    const held = binding.identity;
-    if (held.coordinator === identity.coordinator && held.key === identity.key)
-      return { ok: true as const };
-    const refusal = (why: string) => ({
-      ok: false as const,
-      error: `this store is bound to another coordinator identity. The store's: ${named(held)}. This one: ${named(identity)}. ${why} Nothing was rebound or written.`,
-    });
-    if (isLegacyKey(held.key) && isInstallationKey(identity.key)) {
-      if (held.coordinator !== identity.coordinator)
-        return refusal(
-          "A team's coordinator keeps its node id for good, and its store stays on its machine: start this coordinator on a new store (--state-dir <dir>).",
-        );
-      let derived: string;
-      try {
-        derived = (options.legacyKey ?? legacyMachineKey)();
-      } catch (error) {
-        return refusal(`This machine's earlier key couldn't be computed (${textOf(error)}).`);
-      }
-      if (derived !== held.key)
-        return refusal(
-          `The store was bound by an earlier version to its machine's derived key, and this machine derives ${derived}: it is another machine's store, or this machine's id or account changed. Only the machine that derives the store's key moves it to an installation id; otherwise start this coordinator on a new store (--state-dir <dir>).`,
-        );
-      await tx.put("authority", "role", JSON.stringify({ ...record, identity }));
-      return { ok: true as const, migratedFrom: held.key };
-    }
-    return refusal(
-      "A team has one coordinator, and its store stays on the installation that started it: this is a store copied from another machine, another --node, or an installation id that was replaced. If this is the store's own machine, restore its installation id file; otherwise start this coordinator on a new store (--state-dir <dir>).",
-    );
-  });
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const binding = await storeBinding(store);
+  if (binding.kind === "unbound") return { ok: true };
+  if (binding.kind === "replica")
+    return { ok: false, error: "this store is a replica's copy, and a replica never writes" };
+  const held = binding.identity;
+  if (held.coordinator === identity.coordinator && held.key === identity.key) return { ok: true };
+  return {
+    ok: false,
+    error: `this store is bound to another coordinator identity. The store's: ${named(held)}. This one: ${named(identity)}. A team has one coordinator, and its store stays on the installation that started it: this is a store copied from another machine, another --node, or an installation id that was replaced. If this is the store's own machine, restore its installation id file; otherwise start this coordinator on a new store (--state-dir <dir>). Nothing was rebound or written.`,
+  };
 }
 
 /** Records the model proxy's address for workers on this machine, keeping the node id. */

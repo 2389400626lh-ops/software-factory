@@ -1,4 +1,4 @@
-export { PromotedStore } from "./authority.ts";
+export { PromotedStore, type Stored, storedRole } from "./authority.ts";
 export * from "./clock.ts";
 export {
   type AuthorityChange,

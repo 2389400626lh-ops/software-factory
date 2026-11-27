@@ -18,8 +18,6 @@ import type { EventStore } from "@agentrail/store";
 import {
   admitCoordinator,
   installationKey,
-  isLegacyKey,
-  legacyMachineKey,
   ownerSocketPath,
   type StoreBinding,
   storeBinding,
@@ -68,10 +66,9 @@ export interface UpRuntime {
   now?: () => number;
   /**
    * A team coordinator's installation id (coordinator-identity.ts): the directory that holds it
-   * (default `installationDir()`), and the first version's key, which a store bound by it is
-   * moved off once (default `legacyMachineKey`).
+   * (default `installationDir()`).
    */
-  installation?: { dir?: string; legacyKey?: () => string };
+  installation?: { dir?: string };
 }
 
 export interface UpStarted {
@@ -237,13 +234,13 @@ export async function startUp(
     let plan: ServeWorkersPlan | undefined;
     if (args.agents && args.serveWorkers) {
       // The key is this installation's (never derived from the machine's name or id). A store
-      // bound to an installation's key already is never given a new one to be compared with:
-      // if this machine's id is missing, that is said, and nothing is made.
+      // that is bound already is never given a new id to be compared with: if this machine's
+      // id is missing, that is said, and nothing is made.
       const bound = binding.kind === "coordinator" ? binding.identity : undefined;
       const installed = () => {
         const key = installationKey({
           ...(rt.installation?.dir ? { dir: rt.installation.dir } : {}),
-          create: !bound || isLegacyKey(bound.key),
+          create: !bound,
         });
         if (key.ok) return key.value.key;
         throw new Error(
@@ -257,14 +254,8 @@ export async function startUp(
           ...rt.agents?.serveWorkers,
           machineKey: rt.agents?.serveWorkers?.machineKey ?? installed,
         });
-        const admitted = await admitCoordinator(store, plan.identity, {
-          legacyKey: rt.installation?.legacyKey ?? legacyMachineKey,
-        });
+        const admitted = await admitCoordinator(store, plan.identity);
         if (!admitted.ok) throw new Error(admitted.error);
-        if (admitted.migratedFrom)
-          warn(
-            `this store was bound by an earlier version to this machine's derived key (${admitted.migratedFrom}); it is now bound to this installation's id (${plan.identity.key}), and the derived key no longer starts it. Replicas of this coordinator hold the old key: run \`factory replica --rebuild\` on each, once.`,
-          );
       } catch (error) {
         await cleanup();
         return { ok: false, message: String((error as Error)?.message ?? error) };
