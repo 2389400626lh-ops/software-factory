@@ -495,7 +495,12 @@ describe("factory up --serve-workers with workers in other processes", () => {
     await h.worker("b");
     const done = await runFinished(h, runId);
     expect(statuses(done)).toContain("stalled");
-    expect(grantedTo(done)).toEqual(["worker-a", "worker-b"]);
+    // Worker a holds the attempt first and worker b finishes it. Under load a lease can lapse and
+    // be granted again before the coordinator is killed (the dispatcher doing its job), so the
+    // test asserts the order and the outcome, as the laptop-worker test below does.
+    const granted = grantedTo(done);
+    expect(granted[0]).toBe("worker-a");
+    expect(granted.at(-1)).toBe("worker-b");
     expect(h.pullsOf(runId)).toHaveLength(1);
   }, 180_000);
 
