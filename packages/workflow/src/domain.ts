@@ -38,6 +38,8 @@
 import { type Actor, validate } from "@agentrail/contracts";
 import type { Domain, Json } from "@agentrail/core";
 import {
+  CONFIG_UNAVAILABLE,
+  ConfigUnavailable,
   type DomainDeps,
   decideRun,
   EFFECT_AMBIGUITY_MS,
@@ -118,6 +120,10 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
       // receipt is written, so nothing says it was decided. The engine answers `stale-fence`.
       if ("refusal" in decision && decision.refusal.code === LEASE_LAPSED)
         throw new LeaseLapsed(decision.refusal.message);
+      // A worker's report or note this process can't decide yet (R3f M2): undone the same way,
+      // and answered as retryable.
+      if ("refusal" in decision && decision.refusal.code === CONFIG_UNAVAILABLE)
+        throw new ConfigUnavailable(decision.refusal.message);
       return "facts" in decision ? decision.facts : [];
     },
     intents(e) {

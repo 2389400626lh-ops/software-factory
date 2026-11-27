@@ -426,6 +426,24 @@ export class LeaseLapsed extends Error {
   }
 }
 
+/**
+ * A worker's report or note (an `agent_outcome`, a branch's `blackboard_append`) that this process
+ * can't decide yet: the run's pinned configuration isn't loaded (its blob couldn't be read on a
+ * cold engine, R3f M2). Not an `ActionRefusal` either: the run domain aborts the transaction
+ * (`ConfigUnavailable`), so no receipt says it was decided, nothing is recorded and no head is
+ * accepted, and the dispatcher answers `unavailable`, which the worker retries. A retry of one
+ * already decided gets its first answer from its receipt, which core reads before deciding.
+ */
+export const CONFIG_UNAVAILABLE = "config_unavailable";
+
+/** Thrown by the run domain's `decide` for a `CONFIG_UNAVAILABLE` refusal: its transaction is undone. */
+export class ConfigUnavailable extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigUnavailable";
+  }
+}
+
 // ─── The working copy ─────────────────────────────────────────────────────────────────────────
 
 type M = {
@@ -4154,10 +4172,16 @@ export function decideRun(
   const config =
     (digest === undefined ? undefined : deps.configs.get(digest)) ??
     (view !== null && TERMINAL.has(view.status) ? ENDED : undefined);
-  if (!config)
+  if (!config) {
+    // A worker's report or note is refused for now, never answered as decided (R3f M2).
+    const worker = body.type === "agent_outcome" || body.type === "blackboard_append";
     return {
-      refusal: { code: "not_applicable", message: "The run's configuration isn't loaded." },
+      refusal: {
+        code: worker ? CONFIG_UNAVAILABLE : "not_applicable",
+        message: "The run's configuration isn't loaded.",
+      },
     };
+  }
   const m: M = {
     s: view as RunView,
     now,

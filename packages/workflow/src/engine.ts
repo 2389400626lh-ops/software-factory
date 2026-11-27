@@ -38,6 +38,7 @@ import type {
   Result,
 } from "./contract.ts";
 import {
+  ConfigUnavailable,
   connectionNeeds,
   type Decision,
   type DomainDeps,
@@ -401,13 +402,18 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   /**
    * A fanout branch's command its branch no longer held the lease for by the time its transaction
    * decided it (P2-R3a H9, P2-R3d H3): the run domain undid that transaction (`LeaseLapsed`), and
-   * it is answered as a stale fence, as core answers one.
+   * it is answered as a stale fence, as core answers one. A worker's report or note this process
+   * couldn't decide for want of the run's pinned configuration (R3f M2) was undone the same way
+   * (`ConfigUnavailable`), and is answered `config-unavailable`: nothing recorded, no receipt, to
+   * be retried once the configuration loads.
    */
   async function lapsed<T>(work: () => Promise<T>) {
     try {
       return await work();
     } catch (error) {
       if (error instanceof LeaseLapsed) return { ok: false, error: "stale-fence" } as const;
+      if (error instanceof ConfigUnavailable)
+        return { ok: false, error: "config-unavailable" } as const;
       throw error;
     }
   }
