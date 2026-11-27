@@ -41,10 +41,55 @@ interface RunState {
   reservedTokens: number;
   reservedUsd: number;
   revoked: boolean;
+  /** Its tokens are per lease (`issueLease`), not the run's one token (`issue`). */
+  leases: boolean;
 }
 
+/** One lease's token (ADR-0018): it lapses with the lease, and its spend counts for the run. */
+interface LeaseState {
+  id: string;
+  leaseId: string;
+  runId: string;
+  expiresAt: number;
+  /** The latest a renewal may move it to: the lease's hard cap. */
+  cap: number;
+  revoked: boolean;
+  hash?: string;
+}
+
+type Entry = { state: RunState; lease?: LeaseState };
+
+/** What a lease token is minted with (`LeaseAccess.model.mint` in `@agentrail/workflow`). */
+export interface LeaseTokenGrant {
+  /** The token's id, chosen by the coordinator and scoped to the lease: `mt:<leaseId>`. */
+  id: string;
+  leaseId: string;
+  runId: string;
+  providers: Provider[];
+  models: string[];
+  /**
+   * The run's budget, used when this is the first lease token of the run this registry holds.
+   * A later lease of the same run shares the run's counters: a reclaimed attempt never starts
+   * over at the full limit.
+   */
+  budget: RunGrant["budget"];
+  /** Epoch milliseconds: the lease's expiry when it was minted. */
+  expiresAt: number;
+  /** Epoch milliseconds: the latest any renewal may move it to. */
+  cap: number;
+}
+
+/** How long a revoked lease token's id is remembered, so a mint that arrives late mints nothing. */
+const TOMBSTONE_MS = 24 * 3_600_000;
+
 export type LookupResult =
-  | { ok: true; runId: string; grant: RunGrant }
+  | {
+      ok: true;
+      runId: string;
+      grant: RunGrant;
+      /** A lease token: its id (`mt:<leaseId>`) and its lease. */
+      lease?: { id: string; leaseId: string };
+    }
   | { ok: false; reason: "unknown"; runId?: undefined }
   | { ok: false; reason: "expired" | "revoked"; runId: string };
 
@@ -94,13 +139,41 @@ export function modelMatches(patterns: string[], model: string, provider?: Provi
   });
 }
 
+function newToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return `sfrun_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+function runState(grant: RunGrant, leases: boolean): RunState {
+  return {
+    grant,
+    requests: 0,
+    tokens: 0,
+    usd: 0,
+    refusals: 0,
+    reservedTokens: 0,
+    reservedUsd: 0,
+    revoked: false,
+    leases,
+  };
+}
+
 /**
  * Holds the run tokens. Only a SHA-256 of each token is kept, so a memory dump of the proxy
  * does not give out working tokens, and lookups don't compare secrets byte by byte.
+ *
+ * Two kinds, one per run: Phase 1's one token per run (`issue`), and Phase 2's one token per
+ * lease (`issueLease`, ADR-0018), named by the coordinator's id for it (`mt:<leaseId>`), which
+ * lapses at the lease's expiry, moves later only with the lease (`renewLease`), and is revoked by
+ * that id (`revokeLease`), whether or not its mint has answered yet. A run's lease tokens share
+ * the run's budget.
  */
 export class RunRegistry {
-  #byHash = new Map<string, RunState>();
+  #byHash = new Map<string, Entry>();
   #byRun = new Map<string, { state: RunState }>();
+  #leases = new Map<string, LeaseState>();
+  /** Revoked lease token ids, until when each is remembered. */
+  #tombstones = new Map<string, number>();
   #now: () => number;
   #prices: PriceTable;
   #unpricedModel: "refuse" | "allow";
@@ -123,21 +196,11 @@ export class RunRegistry {
    */
   async issue(grant: RunGrant): Promise<string> {
     if (this.#byRun.has(grant.runId)) throw new Error(`run ${grant.runId} already has a token`);
-    const state: RunState = {
-      grant,
-      requests: 0,
-      tokens: 0,
-      usd: 0,
-      refusals: 0,
-      reservedTokens: 0,
-      reservedUsd: 0,
-      revoked: false,
-    };
+    const state = runState(grant, false);
     // Nothing above this line awaits. From here the run is taken, and a
     // `revoke` that arrives while the hash is computed marks this same state.
     this.#byRun.set(grant.runId, { state });
-    const bytes = crypto.getRandomValues(new Uint8Array(32));
-    const token = `sfrun_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+    const token = newToken();
     let hash: string;
     try {
       hash = await sha256Hex(token);
@@ -145,17 +208,119 @@ export class RunRegistry {
       this.#byRun.delete(grant.runId);
       throw cause;
     }
-    this.#byHash.set(hash, state);
+    this.#byHash.set(hash, { state });
     return token;
   }
 
+  /**
+   * Issues one lease's token (ADR-0018). The token is returned once and is not stored in clear,
+   * so a second mint under the same id is refused, never answered with a new secret; so is an id
+   * already revoked (a mint that arrives after its lease's revocation mints nothing). The token
+   * lapses at `expiresAt` unless `renewLease` moves it, never past `cap`.
+   */
+  async issueLease(grant: LeaseTokenGrant): Promise<string> {
+    this.#prune();
+    if (this.#tombstones.has(grant.id)) throw new Error(`lease token ${grant.id} was revoked`);
+    if (this.#leases.has(grant.id)) throw new Error(`lease token ${grant.id} was already minted`);
+    if (!(grant.expiresAt <= grant.cap)) throw new Error("a lease token expires within its cap");
+    const existing = this.#byRun.get(grant.runId)?.state;
+    if (existing && !existing.leases)
+      throw new Error(`run ${grant.runId} has a run token, not lease tokens`);
+    if (existing?.revoked) throw new Error(`run ${grant.runId} was revoked`);
+    const state =
+      existing ??
+      runState(
+        {
+          runId: grant.runId,
+          providers: grant.providers,
+          models: grant.models,
+          budget: grant.budget,
+          // The run itself never lapses here: each lease token does.
+          expiresAt: Number.MAX_SAFE_INTEGER,
+        },
+        true,
+      );
+    const lease: LeaseState = {
+      id: grant.id,
+      leaseId: grant.leaseId,
+      runId: grant.runId,
+      expiresAt: grant.expiresAt,
+      cap: grant.cap,
+      revoked: false,
+    };
+    // Nothing above this line awaits: the id is taken, and a `revokeLease` that arrives while
+    // the hash is computed marks this same lease.
+    if (!existing) this.#byRun.set(grant.runId, { state });
+    this.#leases.set(grant.id, lease);
+    const token = newToken();
+    let hash: string;
+    try {
+      hash = await sha256Hex(token);
+    } catch (cause) {
+      this.#leases.delete(grant.id);
+      throw cause;
+    }
+    if (lease.revoked) throw new Error(`lease token ${grant.id} was revoked`);
+    lease.hash = hash;
+    this.#byHash.set(hash, { state, lease });
+    return token;
+  }
+
+  /**
+   * Moves a lease token's expiry later, never past its cap. False: no such token, or it was
+   * revoked, or it has lapsed already (a renewal never revives one).
+   */
+  renewLease(id: string, expiresAt: number): boolean {
+    const lease = this.#leases.get(id);
+    if (!lease || lease.revoked || this.#now() >= lease.expiresAt) return false;
+    lease.expiresAt = Math.min(Math.max(lease.expiresAt, expiresAt), lease.cap);
+    return true;
+  }
+
+  /**
+   * Revokes a lease token by its id. An id not minted yet is remembered, so a mint that arrives
+   * later is refused. Returns whether a token was live.
+   */
+  revokeLease(id: string): boolean {
+    this.#prune();
+    const lease = this.#leases.get(id);
+    this.#tombstones.set(id, this.#now() + TOMBSTONE_MS);
+    if (!lease) return false;
+    const live = !lease.revoked;
+    lease.revoked = true;
+    this.#leases.delete(id);
+    if (lease.hash) this.#byHash.delete(lease.hash);
+    return live;
+  }
+
+  /** The lease tokens that are neither revoked nor lapsed, by id. */
+  liveLeases(): string[] {
+    const now = this.#now();
+    return [...this.#leases.values()]
+      .filter((l) => !l.revoked && now < l.expiresAt)
+      .map((l) => l.id);
+  }
+
+  #prune() {
+    const now = this.#now();
+    for (const [id, until] of this.#tombstones) if (until <= now) this.#tombstones.delete(id);
+  }
+
   async lookup(token: string): Promise<LookupResult> {
-    const state = this.#byHash.get(await sha256Hex(token));
-    if (!state) return { ok: false, reason: "unknown" };
-    if (state.revoked) return { ok: false, reason: "revoked", runId: state.grant.runId };
-    if (this.#now() >= state.grant.expiresAt)
+    const entry = this.#byHash.get(await sha256Hex(token));
+    if (!entry) return { ok: false, reason: "unknown" };
+    const { state, lease } = entry;
+    if (state.revoked || lease?.revoked)
+      return { ok: false, reason: "revoked", runId: state.grant.runId };
+    const now = this.#now();
+    if (now >= state.grant.expiresAt || (lease && now >= lease.expiresAt))
       return { ok: false, reason: "expired", runId: state.grant.runId };
-    return { ok: true, runId: state.grant.runId, grant: state.grant };
+    return {
+      ok: true,
+      runId: state.grant.runId,
+      grant: state.grant,
+      ...(lease ? { lease: { id: lease.id, leaseId: lease.leaseId } } : {}),
+    };
   }
 
   revoke(runId: string): boolean {
@@ -192,7 +357,8 @@ export class RunRegistry {
    *
    * This is also the last liveness check before a request is dispatched. It is synchronous, and
    * the caller sends the request without awaiting anything in between, so a run that was revoked
-   * or expired while its request body was still arriving cannot start a new paid request.
+   * or expired while its request body was still arriving cannot start a new paid request. For a
+   * lease token, `lease` is its id (`LookupResult.lease.id`), and the lease is checked too.
    */
   reserve(
     runId: string,
@@ -200,12 +366,20 @@ export class RunRegistry {
     estInputTokens: number,
     maxOutputTokens: number,
     provider?: Provider,
+    lease?: string,
   ): ReserveResult {
     const s = this.#byRun.get(runId)?.state;
     if (!s) return { ok: false, code: "unknown_run", reason: "unknown run" };
     if (s.revoked) return { ok: false, code: "revoked", reason: "run revoked" };
     if (this.#now() >= s.grant.expiresAt) {
       return { ok: false, code: "expired", reason: "run expired" };
+    }
+    if (lease !== undefined || s.leases) {
+      const l = lease === undefined ? undefined : this.#leases.get(lease);
+      if (!l || l.revoked || l.runId !== runId)
+        return { ok: false, code: "revoked", reason: "lease token revoked" };
+      if (this.#now() >= l.expiresAt)
+        return { ok: false, code: "expired", reason: "lease token expired" };
     }
     const b = s.grant.budget;
     if (b.maxRequests !== undefined && s.requests >= b.maxRequests) {
