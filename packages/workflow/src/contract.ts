@@ -1029,7 +1029,8 @@ export type AttemptReport = { outcome: AgentStageOutcome };
 /**
  * The last head the coordinator accepted for one of a run's push refs, with where it came from.
  * Written in the transaction that records the snapshot it came from: the frozen snapshot of the
- * lease whose report was accepted, or of a live lease's session when the coordinator closed it.
+ * lease whose report was accepted, or of a live lease's session when the coordinator closed it
+ * after a hand-back the log took (a release; a cancel's push stays evidence only, Wave 3d).
  * A push by a session whose lease had already ended never becomes one.
  */
 export type AcceptedHead = {

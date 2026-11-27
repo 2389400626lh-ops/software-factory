@@ -1148,7 +1148,8 @@ export type FanoutIntegratedPayload = {
   /**
    * With merged (Wave 3b): what the merge changed, as the coordinator read it before deciding what
    * follows it, or unknown when it couldn't be read. Later decisions read these, never the cache.
-   * A merge touching more than 10,000 paths records unknown.
+   * A merge touching more than 10,000 paths, or whose statistics are over 1 MiB of JSON, records
+   * unknown.
    */
   stats?: 
     | "unknown"
