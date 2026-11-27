@@ -19,9 +19,19 @@ import { Dialog } from "@/components/ui/dialog";
 import { TextArea } from "@/components/ui/text-area";
 import { toast } from "@/components/ui/toaster";
 import type { RunAction } from "@/data/client";
-import { useBlob, useCaps, useFactory, useMe, useNow, usePeople } from "@/data/react";
+import {
+  useBlob,
+  useCaps,
+  useFactory,
+  useMe,
+  useNode,
+  useNow,
+  usePeople,
+  useViewer,
+} from "@/data/react";
 import { relative } from "@/lib/format";
 import { currentEvidence } from "@/model/approval";
+import { mayConnect } from "@/model/connections";
 import {
   approvalAvailability,
   type DecisionDraft,
@@ -88,6 +98,15 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
   const [busy, setBusy] = useState(false);
   // What this viewer may do on this run: their role, and whether this node takes actions
   const caps = useCaps(run.requesterId);
+  const viewer = useViewer();
+  const node = useNode();
+  // Team mode, P2-33: a run that needs a server connected links to the Connect flow for it
+  const connectServer =
+    run.blocked?.reason === "needs_connection" ? run.blocked.connection : undefined;
+  const connectHere =
+    connectServer && (mayConnect(viewer, node, "own") || mayConnect(viewer, node, "team"))
+      ? connectServer
+      : undefined;
   const approval = openApprovalOf(run);
   const plan = approval ? isPlanApproval(approval, run.artifactViews) : false;
   const artifact = run.artifact;
@@ -251,6 +270,14 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
               return setAsk(ASK.cancel);
             }}
           />
+          {connectHere ? (
+            <p className="sf-blocked__line">
+              <Link to="/connections" search={{ connect: connectHere }} data-connect-here>
+                Connect {connectHere} here
+              </Link>
+              , in this browser.
+            </p>
+          ) : null}
         </Section>
       )}
 
