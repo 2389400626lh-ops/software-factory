@@ -1,9 +1,9 @@
 // Synthetic Slack and GitHub deliveries following Slack Socket Mode and GitHub REST pull reviews.
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TeamCommand } from "@agentrail/directory";
-import type { NotificationTransport } from "@agentrail/notify";
+import { type NotificationTransport, runWebhookDelivery } from "@agentrail/notify";
 import { blobPolicies, coreSource } from "@agentrail/server";
 import { encodeCardValue } from "@agentrail/slack";
 import { afterEach, expect, it } from "vitest";
@@ -122,16 +122,27 @@ async function fixture() {
   };
   return { opts, t, manage, source, directory, posts, submit };
 }
-function redeem(people: Awaited<ReturnType<typeof wirePeople>>, code: string) {
+function linkPost(
+  people: Awaited<ReturnType<typeof wirePeople>>,
+  form: Record<string, string>,
+  caller: Parameters<NonNullable<typeof people.link>>[1] = { actor: author, proof: tailnet },
+) {
   if (!people.link) throw Error("missing link route");
   return people.link(
     new Request(`${origin}/link`, {
       method: "POST",
       headers: { origin },
-      body: new URLSearchParams({ code }),
+      body: new URLSearchParams(form),
     }),
-    { actor: author, proof: tailnet },
+    caller,
   );
+}
+async function redeem(people: Awaited<ReturnType<typeof wirePeople>>, code: string) {
+  const preview = await linkPost(people, { code });
+  if (!preview.ok) return preview;
+  const confirm = (await preview.text()).match(/name="confirm" value="([^"]+)"/)?.[1];
+  if (!confirm) throw Error("missing confirmation");
+  return linkPost(people, { confirm });
 }
 async function issue(people: Awaited<ReturnType<typeof wirePeople>>) {
   const answer = await people.slack?.handle(slashCommand(PRIYA, "link"), Date.now());
@@ -159,6 +170,31 @@ it("persists single-use Slack codes and failed redemptions, and records a self-b
   expect(
     (await t.events()).filter((e) => e.type === "user.identity_bound").at(-1)?.payload,
   ).toMatchObject({ id: author.id, provedBy: "link", identity: slackId });
+});
+
+it("shows the Slack account and workspace before a single-use confirmation binds it", async () => {
+  const { opts, directory, manage } = await fixture();
+  const second = { ...tailnet, id: "124", login: "dev@example.test" };
+  await manage({ kind: "bind_identity", id: reviewer.id, identity: second });
+  const people = await wirePeople(opts);
+  const code = await issue(people);
+  const response = await linkPost(people, { code });
+  expect(response.status).toBe(200);
+  expect((await directory()).resolve(slackId)).not.toEqual(author);
+  const page = await response.text();
+  for (const label of [PRIYA, PRIYA.toLowerCase(), TEAM, "acme-test"])
+    expect(page).toContain(label);
+  const confirm = page.match(/name="confirm" value="([^"]+)"/)?.[1];
+  if (!confirm) throw Error("missing confirmation");
+  const reopened = await wirePeople(opts);
+  expect((await linkPost(reopened, { code })).status).toBe(400);
+  expect((await linkPost(reopened, { confirm }, { actor: reviewer, proof: second })).status).toBe(
+    400,
+  );
+  expect((await directory()).resolve(slackId)).not.toEqual(author);
+  expect((await linkPost(reopened, { confirm })).status).toBe(200);
+  expect((await directory()).resolve(slackId)).toEqual(author);
+  expect((await linkPost(reopened, { confirm })).status).toBe(400);
 });
 
 it("excludes the web requester on all three channels after their Slack identity moves", async () => {
@@ -266,6 +302,183 @@ it("restarts pending Slack, encrypted push and signed webhook deliveries with th
   calls.length = 0;
   await (await wirePeople(options)).poll();
   expect(calls).toHaveLength(0);
+});
+
+const destination = {
+  id: "state",
+  url: "https://hook.example.test/run",
+  secret: new TextEncoder().encode("test-token-state-webhook"),
+};
+
+it("accepts configured webhook URLs as the only destination", async () => {
+  const { opts, submit, posts } = await fixture();
+  const { slack: _slack, ...base } = opts;
+  await submit();
+  const people = await wirePeople({ ...base, webhooks: [destination] });
+  try {
+    await people.start();
+    await until(
+      () => posts.some((p) => p.url.href === destination.url),
+      "configured webhook",
+      5000,
+    );
+  } finally {
+    await people.stop();
+  }
+});
+
+it("starts webhook-only notifications and retries every transition across a ten-minute outage and restart", async () => {
+  const { opts, t, submit } = await fixture();
+  const { slack: _slack, ...base } = opts;
+  const attempts = new Map<string, { at: number; body: string }[]>();
+  const accepted: string[] = [];
+  const begin = t.clock.now;
+  const options: PeopleOptions = {
+    ...base,
+    webhooks: [destination],
+    transport: async (url, request) => {
+      expect(url.href).toBe(destination.url);
+      const id = new Headers(request.headers).get("webhook-id");
+      if (!id || !(request.body instanceof Uint8Array)) throw Error("missing webhook");
+      const seen = attempts.get(id) ?? [];
+      seen.push({ at: t.clock.now, body: new TextDecoder().decode(request.body) });
+      attempts.set(id, seen);
+      const up = t.clock.now >= begin + 600_000;
+      if (up) accepted.push(id);
+      return new Response(null, { status: up ? 204 : 503 });
+    },
+  };
+  let people = await wirePeople(options);
+  try {
+    await people.start();
+    const run = await submit();
+    await until(() => attempts.size > 0, "automatic webhook delivery", 10_000);
+    for (let seconds = 0; seconds <= 660; seconds++) {
+      t.clock.now = begin + seconds * 1000;
+      if (seconds === 300) {
+        await people.stop();
+        people = await wirePeople(options);
+      }
+      await people.poll();
+    }
+    const events = (await t.events(run)).filter(
+      (e) => e.type === "run.created" || e.type === "run.status_changed",
+    );
+    const deliveries = events.map((e) => runWebhookDelivery(destination.id, e));
+    for (const delivery of deliveries) {
+      if (!delivery) throw Error("missing expected state change");
+      expect(attempts.get(delivery.id)?.[0]?.body).toBe(delivery.body);
+    }
+    expect(attempts.size).toBe(events.length);
+    expect(accepted.toSorted()).toEqual([...attempts.keys()].sort());
+    for (const calls of attempts.values()) {
+      expect(calls.length).toBeGreaterThan(5);
+      expect(new Set(calls.map((c) => c.body)).size).toBe(1);
+      let previous = begin;
+      for (const call of calls) {
+        expect(call.at - previous).toBeLessThanOrEqual(60_000);
+        previous = call.at;
+      }
+    }
+  } finally {
+    await people.stop();
+  }
+}, 30_000);
+
+it("retains failed webhook rows and their delivery ids for the operator after a day", async () => {
+  const { opts, t, submit } = await fixture();
+  await submit();
+  const { slack: _slack, ...base } = opts;
+  const options = {
+    ...base,
+    webhooks: [destination],
+    transport: async () => new Response(null, { status: 503 }),
+  };
+  const first = await wirePeople(options);
+  await first.poll();
+  const read = () => JSON.parse(readFileSync(join(opts.stateDir, "people-outbox.json"), "utf8"));
+  const ids = read().pending.map((r: { job: { delivery: { id: string } } }) => r.job.delivery.id);
+  expect(ids.length).toBeGreaterThan(0);
+  t.clock.now += 86_399_000;
+  await first.poll();
+  expect(read().pending).toHaveLength(ids.length);
+  t.clock.now += 60_000;
+  await (await wirePeople(options)).poll();
+  expect(read().pending).toHaveLength(0);
+  const dead = read().deadLetters;
+  expect(dead.map((row: { delivery: { id: string } }) => row.delivery.id)).toEqual(ids);
+  expect(dead[0]).toMatchObject({
+    destination: destination.id,
+    error: { code: "webhook_http", status: 503 },
+  });
+});
+
+it("delivers a new approval while a destination with 100 pending rows is still waiting", async () => {
+  const { opts, submit, posts } = await fixture();
+  const path = join(opts.stateDir, "people-outbox.json");
+  const backlog = Array.from({ length: 100 }, (_, i) => ({
+    job: {
+      kind: "webhook",
+      destination: destination.id,
+      delivery: { id: `msg_backlog_${i}`, body: "{}" },
+    },
+    attempt: 0,
+    due: 0,
+  }));
+  writeFileSync(path, JSON.stringify({ active: {}, pending: backlog }));
+  const wait = Promise.withResolvers<void>();
+  let calls = 0;
+  let active = 0;
+  let maxActive = 0;
+  const checkpoints = new Set<string>();
+  const people = await wirePeople({
+    ...opts,
+    webhooks: [destination],
+    transport: async (url, request) => {
+      if (url.href !== destination.url) return opts.transport(url, request);
+      calls++;
+      maxActive = Math.max(maxActive, ++active);
+      checkpoints.add(readFileSync(path, "utf8"));
+      await wait.promise;
+      active--;
+      return new Response(null, { status: 204 });
+    },
+  });
+  const pending = people.poll();
+  let next: Promise<void> | undefined;
+  try {
+    await until(() => calls > 0, "first webhook attempt", 5000);
+    await submit();
+    next = people.poll();
+    await until(
+      () => posts.some((p) => String(p.request.body).includes("factory.approve")),
+      "Slack approval",
+      3000,
+    );
+  } finally {
+    wait.resolve();
+    await Promise.all([pending, next]);
+  }
+  expect(calls).toBeGreaterThanOrEqual(100);
+  expect(maxActive).toBe(1);
+  expect(checkpoints.size).toBeLessThan(12);
+}, 20_000);
+
+it("checkpoints a batch of webhook rows without rewriting state for each attempt", async () => {
+  const { opts, submit } = await fixture();
+  await submit();
+  const snapshots = new Set<string>();
+  const people = await wirePeople({
+    ...opts,
+    routes: [],
+    webhooks: [destination],
+    transport: async () => {
+      snapshots.add(readFileSync(join(opts.stateDir, "people-outbox.json"), "utf8"));
+      return new Response(null, { status: 204 });
+    },
+  });
+  await people.poll();
+  expect(snapshots.size).toBe(1);
 });
 
 it("uses one Socket Mode connection for mentions, slash commands and card taps", async () => {

@@ -125,6 +125,72 @@ describe("context routes", () => {
     expect(after.revisions.map((r) => r.status)).toEqual(["active", "active", "retired"]);
   });
 
+  it("answers a delayed create and its retry with their own revision after another writer edits it", async () => {
+    const { service } = contextHarness();
+    const committed = Promise.withResolvers<string>();
+    const resume = Promise.withResolvers<void>();
+    const app = await teamApp(
+      {
+        context: {
+          service: {
+            ...service,
+            async create(by, record) {
+              const result = await service.create(by, record);
+              committed.resolve(result.recordId);
+              await resume.promise;
+              return result;
+            },
+          },
+        },
+      },
+      teamDirectory("requester"),
+    );
+    open.push(app);
+    const create = () =>
+      app.peer(TEAM_API_ROUTES.context, {
+        method: "POST",
+        body: note("First"),
+        headers: { "idempotency-key": "delayed" },
+      });
+    const pending = create();
+    const id = await committed.promise;
+    const first = await service.get(id);
+    if (!first) throw Error("missing committed create");
+    const revise = (expect: string, title: string, key: string) =>
+      app.owner(record(id), {
+        method: "POST",
+        headers: { "idempotency-key": key },
+        body: { kind: "revise", expect, content: note(title).content },
+      });
+    const second = (await (
+      await revise(first.digest, "Second", "edit")
+    ).json()) as ContextWriteResponse;
+    resume.resolve();
+    for (const response of [await pending, await create()]) {
+      expect(response.status).toBe(201);
+      expect(await response.json()).toEqual({ recordId: id, digest: first.digest, revision: 1 });
+    }
+    expect(second.revision).toBe(2);
+    const same = await revise(second.digest, "Second", "same");
+    expect(await same.json()).toEqual(second);
+    const third = (await (
+      await revise(second.digest, "Third", "another")
+    ).json()) as ContextWriteResponse;
+    expect(third.revision).toBe(3);
+    expect(await (await revise(first.digest, "Second", "edit")).json()).toEqual(second);
+    expect(await (await revise(second.digest, "Second", "same")).json()).toEqual(second);
+    const reverted = await revise(third.digest, "Second", "revert");
+    expect(await reverted.json()).toMatchObject({ revision: 4, digest: second.digest });
+    const ambiguous = await revise(second.digest, "Second", "same");
+    expect(ambiguous.status).toBe(409);
+    expect(await ambiguous.json()).toMatchObject({
+      code: "stale_revision",
+      current: second.digest,
+    });
+    // State-changing commands still have their own immutable event after a revert.
+    expect(await (await revise(first.digest, "Second", "edit")).json()).toEqual(second);
+  });
+
   it("checks each write against the permission its kind takes", async () => {
     const h = await setup("viewer");
     const refused = await h.peer(TEAM_API_ROUTES.context, { method: "POST", body: note("No") });

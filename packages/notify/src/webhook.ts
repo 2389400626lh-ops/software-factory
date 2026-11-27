@@ -10,7 +10,7 @@ import type { DeliveryResult, NotificationTransport } from "./contract.ts";
 import { post, successful, transient } from "./http.ts";
 import { importWebhookKey, signWebhook, webhookIdPattern } from "./webhook-signature.ts";
 
-const maxAttempts = 5;
+const inProcessAttempts = 5;
 const baseDelayMs = 1_000;
 
 export interface WebhookDelivery {
@@ -93,7 +93,7 @@ export async function createWebhookSender(options: {
     number: number,
     signal?: AbortSignal,
   ): Promise<WebhookAttemptResult> {
-    if (!Number.isInteger(number) || number < 1 || number > maxAttempts)
+    if (!Number.isSafeInteger(number) || number < 1)
       return { ok: false, error: { code: "webhook_attempt_limit" }, retryable: false };
     if (!webhookIdPattern.test(delivery.id))
       return { ok: false, error: { code: "webhook_invalid_id" }, retryable: false };
@@ -108,14 +108,13 @@ export async function createWebhookSender(options: {
       return { ok: false, error: { code: "webhook_signing" }, retryable: false };
     }
 
-    const retryAfterMs = baseDelayMs * 2 ** (number - 1);
+    const retryAfterMs = Math.min(60_000, baseDelayMs * 2 ** Math.min(number - 1, 6));
     function failure(code: string, retryable: boolean, status?: number): WebhookAttemptResult {
-      const retry = retryable && number < maxAttempts;
       return {
         ok: false,
         error: { code, ...(status === undefined ? {} : { status }) },
-        retryable: retry,
-        ...(retry ? { retryAfterMs } : {}),
+        retryable,
+        ...(retryable ? { retryAfterMs } : {}),
       };
     }
 
@@ -154,6 +153,8 @@ export async function createWebhookSender(options: {
         }
         const result = await attempt(message, number, signal);
         if (result.ok || result.retryAfterMs === undefined) return result;
+        if (number >= inProcessAttempts)
+          return { ok: false, error: result.error, retryable: false };
         try {
           await clock.sleep(result.retryAfterMs, signal);
         } catch {

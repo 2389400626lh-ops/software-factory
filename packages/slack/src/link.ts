@@ -17,9 +17,15 @@ import type { SlackIdentity } from "@agentrail/contracts";
 
 export const LINK_CODE_TTL_MS = 10 * 60_000;
 
+export type SlackLinkLabels = { user?: string; workspace?: string };
+
 export interface LinkCodes {
   /** A fresh code for `identity`, revoking the identity's earlier one. */
-  issue(identity: SlackIdentity, now: number): { code: string; expiresAt: number };
+  issue(
+    identity: SlackIdentity,
+    now: number,
+    labels?: SlackLinkLabels,
+  ): { code: string; expiresAt: number };
   /** The identity a live code was issued for. Consumes the code. */
   redeem(code: string, now: number): SlackIdentity | undefined;
 }

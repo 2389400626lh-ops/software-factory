@@ -429,9 +429,16 @@ describe("a team's coordinator with Wave 3 configured", () => {
       const page = await tailnet.request(8443, "GET", "/link");
       expect(page.status).toBe(200);
       expect(page.text).toContain("Link your Slack account");
-      const linked = await tailnet.request(8443, "POST", "/link", {
+      const preview = await tailnet.request(8443, "POST", "/link", {
         headers: { "content-type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ code }).toString(),
+      });
+      expect(preview.status).toBe(200);
+      const confirm = preview.text.match(/name="confirm" value="([^"]+)"/)?.[1];
+      if (!confirm) throw Error("missing confirmation");
+      const linked = await tailnet.request(8443, "POST", "/link", {
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ confirm }).toString(),
       });
       expect(linked).toMatchObject({ status: 200, text: "Slack account linked." });
       const bound = (await events(s)).filter((e) => e.type === "user.identity_bound").at(-1);

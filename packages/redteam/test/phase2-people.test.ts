@@ -367,20 +367,27 @@ describe("Phase 2 red team: Slack link codes", () => {
       return code;
     };
     /** The link page's POST, as the coordinator's tailnet listener hands it over. */
-    const redeem = (
+    const redeem = async (
       code: string,
       caller: { actor: Principal; proof: Parameters<NonNullable<typeof people.link>>[1]["proof"] },
       headers: Record<string, string> = { origin },
     ) => {
       if (!people.link) throw new Error("wirePeople built no link route");
-      return people.link(
-        new Request(`${origin}/link`, {
-          method: "POST",
-          headers: { "content-type": "application/x-www-form-urlencoded", ...headers },
-          body: new URLSearchParams({ code }).toString(),
-        }),
-        caller,
-      );
+      const link = people.link;
+      const post = (form: Record<string, string>) =>
+        link(
+          new Request(`${origin}/link`, {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded", ...headers },
+            body: new URLSearchParams(form).toString(),
+          }),
+          caller,
+        );
+      const preview = await post({ code });
+      if (!preview.ok) return preview;
+      const confirm = (await preview.text()).match(/name="confirm" value="([^"]+)"/)?.[1];
+      if (!confirm) throw Error("missing confirmation");
+      return post({ confirm });
     };
     const owns = async (user: string) => (await directory()).resolve(slack(user));
     const bound = async () =>
