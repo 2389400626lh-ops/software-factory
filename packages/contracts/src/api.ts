@@ -497,6 +497,17 @@ export type ContextRecordChange =
 
 export type ContextWriteResponse = { recordId: string; revision: number; digest: Sha256 };
 
+/**
+ * 409 from `TEAM_API_ROUTES.contextRecord`: the record changed since the writer read it (P2-38).
+ * `current` is the digest it stands at now, to read again before retrying.
+ */
+export type ContextStaleRevision = {
+  ok: false;
+  error: string;
+  code: "stale_revision";
+  current?: Sha256;
+};
+
 /** POST `TEAM_API_ROUTES.loginCode`. */
 export type LoginCodeResponse = {
   /** Single use; at least 128 bits of randomness; never logged. */
