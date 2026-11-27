@@ -33,8 +33,10 @@
  *   install, each grant's move) runs just after writer authority and the fence are checked, in
  *   the transaction that records it (P2-F27): the git session's id (`gs:<leaseId>`, P2-20
  *   blocker 5), the model token's and the data-plane grant's are ours, scoped to the lease, so the
- *   node that may write the store can revoke one whose answer this node never saw. Once the
- *   record names the hard cap, no renewal moves the lease past it. The handover ends with one
+ *   node that may write the store can revoke one whose answer this node never saw. The record
+ *   is written, and core's lease bounded by the hard cap it names, in one transaction under
+ *   writer authority and the fence (P2-F38): from then on nothing moves the lease past the cap,
+ *   a lease claimed for longer than its attempt may run included. The handover ends with one
  *   commit: the lease renewed, each grant moved
  *   to it and every move confirmed (the git session, the model token, the data-plane grant, and
  *   the broker's deadline, which says what it did: `renewed`, `no_token` or `ended`), then one
@@ -74,9 +76,12 @@
  *   which each writes in the transaction that renews core's lease) and marks it `handingBack`,
  *   which refuses every renewal and report after it; one taken up first is left as it is.
  * - **Renewals** move the access with the lease, later only and within the cap, and the lease
- *   itself never past the attempt's hard cap (ADR-0018): near it a renewal gives less than the
- *   TTL, and says so (`LeaseRenewal.ttlMs`), and once it has come the lease is only confirmed and
- *   runs out at its own expiry. The first renewal writes `renewed` in its transaction. A renewal
+ *   itself never past the attempt's hard cap (ADR-0018): core enforces the cap as an absolute
+ *   deadline in the transaction that renews or confirms the fence, on the clock that transaction
+ *   reads (P2-F38), so a renewal that waited for the store can't pass it, and the stored fence,
+ *   a renewal's answer and report admission all end there. Near it a renewal gives less than the
+ *   TTL, and says so (`LeaseRenewal.ttlMs`); at it the lease is over (`stale_fence`,
+ *   `expired`). The first renewal writes `renewed` in its transaction. A renewal
  *   of an attempt that is no longer the run's (a cancel) closes the lease (`stale_fence`,
  *   `canceled`); a closed lease, or one being handed back, is renewed no more.
  * - **Reports** (problem 7) are answered from their receipt first: the same bytes get the first
@@ -92,12 +97,18 @@
  *   past it is refused, never truncated silently. A report under a lease that ended while another
  *   was granted for the attempt records `lease.conflict_detected`, once.
  * - **A live lease's close** (a hand-back, a cancel) takes its last pushed head only from frozen,
- *   complete evidence, and writes it in the transaction that checks the lease is still live (H7).
- *   The head is owed in the record from the transaction that marks it closed (`closing`, P2-20
- *   blocker 3), and core's lease is released and the session revoked only after it, so neither a
- *   restart nor a stalled freeze loses it: the next sweep resumes it while the fence is live, and
- *   drops it once the lease has ended.
- * - **The sweep** (every scheduler round, and at startup before the data plane opens) reclaims
+ *   complete evidence, and writes it in the transaction that checks the lease is still live (H7)
+ *   and marks the close's head taken (`closing.headAt`), so a close resumed after it never takes
+ *   it again. The head is owed in the record from the transaction that marks it closed
+ *   (`closing`, P2-20 blocker 3), and core's lease is released and the session revoked only after
+ *   it, so neither a restart nor a stalled freeze loses it: the next sweep resumes it while the
+ *   fence is live, and drops it once the lease has ended. The snapshot is kept with what it
+ *   proves (the session it was read from, the freeze before it, whether every record is there:
+ *   P2-F38), so a close resumed after a restart takes its head from the snapshot it kept, even
+ *   once factory-net has lost the session; one cut at `PUSH_RECORDS` never gives a head.
+ * - **The sweep** (every scheduler round, and at startup before the data plane opens) waits one
+ *   heartbeat in all, from its start, for the adapters of every close and retry it starts (P2-F38,
+ *   M1): a stalled freeze holds it, and startup, no longer than that. It reclaims
  *   attempts whose lease ran out (`lease.expired`: the run is `stalled`), revokes the access of
  *   every lease that is no longer live or whose attempt is no longer the run's (a cancel whose
  *   worker stopped renewing), and retries every revocation not yet confirmed (H7, R1c): one that
@@ -139,8 +150,10 @@ import type {
 } from "./contract.ts";
 import {
   type AccessRecord,
+  acceptHeadIn,
   accessIn,
   type GrantKind,
+  grantedIn,
   type LeaseUpload,
   leaseRecords,
   leaseState,
@@ -457,8 +470,13 @@ export function createDispatcher(options: DispatcherOptions) {
   const requestPrepareMs = options.requestPrepareMs ?? 120_000;
   /** The time from prepared request to completed handover (R1e). */
   const handoverMs = Math.max(1, Math.min(Math.floor(ttl / 2), HANDOVER_CAP_MS));
-  /** The least an assignment may have left, of its lease and of each grant, when handed out. */
-  const minLeftMs = Math.ceil(ttl / 4);
+  /**
+   * The least an assignment may have left, of its lease and of each grant, when handed out: a
+   * quarter of the lease's term, which is the TTL, or the attempt's whole run when its hard cap
+   * comes sooner (a TTL longer than the attempt may run, which the cap now cuts, P2-F38).
+   */
+  const minLeft = (record: AccessRecord) =>
+    Math.ceil(Math.min(ttl, record.cap - record.grantedAt) / 4);
   const onError = (e: unknown) => options.onError?.(e);
   /** Each worker's grant as its latest call proved it, and how to ask for it again. */
   const grants = new Map<NodeId, { grant: WorkerGrant; check?: GrantCheck }>();
@@ -485,21 +503,24 @@ export function createDispatcher(options: DispatcherOptions) {
   const waiters = new Set<() => void>();
 
   /**
-   * How long a renewal of a lease capped at `cap` may give it now: the TTL, never past the
-   * attempt's hard cap (ADR-0018). 0: the cap has come.
+   * The hard cap as core's lease takes it (P2-F38): an absolute deadline, applied in the
+   * transaction that renews or confirms the fence, on the clock that transaction reads. None while
+   * a claim's request is still being prepared (`Infinity`: the cap isn't known yet).
    */
-  const grantable = (cap: number) => Math.max(0, Math.floor(Math.min(ttl, cap - clock())));
+  const until = (cap: number) => (Number.isFinite(cap) ? { until: cap } : undefined);
 
   /**
-   * Renews a lease, never past its hard cap: once the cap has come, the lease is only confirmed
-   * (its fence checked, its expiry left as it is), so a lease still live past the cap (granted with
-   * a TTL longer than the attempt's limit) runs out at its own expiry, and is never moved later.
-   * `check` runs in the transaction either way.
+   * Renews a lease by the TTL, never past its hard cap (ADR-0018, P2-F38): core cuts the expiry
+   * to the cap in the renewal's own transaction, so a renewal that waited for the store can't
+   * move the lease past it, and at the cap the lease is over (`stale-fence`). `check` runs in
+   * that transaction.
    */
-  const renewCapped = (fence: Fence, cap: number, check?: LeaseCheck) => {
-    const left = grantable(cap);
-    return left > 0 ? core.leases.renew(fence, left, check) : core.leases.confirm(fence, check);
-  };
+  const renewCapped = (fence: Fence, cap: number, check?: LeaseCheck) =>
+    core.leases.renew(fence, ttl, check, until(cap));
+
+  /** Reads a lease without renewing it, its hard cap applied as `renewCapped` applies it. */
+  const confirmCapped = (fence: Fence, cap: number, check?: LeaseCheck) =>
+    core.leases.confirm(fence, check, until(cap));
 
   function kick() {
     for (const wake of [...waiters]) wake();
@@ -623,7 +644,7 @@ export function createDispatcher(options: DispatcherOptions) {
         end(renewed.error === "not-authority" ? "authority" : "stale");
         return false;
       }
-      expires = Math.max(expires, renewed.lease.expires);
+      expires = Math.min(Math.max(expires, renewed.lease.expires), cap);
       return !over();
     };
     const arm = () => {
@@ -660,9 +681,10 @@ export function createDispatcher(options: DispatcherOptions) {
       renew,
       /** Releases the pool's slot this claim reserved (principle 3): its record counts it no more. */
       free,
-      /** The lease's hard cap, once its record names it: renewals stop short of it. */
+      /** The lease's hard cap, once its record names it: nothing moves the lease past it. */
       capAt(at: number) {
         cap = at;
+        expires = Math.min(expires, at);
       },
       /** Starts the handover while keeping the same renewal loop and fence. */
       startHandover() {
@@ -793,7 +815,7 @@ export function createDispatcher(options: DispatcherOptions) {
   async function takeBack(
     record: AccessRecord,
   ): Promise<"ours" | "taken" | "closed" | "stale" | "not-authority"> {
-    const r = await core.leases.confirm(record.fence, async (tx) => {
+    const r = await confirmCapped(record.fence, record.cap, async (tx) => {
       const x = await accessIn(tx, record.leaseId);
       if (!x || x.closed) return "closed";
       if (x.renewed) return "taken";
@@ -821,8 +843,9 @@ export function createDispatcher(options: DispatcherOptions) {
     patch?: (r: AccessRecord) => AccessRecord,
   ): Promise<boolean> {
     const checked = await h.step(() =>
-      core.leases.confirm(
+      confirmCapped(
         record.fence,
+        record.cap,
         patch
           ? async (tx) => {
               await updateIn(tx, record.leaseId, patch);
@@ -1224,12 +1247,19 @@ export function createDispatcher(options: DispatcherOptions) {
 
   /**
    * Waits for adapter work at most one heartbeat (principle 3): a worker's answer and the sweep
-   * never wait longer on a stalled adapter. What is still in flight then settles its own debt
-   * when it answers, and the sweep retries what it leaves owed.
+   * never wait longer on a stalled adapter. `until`: the monotonic deadline the wait ends at, one
+   * heartbeat from now by default; the sweep passes the one it took when it began, so all of its
+   * closes and retries share one heartbeat (P2-F38, M1). What is still in flight then settles its
+   * own debt when it answers, and the sweep retries what it leaves owed.
    */
-  function awhile(work: Promise<unknown>): Promise<void> {
+  function awhile(work: Promise<unknown>, until = mono() + heartbeatMs): Promise<void> {
+    const left = Math.ceil(until - mono());
+    if (left <= 0) {
+      void work.catch(onError);
+      return Promise.resolve();
+    }
     return new Promise<void>((resolve) => {
-      const timer = timers.set(resolve, heartbeatMs);
+      const timer = timers.set(resolve, left);
       void work.catch(onError).finally(() => {
         timers.clear(timer);
         resolve();
@@ -1331,9 +1361,9 @@ export function createDispatcher(options: DispatcherOptions) {
    * its own clock is dropped, since nothing is left to revoke. An expiry-only entry is never asked
    * again, and goes at its time (R1e). A live lease's close that still owes its head (a restart, a
    * stalled freeze: P2-20 blockers 3 and 7) is resumed (`finish`), and its session revoked only
-   * after it. Waits at most one heartbeat for the adapters.
+   * after it. Returns the adapters' work, which the sweep waits for with its own (M1).
    */
-  async function retryRevocations() {
+  async function retryRevocations(): Promise<Promise<unknown>[]> {
     const work: Promise<unknown>[] = [];
     for (const rec of await records.unrevoked()) {
       const now = clock();
@@ -1353,7 +1383,7 @@ export function createDispatcher(options: DispatcherOptions) {
       if (due.length > 0) work.push(revokeEach(rec, due));
       if (rec.closing) work.push(finish(rec));
     }
-    await awhile(Promise.all(work));
+    return work;
   }
 
   /**
@@ -1391,9 +1421,16 @@ export function createDispatcher(options: DispatcherOptions) {
       const read = await proxy.pushes(sessionId);
       if (!read.ok) return failed("read the push records", read.error);
       const pushes = boundedPushes(read.value);
+      const complete = !pushes.some(omitted);
       const at = clock();
-      await records.update(record.leaseId, (r) => ({ ...r, snapshot: { pushes, at } }));
-      return ok({ pushes, frozen, complete: !pushes.some(omitted) });
+      // Kept with what it proves (P2-F38, H5): the session it was read from, whether that session
+      // was frozen first, and whether every record is there, so a close resumed after a restart
+      // takes its head from it even when factory-net no longer has the session.
+      await records.update(record.leaseId, (r) => ({
+        ...r,
+        snapshot: { pushes, at, sessionId, frozen, complete },
+      }));
+      return ok({ pushes, frozen, complete });
     } catch (error) {
       return failed("read the git session", { code: "access_failed", message: errorText(error) });
     }
@@ -1409,40 +1446,68 @@ export function createDispatcher(options: DispatcherOptions) {
   }
 
   /**
-   * A live lease's last head: its session is frozen and snapshotted, and its last accepted push
-   * becomes the run's head if the evidence is complete and the lease is still live, checked in
-   * the transaction that writes the head (R1a-H7): a slow freeze can outlast the lease, and a
-   * lease granted after it may have accepted a head of its own meanwhile. `retry`: the evidence
-   * couldn't be read now (the proxy didn't answer, or this process has no git adapter), so the
-   * step stays owed while the fence is live (P2-20 blocker 3); `done`: the head was taken, or
-   * there is none to take.
+   * The evidence the lease's record already holds, when it can stand for the session's (P2-F38,
+   * H5): a snapshot read from the lease's own session after that session was frozen, so no push
+   * landed after it. Its completeness is what was kept with it, and the records it holds must
+   * still show it: a snapshot cut at `PUSH_RECORDS` is incomplete wherever it is read from.
+   * Undefined: none kept so (none yet, one read before the freeze, or one of a record from before
+   * P2-F38, which kept no proof): the proxy is asked.
    */
-  async function takeHead(record: AccessRecord): Promise<"done" | "retry"> {
+  function kept(record: AccessRecord): Evidence | undefined {
+    const snapshot = record.snapshot;
+    if (snapshot?.frozen !== true || !record.git || snapshot.sessionId !== record.git.sessionId)
+      return undefined;
+    const complete = snapshot.complete === true && !snapshot.pushes.some(omitted);
+    return { pushes: snapshot.pushes, frozen: true, complete };
+  }
+
+  /**
+   * A live lease's last head (R1a-H7, P2-20 blocker 3, P2-F38 H5). The evidence is the frozen
+   * snapshot the record already keeps (`kept`), or else the session is frozen and snapshotted
+   * now. Its last accepted push becomes the run's head only if the evidence is frozen and
+   * complete, and only under the live fence, in one transaction with writer authority, the fence
+   * (core's `confirm`, within the hard cap) and the close's own step marked done (`headAt`), so a
+   * close resumed after it never takes it again: a slow freeze can outlast the lease, and a lease
+   * granted after it may have accepted a head of its own meanwhile. `retry`: the evidence couldn't
+   * be read now (the proxy didn't answer, or this process has no git adapter), so the step stays
+   * owed while the fence is live (P2-20 blocker 3); `done`: the head was taken, there is none to
+   * take, or the fence is gone and none may be; `not-authority`: this node may not write the store.
+   */
+  async function takeHead(record: AccessRecord): Promise<"done" | "retry" | "not-authority"> {
     const ref = record.request.pushRef;
-    if (!ref || !record.git) return "done";
-    if (!access.git) return "retry";
-    const read = await evidenceOf(record);
-    if (!read.ok) {
-      if (!read.gone)
-        onError(new Error(`${record.leaseId}: the head wasn't taken: ${read.message}`));
-      return read.gone ? "done" : "retry";
+    if (!ref || !record.git || record.closing?.headAt !== undefined) return "done";
+    let evidence = kept(record);
+    if (!evidence) {
+      if (!access.git) return "retry";
+      const read = await evidenceOf(record);
+      if (!read.ok) {
+        if (!read.gone)
+          onError(new Error(`${record.leaseId}: the head wasn't taken: ${read.message}`));
+        return read.gone ? "done" : "retry";
+      }
+      evidence = read.value;
     }
-    const evidence = read.value;
     const push = evidence && trustworthy(evidence) ? lastPush(evidence.pushes, ref) : undefined;
-    if (push)
-      await records.acceptHead(
-        {
+    const sessionId = record.git.sessionId;
+    const taken = await confirmCapped(record.fence, record.cap, async (tx) => {
+      const r = await accessIn(tx, record.leaseId);
+      // Finished meanwhile (another process resumed it): its head is taken or dropped already.
+      if (!r?.closing || r.closing.headAt !== undefined) return "finished";
+      if (push)
+        await acceptHeadIn(tx, {
           runId: record.runId,
           ref: push.ref,
           sha: push.newSha,
           leaseId: record.leaseId,
-          sessionId: record.git.sessionId,
+          sessionId,
           push,
-        },
-        record.fence,
-        clock,
+        });
+      await updateIn(tx, record.leaseId, (x) =>
+        x.closing ? { ...x, closing: { ...x.closing, headAt: clock() } } : x,
       );
-    return "done";
+      return undefined;
+    });
+    return !taken.ok && taken.error === "not-authority" ? "not-authority" : "done";
   }
 
   /**
@@ -1479,7 +1544,11 @@ export function createDispatcher(options: DispatcherOptions) {
     const rec = await records.get(leaseId);
     const step = rec?.closing;
     if (!rec || !step) return "closed";
-    if ((await live(rec.fence)).live && (await takeHead(rec)) === "retry") return "closed";
+    if ((await live(rec.fence)).live) {
+      const head = await takeHead(rec);
+      if (head === "not-authority") return "not-authority";
+      if (head === "retry") return "closed";
+    }
     if (step.release) {
       const given = await core.leases.release(rec.fence);
       if (!given.ok && given.error === "not-authority") return "not-authority";
@@ -1505,7 +1574,7 @@ export function createDispatcher(options: DispatcherOptions) {
     live?: boolean;
     release?: boolean;
     freed?: () => void;
-    into?: Promise<void>[];
+    into?: Promise<unknown>[];
   };
 
   /**
@@ -1900,7 +1969,9 @@ export function createDispatcher(options: DispatcherOptions) {
         replay,
       );
     h.quiet();
-    const final = await h.step(() => core.leases.confirm(record.fence, handable(record, !fresh)));
+    const final = await h.step(() =>
+      confirmCapped(record.fence, record.cap, handable(record, !fresh)),
+    );
     if (final === undefined) return ended(h, lease, replay);
     if (!final.value.ok) {
       const refused = final.value;
@@ -1933,7 +2004,7 @@ export function createDispatcher(options: DispatcherOptions) {
       c.broker?.expiresAt,
     ];
     const left = Math.min(...ends.filter((t): t is number => t !== undefined)) - now;
-    if (left < minLeftMs)
+    if (left < minLeft(record))
       return abandon(
         h,
         lease,
@@ -2116,7 +2187,17 @@ export function createDispatcher(options: DispatcherOptions) {
         renewed: false,
         broker: access.broker !== undefined,
       };
-      await records.granted(record);
+      // The record, and core's lease bounded by the cap it names, in one transaction under writer
+      // authority and the fence (P2-F38): a lease claimed for longer than its attempt may run
+      // ends at the cap from here on, whatever renews or confirms it.
+      const bounded = await confirmCapped(fence, record.cap, async (tx) => {
+        await grantedIn(tx, record);
+        return undefined;
+      });
+      if (!bounded.ok) {
+        h.end(bounded.error === "not-authority" ? "authority" : "stale");
+        return ended(h, it);
+      }
       h.capAt(record.cap);
       const opened = await openAccess(record, grant, h);
       if (opened === undefined) return ended(h, it);
@@ -2811,9 +2892,11 @@ export function createDispatcher(options: DispatcherOptions) {
   async function sweep(opts: { skip?(leaseId: string): boolean } = {}): Promise<boolean> {
     const authority = await core.authority();
     if (authority.state !== "coordinator") return false;
+    /** The one deadline the sweep's waits share: a heartbeat from its start (M1). */
+    const deadline = mono() + heartbeatMs;
     let did = false;
-    /** The adapters' work of every close, waited for once, at most one heartbeat. */
-    const adapters: Promise<void>[] = [];
+    /** The adapters' work of every close and retry, waited for once, at most until `deadline`. */
+    const adapters: Promise<unknown>[] = [];
     for (const runId of await engine.active()) {
       const v = await engine.view(runId);
       const cur = v?.current;
@@ -2852,8 +2935,8 @@ export function createDispatcher(options: DispatcherOptions) {
       if (current(await engine.view(rec.runId), rec)) continue;
       await close(rec, "canceled", { live: true, release: true, into: adapters });
     }
-    await retryRevocations();
-    await awhile(Promise.all(adapters));
+    adapters.push(...(await retryRevocations()));
+    await awhile(Promise.all(adapters), deadline);
     if (did) kick();
     return did;
   }

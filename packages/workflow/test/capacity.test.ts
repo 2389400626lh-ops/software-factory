@@ -77,7 +77,9 @@ it("queues four labelled issues within the global and routed pool caps and spend
       detail: "Waiting for a free agent slot.",
     });
   }
-  t.clock.now += 3 * 3_600_000; // Longer than the workflow's entire 60-minute allowance.
+  // Longer than the workflow's entire 60-minute allowance, and within the running attempts' hard
+  // cap (their 60 minutes and ten more, ADR-0018), which ends a lease however long its TTL (P2-F38).
+  t.clock.now += 65 * 60_000;
   running.get(third)?.();
   await tick();
   await tick();

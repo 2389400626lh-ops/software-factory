@@ -64,7 +64,14 @@ export type AccessRecord = {
    * or a stalled freeze leaves it to the next sweep, which resumes it while the fence is live and
    * drops it once the lease has ended (a push under an ended lease never becomes a head).
    */
-  closing?: { release: boolean };
+  closing?: {
+    release: boolean;
+    /**
+     * When its head was taken, or found to be none (P2-F38, H5): written in the transaction that
+     * accepts the head under the live fence, so a close resumed after it never takes it again.
+     */
+    headAt?: number;
+  };
   git?: { sessionId: string; frozen: boolean };
   model?: { id: string };
   dataPlane?: { grantId: string };
@@ -74,8 +81,21 @@ export type AccessRecord = {
    * Absent on older records: owed when this process has a broker.
    */
   broker?: boolean;
-  /** The frozen session's push records, taken before a report was checked or the lease closed. */
-  snapshot?: { pushes: GitPushRecord[]; at: number };
+  /**
+   * The session's push records, taken before a report was checked or the lease closed, with what
+   * they prove (P2-F38, H5): the session they were read from (`sessionId`), whether it was frozen
+   * before they were read (`frozen`: no push landed after them), and whether every record is
+   * there (`complete`: false past `PUSH_RECORDS`). A frozen snapshot of the lease's own session
+   * is the close's evidence after a restart, even once factory-net has lost the session. Older
+   * records have none of the three, and prove nothing on their own.
+   */
+  snapshot?: {
+    pushes: GitPushRecord[];
+    at: number;
+    sessionId?: string;
+    frozen?: boolean;
+    complete?: boolean;
+  };
   /**
    * Its access was revoked: why, and when. It leaves the open index once every grant's
    * revocation succeeded; until then `unrevoked` names those still to retry.
@@ -159,7 +179,7 @@ export async function leaseState(
 ): Promise<{ live: boolean; expires: number }> {
   const raw = await tx.get("lease", fence.stream);
   if (raw === undefined) return { live: false, expires: 0 };
-  const lease = JSON.parse(raw) as Fence & { expires: number; grantedAt?: number };
+  const lease = JSON.parse(raw) as Fence & { expires: number; grantedAt?: number; until?: number };
   const generation = Number((await tx.get("clock", "generation")) ?? 1);
   const held =
     lease.holder === fence.holder &&
@@ -167,6 +187,7 @@ export async function leaseState(
     lease.generation === fence.generation &&
     lease.generation === generation &&
     lease.expires > now &&
+    (lease.until === undefined || now < lease.until) &&
     (lease.grantedAt === undefined || now >= lease.grantedAt);
   return { live: held, expires: held ? lease.expires : 0 };
 }
@@ -182,6 +203,30 @@ export const accessIn = (tx: StoreTransaction, leaseId: string) =>
  */
 export async function releasedIn(tx: StoreTransaction, leaseId: string): Promise<boolean> {
   return (await tx.get("receipt", `release:${leaseId}`)) !== undefined;
+}
+
+/**
+ * A run's accepted head for its ref, written inside the caller's transaction: the one that checks
+ * the live fence of the lease whose close it comes from (R1a-H7), and marks that close's head
+ * taken (P2-F38, H5).
+ */
+export const acceptHeadIn = (tx: StoreTransaction, head: AcceptedHead) =>
+  write(tx, headKey(head.runId, head.ref), { current: head } satisfies HeadRecord);
+
+/**
+ * Records a grant inside the caller's transaction (one under writer authority and the fence that
+ * also bounds core's lease by the record's hard cap, P2-F38): the access record and its indexes,
+ * and the lease among the open ones.
+ */
+export async function grantedIn(t: StoreTransaction, record: AccessRecord) {
+  await write(t, accessKey(record.leaseId), record);
+  await write(t, fenceKey(record.fence), record.leaseId);
+  await write(t, claimKey(record.worker, record.claimId), record.leaseId);
+  const attempt = (await read<string[]>(t, attemptKey(record.runId, record.stage))) ?? [];
+  if (!attempt.includes(record.leaseId))
+    await write(t, attemptKey(record.runId, record.stage), [...attempt, record.leaseId]);
+  const open = (await read<string[]>(t, OPEN)) ?? [];
+  if (!open.includes(record.leaseId)) await write(t, OPEN, [...open, record.leaseId]);
 }
 
 /**
@@ -217,16 +262,7 @@ export function leaseRecords(store: EventStore) {
   return {
     /** Records a grant: the access record and its indexes, and the lease among the open ones. */
     granted(record: AccessRecord) {
-      return tx(async (t) => {
-        await write(t, accessKey(record.leaseId), record);
-        await write(t, fenceKey(record.fence), record.leaseId);
-        await write(t, claimKey(record.worker, record.claimId), record.leaseId);
-        const attempt = (await read<string[]>(t, attemptKey(record.runId, record.stage))) ?? [];
-        if (!attempt.includes(record.leaseId))
-          await write(t, attemptKey(record.runId, record.stage), [...attempt, record.leaseId]);
-        const open = (await read<string[]>(t, OPEN)) ?? [];
-        if (!open.includes(record.leaseId)) await write(t, OPEN, [...open, record.leaseId]);
-      });
+      return tx((t) => grantedIn(t, record));
     },
     get: (leaseId: string) => tx((t) => read<AccessRecord>(t, accessKey(leaseId))),
     /**
@@ -306,18 +342,6 @@ export function leaseRecords(store: EventStore) {
             ? { current: h.current }
             : {};
         await write(t, headKey(runId, ref), next);
-      });
-    },
-    /**
-     * A live lease's close: its frozen snapshot's last accepted push is the run's head now, only
-     * if `fence` is still the stream's live lease, checked in the same transaction (R1a-H7), so
-     * no lease granted after it ended can have written a head in between. Returns whether it did.
-     */
-    acceptHead(head: AcceptedHead, fence: Fence, clock: () => number) {
-      return tx(async (t) => {
-        if (!(await leaseState(t, fence, clock())).live) return false;
-        await write(t, headKey(head.runId, head.ref), { current: head });
-        return true;
       });
     },
   };
