@@ -191,7 +191,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
     const n = deadline?.sent(at());
     const r = await service.renew(worker, attempt.assignment.lease.fence);
     if (r.ok) {
-      if (deadline && n !== undefined && deadline.renewed(n, at())) arm(attempt);
+      if (deadline && n !== undefined && deadline.renewed(n, at(), r.value.ttlMs)) arm(attempt);
       return !attempt.lost;
     }
     if (r.error.code === "stale_fence" || r.error.code === "not_allowed") {

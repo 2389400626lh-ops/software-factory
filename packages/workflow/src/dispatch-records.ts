@@ -8,8 +8,12 @@
  * - an index by fence, by the worker's claim id, and by attempt (every lease granted for it);
  * - the open leases, whose access the sweep revokes once they are no longer live, and the closed
  *   ones with a grant whose revocation isn't confirmed (it failed, or this process has no adapter
- *   for it yet), which the sweep retries until each is revoked or has lapsed, or with tokens no
- *   upstream can revoke, kept until they lapse;
+ *   for it yet), which the sweep retries until each is revoked or has lapsed, with tokens no
+ *   upstream can revoke, kept until they lapse, or with a live lease's head still to take
+ *   (`closing`), which the sweep resumes;
+ * - whether the worker took its assignment up (`renewed`, written with the renewal), and a
+ *   replayed claim's hand-back in progress (`handingBack`), each in one transaction with what it
+ *   checks (P2-20 blocker 1);
  * - an upload receipt per blob a lease uploaded (`UploadReceipt` in `@agentrail/sync`);
  * - the run's accepted head per push ref, with its provenance; a live lease's close writes it in
  *   the transaction that checks the lease is still live (R1a-H7).
@@ -41,8 +45,26 @@ export type AccessRecord = {
   cap: number;
   /** The worker shares the coordinator's blob store (the one-process path): no upload receipts. */
   trusted: boolean;
-  /** The worker renewed it, so it had its assignment. */
+  /**
+   * The worker renewed it (or reported under it), so it had its assignment. Written in the
+   * transaction that renews core's lease (P2-20 blocker 1), so a replayed claim's cleanup, which
+   * checks it in its own transaction, never hands back a lease a heartbeat has taken up.
+   */
   renewed: boolean;
+  /**
+   * A replayed claim found the assignment unclaimed (never renewed) and is handing the lease back:
+   * from this transaction on, no renewal or report takes it up (P2-20 blocker 1). If the log then
+   * refuses the release, the lease runs out and the sweep closes it.
+   */
+  handingBack?: { at: number };
+  /**
+   * A live lease's close that still owes its head (P2-20 blocker 3): the session is to be frozen
+   * and snapshotted and its last accepted push accepted, under the live fence, then core's lease
+   * released (`release`), and only then the session revoked. Written with `closed`, so a restart
+   * or a stalled freeze leaves it to the next sweep, which resumes it while the fence is live and
+   * drops it once the lease has ended (a push under an ended lease never becomes a head).
+   */
+  closing?: { release: boolean };
   git?: { sessionId: string; frozen: boolean };
   model?: { id: string };
   dataPlane?: { grantId: string };
@@ -79,9 +101,14 @@ export type AccessRecord = {
   lapsing?: Partial<Record<GrantKind, number>>;
 };
 
-/** Whether a record still owes something: a revocation to retry, or tokens yet to lapse. */
+/**
+ * Whether a record still owes something: a revocation to retry, tokens yet to lapse, or a live
+ * lease's head still to take.
+ */
 export const owes = (r: AccessRecord) =>
-  (r.unrevoked?.length ?? 0) > 0 || Object.keys(r.lapsing ?? {}).length > 0;
+  (r.unrevoked?.length ?? 0) > 0 ||
+  Object.keys(r.lapsing ?? {}).length > 0 ||
+  r.closing !== undefined;
 
 /** Whether two fences name the same lease, holder included. */
 export const sameFence = (a: Fence, b: Fence) =>
@@ -147,6 +174,15 @@ export async function leaseState(
 /** A lease's access record, read inside the caller's transaction. */
 export const accessIn = (tx: StoreTransaction, leaseId: string) =>
   read<AccessRecord>(tx, accessKey(leaseId));
+
+/**
+ * Whether the log took the lease's hand-back (`lease_released`, keyed `release:<leaseId>`): core's
+ * receipt for it, read inside the caller's transaction. A release the log refused (its clock
+ * ahead, say) has none, and the lease still stands (R1f-M2, P2-20 blocker 8).
+ */
+export async function releasedIn(tx: StoreTransaction, leaseId: string): Promise<boolean> {
+  return (await tx.get("receipt", `release:${leaseId}`)) !== undefined;
+}
 
 /**
  * Changes a lease's access record inside the caller's transaction (one under writer authority,

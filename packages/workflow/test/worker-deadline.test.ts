@@ -68,6 +68,18 @@ describe("the lease deadline", () => {
     expect(f.deadline).toEqual(at(84_000));
   });
 
+  it("stays within a renewal that gave less than the TTL, near the attempt's hard cap", () => {
+    const d = leaseDeadline(lease(), at(0), at(0));
+    // The coordinator's lease reaches its cap 30 s after this renewal: its reply says so.
+    const n = d.sent(at(20_000));
+    expect(d.renewed(n, at(21_000), 30_000)).toBe(true);
+    expect(d.deadline).toEqual(at(44_000));
+    // A full renewal still gives the TTL, and a reply can never give more.
+    const m = d.sent(at(30_000));
+    expect(d.renewed(m, at(31_000), 120_000)).toBe(true);
+    expect(d.deadline).toEqual(at(84_000));
+  });
+
   it("ignores a renewal reply that arrives after the deadline", () => {
     const d = leaseDeadline(lease(), at(0), at(0));
     const n = d.sent(at(50_000));
@@ -347,6 +359,22 @@ describe("the worker runner's deadline", () => {
     clocks.wall = clocks.mono = 90_000;
     expect(await w.agent.heartbeat()).toBe(true);
     clocks.wall = clocks.mono = 144_000;
+    expect(await w.agent.heartbeat()).toBe(false);
+  });
+
+  it("stops within the time a renewal near the hard cap gave", async () => {
+    const clocks = { wall: 0, mono: 0 };
+    const w = runnerWith(clocks);
+    await w.runner.poll();
+    // The coordinator's lease reaches its cap 20 s after this renewal (ADR-0018).
+    w.service.renewAnswer = {
+      ok: true,
+      value: { leaseId: "r_1:implement:1:g1e1", expiresAt: 60_000, ttlMs: 20_000 },
+    };
+    clocks.wall = clocks.mono = 40_000;
+    expect(await w.agent.heartbeat()).toBe(true);
+    // 40 s + 20 s, less the 6 s margin: 54 s, not the 94 s a full TTL would give.
+    clocks.wall = clocks.mono = 54_000;
     expect(await w.agent.heartbeat()).toBe(false);
   });
 
