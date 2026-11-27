@@ -121,6 +121,25 @@ export type Integrations = {
     /** Who push services may contact: a mailto: or https: URI. */
     subject: string;
   };
+  /**
+   * Outbound webhooks for every run state change, signed as Standard Webhooks and delivered at
+   * least once, by destination id.
+   */
+  webhooks?: { [key: string]: WebhookDestination };
+  /** The coordinator's web app on the tailnet. Web push on phones needs it served over HTTPS. */
+  web?: {
+    /**
+     * Where its certificate comes from: the tailnet's own (tailscale: Tailscale's HTTPS
+     * certificates, whose names appear in public Certificate Transparency logs), or a PEM
+     * certificate chain and key you provide (files).
+     */
+    https: 
+      | "tailscale"
+      | {
+        cert_file: string;
+        key_file: string;
+      };
+  };
 };
 
 export type LinearId = string;
@@ -147,6 +166,20 @@ export type McpServer = {
    * protects the shared grant until the provider's behaviour is known.
    */
   revocation_cascades?: boolean;
+  /**
+   * Whose grant a run uses on this server (architecture plan 5.6): the team's (team, the default),
+   * or the requester's own (requester) when the directory knows them. A run whose requester isn't
+   * a directory user uses the team's.
+   */
+  grant?: "team" | "requester";
+};
+
+/**
+ * One outbound webhook: where run state changes go. Its signing secret is the secret
+ * webhook.<id>.secret in the credential store.
+ */
+export type WebhookDestination = {
+  url: string;
 };
 
 export type FactorySpec = {

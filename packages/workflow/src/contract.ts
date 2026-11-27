@@ -384,8 +384,16 @@ export type RequiredConnection = {
 /** A connection an attempt needs and doesn't have: the broker's `MissingConnection`. */
 export type MissingConnection = {
   resource: string;
-  /** Whose connection it would be: the run's actor. */
+  /**
+   * Whose connection it would be: the team's bot (`bot:<team>`), or the requester (`user:<id>`)
+   * where the server's `grant` is `requester` and the directory knows them (Wave 3b).
+   */
   subject: string;
+  /**
+   * The same, as the web app shows it (Wave 3b): `team` for the bot's grant, `own` for the
+   * requester's. The engine copies it into `blocked.connectionScope`. Absent means `team`.
+   */
+  scope?: "own" | "team";
   /**
    * `needs_connection`: nothing connected. `insufficient_scope`: connected, without a scope the
    * attempt needs (reconnecting with it fixes it). `unknown_resource`: the broker has no such
@@ -414,7 +422,12 @@ export interface ConnectionPreflight {
     input: {
       runId: string;
       stage: StageInstance;
-      /** The run's actor: whose connections count. */
+      /**
+       * The run's actor: the team's bot. The adapter decides, per server, whose grant counts
+       * (architecture plan §5.6, Wave 3b): the bot's, or the run's requester's where the server's
+       * `grant` is `requester` and the directory knows them. It names that in each
+       * `MissingConnection`'s `subject` and `scope`, and the run's lease uses the same grants.
+       */
       actor: string;
       needs: RequiredConnection[];
     },
@@ -889,6 +902,12 @@ export type WorkerHello = {
   /** Harnesses it can run, such as `claude-code`, `codex`. */
   harnesses: string[];
   capacity: { agents: number };
+  /**
+   * Wave 3b: this worker's sandboxes can reach the coordinator's MCP gateway (through its relay).
+   * The dispatcher gives an attempt whose profile names an MCP server only to a worker that says
+   * so, or to the coordinator's own local worker. Absent means no.
+   */
+  mcp?: boolean;
 };
 
 export type WorkerWelcome = {

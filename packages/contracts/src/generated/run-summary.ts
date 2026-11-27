@@ -95,6 +95,11 @@ export type BlockedInfo = {
     max: number;
   };
   connection?: Name;
+  /**
+   * Whose grant blocked.connection needs: the requester's own (own) or the team's (team). Absent
+   * means team.
+   */
+  connectionScope?: "own" | "team";
   pool?: Name;
   dependsOn?: WorkItemId;
   conflictsWith?: RunId;

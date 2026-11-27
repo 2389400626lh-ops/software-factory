@@ -1168,6 +1168,10 @@
           "description": "The MCP server whose grant is missing.",
           "$ref": "common.schema.json#/$defs/Name"
         },
+        "connectionScope": {
+          "description": "Whose grant that server needs: the requester's own (own) or the team's (team). Absent means team.",
+          "enum": ["own", "team"]
+        },
         "pool": {
           "$ref": "common.schema.json#/$defs/Name"
         },

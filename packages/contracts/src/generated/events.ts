@@ -213,6 +213,11 @@ export type BlockedDetail = {
   retriesUsed?: number;
   /** The MCP server whose grant is missing. */
   connection?: Name;
+  /**
+   * Whose grant that server needs: the requester's own (own) or the team's (team). Absent means
+   * team.
+   */
+  connectionScope?: "own" | "team";
   pool?: Name;
   dependsOn?: WorkItemId;
   conflictsWith?: RunId;

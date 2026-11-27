@@ -260,6 +260,48 @@
               "pattern": "^(?:mailto:.+|https://.+)$"
             }
           }
+        },
+        "webhooks": {
+          "description": "Outbound webhooks for every run state change, signed as Standard Webhooks and delivered at least once, by destination id.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,62}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/WebhookDestination"
+          },
+          "minProperties": 1
+        },
+        "web": {
+          "description": "The coordinator's web app on the tailnet. Web push on phones needs it served over HTTPS.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["https"],
+          "properties": {
+            "https": {
+              "description": "Where its certificate comes from: the tailnet's own (tailscale: Tailscale's HTTPS certificates, whose names appear in public Certificate Transparency logs), or a PEM certificate chain and key you provide (files).",
+              "oneOf": [
+                {
+                  "const": "tailscale"
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["cert_file", "key_file"],
+                  "properties": {
+                    "cert_file": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "key_file": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              ]
+            }
+          }
         }
       }
     },
@@ -311,6 +353,22 @@
         "revocation_cascades": {
           "description": "Whether revoking an access token also ends the refresh grant it came from. Default true, which protects the shared grant until the provider's behaviour is known.",
           "type": "boolean"
+        },
+        "grant": {
+          "description": "Whose grant a run uses on this server (architecture plan 5.6): the team's (team, the default), or the requester's own (requester) when the directory knows them. A run whose requester isn't a directory user uses the team's.",
+          "enum": ["team", "requester"]
+        }
+      }
+    },
+    "WebhookDestination": {
+      "description": "One outbound webhook: where run state changes go. Its signing secret is the secret webhook.<id>.secret in the credential store.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^https://[^\\s]+$"
         }
       }
     },

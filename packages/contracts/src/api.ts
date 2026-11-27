@@ -50,9 +50,11 @@ import type {
   Principal,
   PublicDirectory,
   Role,
+  RunId,
   RunSummary,
   Sha256,
   StageInstance,
+  Timestamp,
   User,
   WorkItem,
 } from "./generated/index.ts";
@@ -365,10 +367,24 @@ export const TEAM_API_ROUTES = {
    * `:server` for yourself (`:scope` `own`, needs `work_items.create`) or for the team (`team`,
    * `connections.manage`), in the browser (`:flow` `browser`) or with the device flow (`device`).
    * The answer streams `ConnectEvent`s, one JSON object per line, until it ends.
+   *
+   * Wave 3b: the browser flow's callback listens on the coordinator's own loopback, so only a
+   * caller on the coordinator host may use it (the owner socket, a `factory login` session, or
+   * solo mode's loopback). Anyone else gets 403 `AccessError` for `browser` and uses `device`;
+   * `ConnectionsResponse.flows` says which this caller may use. In solo mode the same routes
+   * answer on loopback, the caller being the owner, and `own` and `team` are the same grant.
    */
   connect: `${API_PREFIX}/connections/:server/:scope/:flow`,
   /** GET: the MCP servers this factory can connect, and the caller's and the team's connections (`ConnectionsResponse`). */
   connections: `${API_PREFIX}/connections`,
+  /**
+   * POST a `FactoryMcpSessionRequest` (Wave 3b): a Factory MCP session for one run, for the
+   * owner's own MCP client (`factory mcp session`). On the owner's 0600 socket in team mode, on
+   * loopback in solo mode; any other channel answers 403 `AccessError`. 201,
+   * `FactoryMcpSessionResponse`; 404 for an unknown or finished run. The bearer is shown once and
+   * kept only as a digest.
+   */
+  factoryMcpSessions: `${API_PREFIX}/factory-mcp/sessions`,
   /** GET: the coordinator's VAPID public key for web push (`PushKeyResponse`); 404 when web push is off. */
   pushKey: `${API_PREFIX}/push/key`,
   /**
@@ -414,10 +430,38 @@ export type ConnectionView = {
 
 /** GET `TEAM_API_ROUTES.connections`. */
 export type ConnectionsResponse = {
-  /** The servers configured for this factory, connected or not. */
-  servers: { name: string; resource: string; scopes: string[] }[];
+  /**
+   * The servers configured for this factory, connected or not. `grant` (Wave 3b) is whose grant a
+   * run uses there (architecture plan §5.6): the team's, or the requester's own when the
+   * directory knows them. Absent means `team`.
+   */
+  servers: { name: string; resource: string; scopes: string[]; grant?: "team" | "requester" }[];
   /** The caller's own connections and the team's. Never anyone else's own. */
   connections: ConnectionView[];
+  /**
+   * Wave 3b: the connect flows this caller may use. `browser` only on the coordinator host (see
+   * `TEAM_API_ROUTES.connect`). Absent means both, as before Wave 3b.
+   */
+  flows?: ("browser" | "device")[];
+};
+
+/** POST `TEAM_API_ROUTES.factoryMcpSessions`. */
+export type FactoryMcpSessionRequest = {
+  runId: RunId;
+  /** The session's scopes, the Factory MCP's names (`work.claim`, `submit`, …). Default: all. */
+  scopes?: string[];
+  /** How long the session lives, at most 8 hours. Default 1 hour. */
+  ttlSeconds?: number;
+};
+
+/** The session a `FactoryMcpSessionRequest` made. Shown once; never logged. */
+export type FactoryMcpSessionResponse = {
+  /** The Factory MCP endpoint, on the coordinator's loopback (`http://127.0.0.1:<port>/mcp`). */
+  url: string;
+  /** The bearer for `Authorization: Bearer …`: 43 base64url characters. */
+  token: string;
+  expiresAt: Timestamp;
+  scopes: string[];
 };
 
 /** GET `TEAM_API_ROUTES.pushKey`: the VAPID public key, base64url, for `PushManager.subscribe`. */

@@ -2,6 +2,20 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (Wave 3b-0, the review fixes' contracts)
+
+Additive, all optional:
+
+- `BlockedDetail.connectionScope` (`events.schema.json`) and `BlockedInfo.connectionScope`
+  (`run-summary.schema.json`): whose grant a `needs_connection` run needs, `own` (the requester's)
+  or `team`. Before, the web app read it from the block's sentence.
+- `McpServer.grant` (`factory.schema.json`): whose grant a run uses on that server, `team` (the
+  default) or `requester` (architecture plan §5.6).
+- `Integrations.webhooks` with the new `WebhookDestination`: outbound webhooks for every run state
+  change. Each destination's signing secret is in the credential store.
+- `Integrations.web.https`: the coordinator's web app over HTTPS on the tailnet, with Tailscale's
+  certificates or a certificate and key you provide.
+
 ## Unreleased (P2-39, the Wave 3 assembly)
 
 Additive: `FactorySpec.integrations` in `factory.schema.json`, the coordinator's connections to
