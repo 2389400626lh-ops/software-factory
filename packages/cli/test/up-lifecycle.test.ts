@@ -17,7 +17,7 @@ import { openSqlite } from "@agentrail/store";
 import { afterEach, describe, expect, it } from "vitest";
 import { type FakeGitProxy, startFakeGitProxy } from "../../agent-stage/test/fake-git-proxy.ts";
 import { startUp, type UpRuntime, type UpStarted } from "../src/up.ts";
-import type { AgentsRuntime } from "../src/up-agents.ts";
+import { type AgentsRuntime, gated, inputGate } from "../src/up-agents.ts";
 import type { UpArgs } from "../src/up-args.ts";
 import type { AgentSandboxes } from "../src/up-sandboxes.ts";
 import { memorySecretStore } from "../src/up-secrets.ts";
@@ -395,4 +395,65 @@ describe("solo mode with MCP (P2-R3a H1, the factory up side)", () => {
       (connections?.broker.preflight as (...a: unknown[]) => unknown)("bot:acme", "tracker"),
     ).toThrow(/starting or stopping/);
   }, 90_000);
+});
+
+describe("the input gate", () => {
+  it("admits only while open, counts what it admitted until it settles, and drains with a bound", async () => {
+    const gate = inputGate();
+    expect(
+      gate.run(
+        () => "in",
+        () => "refused",
+      ),
+    ).toBe("refused");
+    gate.open();
+    let release!: () => void;
+    const held = gate.run(
+      () =>
+        new Promise<string>((resolve) => {
+          release = () => resolve("done");
+        }),
+      () => Promise.resolve("refused"),
+    );
+    expect(
+      gate.run(
+        () => "sync",
+        () => "refused",
+      ),
+    ).toBe("sync");
+    expect(() =>
+      gate.run(
+        () => {
+          throw new Error("thrown");
+        },
+        () => "refused",
+      ),
+    ).toThrow("thrown");
+    expect(gate.inFlight()).toBe(1);
+    // Draining: nothing more is admitted, and the drain gives up after its bound.
+    expect(await gate.drain(50)).toBe(false);
+    expect(gate.state).toBe("draining");
+    expect(
+      gate.run(
+        () => "late",
+        () => "refused",
+      ),
+    ).toBe("refused");
+    const drained = gate.drain(30_000);
+    release();
+    expect(await held).toBe("done");
+    expect(await drained).toBe(true);
+    expect(gate.inFlight()).toBe(0);
+  });
+
+  it("passes each method of an object through it, keeping other properties as they are", () => {
+    const gate = inputGate();
+    const target = { servers: new Map([["tracker", 1]]), count: (n: number) => n + 1 };
+    const wrapped = gated(gate, target);
+    expect(() => wrapped.count(1)).toThrow(/starting or stopping/);
+    gate.open();
+    expect(wrapped.count(1)).toBe(2);
+    expect(wrapped.servers).toBe(target.servers);
+    expect({ ...wrapped }.count(2)).toBe(3);
+  });
 });

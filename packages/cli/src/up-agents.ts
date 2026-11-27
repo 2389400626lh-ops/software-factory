@@ -28,10 +28,13 @@
  *
  * `prepareAgents` builds everything and checks what can be checked before anything starts (the
  * configuration compiles, every secret it names is stored, a pool can run agents, a GitHub
- * identity, factory-net, the store's authority). `start(url)` starts the loops once the server
- * listens; `close()` stops them in reverse order: the worker listeners, Slack and the webhook
- * listener, intake and reviews, then the scheduler (which hands running attempts back), then the
- * MCP gateway and the proxies.
+ * identity, factory-net, the store's authority). It sweeps the lease table (in solo mode too)
+ * before any listener opens, and only then opens the input gate that everything the server calls
+ * passes (P2-R3a M7). `start(url)` starts the loops once the server listens. `close()` first stops
+ * input (`stopInput`: the gate admits nothing more, and what it admitted finishes; `factory up`
+ * calls it before closing the server), then stops the rest in reverse order: the worker
+ * listeners, Slack and the webhook listener, intake and reviews, then the scheduler (which hands
+ * running attempts back), then the MCP gateway and the proxies.
  *
  * With `--serve-workers` (ADR-0014) this process is a team's coordinator: no agent runs here, and
  * every attempt is claimed by a worker (`factory worker`) through the worker routes, with a git
@@ -1510,7 +1513,9 @@ export function inputGate(): InputGate {
         settled();
         throw error;
       }
-      if (result instanceof Promise) return result.finally(settled) as typeof result;
+      // Any thenable is counted until it settles (not only a native promise).
+      if (typeof (result as { then?: unknown } | null)?.then === "function")
+        return Promise.resolve(result).finally(settled) as typeof result;
       settled();
       return result;
     },
