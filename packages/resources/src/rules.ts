@@ -5,8 +5,24 @@
 import { parse as parseYaml } from "yaml";
 import type { BundleMcpServer, ResourceFile } from "./types.ts";
 
+/** One bundle's own files, or one skill's: at most this many files and bytes. */
 export const MAX_FILES = 200;
 export const MAX_BYTES = 4 * 1024 * 1024;
+/** A bundle with all its skills: at most this many files and bytes in all. */
+export const MAX_TOTAL_FILES = 1000;
+export const MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+/** The skills and MCP servers one `bundle.yaml` may name. */
+export const MAX_BUNDLE_SKILLS = 50;
+export const MAX_BUNDLE_MCP = 32;
+/** A skill search's query, in UTF-8 bytes; longer queries reach no backend. */
+export const MAX_QUERY_BYTES = 1024;
+/** The query words a catalog scores with; the rest are ignored. */
+export const MAX_QUERY_WORDS = 32;
+/** The approved skills one catalog search may read, and their `SKILL.md` bytes in all. */
+export const MAX_SEARCH_SCAN = 1000;
+export const MAX_SEARCH_BYTES = 16 * 1024 * 1024;
+/** The candidates a resolver asks one search for. */
+export const MAX_SEARCH_RESULTS = 100;
 
 /** `<namespace>/<name>`, as `ArrBundle.agent` in the TaskProfile schema. */
 export const ID = /^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9._-]*$/;
@@ -190,6 +206,12 @@ export function parseManifest(
   const rawMcp = list("mcp");
   if (!rawSkills || !rawPrompts || !rawMcp) {
     return { ok: false, message: `${MANIFEST}: skills, prompts and mcp must be lists` };
+  }
+  if (rawSkills.length > MAX_BUNDLE_SKILLS || rawMcp.length > MAX_BUNDLE_MCP) {
+    return {
+      ok: false,
+      message: `${MANIFEST} names more than ${MAX_BUNDLE_SKILLS} skills or ${MAX_BUNDLE_MCP} MCP servers`,
+    };
   }
   const skills: SkillRefInManifest[] = [];
   const names = new Set<string>();

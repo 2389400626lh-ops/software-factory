@@ -1,4 +1,5 @@
 export {
+  type ArrBackendOptions,
   type ArrClient,
   type ArrExport,
   type ArrLock,
@@ -13,7 +14,7 @@ export {
   sha256Ref,
   skillDigest,
 } from "./digest.ts";
-export { type GitReaderOptions, type GitTree, openGitTree } from "./git.ts";
+export { type GitReaderOptions, type GitTree, openGitTree, type ReadBudget } from "./git.ts";
 export { createGitCatalog, type GitCatalogOptions } from "./git-catalog.ts";
 export {
   type CatalogContent,
@@ -34,6 +35,7 @@ export {
 export {
   type CatalogProfile,
   type Classification,
+  type ClassifyOptions,
   loadProfiles,
   type ProfileCatalog,
   type ProfileIssue,
@@ -45,8 +47,17 @@ export {
   checkTextSkill,
   frontMatter,
   MANIFEST,
+  MAX_BUNDLE_MCP,
+  MAX_BUNDLE_SKILLS,
   MAX_BYTES,
   MAX_FILES,
+  MAX_QUERY_BYTES,
+  MAX_QUERY_WORDS,
+  MAX_SEARCH_BYTES,
+  MAX_SEARCH_RESULTS,
+  MAX_SEARCH_SCAN,
+  MAX_TOTAL_BYTES,
+  MAX_TOTAL_FILES,
   parseManifest,
 } from "./rules.ts";
 export type {
