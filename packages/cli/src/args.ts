@@ -28,6 +28,7 @@ import {
   type LedgerImportArgs,
   parseLedgerArgs,
 } from "./ledger-args.ts";
+import { LOGIN_USAGE, LOGIN_USAGE_LINE, type LoginArgs, parseLoginArgs } from "./login-args.ts";
 import { PLAN_USAGE, PLAN_USAGE_LINE, type PlanArgs, parsePlanArgs } from "./plan-args.ts";
 import { isRecordKind, KINDS, type Kind, RECORD_KINDS } from "./seams.ts";
 import {
@@ -40,6 +41,7 @@ import {
   SIMULATE_USAGE_LINE,
   type SimulateArgs,
 } from "./simulate-args.ts";
+import { parseTeamArgs, TEAM_USAGE, TEAM_USAGE_LINE, type TeamArgs } from "./team-args.ts";
 import { parseUpArgs, UP_USAGE, UP_USAGE_LINE, type UpArgs } from "./up-args.ts";
 
 export type Parsed =
@@ -55,6 +57,8 @@ export type Parsed =
   | { command: "gate"; args: GateRunArgs }
   | { command: "ledger"; args: LedgerImportArgs }
   | { command: "findings"; args: FindingsArgs }
+  | { command: "team"; args: TeamArgs }
+  | { command: "login"; args: LoginArgs }
   | { command: "help" }
   | { command: "version" }
   | { command: "error"; message: string };
@@ -97,6 +101,20 @@ export function parseArgs(argv: readonly string[]): Parsed {
     return findings.ok
       ? { command: "findings", args: findings.args }
       : { command: "error", message: findings.message };
+  }
+  if (command === "team") {
+    const team = parseTeamArgs(args);
+    if (team === "help") return { command: "help" };
+    return team.ok
+      ? { command: "team", args: team.args }
+      : { command: "error", message: team.message };
+  }
+  if (command === "login") {
+    const login = parseLoginArgs(args);
+    if (login === "help") return { command: "help" };
+    return login.ok
+      ? { command: "login", args: login.args }
+      : { command: "error", message: login.message };
   }
   if (command === "init") {
     const init = parseInitArgs(args);
@@ -182,6 +200,8 @@ Usage:
   ${GATE_USAGE_LINE}
   ${LEDGER_USAGE_LINE}
   ${FINDINGS_USAGE_LINE}
+  ${TEAM_USAGE_LINE}
+  ${LOGIN_USAGE_LINE}
 
 validate  Check .factory/ offline: schemas, references, extends chains and CEL expressions.
           For a factory that runs agents (one with .factory/agents/, or a workflow that extends
@@ -213,4 +233,6 @@ ${SCHEMAS_USAGE}
 ${UP_USAGE}
 ${GATE_USAGE}
 ${LEDGER_USAGE}
-${FINDINGS_USAGE}`;
+${FINDINGS_USAGE}
+${TEAM_USAGE}
+${LOGIN_USAGE}`;

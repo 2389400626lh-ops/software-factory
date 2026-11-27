@@ -91,7 +91,9 @@ if (parsed.command === "gate" || parsed.command === "ledger") {
   parsed.command === "init" ||
   parsed.command === "simulate" ||
   parsed.command === "replay" ||
-  parsed.command === "findings"
+  parsed.command === "findings" ||
+  parsed.command === "team" ||
+  parsed.command === "login"
 ) {
   const outcome = await runAsync(argv, {
     cwd: process.cwd(),
