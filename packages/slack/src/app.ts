@@ -1,0 +1,370 @@
+/**
+ * The Slack app: what each Socket Mode envelope means, and when it may be acknowledged.
+ *
+ * - `events_api` (an `app_mention`) and `slash_commands` other than `/factory link` and
+ *   `/factory help` become `VerifiedDelivery`s with `auth: "connection"`, one per configured
+ *   Socket Mode source, and go through intake: `parse`, then `recordAndSubmit`, which persists the
+ *   decision and records it (ADR-0016). The envelope is acknowledged only after that; if intake
+ *   or the coordinator fails, it isn't, and Slack redelivers it.
+ * - `/factory link` issues a one-time link code (ADR-0015) and shows it only to the person who ran
+ *   it. An identity already bound gets no code: moving one needs an admin to unbind it first.
+ * - `interactive` `block_actions` from an approval card's Approve button: the Slack identity is
+ *   resolved through `DirectoryView` as it is now, never from anything on the card. An identity
+ *   bound to nobody is refused and offered the link. The approval is read again and the card's
+ *   mode re-checked, so a high-tier approval is never decided from Slack. The decision goes to
+ *   `Coordinator.act(…, { channel: "slack", authenticatedBy: <the Slack identity> })`, which
+ *   re-resolves the proof in its own transaction and applies the policy, eligibility and
+ *   separation of duties as the web does. The envelope is acknowledged once the coordinator has
+ *   answered, accepted or refused.
+ */
+import { createHash } from "node:crypto";
+import type { ApprovalInboxItem, Principal, SlackIdentity } from "@agentrail/contracts";
+import type {
+  IntakeObservation,
+  ParseResult,
+  PushAdmissionStore,
+  PushMatch,
+  VerifiedDelivery,
+} from "@agentrail/intake";
+import type { Coordinator, DirectoryView, Result } from "@agentrail/workflow";
+import {
+  APPROVE_ACTION_ID,
+  approvalCard,
+  cardMode,
+  decidedCard,
+  decodeCardValue,
+  runUrl,
+} from "./cards.ts";
+import { type Clock, systemClock } from "./clock.ts";
+import { LINK_CODE_TTL_MS, type LinkCodes } from "./link.ts";
+import type { AckDecision, Envelope } from "./socket.ts";
+import type { MessageRef, SlackApiResult, SlackWebApi } from "./web-api.ts";
+
+type RequesterDirectory = Pick<DirectoryView, "resolve" | "roles">;
+type IntakeCoordinator = Pick<Coordinator, "recordIntake" | "submitWorkItem">;
+
+/** The part of `createPushIntake(…).value` the app calls. */
+export type SlackIntake = {
+  parse(delivery: VerifiedDelivery): ParseResult;
+  recordAndSubmit(
+    observation: IntakeObservation,
+    directory: RequesterDirectory,
+    coordinator: IntakeCoordinator,
+    store: PushAdmissionStore,
+  ): Promise<Result<PushMatch>>;
+};
+
+/** The approval as the Inbox shows it now, or undefined when it no longer waits. */
+export type ApprovalLookup = (
+  runId: string,
+  approvalId: string,
+) => Promise<ApprovalInboxItem | undefined>;
+
+export type SlackAppOptions = {
+  /** The Slack intake sources configured for Socket Mode. Every delivery is offered to each. */
+  sources: readonly string[];
+  /** The workspaces (team ids) the app serves. Absent: any the connection delivers. */
+  teams?: readonly string[];
+  intake: SlackIntake;
+  admissions: PushAdmissionStore;
+  coordinator: Pick<Coordinator, "recordIntake" | "submitWorkItem" | "act">;
+  /** The directory as it stands now. Called per envelope. */
+  directory: () => DirectoryView;
+  approvals: ApprovalLookup;
+  links: LinkCodes;
+  web: Pick<SlackWebApi, "postMessage" | "postEphemeral" | "update">;
+  /** The factory's web UI, for links on cards and replies. */
+  webBaseUrl: string;
+  /** Where a person enters a link code. Default `<webBaseUrl>/link`. */
+  linkPageUrl?: string;
+  /** The app's slash command. Default `/factory`. */
+  command?: string;
+  clock?: Clock;
+  onError?: (message: string) => void;
+};
+
+export interface SlackApp {
+  /** For `createSocketModeClient`'s `handle`. */
+  handle(envelope: Envelope, receivedAt: number): Promise<AckDecision>;
+  /** Posts an approval card: buttons for low tier, a web link otherwise. */
+  postApproval(channel: string, item: ApprovalInboxItem): Promise<SlackApiResult<MessageRef>>;
+  /** Resolves when replies and card updates sent after acknowledgements have finished. */
+  idle(): Promise<void>;
+}
+
+const TEAM = /^[TE][A-Z0-9]{2,}$/;
+const USER = /^[UW][A-Z0-9]{2,}$/;
+const encoder = new TextEncoder();
+
+function object(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function text(value: unknown): string | undefined {
+  return typeof value === "string" && value.length ? value : undefined;
+}
+
+function digest(bytes: Uint8Array | string): string {
+  return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
+export function slackIdentity(team: unknown, user: unknown): SlackIdentity | undefined {
+  return typeof team === "string" && TEAM.test(team) && typeof user === "string" && USER.test(user)
+    ? { kind: "slack", team, user }
+    : undefined;
+}
+
+/** The workspace an envelope's payload comes from. */
+function teamOf(type: string, payload: Record<string, unknown>): string | undefined {
+  if (type === "interactive")
+    return text(object(payload.user)?.team_id) ?? text(object(payload.team)?.id);
+  return text(payload.team_id);
+}
+
+/** When the event happened, from the payload Slack sent (Events API only). */
+function occurredAt(payload: Record<string, unknown>): number | undefined {
+  const ts = text(object(payload.event)?.ts);
+  const seconds = ts && /^\d+(?:\.\d+)?$/.test(ts) ? Number(ts) : payload.event_time;
+  return typeof seconds === "number" && seconds > 0 && seconds < 1e11
+    ? Math.round(seconds * 1000)
+    : undefined;
+}
+
+const OUTCOME_RANK = { matched: 3, rejected: 2, duplicate: 1, ignored: 0 } as const;
+
+export function createSlackApp(options: SlackAppOptions): SlackApp {
+  const clock = options.clock ?? systemClock;
+  const command = options.command ?? "/factory";
+  const linkPage = options.linkPageUrl ?? new URL("link", withSlash(options.webBaseUrl)).toString();
+  const report = (message: string) => options.onError?.(message);
+  const after = new Set<Promise<unknown>>();
+  /**
+   * Taps the coordinator has answered, by action key, so Slack's redelivery of one (a new envelope
+   * id after a late acknowledgement) is acknowledged quietly instead of replying twice. The
+   * coordinator's action key already makes it land once; this only keeps the channel quiet.
+   */
+  const answered = new Set<string>();
+  const MAX_ANSWERED = 1000;
+
+  function withSlash(url: string) {
+    return url.endsWith("/") ? url : `${url}/`;
+  }
+
+  /** Runs a reply or card update after the acknowledgement, without holding it up. */
+  function later(task: () => Promise<SlackApiResult<unknown>>, what: string) {
+    const p = task()
+      .then((r) => {
+        if (!r.ok) report(`Slack ${what} failed: ${r.error}`);
+      })
+      .catch(() => report(`Slack ${what} failed`))
+      .finally(() => after.delete(p));
+    after.add(p);
+  }
+
+  function linked(identity: SlackIdentity): Principal | undefined {
+    const directory = options.directory();
+    const principal = directory.resolve(identity);
+    return principal.kind === "user" && directory.user(principal.id) ? principal : undefined;
+  }
+
+  function otherWorkspace(envelope: Envelope) {
+    const team = teamOf(envelope.type, envelope.payload);
+    return options.teams !== undefined && (!team || !options.teams.includes(team));
+  }
+
+  /** Sends the delivery through intake for each Socket Mode source. */
+  async function toIntake(
+    envelope: Envelope,
+    receivedAt: number,
+  ): Promise<{ ok: true; matches: PushMatch[] } | { ok: false; reason: string }> {
+    const body = encoder.encode(JSON.stringify(envelope.payload));
+    const eventId = text(envelope.payload.event_id);
+    const eventKey =
+      envelope.type === "events_api" && eventId && /^Ev[A-Za-z0-9]{2,}$/.test(eventId)
+        ? eventId
+        : digest(body);
+    const at = envelope.type === "events_api" ? occurredAt(envelope.payload) : undefined;
+    const matches: PushMatch[] = [];
+    for (const sourceId of options.sources) {
+      const delivery: VerifiedDelivery = {
+        sourceId,
+        provider: "slack",
+        auth: "connection",
+        transport: "socket_mode",
+        eventKey,
+        receivedAt,
+        headers: {},
+        body,
+        ...(at === undefined ? {} : { occurredAt: at }),
+      };
+      const parsed = options.intake.parse(delivery);
+      if (!parsed.ok) {
+        report(`Slack delivery not parsed for source ${sourceId}: ${parsed.code}`);
+        continue;
+      }
+      for (const observation of parsed.observations) {
+        const result = await options.intake.recordAndSubmit(
+          observation,
+          options.directory(),
+          options.coordinator,
+          options.admissions,
+        );
+        if (!result.ok) return { ok: false, reason: `intake: ${result.error.code}` };
+        matches.push(result.value);
+      }
+    }
+    return { ok: true, matches };
+  }
+
+  function intakeReply(matches: PushMatch[], identity: SlackIdentity | undefined): string {
+    const best = [...matches].sort(
+      (a, b) => OUTCOME_RANK[b.record.outcome] - OUTCOME_RANK[a.record.outcome],
+    )[0];
+    if (!best) return "Nothing in this factory starts work from this command.";
+    const { outcome, reason, workItemId } = best.record;
+    if (outcome === "matched")
+      return `Got it: submitted as work item ${workItemId ?? ""}. Follow it at ${options.webBaseUrl}`;
+    if (outcome === "rejected" && reason === "requester_not_admitted")
+      return identity && linked(identity)
+        ? "Your factory account doesn't have the requester role, so this can't start work."
+        : `Your Slack account isn't linked to a factory user. Run \`${command} link\` to link it.`;
+    if (outcome === "rejected") return `The factory refused this (${reason}).`;
+    return `Nothing in this factory starts work from this command (${reason}).`;
+  }
+
+  function reply(envelope: Envelope, message: string): AckDecision {
+    if (envelope.accepts_response_payload)
+      return { ack: true, payload: { response_type: "ephemeral", text: message } };
+    const channel = text(envelope.payload.channel_id);
+    const user = text(envelope.payload.user_id);
+    if (channel && user)
+      later(() => options.web.postEphemeral({ channel, user, text: message }), "reply");
+    return { ack: true };
+  }
+
+  function link(envelope: Envelope): AckDecision {
+    const identity = slackIdentity(envelope.payload.team_id, envelope.payload.user_id);
+    if (!identity) return reply(envelope, "This Slack account can't be linked.");
+    const bound = linked(identity);
+    if (bound)
+      return reply(
+        envelope,
+        `This Slack account is already linked to ${bound.id}. To move it, an admin unbinds it first.`,
+      );
+    const { code } = options.links.issue(identity, clock.now());
+    const minutes = Math.round(LINK_CODE_TTL_MS / 60_000);
+    return reply(
+      envelope,
+      `Your link code is *${code}*. Open ${linkPage}, signed in to the factory as yourself, and enter it within ${minutes} minutes. It works once; don't share it.`,
+    );
+  }
+
+  async function slashCommand(envelope: Envelope, receivedAt: number): Promise<AckDecision> {
+    const p = envelope.payload;
+    if (p.command === command) {
+      const sub = (typeof p.text === "string" ? p.text : "").trim().split(/\s+/)[0]?.toLowerCase();
+      if (sub === "link") return link(envelope);
+      if (!sub || sub === "help")
+        return reply(
+          envelope,
+          `\`${command} <what to do>\` asks the factory for work. \`${command} link\` links your Slack account to your factory user.`,
+        );
+    }
+    const result = await toIntake(envelope, receivedAt);
+    if (!result.ok) return { ack: false, reason: result.reason };
+    return reply(envelope, intakeReply(result.matches, slackIdentity(p.team_id, p.user_id)));
+  }
+
+  async function interaction(envelope: Envelope): Promise<AckDecision> {
+    const p = envelope.payload;
+    if (p.type !== "block_actions") return { ack: true };
+    const actions = Array.isArray(p.actions) ? p.actions.map(object) : [];
+    const action = actions.find((a) => a?.action_id === APPROVE_ACTION_ID);
+    if (!action) return { ack: true };
+    const user = object(p.user);
+    const identity = slackIdentity(text(user?.team_id) ?? text(object(p.team)?.id), user?.id);
+    const channel = text(object(p.channel)?.id) ?? text(object(p.container)?.channel_id);
+    const messageTs = text(object(p.container)?.message_ts) ?? text(object(p.message)?.ts);
+    const say = (message: string) => {
+      if (channel && identity)
+        later(
+          () => options.web.postEphemeral({ channel, user: identity.user, text: message }),
+          "reply",
+        );
+    };
+    const value = decodeCardValue(action.value);
+    if (!identity || !value) {
+      report("Slack approval interaction with an invalid identity or card");
+      return { ack: true };
+    }
+    const actor = linked(identity);
+    if (!actor) {
+      say(
+        `Your Slack account isn't linked to a factory user, so it can't approve. Run \`${command} link\` to link it.`,
+      );
+      return { ack: true };
+    }
+    const actionTs = text(action.action_ts) ?? envelope.envelope_id;
+    const key = `slack.${digest(`${identity.team}:${identity.user}:${value.approval}:${actionTs}`).slice(7, 47)}`;
+    if (answered.has(key)) return { ack: true };
+    const url = runUrl(options.webBaseUrl, value.run);
+    const item = await options.approvals(value.run, value.approval);
+    if (!item || item.run.id !== value.run || item.approval.approvalId !== value.approval) {
+      say("This approval is no longer waiting.");
+      return { ack: true };
+    }
+    const mode = cardMode(item);
+    if (mode.kind !== "buttons") {
+      say(`Decide this one on the web (${mode.why}): ${url}`);
+      return { ack: true };
+    }
+    const result = await options.coordinator.act(
+      value.run,
+      { kind: "decide", approvalId: value.approval, decision: "approve", bindsTo: value.bindsTo },
+      actor,
+      key,
+      { channel: "slack", authenticatedBy: identity },
+    );
+    answered.add(key);
+    if (answered.size > MAX_ANSWERED) answered.delete(answered.values().next().value as string);
+    if (!result.ok) {
+      say(`The factory didn't accept your approval: ${result.error.message}`);
+      return { ack: true };
+    }
+    if (channel && messageTs) {
+      const card = decidedCard(item.title, { slackUser: identity.user }, url);
+      later(() => options.web.update({ channel, ts: messageTs, ...card }), "card update");
+    }
+    return { ack: true };
+  }
+
+  return {
+    async handle(envelope, receivedAt) {
+      if (otherWorkspace(envelope)) {
+        report("Slack envelope from a workspace this factory doesn't serve");
+        return { ack: true };
+      }
+      switch (envelope.type) {
+        case "events_api": {
+          const result = await toIntake(envelope, receivedAt);
+          return result.ok ? { ack: true } : { ack: false, reason: result.reason };
+        }
+        case "slash_commands":
+          return slashCommand(envelope, receivedAt);
+        case "interactive":
+          return interaction(envelope);
+        default:
+          return { ack: true };
+      }
+    },
+    postApproval(channel, item) {
+      const card = approvalCard(item, { webBaseUrl: options.webBaseUrl });
+      return options.web.postMessage({ channel, ...card });
+    },
+    async idle() {
+      while (after.size) await Promise.allSettled([...after]);
+    },
+  };
+}
