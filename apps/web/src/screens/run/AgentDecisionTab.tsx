@@ -32,7 +32,13 @@ import {
   mayWithdraw,
   openApprovalOf,
 } from "@/model/decisions";
-import { blockedActions, noRetryReason, phaseOf, retryActionOf } from "@/model/phase";
+import {
+  blockedActions,
+  connectionHelp,
+  noRetryReason,
+  phaseOf,
+  retryActionOf,
+} from "@/model/phase";
 import { BLOCKED, isFinal, semanticOfGate } from "@/model/states";
 import type { RunDetail } from "@/model/types";
 import type { RunTab } from "../RunDetailScreen";
@@ -224,6 +230,7 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
             actions={blockedActions(run, caps.actions, gates)}
             {...(noRetryReason(run) ? { noRetry: noRetryReason(run) } : {})}
             {...(caps.why?.act ? { none: caps.why.act } : {})}
+            {...(connectionHelp(run) ? { connect: connectionHelp(run) } : {})}
             busy={busy}
             onAction={(id) => {
               if (id === "retry")
@@ -231,7 +238,9 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
                   retryActionOf(run),
                   run.blocked?.reason === "outcome_unknown"
                     ? "Checking first, then retrying under the same key"
-                    : "Queued to try again",
+                    : run.blocked?.reason === "needs_connection"
+                      ? "Checking the connections again"
+                      : "Queued to try again",
                 );
               if (id === "guide") return setAsk(ASK.guide);
               if (id === "waive") return onTab("gates");

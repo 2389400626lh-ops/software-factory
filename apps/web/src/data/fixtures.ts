@@ -1112,6 +1112,7 @@ function sreLatency(ctx: Ctx): RunDetail {
       reason: "needs_connection",
       ownerId: "u_avery",
       detail: "Sentry isn't connected for this team",
+      connection: "sentry",
     },
     hypotheses: [
       {

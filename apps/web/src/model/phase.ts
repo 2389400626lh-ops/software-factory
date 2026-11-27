@@ -19,7 +19,21 @@ import type { GateEvidence, RunDetail, RunSummary, SemanticState } from "./types
  */
 export const MERGE_QUEUED_REASON = "merge_queued";
 
-export type PhaseKind = "stalled" | "rolling_back" | "verifying_live" | "merge_queued";
+/**
+ * The reason of a `queued` run whose next attempt waits for its connection check (P2-24,
+ * `packages/workflow/src/preflight.ts`). The server's `detail` says when a check can't run yet.
+ */
+export const CHECKING_CONNECTIONS_REASON = "checking_connections";
+
+/** How often the engine checks a run blocked `needs_connection` again, by default (P2-24). */
+export const CONNECTION_RECHECK_S = 60;
+
+export type PhaseKind =
+  | "stalled"
+  | "rolling_back"
+  | "verifying_live"
+  | "merge_queued"
+  | "checking_connections";
 
 export type RunPhase = {
   kind: PhaseKind;
@@ -45,9 +59,18 @@ export function isMergeQueued(run: PhaseInput): boolean {
   return run.mergeQueued !== undefined || run.statusReason === MERGE_QUEUED_REASON;
 }
 
-/** The state's label, with "merge queued" for an `applying` run the queue holds. */
+/** Is the run's next attempt waiting for its connection check? */
+export const isCheckingConnections = (run: PhaseInput): boolean =>
+  run.state === "queued" && run.statusReason === CHECKING_CONNECTIONS_REASON;
+
+/**
+ * The state's label: "merge queued" for an `applying` run the queue holds, "checking connections"
+ * for a `queued` run whose attempt waits for its connection check.
+ */
 export function runStateLabel(run: PhaseInput): string {
-  return isMergeQueued(run) ? "merge queued" : RUN_STATE_LABEL[run.state];
+  if (isMergeQueued(run)) return "merge queued";
+  if (isCheckingConnections(run)) return "checking connections";
+  return RUN_STATE_LABEL[run.state];
 }
 
 const list = (xs: readonly string[]) =>
@@ -105,7 +128,33 @@ export function phaseOf(run: PhaseInput): RunPhase | undefined {
       ...(url ? { link: { label: pr ? `PR #${pr}` : "The pull request", url } } : {}),
     };
   }
+  if (isCheckingConnections(run))
+    return {
+      kind: "checking_connections",
+      label: "checking connections",
+      s: "running",
+      headline:
+        "Checking that the connections this attempt needs are in place. It starts on its own once they are; a missing one blocks the run and says which.",
+      ...detail,
+    };
   return undefined;
+}
+
+/**
+ * How to clear a `needs_connection` block (P2-24): connect the server on the factory's machine,
+ * then the engine checks again: every minute, at once when a connection changes, or now on retry.
+ * The web Connect flow comes in Wave 3 (P2-33).
+ */
+export function connectionHelp(
+  run: Pick<RunSummary, "blocked">,
+): { server?: string; command: string; text: string } | undefined {
+  if (run.blocked?.reason !== "needs_connection") return undefined;
+  const server = run.blocked.connection;
+  return {
+    ...(server ? { server } : {}),
+    command: `factory connect ${server ?? "<server>"}`,
+    text: `Connect ${server ?? "the server"} on the factory's machine. The factory checks again every ${CONNECTION_RECHECK_S} seconds, and as soon as a connection changes; "Check again" checks now.`,
+  };
 }
 
 /** The semantic state of a run's badge, taking a queued merge into account. */
@@ -165,20 +214,26 @@ export function blockedActions(
   const out: BlockedAction[] = [];
   if (actions.has("retry") && retryApplies(run))
     out.push(
-      run.blocked.reason === "outcome_unknown"
+      run.blocked.reason === "needs_connection"
         ? {
             id: "retry",
-            label: "Check, then retry",
-            hint: `Looks up whether ${run.blocked.effect ? `${run.blocked.effect} ` : "the effect "}already happened, then tries it again under the same key only if it didn't: it can't happen twice.`,
+            label: "Check again",
+            hint: `Checks the connections now. The factory also checks every ${CONNECTION_RECHECK_S} seconds, and as soon as a connection changes.`,
           }
-        : {
-            id: "retry",
-            label: "Try again",
-            hint:
-              run.blocked.reason === "gate_failed"
-                ? "Watches the checks on the merge commit again, with a new window."
-                : "Picks up where the run stopped, once what blocked it is fixed.",
-          },
+        : run.blocked.reason === "outcome_unknown"
+          ? {
+              id: "retry",
+              label: "Check, then retry",
+              hint: `Looks up whether ${run.blocked.effect ? `${run.blocked.effect} ` : "the effect "}already happened, then tries it again under the same key only if it didn't: it can't happen twice.`,
+            }
+          : {
+              id: "retry",
+              label: "Try again",
+              hint:
+                run.blocked.reason === "gate_failed"
+                  ? "Watches the checks on the merge commit again, with a new window."
+                  : "Picks up where the run stopped, once what blocked it is fixed.",
+            },
     );
   if (actions.has("guide") && run.blocked.reason !== "needs_connection")
     out.push({

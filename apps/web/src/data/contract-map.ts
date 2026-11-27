@@ -147,6 +147,7 @@ function blockedOf(run: ContractRunSummary): BlockedInfo | undefined {
     reason: b.reason,
     ownerId: run.waiting?.owner.id ?? "",
     detail: parts.join(" · ") || b.reason,
+    ...(b.connection ? { connection: b.connection } : {}),
   };
 }
 
@@ -876,6 +877,7 @@ export function toRunEvent(e: FactoryEvent, people?: ReadonlyMap<string, Princip
             ownerId: p.waiting?.owner.id ?? "",
             detail: p.detail ?? p.reason,
             ...(p.blocked?.effect ? { effect: p.blocked.effect } : {}),
+            ...(p.blocked?.connection ? { connection: p.blocked.connection } : {}),
           }
         : undefined;
     return { type: "run.state_changed", runId, at, state: p.to, ...(blocked ? { blocked } : {}) };
@@ -1320,7 +1322,12 @@ export function toInboxItem(item: ContractInboxItem): InboxItem {
     out.artifactHash = item.gate.artifactHash;
   } else if ("blocked" in item) {
     const b = item.blocked;
-    out.blocked = { reason: b.reason, ownerId: item.owner.id, detail: item.why };
+    out.blocked = {
+      reason: b.reason,
+      ownerId: item.owner.id,
+      detail: item.why,
+      ...(b.connection ? { connection: b.connection } : {}),
+    };
   } else if ("returned" in item) {
     out.artifactHash = item.returned.currentHash;
   }

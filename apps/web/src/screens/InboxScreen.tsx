@@ -46,7 +46,7 @@ import {
   toggleSelected,
   triageOrder,
 } from "@/model/inbox";
-import { phaseOf, retryActionOf } from "@/model/phase";
+import { connectionHelp, phaseOf, retryActionOf } from "@/model/phase";
 import { BLOCKED } from "@/model/states";
 import type { InboxItem, Principal, RunSummary, SemanticState } from "@/model/types";
 import { usePrefs } from "@/theme/prefs";
@@ -55,6 +55,7 @@ type Prompt =
   | { kind: "answer" | "guide"; item: InboxItem }
   | { kind: "request_changes" | "reject"; item: InboxItem }
   | { kind: "retry_effect"; item: InboxItem }
+  | { kind: "connect"; item: InboxItem }
   | null;
 
 /** Typing in a field or working in a dialog must never trigger triage keys. */
@@ -235,15 +236,8 @@ export function InboxScreen() {
       // ADR-0018: the effect's own key, looked up first, so it can't happen twice
       if (action === "retry" && item.blocked.reason === "outcome_unknown")
         return setPrompt({ kind: "retry_effect", item });
-      if (action === "connect") {
-        const r = await client.act(item.runId, { kind: "connect", connection: "sentry" });
-        if (r.ok)
-          toast.success("Sentry connected", {
-            description: "The investigation resumes with the new grant.",
-          });
-        else toast.error(r.error);
-        return;
-      }
+      // P2-24: say how to connect the server the run names, then offer a check now (retry)
+      if (action === "connect") return setPrompt({ kind: "connect", item });
       if (action === "rerun_gate" || action === "reroute") {
         const r = await client.act(
           item.runId,
@@ -472,7 +466,23 @@ export function InboxScreen() {
         />
       )}
 
-      {prompt && prompt.kind !== "retry_effect" && (
+      {prompt?.kind === "connect" && (
+        <ConnectDialog
+          item={prompt.item}
+          onClose={() => setPrompt(null)}
+          onCheck={async () => {
+            const r = await client.act(prompt.item.runId, { kind: "retry" });
+            if (r.ok) {
+              toast.success("Checking the connections again", {
+                description: "The run continues once every connection it needs is there.",
+              });
+              setPrompt(null);
+            } else toast.error("Not checked", { description: r.error });
+          }}
+        />
+      )}
+
+      {prompt && prompt.kind !== "retry_effect" && prompt.kind !== "connect" && (
         <PromptDialog
           prompt={prompt}
           onClose={() => setPrompt(null)}
@@ -553,13 +563,7 @@ const CONNECTION: Record<ConnectionState, string> = {
   offline: "offline",
 };
 
-const RUN_HERE: ReadonlySet<string> = new Set([
-  "guide",
-  "connect",
-  "rerun_gate",
-  "reroute",
-  "retry",
-]);
+const RUN_HERE: ReadonlySet<string> = new Set(["guide", "rerun_gate", "reroute", "retry"]);
 
 /** Gate asks open on the Gates tab; everything else on the decision view. */
 function tabFor(item: InboxItem): "gates" | "decision" {
@@ -586,8 +590,10 @@ function actionAllowed(
       return actions.has("rerun_gate");
     case "blocked": {
       if (!item.blocked) return false;
-      // guide, connect, rerun_gate, reroute and retry run here; any other action opens the run
-      const id = BLOCKED[item.blocked.reason].action.id;
+      // guide, rerun_gate, reroute and retry run here, and connect is a retry once the server is
+      // connected (P2-24); any other action opens the run
+      const action = BLOCKED[item.blocked.reason].action.id;
+      const id = action === "connect" ? "retry" : action;
       return !RUN_HERE.has(id) || actions.has(id as RunAction["kind"]);
     }
   }
@@ -886,7 +892,48 @@ function RetryEffectDialog({
   );
 }
 
-type TextPrompt = Exclude<NonNullable<Prompt>, { kind: "retry_effect" }>;
+/**
+ * A run blocked `needs_connection` (P2-24): which server, how to connect it (`factory connect`;
+ * the web Connect flow comes in Wave 3), and that the engine checks again every minute and as
+ * soon as a connection changes. "Check again" sends `retry`, which checks now.
+ */
+function ConnectDialog({
+  item,
+  onClose,
+  onCheck,
+}: {
+  item: InboxItem;
+  onClose: () => void;
+  onCheck: () => void;
+}) {
+  const help = connectionHelp(item);
+  return (
+    <Dialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={help?.server ? `Connect ${help.server}` : "Connect the server this run needs"}
+      description={`${item.title}: ${item.blocked?.detail ?? ""}`}
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            Close
+          </Button>
+          <Button variant="primary" onClick={onCheck} data-check-connections>
+            Check again
+          </Button>
+        </>
+      }
+    >
+      <div className="sf-stack" data-needs-connection={help?.server ?? ""}>
+        <p>On the factory's machine, run:</p>
+        <pre className="sf-mono">{help?.command}</pre>
+        <p className="sf-muted">{help?.text}</p>
+      </div>
+    </Dialog>
+  );
+}
+
+type TextPrompt = Exclude<NonNullable<Prompt>, { kind: "retry_effect" | "connect" }>;
 
 const PROMPT: Record<
   TextPrompt["kind"],
