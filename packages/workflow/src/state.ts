@@ -28,6 +28,7 @@ import type {
   Usage,
   WorkItem,
 } from "@agentrail/contracts";
+import { CHECKING_CONNECTIONS, parsePreflightTimer } from "./preflight.ts";
 
 export const TERMINAL: ReadonlySet<RunStatus> = new Set([
   "succeeded",
@@ -201,6 +202,11 @@ export type Current =
       /** The resume bundle to continue from, by blob hash. */
       resume?: string;
     }
+  /**
+   * The attempt waits for its connection check (preflight.ts): nothing is offered to a worker
+   * until the check finds every connection the stage needs.
+   */
+  | { kind: "preflight"; stage: StageInstance }
   | { kind: "gates"; stage: StageInstance; passId: string }
   | { kind: "approval"; stage: StageInstance; approvalId?: string }
   | {
@@ -231,6 +237,8 @@ export type Current =
       passId?: string;
       /** For `outcome_unknown`: the idempotency key of the effect nobody could settle. */
       effect?: string;
+      /** For `needs_connection`: the MCP server whose connection is missing. */
+      connection?: string;
     }
   | { kind: "none" };
 
@@ -292,6 +300,12 @@ export type RunView = {
   timeAllowance?: { from: number; at: string };
   /** The change landed on its base branch: by the merge effector, or by the merge queue. */
   merged?: MergedChange;
+  /**
+   * The latest connection check asked for (preflight.ts): the attempt it is for, the timer that
+   * asks for it, how many this attempt has had, and how long that timer waited (the next retry's
+   * backoff doubles it).
+   */
+  preflight?: { stage: StageInstance; timer: string; checks: number; delayMs: number };
   /** The landed change was reverted (`change.reverted`). */
   reverted?: { at: string; sha?: string; detectedBy: string };
   /** The revert watch: the end of its window, and how many searches it has scheduled. */
@@ -392,6 +406,8 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         s.timeAllowance = { from: s.usage.length, at: e.occurredAt };
       if (p.to === "queued" && p.reason === "waiting_for_agent_slot" && p.stage) {
         s.current = { kind: "agent", stage: p.stage, phase: "ready" };
+      } else if (p.to === "queued" && p.reason === CHECKING_CONNECTIONS && p.stage) {
+        s.current = { kind: "preflight", stage: p.stage };
       } else if (p.to === "verifying" && p.stage) {
         const key = stageKey(p.stage);
         const n = (s.passCount[key] ?? 0) + 1;
@@ -419,6 +435,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           ...(p.blocked?.gate === undefined ? {} : { gate: p.blocked.gate }),
           ...(s.lastPassId === undefined ? {} : { passId: s.lastPassId }),
           ...(p.blocked?.effect === undefined ? {} : { effect: p.blocked.effect }),
+          ...(p.blocked?.connection === undefined ? {} : { connection: p.blocked.connection }),
         };
       } else if (p.to === "running" && p.reason === "effect_retried" && p.stage) {
         // A person retried the effect the run was blocked on: its stage is current again.
@@ -813,7 +830,16 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         ...(p.stage === undefined ? {} : { stage: p.stage }),
         open: true,
       };
-      if (p.purpose === "wait" || p.purpose === "input_expiry") {
+      // A connection check's timer asks for the check; it bounds no wait.
+      const check = parsePreflightTimer(p.timerId);
+      if (check)
+        s.preflight = {
+          stage: check.stage,
+          timer: p.timerId,
+          checks: check.n,
+          delayMs: Math.max(0, Date.parse(p.fireAt) - Date.parse(e.occurredAt)),
+        };
+      else if (p.purpose === "wait" || p.purpose === "input_expiry") {
         if (p.approvalId === undefined && !p.timerId.includes(":retry:")) s.waitTimer = p.timerId;
       }
       if (p.purpose === "revert_watch")

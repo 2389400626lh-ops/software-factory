@@ -18,6 +18,11 @@
  *   `ObserveJob`, not an effect: nothing is applied, so no `effect.*` is recorded). Its result
  *   comes back through `completed` as a `revert_watch_result` command. This works on a run that
  *   ended, which the scheduler no longer walks.
+ * - A fired connection-check timer (preflight.ts) enqueues the check as an outbox row too (a
+ *   `PreflightJob`: read-only, so no `effect.*`), which the workflow engine delivers itself. Its
+ *   result comes back through `completed` as a `preflight_result` command.
+ * - The decider is given the directory as the command's transaction read it (`deps.directory`),
+ *   when the directory's domain is composed into the same engine (ADR-0015).
  * - Workers may send only `agent_outcome`, with their lease's fence.
  */
 import { type Actor, validate } from "@agentrail/contracts";
@@ -29,6 +34,7 @@ import {
   guaranteeOf,
   type RunCommand,
 } from "./decide.ts";
+import { isPreflightJob, type PreflightJob, parsePreflightTimer } from "./preflight.ts";
 import { foldRun, type RunView, TERMINAL } from "./state.ts";
 
 export type RunViews = { run: Json; active: Json };
@@ -40,6 +46,7 @@ export const SYSTEM = {
   verifier: { kind: "system", component: "verifier" },
   timers: { kind: "system", component: "timers" },
   effects: { kind: "system", component: "effects" },
+  connections: { kind: "system", component: "connections" },
 } as const satisfies Record<string, Actor>;
 
 /**
@@ -92,6 +99,7 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         command.actor,
         now,
         deps,
+        deps.directory?.view(views as Readonly<Record<string, unknown>>),
       );
       return "facts" in decision ? decision.facts : [];
     },
@@ -121,6 +129,13 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         const timerId = (e.payload as { timerId: string }).timerId;
         const job: ObserveJob = { observe: "revert_watch", runId: e.stream.slice(4), timerId };
         return { effects: [{ key: `${timerId}@${e.id}`, request: job }] };
+      }
+      if (e.type === "timer.fired") {
+        const timerId = (e.payload as { timerId: string }).timerId;
+        if (parsePreflightTimer(timerId)) {
+          const job: PreflightJob = { preflight: true, runId: e.stream.slice(4), timerId };
+          return { effects: [{ key: `${timerId}@${e.id}`, request: job }] };
+        }
       }
       if (e.type === "effect.requested") {
         const p = e.payload as {
@@ -158,6 +173,17 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
           actor: SYSTEM.scheduler,
           body: {
             type: "revert_watch_result",
+            timerId: effect.request.timerId,
+            result: result ?? null,
+          } as Json,
+        };
+      if (isPreflightJob(effect.request))
+        return {
+          key: `preflight-result:${effect.key}`,
+          stream: effect.stream,
+          actor: SYSTEM.connections,
+          body: {
+            type: "preflight_result",
             timerId: effect.request.timerId,
             result: result ?? null,
           } as Json,
