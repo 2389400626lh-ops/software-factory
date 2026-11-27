@@ -973,7 +973,8 @@ export type LeaseRenewal = {
   expiresAt: number;
   /**
    * The time this renewal gave: the lease's TTL, or less near the attempt's hard cap (P2-F28).
-   * At the cap a renewal only confirms the fence and gives nothing more. The worker's own
+   * At the cap the lease is over: a renewal is refused (`stale_fence`, `expired`). Core enforces
+   * the cap in the transaction that renews or confirms the fence (P2-F38). The worker's own
    * deadline uses the smaller of this and its TTL.
    */
   ttlMs: number;
