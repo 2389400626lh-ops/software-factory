@@ -308,6 +308,19 @@
         "fast-check": "^4.11.0",
       },
     },
+    "packages/slack": {
+      "name": "@agentrail/slack",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/intake": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+      "devDependencies": {
+        "@agentrail/approvals": "workspace:*",
+        "@agentrail/directory": "workspace:*",
+      },
+    },
     "packages/store": {
       "name": "@agentrail/store",
       "version": "0.0.0",
@@ -480,6 +493,8 @@
     "@agentrail/sandbox": ["@agentrail/sandbox@workspace:packages/sandbox"],
 
     "@agentrail/server": ["@agentrail/server@workspace:packages/server"],
+
+    "@agentrail/slack": ["@agentrail/slack@workspace:packages/slack"],
 
     "@agentrail/spike-gateway": ["@agentrail/spike-gateway@workspace:spikes/gateway"],
 
