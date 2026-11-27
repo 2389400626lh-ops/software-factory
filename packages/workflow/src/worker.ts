@@ -287,6 +287,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
         signal: attempt.controller.signal,
         heartbeatMs: lease.heartbeatMs,
         heartbeat: () => renew(attempt),
+        lease: { leaseId: lease.leaseId, fence: lease.fence },
       });
     } catch (error) {
       outcome = {

@@ -100,6 +100,7 @@ import {
 } from "@agentrail/verify";
 import {
   type AgentStageRequest,
+  accessIn,
   type BlobStore,
   type CompiledFactory,
   type CompiledWorkflow,
@@ -110,11 +111,13 @@ import {
   type Effector,
   type FactoryDocument,
   type GitProxy,
+  leaseState,
   type PreflightOptions,
   passRunner,
   type Result,
   readFactoryDir,
   type SchedulerOptions,
+  sameFence,
   workflowEngine,
 } from "@agentrail/workflow";
 import { openEncryptedVault } from "../../broker/src/index.ts";
@@ -126,7 +129,7 @@ import { gitAuthFor, judgeFrom } from "./gate.ts";
 import type { UpArgs } from "./up-args.ts";
 import { wireContext } from "./up-context.ts";
 import { laneExecutor } from "./up-executor.ts";
-import { wireFactoryMcp } from "./up-factory-mcp.ts";
+import { factoryMcpGitAccess, wireFactoryMcp } from "./up-factory-mcp.ts";
 import { FACTORY_NET_MISSING, findFactoryNet, superviseGitProxy } from "./up-git-proxy.ts";
 import {
   type BotIdentity,
@@ -137,7 +140,7 @@ import {
 } from "./up-github.ts";
 import { wireIntake } from "./up-intake.ts";
 import { type IntegrationSettings, loadIntegrations } from "./up-integrations.ts";
-import { remoteMcpAccess, wireMcp } from "./up-mcp.ts";
+import { localMcpHook, remoteMcpAccess, wireMcp } from "./up-mcp.ts";
 import type { McpGatewayRuntime } from "./up-mcp-docker.ts";
 import {
   agentStagesOf,
@@ -245,7 +248,7 @@ export interface AgentsRuntime {
 /** What `factory up` passes `startServer` for Wave 3 (P2-38's options and P2-39's mounts). */
 export type AgentsServerOptions = Pick<
   StartOptions,
-  "context" | "connections" | "push" | "link" | "mcp"
+  "context" | "connections" | "push" | "link" | "mcp" | "factoryMcpSessions"
 >;
 
 /** The coordinator the server calls; `fallback` takes actions on runs the engine doesn't know. */
@@ -805,6 +808,21 @@ export async function prepareAgents(input: {
         upstreams: mcpSettings.upstreams,
         ...(mcpSettings.clientUrl ? { clientUrl: mcpSettings.clientUrl } : {}),
         connectionsChanged: () => engine.connectionsChanged(),
+        // A team's coordinator: its stable id, and the run's requester where the directory knows
+        // them, for a server whose `grant` is `requester` (P2-F47, R3c H2). Solo: the team's grant.
+        ...(plan
+          ? {
+              coordinatorId: plan.identity.coordinator,
+              // The requester as recorded, and only while a current directory user with a role:
+              // `aliases` reach past bindings, which may exclude but never grant (ADR-0015).
+              requester: async (runId: string) => {
+                const who = (await engine.view(runId))?.workItem?.requester;
+                if (who?.kind !== "user") return undefined;
+                const view = await directory();
+                return view.user(who.id) && view.roles(who).length > 0 ? who : undefined;
+              },
+            }
+          : {}),
         onError: (error) => warn(`MCP: ${error.message}`),
         ...(rt.mcpGateway ? { gateway: rt.mcpGateway } : {}),
         transport,
@@ -904,45 +922,23 @@ export async function prepareAgents(input: {
     },
     ...(rt.harnesses ? { harnesses: rt.harnesses } : {}),
     // Each local attempt whose profile names MCP servers gets its own binding to the gateway,
-    // for its lease, closed when the attempt ends (P2-30).
+    // for the lease the worker assigned it, checked against core's live lease before and during
+    // setup, and closed when the attempt ends (P2-30; P2-F47 for P2-R3a M1).
     ...(mcpSettings
       ? {
-          async mcp(request: AgentStageRequest, laneSandboxes, signal) {
-            if (!mcp || !request.profile?.spec.mcp?.length) return undefined;
-            const lease = await leaseOf(request);
-            if (!lease) throw new Error("the attempt's lease isn't recorded");
-            const opened = await mcp.openAttempt(request, lease, signal);
-            if (!opened) return undefined;
-            try {
-              return { deps: opened.sandboxDeps(laneSandboxes), close: () => opened.close() };
-            } catch (error) {
-              opened.close();
-              throw error;
-            }
-          },
+          mcp: localMcpHook(mcp, {
+            record: (id) => scheduler.workers.lease(id),
+            expiresAt: (fence, leaseId) =>
+              input.store.transaction(async (tx) => {
+                const record = await accessIn(tx, leaseId);
+                if (!record || record.closed || !sameFence(record.fence, fence)) return undefined;
+                const state = await leaseState(tx, fence, now());
+                return state.live ? state.expires : undefined;
+              }),
+          }),
         }
       : {}),
   });
-  /** A local attempt's lease, as the dispatcher granted it: the run's current one for its stage. */
-  async function leaseOf(request: AgentStageRequest) {
-    const view = await engine.view(request.runId);
-    const current = view?.current;
-    if (
-      current?.kind !== "agent" ||
-      current.stage.id !== request.stage.id ||
-      current.stage.attempt !== request.stage.attempt ||
-      !current.lease
-    )
-      return undefined;
-    const record = await scheduler.workers.lease(current.lease.leaseId);
-    if (!record) return undefined;
-    return {
-      id: current.lease.leaseId,
-      grantedAt: record.grantedAt,
-      expiresAt: Date.parse(current.lease.expiresAt),
-      cap: record.cap,
-    };
-  }
   // One reader for everything read back from GitHub (reviews, the merge queue, checks after the
   // merge, reverts), so they share its rate-limit backoff.
   const intakeStop = new AbortController();
@@ -983,9 +979,14 @@ export async function prepareAgents(input: {
             ...(mcp ? { broker: mcp.leaseAccess } : {}),
           },
         }
-      : mcp
-        ? { access: { broker: mcp.leaseAccess } }
-        : {}),
+      : {
+          // Solo: the in-process executor opens its own git session; a Factory MCP session, the
+          // one untrusted worker here, gets a loopback one from the dispatcher (P2-F49, R3b H3).
+          access: {
+            git: factoryMcpGitAccess(gitProxy as GitProxy, gitCredential),
+            ...(mcp ? { broker: mcp.leaseAccess } : {}),
+          },
+        }),
     ...(rt.leaseTtlMs === undefined ? {} : { leaseTtlMs: rt.leaseTtlMs }),
     ...(rt.effectVisibilityMs === undefined ? {} : { effectVisibilityMs: rt.effectVisibilityMs }),
     // lease.granted records whole seconds, at least one.
@@ -1348,6 +1349,13 @@ export async function prepareAgents(input: {
           () => (factoryMcp ? factoryMcp.handle(request) : unavailable(request)),
           () => unavailable(request),
         ),
+      // Its sessions, for the owner's own MCP client (`factory mcp session`, P2-F49): the server
+      // takes them on the owner socket (a team) or loopback (solo) only.
+      factoryMcpSessions: (body) =>
+        gate.run(
+          () => (factoryMcp ? factoryMcp.issueSession(body) : notReady()),
+          () => notReady(),
+        ),
     },
     integrations,
     hooks: pushIntake?.hooks ? { port: pushIntake.hooks.port } : undefined,
@@ -1599,6 +1607,11 @@ function gatedTeam(gate: InputGate, team: TeamOptions): TeamOptions {
 }
 
 /** 503: starting or stopping. A request body nobody reads is cancelled. */
+/** A 503 while the factory MCP's origin isn't known yet, or input is closed. */
+function notReady(): Promise<Response> {
+  return Promise.resolve(new Response(null, { status: 503, headers: { "retry-after": "1" } }));
+}
+
 async function unavailable(request: Request): Promise<Response> {
   await request.body?.cancel().catch(() => undefined);
   return new Response(null, { status: 503, headers: { "retry-after": "1" } });

@@ -221,6 +221,12 @@ export type AgentStageHooks = {
    */
   heartbeat(): Promise<boolean>;
   heartbeatMs: number;
+  /**
+   * The lease this attempt runs under (Wave 3b, P2-R3a M1): what the worker was assigned, so the
+   * executor binds per-lease access (the MCP run token) to exactly it, not to whatever the run's
+   * view names. The worker runner always passes it; an executor run outside one may not.
+   */
+  lease?: Pick<LeaseGrant, "leaseId" | "fence">;
 };
 
 export type AgentStageOutcome =

@@ -287,6 +287,12 @@ export type LeaseAccess = {
     ): Promise<Result<{ token: string; expiresAt: number }>>;
     /** Where the attempt's sandbox connects from. */
     reach(request: AgentStageRequest, worker: WorkerGrant): "loopback" | "docker";
+    /**
+     * Whether a lease for this worker gets a git session at all (Wave 3b, P2-F49). Default: every
+     * worker. Solo mode's trusted in-process executor opens its own session, so only an untrusted
+     * worker (a Factory MCP session) needs the dispatcher to open one and keep its push records.
+     */
+    enabledFor?(worker: WorkerGrant): boolean;
   };
   /**
    * Model-proxy tokens per lease (P2-20). `id` is the dispatcher's, scoped to the lease
@@ -956,7 +962,7 @@ export function createDispatcher(options: DispatcherOptions) {
       error: { code: error.code, message: `${step}: ${error.message}` },
     });
     try {
-      if (access.git) {
+      if (access.git && (access.git.enabledFor?.(grant) ?? true)) {
         const g = access.git;
         // Ours, scoped to the lease, and recorded before the open (P2-20 blocker 5): a session
         // whose open answer is lost is closed by it.

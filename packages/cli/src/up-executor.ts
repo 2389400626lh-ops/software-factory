@@ -22,6 +22,7 @@ import type { Limits } from "@agentrail/contracts";
 import type { CatalogEntry } from "@agentrail/judge";
 import type {
   AgentStageExecutor,
+  AgentStageHooks,
   AgentStageOutcome,
   AgentStageRequest,
   CompiledWorkflow,
@@ -48,6 +49,8 @@ export type LaneExecutorOptions = {
     request: AgentStageRequest,
     sandboxes: AgentStageDeps["sandboxes"],
     signal: AbortSignal,
+    /** The lease the worker assigned the attempt (`AgentStageHooks.lease`). */
+    assignment?: AgentStageHooks["lease"],
   ) => Promise<
     { deps: Pick<AgentStageDeps, "mcpServers" | "sandboxes">; close(): void } | undefined
   >;
@@ -118,7 +121,7 @@ export function laneExecutor(options: LaneExecutorOptions): AgentStageExecutor {
     const { value } = lane;
     let mcp: Awaited<ReturnType<NonNullable<LaneExecutorOptions["mcp"]>>>;
     try {
-      mcp = await options.mcp?.(request, value.sandboxes, hooks.signal);
+      mcp = await options.mcp?.(request, value.sandboxes, hooks.signal, hooks.lease);
     } catch (error) {
       await value.close().catch(() => undefined);
       const unsupported = (error as { code?: unknown } | null)?.code === "unsupported";

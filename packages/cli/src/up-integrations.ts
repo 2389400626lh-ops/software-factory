@@ -347,6 +347,8 @@ export async function loadIntegrations(input: {
           ...(s.revocation_cascades === undefined
             ? {}
             : { revocationCascadesToRefreshToken: s.revocation_cascades }),
+          // Whose grant a run uses there (architecture plan 5.6): the team's unless `requester`.
+          ...(s.grant ? { grant: s.grant } : {}),
         })),
         grants,
         clientKey: clientKey.value,
