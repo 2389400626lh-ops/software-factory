@@ -64,7 +64,6 @@ import type {
   WorkflowsResponse,
 } from "@agentrail/contracts";
 import { createEffectors } from "@agentrail/effectors";
-import { factorySessions } from "@agentrail/factory-mcp";
 import { createGitHubClient, type GitHubClient } from "@agentrail/github";
 import type { CredentialStore } from "@agentrail/github-app";
 import {
@@ -958,10 +957,6 @@ export async function prepareAgents(input: {
   });
   // The integrator's bare caches and scratch clones live under the state directory; a crash's
   // leftover scratch goes before anything integrates (P2-R3b L14).
-  // A run a Factory MCP session was issued for is that session's to claim (P2-F58 and P2-F60,
-  // R3e N1): the local worker and every other worker pass it over. The sessions live in the
-  // engine's store, so the dispatcher's own transaction reads the hold at admission.
-  const heldSessions = factorySessions(engine.options.store, engine.clock);
   const integrateDir = join(input.stateDir, "integrate");
   // Stale git locks go, and the cached refs of runs that have finished (P2-F63, R3e N4).
   await sweepGitIntegrationScratch(integrateDir, async (runId) => {
@@ -1009,7 +1004,10 @@ export async function prepareAgents(input: {
     ...(rt.heartbeatMs === undefined ? {} : { heartbeatMs: Math.max(1000, rt.heartbeatMs) }),
     maxConcurrent: args.maxAgents ?? rt.maxConcurrent ?? 2,
     pollMs: rt.pollMs ?? 1000,
-    heldFor: (runId, tx) => heldSessions.heldFor(runId, tx),
+    // A run a Factory MCP session holds is that session's to claim, while its worker can claim it
+    // (P2-F58, F60, F69; R3e N1). The sessions live in the engine's store, so the dispatcher reads
+    // the hold in its own admission transaction. From `start` on, when the scheduler first claims.
+    heldFor: (runId, tx) => factoryMcp?.heldFor(runId, tx),
     // A partitioned fanout's branches merge on the coordinator, through a loopback git session
     // that may push only the stage's integration ref (P2-37b).
     integrator: createGitBranchIntegrator({
