@@ -2,11 +2,14 @@
  * `factory up --agents` on Docker: P1-30's egress gateway (ADR-0011) behind P1-32's sandbox seam.
  *
  * A Docker sandbox has no network. Its only way out is the gateway, which reaches exactly the
- * model proxy and the git proxy on this host's loopback and, for the model proxy, puts the run's
- * token in place of the harness's placeholder key. The agent stage asks for that token by name
- * (`modelBindingName(runId)`) on the model proxy's authority; this module keeps each open run's
- * token in memory and hands it to the gateway only for that exact authority. A worker relay
- * shares one authority between Git and model traffic, so its token is bound to the model path.
+ * model proxy and the git proxy on this host's loopback and, for the model proxy, puts the lane's
+ * token in place of the harness's placeholder key. The agent stage asks for that token by name on
+ * the model proxy's authority. Each lane has a name of its own: sibling lanes of one run (fanout
+ * branches on one worker) hold different leases and tokens, so the lane's provider renames the
+ * run's binding to the lane's before the box is made (`bindModelLane`, P2-R3f H2). This module
+ * keeps each open lane's token in memory, hands it to the gateway only for that lane's name and
+ * authority, and forgets it when the lane closes. A worker relay shares one authority between Git
+ * and model traffic, so its token is bound to the model path.
  *
  * The gateway image is built from this repository, once per machine:
  *
@@ -15,10 +18,11 @@
  * Without it, an attempt is refused with that command instead of starting a box with open egress.
  */
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { modelBindingName } from "@agentrail/agent-stage";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import { createDockerProvider } from "@agentrail/sandbox/docker";
+import { bindModelLane, modelLaneBindingName } from "../../agent-stage/src/sandbox-spec.ts";
 import { checkoutRoot, type InstallPathOptions, installPrefix } from "./install-paths.ts";
 import type { AgentSandboxes, SandboxMcp } from "./up-sandboxes.ts";
 
@@ -88,11 +92,8 @@ const SANDBOX_ENV = {
 
 export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): AgentSandboxes {
   const gatewayImage = options.gatewayImage ?? GATEWAY_IMAGE;
-  // Binding name → the run's token, for one authority, with a count of open lanes.
-  const bindings = new Map<
-    string,
-    { token: string; authority: string; relay: boolean; lanes: number }
-  >();
+  // A lane's own binding name → that lane's token, for one authority, while the lane is open.
+  const bindings = new Map<string, { token: string; authority: string; relay: boolean }>();
   const bindingFor = ({ name, host }: Parameters<Resolve>[0]) => {
     const binding = bindings.get(name);
     return binding?.authority === host ? binding : undefined;
@@ -143,16 +144,17 @@ export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): Agen
       const authority = `127.0.0.1:${port}`;
       const basePath = pathname.replace(/\/+$/, "");
       const modelProxyUrl = `http://${authority}${basePath}`;
-      const name = modelBindingName(context.runId);
-      const existing = bindings.get(name);
-      bindings.set(name, {
-        token: context.runToken,
-        authority,
-        relay: basePath === "/model",
-        lanes: (existing?.lanes ?? 0) + 1,
-      });
+      const name = modelLaneBindingName(context.runId, randomUUID());
+      bindings.set(name, { token: context.runToken, authority, relay: basePath === "/model" });
       let closed = false;
-      const box = provider;
+      const shared = provider;
+      // The shared provider, with every box this lane makes bound to the lane's own token.
+      const box: SandboxProvider = {
+        id: shared.id,
+        capabilities: () => shared.capabilities(),
+        list: (labels) => shared.list(labels),
+        create: (spec) => shared.create(bindModelLane(spec, context.runId, name)),
+      };
       return {
         ok: true,
         value: {
@@ -168,10 +170,7 @@ export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): Agen
           async close() {
             if (closed) return;
             closed = true;
-            const current = bindings.get(name);
-            if (!current) return;
-            if (current.lanes <= 1) bindings.delete(name);
-            else bindings.set(name, { ...current, lanes: current.lanes - 1 });
+            bindings.delete(name);
           },
         },
       };
