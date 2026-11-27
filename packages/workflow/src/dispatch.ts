@@ -166,7 +166,7 @@ import type {
   WorkerService,
   WorkerWelcome,
 } from "./contract.ts";
-import { LEASE_LAPSED } from "./decide.ts";
+import { LEASE_LAPSED, MCP_PROVIDER, poolRunsMcp } from "./decide.ts";
 import {
   type AccessRecord,
   acceptHeadIn,
@@ -1745,7 +1745,9 @@ export function createDispatcher(options: DispatcherOptions) {
    * with the grant the transport proved for this very call (H8), so a pool removed from its grant
    * after hello is never claimed from. An MCP attempt also needs a worker whose hello says `mcp`,
    * or the local worker (`LOCAL_GRANT`, the only trusted grant: it shares the coordinator's
-   * process and so its MCP bindings).
+   * process and so its MCP bindings). And MCP runs only in a Docker sandbox behind the egress
+   * gateway (P2-R3d M6): the pool must offer Docker, and so must the worker. A worker's `mcp`
+   * says its Docker front started; a machine offering SSH as well never runs MCP over SSH.
    */
   function fits(
     grant: WorkerGrant,
@@ -1765,9 +1767,12 @@ export function createDispatcher(options: DispatcherOptions) {
       return false;
     const harnesses = said.hello.harnesses;
     if (!harnesses.includes("*") && !harnesses.includes(pool.harness)) return false;
+    if (!pool.mcp) return true;
     // An attempt whose profile names MCP servers (Wave 3b): only a worker whose sandboxes reach
-    // the coordinator's MCP gateway, as its hello says, or the coordinator's own local worker.
-    return !pool.mcp || said.hello.mcp === true || grant.trusted;
+    // the coordinator's MCP gateway, as its hello says, or the coordinator's own local worker,
+    // and only through Docker, in a pool and on a worker that both offer it (P2-R3d M6).
+    const docker = providers.includes("*") || providers.includes(MCP_PROVIDER);
+    return poolRunsMcp(pool.spec) && docker && (said.hello.mcp === true || grant.trusted);
   }
 
   /** Leases open per pool, with the grants in progress that have no record yet. */

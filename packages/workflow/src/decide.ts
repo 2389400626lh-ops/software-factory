@@ -969,6 +969,40 @@ export function resolveAgent(
   return { agentName, harness, model, permissions, profile, runner, pool, isolation };
 }
 
+/**
+ * The sandbox provider an attempt whose profile names MCP servers runs in (P2-R3d M6): MCP is
+ * reached only through the Docker egress gateway, so the attempt's pool must offer it, and so must
+ * the worker that runs it.
+ */
+export const MCP_PROVIDER = "docker";
+
+/** Whether a pool can run an attempt with MCP: it offers the Docker provider (`MCP_PROVIDER`). */
+export const poolRunsMcp = (pool: { providers: readonly { type: string }[] } | undefined) =>
+  pool?.providers.some((p) => p.type === MCP_PROVIDER) === true;
+
+/**
+ * Why an agent stage's attempt can't run where it is routed (P2-R3d M6), or undefined: its profile
+ * names MCP servers, and its pool offers no Docker provider, so no worker anywhere can run it
+ * with MCP. The run blocks at once, naming the pool, rather than waiting for a worker that never
+ * comes or failing on one that takes it.
+ */
+function mcpOutOfPlace(m: M, stage: AgentStage): { pool: string; detail: string } | undefined {
+  const r = resolveAgent(m.s, m.config, m.deps, stage);
+  const profile = r.profile === undefined ? undefined : m.config.profiles[r.profile];
+  if ((profile?.mcp?.length ?? 0) === 0) return undefined;
+  const pool = m.config.pools[r.pool];
+  if (pool === undefined || poolRunsMcp(pool)) return undefined;
+  const offers = pool.providers.map((p) => p.type).join(", ");
+  return {
+    pool: r.pool,
+    detail:
+      `${stage.id}'s task profile ${r.profile} names MCP servers, which run only in a Docker sandbox behind the egress gateway, and the pool ${r.pool} offers none (${offers}). Add a ${MCP_PROVIDER} provider to ${r.pool}, or route the stage to a pool that has one, then start the run again.`.slice(
+        0,
+        500,
+      ),
+  };
+}
+
 function startAgent(m: M, stage: AgentStage, attempt: number): "started" | "blocked" {
   const instance = { id: stage.id, attempt };
   const spent = budgetOf(m);
@@ -979,6 +1013,14 @@ function startAgent(m: M, stage: AgentStage, attempt: number): "started" | "bloc
       `The run reached its ${spent.exceeded} budget before ${stage.id} could start.`,
       { stage: instance },
     );
+    return "blocked";
+  }
+  const misplaced = mcpOutOfPlace(m, stage);
+  if (misplaced) {
+    block(m, "policy_denied", misplaced.detail, {
+      stage: instance,
+      blocked: { pool: misplaced.pool },
+    });
     return "blocked";
   }
   // Phase 2: an attempt that needs connections is offered only once its check finds them all.
@@ -2822,6 +2864,15 @@ function startFanout(m: M, stage: FanoutStage, attempt: number): "started" | "bl
       `The run reached its ${spent.exceeded} budget before ${stage.id} could start.`,
       { stage: instance },
     );
+    return "blocked";
+  }
+  // Its branches run in one pool, with one profile (P2-R3d M6).
+  const misplaced = mcpOutOfPlace(m, branchAgent(stage));
+  if (misplaced) {
+    block(m, "policy_denied", misplaced.detail, {
+      stage: instance,
+      blocked: { pool: misplaced.pool },
+    });
     return "blocked";
   }
   status(m, "running", { reason: "stage_started", stage: instance });

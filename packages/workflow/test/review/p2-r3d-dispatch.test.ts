@@ -14,7 +14,7 @@
  * - R3e N1 (the dispatcher's half): a run held for a worker (`heldFor`) is claimed only by that
  *   worker's `claimRun`.
  */
-import type { FactoryEvent } from "@agentrail/contracts";
+import type { FactoryEvent, NodeId } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
 import {
   type ChangeStats,
@@ -24,8 +24,15 @@ import {
   type FactoryDocument,
   type GitChange,
   sha256Hex,
+  type WorkClaim,
 } from "../../src/index.ts";
-import { type Coordinator, coordinatorFor, ofType, type Worker } from "../dispatch-harness.ts";
+import {
+  type Coordinator,
+  coordinatorFor,
+  HELLO,
+  ofType,
+  type Worker,
+} from "../dispatch-harness.ts";
 import { factoryYaml, loadAgent, runnerYaml } from "../fixture.ts";
 
 const sha = (n: number) => n.toString(16).padStart(40, "0");
@@ -302,5 +309,106 @@ describe("R3d H3: a blackboard note is admitted the same way", () => {
       first,
     );
     expect(ofType(await c.t.events(runId), "blackboard.note_appended")).toHaveLength(1);
+  });
+});
+
+// ─── M6 ──────────────────────────────────────────────────────────────────────────────────────
+
+const tracker: FactoryDocument = {
+  file: ".factory/profiles/tracker.yaml",
+  data: {
+    apiVersion: "factory/v1beta1",
+    kind: "TaskProfile",
+    metadata: { name: "tracker" },
+    spec: {
+      mcp: [{ server: "tracker", tools: ["list_issues"] }],
+      context: { budget_tokens: 4000 },
+    },
+  },
+};
+const withMcp = workflow("acme.mcp", [{ id: "implement", ...agentStage, profile: "tracker" }]);
+const plain = workflow("acme.plain", [{ id: "implement", ...agentStage }]);
+const mcpFanout = workflow("acme.mcp-fanout", [
+  {
+    id: "generate",
+    kind: "fanout",
+    width: 2,
+    stage: { ...agentStage, profile: "tracker" },
+    select: { strategy: "best_by", by: "-diff.lines" },
+  },
+]);
+
+const SSH = { type: "ssh", isolation: "vm" };
+const DOCKER = { type: "docker", isolation: "container" };
+/** The harness's workers serve the pool `local`: here, with the providers given. */
+const poolOf = (...providers: unknown[]) => ({ local: { providers, max_concurrent_runs: 4 } });
+
+const take = (c: Coordinator, w: Worker, claimId: string) => {
+  const body: WorkClaim = { claimId, free: 1, waitMs: 0 };
+  return c.dispatcher.claim(w.node, body, new AbortController().signal);
+};
+
+/** A worker on a machine that offers `providers`, saying `mcp` when its Docker front started. */
+async function machine(c: Coordinator, node: NodeId, providers: string[], mcp: boolean) {
+  const w = c.worker(node);
+  await w.hello();
+  const said = await c.dispatcher.hello(w.node, { ...HELLO, providers, mcp });
+  expect(said.ok).toBe(true);
+  return w;
+}
+
+describe("R3d M6: an MCP attempt runs only where it can run with MCP", () => {
+  it("blocks an MCP attempt in an SSH-only pool, never giving it to a Docker-and-SSH worker, and gives that worker a plain SSH attempt", async () => {
+    const f = await factory([tracker, withMcp, plain], poolOf(SSH));
+    const { c } = await start("acme.mcp", f);
+    // Its Docker front started, so it says `mcp`; the pool only takes its SSH sandboxes.
+    const mixed = await machine(c, "mixed-mbp", ["docker", "ssh"], true);
+    const mcpRun = await submit(c, "acme.mcp");
+    expect(await take(c, mixed, "m-1")).toEqual({ ok: true, value: null });
+    expect(ofType(await c.t.events(mcpRun), "lease.granted")).toHaveLength(0);
+    // The run says why at once, and names the pool: no worker anywhere can run it there.
+    const v = await c.t.view(mcpRun);
+    expect(v.current).toMatchObject({
+      kind: "blocked",
+      reason: "policy_denied",
+      stage: { id: "implement" },
+    });
+    const blocked = ofType(await c.t.events(mcpRun), "run.status_changed").at(-1)?.payload as {
+      blocked?: { pool?: string };
+      detail?: string;
+    };
+    expect(blocked.blocked?.pool).toBe("local");
+    expect(blocked.detail).toContain("Docker");
+    expect(blocked.detail).toContain("local");
+    // A plain attempt in the same pool goes to the same worker, over SSH.
+    const plainRun = await submit(c, "acme.plain");
+    const a = await take(c, mixed, "m-2");
+    expect(a.ok && a.value?.request.runId).toBe(plainRun);
+    expect((await c.t.checkLog()).matches).toBe(true);
+  });
+
+  it("blocks an MCP fanout in an SSH-only pool before any branch starts", async () => {
+    const f = await factory([tracker, mcpFanout], poolOf(SSH));
+    const { c } = await start("acme.mcp-fanout", f);
+    const runId = await submit(c, "acme.mcp-fanout");
+    const v = await c.t.view(runId);
+    expect(v.current).toMatchObject({ kind: "blocked", reason: "policy_denied" });
+    expect(ofType(await c.t.events(runId), "fanout.started")).toHaveLength(0);
+  });
+
+  it("gives an MCP attempt in a Docker-and-SSH pool only to a worker that offers Docker", async () => {
+    const f = await factory([tracker, withMcp, plain], poolOf(SSH, DOCKER));
+    const { c } = await start("acme.mcp", f);
+    // An SSH-only machine that says `mcp` would still run the attempt over SSH: never given it.
+    const sshOnly = await machine(c, "ssh-mbp", ["ssh"], true);
+    const mixed = await machine(c, "mixed-mbp", ["docker", "ssh"], true);
+    const runId = await submit(c, "acme.mcp");
+    expect(await take(c, sshOnly, "s-1")).toEqual({ ok: true, value: null });
+    const a = await take(c, mixed, "m-1");
+    expect(a.ok && a.value?.request.runId).toBe(runId);
+    // A plain attempt still goes to the SSH-only machine.
+    const plainRun = await submit(c, "acme.plain");
+    const b = await take(c, sshOnly, "s-2");
+    expect(b.ok && b.value?.request.runId).toBe(plainRun);
   });
 });
