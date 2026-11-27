@@ -41,7 +41,7 @@ import {
 import { createSimulatedAuthorizationServer } from "../../broker/src/testing/index.ts";
 import { type McpAttemptLease, wireMcp } from "../../cli/src/up-mcp.ts";
 import { openMcpDockerRuntime } from "../../cli/src/up-mcp-docker.ts";
-import type { DockerGatewayLaunch } from "../../mcp-gateway/src/index.ts";
+import { type DockerGatewayLaunch, PINNED_GATEWAY_IMAGE } from "../../mcp-gateway/src/index.ts";
 import type { AgentStageRequest } from "../../workflow/src/contract.ts";
 import { type BoxRecord, observeSandboxes, removeResources } from "./world.ts";
 
@@ -66,6 +66,10 @@ let images: Promise<unknown> | undefined;
 function buildImages() {
   const module = join(repoRoot, "go", "factory-net");
   images ??= Promise.all([
+    // The supervisor starts the pinned gateway with `--pull=never`: fetch it once, by digest.
+    exec("docker", ["image", "inspect", "--format", "{{.Id}}", PINNED_GATEWAY_IMAGE], {
+      timeout: 30_000,
+    }).catch(() => exec("docker", ["pull", "-q", PINNED_GATEWAY_IMAGE], { timeout: 600_000 })),
     exec(
       "docker",
       ["build", "-q", "-f", join(module, "Dockerfile.gateway"), "-t", GATEWAY_IMAGE, module],
