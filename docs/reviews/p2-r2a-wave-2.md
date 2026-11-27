@@ -114,7 +114,17 @@ Lead `b492177`, `0d8c236` and `ddfe8bc` carried the fixes into ADR-0013, ADR-001
 
 ### P2-R2e (GPT-6.2 Astra, high, at `36c99f6`)
 
-> **Placeholder (lead):** the final re-check of fix round 3 is still running (`p2-r2e-recheck.md`). Fill in its verdict, the status of N1–N13 and of the partly closed H3, H4, H6, M6, M9 and M10, and anything new.
+**Verdict at `36c99f6`: hold for one blocker, E1;** no solo-path blocker. Of the 19 items re-checked (N1–N13, and the partly closed H3, H4, H6, M6, M9, M10), **11 closed, 8 partly closed, 0 open**. Every part still open came down to E1–E5 below. The solo agent suite passed on both runtimes.
+
+| ID | Finding | Fix | Status |
+| --- | --- | --- | --- |
+| E1 (high, blocker) | A model-token renewal read the clock three times and ignored the registry's answer, so one that began just before the old expiry answered ok for a lapsed token, or pruned it from the ledger | lead `98cb7f6`: one admission instant for the preview, the kept record and the move; a refused move rolls back and refuses. Tests: a clock ticking 1 ms per reading from 1 ms before the expiry (fails without the fix), and a renewal at the expiry (refused) | fixed |
+| E2 (medium) | A failed first-use marker write still admitted spending, so a later lost ledger could refill an account | lead `98cb7f6`: the write that needed the marker reports failure, so nothing chargeable is admitted until it exists | fixed, not covered by a test (failing only the marker's write needs an injected file system) |
+| E3 (medium) | Moving a coordinator's state directory (or, on macOS under Node, a case-only spelling of it) changes its factory-net owner, so the surviving data plane can't be reclaimed | none: an owner id that survives a move is a design change | **open**: after moving a state directory, restart `factory-net node` before `factory up` (Wave 3, with the team quickstart) |
+| E4 (low) | A whole replica copy with no kept sync time still said "never synced" | lead `793d94b`: "last sync time unknown", counted stale | fixed |
+| E5 (low) | A lease cap past what a Date holds turned the taken-port refusal into a RangeError without the port | lead `98cb7f6`: the port and the remedy are always named | fixed |
+
+With E1 fixed, N8 and the restart findings H3 and H4 are closed as far as the re-check's probes reach; E3 is the one restart case left, with its workaround.
 
 ## Open or deferred
 - **Accepted constraints** (recorded by P2-R2d):
@@ -129,3 +139,4 @@ Lead `b492177`, `0d8c236` and `ddfe8bc` carried the fixes into ADR-0013, ADR-001
 - **Slack wiring:** pass `outcomes` to `createSlackApp` (N12), keep link codes across restarts, and limit failed redeem attempts: **P2-31**.
 - **Context wiring:** API routes and MCP tools, **P2-32** and **P2-33**; agent-written notes reach prompts and must be treated as untrusted, **P2-42**.
 - **Later, unassigned:** lost access is caught in the CLI wrapper rather than the dispatcher (P2-F35's note).
+- **E3 (P2-R2e):** a moved state directory changes the coordinator's factory-net owner; until an owner id survives a move, restart `factory-net node` after moving one. With the team quickstart (Wave 5) and its restart runbook.
