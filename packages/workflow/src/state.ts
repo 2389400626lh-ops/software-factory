@@ -378,7 +378,23 @@ export type RunView = {
   branchAttempts?: Record<string, number>;
   /** The run's blackboard (`share: blackboard`): its notes and revision, across attempts. */
   blackboard?: { notes: BlackboardNote[]; digest: string };
+  /**
+   * What each merge changed, by the merged change's hash, as `fanout.integrated` recorded it
+   * (`stats`, P2-R3d M1): its paths and size, or `unknown`. Every decision after the merge reads
+   * a merged change's statistics here, never from a process's cache, so a restart can't change
+   * them. Absent for a merge recorded before Wave 3c.
+   */
+  mergeStats?: Record<string, RecordedStats>;
 };
+
+/** A change's statistics as the log records them: its paths and size, or `unknown`. */
+export type RecordedStats =
+  | { paths: string[]; linesChanged: number; filesChanged: number }
+  | "unknown";
+
+/** A change's statistics as the run's log recorded them (a merge's), when it recorded any. */
+export const recordedStats = (view: RunView, hash: string): RecordedStats | undefined =>
+  view.mergeStats?.[hash];
 
 export type MergedChange = {
   /** The commit on the base branch. */
@@ -1133,6 +1149,18 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         ...(p.artifactHash === undefined ? {} : { artifactHash: p.artifactHash }),
         ...(p.conflictPaths === undefined ? {} : { conflictPaths: [...p.conflictPaths] }),
       };
+      if (p.artifactHash !== undefined && p.stats !== undefined)
+        s.mergeStats = {
+          ...s.mergeStats,
+          [p.artifactHash]:
+            p.stats === "unknown"
+              ? "unknown"
+              : {
+                  paths: [...p.stats.paths],
+                  linesChanged: p.stats.linesChanged,
+                  filesChanged: p.stats.filesChanged,
+                },
+        };
       break;
     }
     case "blackboard.note_appended": {

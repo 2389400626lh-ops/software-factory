@@ -60,6 +60,7 @@ export function composeDomains(
       : {}),
     fired: (event) => of(event.stream)?.fired?.(event) as Command<Json> | undefined,
     workerCommand: (command) => of(command.stream)?.workerCommand?.(command) ?? false,
+    fencedBy: (command, lease) => of(command.stream)?.fencedBy?.(command, lease) ?? false,
     acceptsPeer: (event) => of(event.stream)?.acceptsPeer?.(event) ?? false,
     accepts: (event) => of(event.stream)?.accepts(event) ?? false,
   };

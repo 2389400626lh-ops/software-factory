@@ -428,7 +428,16 @@ export function engine<C extends Json, S extends Views>(
       return await run<Handled>(async (tx, draft) => {
         const { now } = draft;
         if (worker && !fence) return { ok: false, error: "stale-fence" };
-        const live = () => permits(tx, cmd.stream, fence, now);
+        // The lease that admits it: one on the command's own stream, or one the domain says may
+        // fence it with a key of its own (a fanout branch's, P2-R3d H3). Either is read here, in
+        // this transaction: its exact fence and its current expiry, never a copy of either.
+        const lease =
+          fence === undefined
+            ? undefined
+            : fence.stream === cmd.stream || domain.fencedBy?.(cmd, fence.stream) === true
+              ? fence.stream
+              : undefined;
+        const live = async () => lease !== undefined && (await permits(tx, lease, fence, now));
         // The receipt is read before the fence (ADR-0018): an identical retry gets its first
         // answer after the lease expired or was released. Only a new decision needs a live one.
         const raw = await tx.get("receipt", cmd.key);

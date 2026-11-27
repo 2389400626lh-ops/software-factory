@@ -39,6 +39,7 @@
  */
 import type { NodeId, Principal, StageInstance } from "@agentrail/contracts";
 import type { Delivered, Json } from "@agentrail/core";
+import type { StoreTransaction } from "@agentrail/store";
 import { gitChangeHash } from "./canonical.ts";
 import { type ChangeStats, UNKNOWN_CHANGE } from "./cel.ts";
 import type {
@@ -51,7 +52,7 @@ import type {
   IntegrationResult,
   Result,
 } from "./contract.ts";
-import { pullNumberOf } from "./decide.ts";
+import { changeStats, pullNumberOf } from "./decide.ts";
 import {
   createDispatcher,
   type DispatchTimers,
@@ -146,6 +147,16 @@ export type SchedulerOptions = {
    * integrates blocks, saying no integrator is configured.
    */
   integrator?: BranchIntegrator;
+  /**
+   * R3e N1: the worker a run is held for, or undefined (`DispatcherOptions.heldFor`). A held
+   * run's attempts go only to that worker's `claimRun` for the run: the in-process worker and
+   * every other worker, and any unrestricted claim, pass it over. Asked when a claim picks its
+   * candidates, and again with `tx` in the transaction that finally admits the lease, so a hold
+   * placed while a claim was prepared still wins. `factory up` passes the live Factory MCP
+   * sessions' lookup (`factorySessions(store, clock).heldFor`), so a session issued for a run
+   * claims its attempts.
+   */
+  heldFor?(runId: string, tx?: StoreTransaction): NodeId | undefined | Promise<NodeId | undefined>;
 };
 
 /**
@@ -209,6 +220,7 @@ export function createScheduler(options: SchedulerOptions) {
     ...(options.node ? { node: options.node } : {}),
     ...(options.leaseTimers ? { timers: options.leaseTimers } : {}),
     ...(options.leaseMonotonic ? { monotonic: options.leaseMonotonic } : {}),
+    ...(options.heldFor ? { heldFor: options.heldFor } : {}),
     onPreparing: (worker) => {
       if (worker === options.workerId) preparing?.();
     },
@@ -669,7 +681,9 @@ export function createScheduler(options: SchedulerOptions) {
     try {
       const extra = (await options.resolverInputs?.(v, stage)) ?? {};
       const change = currentChange(v);
-      const stats = change ? engine.deps.contents.stats(change.hash) : undefined;
+      // A merge's paths as the log records them (P2-R3d M1), else this process's description.
+      const stats = change ? changeStats(v, engine.deps, change.hash) : undefined;
+      const paths = stats && stats !== UNKNOWN_CHANGE ? { changedPaths: stats.paths } : {};
       await engine.handle({
         key: `open:${v.runId}:${stageKey(stage)}`,
         stream: runStream(v.runId),
@@ -677,7 +691,7 @@ export function createScheduler(options: SchedulerOptions) {
         body: {
           type: "open_approval",
           stage,
-          resolver: { ...extra, ...(stats ? { changedPaths: stats.paths } : {}) },
+          resolver: { ...extra, ...paths },
         } as unknown as Json,
       });
     } finally {

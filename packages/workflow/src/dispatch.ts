@@ -166,7 +166,7 @@ import type {
   WorkerService,
   WorkerWelcome,
 } from "./contract.ts";
-import { LEASE_LAPSED } from "./decide.ts";
+import { LEASE_LAPSED, MCP_PROVIDER, poolRunsMcp } from "./decide.ts";
 import {
   type AccessRecord,
   acceptHeadIn,
@@ -383,6 +383,19 @@ export type DispatcherOptions = {
    * Default `performance.now`.
    */
   monotonic?: () => number;
+  /**
+   * R3e N1: the worker a run is held for, or undefined when it is held for none. A held run's
+   * attempts (its agent attempt, and each fanout branch) go only to that worker's `claimRun` for
+   * that run: never to another worker, never to the coordinator's own local worker, and never to
+   * an unrestricted `claim`, the held worker's included. Asked when a claim picks its candidates
+   * (no `tx`), and again in the transaction that finally admits the lease (`tx`: read the hold in
+   * it), so a hold placed while a claim was being prepared still wins: that claim hands its lease
+   * back, and the attempt is offered again at once. A hold that ends (its session expired or was
+   * revoked) frees the run at once. A lookup that throws holds the run for nobody: it is reported,
+   * and the run is skipped for every claim until the lookup answers. `factory up` passes the live
+   * Factory MCP sessions' lookup (P2-F60, `factorySessions(store, clock).heldFor`).
+   */
+  heldFor?(runId: string, tx?: StoreTransaction): NodeId | undefined | Promise<NodeId | undefined>;
   onError?(error: unknown): void;
 };
 
@@ -609,18 +622,16 @@ export function createDispatcher(options: DispatcherOptions) {
   }
 
   /**
-   * Records an attempt's outcome under its lease. The run's own lease admits it in core, in the
-   * recording transaction. A fanout branch's lease has its own key (P2-37), which core's fence
-   * check can't take for a command on the run's stream: the lease is checked live here, under
-   * the report's hold, and the decider records the outcome only while the run's branch names this
-   * lease. While the lease is live no other can be granted for the branch, so an outcome the
-   * decider records nothing for came after the run moved on (a cancel), as it can for the run's
-   * own lease, and is answered the same way.
+   * Records an attempt's outcome under its lease, admitted in the transaction that records it.
+   * The run's own lease admits it in core. A fanout branch's lease has its own key (P2-37), which
+   * core takes for the run's stream through the run domain's `fencedBy` (P2-R3d H3): the branch
+   * lease's exact fence and its current expiry, read in that transaction, and the run's branch
+   * still naming the lease there. A report that no longer holds its lease gets no receipt, so its
+   * pending head is dropped, never accepted.
    */
   async function recordOutcome(command: Command<Json>, fence: Fence, request?: { digest: Sha256 }) {
     if (!isBranchLease(fence.stream)) return engine.handle(command, fence, request);
-    if (!(await live(fence)).live) return { ok: false, error: "stale-fence" } as const;
-    return engine.handleBranchOutcome(command, fence, request);
+    return engine.handleBranch(command, fence, request);
   }
 
   /**
@@ -1747,7 +1758,9 @@ export function createDispatcher(options: DispatcherOptions) {
    * with the grant the transport proved for this very call (H8), so a pool removed from its grant
    * after hello is never claimed from. An MCP attempt also needs a worker whose hello says `mcp`,
    * or the local worker (`LOCAL_GRANT`, the only trusted grant: it shares the coordinator's
-   * process and so its MCP bindings).
+   * process and so its MCP bindings). And MCP runs only in a Docker sandbox behind the egress
+   * gateway (P2-R3d M6): the pool must offer Docker, and so must the worker. A worker's `mcp`
+   * says its Docker front started; a machine offering SSH as well never runs MCP over SSH.
    */
   function fits(
     grant: WorkerGrant,
@@ -1767,9 +1780,12 @@ export function createDispatcher(options: DispatcherOptions) {
       return false;
     const harnesses = said.hello.harnesses;
     if (!harnesses.includes("*") && !harnesses.includes(pool.harness)) return false;
+    if (!pool.mcp) return true;
     // An attempt whose profile names MCP servers (Wave 3b): only a worker whose sandboxes reach
-    // the coordinator's MCP gateway, as its hello says, or the coordinator's own local worker.
-    return !pool.mcp || said.hello.mcp === true || grant.trusted;
+    // the coordinator's MCP gateway, as its hello says, or the coordinator's own local worker,
+    // and only through Docker, in a pool and on a worker that both offer it (P2-R3d M6).
+    const docker = providers.includes("*") || providers.includes(MCP_PROVIDER);
+    return poolRunsMcp(pool.spec) && docker && (said.hello.mcp === true || grant.trusted);
   }
 
   /** Leases open per pool, with the grants in progress that have no record yet. */
@@ -1861,6 +1877,8 @@ export function createDispatcher(options: DispatcherOptions) {
     let grant: WorkerGrant | undefined;
     const active = await engine.active();
     for (const runId of target === undefined ? active : active.filter((id) => id === target)) {
+      // A run held for a worker (R3e N1) is that worker's, through `claimRun` for it, alone.
+      if (heldAway(await holderOf(runId), runId, worker, target)) continue;
       let v = await engine.view(runId);
       if (v && !engine.config(v.configDigest)) v = await engine.prepare(runId);
       if (!v || TERMINAL.has(v.status)) continue;
@@ -1893,6 +1911,37 @@ export function createDispatcher(options: DispatcherOptions) {
     }
     return undefined;
   }
+
+  /**
+   * The worker `runId` is held for (`heldFor`, R3e N1), read in `tx` when one is given: undefined
+   * when none, `null` when the lookup failed, which holds it for nobody.
+   */
+  async function holderOf(
+    runId: string,
+    tx?: StoreTransaction,
+  ): Promise<NodeId | null | undefined> {
+    if (!options.heldFor) return undefined;
+    try {
+      return (await (tx ? options.heldFor(runId, tx) : options.heldFor(runId))) ?? undefined;
+    } catch (error) {
+      onError(error);
+      return null;
+    }
+  }
+
+  /**
+   * Whether a hold keeps `worker`'s claim (cut to `target`, or for any run) from `runId`'s
+   * attempts (R3e N1): only the held worker's `claimRun` for that run takes them.
+   */
+  const heldAway = (
+    holder: NodeId | null | undefined,
+    runId: string,
+    worker: NodeId,
+    target: string | null | undefined,
+  ) => holder !== undefined && (holder === null || target !== runId || worker !== holder);
+
+  /** Handovers given up to a hold placed while they were prepared (R3e N1): no answer at all. */
+  const yielded = new WeakSet<Refused>();
 
   const notCoordinator = () => refuse("not_coordinator", "This node no longer grants leases.");
   const tooSlow = () =>
@@ -2013,11 +2062,14 @@ export function createDispatcher(options: DispatcherOptions) {
    */
   const handable =
     (record: AccessRecord, replay: boolean) =>
-    async (tx: StoreTransaction): Promise<"closed" | "taken" | "canceled" | undefined> => {
+    async (tx: StoreTransaction): Promise<"closed" | "taken" | "canceled" | "held" | undefined> => {
       const r = await accessIn(tx, record.leaseId);
       if (!r || r.closed || r.handingBack) return "closed";
       if (replay && r.renewed) return "taken";
-      return current(await runIn(tx, record.runId), record) ? undefined : "canceled";
+      if (!current(await runIn(tx, record.runId), record)) return "canceled";
+      // The run held for another worker meanwhile (R3e N1), read in this transaction.
+      const holder = await holderOf(record.runId, tx);
+      return heldAway(holder, record.runId, record.worker, record.claimTarget) ? "held" : undefined;
     };
 
   /**
@@ -2072,6 +2124,18 @@ export function createDispatcher(options: DispatcherOptions) {
       }
       if (refused.reason === "canceled")
         return abandon(h, lease, { why: "canceled", refusal: notTheRuns() }, replay);
+      // Held for another worker while this was prepared (R3e N1): handed back, so the attempt is
+      // offered again at once, to the worker it is held for. A fresh claim gets no assignment
+      // (`yielded`); a replay is told its lease was released.
+      if (refused.reason === "held") {
+        const refusal = refuse(
+          "stale_fence",
+          "The run is held for another worker: this assignment isn't handed out.",
+          { reason: "released" },
+        );
+        yielded.add(refusal);
+        return abandon(h, lease, { why: "released", refusal }, replay);
+      }
       // Someone else's to clean up: whoever closed the lease, or the worker that renewed it.
       return stale(
         await records.get(record.leaseId),
@@ -2306,7 +2370,8 @@ export function createDispatcher(options: DispatcherOptions) {
           ),
         });
       const done = await commit(h, record, opened.value, true);
-      if (!done.ok) return done;
+      // A hold placed while this was prepared took the attempt (R3e N1): this claim gets none.
+      if (!done.ok) return yielded.has(done) ? undefined : done;
       handedOut.set(leaseId, done.value.confirmed);
       return ok({ claimId, lease: done.value.lease, request, access: done.value.access });
     } finally {
@@ -2657,9 +2722,6 @@ export function createDispatcher(options: DispatcherOptions) {
             leaseId,
             outcome: body,
             ...(change ? { change } : {}),
-            // A branch's lease is checked by the decider, in the recording transaction, against
-            // the latest expiry this hold's renewals gave it (P2-R3a H9).
-            ...(isBranchLease(fence.stream) ? { leaseDeadline: held.expires } : {}),
           } as unknown as Json,
         },
         fence,
@@ -2920,8 +2982,9 @@ export function createDispatcher(options: DispatcherOptions) {
         // The receipt before the fence (ADR-0018): the same bytes get the first answer, even
         // after the lease ended; other bytes under this lease are refused.
         const receipt = await core.receipt(`outcome:${rec.leaseId}`);
-        // A branch's report was recorded on the run's stream, so its receipt names no worker;
-        // its request digest names the worker and the fence (P2-37).
+        // A branch's report is recorded under its lease, so its receipt names the worker (P2-R3d
+        // H3). One recorded before that names none; its request digest names the worker and the
+        // fence (P2-37).
         const by =
           receipt?.worker === worker ||
           (receipt?.worker === undefined && isBranchLease(rec.fence.stream));
@@ -3127,9 +3190,8 @@ export function createDispatcher(options: DispatcherOptions) {
       // even once the lease has ended (receipt first, as a report's).
       const earlier = await recorded();
       if (earlier) return earlier;
-      const state = await live(fence);
-      if (!state.live) return stale(rec, "The lease has ended.");
-      // Not a stale lease: the decider says `not_applicable` for both, and this one is final.
+      if (!(await live(fence)).live) return stale(rec, "The lease has ended.");
+      // Not a stale lease: the decider says `not_applicable` for it, and this one is final.
       if ((await engine.view(runId))?.fanout?.share !== "blackboard")
         return refuse("not_allowed", "This lease's fanout shares no blackboard.");
       const body = {
@@ -3138,8 +3200,6 @@ export function createDispatcher(options: DispatcherOptions) {
         leaseId,
         text,
         ...(previous === undefined ? {} : { previousDigest: previous }),
-        // Checked by the decider in the transaction that records the note (P2-R3a H9).
-        leaseDeadline: state.expires,
       } as const;
       const lapsedOrStale = (code: string) => code === "not_applicable" || code === LEASE_LAPSED;
       const preview = await engine.preview(runId, body, SYSTEM.scheduler);
@@ -3147,11 +3207,12 @@ export function createDispatcher(options: DispatcherOptions) {
         return lapsedOrStale(preview.refusal.code)
           ? stale(rec, preview.refusal.message)
           : refuse("invalid_report", preview.refusal.message);
-      // The receipt keeps what the worker said, not the deadline it was admitted under, so an
-      // identical retry is the same request.
-      const handled = await engine.handle(
+      // Admitted under the branch's lease in the transaction that records it (P2-R3d H3): its
+      // fence and current expiry, and the branch still holding it. The receipt keeps what the
+      // worker said, so an identical retry is the same request.
+      const handled = await engine.handleBranch(
         { key, stream: runStream(runId), actor: SYSTEM.scheduler, body: body as unknown as Json },
-        undefined,
+        fence,
         { digest: requestDigest({ worker, leaseId, note: said }) },
       );
       if (!handled.ok) {
