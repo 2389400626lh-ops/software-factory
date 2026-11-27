@@ -221,12 +221,14 @@ export async function liveLease(store: EventStore, leaseId: string, now: number)
 }
 
 /**
- * Where an attempt's sandbox reaches the git proxy from: a relayed worker's relay and a sandbox on
- * this host's loopback reach it on loopback; a Docker box on this host, from the bridge.
+ * Where an attempt's sandbox reaches the git proxy from: always loopback (P2-R2a H1). A coordinator
+ * serving workers runs no agent itself, and each worker lane reaches the proxy from this host's
+ * loopback or through its relay's: a relayed worker's relay dials the data plane; on this host,
+ * the Docker egress gateway forwards to loopback (a bridge address is refused by its allowlist),
+ * an SSH box's reverse tunnel ends on loopback, and the local provider is loopback.
  */
-export function gitReach(request: AgentStageRequest, worker: WorkerGrant): "loopback" | "docker" {
-  if (worker.relay) return "loopback";
-  return request.pool.spec.providers.some((p) => p.type === "docker") ? "docker" : "loopback";
+export function gitReach(_request: AgentStageRequest, _worker: WorkerGrant): "loopback" | "docker" {
+  return "loopback";
 }
 
 /** What each lease gets (ADR-0014, ADR-0018): its git session, its model token, its relay grant. */

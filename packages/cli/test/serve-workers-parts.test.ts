@@ -284,12 +284,14 @@ describe("the node list", () => {
     expect(list.nodes()[0]?.state).toBe("gone");
   });
 
-  it("puts a relayed worker's git session on loopback, a Docker box's on the bridge", () => {
+  // P2-R2a H1: a Unix Docker worker was given a bridge session, which its gateway refuses.
+  it("puts every worker's git session on loopback: a relayed one's, and a Docker box's on this host", () => {
     const request = (type: string) =>
       ({ pool: { name: "p", spec: { providers: [{ type }] } } }) as never;
     const grant = (relay: boolean) => ({ relay }) as WorkerGrant;
     expect(gitReach(request("docker"), grant(true))).toBe("loopback");
-    expect(gitReach(request("docker"), grant(false))).toBe("docker");
+    expect(gitReach(request("docker"), grant(false))).toBe("loopback");
+    expect(gitReach(request("ssh"), grant(false))).toBe("loopback");
     expect(gitReach(request("local"), grant(false))).toBe("loopback");
   });
 
