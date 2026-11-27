@@ -1,7 +1,7 @@
 import { useNavigate } from "@tanstack/react-router";
 import { RunningNow, type RunningTask } from "@/components/ui/running-now";
 import { toast } from "@/components/ui/toaster";
-import { useFactory, useMe, useRuns } from "@/data/react";
+import { useCaps, useFactory, useMe, useRuns } from "@/data/react";
 import type { RunSummary } from "@/model/types";
 
 const RUNNING = new Set([
@@ -45,7 +45,7 @@ export function RunningPill() {
   const me = useMe();
   const navigate = useNavigate();
   const { client } = useFactory();
-  const can = client.capabilities.actions;
+  const can = useCaps().actions;
   const tasks = (runs.data ?? [])
     .map((r) => taskOf(r, me.id))
     .filter((t): t is RunningTask => t !== null)

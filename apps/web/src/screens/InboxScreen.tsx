@@ -16,6 +16,7 @@ import { TextArea } from "@/components/ui/text-area";
 import { toast } from "@/components/ui/toaster";
 import { type ConnectionState, NOT_AVAILABLE, type RunAction } from "@/data/client";
 import {
+  useCapsFor,
   useConnection,
   useFactory,
   useInbox,
@@ -45,7 +46,7 @@ import {
   toggleSelected,
   triageOrder,
 } from "@/model/inbox";
-import { phaseOf } from "@/model/phase";
+import { phaseOf, retryActionOf } from "@/model/phase";
 import { BLOCKED } from "@/model/states";
 import type { InboxItem, Principal, RunSummary, SemanticState } from "@/model/types";
 import { usePrefs } from "@/theme/prefs";
@@ -53,6 +54,7 @@ import { usePrefs } from "@/theme/prefs";
 type Prompt =
   | { kind: "answer" | "guide"; item: InboxItem }
   | { kind: "request_changes" | "reject"; item: InboxItem }
+  | { kind: "retry_effect"; item: InboxItem }
   | null;
 
 /** Typing in a field or working in a dialog must never trigger triage keys. */
@@ -128,6 +130,17 @@ export function InboxScreen() {
 
   const byId = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
 
+  // What this viewer may do on each row's run: their role (team mode) and this node (a replica
+  // takes no action). Solo mode: the client's capabilities, unchanged.
+  const capsFor = useCapsFor();
+  const requesters = useMemo(
+    () => new Map((runs.data ?? []).map((r) => [r.id, r.requesterId])),
+    [runs.data],
+  );
+  const rowCaps = useCallback(
+    (item: InboxItem) => capsFor(requesters.get(item.runId)),
+    [capsFor, requesters],
+  );
   const caps = client.capabilities;
   const open = useCallback(
     (item: InboxItem) =>
@@ -148,13 +161,16 @@ export function InboxScreen() {
         open(item);
         return;
       }
-      if (!caps.decide) {
-        toast.info("Approving isn't available yet", { description: NOT_AVAILABLE });
+      const mayDecide = rowCaps(item);
+      if (!mayDecide.decide) {
+        toast.info("You can't approve this here", {
+          description: mayDecide.why?.decide ?? NOT_AVAILABLE,
+        });
         return;
       }
       if (item.approval) {
         // An agent run's approval: the server said whether this viewer may decide, and why not
-        const can = rowDecision(item, "approve", caps);
+        const can = rowDecision(item, "approve", mayDecide);
         if (!can.enabled) {
           toast.info("You can't approve this", { description: can.reason });
           return;
@@ -197,7 +213,7 @@ export function InboxScreen() {
         });
       else toast.error("Can't approve", { description: r.error });
     },
-    [client, open, caps],
+    [client, open, rowCaps],
   );
 
   const runAction = useCallback(
@@ -216,6 +232,9 @@ export function InboxScreen() {
       if (item.section !== "blocked" || !item.blocked) return open(item);
       const action = BLOCKED[item.blocked.reason].action.id;
       if (action === "guide") return setPrompt({ kind: "guide", item });
+      // ADR-0018: the effect's own key, looked up first, so it can't happen twice
+      if (action === "retry" && item.blocked.reason === "outcome_unknown")
+        return setPrompt({ kind: "retry_effect", item });
       if (action === "connect") {
         const r = await client.act(item.runId, { kind: "connect", connection: "sentry" });
         if (r.ok)
@@ -386,18 +405,23 @@ export function InboxScreen() {
                   decisions={
                     item.approval
                       ? {
-                          approve: rowDecision(item, "approve", caps),
-                          request_changes: rowDecision(item, "request_changes", caps),
-                          reject: rowDecision(item, "reject", caps),
+                          approve: rowDecision(item, "approve", rowCaps(item)),
+                          request_changes: rowDecision(item, "request_changes", rowCaps(item)),
+                          reject: rowDecision(item, "reject", rowCaps(item)),
                         }
                       : undefined
                   }
                   answer={
                     item.section === "questions" && item.actions
-                      ? rowAnswer(item, caps, { id: me.id, ownerId: client.ownerId })
+                      ? rowAnswer(item, rowCaps(item), { id: me.id, ownerId: client.ownerId })
                       : undefined
                   }
-                  canAct={actionAllowed(item, caps.actions, caps.decide)}
+                  canAct={actionAllowed(item, rowCaps(item).actions, rowCaps(item).decide)}
+                  // The client could, but this viewer's role or this node can't: no button
+                  hideAction={
+                    actionAllowed(item, caps.actions, caps.decide) &&
+                    !actionAllowed(item, rowCaps(item).actions, rowCaps(item).decide)
+                  }
                 />
               ))}
             </ul>
@@ -429,7 +453,26 @@ export function InboxScreen() {
         </span>
       </footer>
 
-      {prompt && (
+      {prompt?.kind === "retry_effect" && (
+        <RetryEffectDialog
+          item={prompt.item}
+          onClose={() => setPrompt(null)}
+          onSend={async (effect) => {
+            const r = await client.act(
+              prompt.item.runId,
+              effect ? { kind: "retry", effect } : { kind: "retry" },
+            );
+            if (r.ok) {
+              toast.success("Checking first, then retrying", {
+                description: effect ? `Under the same key: ${effect}` : undefined,
+              });
+              setPrompt(null);
+            } else toast.error("Not retried", { description: r.error });
+          }}
+        />
+      )}
+
+      {prompt && prompt.kind !== "retry_effect" && (
         <PromptDialog
           prompt={prompt}
           onClose={() => setPrompt(null)}
@@ -483,6 +526,8 @@ type RowProps = {
   onAction: () => void;
   /** The client can carry out the row's main action */
   canAct: boolean;
+  /** The client could, but not for this viewer's role or on this node: the button isn't shown */
+  hideAction?: boolean;
   /** Agent-run approvals: request changes or reject from the row, with a comment */
   onSendBack: (kind: "request_changes" | "reject") => void;
   /** Agent-run approvals: what the server lets this viewer do, each with its reason when not */
@@ -508,7 +553,13 @@ const CONNECTION: Record<ConnectionState, string> = {
   offline: "offline",
 };
 
-const RUN_HERE: ReadonlySet<string> = new Set(["guide", "connect", "rerun_gate", "reroute"]);
+const RUN_HERE: ReadonlySet<string> = new Set([
+  "guide",
+  "connect",
+  "rerun_gate",
+  "reroute",
+  "retry",
+]);
 
 /** Gate asks open on the Gates tab; everything else on the decision view. */
 function tabFor(item: InboxItem): "gates" | "decision" {
@@ -535,7 +586,7 @@ function actionAllowed(
       return actions.has("rerun_gate");
     case "blocked": {
       if (!item.blocked) return false;
-      // guide, connect, rerun_gate and reroute run here; any other action opens the run
+      // guide, connect, rerun_gate, reroute and retry run here; any other action opens the run
       const id = BLOCKED[item.blocked.reason].action.id;
       return !RUN_HERE.has(id) || actions.has(id as RunAction["kind"]);
     }
@@ -555,6 +606,7 @@ function InboxRow({
   onOpen,
   onAction,
   canAct,
+  hideAction = false,
   onSendBack,
   decisions,
   answer,
@@ -685,17 +737,20 @@ function InboxRow({
         </div>
       </div>
       <div className="sf-row__actions">
-        {item.section === "approvals" && !channel && (!decisions || hasAction("approve")) && (
-          <Button
-            size="sm"
-            variant={oneClick && mine && canAct ? "primary" : "secondary"}
-            onClick={onApprove}
-            disabled={(decisions ? !decisions.approve.enabled : !mine) || !canAct}
-            title={canAct ? undefined : NOT_AVAILABLE}
-          >
-            {item.approval?.plan ? "Review plan" : oneClick ? "Approve" : "Decide"} <Kbd>A</Kbd>
-          </Button>
-        )}
+        {item.section === "approvals" &&
+          !channel &&
+          !hideAction &&
+          (!decisions || hasAction("approve")) && (
+            <Button
+              size="sm"
+              variant={oneClick && mine && canAct ? "primary" : "secondary"}
+              onClick={onApprove}
+              disabled={(decisions ? !decisions.approve.enabled : !mine) || !canAct}
+              title={canAct ? undefined : NOT_AVAILABLE}
+            >
+              {item.approval?.plan ? "Review plan" : oneClick ? "Approve" : "Decide"} <Kbd>A</Kbd>
+            </Button>
+          )}
         {item.section === "approvals" &&
           decisions &&
           !channel &&
@@ -730,12 +785,12 @@ function InboxRow({
             Answer
           </Button>
         )}
-        {(item.section === "inconclusive" || item.section === "overrides") && (
+        {(item.section === "inconclusive" || item.section === "overrides") && !hideAction && (
           <Button size="sm" variant="secondary" onClick={onAction} disabled={!canAct}>
             Re-run gate
           </Button>
         )}
-        {item.section === "blocked" && item.blocked && (
+        {item.section === "blocked" && item.blocked && !hideAction && (
           <Button size="sm" variant="secondary" onClick={onAction} disabled={!mine || !canAct}>
             {BLOCKED[item.blocked.reason].action.label}
           </Button>
@@ -752,8 +807,89 @@ function InboxRow({
   );
 }
 
+/**
+ * Retry an effect whose outcome is unknown (ADR-0018): what happened, the effect's key, and why
+ * retrying can't carry it out twice. The key isn't on the Inbox row; it comes from the run.
+ */
+function RetryEffectDialog({
+  item,
+  onClose,
+  onSend,
+}: {
+  item: InboxItem;
+  onClose: () => void;
+  onSend: (effect: string | undefined) => void;
+}) {
+  const { client } = useFactory();
+  const [effect, setEffect] = useState<{ loaded: boolean; key?: string }>({ loaded: false });
+  useEffect(() => {
+    let alive = true;
+    client.getRun(item.runId).then(
+      (run) => {
+        if (!alive) return;
+        const key = run ? retryActionOf(run).effect : undefined;
+        setEffect(key ? { loaded: true, key } : { loaded: true });
+      },
+      () => alive && setEffect({ loaded: true }),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [client, item.runId]);
+  return (
+    <Dialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title="Check, then retry"
+      description={`${item.title}: ${item.blocked?.detail ?? ""}`}
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            disabled={!effect.loaded}
+            data-retry-effect={effect.key ?? ""}
+            onClick={() => onSend(effect.key)}
+          >
+            Check, then retry
+          </Button>
+        </>
+      }
+    >
+      <div className="sf-stack" data-outcome-unknown>
+        <p>
+          The factory asked for this and couldn't tell whether it happened: the connection failed
+          before an answer, and looking it up didn't settle it.
+        </p>
+        <p>
+          Retrying looks it up again first, and asks for it again only if it didn't happen, under
+          the same idempotency key. It can't happen twice.
+        </p>
+        {effect.loaded ? (
+          effect.key ? (
+            <p className="sf-muted">
+              Effect <code className="sf-mono">{effect.key}</code>
+            </p>
+          ) : (
+            <p className="sf-muted">
+              The effect's key isn't in this run's history; the factory retries the effect the run
+              is blocked on.
+            </p>
+          )
+        ) : (
+          <Skeleton height={18} width="60%" />
+        )}
+      </div>
+    </Dialog>
+  );
+}
+
+type TextPrompt = Exclude<NonNullable<Prompt>, { kind: "retry_effect" }>;
+
 const PROMPT: Record<
-  NonNullable<Prompt>["kind"],
+  TextPrompt["kind"],
   { title: string; label: string; hint: string; send: string; min: number }
 > = {
   answer: {
@@ -791,7 +927,7 @@ function PromptDialog({
   onClose,
   onSend,
 }: {
-  prompt: NonNullable<Prompt>;
+  prompt: TextPrompt;
   onClose: () => void;
   onSend: (text: string) => void;
 }) {

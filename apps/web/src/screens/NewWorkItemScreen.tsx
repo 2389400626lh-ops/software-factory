@@ -5,8 +5,10 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { WorkItemForm } from "@/components/agent/WorkItemForm";
+import { EmptyState } from "@/components/ui/empty-state";
 import { toast } from "@/components/ui/toaster";
-import { useFactory, useWorkflows } from "@/data/react";
+import { useFactory, useNode, useViewer, useWorkflows } from "@/data/react";
+import { isReplica, mayCreateWork, replicaText, roleNeeded } from "@/model/access";
 import {
   canSubmit,
   EMPTY_DRAFT,
@@ -16,7 +18,28 @@ import {
   type WorkItemDraft,
 } from "@/model/work-item";
 
+/**
+ * Team mode: starting work needs the requester role, and a read replica starts nothing; both are
+ * told why instead of a form the server would refuse. Solo: the form, as before.
+ */
 export function NewWorkItemScreen() {
+  const viewer = useViewer();
+  const node = useNode();
+  if (!mayCreateWork(viewer, node))
+    return (
+      <div className="sf-page sf-page--narrow">
+        <EmptyState
+          title="You can't start work here"
+          text={isReplica(node) ? replicaText(node) : roleNeeded("work_items.create")}
+          action={<Link to="/work-items">Back to the work items</Link>}
+          tall
+        />
+      </div>
+    );
+  return <NewWorkItemForm />;
+}
+
+function NewWorkItemForm() {
   const { client } = useFactory();
   const navigate = useNavigate();
   const flows = useWorkflows();

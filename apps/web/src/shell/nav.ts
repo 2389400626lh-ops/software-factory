@@ -1,0 +1,51 @@
+/**
+ * The nav's entries, and which this client and this viewer get: an entry needs a capability the
+ * server has, and the team entries (Phase 2) need team mode, the node list a maintainer too.
+ */
+import type { Capabilities } from "../data/client.ts";
+import { maySeeNodes, type Viewer } from "../model/access.ts";
+
+export type NavPath =
+  | "/"
+  | "/runs"
+  | "/work-items"
+  | "/workflows"
+  | "/review"
+  | "/insights"
+  | "/runners"
+  | "/connections"
+  | "/team"
+  | "/nodes";
+
+type NavItem = {
+  to: NavPath;
+  label: string;
+  count?: "inbox" | "runs" | "review";
+  section?: "settings" | "team";
+  /** Shown only when the client has this */
+  needs?: "catalog" | "ledger" | "workItems" | "workflows";
+  /** Team mode only: to every member, or to those who may see the node list (maintainers) */
+  team?: "member" | "nodes";
+};
+
+const NAV: NavItem[] = [
+  { to: "/", label: "Needs you", count: "inbox" },
+  { to: "/runs", label: "Runs", count: "runs" },
+  { to: "/work-items", label: "Work items", needs: "workItems" },
+  { to: "/workflows", label: "Workflows", needs: "workflows" },
+  { to: "/review", label: "Review queue", count: "review", needs: "catalog" },
+  { to: "/insights", label: "Insights", needs: "ledger" },
+  { to: "/runners", label: "Runners", section: "settings", needs: "catalog" },
+  { to: "/connections", label: "Connections", section: "settings", needs: "catalog" },
+  { to: "/team", label: "Team", section: "team", team: "member" },
+  { to: "/nodes", label: "Nodes", section: "team", team: "nodes" },
+];
+
+/** The nav entries this client can serve, and in team mode those this viewer may open. */
+export const navItems = (caps: Capabilities, viewer?: Viewer): NavItem[] =>
+  NAV.filter(
+    (n) =>
+      (n.needs === undefined || caps[n.needs]) &&
+      (n.team === undefined ||
+        (viewer?.mode === "team" && (n.team === "member" || maySeeNodes(viewer)))),
+  );

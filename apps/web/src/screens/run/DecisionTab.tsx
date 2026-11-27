@@ -11,7 +11,7 @@ import { Kbd } from "@/components/ui/kbd";
 import { TextArea } from "@/components/ui/text-area";
 import { toast } from "@/components/ui/toaster";
 import { NOT_AVAILABLE } from "@/data/client";
-import { useDiffViewed, useFactory, useMe, usePeople } from "@/data/react";
+import { useCaps, useDiffViewed, useFactory, useMe, usePeople } from "@/data/react";
 import { plural } from "@/lib/format";
 import {
   bindingOf,
@@ -40,6 +40,7 @@ export function DecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: RunTab)
   const me = useMe();
   const people = usePeople();
   const { client } = useFactory();
+  const caps = useCaps(run.requesterId);
   const viewed = useDiffViewed(run.id);
   const [modal, setModal] = useState<Modal>(null);
   const [reason, setReason] = useState("");
@@ -61,7 +62,7 @@ export function DecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: RunTab)
   const hard = hardBlockers(check);
   const diffMissing = blockersBeforeReason.some((b) => b.code === "diff_not_opened");
   // API v0 has no decisions yet: the buttons stay visible but disabled, with the reason
-  const canDecide = client.capabilities.decide;
+  const canDecide = caps.decide;
   const canStart = canDecide && hard.length === 0 && !diffMissing;
   const canSendBack = canDecide && (run.policy?.eligible.includes(me.id) ?? false);
   const waiting = run.state === "awaiting_approval";

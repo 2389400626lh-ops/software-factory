@@ -7,7 +7,7 @@ import { LimitsView } from "@/components/agent/LimitsView";
 import { Section } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toaster";
-import { useFactory, useNow } from "@/data/react";
+import { useCaps, useFactory, useNow } from "@/data/react";
 import { clock, minutes, money, relative } from "@/lib/format";
 import { spendAgainst } from "@/model/estimate";
 import { limitRows } from "@/model/limits";
@@ -165,7 +165,7 @@ function AgentSandbox({ run }: { run: RunDetail }) {
 
 export function SandboxTab({ run }: { run: RunDetail }) {
   const { client } = useFactory();
-  const can = client.capabilities.actions;
+  const can = useCaps(run.requesterId).actions;
   const sb = run.sandbox;
   if (run.stageRuns) return <AgentSandbox run={run} />;
   if (!sb) return <p className="sf-muted">No sandbox has been leased for this run.</p>;

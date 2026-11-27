@@ -13,6 +13,7 @@ export function BlockedActions({
   actions,
   noRetry,
   busy = false,
+  none = "Nothing here can clear this block from this client.",
   onAction,
 }: {
   reason: string;
@@ -24,6 +25,8 @@ export function BlockedActions({
   /** Why there is no "Try again", when there isn't */
   noRetry?: string;
   busy?: boolean;
+  /** Why there is no action at all (Phase 2: the viewer's role, or a read-only replica) */
+  none?: string;
   onAction: (id: BlockedActionId) => void;
 }) {
   return (
@@ -64,7 +67,7 @@ export function BlockedActions({
           </ul>
         </>
       ) : (
-        <p className="sf-muted">Nothing here can clear this block from this client.</p>
+        <p className="sf-muted">{none}</p>
       )}
     </div>
   );

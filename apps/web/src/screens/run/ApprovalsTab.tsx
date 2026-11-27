@@ -6,7 +6,7 @@
 import type { ApprovalView } from "@agentrail/contracts";
 import { LineComments } from "@/components/agent/LineComments";
 import { Hash, Section } from "@/components/bits";
-import { useFactory, useNow, usePeople } from "@/data/react";
+import { useCaps, useNow, usePeople } from "@/data/react";
 import { clock, relative } from "@/lib/format";
 import { bindingOf, exclusionFor, explainBinding, quorumStatus } from "@/model/approval";
 import { approvalAvailability, exclusionReason, quorumOf } from "@/model/decisions";
@@ -36,7 +36,7 @@ const DECISION: Record<string, string> = {
  * viewer may decide.
  */
 function ServerApprovals({ run, approvals }: { run: RunDetail; approvals: ApprovalView[] }) {
-  const { client } = useFactory();
+  const caps = useCaps(run.requesterId);
   const now = useNow(30_000);
   if (approvals.length === 0)
     return <p className="sf-muted">This run hasn't asked for an approval yet.</p>;
@@ -44,7 +44,7 @@ function ServerApprovals({ run, approvals }: { run: RunDetail; approvals: Approv
     <div className="sf-stack">
       {[...approvals].reverse().map((a) => {
         const status = STATUS[a.status];
-        const mine = approvalAvailability(a, client.capabilities);
+        const mine = approvalAvailability(a, caps);
         return (
           <Section
             key={a.approvalId}

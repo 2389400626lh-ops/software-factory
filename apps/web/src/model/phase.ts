@@ -122,6 +122,19 @@ export type BlockedAction = { id: BlockedActionId; label: string; hint: string }
 type BlockedInput = Pick<RunSummary, "state" | "blocked" | "stages">;
 
 /**
+ * The retry a blocked run takes: for `outcome_unknown`, the effect's own key (ADR-0018), so the
+ * factory looks it up first and never carries it out twice.
+ */
+export function retryActionOf(run: Pick<RunSummary, "blocked">): {
+  kind: "retry";
+  effect?: string;
+} {
+  return run.blocked?.reason === "outcome_unknown" && run.blocked.effect
+    ? { kind: "retry", effect: run.blocked.effect }
+    : { kind: "retry" };
+}
+
+/**
  * Does `retry` apply? The engine refuses it on a gate failure ("Gate failures need guidance, a
  * waiver or a rejection, not a retry"), except on a blocked `verify_live`, where it watches the
  * live checks again with a new window.
@@ -151,14 +164,22 @@ export function blockedActions(
   if (run.state !== "blocked" || !run.blocked) return [];
   const out: BlockedAction[] = [];
   if (actions.has("retry") && retryApplies(run))
-    out.push({
-      id: "retry",
-      label: "Try again",
-      hint:
-        run.blocked.reason === "gate_failed"
-          ? "Watches the checks on the merge commit again, with a new window."
-          : "Picks up where the run stopped, once what blocked it is fixed.",
-    });
+    out.push(
+      run.blocked.reason === "outcome_unknown"
+        ? {
+            id: "retry",
+            label: "Check, then retry",
+            hint: `Looks up whether ${run.blocked.effect ? `${run.blocked.effect} ` : "the effect "}already happened, then tries it again under the same key only if it didn't: it can't happen twice.`,
+          }
+        : {
+            id: "retry",
+            label: "Try again",
+            hint:
+              run.blocked.reason === "gate_failed"
+                ? "Watches the checks on the merge commit again, with a new window."
+                : "Picks up where the run stopped, once what blocked it is fixed.",
+          },
+    );
   if (actions.has("guide") && run.blocked.reason !== "needs_connection")
     out.push({
       id: "guide",
