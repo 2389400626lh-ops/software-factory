@@ -1,0 +1,10 @@
+# INVALID: A spawn stage allowed more than 50 children. The cap is checked before any child is created, and 50 is the most.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: epic.split, version: 1 }
+spec:
+  artifacts:
+    tasks: { type: factory/tasks }
+  stages:
+    - { id: plan, kind: agent, outputs: [tasks] }
+    - { id: split, kind: spawn, template: dev.issue-to-pr, from: plan.tasks, max_children: 51 }

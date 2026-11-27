@@ -1,0 +1,8 @@
+{
+  "kind": "Event",
+  "why": "Live guidance written by an agent. Only a person may steer a run.",
+  "error": {
+    "pointer": "/actor/kind",
+    "keyword": "const"
+  }
+}

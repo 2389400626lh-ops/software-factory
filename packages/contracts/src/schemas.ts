@@ -41,6 +41,9 @@ import stageSchema from "../../../schemas/v1beta1/stage.schema.json" with { type
 import taskProfileSchema from "../../../schemas/v1beta1/task-profile.schema.json" with {
   type: "json",
 };
+import teamPolicySchema from "../../../schemas/v1beta1/team-policy.schema.json" with {
+  type: "json",
+};
 import userSchema from "../../../schemas/v1beta1/user.schema.json" with { type: "json" };
 import workItemSchema from "../../../schemas/v1beta1/work-item.schema.json" with { type: "json" };
 import workflowTemplateSchema from "../../../schemas/v1beta1/workflow-template.schema.json" with {
@@ -62,6 +65,7 @@ import type {
   RunSummary,
   Stage,
   TaskProfile,
+  TeamPolicy,
   User,
   WorkflowTemplate,
   WorkItem,
@@ -114,6 +118,7 @@ export interface SchemaTypes {
   LedgerEntry: LedgerEntry;
   Agent: Agent;
   User: User;
+  TeamPolicy: TeamPolicy;
 }
 
 export type SchemaKind = keyof SchemaTypes;
@@ -165,6 +170,7 @@ const SCHEMAS: readonly SchemaEntry[] = [
   entry("ledger-entry", ledgerEntrySchema, "LedgerEntry"),
   entry("agent", agentSchema, "Agent"),
   entry("user", userSchema, "User"),
+  entry("team-policy", teamPolicySchema, "TeamPolicy"),
 ];
 
 const DOCUMENT_KINDS: ReadonlySet<string> = new Set<DocumentKind>([

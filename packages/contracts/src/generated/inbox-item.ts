@@ -26,6 +26,7 @@ import type {
   WorkItemLink,
   WorkflowLink,
 } from "./run-summary.ts";
+import type { Role } from "./user.ts";
 
 /**
  * Read model: one row of the Inbox ('Needs you'). It carries enough to decide a low-risk item
@@ -204,4 +205,40 @@ export type BlockedInboxItem = InboxItemBase & {
 export type ReturnedInboxItem = InboxItemBase & {
   kind?: "returned";
   returned: Returned;
+};
+
+/**
+ * The scheduled findings report as an Inbox row (architecture plan §5.12, self-improvement step
+ * 1): what the ledger shows for the last window. It is about no run, so it is not an InboxItem
+ * (whose rows all name a run) and GET inbox doesn't return it: TEAM_API_ROUTES.findingsReports
+ * does, and the Inbox shows the newest beside the run rows. Its bytes are blobs.
+ */
+export type FindingsReportInboxItem = {
+  id: Id;
+  kind: "findings_report";
+  title: string;
+  /** One plain sentence, such as '7 findings in the week to 24 November'. */
+  why: string;
+  since: Timestamp;
+  /** True when the viewer holds one of the audience's roles. */
+  mine: boolean;
+  /** Who it is for: maintainers and admins in team mode; the owner in solo mode. */
+  audience: Role[];
+  report: FindingsReportRef;
+  actions: InboxAction[];
+};
+
+/** One findings report as findings.reported recorded it. */
+export type FindingsReportRef = {
+  reportId: Id;
+  /** The ledger window mined, start inclusive, end exclusive. */
+  window: {
+    from: Timestamp;
+    to: Timestamp;
+  };
+  /** The report as Markdown (text/markdown), served by GET blobs/:hash. */
+  markdown: Sha256;
+  /** The same report as JSON (application/json), as factory findings --json writes it. */
+  json: Sha256;
+  findings: number;
 };

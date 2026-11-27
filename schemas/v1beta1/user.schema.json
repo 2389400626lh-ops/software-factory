@@ -254,6 +254,143 @@
         }
       }
     },
+    "SpendScope": {
+      "description": "Whose spend limit a window belongs to (ADR-0019): a workflow's (factory.yaml budgets.workflows), a directory group's (Group.budgets), the repository's own (factory.yaml budgets.daily and budgets.monthly), or the team's (team policy budgets). Admission checks them in that order.",
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["workflow", "group", "factory", "team"]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": { "kind": { "const": "workflow" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/WorkflowSpendScope"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": { "kind": { "const": "group" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/GroupSpendScope"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": { "kind": { "const": "factory" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/FactorySpendScope"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": { "kind": { "const": "team" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/TeamSpendScope"
+          }
+        }
+      ]
+    },
+    "WorkflowSpendScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "name"],
+      "properties": {
+        "kind": {
+          "const": "workflow"
+        },
+        "name": {
+          "$ref": "common.schema.json#/$defs/Name"
+        }
+      }
+    },
+    "GroupSpendScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": {
+          "const": "group"
+        },
+        "id": {
+          "$ref": "#/$defs/GroupId"
+        }
+      }
+    },
+    "FactorySpendScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "const": "factory"
+        }
+      }
+    },
+    "TeamSpendScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "const": "team"
+        }
+      }
+    },
+    "BudgetBlock": {
+      "description": "Why a run was refused at admission (blocked as budget_exceeded, ADR-0019): the first window it would go over, what is spent and held in it, and the estimate that didn't fit. Admitted again on a retry, an over-budget retry by the scope's owner, or when the window ends.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "window", "limitUsd", "spentUsd", "reservedUsd", "expectedUsd"],
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/SpendScope"
+        },
+        "window": {
+          "type": "string",
+          "enum": ["daily", "monthly"]
+        },
+        "limitUsd": {
+          "type": "number",
+          "minimum": 0
+        },
+        "spentUsd": {
+          "description": "Spend recorded in the window.",
+          "type": "number",
+          "minimum": 0
+        },
+        "reservedUsd": {
+          "description": "What open runs still hold in the window: each one's reservation less what it has spent.",
+          "type": "number",
+          "minimum": 0
+        },
+        "expectedUsd": {
+          "description": "What this run would reserve: its estimate, capped by its own cost limit. Admission again uses this.",
+          "type": "number",
+          "minimum": 0
+        },
+        "endsAt": {
+          "description": "When the window ends and the run is admitted again on its own.",
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        }
+      }
+    },
     "PublicUser": {
       "description": "A user as people without 'read_restricted' see them in GET users: everything but the bound identities.",
       "type": "object",

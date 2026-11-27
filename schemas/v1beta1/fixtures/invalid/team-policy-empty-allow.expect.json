@@ -1,0 +1,8 @@
+{
+  "kind": "TeamPolicy",
+  "why": "An allow list with no entries. Allowing nothing would stop every run; leave the key out to allow anything.",
+  "error": {
+    "pointer": "/spec/allow/harnesses",
+    "keyword": "minItems"
+  }
+}

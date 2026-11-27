@@ -43,6 +43,14 @@
     "taskKind": {
       "$ref": "#/$defs/TaskKind"
     },
+    "groups": {
+      "description": "The directory groups owning the run's repository when the run finished (team mode), for Insights by group. A later regrouping doesn't move it. Absent in solo mode and on entries written before Phase 2 Wave 4.",
+      "type": "array",
+      "items": {
+        "$ref": "user.schema.json#/$defs/GroupId"
+      },
+      "uniqueItems": true
+    },
     "source": {
       "$ref": "#/$defs/ChangeSource"
     },

@@ -1,0 +1,35 @@
+{
+  "apiVersion": "factory/v1beta1",
+  "kind": "TeamPolicy",
+  "description": "Synthetic team policy following ADR-0019: every floor, allow list and the team-wide budget, once each.",
+  "spec": {
+    "floors": {
+      "gates": [
+        { "kind": "builtin.secret_scan", "enforcement": "hard_mandatory", "required": true },
+        { "kind": "builtin.protected_paths", "enforcement": "hard_mandatory" },
+        { "kind": "command", "enforcement": "soft_mandatory" },
+        { "kind": "llm_judge", "enforcement": "advisory" }
+      ],
+      "approvals": {
+        "exclude": ["requester", "run_initiator", "agent", "last_pusher"],
+        "min_count": 1,
+        "before_effectors": ["github.merge_pull_request"]
+      },
+      "never_auto": {
+        "tiers": ["high"],
+        "classes": ["deps"],
+        "paths": ["infra/**", ".github/workflows/**"]
+      }
+    },
+    "allow": {
+      "harnesses": ["claude-code", "codex"],
+      "providers": ["anthropic", "openai"],
+      "models": ["anthropic/*", "openai/gpt-6.2*"],
+      "profiles": ["bugfix-small", "docs"]
+    },
+    "budgets": {
+      "daily": { "max_cost_usd": 150 },
+      "monthly": { "max_cost_usd": 2000 }
+    }
+  }
+}

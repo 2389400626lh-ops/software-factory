@@ -581,6 +581,91 @@
         }
       },
       "unevaluatedProperties": false
+    },
+    "FindingsReportInboxItem": {
+      "description": "The scheduled findings report as an Inbox row (architecture plan §5.12, self-improvement step 1): what the ledger shows for the last window. It is about no run, so it is not an InboxItem (whose rows all name a run) and GET inbox doesn't return it: TEAM_API_ROUTES.findingsReports does, and the Inbox shows the newest beside the run rows. Its bytes are blobs.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "title", "why", "since", "mine", "audience", "report", "actions"],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "kind": {
+          "const": "findings_report"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "why": {
+          "description": "One plain sentence, such as '7 findings in the week to 24 November'.",
+          "type": "string",
+          "minLength": 1
+        },
+        "since": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "mine": {
+          "description": "True when the viewer holds one of the audience's roles.",
+          "type": "boolean"
+        },
+        "audience": {
+          "description": "Who it is for: maintainers and admins in team mode; the owner in solo mode.",
+          "type": "array",
+          "items": {
+            "$ref": "user.schema.json#/$defs/Role"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "report": {
+          "$ref": "#/$defs/FindingsReportRef"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/InboxAction"
+          }
+        }
+      }
+    },
+    "FindingsReportRef": {
+      "description": "One findings report as findings.reported recorded it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reportId", "window", "markdown", "json", "findings"],
+      "properties": {
+        "reportId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "window": {
+          "description": "The ledger window mined, start inclusive, end exclusive.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["from", "to"],
+          "properties": {
+            "from": {
+              "$ref": "common.schema.json#/$defs/Timestamp"
+            },
+            "to": {
+              "$ref": "common.schema.json#/$defs/Timestamp"
+            }
+          }
+        },
+        "markdown": {
+          "description": "The report as Markdown (text/markdown), served by GET blobs/:hash.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "json": {
+          "description": "The same report as JSON (application/json), as factory findings --json writes it.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "findings": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
     }
   }
 }
