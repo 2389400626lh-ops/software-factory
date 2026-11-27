@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,6 +35,7 @@ type route struct {
 	TLS   *gatewayTLS `json:"tls,omitempty"`
 	Host  string      `json:"host"`
 	Token string      `json:"token,omitempty"`
+	Relay bool        `json:"relay,omitempty"`
 }
 
 type connectRoute struct {
@@ -60,6 +62,9 @@ func (r route) port() (string, error) {
 	if r.Token == placeholder || (host == "gateway.factory.internal" && r.Token == "") {
 		return "", errors.New("unresolved binding")
 	}
+	if r.Relay && (r.TLS != nil || r.Token == "") {
+		return "", errors.New("worker relay requires a model binding")
+	}
 	for _, c := range r.Token {
 		if c < 33 || c > 126 {
 			return "", errors.New("invalid binding")
@@ -84,6 +89,22 @@ func validAuth(h http.Header, bound bool) bool {
 	}
 	scheme, value, ok := strings.Cut(auth[0], " ")
 	return ok && strings.EqualFold(scheme, "Bearer") && value == placeholder
+}
+
+// The relay validates the full service path itself. At the gateway, choose the
+// credential policy using only literal routing segments and unambiguous paths.
+func relayAuth(path string, h http.Header) bool {
+	parts := strings.Split(strings.TrimSuffix(path, "/"), "/")
+	for _, part := range parts[1:] {
+		decoded, err := url.PathUnescape(part)
+		if err != nil || decoded == "" || decoded == "." || decoded == ".." ||
+			strings.ContainsAny(decoded, "/\\\x00") {
+			return false
+		}
+	}
+	return (strings.HasPrefix(path, "/git/") && validAuth(h, false)) ||
+		((strings.HasPrefix(path, "/model/openai/") || strings.HasPrefix(path, "/model/anthropic/")) &&
+			validAuth(h, true))
 }
 
 func handler(r route, target string, transport http.RoundTripper) http.Handler {
@@ -120,7 +141,11 @@ func handler(r route, target string, transport http.RoundTripper) http.Handler {
 			http.Error(w, "factory: egress denied", http.StatusForbidden)
 			return
 		}
-		if !validAuth(req.Header, r.Token != "" && !mcp) {
+		valid := validAuth(req.Header, r.Token != "" && !mcp)
+		if r.Relay {
+			valid = relayAuth(req.URL.EscapedPath(), req.Header)
+		}
+		if !valid {
 			http.Error(w, "factory: invalid gateway credentials", http.StatusForbidden)
 			return
 		}
