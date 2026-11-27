@@ -299,6 +299,8 @@ export type Current =
       effect?: string;
       /** For `needs_connection`: the MCP server whose connection is missing. */
       connection?: string;
+      /** For `needs_connection`: whose grant it needs, the requester's (`own`) or the team's. */
+      connectionScope?: "own" | "team";
     }
   | { kind: "none" };
 
@@ -554,6 +556,9 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           ...(s.lastPassId === undefined ? {} : { passId: s.lastPassId }),
           ...(p.blocked?.effect === undefined ? {} : { effect: p.blocked.effect }),
           ...(p.blocked?.connection === undefined ? {} : { connection: p.blocked.connection }),
+          ...(p.blocked?.connectionScope === undefined
+            ? {}
+            : { connectionScope: p.blocked.connectionScope }),
         };
       } else if (p.to === "running" && p.reason === "effect_retried" && p.stage) {
         // A person retried the effect the run was blocked on: its stage is current again.

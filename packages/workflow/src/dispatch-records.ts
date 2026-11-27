@@ -35,6 +35,13 @@ export type AccessRecord = {
   fence: Fence;
   worker: NodeId;
   claimId: string;
+  /**
+   * What the claim asked for (P2-R3a M2): one run's attempts (`claimRun`, its run id), or any
+   * run's (`null`). A claim id answers one scope, so a retry after a restart that asks for
+   * another is refused before anything is handed back. Absent on records from before Wave 3b:
+   * only the awarded run (`runId`) is known.
+   */
+  claimTarget?: string | null;
   runId: string;
   stage: StageInstance;
   pool: string;

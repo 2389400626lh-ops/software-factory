@@ -96,6 +96,41 @@ export function agentStageOf(
   return undefined;
 }
 
+/**
+ * The stage definition a pass over `stage`'s change runs as (P2-R3a M5), for the gate planner:
+ * a fanout branch's pass, the branch's own agent stage (`branchAgent`), with the `runner` nested
+ * in the fanout's `stage`; the merge's pass (the fanout's instance without a branch), the
+ * fanout's own definition, which names no runner of its own; any other stage, as it is.
+ * Undefined: no such stage, a branch of a stage that isn't a fanout, or a branch the fanout
+ * doesn't have.
+ */
+export function effectiveStage(
+  workflow: { definition: { spec: { stages: readonly Stage[] } } },
+  stage: StageInstance,
+): Stage | undefined {
+  const def = workflow.definition.spec.stages.find((s) => s.id === stage.id);
+  if (!def) return undefined;
+  if (stage.branch === undefined) return def;
+  if (def.kind !== "fanout" || !BRANCH.test(stage.branch)) return undefined;
+  return Number(stage.branch.slice(1)) <= widthOf(def) ? branchAgent(def) : undefined;
+}
+
+/**
+ * The runner a pass over `stage`'s change names (P2-R3a M5): its effective stage's own
+ * (`effectiveStage`), else the workflow's default, else the factory's. Undefined: none names one.
+ */
+export function passRunner(
+  workflow: {
+    definition: { spec: { stages: readonly Stage[]; defaults?: { runner?: string } } };
+    factoryDefaults: { runner?: string };
+  },
+  stage: StageInstance,
+): string | undefined {
+  const def = effectiveStage(workflow, stage);
+  const own = def && "runner" in def && typeof def.runner === "string" ? def.runner : undefined;
+  return own ?? workflow.definition.spec.defaults?.runner ?? workflow.factoryDefaults.runner;
+}
+
 /** The gates of every branch's pass: the fanout's, and its judge when selection asks one. */
 export function branchGates(fanout: FanoutStage): string[] {
   const out = [...(fanout.gates ?? [])];
@@ -270,6 +305,46 @@ export type BlackboardNote = {
 
 export const BLACKBOARD_NOTE_CHARS = 2000;
 
+/** How many notes one blackboard read returns by default, and at most (P2-R3a L1). */
+export const BLACKBOARD_PAGE = 50;
+export const BLACKBOARD_PAGE_MAX = 200;
+
+/**
+ * One page of the board (P2-R3a L1): at most `limit` notes after the revision `after` names (a
+ * note's `digest`; absent: from the first note). Notes are append-only, so a revision is a stable
+ * cursor: every note stays readable, a page at a time. `next`: the cursor of the next page, when
+ * more notes follow. A revision the board never had is an error.
+ */
+export function blackboardPage(
+  notes: readonly BlackboardNote[],
+  page: { after?: unknown; limit?: unknown } = {},
+): { ok: true; notes: BlackboardNote[]; next?: string } | { ok: false; error: string } {
+  const asked = page.limit;
+  const limit =
+    typeof asked === "number" && Number.isSafeInteger(asked) && asked >= 1
+      ? Math.min(asked, BLACKBOARD_PAGE_MAX)
+      : BLACKBOARD_PAGE;
+  let from = 0;
+  if (page.after !== undefined) {
+    const at =
+      typeof page.after === "string" ? notes.findIndex((n) => n.digest === page.after) : -1;
+    if (at < 0)
+      return {
+        ok: false,
+        error: "That revision isn't one of this blackboard's: read it from the start.",
+      };
+    from = at + 1;
+  }
+  const out = notes.slice(from, from + limit);
+  const more = from + out.length < notes.length;
+  const last = out.at(-1);
+  return {
+    ok: true,
+    notes: out.map((n) => ({ ...n })),
+    ...(more && last ? { next: last.digest } : {}),
+  };
+}
+
 /** The blackboard's revision after a note: chained over the revision the writer read. */
 export function noteDigest(
   previous: string | undefined,
@@ -330,6 +405,41 @@ export function partitionBrief(
 export function outsidePartition(partition: Partition, paths: readonly string[]): string[] {
   const { globs } = parseGlobs(partition.paths);
   return paths.filter((p) => !globs.some((g) => g.matches(p)));
+}
+
+/** For each path, the partitions whose globs match it, in the fanout's order. */
+export function partitionClaims(
+  fanout: Pick<FanoutStage, "partitions">,
+  paths: readonly string[],
+): { path: string; partitions: string[] }[] {
+  const parsed = (fanout.partitions ?? []).map((p) => ({ id: p.id, ...parseGlobs(p.paths) }));
+  return paths.map((path) => ({
+    path,
+    partitions: parsed.filter((p) => p.globs.some((g) => g.matches(path))).map((p) => p.id),
+  }));
+}
+
+/**
+ * Why a partition's branch may not submit the paths it changed, if it may not (P2-R3a H7): one is
+ * outside its partition, or another partition's globs match it too. A path two partitions match
+ * belongs to neither: ambiguity fails closed. Undefined: every path is its own partition's alone.
+ */
+export function partitionViolation(
+  fanout: Pick<FanoutStage, "partitions">,
+  partition: Partition,
+  paths: readonly string[],
+): string | undefined {
+  const list = (ps: readonly string[]) =>
+    `${ps.slice(0, 3).join(", ")}${ps.length > 3 ? ` and ${ps.length - 3} more` : ""}`;
+  const outside = outsidePartition(partition, paths);
+  if (outside.length > 0) return `Changed ${list(outside)}, outside partition ${partition.id}.`;
+  const shared = partitionClaims(fanout, paths).filter((c) => c.partitions.length > 1);
+  if (shared.length === 0) return undefined;
+  const others = [
+    ...new Set(shared.flatMap((c) => c.partitions).filter((id) => id !== partition.id)),
+  ];
+  const which = others.length === 1 ? `partition ${others[0]}` : `partitions ${others.join(", ")}`;
+  return `Changed ${list(shared.map((c) => c.path))}, which ${which} also ${others.length === 1 ? "owns" : "own"}.`;
 }
 
 // ─── The integration's outbox request ─────────────────────────────────────────────────────────

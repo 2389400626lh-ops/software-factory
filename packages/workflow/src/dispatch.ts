@@ -131,7 +131,12 @@
  * - **A claim for one run** (`claimRun`, the Factory MCP's `work.claim`, P2-32b) is a claim whose
  *   candidates are cut to that run before any pool slot is reserved or lease granted, with every
  *   other check the same. Its claim id answers that run only: a retry for another run, or for any
- *   run, is refused. A fanout's branches are the run's attempts, one leased per claim.
+ *   run, is refused. A fanout's branches are the run's attempts, one leased per claim. The lease's
+ *   record keeps the scope the claim asked for (P2-R3a M2), so after a restart too a retry with
+ *   another scope is refused before anything is handed back.
+ * - **MCP** (Wave 3b, `WorkerHello.mcp`): an attempt whose task profile names MCP servers goes
+ *   only to a worker whose hello says its sandboxes reach the coordinator's MCP gateway, or to the
+ *   coordinator's own local worker. For any other it waits as any attempt no worker fits does.
  */
 import type { NodeId, Sha256, StageInstance } from "@agentrail/contracts";
 import { type Command, type Fence, type Json, requestDigest } from "@agentrail/core";
@@ -161,6 +166,7 @@ import type {
   WorkerService,
   WorkerWelcome,
 } from "./contract.ts";
+import { LEASE_LAPSED } from "./decide.ts";
 import {
   type AccessRecord,
   acceptHeadIn,
@@ -188,7 +194,13 @@ import {
 } from "./dispatch-request.ts";
 import { SYSTEM } from "./domain.ts";
 import { runStream, type WorkflowEngine } from "./engine.ts";
-import { type BlackboardNote, isBranchLease, leaseStreamOf, runStreamOfLease } from "./fanout.ts";
+import {
+  type BlackboardNote,
+  blackboardPage,
+  isBranchLease,
+  leaseStreamOf,
+  runStreamOfLease,
+} from "./fanout.ts";
 import {
   type AgentAttempt,
   agentAttempt,
@@ -1727,7 +1739,9 @@ export function createDispatcher(options: DispatcherOptions) {
   /**
    * Whether `pool` is one this worker may serve now: the pools it was welcomed for, intersected
    * with the grant the transport proved for this very call (H8), so a pool removed from its grant
-   * after hello is never claimed from.
+   * after hello is never claimed from. An MCP attempt also needs a worker whose hello says `mcp`,
+   * or the local worker (`LOCAL_GRANT`, the only trusted grant: it shares the coordinator's
+   * process and so its MCP bindings).
    */
   function fits(
     grant: WorkerGrant,
@@ -1746,7 +1760,10 @@ export function createDispatcher(options: DispatcherOptions) {
     )
       return false;
     const harnesses = said.hello.harnesses;
-    return harnesses.includes("*") || harnesses.includes(pool.harness);
+    if (!harnesses.includes("*") && !harnesses.includes(pool.harness)) return false;
+    // An attempt whose profile names MCP servers (Wave 3b): only a worker whose sandboxes reach
+    // the coordinator's MCP gateway, as its hello says, or the coordinator's own local worker.
+    return !pool.mcp || said.hello.mcp === true || grant.trusted;
   }
 
   /** Leases open per pool, with the grants in progress that have no record yet. */
@@ -1861,7 +1878,7 @@ export function createDispatcher(options: DispatcherOptions) {
         const free = await reserve(slot, pool);
         if (!free) continue;
         try {
-          const granted = await grantAttempt(worker, said, claimId, v, cur, pool, free);
+          const granted = await grantAttempt(worker, said, claimId, target, v, cur, pool, free);
           if (granted) return granted;
         } finally {
           free();
@@ -2152,6 +2169,7 @@ export function createDispatcher(options: DispatcherOptions) {
     worker: NodeId,
     said: { hello: WorkerHello; pools: readonly string[] },
     claimId: string,
+    target: string | undefined,
     v: RunView,
     cur: AgentCurrent,
     spec: ReturnType<typeof agentPool>,
@@ -2247,6 +2265,7 @@ export function createDispatcher(options: DispatcherOptions) {
         fence,
         worker,
         claimId,
+        claimTarget: target ?? null,
         runId: v.runId,
         stage: attempt.stage,
         pool,
@@ -2632,6 +2651,9 @@ export function createDispatcher(options: DispatcherOptions) {
             leaseId,
             outcome: body,
             ...(change ? { change } : {}),
+            // A branch's lease is checked by the decider, in the recording transaction, against
+            // the latest expiry this hold's renewals gave it (P2-R3a H9).
+            ...(isBranchLease(fence.stream) ? { leaseDeadline: held.expires } : {}),
           } as unknown as Json,
         },
         fence,
@@ -2675,6 +2697,16 @@ export function createDispatcher(options: DispatcherOptions) {
     return ok(rec);
   }
 
+  /**
+   * Whether a claim retried after a restart asks what its lease's claim asked (P2-R3a M2): the
+   * same run, or any run, as the record kept it. A record from before Wave 3b kept only the run it
+   * awarded, which a retry for another run can't name.
+   */
+  const sameScope = (record: AccessRecord, target: string | undefined) =>
+    record.claimTarget === undefined
+      ? target === undefined || record.runId === target
+      : (record.claimTarget ?? undefined) === target;
+
   const otherTarget = (claimId: string) =>
     refuse(
       "not_allowed",
@@ -2710,8 +2742,7 @@ export function createDispatcher(options: DispatcherOptions) {
     // for the same answer instead of claiming a second attempt under the same claim id.
     const answer = (async () => {
       const before = await records.byClaim(worker, claim.claimId);
-      if (before && target !== undefined && before.runId !== target)
-        return otherTarget(claim.claimId);
+      if (before && !sameScope(before, target)) return otherTarget(claim.claimId);
       if (before) return claimedBefore(before);
       return longPoll(worker, said, claim, signal, target);
     })();
@@ -3006,26 +3037,58 @@ export function createDispatcher(options: DispatcherOptions) {
   // ── The blackboard (P2-37) ──────────────────────────────────────────────────────────────────
 
   /**
-   * The run's blackboard, for a fanout branch's live lease that shares one: read it, or append a
-   * note naming the revision read. The decider refuses a note over a newer revision, so a sibling's
-   * note is never lost unseen. The note's key is the lease and what it says, so a retry lands once.
+   * The run's blackboard, for a fanout branch's live lease that shares one: read it, a page at a
+   * time, or append a note naming the revision read. The decider refuses a note over a newer
+   * revision, so a sibling's note is never lost unseen. The note's key is the lease and what it
+   * says, so a retry lands once.
+   *
+   * P2-R3a H9: a read checks the lease and that the run's branch still runs under it in one
+   * transaction, so a canceled branch reads nothing although its lease row hasn't run out. A note
+   * is checked by the decider against the lease's expiry in the transaction that records it, and
+   * an identical retry of a note that was recorded gets its first answer before any lease check.
    */
   const blackboard = {
+    /**
+     * At most `page.limit` notes (`BLACKBOARD_PAGE` by default, at most `BLACKBOARD_PAGE_MAX`),
+     * from the first, or after the revision `page.after` names (a note's `digest`, P2-R3a L1).
+     * `digest` is the board's head revision, which a note is written over; `next`, when more
+     * notes follow, is the cursor of the next page.
+     */
     async read(
       worker: NodeId,
       fence: Fence,
-    ): Promise<Result<{ notes: BlackboardNote[]; digest?: string }, WorkerRefusal>> {
-      const rec = await leaseFor(worker, fence);
-      if (!rec.ok) return rec;
-      if (rec.value.stage.branch === undefined)
+      page: { after?: string; limit?: number } = {},
+    ): Promise<Result<{ notes: BlackboardNote[]; digest?: string; next?: string }, WorkerRefusal>> {
+      const owned = await own(worker, fence);
+      if (!owned.ok) return owned;
+      const rec = owned.value;
+      if (!rec) return stale(rec, "The lease has ended.");
+      if (rec.stage.branch === undefined)
         return refuse("not_allowed", "This lease runs no fanout branch.");
-      const v = await engine.view(rec.value.runId);
+      let board: RunView["blackboard"];
+      let share: string | undefined;
+      const read = await confirmCapped(rec.fence, rec.cap, async (tx) => {
+        const v = await runIn(tx, rec.runId);
+        const cur = agentAttempt(v, rec.stage);
+        if (!current(v, rec) || cur?.phase !== "leased") return "ended";
+        share = v?.fanout?.share;
+        board = v?.blackboard;
+        return undefined;
+      });
+      if (!read.ok) {
+        if (read.error === "not-authority")
+          return refuse("not_coordinator", "This node no longer serves the blackboard.");
+        return stale(rec, "The lease has ended.");
+      }
       // Only a fanout that shares one reads it: another fanout's branches work alone (P2-32b).
-      if (v?.fanout?.share !== "blackboard")
+      if (share !== "blackboard")
         return refuse("not_allowed", "This lease's fanout shares no blackboard.");
+      const paged = blackboardPage(board?.notes ?? [], page);
+      if (!paged.ok) return refuse("invalid_report", paged.error);
       return ok({
-        notes: v?.blackboard?.notes ?? [],
-        ...(v?.blackboard ? { digest: v.blackboard.digest } : {}),
+        notes: paged.notes,
+        ...(board ? { digest: board.digest } : {}),
+        ...(paged.next === undefined ? {} : { next: paged.next }),
       });
     },
     async append(
@@ -3033,19 +3096,17 @@ export function createDispatcher(options: DispatcherOptions) {
       fence: Fence,
       note: { text: string; previousDigest?: string },
     ): Promise<Result<{ noteId: string; digest: string }, WorkerRefusal>> {
-      const rec = await leaseFor(worker, fence);
-      if (!rec.ok) return rec;
-      const { runId, stage, leaseId } = rec.value;
+      const owned = await own(worker, fence);
+      if (!owned.ok) return owned;
+      const rec = owned.value;
+      if (!rec) return stale(rec, "The lease has ended.");
+      const { runId, stage, leaseId } = rec;
       if (stage.branch === undefined)
         return refuse("not_allowed", "This lease runs no fanout branch.");
-      const body = {
-        type: "blackboard_append",
-        stage,
-        leaseId,
-        text: typeof note.text === "string" ? note.text : "",
-        ...(typeof note.previousDigest === "string" ? { previousDigest: note.previousDigest } : {}),
-      } as const;
-      const key = `note:${leaseId}:${sha256Hex(canonical([body.text, body.previousDigest ?? null]))}`;
+      const text = typeof note.text === "string" ? note.text : "";
+      const previous = typeof note.previousDigest === "string" ? note.previousDigest : undefined;
+      const said = canonical([text, previous ?? null]);
+      const key = `note:${leaseId}:${sha256Hex(said)}`;
       /** The note this write recorded, by the event its command's receipt names. */
       const recorded = async () => {
         const ids = (await core.receipt(key))?.events ?? [];
@@ -3056,26 +3117,41 @@ export function createDispatcher(options: DispatcherOptions) {
           ? ok({ noteId: p.noteId, digest: p.digest })
           : undefined;
       };
-      // A retry of a note that landed gets its first answer, whatever was written since.
+      // A retry of a note that landed gets its first answer, whatever was written since, and
+      // even once the lease has ended (receipt first, as a report's).
       const earlier = await recorded();
       if (earlier) return earlier;
+      const state = await live(fence);
+      if (!state.live) return stale(rec, "The lease has ended.");
       // Not a stale lease: the decider says `not_applicable` for both, and this one is final.
       if ((await engine.view(runId))?.fanout?.share !== "blackboard")
         return refuse("not_allowed", "This lease's fanout shares no blackboard.");
+      const body = {
+        type: "blackboard_append",
+        stage,
+        leaseId,
+        text,
+        ...(previous === undefined ? {} : { previousDigest: previous }),
+        // Checked by the decider in the transaction that records the note (P2-R3a H9).
+        leaseDeadline: state.expires,
+      } as const;
+      const lapsedOrStale = (code: string) => code === "not_applicable" || code === LEASE_LAPSED;
       const preview = await engine.preview(runId, body, SYSTEM.scheduler);
       if ("refusal" in preview)
-        return refuse(
-          preview.refusal.code === "not_applicable" ? "stale_fence" : "invalid_report",
-          preview.refusal.message,
-          preview.refusal.code === "not_applicable" ? { reason: "expired" } : {},
-        );
-      const handled = await engine.handle({
-        key,
-        stream: runStream(runId),
-        actor: SYSTEM.scheduler,
-        body: body as unknown as Json,
-      });
-      if (!handled.ok) return unrecorded(handled.error, "the note isn't recorded");
+        return lapsedOrStale(preview.refusal.code)
+          ? stale(rec, preview.refusal.message)
+          : refuse("invalid_report", preview.refusal.message);
+      // The receipt keeps what the worker said, not the deadline it was admitted under, so an
+      // identical retry is the same request.
+      const handled = await engine.handle(
+        { key, stream: runStream(runId), actor: SYSTEM.scheduler, body: body as unknown as Json },
+        undefined,
+        { digest: requestDigest({ worker, leaseId, note: said }) },
+      );
+      if (!handled.ok) {
+        if (handled.error === "stale-fence") return stale(rec, "The lease has ended.");
+        return unrecorded(handled.error, "the note isn't recorded");
+      }
       return (
         (await recorded()) ??
         refuse("invalid_report", "The blackboard changed since it was read: read it again.")
