@@ -370,3 +370,78 @@ describe("a run's spend across a proxy restart", () => {
     expect(registry.runAccount("r_1")).toMatchObject({ reservedTokens: 0 });
   });
 });
+
+// P2-R2d N2: a restored run spent before its account was checked against its recorded spend.
+describe("a held run", () => {
+  it("spends nothing and gets no lease token until it is released", async () => {
+    const h = harness();
+    const token = await h.registry.issueLease(lease());
+    expect(h.registry.holdRun("r_1", "test: not checked yet")).toBe(true);
+    expect(h.registry.heldRun("r_1")).toBe("test: not checked yet");
+    const refused = await h.handler(chat(token));
+    expect(refused.status).toBe(503);
+    expect(await refused.text()).toContain("test: not checked yet");
+    await expect(h.registry.issueLease(lease({ leaseId: "r_1:implement:1:g1e2" }))).rejects.toThrow(
+      "test: not checked yet",
+    );
+    expect(h.dispatched()).toBe(0);
+    expect(h.records.at(-1)).toMatchObject({ outcome: "refused_unavailable", status: 503 });
+    h.registry.releaseRun("r_1");
+    expect((await h.handler(chat(token))).status).toBe(200);
+    expect(h.dispatched()).toBe(1);
+    // Only a lease run is held.
+    expect(h.registry.holdRun("r_other", "test")).toBe(false);
+  });
+
+  it("is held by its caller's `held` before anything is read, and a token it doesn't know is told why", async () => {
+    const registry = new RunRegistry({ now: () => 1 });
+    let dispatched = 0;
+    let reason: string | undefined = "test: waiting for a check";
+    const asked: (string | undefined)[] = [];
+    const handler = createModelProxy({
+      registry,
+      upstreams: { openai: UPSTREAM },
+      now: () => 1,
+      held: async (runId) => {
+        asked.push(runId);
+        if (runId === undefined) return "test: the ledger is damaged";
+        if (reason === "throw") throw new Error("test: the check broke");
+        return reason;
+      },
+      fetch: (async () => {
+        dispatched += 1;
+        return Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1 } });
+      }) as unknown as typeof fetch,
+    });
+    const token = await registry.issueLease(lease());
+    const held = await handler(chat(token));
+    expect(held.status).toBe(503);
+    expect(await held.text()).toContain("test: waiting for a check");
+    reason = "throw";
+    const broken = await handler(chat(token));
+    expect(broken.status).toBe(503);
+    expect(await broken.text()).toContain("test: the check broke");
+    const unknown = await handler(chat("sfrun_not-a-token"));
+    expect(unknown.status).toBe(503);
+    expect(await unknown.text()).toContain("test: the ledger is damaged");
+    expect(dispatched).toBe(0);
+    reason = undefined;
+    expect((await handler(chat(token))).status).toBe(200);
+    expect(asked).toEqual(["r_1", "r_1", undefined, "r_1"]);
+  });
+});
+
+// P2-R2d N8: a renewal is kept before the token moves.
+describe("a lease token's renewal, looked at first", () => {
+  it("says what the record would be, moves nothing, and refuses what renewLease would", async () => {
+    const h = harness();
+    await h.registry.issueLease(lease({ expiresAt: 10_000, cap: 20_000 }));
+    const id = "mt:r_1:implement:1:g1e1";
+    expect(h.registry.leaseRenewal(id, 30_000)).toMatchObject({ id, expiresAt: 20_000 });
+    expect(h.registry.leaseRenewal(id, 5_000)).toMatchObject({ expiresAt: 10_000 });
+    expect(h.registry.leaseRecord(id)).toMatchObject({ expiresAt: 10_000 });
+    h.clock.now = 10_000;
+    expect(h.registry.leaseRenewal(id, 15_000)).toBeUndefined();
+    expect(h.registry.leaseRenewal("mt:unknown", 15_000)).toBeUndefined();
+  });
+});
