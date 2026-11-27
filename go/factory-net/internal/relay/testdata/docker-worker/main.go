@@ -38,7 +38,7 @@ func main() {
 	coordinator, worker := loopback(), loopback()
 	defer coordinator.Close()
 	defer worker.Close()
-	plane := relay.DataPlane(target(os.Args[1]), target(os.Args[2]), func(r *http.Request) context.Context {
+	plane := relay.DataPlane(target(os.Args[1]), target(os.Args[2]), relay.Upstream{}, func(r *http.Request) context.Context {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/git/test-session/"):
 			return context.Background()

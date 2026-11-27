@@ -21,6 +21,9 @@ type dataGrantRequest struct {
 	MaxExpiresAt int64  `json:"maxExpiresAt,omitempty"`
 	GitSessionID string `json:"gitSessionId,omitempty"`
 	ModelToken   string `json:"modelToken,omitempty"`
+	// McpToken is the lease's MCP run token (P2-F48): the bearer the worker host adds to /mcp
+	// outside the sandbox. The grant forwards /mcp only with exactly this bearer.
+	McpToken string `json:"mcpToken,omitempty"`
 }
 
 type dataGrantKey struct {
@@ -50,12 +53,17 @@ func dataKey(peer, kind, value string) dataGrantKey {
 	return dataGrantKey{peer: peer, kind: kind, hash: sha256.Sum256([]byte(value))}
 }
 
+// bearerValue is a token a grant may name: what a header can carry without ambiguity.
+func bearerValue(token string) bool {
+	return len(token) <= 8192 && !strings.ContainsAny(token, ", \t\r\n\x00")
+}
+
 func (q dataGrantRequest) keys() ([]dataGrantKey, bool) {
 	if !validGrantID(q.ID) || !grantID.MatchString(q.PeerID) ||
-		(q.ModelToken == "" && q.GitSessionID == "") {
+		(q.ModelToken == "" && q.GitSessionID == "" && q.McpToken == "") {
 		return nil, false
 	}
-	keys := make([]dataGrantKey, 0, 2)
+	keys := make([]dataGrantKey, 0, 3)
 	if q.GitSessionID != "" {
 		if !gitproxy.ValidSessionID(q.GitSessionID) {
 			return nil, false
@@ -63,10 +71,16 @@ func (q dataGrantRequest) keys() ([]dataGrantKey, bool) {
 		keys = append(keys, dataKey(q.PeerID, "git", q.GitSessionID))
 	}
 	if q.ModelToken != "" {
-		if len(q.ModelToken) > 8192 || strings.ContainsAny(q.ModelToken, ", \t\r\n\x00") {
+		if !bearerValue(q.ModelToken) {
 			return nil, false
 		}
 		keys = append(keys, dataKey(q.PeerID, "model", q.ModelToken))
+	}
+	if q.McpToken != "" {
+		if !bearerValue(q.McpToken) {
+			return nil, false
+		}
+		keys = append(keys, dataKey(q.PeerID, "mcp", q.McpToken))
 	}
 	return keys, true
 }
@@ -253,6 +267,17 @@ func requestCapability(r *http.Request) (string, string) {
 		return "git", id
 	}
 	keys, auth := r.Header.Values("X-Api-Key"), r.Header.Values("Authorization")
+	// The MCP lane takes its lease's run token as a bearer, and nothing else.
+	if r.URL.EscapedPath() == "/mcp" {
+		if len(keys) != 0 || len(auth) != 1 {
+			return "", ""
+		}
+		fields := strings.Fields(auth[0])
+		if len(fields) != 2 || !strings.EqualFold(fields[0], "bearer") {
+			return "", ""
+		}
+		return "mcp", fields[1]
+	}
 	if len(keys) > 1 || len(auth) > 1 {
 		return "", ""
 	}
