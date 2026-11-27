@@ -23,16 +23,18 @@
  */
 import { mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { EventEnvelope, NodeId, Principal } from "@agentrail/contracts";
+import { approvalPolicies } from "@agentrail/approvals";
+import type { EventEnvelope, NodeId, NodeSummary, Principal } from "@agentrail/contracts";
 import { PromotedStore } from "@agentrail/core";
 import {
+  DirectoryCommandError,
   type DirectorySnapshot,
   directoryDomain,
   directoryView,
   soloDirectory,
 } from "@agentrail/directory";
 import { createDataPlaneClient, createNetClient, type NetClient } from "@agentrail/net";
-import type { CoreSource } from "@agentrail/server";
+import type { CoreSource, TeamOptions } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
 import {
   type CoreLog,
@@ -50,10 +52,12 @@ import {
   tailnetListener,
   unixAuthenticator,
   unixListener,
+  type WorkerRoutesService,
   workerRoutes,
 } from "@agentrail/sync";
 import {
   type AgentStageRequest,
+  type ApprovalPolicies,
   accessIn,
   type BlobStore,
   type DirectoryView,
@@ -61,8 +65,10 @@ import {
   type LeaseAccess,
   leaseState,
   type Scheduler,
+  userActor,
   type WorkerGrant,
   type WorkflowEngine,
+  type WorkflowEngineOptions,
 } from "@agentrail/workflow";
 import {
   type CoordinatorIdentity,
@@ -248,10 +254,152 @@ export function directoryNow(store: EventStore, owner: Principal) {
   };
 }
 
+/**
+ * The team's directory in the run engine (P2-24, ADR-0015): its domain composed beside the run
+ * domain (`composeDomains`), so a run command's transaction reads the directory's row, and the
+ * approval policies resolve roles through it. With no directory yet (`factory team init` not run),
+ * the view is undefined and runs behave as in solo mode.
+ */
+export const teamDirectory: NonNullable<WorkflowEngineOptions["directory"]> = {
+  domain: directoryDomain(),
+  view: (views) =>
+    views.directory ? directoryView(views.directory as DirectorySnapshot) : undefined,
+  approvals: (directory) => approvalPolicies({ directory }) as unknown as ApprovalPolicies,
+};
+
+/**
+ * The nodes this coordinator has heard from (`TEAM_API_ROUTES.nodes`): workers as the worker
+ * routes admitted them (their grant) and as they said hello, replicas as they said hello.
+ */
+export function nodeList(heartbeatMs: number, now: () => number = Date.now) {
+  const seen = new Map<NodeId, NodeSummary & { at: number }>();
+  const touch = (id: NodeId, change: (n: NodeSummary) => NodeSummary) => {
+    const at = now();
+    const was: NodeSummary = seen.get(id) ?? {
+      id,
+      key: "",
+      roles: [],
+      transport: "unix",
+      lastSeenAt: new Date(at).toISOString(),
+      state: "connected",
+    };
+    seen.set(id, { ...change(was), lastSeenAt: new Date(at).toISOString(), at });
+  };
+  const role = (roles: NodeSummary["roles"], r: "worker" | "replica") =>
+    roles.includes(r) ? roles : [...roles, r];
+  return {
+    /** The dispatcher, recording each worker call before it is served. */
+    observe(service: WorkerRoutesService): WorkerRoutesService {
+      return {
+        ...service,
+        admit(worker, grant, check) {
+          touch(worker, (n) => ({
+            ...n,
+            key: grant.key,
+            roles: role(n.roles, "worker"),
+            transport: grant.relay ? "tailnet" : "unix",
+            ...(grant.pools === "*" ? {} : { pools: [...grant.pools] }),
+            ...(grant.tags === "*" ? {} : { tags: [...grant.tags] }),
+          }));
+          return service.admit(worker, grant, check);
+        },
+        hello(worker, hello) {
+          touch(worker, (n) => ({
+            ...n,
+            version: hello.version,
+            capacity: { agents: hello.capacity.agents, free: hello.capacity.agents },
+          }));
+          return service.hello(worker, hello);
+        },
+        claim(worker, claim, signal) {
+          touch(worker, (n) => ({
+            ...n,
+            ...(n.capacity ? { capacity: { ...n.capacity, free: claim.free } } : {}),
+          }));
+          return service.claim(worker, claim, signal);
+        },
+      };
+    },
+    /** A replica's (or a worker's) sync hello. */
+    peer(event: PeerSeen) {
+      if (event.kind !== "hello") return;
+      const { peer, hello } = event;
+      touch(peer.node, (n) => ({
+        ...n,
+        key: peer.key,
+        roles: peer.roles.reduce(role, n.roles),
+        transport: peer.transport,
+        ...(peer.owner ? { owner: peer.owner } : {}),
+        version: hello.version,
+      }));
+    },
+    nodes(): NodeSummary[] {
+      const at = now();
+      return [...seen.values()].map(({ at: last, ...n }) => ({
+        ...n,
+        state: at - last <= 2 * heartbeatMs ? "connected" : at - last <= 600_000 ? "stale" : "gone",
+      }));
+    },
+  };
+}
+
+/**
+ * What the server serves a team from (P2-21's `TeamOptions`): the directory's row from the run
+ * engine, directory changes as commands on its `directory` stream, and the node list. Passed
+ * before `factory team init` too: the owner socket initializes the directory through it.
+ */
+export function teamOptions(input: {
+  node: NodeId;
+  engine: WorkflowEngine;
+  nodes: () => NodeSummary[];
+}): TeamOptions {
+  const { engine } = input;
+  return {
+    node: input.node,
+    async directory() {
+      const views = (await engine.core.projections("directory")) as {
+        directory?: DirectorySnapshot | null;
+      };
+      return views.directory ?? null;
+    },
+    async changeDirectory(command, actor, key) {
+      try {
+        const result = await engine.handle({
+          key: `directory:${key}`,
+          stream: "directory",
+          actor: userActor(actor),
+          body: command as never,
+        });
+        if (result.ok) return { ok: true };
+        throw new Error(`the directory change wasn't recorded: ${result.error}`);
+      } catch (error) {
+        if (error instanceof DirectoryCommandError)
+          return { ok: false, error: error.code as never };
+        throw error;
+      }
+    },
+    nodes: () => input.nodes(),
+  };
+}
+
+/** The Host values the coordinator's tailnet browser listener answers (P2-21's allowlist). */
+export async function tailnetHosts(
+  net: Pick<NetClient, "status">,
+  port: number,
+): Promise<string[]> {
+  const status = await net.status();
+  const self = status.ok ? status.value.self : undefined;
+  if (!self) return fail("factory-net isn't on the tailnet: the web app can't be served there");
+  const names = [self.hostName, self.dnsName.replace(/\.$/, "")].filter(Boolean);
+  return [...new Set(names)].map((name) => (port === 80 ? name : `${name}:${port}`));
+}
+
 export type ServingWorkers = {
   identity: CoordinatorIdentity;
   /** Where workers and replicas reach this coordinator. */
   addresses: PeerAddress[];
+  /** The nodes it has heard from. */
+  nodes(): NodeSummary[];
   close(): Promise<void>;
 };
 
@@ -272,11 +420,13 @@ export async function startServeWorkers(input: {
   pools: readonly string[];
   /** The model proxy on loopback, for workers on this machine and the data plane. */
   modelProxyUrl: string;
+  heartbeatMs: number;
   log: (line: string) => void;
   warn: (message: string) => void;
 }): Promise<ServingWorkers> {
   const { plan, engine } = input;
   const node: NodeId = plan.identity.coordinator;
+  const known = nodeList(input.heartbeatMs);
   // 2. Every lease that ran out while the coordinator was down loses its access first.
   await input.scheduler.workers.sweep();
 
@@ -297,6 +447,7 @@ export async function startServeWorkers(input: {
     },
   };
   const onPeer = (seen: PeerSeen) => {
+    known.peer(seen);
     if (seen.kind === "hello")
       input.log(
         `${seen.peer.node} said hello over ${seen.peer.transport} (${seen.peer.roles.join(", ")}, factory ${seen.hello.version})`,
@@ -310,7 +461,7 @@ export async function startServeWorkers(input: {
     const routes: SyncRoutes[] = [
       syncRoutes({ log, blobs, onPeer }),
       // Without `reauthenticate` every tailnet worker's claim is refused (R1a-H8).
-      workerRoutes(input.scheduler.workers, {
+      workerRoutes(known.observe(input.scheduler.workers), {
         reauthenticate: reauthenticateWith(authenticator),
       }),
     ];
@@ -362,6 +513,7 @@ export async function startServeWorkers(input: {
     return {
       identity: plan.identity,
       addresses,
+      nodes: () => known.nodes(),
       close: () => {
         closed ??= closeAll();
         return closed;

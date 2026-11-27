@@ -65,7 +65,7 @@ import {
 import type { Price, PriceInput } from "@agentrail/model-proxy";
 import { createGitProxyClient } from "@agentrail/net";
 import type { SandboxProvider } from "@agentrail/sandbox";
-import type { CoreSource } from "@agentrail/server";
+import type { CoreSource, TeamOptions } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
 import {
   buildEvaluators,
@@ -119,10 +119,14 @@ import {
   checkAuthority,
   liveLease,
   planServeWorkers,
+  type ServeWorkersPlan,
   type ServeWorkersRuntime,
   type ServingWorkers,
   serveWorkersAccess,
   startServeWorkers,
+  tailnetHosts,
+  teamDirectory,
+  teamOptions,
 } from "./up-serve-workers.ts";
 import { runTelemetry } from "./up-telemetry.ts";
 import { upConnection } from "./up-verify.ts";
@@ -195,12 +199,17 @@ export type AgentsStarted = {
   pollOnce(): Promise<void>;
   /** `--serve-workers`: who this coordinator is, and where workers and replicas reach it. */
   serving: ServingWorkers | undefined;
+  /** `--serve-workers`: what the server serves the team from (directory, changes, nodes). */
+  team: TeamOptions | undefined;
   /** Starts the loops. `url` is the web app's base URL, for pull request bodies and check runs. */
   start(url: string): void;
   close(): Promise<void>;
 };
 
 export { agentLoader };
+
+/** The workflow engine's node id: every Phase 1 store's writer (ADR-0018), and a team's. */
+export const WORKFLOW_NODE = "workflow";
 
 const fail = (message: string): never => {
   throw new Error(message);
@@ -296,6 +305,8 @@ export async function prepareAgents(input: {
   version: string;
   rt: AgentsRuntime;
   warn: (message: string) => void;
+  /** `--serve-workers`: the identity and addresses `factory up` already decided. */
+  plan?: ServeWorkersPlan;
 }): Promise<AgentsStarted> {
   const { args, rt, source, owner, warn } = input;
   const env = rt.env ?? process.env;
@@ -348,9 +359,11 @@ export async function prepareAgents(input: {
 
   // `--serve-workers`: who this coordinator is, and where it listens. Checked before anything
   // starts; the store is bound to it by the engine's first transaction (below).
-  const plan = args.serveWorkers
-    ? planServeWorkers(args, input.stateDir, input.cwd ?? process.cwd(), rt.serveWorkers)
-    : undefined;
+  const plan =
+    input.plan ??
+    (args.serveWorkers
+      ? planServeWorkers(args, input.stateDir, input.cwd ?? process.cwd(), rt.serveWorkers)
+      : undefined);
 
   // 2. Where agents may run.
   const sandboxes = agentSandboxes({
@@ -529,7 +542,7 @@ export async function prepareAgents(input: {
   };
   const engine = workflowEngine({
     store,
-    node: "workflow",
+    node: WORKFLOW_NODE,
     blobs,
     approvals: approvalPolicies(),
     budget: budgetPolicy(),
@@ -537,6 +550,8 @@ export async function prepareAgents(input: {
     identity: { owner, agent: bot.principal, overrideActors: [owner] },
     describeChange: (git) => changes.stats(git),
     clock: now,
+    // A team's coordinator runs the directory in the same engine as the runs (P2-24).
+    ...(plan ? { directory: teamDirectory } : {}),
     ...(plan || rt.coreMonotonic
       ? {
           core: {
@@ -772,6 +787,7 @@ export async function prepareAgents(input: {
         owner,
         pools: [...pools.keys()],
         modelProxyUrl: modelProxy.url,
+        heartbeatMs: Math.max(1000, rt.heartbeatMs ?? Math.floor((rt.leaseTtlMs ?? 60_000) / 3)),
         log: (line) => warn(line),
         warn,
       });
@@ -781,6 +797,26 @@ export async function prepareAgents(input: {
       await stopProxies();
       await telemetry.close();
       return fail(`can't serve workers: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  // The web app on the tailnet (`--web-port`), behind factory-net, answering only its own names.
+  let webTailnet: NonNullable<TeamOptions["tailnet"]> | undefined;
+  if (plan?.tailnet && args.webPort !== undefined) {
+    try {
+      webTailnet = {
+        net: plan.tailnet.net,
+        stateDir: input.stateDir,
+        port: args.webPort,
+        hosts: await tailnetHosts(plan.tailnet.net, args.webPort),
+      };
+    } catch (error) {
+      await serving?.close();
+      intakeStop.abort();
+      await intake.close().catch(() => undefined);
+      await stopProxies();
+      await telemetry.close();
+      return fail(error instanceof Error ? error.message : String(error));
     }
   }
 
@@ -835,6 +871,17 @@ export async function prepareAgents(input: {
     scheduler,
     pollOnce,
     serving,
+    team:
+      plan && serving
+        ? {
+            ...teamOptions({
+              node: plan.identity.coordinator,
+              engine,
+              nodes: () => (serving as ServingWorkers).nodes(),
+            }),
+            ...(webTailnet ? { tailnet: webTailnet } : {}),
+          }
+        : undefined,
     start(url) {
       baseUrl = url;
       schedulerRun = scheduler.run(stop.signal);

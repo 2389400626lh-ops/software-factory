@@ -4,9 +4,16 @@
  * machine, over the coordinator's Unix socket, with the stand-ins in serve-workers/support.ts.
  */
 import { join } from "node:path";
-import type { RunDetailResponse } from "@agentrail/contracts";
+import {
+  API_ROUTES,
+  type NodesResponse,
+  type RunDetailResponse,
+  TEAM_API_ROUTES,
+} from "@agentrail/contracts";
+import { send } from "@agentrail/net";
 import { afterEach, describe, expect, it } from "vitest";
 import { type ReplicaStarted, startReplica } from "../src/replica.ts";
+import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
 import {
   crossProcessHarness,
   DONE,
@@ -52,6 +59,19 @@ async function replicaOf(harness: Harness, rebuild = false) {
   if (!started.ok) throw new Error(started.message);
   replicas.push(started.started);
   return started.started;
+}
+
+/** GET on the coordinator's owner socket. */
+async function ownerGet<T>(harness: Harness, path: string): Promise<T> {
+  const r = await send({
+    socketPath: join(harness.stateDir, "owner.sock"),
+    method: "GET",
+    path,
+    headers: { ...OWNER_SOCKET_HEADERS },
+    timeoutMs: 10_000,
+  });
+  if (!r.ok) throw new Error(r.error.message);
+  return JSON.parse(new TextDecoder().decode(r.value.body)) as T;
 }
 
 /** A replica's view of a run, folded by its own engine from the commits it ingested. */
@@ -270,5 +290,51 @@ describe("factory up --serve-workers with workers in other processes", () => {
       (run) => run?.status === "succeeded",
       "the rebuilt replica holding the runs",
     );
+  }, 180_000);
+
+  it("factory team init on the owner socket starts the directory in the run engine, and it replicates", async () => {
+    h = await crossProcessHarness();
+    await h.coordinator({ ttlMs: 6000, heartbeatMs: 1000 });
+    await h.worker("a");
+    const r = await replicaOf(h);
+    const init = await postOwner(join(h.stateDir, "owner.sock"), TEAM_API_ROUTES.users, {
+      kind: "initialize",
+      id: "tester.owner",
+      github: { kind: "github", login: "tester", id: 4242 },
+    });
+    expect(init).toMatchObject({ ok: true, value: { status: 202 } });
+    h.readAsOwner();
+    // The owner socket is the directory's admin now.
+    expect(await ownerGet(h, API_ROUTES.me)).toMatchObject({
+      id: "tester.owner",
+      via: "owner_socket",
+    });
+    // The node list shows the worker and the replica, as the coordinator heard from them.
+    const nodes = await ownerGet<NodesResponse>(h, TEAM_API_ROUTES.nodes);
+    const listed = (nodes as { nodes?: { id: string; roles: string[] }[] }).nodes ?? nodes;
+    expect(listed).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "worker-a", roles: ["worker"] }),
+        expect.objectContaining({ id: "laptop-replica", roles: ["worker", "replica"] }),
+      ]),
+    );
+    // The replica copies the directory too: its engine runs the same domains.
+    await h.until(
+      async () =>
+        (
+          (await (
+            r.log.core() as unknown as {
+              projections(s: string): Promise<{ directory: { owner: string } | null }>;
+            }
+          ).projections("directory")) as { directory: { owner: string } | null }
+        ).directory,
+      (d) => d?.owner === "tester.owner",
+      "the replica holding the directory",
+    );
+    // Runs still go through: the run decider reads the directory in its transaction now.
+    const issue = h.issue("After the team");
+    const runId = await h.runOf(issue.number);
+    await runFinished(h, runId);
+    expect(h.pullsOf(runId)).toHaveLength(1);
   }, 180_000);
 });

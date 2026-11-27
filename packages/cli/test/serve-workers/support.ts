@@ -30,6 +30,7 @@ import {
   type RunDetailResponse,
   type RunsResponse,
 } from "@agentrail/contracts";
+import { send } from "@agentrail/net";
 import { startFakeGitProxy } from "../../../agent-stage/test/fake-git-proxy.ts";
 import { type AgentForge, agentForge } from "../agent-forge.ts";
 import { type LapsingProxy, lapsingProxy, serveGitRpc } from "./git-rpc.ts";
@@ -318,7 +319,22 @@ export async function crossProcessHarness() {
     return file;
   }
 
+  /** In team mode loopback proves nothing (ADR-0015): reads go over the owner socket. */
+  let ownerReads = false;
   async function api<T>(path: string): Promise<T> {
+    if (ownerReads) {
+      const r = await send({
+        socketPath: join(stateDir, "owner.sock"),
+        method: "GET",
+        path,
+        headers: { host: "localhost", origin: "http://localhost", accept: "application/json" },
+        timeoutMs: 10_000,
+      });
+      if (!r.ok) throw new Error(r.error.message);
+      const text = new TextDecoder().decode(r.value.body);
+      if (r.value.status !== 200) throw new Error(`${path}: ${r.value.status} ${text}`);
+      return JSON.parse(text) as T;
+    }
     const response = await fetch(`${coordinatorUrl}${path}`);
     if (!response.ok) throw new Error(`${path}: ${response.status} ${await response.text()}`);
     return (await response.json()) as T;
@@ -366,6 +382,10 @@ export async function crossProcessHarness() {
       procs.push(proc);
       await proc.waitFor((l) => l.event === "ready", `worker ${name}'s welcome`);
       return proc;
+    },
+    /** Reads the coordinator's API over its owner socket from now on (team mode). */
+    readAsOwner() {
+      ownerReads = true;
     },
     /** Lets a `wait` worker push for `runId`. */
     async release(runId: string) {

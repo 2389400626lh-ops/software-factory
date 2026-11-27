@@ -71,17 +71,20 @@ async function modelCall(base: string | undefined, token: string | undefined) {
 
 /** Watches one session's grants until the process dies. */
 function probe(runId: string, remoteUrl: string, ctx: WorkerExecutorContext, token?: string) {
+  let dead = 0;
   const loop = async () => {
-    let git_ok = false;
+    let answered = false;
     try {
       await run("git", ["ls-remote", remoteUrl], { env: GIT_ENV, timeout: 5000 });
-      git_ok = true;
+      answered = true;
     } catch {
-      git_ok = false;
+      answered = false;
     }
     const model = await modelCall(ctx.modelProxyUrl(), token);
-    emit({ event: "probe", runId, git: git_ok, model: model.status });
-    setTimeout(loop, 400);
+    emit({ event: "probe", runId, git: answered, model: model.status });
+    // Both grants gone for good: nothing more to watch.
+    dead = !answered && model.status !== 200 ? dead + 1 : 0;
+    if (dead < 5) setTimeout(loop, 400);
   };
   void loop();
 }

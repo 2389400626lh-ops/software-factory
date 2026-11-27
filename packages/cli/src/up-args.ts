@@ -42,6 +42,8 @@ export interface UpArgs {
   syncPort?: number;
   /** The tailnet port of the data plane, the workers' relays' git and model traffic (default 7351). */
   dataPlanePort?: number;
+  /** Serve the web app on the tailnet on this port too, with WhoIs identity (`--web-port`). */
+  webPort?: number;
 }
 
 export const DEFAULT_SYNC_PORT = 7350;
@@ -184,12 +186,14 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         break;
       }
       case "--sync-port":
-      case "--data-plane-port": {
+      case "--data-plane-port":
+      case "--web-port": {
         const port = tailnetPort(value());
         if (port === undefined)
           return { ok: false, message: `${flag} needs a port from 1 to 65535` };
         if (flag === "--sync-port") args.syncPort = port;
-        else args.dataPlanePort = port;
+        else if (flag === "--data-plane-port") args.dataPlanePort = port;
+        else args.webPort = port;
         break;
       }
       default:
@@ -217,22 +221,36 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
     };
   if (
     !args.serveWorkers &&
-    (args.node || args.syncSocket || args.tailnetSocket || args.syncPort || args.dataPlanePort)
+    (args.node ||
+      args.syncSocket ||
+      args.tailnetSocket ||
+      args.syncPort ||
+      args.dataPlanePort ||
+      args.webPort)
   )
     return {
       ok: false,
       message:
-        "--node, --sync-socket, --tailnet-socket, --sync-port and --data-plane-port require --serve-workers",
+        "--node, --sync-socket, --tailnet-socket, --sync-port, --data-plane-port and --web-port require --serve-workers",
     };
-  if ((args.syncPort || args.dataPlanePort) && !args.tailnetSocket)
-    return { ok: false, message: "--sync-port and --data-plane-port require --tailnet-socket" };
-  if (args.syncPort !== undefined && args.syncPort === args.dataPlanePort)
-    return { ok: false, message: "--sync-port and --data-plane-port must differ" };
+  if ((args.syncPort || args.dataPlanePort || args.webPort) && !args.tailnetSocket)
+    return {
+      ok: false,
+      message: "--sync-port, --data-plane-port and --web-port require --tailnet-socket",
+    };
+  const ports = [
+    args.syncPort ?? DEFAULT_SYNC_PORT,
+    args.dataPlanePort ?? DEFAULT_DATA_PLANE_PORT,
+    ...(args.webPort === undefined ? [] : [args.webPort]),
+  ];
+  if (args.tailnetSocket && new Set(ports).size !== ports.length)
+    return { ok: false, message: "--sync-port, --data-plane-port and --web-port must differ" };
+
   return { ok: true, args };
 }
 
 export const UP_USAGE_LINE =
-  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--max-agents <n>] [--owner <login>] [--prices <file>] [--dev-unsafe-local-sandbox] [--serve-workers [--node <id>] [--sync-socket <path>] [--tailnet-socket <path> [--sync-port <n>] [--data-plane-port <n>]]]] [--repo owner/name]... [--app slug | --github-token]]";
+  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--max-agents <n>] [--owner <login>] [--prices <file>] [--dev-unsafe-local-sandbox] [--serve-workers [--node <id>] [--sync-socket <path>] [--tailnet-socket <path> [--sync-port <n>] [--data-plane-port <n>] [--web-port <n>]]]] [--repo owner/name]... [--app slug | --github-token]]";
 
 export const UP_USAGE = `up        Start the local factory: the coordinator's HTTP API and the web app on
           http://127.0.0.1:<port>, over the event store in the state directory.
@@ -271,6 +289,8 @@ up options:
   --sync-port <n>    The tailnet port of the sync and worker routes (default ${DEFAULT_SYNC_PORT}).
   --data-plane-port <n>
                      The tailnet port of the data plane (default ${DEFAULT_DATA_PLANE_PORT}).
+  --web-port <n>     Also serve the web app on this tailnet port, knowing each person by WhoIs.
+                     On the coordinator's own machine the browser needs factory login.
   --github-token     Use GITHUB_TOKEN even when an App is stored. Requires checks:write.
   --demo             Serve demo verification runs from an in-memory store. Nothing is
                      written to the state directory.
