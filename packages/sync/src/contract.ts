@@ -165,17 +165,17 @@ export type WorkerAttemptAssignment = Omit<AttemptAssignment, "access"> & {
 
 /**
  * `WORKER_ROUTES.blackboardRead`'s body: under which lease, and which page (Wave 3b, P2-R3a L1):
- * the notes after the note id `after` (from the start without it), at most `limit` of them (50 by
- * default, at most 200).
+ * the notes after `after`, an opaque cursor that is the previous page's `next` (from the start
+ * without it), at most `limit` of them (50 by default, at most 200).
  */
 export type BlackboardReadRequest = { fence: Fence; after?: string; limit?: number };
 
-/** A page of the run's blackboard request: where it starts, and how long it is. */
+/** A page of the run's blackboard request: after which cursor (a page's `next`), and how long. */
 export type BlackboardPage = { after?: string; limit?: number };
 
 /**
  * A page of the run's blackboard: its notes in order, the board's revision (none before the first
- * note), and `next`, the `after` of the following page, when there is one.
+ * note), and `next`, an opaque cursor to pass as the following page's `after`, when there is one.
  */
 export type BlackboardView = { notes: BlackboardNote[]; digest?: string; next?: string };
 

@@ -245,7 +245,7 @@ describe("the blackboard over the worker routes", () => {
       [WORKER_ROUTES.blackboardAppend, { fence }],
       [WORKER_ROUTES.blackboardAppend, { fence, note: { text: 7 } }],
       [WORKER_ROUTES.blackboardAppend, { fence, note: { text: "x", previousDigest: 1 } }],
-      // A page names a note id to start after, and a positive whole number of notes.
+      // A page names a cursor (a page's `next`) to start after, and a positive whole number of notes.
       [WORKER_ROUTES.blackboardRead, { fence, after: 3 }],
       [WORKER_ROUTES.blackboardRead, { fence, limit: 0 }],
       [WORKER_ROUTES.blackboardRead, { fence, limit: 2.5 }],

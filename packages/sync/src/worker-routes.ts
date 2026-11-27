@@ -309,7 +309,11 @@ export function workerRoutes(
               (after !== undefined && typeof after !== "string") ||
               (limit !== undefined && (!Number.isSafeInteger(limit) || (limit as number) < 1))
             )
-              return syncError(400, "invalid", "after is a note id, and limit a positive integer.");
+              return syncError(
+                400,
+                "invalid",
+                "after is a page's next cursor, and limit a positive integer.",
+              );
             return answer(
               await board.read(worker, body.fence, {
                 ...(typeof after === "string" ? { after } : {}),
