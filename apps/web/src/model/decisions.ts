@@ -73,6 +73,10 @@ export function webChannelRestriction(channels: readonly ApprovalChannel[] | und
   return `Decide through ${channels.map((channel) => CHANNEL_NAME[channel]).join(" or ")}.`;
 }
 
+/** What a decision or an answer needs from the client, and why it is missing when it is. */
+type DecideCaps = { decide: boolean; why?: { decide?: string; act?: string } };
+type ActCaps = { actions: ReadonlySet<string>; why?: { decide?: string; act?: string } };
+
 export function mayWithdraw(approval: ApprovalView, caps: { decide: boolean }) {
   return caps.decide && approval.status === "open" && approval.viewer.canWithdraw === true;
 }
@@ -80,10 +84,10 @@ export function mayWithdraw(approval: ApprovalView, caps: { decide: boolean }) {
 /** May the viewer decide this approval now? The reason comes from the server's refusal. */
 export function approvalAvailability(
   approval: ApprovalView | undefined,
-  caps: { decide: boolean },
+  caps: DecideCaps,
 ): Availability {
   if (!approval) return no("Nothing is waiting for a decision");
-  if (!caps.decide) return no(NOT_AVAILABLE);
+  if (!caps.decide) return no(caps.why?.decide ?? NOT_AVAILABLE);
   if (approval.status !== "open") return no(CLOSED_TEXT[approval.status]);
   const channel = webChannelRestriction(approval.rules?.channels);
   if (channel) return no(channel);
@@ -99,10 +103,10 @@ export function approvalAvailability(
 export function rowDecision(
   item: Pick<InboxItem, "approval" | "actions" | "section">,
   decision: Decision,
-  caps: { decide: boolean },
+  caps: DecideCaps,
 ): Availability {
   if (item.section !== "approvals") return no("This row isn't an approval");
-  if (!caps.decide) return no(NOT_AVAILABLE);
+  if (!caps.decide) return no(caps.why?.decide ?? NOT_AVAILABLE);
   if (!item.approval) return no("Open the run to decide");
   const channel = webChannelRestriction(item.approval.friction?.channels);
   if (channel) return no(channel);
@@ -122,10 +126,10 @@ export type Viewer = { id: string; ownerId: string };
 export function mayAnswer(
   question: Pick<Question, "ownerId"> | undefined,
   viewer: Viewer,
-  caps: { actions: ReadonlySet<string> },
+  caps: ActCaps,
 ): Availability {
   if (!question) return no("Nothing is asked right now");
-  if (!caps.actions.has("answer")) return no(NOT_AVAILABLE);
+  if (!caps.actions.has("answer")) return no(caps.why?.act ?? NOT_AVAILABLE);
   if (viewer.id === viewer.ownerId) return YES;
   if (question.ownerId === undefined || question.ownerId === viewer.id) return YES;
   return no("The person asked, or the factory's owner, answers this");
@@ -137,10 +141,10 @@ export function mayAnswer(
  */
 export function rowAnswer(
   item: Pick<InboxItem, "question" | "actions">,
-  caps: { actions: ReadonlySet<string> },
+  caps: ActCaps,
   viewer?: Viewer,
 ): Availability {
-  if (!caps.actions.has("answer")) return no(NOT_AVAILABLE);
+  if (!caps.actions.has("answer")) return no(caps.why?.act ?? NOT_AVAILABLE);
   if (viewer && viewer.id === viewer.ownerId) return YES;
   if (viewer && item.question?.ownerId === viewer.id) return YES;
   const button = item.actions?.find((a) => a.id === "answer");

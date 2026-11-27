@@ -14,13 +14,18 @@
  * fetch and EventSource are injected; nothing here touches a global except through them.
  */
 import type {
+  AccessError,
   ApiError,
+  DirectoryResponse,
   EstimateResponse,
   FactoryEvent,
   HealthResponse,
   InboxResponse,
   LedgerResponse,
   MeResponse,
+  NodeSummary,
+  NodesResponse,
+  NodeView,
   RunActionRequest,
   RunActionResponse,
   RunDetailResponse,
@@ -29,6 +34,7 @@ import type {
   WorkItemCreated,
   WorkItemsResponse,
 } from "@agentrail/contracts";
+import { accessMessage, isAccessError, viewerOf } from "../model/access.ts";
 import type { RunEvent } from "../model/events.ts";
 import type { Principal, RunDetail } from "../model/types.ts";
 import {
@@ -48,7 +54,7 @@ import type {
   RunAction,
   Unsubscribe,
 } from "./client.ts";
-import { NOT_AVAILABLE } from "./client.ts";
+import { NO_TEAM, NOT_AVAILABLE } from "./client.ts";
 import {
   principalsOf,
   principalsOfDetail,
@@ -90,6 +96,18 @@ export const ROUTES = {
   estimate: "/api/v0/estimate",
   workflows: "/api/v0/workflows",
   blob: "/api/v0/blobs/:hash",
+} as const;
+
+/**
+ * Phase 2's routes, as `TEAM_API_ROUTES` in the contract has them (kept apart from `ROUTES`
+ * until the server serves them; a test checks the two stay equal). The web app reads `users` and
+ * `nodes`; `loginCode` is the owner socket's and `login` the browser's page.
+ */
+export const TEAM_ROUTES = {
+  users: "/api/v0/users",
+  nodes: "/api/v0/nodes",
+  loginCode: "/api/v0/login/code",
+  login: "/login",
 } as const;
 
 const withId = (route: string, id: string) => route.replace(":id", encodeURIComponent(id));
@@ -149,8 +167,10 @@ export type HttpClientOptions = {
   baseUrl?: string;
   fetch: FetchLike;
   EventSource: EventSourceFactory;
-  /** The signed-in person, from GET me */
+  /** The signed-in person, from GET me (Phase 2: with their mode, roles and permitted actions) */
   me: MeResponse;
+  /** GET health's answer at connection time: the node that answered, until `node()` asks again */
+  health?: HealthResponse;
   /** What the server can do (`connectHttpClient` finds out). Default: a verify-only server */
   capabilities?: Capabilities;
   /** A fresh `Idempotency-Key` per action. Default: a random UUID */
@@ -167,9 +187,12 @@ export type HttpClient = FactoryClient & {
 /** A non-2xx answer or a body of the wrong shape. */
 export class ApiFailure extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  /** The error body, when the server sent JSON (an `AccessError` on 401, 403 and 503) */
+  readonly body: unknown;
+  constructor(status: number, message: string, body?: unknown) {
     super(message);
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -263,6 +286,28 @@ const isWorkflowsResponse = (v: unknown): v is WorkflowsResponse =>
       Array.isArray(w.stages) &&
       Array.isArray(w.intake),
   );
+const isNodeView = (v: unknown): v is NodeView =>
+  isObject(v) &&
+  typeof v.id === "string" &&
+  (v.role === "solo" || v.role === "coordinator" || v.role === "replica");
+const isDirectoryResponse = (v: unknown): v is DirectoryResponse =>
+  isObject(v) &&
+  (v.view === "full" || v.view === "public") &&
+  typeof v.owner === "string" &&
+  Array.isArray(v.users) &&
+  v.users.every((u) => isObject(u) && typeof u.id === "string" && Array.isArray(u.roles)) &&
+  Array.isArray(v.groups);
+const isNodesResponse = (v: unknown): v is NodesResponse =>
+  isObject(v) &&
+  Array.isArray(v.nodes) &&
+  v.nodes.every(
+    (n) =>
+      isObject(n) &&
+      typeof n.id === "string" &&
+      Array.isArray(n.roles) &&
+      typeof n.state === "string" &&
+      typeof n.lastSeenAt === "string",
+  );
 const isFactoryEvent = (v: unknown): v is FactoryEvent =>
   isObject(v) &&
   typeof v.id === "string" &&
@@ -281,7 +326,12 @@ async function getSnapshot<T>(
 ): Promise<Snapshot<T>> {
   const res = await fetchFn(url, { headers: { accept: "application/json" }, ...init });
   const body = await readJson(res);
-  if (!res.ok) throw new ApiFailure(res.status, errorText(body, res.status));
+  if (!res.ok)
+    throw new ApiFailure(
+      res.status,
+      isAccessError(body) ? accessMessage(body) : errorText(body, res.status),
+      body,
+    );
   if (!guard(body)) throw new ApiFailure(res.status, `Unexpected response from ${url}`);
   const head = res.headers.get(EVENT_HEAD) ?? undefined;
   return { body, head: head === "" ? undefined : head };
@@ -319,6 +369,8 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
   const base = opts.baseUrl ?? "";
   const url = (path: string) => `${base}${path}`;
   const me = toPrincipal(opts.me);
+  const viewer = viewerOf(opts.me);
+  let lastNode: NodeView | undefined = isNodeView(opts.health?.node) ? opts.health.node : undefined;
   const people = new Map<string, Principal>([[me.id, me]]);
   const learn = (list: readonly { id: string; kind: string }[]) => {
     for (const p of list) {
@@ -487,6 +539,8 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     }
     const parsed: RunActionResponse | unknown = res.body;
     if (res.ok && isObject(parsed) && parsed.ok === true) return { ok: true, value: undefined };
+    // 401, 403 or 503 before any action rule ran: a role, a replica, no session (ADR-0015)
+    if (isAccessError(parsed)) return { ok: false, error: accessMessage(parsed) };
     const text = errorText(parsed, res.status);
     if (isObject(parsed) && isRefusal(parsed.code)) return refused(parsed.code, text);
     if (res.status === 501) return { ok: false, error: NOT_AVAILABLE };
@@ -641,6 +695,37 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
         return failure(e);
       }
     },
+    viewer: () => viewer,
+    async node() {
+      try {
+        const health = await getJson(opts.fetch, url(ROUTES.health), isHealthResponse);
+        lastNode = isNodeView(health.node) ? health.node : undefined;
+      } catch {
+        // Keep the last answer: a replica that can't be asked is no fresher than it was
+      }
+      return lastNode;
+    },
+    async getDirectory(): Promise<Result<DirectoryResponse>> {
+      if (viewer.mode !== "team") return { ok: false, error: NO_TEAM };
+      try {
+        return {
+          ok: true,
+          value: await getJson(opts.fetch, url(TEAM_ROUTES.users), isDirectoryResponse),
+        };
+      } catch (e) {
+        if (e instanceof ApiFailure && e.status === 404) return { ok: false, error: NO_TEAM };
+        return failure(e);
+      }
+    },
+    async listNodes(): Promise<Result<NodeSummary[]>> {
+      if (viewer.mode !== "team") return { ok: false, error: NO_TEAM };
+      try {
+        const body = await getJson(opts.fetch, url(TEAM_ROUTES.nodes), isNodesResponse);
+        return { ok: true, value: body.nodes };
+      } catch (e) {
+        return failure(e);
+      }
+    },
     close() {
       for (const f of feeds.values()) f.stream?.close();
       feeds.clear();
@@ -699,7 +784,15 @@ export type ConnectOptions = Omit<HttpClientOptions, "me" | "capabilities"> & {
 
 export type Connected =
   | { ok: true; client: HttpClient; health: HealthResponse }
-  | { ok: false; error: string };
+  | {
+      ok: false;
+      error: string;
+      /**
+       * The server is there but refused who we are (ADR-0015, ADR-0013): no session (401), a
+       * worker node (403), or a replica still copying its baseline (503 `replica_syncing`).
+       */
+      refused?: { health: HealthResponse; access: AccessError };
+    };
 
 /**
  * Asks /health and /me, then builds the client. What the server can do comes from /health's
@@ -720,10 +813,17 @@ export async function connectHttpClient(opts: ConnectOptions): Promise<Connected
   try {
     const init: RequestInit = controller ? { signal: controller.signal } : {};
     const health = await getJson(opts.fetch, `${base}${ROUTES.health}`, isHealthResponse, init);
-    const me = await getJson(opts.fetch, `${base}${ROUTES.me}`, isPrincipal, init);
+    let me: MeResponse;
+    try {
+      me = await getJson(opts.fetch, `${base}${ROUTES.me}`, isPrincipal, init);
+    } catch (e) {
+      if (e instanceof ApiFailure && isAccessError(e.body))
+        return { ok: false, error: e.message, refused: { health, access: e.body } };
+      throw e;
+    }
     const capabilities =
       capabilitiesFromHealth(health) ?? (await probeCapabilities(opts.fetch, base, init));
-    return { ok: true, health, client: createHttpClient({ ...opts, me, capabilities }) };
+    return { ok: true, health, client: createHttpClient({ ...opts, me, health, capabilities }) };
   } catch (e) {
     if (timedOut) return { ok: false, error: `No answer from ${ROUTES.health} in ${timeoutMs} ms` };
     return { ok: false, error: e instanceof Error ? e.message : String(e) };

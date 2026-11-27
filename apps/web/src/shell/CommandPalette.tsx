@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import { type CommandGroup, CommandMenu } from "@/components/ui/command-menu";
 import { toast } from "@/components/ui/toaster";
-import { useFactory, useMe, usePeople, useRuns } from "@/data/react";
+import { useFactory, useMe, usePeople, useRuns, useViewer } from "@/data/react";
 import { usePrefs } from "@/theme/prefs";
 import { type NavPath, navItems } from "./Shell";
 
@@ -19,6 +19,7 @@ export function CommandPalette({
   const runs = useRuns();
   const people = usePeople();
   const me = useMe();
+  const viewer = useViewer();
   const { client, controls } = useFactory();
   const { toggleTheme, scope, setScope } = usePrefs();
 
@@ -43,7 +44,7 @@ export function CommandPalette({
       {
         id: "go",
         label: "Go to",
-        commands: navItems(client.capabilities).map((n) => ({
+        commands: navItems(client.capabilities, viewer).map((n) => ({
           id: `go:${n.to}`,
           label: n.label,
           keywords: n.to,
@@ -92,7 +93,7 @@ export function CommandPalette({
       });
     }
     return g;
-  }, [runs.data, people, me.id, controls, scope, client.capabilities]);
+  }, [runs.data, people, me.id, controls, scope, client.capabilities, viewer]);
 
   const run = (id: string) => {
     const [kind, arg] = id.split(/:(.*)/s) as [string, string | undefined];

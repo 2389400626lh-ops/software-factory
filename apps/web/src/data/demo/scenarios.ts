@@ -1678,6 +1678,89 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
   return out;
 }
 
+/** The idempotency key of the demo run whose pull request may or may not have been opened. */
+export const UNKNOWN_EFFECT_KEY = "r_a18:open_pr:1:github.open_pull_request";
+
+/**
+ * Phase 2 (ADR-0018): opening the pull request failed three times on a transport error, and its
+ * lookup couldn't tell whether the first call landed, so the run is blocked as `outcome_unknown`
+ * with the effect's key. `retry` with that key looks it up again first, then re-requests it under
+ * the same key: it can't open a second pull request. Not part of `demoRuns`, so the Milestone 1b
+ * demo stays as it is; the team-mode demo adds it.
+ */
+export function outcomeUnknownRun(now: number, log: Log): AgentRun {
+  const d = draft(log, now, {
+    n: "a18",
+    title: "Show the build number in the footer",
+    body: "Support asks which build a customer is on. Show it in the footer.",
+    issue: 1071,
+    cls: "feature",
+    risk: "low",
+    age: 38,
+    triage: "triageReadme",
+  });
+  const id = d.run.id;
+  triaged(d);
+  d.start("implement", 1, 2);
+  change(d, {
+    attempt: 1,
+    min: 9,
+    readiness: { state: "ready", headline: "Ready: 7 of 7 required checks passed" },
+    claim: "The footer shows the build number from the release manifest.",
+    files: [
+      { path: "src/layout/footer.tsx", added: 6, removed: 1, status: "modified" },
+      { path: "test/layout/footer.test.tsx", added: 14, removed: 0, status: "modified" },
+    ],
+  });
+  d.done("implement", 1, 10, 0.51);
+  const stage = { id: "open_pr", attempt: 1 };
+  const opener: Actor = { kind: "system", component: "coordinator" };
+  d.emit("effect.requested", 14, opener, {
+    runId: id,
+    stage,
+    idempotencyKey: UNKNOWN_EFFECT_KEY,
+    effect: "github.open_pull_request",
+    kind: "outbox",
+  });
+  for (const [n, min] of [
+    [1, 14],
+    [2, 16],
+    [3, 18],
+  ] as const)
+    d.emit("effect.failed", min, opener, {
+      runId: id,
+      idempotencyKey: UNKNOWN_EFFECT_KEY,
+      effect: "github.open_pull_request",
+      kind: "outbox",
+      error:
+        n < 3
+          ? { code: "transport", message: "The connection to GitHub dropped before an answer" }
+          : {
+              code: "outcome_unknown",
+              message: "Three lookups couldn't tell whether the pull request was opened",
+            },
+      retryable: n < 3,
+    });
+  const detail =
+    "Opening the pull request timed out three times, and GitHub couldn't say whether the first try landed. Check, then retry: the factory looks it up first, so it never opens two.";
+  d.status("running", "blocked", 18, {
+    reason: "outcome_unknown",
+    detail,
+    stage,
+    waiting: { owner: OWNER, deadline: iso(d.t0 + (18 + 7 * 24 * 60) * MIN) },
+    blocked: { effect: UNKNOWN_EFFECT_KEY },
+  });
+  d.run.status = "blocked";
+  d.run.reason = "outcome_unknown";
+  d.run.detail = detail;
+  d.run.blocked = { reason: "outcome_unknown" };
+  d.run.waiting = waiting(OWNER, d.t0 + 18 * MIN);
+  d.run.stages = rail("open_pr", "failed", { skipPlan: true });
+  d.run.currentStage = "open_pr";
+  spend(d, 0.6, 9);
+  return finish(d);
+}
+
 /** The effective workflows of the demo factory, as GET workflows serves them. */
 export const DEMO_WORKFLOWS: WorkflowsResponse = [
   {

@@ -7,18 +7,25 @@
  * and every action but `rerun_gate` answers 501. With `agent` (the demo backend, which holds agent
  * runs in the API's shapes) it serves work items, the estimate, workflows, blobs and every action
  * kind, with 409 refusals and `Idempotency-Key`.
+ *
+ * With `team` it is a Phase 2 coordinator or replica in team mode: `TEAM_API_ROUTES.users` and
+ * `nodes`, and `refuse` answers any route (but health) with an `AccessError`, as a server does to
+ * a browser without a session, a viewer's action, or a replica still copying history.
  */
 import type {
+  AccessError,
+  DirectoryResponse,
   FactoryEvent,
   HealthResponse,
   InboxResponse,
   LedgerResponse,
   MeResponse,
+  NodeSummary,
   RunActionRequest,
   RunDetailResponse,
   RunsResponse,
 } from "@agentrail/contracts";
-import { API_ROUTES } from "@agentrail/contracts";
+import { API_ROUTES, TEAM_API_ROUTES } from "@agentrail/contracts";
 import type { DemoBackend } from "../src/data/demo/backend.ts";
 import type { EventSourceLike } from "../src/data/sse.ts";
 import { CLOSED, CONNECTING, OPEN, type Timers } from "../src/data/sse.ts";
@@ -34,12 +41,16 @@ export type FakeState = {
   events: FactoryEvent[];
   /** Agent runs and the Milestone 1b routes. Absent: a verify-only server */
   agent?: DemoBackend;
+  /** Phase 2, team mode: the directory and the node list. Absent: solo (both answer 404) */
+  team?: { directory: DirectoryResponse; nodes: NodeSummary[] };
+  /** Phase 2: routes (by name) that answer this refusal, with its status */
+  refuse?: { routes: string[]; status: 401 | 403 | 503; error: AccessError };
 };
 
 export type Hit = {
   method: string;
   path: string;
-  route: keyof typeof API_ROUTES | "unknown";
+  route: keyof typeof API_ROUTES | keyof typeof TEAM_API_ROUTES | "unknown";
   body?: unknown;
   /** Request headers, lower-cased */
   headers: Record<string, string>;
@@ -48,11 +59,13 @@ export type Hit = {
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
-const routeOf = (path: string): keyof typeof API_ROUTES | "unknown" => {
+const routeOf = (path: string): Hit["route"] => {
   for (const [name, template] of Object.entries(API_ROUTES)) {
     const re = new RegExp(`^${template.replace(":id", "[^/]+").replace(":hash", "[^/]+")}$`);
     if (re.test(path)) return name as keyof typeof API_ROUTES;
   }
+  for (const [name, template] of Object.entries(TEAM_API_ROUTES))
+    if (path === template) return name as keyof typeof TEAM_API_ROUTES;
   return "unknown";
 };
 
@@ -90,6 +103,7 @@ export function fakeFetch(
         init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
       });
     if (opts.fail) return json(opts.fail, { ok: false, error: "server unavailable" });
+    if (state.refuse?.routes.includes(route)) return json(state.refuse.status, state.refuse.error);
     const id = decodeURIComponent(url.pathname.split("/")[4] ?? "");
     switch (route) {
       case "health":
@@ -129,6 +143,14 @@ export function fakeFetch(
       }
       case "ledger":
         return json(200, state.ledger);
+      case "users":
+        return state.team
+          ? json(200, state.team.directory)
+          : json(404, { ok: false, error: "no directory: solo mode" });
+      case "nodes":
+        return state.team
+          ? json(200, { nodes: state.team.nodes })
+          : json(404, { ok: false, error: "no nodes: solo mode" });
       case "runActions": {
         if (method !== "POST") return json(405, { ok: false, error: "POST only" });
         const req = body as RunActionRequest;

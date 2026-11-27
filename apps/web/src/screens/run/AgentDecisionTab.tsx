@@ -19,7 +19,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { TextArea } from "@/components/ui/text-area";
 import { toast } from "@/components/ui/toaster";
 import type { RunAction } from "@/data/client";
-import { useBlob, useFactory, useMe, useNow, usePeople } from "@/data/react";
+import { useBlob, useCaps, useFactory, useMe, useNow, usePeople } from "@/data/react";
 import { relative } from "@/lib/format";
 import { currentEvidence } from "@/model/approval";
 import {
@@ -32,7 +32,7 @@ import {
   mayWithdraw,
   openApprovalOf,
 } from "@/model/decisions";
-import { blockedActions, noRetryReason, phaseOf } from "@/model/phase";
+import { blockedActions, noRetryReason, phaseOf, retryActionOf } from "@/model/phase";
 import { BLOCKED, isFinal, semanticOfGate } from "@/model/states";
 import type { RunDetail } from "@/model/types";
 import type { RunTab } from "../RunDetailScreen";
@@ -80,7 +80,8 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
   const now = useNow(30_000);
   const [ask, setAsk] = useState<Ask | null>(null);
   const [busy, setBusy] = useState(false);
-  const caps = client.capabilities;
+  // What this viewer may do on this run: their role, and whether this node takes actions
+  const caps = useCaps(run.requesterId);
   const approval = openApprovalOf(run);
   const plan = approval ? isPlanApproval(approval, run.artifactViews) : false;
   const artifact = run.artifact;
@@ -222,9 +223,16 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
             detail={run.blocked.detail}
             actions={blockedActions(run, caps.actions, gates)}
             {...(noRetryReason(run) ? { noRetry: noRetryReason(run) } : {})}
+            {...(caps.why?.act ? { none: caps.why.act } : {})}
             busy={busy}
             onAction={(id) => {
-              if (id === "retry") return act({ kind: "retry" }, "Queued to try again");
+              if (id === "retry")
+                return act(
+                  retryActionOf(run),
+                  run.blocked?.reason === "outcome_unknown"
+                    ? "Checking first, then retrying under the same key"
+                    : "Queued to try again",
+                );
               if (id === "guide") return setAsk(ASK.guide);
               if (id === "waive") return onTab("gates");
               return setAsk(ASK.cancel);

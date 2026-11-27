@@ -125,6 +125,7 @@ const BLOCKED_REASONS: ReadonlySet<string> = new Set<BlockedReason>([
   "waiting_on_dependency",
   "policy_denied",
   "conflict",
+  "outcome_unknown",
 ]);
 
 const isBlockedReason = (r: string | undefined): r is BlockedReason =>
@@ -864,7 +865,12 @@ export function toRunEvent(e: FactoryEvent, people?: ReadonlyMap<string, Princip
     const p = e.payload;
     const blocked: BlockedInfo | undefined =
       p.to === "blocked" && isBlockedReason(p.reason)
-        ? { reason: p.reason, ownerId: p.waiting?.owner.id ?? "", detail: p.detail ?? p.reason }
+        ? {
+            reason: p.reason,
+            ownerId: p.waiting?.owner.id ?? "",
+            detail: p.detail ?? p.reason,
+            ...(p.blocked?.effect ? { effect: p.blocked.effect } : {}),
+          }
         : undefined;
     return { type: "run.state_changed", runId, at, state: p.to, ...(blocked ? { blocked } : {}) };
   }
@@ -1081,11 +1087,27 @@ export function revertOf(events: readonly FactoryEvent[]): RevertRequest | undef
   return out;
 }
 
+/**
+ * The idempotency key of the effect a run blocked as `outcome_unknown` waits on (ADR-0018). The
+ * run summary doesn't carry it; the block's `run.status_changed` does (`blocked.effect`).
+ */
+export function blockedEffectOf(events: readonly FactoryEvent[]): string | undefined {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e?.type === "run.status_changed" && e.payload.to === "blocked")
+      return e.payload.reason === "outcome_unknown" ? e.payload.blocked?.effect : undefined;
+  }
+  return undefined;
+}
+
 export function toRunDetail(
   res: RunDetailResponse,
   people?: ReadonlyMap<string, Principal>,
 ): RunDetail {
   const summary = toRunSummary(res.run);
+  const effect =
+    summary.blocked?.reason === "outcome_unknown" ? blockedEffectOf(res.events) : undefined;
+  if (summary.blocked && effect) summary.blocked = { ...summary.blocked, effect };
   const card = res.evidence[0];
   const bound =
     res.run.artifact ??
