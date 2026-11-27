@@ -17,3 +17,13 @@ export function wireFactoryMcp(opts: {
     handle: factoryMcpHandler({ ...opts, sessions }),
   };
 }
+
+/**
+ * `/mcp` while the dispatcher can't claim one run's attempt (P2-39): 503, so a client retries
+ * later instead of taking the factory MCP for absent. TODO(P2-37, lead): unused once
+ * `Dispatcher.claimRun` exists (up-agents.ts, `claimRun`).
+ */
+export async function factoryMcpUnavailable(request: Request): Promise<Response> {
+  await request.body?.cancel().catch(() => undefined);
+  return new Response(null, { status: 503, headers: { "retry-after": "3600" } });
+}

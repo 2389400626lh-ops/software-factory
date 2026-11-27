@@ -307,6 +307,7 @@ export async function startUp(
           rt: rt.agents ?? {},
           warn,
           ...(plan ? { plan } : {}),
+          serve: rt.serve,
         });
       } catch (error) {
         await cleanup();
@@ -360,7 +361,13 @@ export async function startUp(
       server = await startServer({
         actions: verification?.actions,
         ...(agents
-          ? { coordinator: agents.coordinator, blobs: agents.blobs, workflows: agents.workflows }
+          ? {
+              coordinator: agents.coordinator,
+              blobs: agents.blobs,
+              workflows: agents.workflows,
+              // Wave 3: context, the connection routes, web push, the Slack link page, /mcp.
+              ...agents.server,
+            }
           : {}),
         serve: rt.serve,
         source,
@@ -484,6 +491,9 @@ export async function up(args: UpArgs, rt: UpRuntime): Promise<number> {
       ? [
           `  agents:  ${s.agents.factory.workflows.map((w) => `${w.pin.name}@${w.pin.version}`).join(", ")}; model proxy ${s.agents.modelProxy.url} (${s.agents.modelProxy.providers.join(", ") || "no keys"})`,
         ]
+      : []),
+    ...(s.agents?.hooks
+      ? [`  hooks:   http://127.0.0.1:${s.agents.hooks.port}/hooks/v1/<source id>`]
       : []),
     ...(s.agents?.serving
       ? [

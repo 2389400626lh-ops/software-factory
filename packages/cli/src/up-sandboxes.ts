@@ -25,6 +25,7 @@ import { serveProxy } from "@agentrail/model-proxy";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import type { Result } from "@agentrail/workflow";
+import type { McpGateway, ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
 import { sshPool, sshSandboxes } from "./up-ssh.ts";
 
 export type AttemptContext = {
@@ -59,7 +60,15 @@ export interface AgentSandboxes {
   preflight?(): string[];
   /** Stops anything shared across lanes. */
   close?(): Promise<void>;
+  /**
+   * The coordinator's MCP gateway (P2-30, wired by P2-39): its TLS identity for the boxes, and the
+   * resolver for its per-lease bindings, composed with the model proxy's. Called before any lane.
+   */
+  useMcp?(mcp: SandboxMcp): void;
 }
+
+/** What a sandbox provider needs from the MCP wiring (`wireMcp`). */
+export type SandboxMcp = { gateway: McpGateway; resolveSecret: ResolveSandboxSecret };
 
 export const DOCKER_REFUSAL =
   "runs agents in Docker, and a Docker sandbox needs the egress gateway that limits the box to the model proxy and the git proxy (ADR-0011). This factory was started without it, and it won't start an agent in a box with open network access. On a machine you trust, for development only, pass --dev-unsafe-local-sandbox to run agents unsandboxed, as you.";
@@ -213,6 +222,7 @@ export function agentSandboxes(options: AgentSandboxOptions): AgentSandboxes {
     async close() {
       await Promise.all([gateway?.close?.(), ssh.close?.()]);
     },
+    ...(gateway?.useMcp ? { useMcp: (mcp: SandboxMcp) => gateway.useMcp?.(mcp) } : {}),
   };
   return sandboxes;
 }
