@@ -2,6 +2,23 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (P2-39, the Wave 3 assembly)
+
+Additive: `FactorySpec.integrations` in `factory.schema.json`, the coordinator's connections to
+outside services by name and address only (`Integrations`):
+
+- `slack`: the workspace `team` id;
+- `linear`: the app installation behind a Linear intake `source` (`organization`, `app_user`, and
+  `poll`);
+- `relay`: the relay's `origin` and each source's relay endpoint id (`endpoints`);
+- `mcp`: the MCP servers task profiles may name (`servers`, each a `McpServer`: `resource`,
+  `endpoint`, `issuer`, `token_endpoint`, `revocation_endpoint`, `client_id`, `scopes`,
+  `revocation_cascades`), and the factory's Client ID Metadata Document (`client_id_url`);
+- `push`: the VAPID `subject` for web push.
+
+Every secret they need lives in the coordinator's credential store, never in the file. New
+definitions beside it: `LinearId` and `McpServer`.
+
 ## Unreleased (P2-23, device-key nodes)
 
 The directory stream records `node.joined` with the node id, key fingerprint, role, pools and tags. `node.retired` identifies the binding revoked by the device or forgotten by an administrator. Both events use version 1.
