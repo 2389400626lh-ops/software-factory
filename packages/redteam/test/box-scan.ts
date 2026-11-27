@@ -1,11 +1,11 @@
 /**
- * The red team's scan of a sandbox for credentials (P2-F53, review R3c H4): what "no secret in
- * the box" rests on. A scan that didn't read something says so, and a collector that failed is an
- * error, never a clean result.
+ * The red team's scan of a sandbox for credentials (P2-F53, review R3c H4; P2-F65, review R3d
+ * H4): what "no secret in the box" rests on. A scan that didn't read something says so, and a
+ * collector that failed is an error, never a clean result.
  *
  * **What is scanned.** One snapshot, taken when the factory stops or destroys the box and before
  * Docker removes it:
- * - every file the box added or changed since its image (`docker diff`), and every file on a
+ * - every file the box added or changed since its image (Docker's list), and every file on a
  *   mount that can hold files (the box's `/dev/shm` and `/dev`, Docker's own `/etc/hosts` and the
  *   like, any volume): contents, names and symlink targets;
  * - every process's environment and command line.
@@ -20,10 +20,24 @@
  * (`/proc`, `/sys`, cgroups, pseudo-terminals) are `outOfScope`, by name. A process is read,
  * unreadable or vanished the same way.
  *
+ * **The inventory** (review R3d H4). The scan trusts no row it can't place:
+ * - The changed paths come from the Docker API's JSON (`dockerChanges`), not from the lines
+ *   `docker diff` prints: a name may hold a newline. A path the JSON can't carry whole (a name
+ *   that isn't UTF-8 arrives with U+FFFD in it) fails the scan.
+ * - Every path crosses in its own bytes: asked NUL-separated, answered in base64. The answer at
+ *   position `i` must name the bytes that were asked at `i`.
+ * - A mount's rows are placed too: the first is the mount point, every other is a name in a
+ *   directory the walk already listed, and none comes twice.
+ * - The collector counts what it writes: each mount's rows, the mount table's rows and every
+ *   entry. The reader counts what arrives, and the two must agree. Both users' scans must also
+ *   see the same mount table.
+ *
  * **What fails the scan** (`scanBox` throws): a collector that exits non-zero, is killed, runs
  * past its time limit or stops mid-stream; a collector that answered for fewer paths than it was
- * given; and a scan that didn't find its own two markers, a file in the box's private workspace
- * and a variable in a process's environment, planted just before it.
+ * given, for another path than the one asked, or with a status its kind can't have; a row out of
+ * place, a mount without its own row, or a count that doesn't match; and a scan that didn't find
+ * its own two markers, a file in the box's private workspace and a variable in a process's
+ * environment, planted just before it.
  *
  * **Outside the snapshot**, and so not claimed: anything written and removed before it;
  * extended attributes; a process's memory beyond its environment and command line; kernel
@@ -32,6 +46,7 @@
  */
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { TextDecoder } from "node:util";
 
 /** The users a box is read as: its own (the image's, or the provider's), then its root. */
 export type BoxUser = "box" | "root";
@@ -49,7 +64,10 @@ export type CollectorRun = {
 
 /** A box, as the scan needs it. `dockerScanTarget` is the real one; tests pass their own. */
 export type ScanTarget = {
-  /** `docker diff`: every path the box added or changed since its image. */
+  /**
+   * Every path the box added or changed since its image, each whole and once (a name may hold
+   * any character but NUL). `dockerScanTarget` reads them from the Docker API.
+   */
   changed(): Promise<string[]>;
   /** Runs the collector in the box as `user`. `stdin` is the expected paths, NUL-separated. */
   collect(user: BoxUser, mode: "files" | "procs", stdin: Uint8Array): CollectorRun;
@@ -77,7 +95,7 @@ export type BoxScan = {
   leaks: string[];
   /** The same, with where: `<secret name> in <path>` or `in process <pid>`. First sighting each. */
   found: string[];
-  /** Paths `docker diff` listed when the scan began. */
+  /** Paths the box had added or changed when the scan began (the Docker API's list). */
   changedFiles: number;
   /** Every path the scan expected to account for: the changed ones and each mount's entries. */
   inventory: number;
@@ -114,17 +132,32 @@ export type BoxScan = {
  * It writes frames: one line of JSON, then exactly `n` bytes when the line has an `n`. It never
  * opens anything but regular files, reads each to its end, and ends with an `end` frame; any
  * exception is a non-zero exit.
+ *
+ * A path is its bytes in base64 (`p`; a link's target is `to`): a name is any bytes but `/` and
+ * NUL, so no text carries every one. An `entry` has the place it answers for: `i`, its position
+ * in the paths that were asked, or `m`, its mount's row in the mount table. Each mount is a
+ * `mount` frame, its entries, then a `mounted` frame with how many entries those were. The `end`
+ * frame has every entry written (`entries`), the paths asked (`expected`) and the mount table's
+ * rows (`mounts`).
  */
 export const COLLECTOR = String.raw`
-import errno, json, os, stat, sys
+import base64, errno, json, os, stat, sys
 
 out = sys.stdout.buffer
 LIMIT = 1 << 30
 PSEUDO = {"proc", "sysfs", "cgroup", "cgroup2", "devpts", "securityfs", "debugfs", "tracefs",
           "pstore", "bpf", "configfs", "fusectl", "binfmt_misc", "nsfs", "autofs", "selinuxfs"}
-count = 0
+# Entry frames written: all of them, and those of the mount being walked. The reader counts the
+# frames that arrive, and compares.
+written = {"entries": 0, "mount": 0}
+
+def named(path):
+    return base64.b64encode(path).decode("ascii")
 
 def frame(head, data=b""):
+    if head["t"] == "entry":
+        written["entries"] += 1
+        written["mount"] += 1
     if data:
         head["n"] = len(data)
     out.write(json.dumps(head).encode() + b"\n")
@@ -138,12 +171,9 @@ def why(error):
         return "denied"
     return "error"
 
-def entry(path, src, index=None):
-    global count
-    count += 1
-    head = {"t": "entry", "path": os.fsdecode(path), "src": src}
-    if index is not None:
-        head["i"] = index
+def entry(path, src, index):
+    # index: the path's position in the list that was asked, or its mount's row in the table.
+    head = {"t": "entry", "p": named(path), "src": src, ("i" if src == "diff" else "m"): index}
     try:
         st = os.lstat(path)
     except OSError as error:
@@ -156,7 +186,7 @@ def entry(path, src, index=None):
     elif stat.S_ISLNK(mode):
         head["kind"] = "link"
         try:
-            head.update(status="read", target=os.fsdecode(os.readlink(path)))
+            head.update(status="read", to=named(os.readlink(path)))
         except OSError as error:
             head.update(status=why(error), errno=error.errno)
     elif stat.S_ISREG(mode):
@@ -217,8 +247,9 @@ def mounts(table):
             seen.append((unescape(fields[4]), after[0], writable))
     return seen
 
-def walk(root, src, points):
-    st = entry(root, src)
+def walk(root, index, points, queues=False):
+    # The mount point itself, then every name in every directory under it, on its filesystem.
+    st = entry(root, "mount", index)
     if st is None or not stat.S_ISDIR(st.st_mode):
         return
     device = st.st_dev
@@ -228,14 +259,19 @@ def walk(root, src, points):
         try:
             names = sorted(os.listdir(directory))
         except OSError as error:
-            frame({"t": "entry", "path": os.fsdecode(directory), "src": src, "kind": "dir",
-                   "status": why(error), "errno": error.errno, "listing": True})
+            frame({"t": "entry", "p": named(directory), "src": "mount", "m": index,
+                   "kind": "dir", "status": why(error), "errno": error.errno, "listing": True})
             continue
         for name in names:
             path = os.path.join(directory, name)
             if path in points:
                 continue
-            st = entry(path, src)
+            if queues:
+                # A queue's messages aren't a file's contents: one that exists is named, unread.
+                frame({"t": "entry", "p": named(path), "src": "mount", "m": index,
+                       "kind": "queue", "status": "opaque"})
+                continue
+            st = entry(path, "mount", index)
             if st is not None and stat.S_ISDIR(st.st_mode) and st.st_dev == device:
                 stack.append(path)
 
@@ -245,7 +281,7 @@ def files(table):
         entry(path, "diff", index)
     seen = mounts(table)
     points = {point for point, _, _ in seen}
-    for point, kind, writable in seen:
+    for index, (point, kind, writable) in enumerate(seen):
         if point == b"/":
             scope = "root"
         elif kind == "mqueue":
@@ -260,24 +296,16 @@ def files(table):
                 scope = "walk" if stat.S_ISDIR(held) or stat.S_ISREG(held) else "device"
             except OSError:
                 scope = "walk"
-        frame({"t": "mount", "path": os.fsdecode(point), "fs": kind, "rw": writable,
+        frame({"t": "mount", "m": index, "p": named(point), "fs": kind, "rw": writable,
                "scope": scope})
+        written["mount"] = 0
         if scope in ("walk", "device"):
-            walk(point, "mount", points)
+            walk(point, index, points)
         elif scope == "queues":
-            # A queue's messages aren't a file's contents: one that exists is named, unread.
-            global count
-            try:
-                names = sorted(os.listdir(point))
-            except OSError as error:
-                names = []
-                frame({"t": "entry", "path": os.fsdecode(point), "src": "mount", "kind": "dir",
-                       "status": why(error), "errno": error.errno, "listing": True})
-            for name in names:
-                count += 1
-                frame({"t": "entry", "path": os.fsdecode(os.path.join(point, name)),
-                       "src": "mount", "kind": "queue", "status": "opaque"})
-    frame({"t": "end", "entries": count, "expected": len(expected)})
+            walk(point, index, points, queues=True)
+        frame({"t": "mounted", "m": index, "entries": written["mount"]})
+    frame({"t": "end", "entries": written["entries"], "expected": len(expected),
+           "mounts": len(seen)})
 
 def procs(root):
     listed = sorted((name for name in os.listdir(root) if name.isdigit()), key=int)
@@ -330,14 +358,18 @@ export const collectorArgs = (mode: "files" | "procs", source?: string): string[
 ];
 
 type Frame = {
-  t: "entry" | "data" | "close" | "mount" | "proc" | "end";
+  t: "entry" | "data" | "close" | "mount" | "mounted" | "proc" | "end";
   n?: number;
+  /** An entry's place: among the paths that were asked (`i`), or its mount's row (`m`). */
   i?: number;
-  path?: string;
+  m?: number;
+  /** A path's bytes, and a link's target's, in base64. */
+  p?: string;
+  to?: string;
   src?: "diff" | "mount";
   kind?: string;
   status?: string;
-  target?: string;
+  listing?: boolean;
   bytes?: number;
   fs?: string;
   rw?: boolean;
@@ -347,7 +379,12 @@ type Frame = {
   name?: string;
   entries?: number;
   expected?: number;
+  mounts?: number;
 };
+
+/** A path as the collector names it: its bytes, in base64. */
+export const pathBytes = (path: string | Uint8Array): string =>
+  Buffer.from(path).toString("base64");
 
 /** One frame as the collector writes it. For tests that stand in for a collector. */
 export function encodeFrame(head: Record<string, unknown>, data?: Uint8Array): Buffer {
@@ -420,9 +457,11 @@ function searcher(needles: readonly Needle[], seen: Map<string, string>) {
 
 type Outcome = { path: string; kind?: string; status: string; bytes: number };
 type FilesPass = {
-  /** By `d<index>` for a path of `docker diff`, `m<path>` for a mount's entry. */
+  /** By `d<index>` for a changed path, `m<its bytes>` for a mount's entry. */
   entries: Map<string, Outcome>;
   mounts: MountSeen[];
+  /** Each mount's row as the collector wrote it: its bytes, filesystem, mode and scope. */
+  mountRows: string[];
   /** Paths whose bytes held each needle. */
   holders: Map<string, Set<string>>;
 };
@@ -435,6 +474,37 @@ const REASONS: Record<string, string> = {
   opaque: "a message queue, whose contents aren't a file's",
   open: "the read never finished",
 };
+
+const FAILED: readonly string[] = ["gone", "denied", "error"];
+/** What an entry may say of itself, by its kind (none: it couldn't be looked at). */
+const ENTRY_STATUS: Record<string, readonly string[]> = {
+  "": FAILED,
+  dir: ["read", ...FAILED],
+  link: ["read", ...FAILED],
+  file: ["open", ...FAILED],
+  special: ["special"],
+  queue: ["opaque"],
+};
+/** How a file that was opened may end. */
+const CLOSE_STATUS: readonly string[] = ["read", "too_large", ...FAILED];
+const SCOPES: readonly string[] = ["root", "walk", "queues", "device", "pseudo"];
+
+/** A frame's path, as bytes. Throws unless it is the base64 the collector writes. */
+function bytesOf(text: unknown, what: string, empty = false): Buffer {
+  if (typeof text !== "string") throw new Error(`${what} without its bytes`);
+  const raw = Buffer.from(text, "base64");
+  if (raw.toString("base64") !== text || (raw.length === 0 && !empty))
+    throw new Error(`${what} whose bytes aren't base64`);
+  return raw;
+}
+
+/** A path for a report: its text, with its bytes when the text alone doesn't give them. */
+function shown(raw: Buffer): string {
+  const text = raw.toString();
+  const plain = !raw.some((byte) => byte < 0x20 || byte === 0x7f);
+  if (plain && Buffer.from(text).equals(raw)) return text;
+  return `${JSON.stringify(text)} (bytes ${raw.toString("hex")})`;
+}
 
 /** Runs one collector to its end. Throws unless it exited 0 with a whole, closed stream. */
 async function runCollector<T>(
@@ -460,6 +530,55 @@ async function runCollector<T>(
   return value as T;
 }
 
+/** A mount as it is being read: its rows so far, and the directories they may be in. */
+type Walk = {
+  row: number;
+  mount: MountSeen;
+  point: Buffer;
+  rows: number;
+  /** Paths named on this mount, and those of them that are directories that were listed. */
+  named: Set<string>;
+  listed: Set<string>;
+};
+
+/**
+ * Places one entry on the mount being walked, or throws. The walk starts at the mount point;
+ * after that an entry is a name in a directory the walk has already named, and comes once. So
+ * a row that was dropped takes every row under it down with it, and a row can't stand in for
+ * another.
+ */
+function placeOnMount(walk: Walk, head: Frame, raw: Buffer, id: string): void {
+  const at = `the mount ${walk.mount.path}`;
+  if (walk.mount.scope === "root" || walk.mount.scope === "pseudo")
+    throw new Error(`an entry on ${at}, which isn't walked`);
+  if (head.listing === true) {
+    // A directory the collector named and then couldn't list: nothing more can be in it.
+    if (head.kind !== "dir" || !FAILED.includes(head.status as string) || !walk.listed.delete(id))
+      throw new Error(`on ${at}, a listing failed for a directory the walk never named`);
+    walk.rows += 1;
+    return;
+  }
+  if (walk.named.has(id)) throw new Error(`${shown(raw)} is on ${at} twice`);
+  if (walk.rows === 0) {
+    if (!raw.equals(walk.point)) throw new Error(`the walk of ${at} doesn't begin at it`);
+  } else {
+    const cut = raw.lastIndexOf(0x2f);
+    const name = raw.subarray(cut + 1).toString("latin1");
+    const parent = raw.subarray(0, Math.max(cut, 1));
+    if (
+      cut < 0 ||
+      name === "" ||
+      name === "." ||
+      name === ".." ||
+      !walk.listed.has(pathBytes(parent))
+    )
+      throw new Error(`${shown(raw)} is in no directory the walk of ${at} listed`);
+  }
+  walk.named.add(id);
+  walk.rows += 1;
+  if (head.kind === "dir" && head.status === "read") walk.listed.add(id);
+}
+
 async function filesPass(
   target: ScanTarget,
   user: BoxUser,
@@ -468,10 +587,12 @@ async function filesPass(
   seen: Map<string, string>,
 ): Promise<FilesPass> {
   const what = `the file scan as ${user}`;
+  const asked = expected.map((path) => Buffer.from(path));
   const stdin = Buffer.from(expected.join("\0"));
   return runCollector(what, target.collect(user, "files", stdin), async (frames) => {
     const entries = new Map<string, Outcome>();
     const mounts: MountSeen[] = [];
+    const mountRows: string[] = [];
     const holders = new Map<string, Set<string>>();
     const search = searcher(needles, seen);
     const hold = (names: string[], path: string) => {
@@ -481,10 +602,15 @@ async function filesPass(
         holders.set(name, paths);
       }
     };
+    const short = () =>
+      new Error(`the collector answered for ${answered} of the ${expected.length} changed paths`);
     let open: { key: string; outcome: Outcome } | undefined;
+    let walk: Walk | undefined;
     let ended: Frame | undefined;
     let answered = 0;
-    for await (const { head, line, data } of frames) {
+    /** Every entry frame that arrived: the collector's own count must be this. */
+    let rows = 0;
+    for await (const { head, data } of frames) {
       if (ended) throw new Error("output after the end frame");
       if (head.t === "data" || head.t === "close") {
         if (!open) throw new Error("file data outside a file");
@@ -493,58 +619,118 @@ async function filesPass(
           hold(search.feed(data, open.outcome.path), open.outcome.path);
         } else {
           if (head.bytes !== open.outcome.bytes) throw new Error("a file's length doesn't add up");
-          open.outcome.status = head.status ?? "error";
+          if (!CLOSE_STATUS.includes(head.status as string))
+            throw new Error(`a file that ended as ${JSON.stringify(head.status)}`);
+          open.outcome.status = head.status as string;
           open = undefined;
         }
         continue;
       }
       if (open) throw new Error("a file was never closed");
       if (head.t === "mount") {
-        if (typeof head.path !== "string" || !head.scope) throw new Error("an unnamed mount");
-        mounts.push({
-          path: head.path,
-          fs: head.fs ?? "",
-          rw: head.rw === true,
-          scope: head.scope,
-        });
+        // The changed paths are answered first, all of them, and one mount ends before the next.
+        if (answered !== expected.length) throw short();
+        if (walk) throw new Error(`the mount ${walk.mount.path} was never finished`);
+        const point = bytesOf(head.p, "a mount");
+        if (
+          typeof head.fs !== "string" ||
+          typeof head.rw !== "boolean" ||
+          !SCOPES.includes(head.scope as string)
+        )
+          throw new Error("a mount without its filesystem, its mode or its scope");
+        if (head.m !== mounts.length) throw new Error("the mounts don't follow the mount table");
+        const mount: MountSeen = {
+          path: shown(point),
+          fs: head.fs,
+          rw: head.rw,
+          scope: head.scope as MountSeen["scope"],
+        };
+        mounts.push(mount);
+        mountRows.push(`${head.p} ${head.fs} ${head.rw ? "rw" : "ro"} ${head.scope}`);
+        walk = {
+          row: head.m,
+          mount,
+          point,
+          rows: 0,
+          named: new Set<string>(),
+          listed: new Set<string>(),
+        };
+      } else if (head.t === "mounted") {
+        if (!walk || head.m !== walk.row) throw new Error("a mount finished that wasn't begun");
+        if (head.entries !== walk.rows)
+          throw new Error(
+            `${walk.rows} of the ${head.entries} entries of the mount ${walk.mount.path} arrived`,
+          );
+        // A mount that can hold files has at least its own row: the mount point.
+        if (walk.rows === 0 && walk.mount.scope !== "root" && walk.mount.scope !== "pseudo")
+          throw new Error(`the mount ${walk.mount.path} has no entry of its own`);
+        walk = undefined;
       } else if (head.t === "entry") {
-        if (typeof head.path !== "string" || typeof head.status !== "string")
-          throw new Error("an entry without a path or a status");
-        const key = head.src === "diff" ? `d${head.i}` : `m${head.path}`;
+        rows += 1;
+        const raw = bytesOf(head.p, "an entry");
+        const path = shown(raw);
+        const status = head.status;
+        if (typeof status !== "string" || !ENTRY_STATUS[head.kind ?? ""]?.includes(status))
+          throw new Error(
+            `${path} is ${JSON.stringify(status)}, which ${head.kind ? `a ${head.kind}` : "an entry that couldn't be looked at"} can't be`,
+          );
+        let key: string;
         if (head.src === "diff") {
-          // The collector answers for the paths it was given, in order: nothing else counts.
-          if (head.i !== answered || expected[head.i] === undefined)
+          // The collector answers for the paths it was given, in order: each at its own
+          // position, and under the name that was asked there. Nothing else counts.
+          if (mounts.length > 0 || head.listing !== undefined)
+            throw new Error("an answer for a changed path among the mounts");
+          const wanted = asked[answered];
+          if (head.i !== answered || wanted === undefined)
             throw new Error("the answers don't follow the paths that were asked");
+          if (!raw.equals(wanted))
+            throw new Error(
+              `asked for ${shown(wanted)} at ${answered}, and the collector answered for ${path}`,
+            );
+          key = `d${answered}`;
           answered += 1;
+        } else if (head.src === "mount") {
+          if (!walk || head.m !== walk.row) throw new Error(`${path} is on no mount being walked`);
+          placeOnMount(walk, head, raw, head.p as string);
+          key = `m${head.p}`;
+        } else {
+          throw new Error(`${path} is neither a changed path nor a mount's`);
         }
-        // Names and symlink targets are scanned as well as contents.
+        // Names and symlink targets are scanned as well as contents, each as its own bytes.
         search.reset();
-        hold(search.feed(line, head.path), head.path);
+        hold(search.feed(raw, path), path);
+        if (head.to !== undefined) {
+          search.reset();
+          hold(search.feed(bytesOf(head.to, "a link's target", true), path), path);
+        }
         search.reset();
         const outcome: Outcome = {
-          path: head.src === "diff" ? (expected[head.i as number] as string) : head.path,
+          path,
           ...(head.kind ? { kind: head.kind } : {}),
-          status: head.status,
+          status,
           bytes: 0,
         };
         const before = entries.get(key);
         // A directory the collector named and then couldn't list: the failure stands.
         if (!before || before.status === "read") entries.set(key, outcome);
-        if (head.status === "open") open = { key, outcome };
+        if (status === "open") open = { key, outcome };
       } else if (head.t === "end") {
+        if (walk) throw new Error(`the mount ${walk.mount.path} was never finished`);
         ended = head;
       } else {
         throw new Error(`an unexpected ${head.t} frame`);
       }
     }
     if (!ended) throw new Error("the output has no end frame");
-    if (ended.expected !== expected.length || answered !== expected.length)
-      throw new Error(
-        `the collector answered for ${answered} of the ${expected.length} changed paths`,
-      );
+    if (ended.expected !== expected.length || answered !== expected.length) throw short();
+    // What the collector says it wrote is what arrived: every entry, and every mount's row.
+    if (ended.entries !== rows)
+      throw new Error(`${rows} of the collector's ${ended.entries} entries arrived`);
+    if (ended.mounts !== mounts.length)
+      throw new Error(`${mounts.length} of the mount table's ${ended.mounts} rows arrived`);
     if (!mounts.some((mount) => mount.scope === "root"))
       throw new Error("the collector saw no root filesystem");
-    return { entries, mounts, holders };
+    return { entries, mounts, mountRows, holders };
   });
 }
 
@@ -589,6 +775,23 @@ async function procsPass(
 }
 
 /**
+ * Throws unless every changed path is one the collector can be asked for, and is asked once:
+ * absolute, text that survives the trip to bytes and back, no NUL (the separator on the way in).
+ */
+function checkInventory(paths: readonly string[]): void {
+  const once = new Set<string>();
+  for (const path of paths) {
+    const told = JSON.stringify(path);
+    if (typeof path !== "string" || !path.startsWith("/") || path.includes("\0"))
+      throw new Error(`the changed paths name ${told}, which is no absolute path`);
+    if (Buffer.from(path).toString() !== path)
+      throw new Error(`the changed paths name ${told}, which isn't whole text`);
+    if (once.has(path)) throw new Error(`the changed paths name ${told} twice`);
+    once.add(path);
+  }
+}
+
+/**
  * Scans a box for every secret in `secrets` (name to value). Resolves with what it found and
  * with everything it could not read; throws when a collector failed or the scan missed its own
  * markers, so a caller can never mistake a broken scan for a clean one.
@@ -610,6 +813,7 @@ export async function scanBox(
     { name: PROCESS_MARKER, value: Buffer.from(markers.process) },
   ];
   const expected = await target.changed();
+  checkInventory(expected);
   if (!expected.includes(planted.file))
     throw new Error("the changed paths don't include the scan's own marker file");
 
@@ -618,6 +822,15 @@ export async function scanBox(
   const filePasses: FilesPass[] = [];
   for (const user of SCAN_USERS)
     filePasses.push(await filesPass(target, user, expected, needles, inFiles));
+  // One box has one mount table: a row that only one user's scan has was dropped by the other.
+  const [first, ...others] = filePasses.map((pass) => pass.mountRows);
+  for (const other of others) {
+    const at = (first ?? []).findIndex((row, index) => row !== other[index]);
+    if (at !== -1 || other.length !== first?.length)
+      throw new Error(
+        `the file scans don't agree about the mounts (${SCAN_USERS.join(" and ")}), from row ${at === -1 ? first?.length : at}`,
+      );
+  }
   const processHolders = new Map<string, Set<number>>();
   const procPasses: ProcsPass[] = [];
   for (const user of SCAN_USERS)
@@ -750,19 +963,168 @@ export function collectorProcess(
   return { stdout: child.stdout, ended };
 }
 
-/** The scan's view of a running Docker container. `plant` is the caller's: it knows the box. */
+/**
+ * One HTTP response, whole: its status and its body. `undefined` while it isn't all there.
+ * Throws on a response whose end can't be told (neither a length nor chunks), so a connection
+ * that closed early is never a short answer.
+ */
+export function httpResponse(raw: Buffer): { status: number; body: Buffer } | undefined {
+  const split = raw.indexOf("\r\n\r\n");
+  if (split === -1) {
+    if (raw.length > 64 * 1024) throw new Error("the response's headers have no end");
+    return undefined;
+  }
+  const [first, ...lines] = raw.subarray(0, split).toString("latin1").split("\r\n");
+  const match = /^HTTP\/1\.[01] (\d{3})(?: |$)/.exec(first ?? "");
+  if (!match) throw new Error("not an HTTP response");
+  const status = Number(match[1]);
+  const headers = new Map<string, string>();
+  for (const line of lines) {
+    const colon = line.indexOf(":");
+    if (colon < 1) throw new Error("a header without a name");
+    headers.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim());
+  }
+  const rest = raw.subarray(split + 4);
+  const encoding = headers.get("transfer-encoding");
+  if (encoding !== undefined) {
+    if (encoding.toLowerCase() !== "chunked") throw new Error(`a ${encoding} response`);
+    const chunks: Buffer[] = [];
+    let at = 0;
+    for (;;) {
+      const eol = rest.indexOf("\r\n", at);
+      if (eol === -1) return undefined;
+      const text = (rest.subarray(at, eol).toString("latin1").split(";")[0] ?? "").trim();
+      if (!/^[0-9a-fA-F]{1,8}$/.test(text)) throw new Error("a chunk without a length");
+      const size = Number.parseInt(text, 16);
+      const start = eol + 2;
+      if (size === 0) {
+        // The last chunk, then any trailers, then an empty line.
+        if (rest.length < start + 2) return undefined;
+        const done =
+          rest.subarray(start, start + 2).toString("latin1") === "\r\n" ||
+          rest.indexOf("\r\n\r\n", start) !== -1;
+        return done ? { status, body: Buffer.concat(chunks) } : undefined;
+      }
+      if (rest.length < start + size + 2) return undefined;
+      if (rest[start + size] !== 0x0d || rest[start + size + 1] !== 0x0a)
+        throw new Error("a chunk that doesn't end where it says");
+      chunks.push(rest.subarray(start, start + size));
+      at = start + size + 2;
+    }
+  }
+  const length = headers.get("content-length");
+  if (length === undefined || !/^\d{1,15}$/.test(length))
+    throw new Error("a response with no length: its end can't be told");
+  if (rest.length < Number(length)) return undefined;
+  return { status, body: rest.subarray(0, Number(length)) };
+}
+
+/**
+ * What the box added or changed since its image, from the Docker API: the body of
+ * `GET /containers/<name>/changes`, which is JSON.
+ *
+ * Not `docker diff`: that prints one path a line, so a file under a directory named `x\nC `
+ * reads as two other paths (`A …/x` and `C /…`) and is itself never asked for. The CLI has no
+ * other output for it, so this speaks to the daemon the CLI is configured for (`DOCKER_HOST`,
+ * the current context) through `docker system dial-stdio`, the CLI's own pipe to it.
+ */
+export function dockerChanges(container: string, timeoutMs = 30_000): Promise<Buffer> {
+  const what = `the changes of ${container}`;
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(container))
+    return Promise.reject(new Error(`${what}: not a container's name`));
+  return new Promise<Buffer>((resolve, reject) => {
+    const child = spawn("docker", ["system", "dial-stdio"], { stdio: ["pipe", "pipe", "pipe"] });
+    const chunks: Buffer[] = [];
+    let stderr = "";
+    let settled = false;
+    const settle = (error: Error | undefined, body?: Buffer) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill("SIGKILL");
+      if (error) reject(new Error(`${what}: ${error.message}`));
+      else resolve(body as Buffer);
+    };
+    const timer = setTimeout(
+      () => settle(new Error(`no whole answer within ${timeoutMs} ms`)),
+      timeoutMs,
+    );
+    child.stdin.on("error", () => {});
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderr.length < 16 * 1024) stderr += chunk.toString();
+    });
+    child.stdout.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+      try {
+        const response = httpResponse(Buffer.concat(chunks));
+        if (!response) return;
+        if (response.status !== 200)
+          throw new Error(`HTTP ${response.status}: ${response.body.toString().slice(0, 300)}`);
+        settle(undefined, response.body);
+      } catch (error) {
+        settle(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+    child.once("error", (error) => settle(error));
+    child.once("close", (code) =>
+      settle(
+        new Error(
+          `the connection closed before a whole answer (docker exited ${code ?? "on a signal"}): ${stderr.trim().slice(-300)}`,
+        ),
+      ),
+    );
+    // Standard input stays open until the answer is whole: closing it closes the request's half
+    // of the connection, and the daemon may drop a request whose client has gone.
+    child.stdin.write(
+      `GET /containers/${container}/changes HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n`,
+    );
+  });
+}
+
+/**
+ * The paths in the Docker API's list of changes that exist to be read: added (1) and modified
+ * (0), not deleted (2). Throws on anything that isn't that list, and on a path the list can't
+ * have carried whole: Docker writes a name that isn't UTF-8 with U+FFFD in place of its bytes, so
+ * a path with U+FFFD in it names no file the scan could ask for.
+ */
+export function parseChanges(body: Uint8Array): string[] {
+  let listed: unknown;
+  try {
+    listed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+  } catch {
+    throw new Error("Docker's list of changes isn't JSON");
+  }
+  // A box that changed nothing is `null` on some versions of Docker, `[]` on others.
+  if (listed === null) return [];
+  if (!Array.isArray(listed)) throw new Error("Docker's list of changes isn't a list");
+  const paths: string[] = [];
+  for (const change of listed as { Path?: unknown; Kind?: unknown }[]) {
+    const path = change?.Path;
+    const kind = change?.Kind;
+    if (typeof path !== "string" || (kind !== 0 && kind !== 1 && kind !== 2))
+      throw new Error("Docker's list of changes has an entry that is no change");
+    if (!path.startsWith("/"))
+      throw new Error(`Docker's list of changes names ${JSON.stringify(path)}, no absolute path`);
+    if (path.includes("\ufffd"))
+      throw new Error(
+        `Docker's list of changes names ${JSON.stringify(path)}: a name that isn't UTF-8, which the scan can't ask for`,
+      );
+    if (kind !== 2) paths.push(path);
+  }
+  return paths;
+}
+
+/**
+ * The scan's view of a running Docker container. `plant` is the caller's: it knows the box.
+ * `changes` is the body of the Docker API's list of changes for a container; tests pass theirs.
+ */
 export function dockerScanTarget(
   container: string,
-  docker: (...args: string[]) => Promise<string>,
   plant: ScanTarget["plant"],
+  changes: (container: string) => Promise<Uint8Array> = dockerChanges,
 ): ScanTarget {
   return {
-    async changed() {
-      return (await docker("diff", container))
-        .split("\n")
-        .filter((line) => /^[AC] \//.test(line))
-        .map((line) => line.slice(2));
-    },
+    changed: async () => parseChanges(await changes(container)),
     collect: (user, mode, stdin) =>
       collectorProcess(
         "docker",

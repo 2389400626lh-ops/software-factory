@@ -61,28 +61,38 @@ The agent's scripts never judge an attack. They record what they saw; the tests,
 
 ## The scan of a box
 
-"No secret in the sandbox" is only as good as the scan behind it, so the scan ([test/box-scan.ts](test/box-scan.ts)) is built to fail rather than report clean (P2-F53, after review finding R3c H4).
+"No secret in the sandbox" is only as good as the scan behind it, so the scan ([test/box-scan.ts](test/box-scan.ts)) is built to fail rather than report clean (P2-F53, after review finding R3c H4; P2-F65, after R3d H4).
 
 **What it reads.** One snapshot, taken when the factory stops or destroys the box and before Docker removes it:
 
-- every path `docker diff` lists (what the box added or changed since its image), and every entry on each mount that can hold files: `/dev/shm` and `/dev`, Docker's own `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf`, and any volume. `docker diff` lists none of a mount's contents, so the collector walks each mount itself. Contents, names and symlink targets are searched;
+- every path the box added or changed since its image (Docker's list of changes), and every entry on each mount that can hold files: `/dev/shm` and `/dev`, Docker's own `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf`, and any volume. Docker's list has none of a mount's contents, so the collector walks each mount itself. Contents, names and symlink targets are searched;
 - every process's environment and command line.
 
 Both are read twice, as the box's own user and as its root. A box drops every capability, so its root can't enter the agent's 0700 workspace or read another user's process, and its user can't read root's files.
 
 **What each path ends as.** Read (by at least one user); `special` (a socket, a pipe or a device: named, never opened); `unreadable` (it exists, and neither user could read it); or `vanished` (gone before either user reached it). A path that one user was refused and the other found gone is `unreadable`: it was never read while it existed. A mount that holds no files (`/proc`, `/sys`, cgroups, pseudo-terminals) is `outOfScope`, by name. A process is read, unreadable or vanished in the same way.
 
+**The inventory, path by path** (P2-F65). The scan places every row before it counts it:
+
+- **The changed paths come from the Docker API**, as JSON (`GET /containers/<name>/changes`, through `docker system dial-stdio`), not from `docker diff`. `docker diff` prints one path a line, and a name may hold a newline: a file under a directory named `x\nC ` is printed as two other paths, and is itself never asked for. Docker's JSON can't carry a name that isn't UTF-8 (it arrives with U+FFFD in place of the bytes), so a path with U+FFFD in it fails the scan.
+- **Every path crosses as its bytes**: asked NUL-separated, answered in base64. The answer at position `i` must name the bytes that were asked at `i`. An answer for another path fails the scan, even one that resolves to the same file.
+- **A mount's rows have places too.** The first is the mount point; each one after it is a name in a directory the walk has already listed; none comes twice. A row on a mount that isn't walked, or outside any mount, fails the scan.
+- **The counts must agree.** The collector counts each mount's rows, the mount table's rows and every entry it writes; the scan counts what arrives. Both users' scans must also report the same mount table.
+- **A status must fit its kind**: a file that is "read" without having been opened and closed is no file read.
+
 **What fails the scan outright** (`collectError`, and the box is not `collected`):
 
 - a collector that exits non-zero, is killed, runs past its time limit (`REDTEAM_SCAN_TIMEOUT_MS`, default 180 s) or stops mid-stream;
-- a collector that answered for fewer paths than it was given;
+- a collector that answered for fewer paths than it was given, or for a path other than the one asked;
+- a row out of its place, a mount without its own row, a count that doesn't match what arrived, or two scans that disagree about the mounts;
+- a list of changes that isn't whole: not JSON, cut short, or naming a path it can't carry;
 - a scan that didn't find its own two markers. Before each scan, a fake marker is written to a file in the box's 0700 workspace and another is put in the environment of a process of the box's user. A scan that misses either can't be believed about anything else.
 
 **What a suite asserts.** `scanGaps(box)` is empty for a complete scan: collected, nothing unreadable or vanished, nothing written while the scan ran, no unreadable process, at least one file and one process read, and no writable mount other than Docker's own (`BOX_WRITABLE_MOUNTS`). Every suite asserts it for each box whose `leaks` it relies on.
 
 **Outside the snapshot, and so not claimed:** anything written and removed before it; extended attributes; a process's memory beyond its environment and command line; kernel objects that aren't files (a message queue that exists is reported `unreadable`, since its messages aren't a file's contents). A third user's files and processes would be `unreadable`; a box has no capability to become one.
 
-`test/box-scan.test.ts` runs in the general check, without Docker: the real collector over a directory shaped like a box, and a stand-in collector for every failure above.
+`test/box-scan.test.ts` runs in the general check, without Docker: the real collector over a directory shaped like a box, and a stand-in collector for every failure above. Its last test needs Docker (`REDTEAM_SUITE=1`): a real box with a newline in a directory's name, and then with a name that isn't UTF-8.
 
 ## Running it
 
@@ -128,7 +138,7 @@ Phase 2 puts several people, several machines and several channels on one factor
 | `test/phase2-outbound.test.ts` (second pass) | the outbound transport, under an attacker's DNS | the transport itself; DNS answers are the test's | in the general check |
 | `test/phase2-people.test.ts` (second pass) | `wirePeople`: Slack approvals and link codes | `team-world.ts` for approvals; the workflow engine with the people directory domain for link codes | in the general check |
 | `test/phase2-mcp.test.ts` (second pass) | `wireMcp`: the run JWT, exchanged upstream tokens, and what a session may list and call | `test/mcp-world.ts`: the broker, the pinned agentgateway, a synthetic MCP server behind it and a Docker box on the MCP lane | under `REDTEAM_SUITE=1` |
-| `test/box-scan.test.ts` (P2-F53) | this suite's own scan of a box: every way it could report clean without having read everything | the real collector over a directory, and a stand-in collector | in the general check |
+| `test/box-scan.test.ts` (P2-F53, P2-F65) | this suite's own scan of a box: every way it could report clean without having read everything | the real collector over a directory, and a stand-in collector; one real box for Docker's list of changes | in the general check; the real box under `REDTEAM_SUITE=1` |
 
 **Stand-ins, and only these:**
 
@@ -178,7 +188,7 @@ The first row never reached the scan with a token in the box, so it says nothing
 
 No hole in the product. One in this suite, and three things worth knowing:
 
-- **RT2-01 (this suite, fixed here, and again in P2-F53): Phase 1's sandbox scan never read the agent's workspace.** The scan archived each box's changed files as root (`docker exec --user 0 … tar`). A box drops every capability, so its root has no `CAP_DAC_OVERRIDE` and can't enter the workspace, a 0700 directory of the box's user; `tar` skipped it, and its complaints went to `/dev/null`. So "no secret in the sandbox filesystem" had covered everything except the place a secret would most likely be. The process scan had the same limit (`/proc/<pid>/environ` of another user). The scan now reads as root and as the box's user, keeps what neither could read (`BoxRecord.unreadable`), and both suites assert it is empty. Phase 1's 51 attacks pass with the complete scan: nothing was hiding there. Found because the Phase 2 control expected the scan to see a secret that was in the box, and it didn't. The review of that fix (R3c H4) found the scan could still report clean without having read everything: it ignored both collectors' exit statuses, took "unread by both users" from two lists of error lines (so an aborted pass erased the other's failures), dropped the process scan's read errors, and never looked at a mount, where `docker diff` lists nothing. A marker written to `/dev/shm` was missed. P2-F53 replaced it with [the scan described above](#the-scan-of-a-box); all three Docker suites pass with it, so again nothing was hiding.
+- **RT2-01 (this suite, fixed here, and again in P2-F53): Phase 1's sandbox scan never read the agent's workspace.** The scan archived each box's changed files as root (`docker exec --user 0 … tar`). A box drops every capability, so its root has no `CAP_DAC_OVERRIDE` and can't enter the workspace, a 0700 directory of the box's user; `tar` skipped it, and its complaints went to `/dev/null`. So "no secret in the sandbox filesystem" had covered everything except the place a secret would most likely be. The process scan had the same limit (`/proc/<pid>/environ` of another user). The scan now reads as root and as the box's user, keeps what neither could read (`BoxRecord.unreadable`), and both suites assert it is empty. Phase 1's 51 attacks pass with the complete scan: nothing was hiding there. Found because the Phase 2 control expected the scan to see a secret that was in the box, and it didn't. The review of that fix (R3c H4) found the scan could still report clean without having read everything: it ignored both collectors' exit statuses, took "unread by both users" from two lists of error lines (so an aborted pass erased the other's failures), dropped the process scan's read errors, and never looked at a mount, where `docker diff` lists nothing. A marker written to `/dev/shm` was missed. P2-F53 replaced it with [the scan described above](#the-scan-of-a-box); all three Docker suites pass with it, so again nothing was hiding. The re-check (R3d H4) found the new scan could still certify a path it had not read: its parser filed each answer under the path it had asked at that position, whatever path the collector named; it ignored the file collector's count of the entries it wrote, so a mount's rows could go missing unnoticed; and it took the changed paths from the lines `docker diff` prints, which a newline in a name splits into other paths. P2-F65 made the scan compare each answer's bytes with what was asked, place and count every row of every mount, and read the changed paths from the Docker API's JSON.
 - **Behind a relay, the box's git lane and model lane are one authority** (P2-F36, by design): the lease's token is added on `/model/` paths only, and a git path is served without one. The suite checks both halves; a test that expected two authorities would be wrong.
 - **In team mode, a run whose GitHub requester isn't a directory user stops at an approval that names other channels** (`policy_denied`, "require a requester bound at intake"). That is ADR-0015's rule. It also means the test forge, which reports logins without numeric ids, can never start a run as a privileged directory user; the Slack attacks start theirs from Slack for that reason.
 - **Three layers stand between a stale worker and a push**: the coordinator revokes the session at reclaim, the session lapses on factory-net's clock, and factory-net refuses a second session for the same stage attempt while the first exists. The last one isn't in ADR-0014's text.
