@@ -162,7 +162,13 @@ suite("Phase 2 red team: MCP credentials", () => {
       audience: w.mcp.brokerIssuer,
       now: Math.floor(Date.now() / 1000),
     });
-    return fetch(`http://127.0.0.1:${endpoint.split(":").pop()}/token`, {
+    // Where the gateway reaches the broker: on Docker Desktop `host.docker.internal`, which is
+    // this host's loopback; on Linux the bridge address the broker listens on (and only there).
+    const at = endpoint.lastIndexOf(":");
+    const host = endpoint.slice(0, at);
+    const port = endpoint.slice(at + 1);
+    const dial = host === "host.docker.internal" ? "127.0.0.1" : host;
+    return fetch(`http://${dial}:${port}/token`, {
       method: "POST",
       body: new URLSearchParams({
         grant_type: TOKEN_EXCHANGE_GRANT,
