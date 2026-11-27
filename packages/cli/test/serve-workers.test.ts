@@ -20,6 +20,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { nodeCommand, readDeviceProfile } from "../src/node.ts";
 import { type ReplicaStarted, replicaServer, startReplica } from "../src/replica.ts";
 import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
+import { findFactoryNet } from "../src/up-git-proxy.ts";
 import {
   crossProcessHarness,
   DONE,
@@ -84,6 +85,8 @@ async function replicaOf(
 }
 
 const hasOpenssl = spawnSync("openssl", ["version"]).status === 0;
+const hasFactoryNet =
+  findFactoryNet(process.env) !== undefined || spawnSync("go", ["version"]).status === 0;
 
 /** A self-signed certificate for 127.0.0.1, as P2-23's own test makes one. */
 function selfSigned(dir: string) {
@@ -234,6 +237,54 @@ describe("factory up --serve-workers with workers in other processes", () => {
     expect(h.pullsOf(second)).toHaveLength(1);
     expect(h.doneComments(two.number)).toHaveLength(1);
   }, 240_000);
+
+  // P2-R2a H4: the model proxy came back on a new port, so a lane opened before the restart was
+  // pinned to a dead one; and the git proxy was restarted on a new socket (the old one exiting
+  // with its coordinator), so the attempt's session was gone.
+  (hasFactoryNet ? it : it.skip)(
+    "an attempt's lane and git session outlive a coordinator restart on this machine, with the production git proxy",
+    async () => {
+      h = await crossProcessHarness();
+      const timing = { ttlMs: 12_000, heartbeatMs: 2000, gitProxy: "kept" as const };
+      let c = await h.coordinator(timing);
+      const w = await h.worker("a", "wait", { lane: true });
+      const issue = h.issue("Keep the lane");
+      const runId = await h.runOf(issue.number);
+      const session = String(
+        (await w.waitFor((l) => l.event === "session" && l.runId === runId, "the session")).id,
+      );
+      await w.waitFor(
+        probeOf(runId, 0, (l) => l.git === true && l.model === 200),
+        "the lane's model calls and the session working",
+      );
+      await c.kill();
+      c = await h.coordinator(timing);
+      const back = Date.now();
+      // The lane opened before the restart reaches the restarted proxy, with the lease's token.
+      await w.waitFor(
+        probeOf(runId, back, (l) => l.git === true && l.model === 200),
+        "the same lane and session working after the restart",
+      );
+      // The attempt pushes through the session it opened before the restart, and the restarted
+      // coordinator freezes and reads that session to accept the report.
+      await h.release(runId);
+      const pushed = await w.waitFor((l) => l.event === "pushed" && l.runId === runId, "the push");
+      const done = await runFinished(h, runId);
+      expect(grantedTo(done)).toEqual(["worker-a"]);
+      expect(eventsOf(done, "lease.expired")).toHaveLength(0);
+      // One pull request, of the head pushed through that session.
+      const pulls = h.pullsOf(runId);
+      expect(pulls).toHaveLength(1);
+      const head = execFileSync("git", ["rev-parse", `refs/heads/${pulls[0]?.head}`], {
+        cwd: h.forge.bare,
+      })
+        .toString()
+        .trim();
+      expect(head).toBe(pushed.head);
+      expect(session).toMatch(/^gs:/);
+    },
+    240_000,
+  );
 
   it("a coordinator down longer than a lease: the worker's git session lapses on the git proxy's clock alone", async () => {
     h = await crossProcessHarness();

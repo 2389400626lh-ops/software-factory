@@ -261,16 +261,24 @@ const KEEPER = [
 
 type KeptState = { pid?: number | undefined; sessionsUntil?: number };
 
+/**
+ * Where the proxy kept for a state directory lives: `<state dir>/git-proxy`, or a private
+ * directory under the system temp directory, named after the state directory, when a socket path
+ * in the state directory would be too long.
+ */
+export function keptGitProxyDir(stateDir: string): string {
+  const inState = join(resolve(stateDir), "git-proxy");
+  return Buffer.byteLength(join(inState, "git.sock")) <= MAX_SOCKET_PATH
+    ? inState
+    : join(
+        tmpdir(),
+        `sf-git-${createHash("sha256").update(resolve(stateDir)).digest("hex").slice(0, 16)}`,
+      );
+}
+
 /** The kept proxy's private directory for a state directory, made or checked (0700, this user's). */
 function keepDir(stateDir: string): string {
-  const inState = join(resolve(stateDir), "git-proxy");
-  const dir =
-    Buffer.byteLength(join(inState, "git.sock")) <= MAX_SOCKET_PATH
-      ? inState
-      : join(
-          tmpdir(),
-          `sf-git-${createHash("sha256").update(resolve(stateDir)).digest("hex").slice(0, 16)}`,
-        );
+  const dir = keptGitProxyDir(stateDir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const st = lstatSync(dir);
   const uid = process.getuid?.();

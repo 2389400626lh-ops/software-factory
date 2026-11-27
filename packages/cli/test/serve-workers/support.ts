@@ -9,7 +9,9 @@
  *   comment in flight when the coordinator dies.
  * - **The git proxy** is the agent stage's fake (`git http-backend` per session) with factory-net's
  *   Phase 2 lifetime rules, reached over a socket (git-rpc.ts): its sessions lapse on this
- *   process's clock, with or without a coordinator.
+ *   process's clock, with or without a coordinator. Or (`gitProxy: "kept"`) the production one:
+ *   factory-net's git proxy, supervised by the coordinator and kept for its state directory
+ *   (up-git-proxy.ts), in front of the forge's repository over smart HTTP.
  * - **The model provider** is a fake that answers every request; the model proxy in front of it is
  *   the coordinator's own.
  * - **The agent** is a script (worker-proc.ts) that works as the agent stage does with git: it
@@ -17,13 +19,15 @@
  *
  * Processes run on this test's runtime (`process.execPath`), Node with type stripping or Bun.
  */
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   API_ROUTES,
   type FactoryEvent,
@@ -32,6 +36,7 @@ import {
 } from "@agentrail/contracts";
 import { send } from "@agentrail/net";
 import { startFakeGitProxy } from "../../../agent-stage/test/fake-git-proxy.ts";
+import { findFactoryNet, keptGitProxyDir } from "../../src/up-git-proxy.ts";
 import { type AgentForge, agentForge } from "../agent-forge.ts";
 import { type LapsingProxy, lapsingProxy, serveGitRpc } from "./git-rpc.ts";
 
@@ -239,6 +244,91 @@ async function forgeServer(forge: AgentForge) {
   };
 }
 
+/** The forge's repository over smart HTTP (`git http-backend`), at `/acme/widget.git`. */
+async function forgeHttp(bare: string) {
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const prefix = `/${SLUG}.git`;
+    if (!url.pathname.startsWith(`${prefix}/`)) {
+      res.writeHead(404).end();
+      return;
+    }
+    const child = spawn("git", ["http-backend"], {
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_PROJECT_ROOT: dirname(bare),
+        GIT_HTTP_EXPORT_ALL: "1",
+        PATH_INFO: `/${basename(bare)}${url.pathname.slice(prefix.length)}`,
+        QUERY_STRING: url.search.slice(1),
+        REQUEST_METHOD: req.method ?? "GET",
+        CONTENT_TYPE: req.headers["content-type"] ?? "",
+        REMOTE_ADDR: "127.0.0.1",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "http.receivepack",
+        GIT_CONFIG_VALUE_0: "true",
+        ...(typeof req.headers["git-protocol"] === "string"
+          ? { GIT_PROTOCOL: req.headers["git-protocol"] }
+          : {}),
+        ...(typeof req.headers["content-encoding"] === "string"
+          ? { HTTP_CONTENT_ENCODING: req.headers["content-encoding"] }
+          : {}),
+      },
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    req.pipe(child.stdin);
+    let head = Buffer.alloc(0);
+    let started = false;
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (started) return void res.write(chunk);
+      head = Buffer.concat([head, chunk]);
+      const end = head.indexOf("\r\n\r\n");
+      if (end === -1) return;
+      started = true;
+      let status = 200;
+      const headers: Record<string, string> = {};
+      for (const line of head.subarray(0, end).toString("latin1").split("\r\n")) {
+        const colon = line.indexOf(":");
+        const name = line.slice(0, colon).trim();
+        const value = line.slice(colon + 1).trim();
+        if (name.toLowerCase() === "status") status = Number.parseInt(value, 10);
+        else headers[name] = value;
+      }
+      res.writeHead(status, headers);
+      res.write(head.subarray(end + 4));
+    });
+    child.on("close", () => {
+      if (!started) res.writeHead(500);
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/${SLUG}.git`,
+    server,
+  };
+}
+
+/**
+ * factory-net, for the production git proxy: the installed or checkout binary, else one built
+ * now when Go is installed. Undefined: neither.
+ */
+let built: Promise<string | undefined> | undefined;
+export function factoryNetBinary(dir: string): Promise<string | undefined> {
+  const found = findFactoryNet(process.env);
+  if (found) return Promise.resolve(found);
+  if (spawnSync("go", ["version"]).status !== 0) return Promise.resolve(undefined);
+  built ??= (async () => {
+    const binary = join(dir, "factory-net");
+    await promisify(execFile)("go", ["build", "-p", "2", "-o", binary, "./cmd/factory-net"], {
+      cwd: resolve(fileURLToPath(new URL(".", import.meta.url)), "../../../../go/factory-net"),
+    });
+    return binary;
+  })();
+  return built;
+}
+
 /** A model provider that answers every message with a little usage. */
 async function modelUpstream() {
   const calls: string[] = [];
@@ -273,6 +363,20 @@ export type CoordinatorOptions = {
   monotonicScale?: number;
   /** More of `factory up`'s options. */
   extra?: Record<string, unknown>;
+  /**
+   * The git proxy: the lapsing fake in this process (default), or the production one, factory-net's,
+   * supervised by the coordinator and kept for its state directory.
+   */
+  gitProxy?: "fake" | "kept";
+};
+
+export type WorkerOptions = {
+  /**
+   * The attempt opens one production sandbox lane (up-sandboxes.ts) when it starts, and makes every
+   * model call through it, as a harness in its box does, with the placeholder key: the lane, not
+   * the attempt, holds the lease's token and the model proxy's address.
+   */
+  lane?: boolean;
 };
 
 export type WorkerScript =
@@ -293,6 +397,7 @@ export async function crossProcessHarness() {
   });
   forge.grant(OWNER, "write");
   const github = await forgeServer(forge);
+  const http = await forgeHttp(forge.bare);
   const fake = await startFakeGitProxy(forge.bare);
   const proxy: LapsingProxy = lapsingProxy(fake);
   const gitSocket = join(dir, "git.sock");
@@ -345,6 +450,8 @@ export async function crossProcessHarness() {
   const h = {
     dir,
     forge,
+    /** The forge's repository over smart HTTP, as the production git proxy reaches it. */
+    forgeHttp: http.url,
     proxy,
     model,
     stateDir,
@@ -363,6 +470,9 @@ export async function crossProcessHarness() {
           owner: OWNER,
           bot: BOT,
           ...options,
+          ...(options.gitProxy === "kept"
+            ? { factoryNet: await factoryNetBinary(dir), forgeHttp: http.url }
+            : {}),
         }),
       );
       procs.push(proc);
@@ -370,7 +480,7 @@ export async function crossProcessHarness() {
       coordinatorUrl = String(ready.url);
       return proc;
     },
-    async worker(name: string, script: WorkerScript = "push") {
+    async worker(name: string, script: WorkerScript = "push", options: WorkerOptions = {}) {
       const proc = spawnProc(
         "./worker-proc.ts",
         await config({
@@ -379,6 +489,7 @@ export async function crossProcessHarness() {
           node: `worker-${name}`,
           script,
           control,
+          ...options,
         }),
       );
       procs.push(proc);
@@ -444,11 +555,22 @@ export async function crossProcessHarness() {
     },
     async close() {
       await Promise.allSettled(procs.map((p) => p.kill()));
+      // A git proxy kept for the coordinator outlives it by design: not the test, though.
+      try {
+        const kept = JSON.parse(
+          readFileSync(join(keptGitProxyDir(stateDir), "proxy.json"), "utf8"),
+        ) as { pid?: number };
+        if (kept.pid) process.kill(-kept.pid, "SIGKILL");
+      } catch {
+        // None kept, or gone.
+      }
+      await rm(keptGitProxyDir(stateDir), { recursive: true, force: true });
       github.drop();
       proxy.stop();
       await rpc.close();
       await fake.stop();
       await closeServer(github.server);
+      await closeServer(http.server);
       await closeServer(model.server);
       await rm(dir, { recursive: true, force: true });
     },

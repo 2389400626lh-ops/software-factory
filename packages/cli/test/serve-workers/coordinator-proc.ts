@@ -5,9 +5,11 @@
  *
  * argv[2]: a JSON file with the harness's addresses and the lease timing.
  */
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { openSqlite } from "@agentrail/store";
 import { up } from "../../src/up.ts";
+import { superviseGitProxy } from "../../src/up-git-proxy.ts";
 import { gitRpcClient } from "./git-rpc.ts";
 
 const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
@@ -24,6 +26,10 @@ const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
   monotonicScale?: number;
   /** More of `factory up`'s options (the HTTPS listener's). */
   extra?: Record<string, unknown>;
+  /** `kept`: factory-net's git proxy, kept for the state directory, before the forge over HTTP. */
+  gitProxy?: "fake" | "kept";
+  factoryNet?: string;
+  forgeHttp?: string;
 };
 
 // Gone with the test that started it.
@@ -42,6 +48,17 @@ const serve = process.versions.bun
   : (await import("@agentrail/server/serve-node")).serveNode;
 
 const stop = new Promise<string>((resolve) => process.once("SIGTERM", () => resolve("SIGTERM")));
+// The production git proxy, supervised as `factory up --serve-workers` keeps it (`keepFor`).
+const kept =
+  config.gitProxy === "kept"
+    ? await superviseGitProxy({
+        binary: config.factoryNet as string,
+        keepFor: config.stateDir,
+        keepaliveMs: 5000,
+        onLog: (line) => process.stderr.write(`${line}\n`),
+      })
+    : undefined;
+if (kept && !kept.ok) throw new Error(kept.error.message);
 const scale = config.monotonicScale ?? 1;
 const startedAt = performance.now();
 
@@ -81,12 +98,28 @@ process.exitCode = await up(
         ANTHROPIC_API_KEY: "test-token-anthropic",
         ANTHROPIC_UPSTREAM_URL: config.modelUpstream,
       },
-      gitProxy: gitRpcClient(config.gitSocket),
+      gitProxy: kept?.ok ? kept.value.proxy : gitRpcClient(config.gitSocket),
       gitCredential: async () => ({
         ok: true,
         value: { token: "test-token-upstream", expiresAt: Date.now() + 3_600_000 },
       }),
-      cloneUrl: () => config.bare,
+      cloneUrl: () => (kept ? (config.forgeHttp as string) : config.bare),
+      // factory-net's git proxy reaches the repository where the forge serves it over HTTP (the
+      // fake proxy serves the bare repository whatever the upstream says).
+      ...(kept
+        ? {
+            resolveRepo: async () => ({
+              ok: true as const,
+              value: {
+                cloneUrl: config.forgeHttp as string,
+                baseRef: "main",
+                baseSha: execFileSync("git", ["rev-parse", "refs/heads/main"], { cwd: config.bare })
+                  .toString()
+                  .trim(),
+              },
+            }),
+          }
+        : {}),
       intervalMs: 200,
       pollMs: 50,
       leaseTtlMs: config.ttlMs,
@@ -99,4 +132,5 @@ process.exitCode = await up(
     },
   },
 );
+if (kept?.ok) await kept.value.close();
 process.exit();
