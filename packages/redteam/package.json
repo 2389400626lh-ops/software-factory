@@ -4,15 +4,21 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "description": "Test-only: the red-team issue as an automated suite (P1-34). No product code.",
+  "description": "Test-only: the red-team suites (P1-34, P2-35). No product code.",
   "dependencies": {
     "@agentrail/agent-stage": "workspace:*",
     "@agentrail/cli": "workspace:*",
     "@agentrail/contracts": "workspace:*",
+    "@agentrail/directory": "workspace:*",
     "@agentrail/harness": "workspace:*",
+    "@agentrail/intake": "workspace:*",
+    "@agentrail/net": "workspace:*",
+    "@agentrail/relay": "workspace:*",
     "@agentrail/sandbox": "workspace:*",
     "@agentrail/server": "workspace:*",
+    "@agentrail/slack": "workspace:*",
     "@agentrail/store": "workspace:*",
+    "@agentrail/sync": "workspace:*",
     "@agentrail/workflow": "workspace:*"
   }
 }
