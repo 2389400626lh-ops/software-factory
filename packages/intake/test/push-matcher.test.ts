@@ -115,6 +115,21 @@ describe("push source matcher", () => {
     ).toMatchObject({ ok: false, error: [expect.stringContaining("checkout_sentry")] });
   });
 
+  it("rejects a signing credential reused across providers at configuration load", () => {
+    expect(
+      createPushIntake({
+        sources: [sentrySource, pdSource],
+        sourceSecrets: [
+          { sourceId: "checkout_sentry", secrets: ["test-token-shared"] },
+          { sourceId: "checkout_pd", secrets: ["test-token-new", "test-token-shared"] },
+        ],
+      }),
+    ).toEqual({
+      ok: false,
+      error: [expect.stringMatching(/checkout_sentry.*checkout_pd.*signing secret/)],
+    });
+  });
+
   it("does not fall through to another configured workflow of the same type", () => {
     const intake = matcher([
       { ...pdSource, filter: { service: "POTHER" } },
