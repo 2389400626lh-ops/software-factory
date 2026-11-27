@@ -8,6 +8,15 @@
  */
 import type { Permissions } from "@agentrail/contracts";
 import type { AgentStageRequest, ProducedArtifact } from "@agentrail/workflow";
+import {
+  CONTEXT_HEADING,
+  fence,
+  INTENT_BRIEFING_HEADING,
+  type PromptContextPack,
+  type PromptIntentBriefing,
+  renderContextSection,
+  renderIntentBriefingSection,
+} from "./context.ts";
 import { OUTPUT_DIR } from "./git.ts";
 import {
   MAX_OPTION_CHARS,
@@ -30,6 +39,10 @@ export type PromptContext = {
   start: string;
   /** Set when the checkout continues an earlier attempt's pushed work. */
   continued?: string;
+  /** Team context pack for this attempt, when a context service is configured. */
+  contextPack?: PromptContextPack | undefined;
+  /** Other live runs' path reservations in this repository, when a context service is configured. */
+  intentBriefing?: PromptIntentBriefing | undefined;
 };
 
 export const MAX_INPUT_CHARS = 32 * 1024;
@@ -38,6 +51,8 @@ export const MAX_INPUT_CHARS = 32 * 1024;
 export const HEADINGS = {
   instructions: "# Your instructions",
   workItem: "# Work item",
+  context: CONTEXT_HEADING,
+  intentBriefing: INTENT_BRIEFING_HEADING,
   inputs: "# Inputs from earlier stages",
   feedback: "# Feedback on the previous attempt",
   answer: "# The requester's answer",
@@ -45,13 +60,6 @@ export const HEADINGS = {
   outputs: "# Your outputs",
   followUp: "# Your outputs are not complete",
 } as const;
-
-function fence(text: string): string {
-  let longest = 2;
-  for (const match of text.matchAll(/`{3,}/g)) longest = Math.max(longest, match[0].length);
-  const ticks = "`".repeat(longest + 1);
-  return `${ticks}text\n${text.replace(/\s+$/, "")}\n${ticks}`;
-}
 
 function workItemSection(request: AgentStageRequest): string {
   const item = request.workItem;
@@ -216,6 +224,8 @@ export function initialPrompt(ctx: PromptContext): string {
     `You are the \`${request.agent.meta.name}\` agent for stage \`${request.stage.id}\` (attempt ${request.stage.attempt}) of a software factory run.`,
     [HEADINGS.instructions, "", request.agent.instructions.trim()].join("\n"),
     workItemSection(request),
+    renderContextSection(ctx.contextPack, request.profile?.spec.context.budget_tokens),
+    renderIntentBriefingSection(ctx.intentBriefing),
     inputsSection(ctx.inputs),
     feedbackSection(request),
     answerSection(request),
@@ -236,6 +246,7 @@ export function resumePrompt(ctx: PromptContext): string {
     `This continues your work as the \`${request.agent.meta.name}\` agent for stage \`${request.stage.id}\` (attempt ${request.stage.attempt}). Your earlier session is restored in a fresh sandbox; files outside the repository from before are gone.`,
     answerSection(request),
     feedbackSection(request),
+    renderIntentBriefingSection(ctx.intentBriefing),
     inputsSection(ctx.inputs),
     workspaceSection(ctx, request.permissions),
     outputsSection(ctx.outputs),
