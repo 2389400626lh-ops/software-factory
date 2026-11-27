@@ -184,6 +184,8 @@ function fakeCoordinator(view: () => TeamDirectoryView, now: () => number) {
   const control: {
     recordGate?: Promise<void>;
     failRecord?: boolean;
+    /** The next `act` answers `unavailable`, as factory up's input gate does while it drains. */
+    failAct?: boolean;
     /** Runs after the approval lookup has read the approval, before it answers. */
     afterLookup?: (call: number) => Promise<void>;
     /** Runs before the approval lookup reads the approval. */
@@ -206,6 +208,10 @@ function fakeCoordinator(view: () => TeamDirectoryView, now: () => number) {
     },
     async act(runId, action, actor, key, via) {
       acts.push({ runId, action, actor, key, ...(via ? { via } : {}) });
+      if (control.failAct) {
+        control.failAct = false;
+        return { ok: false, error: { code: "unavailable", message: "factory up is stopping" } };
+      }
       const earlier = byKey.get(key);
       if (earlier) return earlier;
       const approval = action.kind === "decide" ? approvals.get(action.approvalId) : undefined;
@@ -680,6 +686,19 @@ describe("approval cards", () => {
     expect(w.acts).toHaveLength(1);
     expect(w.ephemerals()).toEqual([]);
     expect(w.web.callsTo("chat.update")).toHaveLength(1);
+  });
+
+  it("leaves a tap the coordinator couldn't take yet unacknowledged, so its redelivery lands once (P2-R3f M4)", async () => {
+    const { w, approval, value } = await withApproval();
+    const click = approveClick(DEV, value);
+    w.control.failAct = true;
+    await w.deliver(click);
+    // Not acknowledged: Slack delivers it again, and it isn't remembered as answered.
+    expect(w.acked(click.envelope_id)).toEqual([]);
+    expect(approval.state.decisions).toEqual([]);
+    await w.deliver({ ...click, envelope_id: "test-envelope-click-again" });
+    expect(w.acked("test-envelope-click-again")).toHaveLength(1);
+    expect(approval.state.decisions).toHaveLength(1);
   });
 
   it("refuses self-approval: the requester's own tap is excluded by the coordinator", async () => {

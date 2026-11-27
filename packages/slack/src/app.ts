@@ -386,6 +386,10 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
       key,
       { channel: "slack", authenticatedBy: identity },
     );
+    // Not taken yet (factory up starting or stopping, P2-R3f M4): leave it unacknowledged and not
+    // answered, so Slack's redelivery tries again. Every other answer is final.
+    if (!result.ok && result.error.code === "unavailable")
+      return { ack: false, reason: `coordinator: ${result.error.code}` };
     answered.add(key);
     if (answered.size > MAX_ANSWERED) answered.delete(answered.values().next().value as string);
     if (!result.ok) {
