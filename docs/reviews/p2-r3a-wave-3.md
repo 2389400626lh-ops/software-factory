@@ -84,14 +84,14 @@ Wave 3b (P2-F45 to P2-F57) started from the Wave 3b-0 contracts, `1926ed6`. P2-R
 | Finding | Fixed by (merge or commit) | After the re-checks |
 |---|---|---|
 | H1 MCP on workers; solo Connect | Team: P2-F48 (`cd093cd`); lead `f05eb35`, `853082e`. Solo: P2-F47 (`a8db8eb`), P2-F56 (`fcf8455`), P2-F57 (`15664d0`, the web screen) | Solo closed (R3e). Team partly: R3d H2, M5, M6, then R3f H2, L2. Closed by P2-F68 (R3h); L2 accepted |
-| H2 no first session | P2-F49 (`a446888`); lead `1e175dd` | Closed (R3d). Then R3d M7, R3e N1, R3f M5 (= R3g M1), R3g L5, R3h M2. The last fix, lead `6599677`, waits for P2-F72's test: **pending** |
+| H2 no first session | P2-F49 (`a446888`); lead `1e175dd` | Closed (R3d). Then R3d M7, R3e N1, R3f M5 (= R3g M1), R3g L5, R3h M2. The last fix, lead `6599677`, has P2-F72's team-restart test (`8a9f2be`), which fails on `6599677^`. Fixed |
 | H3 webhook configuration | P2-F56 (`fcf8455`), P2-F50 (`8d7b515`); lead `853082e` | Closed (R3d, R3e). R3e N2 is in P2-R3b's write-up |
 | H4 HTTPS for push | P2-F55 (`d3788c4`); lead `853082e`; P2-F52 (`2d60504`), the manifest | Closed, with fakes (R3d, R3e). R3e N8: lead `d0a28c4` |
 | H5 remote browser callback | P2-F47 (`a8db8eb`); P2-F52 (`2d60504`); lead `e6383cd`, `9635c99` | Closed for the agreed split: the browser flow on the coordinator host only, the device flow elsewhere |
 | H6 fanout-only model grant | P2-F56 (`fcf8455`) | Closed |
 | H7 overlapping partitions | P2-F45 (`d935ed4`) | Closed |
 | H8 a merge skips a stage | P2-F45 (`d935ed4`) | Partly: R3d M1, then R3f M3. Closed by P2-F67 (R3h) |
-| H9 branch fence | P2-F45 (`d935ed4`) | Partly: R3d H3, then R3f M1 and M2, then R3h M1. P2-F72: **pending** |
+| H9 branch fence | P2-F45 (`d935ed4`) | Partly: R3d H3, then R3f M1 and M2, then R3h M1, fixed by P2-F72 (`8a9f2be`): a head needs the committed `lease.released`, not just a receipt. Fixed |
 | H10 first-start keys | P2-F56 (`fcf8455`) | Closed |
 | M1 local MCP by stage | P2-F47 (`localMcpHook`); lead `1e175dd` (`AgentStageHooks.lease`) | Closed |
 | M2 claim scope | P2-F45 | Closed for new claims |
@@ -168,14 +168,13 @@ Each re-check below lists only its new findings in this review's area. The other
 
 | New | Finding | Fixed by | Next re-check |
 |---|---|---|---|
-| M1 | A shutdown hand-back writes a release receipt with zero events, which still lets a cancelled branch's head be accepted (`dispatch.ts`, `decide.ts`, `dispatch-records.ts`) | P2-F72 (Opus 5.5): require the committed `lease.released`. Merge: **pending** | **pending** |
-| M2 | At a team restart, a worker can claim a held attempt before the hold lookup exists | Lead `6599677`: the lookup is built before the scheduler. P2-F72 adds the team-restart test, which fails on `6599677^` | **pending** |
+| M1 | A shutdown hand-back writes a release receipt with zero events, which still lets a cancelled branch's head be accepted (`dispatch.ts`, `decide.ts`, `dispatch-records.ts`) | P2-F72 (Opus 5.5, `8a9f2be`): `handedBackIn` requires that the release receipt lists the lease's `lease.released`. Its test failed before (the cancelled branch's head was accepted) | Fixed |
+| M2 | At a team restart, a worker can claim a held attempt before the hold lookup exists | Lead `6599677`: the lookup is built before the scheduler. P2-F72 (`8a9f2be`) adds the team-restart test (`up-factory-mcp-restart.test.ts`), which fails on `6599677^` on both runners | Fixed |
 
 ### P2-R3i (Claude Opus 5.5, high)
 On P2-F69, P2-F70 and P2-F71, at `fa95262`. **Verdict: 2b go; 2c go for these tasks.** All four findings are fixed, each with a test that fails without its fix, and there is no new High or Medium. The conditions that stand: 2c(5) needs a Docker or SSH pool with no worker tags and no MCP servers in the profile (now enforced, with a reason), and 2c(2) needs the Docker red-team suite. Its lows: L1, the DNS retry lasted only about 0.75 s, fixed by lead `3bc86f1` (a relaunch whose lookups keep failing reuses its last checked pins; a first launch still needs a good lookup); L2, no `factory up` test catches a revert of the hold's re-check, accepted (P2-F69's route tests cover the check).
 
 ## Open or deferred
-- **Pending:** P2-F72's merge (R3h M1, and the test for M2).
 - **Accepted lows:**
   - R3f L1: a retried first start can skip ancestor syncs. It needs a failed directory fsync, then a retry, then a power loss.
   - R3f L2: a gap of microseconds at the deadline boundary. Cancelling the attempt still cuts the streams.

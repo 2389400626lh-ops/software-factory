@@ -870,7 +870,7 @@ P2-R1g, the last re-check, found nothing open on the solo path.
 
 ### Wave 3 (integrated into `phase-2/wave-3`, 2026-11-27)
 
-**Every Wave 3 task is merged:** P2-30 to P2-38, and three tasks added during the wave, P2-32b, P2-37b and P2-39. So are three fix rounds: Wave 3b (P2-F45 to P2-F57), Wave 3c (P2-F58 to P2-F66) and Wave 3d (P2-F67 to P2-F71). P2-F72 is **pending**. The contracts came first, in Wave 3-0 (`b8f6bc1`). At the owner's request, every task and review ran on Claude or OpenAI models, none on Gemini.
+**Every Wave 3 task is merged:** P2-30 to P2-38, and three tasks added during the wave, P2-32b, P2-37b and P2-39. So are three fix rounds: Wave 3b (P2-F45 to P2-F57), Wave 3c (P2-F58 to P2-F66) and Wave 3d (P2-F67 to P2-F72). The contracts came first, in Wave 3-0 (`b8f6bc1`). At the owner's request, every task and review ran on Claude or OpenAI models, none on Gemini.
 
 | Task | Model | Merge | What it built |
 |---|---|---|---|
@@ -944,11 +944,11 @@ Every re-check was cross-vendor except on the red team: after OpenAI's safety fi
 | P2-F69 | GPT-6.2 Astra | `e7e3c3a` | R3f M5 (= R3g M1), R3g L5 |
 | P2-F70 | GPT-6.2 Sol | `bb63f34` | R3g M2 |
 | P2-F71 | GPT-6.2 Sol | `7005fef` | R3g M3 |
-| P2-F72 | Opus 5.5 | **pending** | R3h M1; the team-restart test for R3h M2 |
+| P2-F72 | Opus 5.5 | `8a9f2be` | R3h M1; the team-restart test for R3h M2 |
 
 **The lead's fixes and wiring during the rounds.**
 - **Wiring:** `853082e` (Wave 3b: remote MCP, `passRunner`, the integrator's directory and sweep, `wireWebTls`, webhooks); `1e175dd` (P2-F47 and P2-F49); `20d5096` (the revoke route); `30af14b` (the hold); `e6f391e` (pruning finished runs); `d25f21c` (the requester directory); `7a800f8` (the hold lookup checks that the holder can claim); `81ace2e` and `fa95262` (P2-F68's red-team world; P2-F67's ADR-0014 text).
-- **Fixes:** `d0a28c4` (R3d M2, R3e N8), `aa69814` (R3d L2), `1048f05` (R3f H1), `769e80e` (R3f M4), `6599677` (R3h M2).
+- **Fixes:** `d0a28c4` (R3d M2, R3e N8), `aa69814` (R3d L2), `1048f05` (R3f H1), `769e80e` (R3f M4), `6599677` (R3h M2), `3bc86f1` (R3i L1: a relaunch whose DNS lookups keep failing reuses its last checked pins).
 - **Tests:** `a827f7a`; `3c55aff` (a 6-second lease for the git lapse test); `77d00e9` (30 s for a core-source reopen); `a8af078`; `ac1fc75`.
 
 **Serial runs** of the full check and the Docker suites:
