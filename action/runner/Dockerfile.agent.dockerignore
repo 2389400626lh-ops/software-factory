@@ -21,13 +21,16 @@
 !packages/intake/package.json
 !packages/judge/package.json
 !packages/ledger/package.json
+!packages/linear/package.json
 !packages/mcp-gateway/package.json
 !packages/model-proxy/package.json
 !packages/net/package.json
+!packages/notify/package.json
 !packages/redteam/package.json
 !packages/relay/package.json
 !packages/sandbox/package.json
 !packages/server/package.json
+!packages/slack/package.json
 !packages/store/package.json
 !packages/sync/package.json
 !packages/telemetry/package.json
