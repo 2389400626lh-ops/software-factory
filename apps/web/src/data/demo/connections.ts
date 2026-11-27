@@ -12,9 +12,15 @@ import type { ConnectRequest } from "../client.ts";
 const DAY = 24 * 60 * 60_000;
 const iso = (t: number) => new Date(t).toISOString();
 
+/** Linear uses each requester's own grant; the others the team's (`grant` absent means `team`). */
 export const DEMO_SERVERS: ConnectionsResponse["servers"] = [
   { name: "github", resource: "https://mcp.github.example.test/", scopes: ["repo", "read:org"] },
-  { name: "linear", resource: "https://mcp.linear.example.test/sse", scopes: ["read", "write"] },
+  {
+    name: "linear",
+    resource: "https://mcp.linear.example.test/sse",
+    scopes: ["read", "write"],
+    grant: "requester",
+  },
   { name: "sentry", resource: "https://mcp.sentry.example.test/mcp", scopes: ["event:read"] },
 ];
 
@@ -22,13 +28,27 @@ export type DemoConnections = {
   /** The servers, and `userId`'s own connections and the team's */
   list(userId: string): ConnectionsResponse;
   has(server: string): boolean;
+  /** Whether the viewer may use this flow (the server answers 403 for `browser` otherwise) */
+  allows(flow: ConnectRequest["flow"]): boolean;
   /** What the server streams for this attempt, in order (the last is `connected` or `error`) */
   script(request: ConnectRequest): ConnectEvent[];
   /** Stores the grant the attempt ends with */
   grant(request: ConnectRequest, userId: string): void;
 };
 
-export function createDemoConnections(now: () => number): DemoConnections {
+export type DemoConnectionsOptions = {
+  /**
+   * The flows the viewer may use (`ConnectionsResponse.flows`). Default: both, as on the
+   * factory's own machine; `["device"]` is a teammate's browser elsewhere on the tailnet.
+   */
+  flows?: ConnectRequest["flow"][];
+};
+
+export function createDemoConnections(
+  now: () => number,
+  options: DemoConnectionsOptions = {},
+): DemoConnections {
+  const flows = options.flows ?? ["browser", "device"];
   const start = now();
   const team = new Map<string, ConnectionView>([
     [
@@ -65,9 +85,11 @@ export function createDemoConnections(now: () => number): DemoConnections {
       return {
         servers: DEMO_SERVERS.map((s) => ({ ...s, scopes: [...s.scopes] })),
         connections: [...(own.get(userId)?.values() ?? []), ...team.values()],
+        flows: [...flows],
       };
     },
     has: (name) => server(name) !== undefined,
+    allows: (flow) => flows.includes(flow),
     script(request) {
       const prompt: ConnectEvent =
         request.flow === "device"

@@ -8,7 +8,7 @@ import { accessMessage, isReplica, may, type Viewer } from "../model/access.ts";
 import { mayConnect, whyNotConnect } from "../model/connections.ts";
 import { kindAccess, staleText, whyNotWrite } from "../model/context.ts";
 import type { ContextWrite, Result } from "./client.ts";
-import { NO_TEAM, NOT_FOUND } from "./client.ts";
+import { BROWSER_FLOW_REFUSED, NO_TEAM, NOT_FOUND } from "./client.ts";
 import { createDemoConnections } from "./demo/connections.ts";
 import { createDemoContext, type DemoWrite } from "./demo/context.ts";
 import type { Scheduler } from "./fixture-client.ts";
@@ -30,6 +30,8 @@ export type FixtureTeamOptions = {
   viewer: () => Viewer;
   node: () => NodeView | undefined;
   wait: <T>(v: T) => Promise<T>;
+  /** The connect flows the viewer may use (default both) */
+  connectFlows?: ("browser" | "device")[];
 };
 
 export type FixtureTeam = TeamHttp & {
@@ -49,7 +51,10 @@ const replicaError = (node: NodeView | undefined) =>
   });
 
 export function createFixtureTeam(o: FixtureTeamOptions): FixtureTeam {
-  const connections = createDemoConnections(o.scheduler.now);
+  const connections = createDemoConnections(
+    o.scheduler.now,
+    o.connectFlows ? { flows: o.connectFlows } : {},
+  );
   const context = createDemoContext(o.scheduler.now);
   const push = new Map<string, { userId: string; endpoint: string }>();
   let nextPush = 1;
@@ -85,6 +90,8 @@ export function createFixtureTeam(o: FixtureTeamOptions): FixtureTeam {
         return wait({ ok: false, error: whyNotConnect(request.scope) });
       if (!connections.has(request.server))
         return wait({ ok: false, error: "This factory has no server by that name" });
+      if (!connections.allows(request.flow))
+        return wait({ ok: false, error: BROWSER_FLOW_REFUSED });
       const userId = o.viewer().id;
       const events: ConnectEvent[] = connections.script(request);
       return new Promise<Result>((resolve) => {

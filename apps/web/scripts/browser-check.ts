@@ -503,6 +503,11 @@ await step("connections: an admin connects sentry in the browser; the grant show
   await until("flow", `!!${dialog}?.querySelector('[data-connect-state=idle]')`);
   if (!(await js(`${dialog}.innerText.includes('For the team')`)))
     throw new Error("an admin isn't offered the team's connection");
+  // No run to go by: the admin picks whose connection it is before any sign-in starts
+  if (await js(`!!${dialog}.querySelector('[data-connect-start]')`))
+    throw new Error("a sign-in is offered before the person picks whose connection");
+  await js(`${dialog}.querySelector('[data-choose-scope=own]').click(); true`);
+  await until("chosen", `!!${dialog}?.querySelector('[data-connect-start=browser]')`);
   await js(`${dialog}.querySelector('[data-connect-start=browser]').click(); true`);
   await until(
     "the link",
@@ -560,10 +565,13 @@ await step("needs_connection: the run links to the Connect flow for its server",
   await go("/runs/r_a20?data=fixtures&team=1");
   await until(
     "the link",
-    "document.querySelector('[data-connect-here]')?.getAttribute('href') === '/connections?connect=sentry'",
+    "document.querySelector('[data-connect-here]')?.getAttribute('href') === '/connections?connect=sentry&scope=team'",
   );
   await js("document.querySelector('[data-connect-here]').click(); true");
-  await until("the flow", `!!${dialog}?.querySelector('[data-connect-server=sentry]')`);
+  await until(
+    "the flow, on the team's connection",
+    `!!${dialog}?.querySelector('[data-connect-server=sentry][data-connect-scope=team]')`,
+  );
 });
 
 await step("notifications: offered on a secure page; the service worker registers", async () => {

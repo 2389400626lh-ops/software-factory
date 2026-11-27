@@ -148,8 +148,12 @@ function blockedOf(run: ContractRunSummary): BlockedInfo | undefined {
     ownerId: run.waiting?.owner.id ?? "",
     detail: parts.join(" · ") || b.reason,
     ...(b.connection ? { connection: b.connection } : {}),
+    ...(b.connection && isScope(b.connectionScope) ? { connectionScope: b.connectionScope } : {}),
   };
 }
+
+/** `blocked.connectionScope` as sent: anything else is dropped (read as the team's). */
+const isScope = (v: unknown): v is "own" | "team" => v === "own" || v === "team";
 
 /** Kinds of stage that only a run with an agent or a person in the loop has. */
 const NOT_VERIFY_ONLY: ReadonlySet<string> = new Set(["agent", "approval", "fanout", "loop"]);
@@ -948,6 +952,9 @@ export function toRunEvent(e: FactoryEvent, people?: ReadonlyMap<string, Princip
             detail: p.detail ?? p.reason,
             ...(p.blocked?.effect ? { effect: p.blocked.effect } : {}),
             ...(p.blocked?.connection ? { connection: p.blocked.connection } : {}),
+            ...(p.blocked?.connection && isScope(p.blocked.connectionScope)
+              ? { connectionScope: p.blocked.connectionScope }
+              : {}),
           }
         : undefined;
     return { type: "run.state_changed", runId, at, state: p.to, ...(blocked ? { blocked } : {}) };
@@ -1397,6 +1404,7 @@ export function toInboxItem(item: ContractInboxItem): InboxItem {
       ownerId: item.owner.id,
       detail: item.why,
       ...(b.connection ? { connection: b.connection } : {}),
+      ...(b.connection && isScope(b.connectionScope) ? { connectionScope: b.connectionScope } : {}),
     };
   } else if ("returned" in item) {
     out.artifactHash = item.returned.currentHash;

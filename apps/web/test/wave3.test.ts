@@ -29,7 +29,6 @@ import {
   parseConnectLine,
   readConnectStream,
   safeLink,
-  scopeHint,
   serverRows,
   UNSAFE_LINK,
 } from "../src/model/connections.ts";
@@ -371,11 +370,12 @@ describe("the Connect flow component", () => {
     return within(f, createElement(ConnectFlow, { server: "sentry", ...(scope ? { scope } : {}) }));
   };
 
-  it("offers both scopes to an admin, the browser and the code", () => {
-    const m = render("u_avery");
+  it("offers both scopes to an admin; the code until the list says the browser works here", () => {
+    const m = render("u_avery", undefined, "team");
     expect(m).toContain('data-connect-state="idle"');
     expect(m).toContain("For the team");
-    expect(m).toContain('data-connect-start="browser"');
+    // Wave 3b: before the connections list arrives, only the device flow, which works anywhere
+    expect(m).not.toContain('data-connect-start="browser"');
     expect(m).toContain('data-connect-start="device"');
   });
 
@@ -386,11 +386,6 @@ describe("the Connect flow component", () => {
   });
 
   it("starts on the scope the run needs, and says when only an admin can give it", () => {
-    expect(scopeHint("implement needs a connection to sentry for bot:acme. Connect it")).toBe(
-      "team",
-    );
-    expect(scopeHint("needs sentry connected for user:u_marco with event:read")).toBe("own");
-    expect(scopeHint("needs a connection to sentry. Connect it")).toBeUndefined();
     const checked = (m: string) =>
       [...m.matchAll(/<button[^>]*role="radio"[^>]*aria-checked="true"[^>]*>(.*?)<\/button>/g)].map(
         (x) => x[1]?.replace(/<[^>]+>/g, ""),
@@ -399,7 +394,9 @@ describe("the Connect flow component", () => {
     expect(checked(render("u_avery", undefined, "team"))).toEqual([
       expect.stringMatching(/^For the team/),
     ]);
-    expect(checked(render("u_avery"))).toEqual([expect.stringMatching(/^For me/)]);
+    // No run to go by (Wave 3b): nothing is chosen for the admin, who picks
+    expect(checked(render("u_avery"))).toEqual([]);
+    expect(render("u_avery")).toContain("data-scope-choice");
     const requester = render("u_marco", undefined, "team");
     expect(requester).toContain("data-team-needed");
     expect(render("u_avery", undefined, "team")).not.toContain("data-team-needed");

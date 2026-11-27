@@ -13,7 +13,12 @@ import {
   directoryDomain,
   directoryView,
 } from "@agentrail/directory";
-import { generateLinkCode, LINK_CODE_TTL_MS, linkCodeDigest } from "@agentrail/slack";
+import {
+  generateLinkCode,
+  LINK_CODE_TTL_MS,
+  linkCodeDigest,
+  type SlackLinkLabels,
+} from "@agentrail/slack";
 import type { DirectoryView } from "@agentrail/workflow";
 import { readLimited } from "../../server/src/app.ts";
 import { privateState } from "./up-people-state.ts";
@@ -67,7 +72,14 @@ export function peopleDirectoryDomain(): Domain<
 }
 
 type LinkState = {
-  codes: { key: string; identity: SlackIdentity; expiresAt: number }[];
+  codes: {
+    key: string;
+    identity: SlackIdentity;
+    expiresAt: number;
+    labels?: SlackLinkLabels;
+    /** Present once the Slack code has been exchanged for this user's confirmation. */
+    confirmFor?: string;
+  }[];
   failures: { id: string; count: number; until: number }[];
 };
 
@@ -85,7 +97,7 @@ export function peopleLinks(
     s.failures = s.failures.filter((f) => f.until > time);
     return s;
   }
-  function issue(identity: SlackIdentity, time: number) {
+  function issue(identity: SlackIdentity, time: number, labels?: SlackLinkLabels) {
     const s = current(time);
     s.codes = s.codes.filter(
       (c) => c.identity.team !== identity.team || c.identity.user !== identity.user,
@@ -95,9 +107,29 @@ export function peopleLinks(
     const key = linkCodeDigest(code);
     if (s.codes.some((c) => c.key === key)) throw Error("Could not issue a unique code");
     const expiresAt = time + LINK_CODE_TTL_MS;
-    s.codes.push({ key, identity, expiresAt });
+    s.codes.push({ key, identity, expiresAt, ...(labels && { labels }) });
     store.write(s);
     return { code, expiresAt };
+  }
+
+  function page(form: string) {
+    return new Response(
+      `<!doctype html><html lang="en"><meta charset="utf-8"><title>Link Slack</title><h1>Link your Slack account</h1><form method="post">${form}</form></html>`,
+      {
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "content-security-policy":
+            "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
+        },
+      },
+    );
+  }
+  function label(id: string, name?: string) {
+    return (name ? `${name} (${id})` : id)
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;");
   }
 
   /** Mount at /link on the authenticated coordinator listener. Caller comes from WhoIs. */
@@ -114,16 +146,8 @@ export function peopleLinks(
     )
       return reply("Sign in over the tailnet to link your Slack account.", 403);
     if (request.method === "GET")
-      return new Response(
-        '<!doctype html><html lang="en"><meta charset="utf-8"><title>Link Slack</title><h1>Link your Slack account</h1><form method="post"><label>Code from /factory link <input name="code" maxlength="32" required></label><button>Link account</button></form></html>',
-        {
-          headers: {
-            "content-type": "text/html; charset=utf-8",
-            "cache-control": "no-store",
-            "content-security-policy":
-              "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
-          },
-        },
+      return page(
+        '<label>Code from /factory link <input name="code" maxlength="32" required></label><button>Review account</button>',
       );
     if (request.method !== "POST") return reply("Use GET or POST.", 405);
     if (request.headers.get("origin") !== origin) return reply("Invalid origin.", 403);
@@ -131,13 +155,17 @@ export function peopleLinks(
       return reply("Expected a link code form.", 415);
     const body = await readLimited(request, 256);
     if (body === undefined) return reply("Link form is too large.", 413);
-    const code = new URLSearchParams(body).get("code") ?? "";
+    const form = new URLSearchParams(body);
+    const confirm = form.get("confirm");
+    const token = confirm ?? form.get("code") ?? "";
     const time = now();
     const s = current(time);
     let fails = s.failures.find((f) => f.id === actor.id);
     if (fails && fails.count >= 5) return reply("Too many attempts. Try again later.", 429);
-    const key = code.length <= 32 ? linkCodeDigest(code) : "";
-    const entry = s.codes.find((c) => c.key === key);
+    const key = token.length <= (confirm === null ? 32 : 36) ? linkCodeDigest(token) : "";
+    const entry = s.codes.find(
+      (c) => c.key === key && c.confirmFor === (confirm === null ? undefined : actor.id),
+    );
     if (!entry) {
       if (!fails) {
         fails = { id: actor.id, count: 0, until: time + LINK_CODE_TTL_MS };
@@ -147,8 +175,19 @@ export function peopleLinks(
       store.write(s);
       return reply("Invalid or expired link code.", 400);
     }
-    s.codes = s.codes.filter((c) => c !== entry);
     s.failures = s.failures.filter((f) => f !== fails);
+    if (confirm === null) {
+      const confirmation = crypto.randomUUID();
+      entry.key = linkCodeDigest(confirmation);
+      entry.confirmFor = actor.id;
+      store.write(s);
+      const user = label(entry.identity.user, entry.labels?.user);
+      const workspace = label(entry.identity.team, entry.labels?.workspace);
+      return page(
+        `<p>Link Slack user <strong>${user}</strong> in workspace <strong>${workspace}</strong> to your factory account?</p><input type="hidden" name="confirm" value="${confirmation}"><button>Link account</button>`,
+      );
+    }
+    s.codes = s.codes.filter((c) => c !== entry);
     store.write(s);
     try {
       const result = await write({

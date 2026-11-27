@@ -4,43 +4,103 @@
  * entering a code on any device. The factory streams the link to open (and the code), then
  * whether it worked; the person never hands a token to the page, and agents never hold one.
  *
+ * Wave 3b (P2-R3c H1, H2, M2):
+ * - Signing in in this browser is offered only where the factory lists the `browser` flow: its
+ *   callback listens on the coordinator's own loopback, so it works only on the factory's
+ *   machine. Elsewhere the device code is the way, and a refused browser sign-in (403) falls back
+ *   to it, saying why.
+ * - Whose grant a run needs comes from the block's structured scope (`need`), and whose grant
+ *   runs use on the server from `servers[].grant`. The copy says plainly when a connection won't
+ *   unblock the run. With no run to go by and both scopes possible, the person picks.
+ *
  * Closing or cancelling aborts the request, which ends the attempt on the coordinator.
  */
+import type { ConnectionsResponse } from "@agentrail/contracts";
 import { useEffect, useRef, useState } from "react";
-import type { ConnectPrompt, ConnectRequest } from "../../data/client.ts";
-import { useFactory, useNode, useViewer } from "../../data/react.tsx";
+import { BROWSER_FLOW_REFUSED, type ConnectPrompt } from "../../data/client.ts";
+import { useConnections, useFactory, useNode, useViewer } from "../../data/react.tsx";
 import { replicaText } from "../../model/access.ts";
-import { mayConnect, whyNotConnect } from "../../model/connections.ts";
+import {
+  afterAttempt,
+  type ConnectContext,
+  connectedText,
+  connectFlows,
+  connectNote,
+  type Flow,
+  mayConnect,
+  type Scope,
+  serverGrant,
+  whyNotConnect,
+} from "../../model/connections.ts";
 import { Button } from "../ui/button.tsx";
 import { SegmentedControl } from "../ui/segmented-control.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 
 type State =
   | { at: "idle" }
-  | { at: "asking"; flow: ConnectRequest["flow"] }
-  | { at: "prompted"; flow: ConnectRequest["flow"]; prompt: ConnectPrompt }
-  | { at: "connected"; scope: ConnectRequest["scope"] }
+  | { at: "asking"; flow: Flow }
+  | { at: "prompted"; flow: Flow; prompt: ConnectPrompt }
+  | { at: "connected"; scope: Scope }
   | { at: "failed"; error: string };
 
 export type ConnectFlowProps = {
   server: string;
-  /** The scope to start on (what the run needs); the person can switch when they may do both */
-  scope?: ConnectRequest["scope"];
-  onConnected?: (scope: ConnectRequest["scope"]) => void;
+  /**
+   * Whose grant the run needs (`blocked.connectionScope`), when the flow opens for a blocked run.
+   * Absent: no run to go by, and a person who may connect both picks one.
+   */
+  scope?: Scope | undefined;
+  /** The run's requester, when known: a run that needs an own grant needs theirs */
+  requesterId?: string | undefined;
+  onConnected?: (scope: Scope) => void;
   /** Tells the parent whether an attempt is running (to keep its own buttons honest) */
   onBusy?: (busy: boolean) => void;
 };
 
-export function ConnectFlow({ server, scope: initial, onConnected, onBusy }: ConnectFlowProps) {
+/** The scope to start on: the run's need where the viewer may give it, else the only one they may. */
+export function startScope(
+  need: Scope | undefined,
+  canOwn: boolean,
+  canTeam: boolean,
+): Scope | undefined {
+  if (canOwn && canTeam) return need;
+  if (need === "team" && canTeam) return "team";
+  return canOwn ? "own" : canTeam ? "team" : undefined;
+}
+
+/** The flow, loading the connections list itself (flows, and whose grant runs use). */
+export function ConnectFlow(props: ConnectFlowProps) {
+  const list = useConnections();
+  return <ConnectFlowWith {...props} connections={list.data} onListChanged={list.reload} />;
+}
+
+/**
+ * The flow over a connections list the caller holds (`undefined` while it loads: only the device
+ * flow is offered until it says the browser one works here).
+ */
+export function ConnectFlowWith({
+  server,
+  scope: need,
+  requesterId,
+  onConnected,
+  onBusy,
+  connections,
+  onListChanged,
+}: ConnectFlowProps & {
+  connections: ConnectionsResponse | undefined;
+  onListChanged?: () => void;
+}) {
   const { client } = useFactory();
   const viewer = useViewer();
   const node = useNode();
   const canOwn = mayConnect(viewer, node, "own");
   const canTeam = mayConnect(viewer, node, "team");
-  const [scope, setScope] = useState<ConnectRequest["scope"]>(
-    initial === "team" && canTeam ? "team" : canOwn ? "own" : "team",
-  );
+  const [picked, setScope] = useState<Scope | undefined>(() => startScope(need, canOwn, canTeam));
+  // Roles can arrive after the first render: someone who may give only one scope never has to pick
+  const scope = canOwn && canTeam ? picked : (picked ?? startScope(need, canOwn, canTeam));
   const [state, setState] = useState<State>({ at: "idle" });
+  /** The factory refused the browser sign-in here: only the device flow from now on */
+  const [browserRefused, setBrowserRefused] = useState(false);
   const abort = useRef<AbortController | null>(null);
   const busy = state.at === "asking" || state.at === "prompted";
 
@@ -48,7 +108,17 @@ export function ConnectFlow({ server, scope: initial, onConnected, onBusy }: Con
   // Leaving the flow ends the attempt
   useEffect(() => () => abort.current?.abort(), []);
 
-  const start = async (flow: ConnectRequest["flow"]) => {
+  const flows = connectFlows(connections).filter((f) => !(f === "browser" && browserRefused));
+  const context = (s: Scope): ConnectContext => ({
+    server,
+    scope: s,
+    need,
+    grant: serverGrant(connections, server),
+    isRequester: requesterId === undefined ? undefined : requesterId === viewer.id,
+  });
+
+  const start = async (flow: Flow) => {
+    if (!scope) return;
     abort.current?.abort();
     const controller = new AbortController();
     abort.current = controller;
@@ -62,10 +132,16 @@ export function ConnectFlow({ server, scope: initial, onConnected, onBusy }: Con
     );
     if (controller.signal.aborted) return;
     abort.current = null;
-    if (r.ok) {
+    const next = afterAttempt(flow, r);
+    if (next.at === "connected") {
       setState({ at: "connected", scope });
+      onListChanged?.();
       onConnected?.(scope);
-    } else setState({ at: "failed", error: r.error });
+    } else if (next.at === "fallback") {
+      // Not on the factory's machine: the code works from anywhere
+      setBrowserRefused(true);
+      void start(next.flow);
+    } else setState({ at: "failed", error: next.error });
   };
   const cancel = () => {
     abort.current?.abort();
@@ -79,14 +155,6 @@ export function ConnectFlow({ server, scope: initial, onConnected, onBusy }: Con
         {replicaText(node)}
       </p>
     );
-  const teamNeeded =
-    initial === "team" && !canTeam ? (
-      <p className="sf-muted" data-team-needed>
-        This run needs the team's connection, which an admin makes. You can connect {server} for
-        yourself, but this run won't use it.
-      </p>
-    ) : null;
-
   if (!canOwn && !canTeam)
     return (
       <p className="sf-connect sf-muted" data-connect-state="refused">
@@ -94,13 +162,57 @@ export function ConnectFlow({ server, scope: initial, onConnected, onBusy }: Con
       </p>
     );
 
+  const teamNeeded =
+    need === "team" && !canTeam ? (
+      <p className="sf-muted" data-team-needed>
+        This run needs the team's connection, which an admin makes. You can connect {server} for
+        yourself, but this run won't use it.
+      </p>
+    ) : null;
+  const browserNote = browserRefused ? (
+    <p className="sf-muted" data-browser-refused>
+      {BROWSER_FLOW_REFUSED}
+    </p>
+  ) : connections && !flows.includes("browser") ? (
+    <p className="sf-muted" data-browser-elsewhere>
+      Signing in in this browser works only on the factory's own machine. From here, use a code:
+      open the link on any device and enter the code.
+    </p>
+  ) : null;
+
   return (
-    <div className="sf-connect sf-stack" data-connect-state={state.at} data-connect-server={server}>
+    <div
+      className="sf-connect sf-stack"
+      data-connect-state={state.at}
+      data-connect-server={server}
+      data-connect-scope={scope ?? "unchosen"}
+      data-connect-flows={flows.join(" ")}
+    >
       {state.at === "idle" && (
         <>
           {teamNeeded}
-          {canOwn && canTeam ? (
-            <SegmentedControl<ConnectRequest["scope"]>
+          {canOwn && canTeam && scope === undefined ? (
+            <div className="sf-stack" data-scope-choice>
+              <p>
+                Whose connection is this? A run uses either the team's grant or its requester's own,
+                as the factory sets per server.
+              </p>
+              <div className="sf-connect__go">
+                <Button variant="secondary" onClick={() => setScope("own")} data-choose-scope="own">
+                  For me
+                </Button>
+                <Button
+                  variant="secondary"
+                  onClick={() => setScope("team")}
+                  data-choose-scope="team"
+                >
+                  For the team
+                </Button>
+              </div>
+            </div>
+          ) : null}
+          {canOwn && canTeam && scope !== undefined ? (
+            <SegmentedControl<Scope>
               aria-label="Whose connection"
               size="sm"
               value={scope}
@@ -110,32 +222,51 @@ export function ConnectFlow({ server, scope: initial, onConnected, onBusy }: Con
                 { value: "team", label: "For the team" },
               ]}
             />
-          ) : (
-            <p className="sf-muted">
-              {scope === "team"
-                ? "This connects the server for the whole team: runs use the factory's own grant."
-                : `This connects ${server} for you: your runs use your own grant. ${whyNotConnect("team")}.`}
+          ) : null}
+          {scope !== undefined && !teamNeeded ? (
+            <p className="sf-muted" data-connect-note>
+              {connectNote(context(scope))}
+              {canOwn && !canTeam && scope === "own" ? ` ${whyNotConnect("team")}.` : ""}
             </p>
-          )}
-          <div className="sf-connect__go">
-            <Button variant="primary" onClick={() => start("browser")} data-connect-start="browser">
-              Sign in to {server}
-            </Button>
-            <Button variant="secondary" onClick={() => start("device")} data-connect-start="device">
-              Use a code on another device
-            </Button>
-          </div>
+          ) : null}
+          {browserNote}
+          {scope !== undefined ? (
+            <div className="sf-connect__go">
+              {flows.includes("browser") ? (
+                <Button
+                  variant="primary"
+                  onClick={() => start("browser")}
+                  data-connect-start="browser"
+                >
+                  Sign in to {server} in this browser
+                </Button>
+              ) : null}
+              {flows.includes("device") ? (
+                <Button
+                  variant={flows.includes("browser") ? "secondary" : "primary"}
+                  onClick={() => start("device")}
+                  data-connect-start="device"
+                >
+                  Use a code on another device
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
         </>
       )}
 
       {state.at === "asking" && (
-        <p className="sf-connect__wait">
-          <Spinner size={14} /> Asking the factory to start…
-        </p>
+        <>
+          {browserNote}
+          <p className="sf-connect__wait">
+            <Spinner size={14} /> Asking the factory to start…
+          </p>
+        </>
       )}
 
       {state.at === "prompted" && (
         <>
+          {browserNote}
           {state.prompt.userCode !== undefined ? (
             <div className="sf-stack">
               <p>
@@ -181,7 +312,7 @@ export function ConnectFlow({ server, scope: initial, onConnected, onBusy }: Con
 
       {state.at === "connected" && (
         <p className="sf-connect__done" role="status">
-          {server} is connected {state.scope === "team" ? "for the team" : "for you"}.
+          {connectedText(context(state.scope))}
         </p>
       )}
 

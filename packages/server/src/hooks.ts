@@ -7,6 +7,8 @@ type HookOutcome = "accepted" | "unauthorized" | "rejected" | "unavailable";
 type HookOptions = {
   sources: ReadonlySet<string>;
   now?: () => number;
+  maxPendingBodies?: number;
+  bodyDeadline?: () => AbortSignal;
   receive(delivery: InboundDelivery): Promise<HookOutcome>;
 };
 
@@ -17,7 +19,14 @@ const statuses: Record<HookOutcome, number> = {
   unavailable: 503,
 };
 
-export function createHooksHandler({ sources, receive, now = Date.now }: HookOptions) {
+export function createHooksHandler({
+  sources,
+  receive,
+  now = Date.now,
+  maxPendingBodies = 16,
+  bodyDeadline = () => AbortSignal.timeout(5_000),
+}: HookOptions) {
+  let pendingBodies = 0;
   return async (request: Request): Promise<Response> => {
     const sourceId = /^\/hooks\/v1\/([a-z][a-z0-9_]{0,62})$/.exec(
       new URL(request.url).pathname,
@@ -25,12 +34,28 @@ export function createHooksHandler({ sources, receive, now = Date.now }: HookOpt
     if (!sourceId || !sources.has(sourceId)) return new Response(null, { status: 404 });
     if (request.method !== "POST")
       return new Response(null, { status: 405, headers: { Allow: "POST" } });
+    if (pendingBodies >= maxPendingBodies) {
+      void request.body?.cancel().catch(() => {});
+      return new Response(null, { status: 503, headers: { Connection: "close" } });
+    }
     const receivedAt = now();
+    const deadline = request.body ? bodyDeadline() : undefined;
     let body: Uint8Array | undefined;
+    pendingBodies++;
     try {
-      body = await readBytes(request, 1024 * 1024);
+      // Cancel the upstream stream as well as the pending read when the deadline expires.
+      const input = deadline
+        ? new Response(request.body?.pipeThrough(new TransformStream(), { signal: deadline }), {
+            headers: request.headers,
+          })
+        : request;
+      body = await readBytes(input, 1024 * 1024);
     } catch {
+      if (deadline?.aborted)
+        return new Response(null, { status: 408, headers: { Connection: "close" } });
       return new Response(null, { status: 400 });
+    } finally {
+      pendingBodies--;
     }
     if (!body) return new Response(null, { status: 413 });
     try {

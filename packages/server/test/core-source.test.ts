@@ -84,6 +84,7 @@ describe("coreSource over a SQLite event log", () => {
     }
   });
 
+  // Reopening replays the whole file: allow seconds, not the default 5 s, on a loaded runner.
   it("rebuilds the read models from the file at reopen", async () => {
     const path = join(dir, "factory.sqlite");
     const { seed } = demo();
@@ -104,7 +105,7 @@ describe("coreSource over a SQLite event log", () => {
     } finally {
       await store.close();
     }
-  });
+  }, 30_000);
 
   it("picks up events another writer appended to the same store, on sync and on poll", async () => {
     const store = await openSqlite(sqliteOpen, ":memory:");

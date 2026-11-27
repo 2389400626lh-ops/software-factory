@@ -25,7 +25,7 @@ import type { PushAdmission, PushAdmissionStore } from "./admission.ts";
 import { linearAdapter } from "./linear.ts";
 import { pagerDutyAdapter } from "./pagerduty.ts";
 import { sentryAdapter } from "./sentry.ts";
-import { type PushAdapter, refuse, string } from "./signature.ts";
+import { type AuthenticationResult, type PushAdapter, refuse, string } from "./signature.ts";
 import { slackAdapter } from "./slack.ts";
 
 type RequesterDirectory = Pick<DirectoryView, "resolve" | "roles">;
@@ -84,6 +84,17 @@ export type PushIntakeOptions = {
 export type PushMatch =
   | { record: IntakeEventReceivedPayload; request?: never; onRejected?: Admission["on_rejected"] }
   | { record: IntakeEventReceivedPayload; request: WorkItemRequest; onRejected?: never };
+
+type DeliveryResult =
+  | Result<{ matches: PushMatch[]; reply?: AdapterReply }>
+  | { ok: false; error: { code: string; message: string }; authenticated: boolean };
+
+function refusedDelivery(
+  { code, message }: { code: string; message: string },
+  authenticated: boolean,
+): DeliveryResult {
+  return { ok: false, error: { code, message }, authenticated };
+}
 
 function compile(source: WorkSourceConfig, provider: Provider, options: PushIntakeOptions): Source {
   const workflowName = workflowRef.exec(source.workflow)?.[1];
@@ -155,10 +166,9 @@ function compileSecrets(
   errors: string[],
 ) {
   const byRoute = new Map<string, SourceSecrets>();
-  const byProvider = new Map<string, Map<string, string>>();
+  const used = new Map<string, string>();
   for (const { sourceId, secrets } of configs) {
-    const source = byId.get(sourceId);
-    if (!source) {
+    if (!byId.has(sourceId)) {
       errors.push(`source ${sourceId}: signing secrets need a configured push source`);
       continue;
     }
@@ -166,9 +176,6 @@ function compileSecrets(
       errors.push(`source ${sourceId}: expected one nonempty signing secret set`);
       continue;
     }
-    const { provider } = source.adapter;
-    const used = byProvider.get(provider) ?? new Map<string, string>();
-    byProvider.set(provider, used);
     for (const secret of secrets) {
       // Equivalent HMAC keys can have different byte representations (for example zero padding).
       const credential = createHmac("sha256", secret)
@@ -176,7 +183,7 @@ function compileSecrets(
         .digest("hex");
       const previous = used.get(credential);
       if (previous !== undefined && previous !== sourceId)
-        errors.push(`sources ${previous} and ${sourceId} share a ${provider} signing secret`);
+        errors.push(`sources ${previous} and ${sourceId} share a signing secret`);
       else used.set(credential, sourceId);
     }
     byRoute.set(sourceId, { sourceId, secrets: [...new Set(secrets)] });
@@ -246,7 +253,7 @@ export function createPushIntake(options: PushIntakeOptions) {
   const sourceSecrets = compileSecrets(options.sourceSecrets ?? [], byId, errors);
   if (errors.length) return { ok: false as const, error: errors };
 
-  function authenticate(delivery: InboundDelivery): VerifyResult {
+  function authenticate(delivery: InboundDelivery): AuthenticationResult {
     const source = byId.get(delivery.sourceId);
     const secrets = sourceSecrets.get(delivery.sourceId);
     if (!source || source.socket || !secrets)
@@ -422,29 +429,30 @@ export function createPushIntake(options: PushIntakeOptions) {
   async function processDelivery(
     delivery: InboundDelivery,
     now: number,
-    directory: RequesterDirectory,
+    directory: RequesterDirectory | (() => RequesterDirectory | Promise<RequesterDirectory>),
     coordinator: PushCoordinator,
     store: PushAdmissionStore,
-  ): Promise<Result<{ matches: PushMatch[]; reply?: AdapterReply }>> {
+  ): Promise<DeliveryResult> {
     const verified = authenticate(delivery);
-    if (!verified.ok)
-      return { ok: false, error: { code: verified.code, message: verified.message } };
+    if (!verified.ok) return refusedDelivery(verified, verified.authenticated === true);
     store.prune(now, (id) => byId.get(id)?.maxAgeMs);
     const parsed = parse(verified.delivery);
-    if (!parsed.ok) return { ok: false, error: { code: parsed.code, message: parsed.message } };
+    if (!parsed.ok) return refusedDelivery(parsed, true);
 
     if (
       !parsed.observations.length ||
       parsed.observations.some((event) => !store.get(event.deliveryId))
     ) {
       const stale = freshness(verified.delivery, now);
-      if (stale) return { ok: false, error: { code: stale.code, message: stale.message } };
+      if (stale) return refusedDelivery(stale, true);
     }
     const matches: PushMatch[] = [];
+    let resolved: RequesterDirectory | undefined;
     for (const observation of parsed.observations) {
+      resolved ??= typeof directory === "function" ? await directory() : directory;
       const result = await recordAndSubmit(
         observation,
-        directory,
+        resolved,
         coordinator,
         store,
         verified.delivery.occurredAt ?? verified.delivery.signedAt,

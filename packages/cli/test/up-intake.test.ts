@@ -127,7 +127,7 @@ function listener() {
   };
 }
 
-function installation() {
+function installation(nodes = () => ({ sessions: [graphqlSession], prompts: [graphqlPrompt] })) {
   const windows: string[] = [];
   const client = createLinearClient({
     token: async () => "test-token-linear-app",
@@ -135,13 +135,14 @@ function installation() {
       const { query, variables } = JSON.parse(String(init?.body));
       const sessions = query.includes("PollSessions");
       if (!sessions) windows.push(variables.since);
+      const available = nodes();
       return Response.json({
         data: {
           viewer: { id: appUserId, app: true },
           organization: { id: organizationId },
           ...(sessions
-            ? { agentSessions: page([graphqlSession]) }
-            : { agentActivities: page([graphqlPrompt]) }),
+            ? { agentSessions: page(available.sessions) }
+            : { agentActivities: page(available.prompts) }),
         },
       });
     }) as typeof fetch,
@@ -235,7 +236,6 @@ describe("factory push intake", () => {
       expect(records.map(({ reason }) => reason)).toEqual([
         "source_matched",
         "source_matched",
-        "missing_signature",
         "source_matched",
         "source_matched",
       ]);
@@ -245,31 +245,104 @@ describe("factory push intake", () => {
     }
   });
 
-  it("records refusals without exposing request data and retries a failed record", async () => {
+  it("answers 401 for 1,000 unauthenticated deliveries without touching the log", async () => {
     const { serve, send } = listener();
     const db = recorder();
+    const warnings: string[] = [];
     const runtime = await wireIntake({
       stateDir: stateDir(),
       sources: sources.slice(0, 1),
       sourceSecrets: sourceSecrets.slice(0, 1),
       hooks: { serve, port: 0 },
       now: () => time,
+      onWarning: (message) => warnings.push(message),
     }).start({ coordinator: db.coordinator, directory: () => directory });
     try {
+      for (let i = 0; i < 1_000; i++) {
+        const response = await send("sentry", {
+          method: "POST",
+          body: JSON.stringify({ fixture: i }),
+          ...(i % 2 === 0 && { headers: { "sentry-hook-signature": "0".repeat(64) } }),
+        });
+        expect(response.status).toBe(401);
+      }
+      expect(db.records.size).toBe(0);
+      expect(db.work.size).toBe(0);
+      await runtime.poll();
+      await runtime.poll();
+      expect(warnings).toEqual(["Intake source sentry: 1000 unauthenticated deliveries refused"]);
+      expect(runtime.diagnostics()).toEqual([
+        { sourceId: "sentry", unauthenticatedRefusals: 1_000 },
+      ]);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("answers 401 during a store outage and still records signed refusals", async () => {
+    const { serve, send } = listener();
+    const db = recorder();
+    let directoryReads = 0;
+    const runtime = await wireIntake({
+      stateDir: stateDir(),
+      sources: sources.slice(0, 1),
+      sourceSecrets: sourceSecrets.slice(0, 1),
+      hooks: { serve, port: 0 },
+      now: () => time,
+    }).start({
+      coordinator: db.coordinator,
+      directory: () => {
+        directoryReads++;
+        return directory;
+      },
+    });
+    try {
       const invalid = signed(sentry, "sentry");
-      invalid.headers.set("sentry-hook-signature", "test-invalid-signature");
+      invalid.headers.set("sentry-hook-signature", "0".repeat(64));
       db.failRecord(true);
-      expect((await send("sentry", invalid)).status).toBe(503);
-      db.failRecord(false);
       const rejected = await send("sentry", invalid);
       expect(rejected.status).toBe(401);
       expect(await rejected.text()).toBe("");
+      expect((await send("sentry", signed(sentry, "sentry"))).status).toBe(503);
+      db.failRecord(false);
       expect((await send("sentry", signed(sentry, "sentry"))).status).toBe(400);
+      expect((await send("sentry", signed({}, "sentry"))).status).toBe(400);
+      const malformed = { action: "triggered", data: { event: { event_id: "test-event" } } };
+      expect((await send("sentry", signed(malformed, "sentry"))).status).toBe(400);
       expect([...db.records.values()].map(({ outcome, reason }) => [outcome, reason])).toEqual([
-        ["rejected", "bad_signature"],
         ["rejected", "stale"],
+        ["rejected", "unsupported"],
+        ["rejected", "malformed"],
       ]);
       expect(db.work.size).toBe(0);
+      expect(directoryReads).toBe(0);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("admits a session created between polls when Linear's clock is two minutes behind", async () => {
+    const db = recorder();
+    let clock = time;
+    const { options } = installation(() => ({
+      sessions:
+        clock === time
+          ? []
+          : [{ ...graphqlSession, createdAt: new Date(time + 1_000 - 120_000).toISOString() }],
+      prompts: [],
+    }));
+    const runtime = await wireIntake({
+      stateDir: stateDir(),
+      sources: sources.slice(2, 4),
+      linear: { ...options, poll: true },
+      now: () => clock,
+    }).start({ coordinator: db.coordinator, directory: () => directory });
+    try {
+      await runtime.poll();
+      expect(db.work.size).toBe(0);
+      clock += 2_000;
+      await runtime.poll();
+      expect(db.work.size).toBe(1);
     } finally {
       await runtime.close();
     }
@@ -314,7 +387,7 @@ describe("factory push intake", () => {
       expect(windows).toEqual([
         new Date(time + 100_000 - 300_000).toISOString(),
         new Date(time + 100_001 - 300_000).toISOString(),
-        new Date(time + 100_001 - 60_000).toISOString(),
+        new Date(time + 100_001 - 300_000).toISOString(),
       ]);
       expect(db.work.size).toBe(2);
     } finally {
@@ -385,6 +458,14 @@ describe("factory push intake", () => {
       expect(acks).toEqual([1, 2, 2]);
       expect(store.pull(endpoint.endpointId, 0, now()).deliveries).toEqual([]);
       expect(db.records.size).toBe(2);
+
+      const refused = new Request(url, { method: "POST", body: '{"fixture":"unsigned"}' });
+      expect((await app.fetch(refused)).status).toBe(200);
+      db.failRecord(true);
+      await runtime.poll();
+      expect(acks).toEqual([1, 2, 2, 3]);
+      expect(store.pull(endpoint.endpointId, 0, now()).deliveries).toEqual([]);
+      expect(runtime.diagnostics()).toEqual([{ sourceId, unauthenticatedRefusals: 1 }]);
     } finally {
       await runtime.close();
     }

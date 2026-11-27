@@ -19,7 +19,7 @@ import {
 } from "@agentrail/contracts";
 import type { Context, Hono } from "hono";
 import { allowedOutboundUrl } from "../../net/src/outbound.ts";
-import type { PushSubscriptions } from "../../notify/src/push-subscriptions.ts";
+import { PushEndpointInUse, type PushSubscriptions } from "../../notify/src/push-subscriptions.ts";
 import { isRecord } from "./requests.ts";
 import type { Caller, ServerEnv } from "./team.ts";
 
@@ -86,18 +86,12 @@ export function pushRoutes(
     const store = options.subscriptions;
     let registration: { registrationId: string };
     try {
-      registration = await store.put(user, subscription);
+      registration = await store.put(user, subscription, { replaceOldest: true });
     } catch (problem) {
-      if (!(problem instanceof RangeError)) {
-        if (problem instanceof TypeError) return error(c, 400, "invalid push subscription");
-        throw problem;
-      }
-      // At the limit, a 17th replaces the oldest. The store checked the subscription before
-      // its limit, so this one is valid and the second put stores it.
-      const oldest = store.list(user)[0];
-      if (!oldest) throw problem;
-      store.remove(user, oldest.registrationId);
-      registration = await store.put(user, subscription);
+      if (problem instanceof PushEndpointInUse)
+        return error(c, 409, "push endpoint already registered");
+      if (problem instanceof TypeError) return error(c, 400, "invalid push subscription");
+      throw problem;
     }
     return c.json(
       { registrationId: registration.registrationId } satisfies PushRegistrationResponse,
