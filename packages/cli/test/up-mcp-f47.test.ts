@@ -347,7 +347,7 @@ it("recovers the gateway and preflight after a transient lookup error on restart
   expect(f.warnings).toEqual([]);
 }, 10_000);
 
-it("counts persistent lookup errors against the gateway restart budget", async () => {
+it("keeps the gateway up on its last pins while a relaunch's lookups keep failing (P2-R3i L1)", async () => {
   const exit = Promise.withResolvers<void>();
   let trackerLookups = 0;
   const f = await setup(
@@ -359,13 +359,34 @@ it("counts persistent lookup errors against the gateway restart budget", async (
         return [{ address: "1.1.1.1" }];
       },
     },
-    () => exit.promise,
+    (launch) => (launch === 1 ? exit.promise : Promise.withResolvers<void>().promise),
   );
   exit.resolve();
-  expect(await f.mcp.gatewayExit).toEqual({ ok: false, error: { code: "restart_limit" } });
-  expect(trackerLookups).toBe(4);
-  expect(f.launches()).toBe(1);
-  expect(f.warnings).toEqual(["MCP gateway stopped (restart_limit)"]);
+  // One failed lookup is retried; the second in a row relaunches on the pins that passed.
+  for (let i = 0; i < 200 && f.launches() < 2; i++) await new Promise((r) => setTimeout(r, 10));
+  expect(f.launches()).toBe(2);
+  expect(trackerLookups).toBe(3);
+  expect(f.launch()?.hostPins).toContainEqual({ hostname: "tracker.example", address: "1.1.1.1" });
+  expect(
+    await Promise.race([
+      f.mcp.gatewayExit.then(() => "stopped"),
+      new Promise((r) => setTimeout(() => r("running"), 300)),
+    ]),
+  ).toBe("running");
+}, 10_000);
+
+it("refuses to start when the first launch's lookup fails: there are no pins to reuse", async () => {
+  await expect(
+    setup(
+      {
+        async gatewayLookup(host) {
+          if (host === "review.example") return [{ address: "8.8.8.8" }];
+          throw Object.assign(new Error("Lookup failed"), { code: "EAI_AGAIN" });
+        },
+      },
+      () => Promise.withResolvers<void>().promise,
+    ),
+  ).rejects.toThrow(/DNS lookup failed/);
 }, 10_000);
 
 it("refreshes gateway host pins on restart and refuses an unsafe replacement answer", async () => {

@@ -27,7 +27,12 @@ import {
   type UpstreamResource,
 } from "../../broker/src/index.ts";
 import { type ConnectionHost, connectionHandler } from "../../broker/src/oauth-handler.ts";
-import { type GatewayDeployment, superviseGateway } from "../../mcp-gateway/src/index.ts";
+import {
+  type GatewayDeployment,
+  type GatewayHostPin,
+  RetryableGatewayStartError,
+  superviseGateway,
+} from "../../mcp-gateway/src/index.ts";
 import { allowedOutboundUrl } from "../../net/src/outbound.ts";
 import { type OutboundTransport, outboundTransport } from "../../net/src/outbound-transport.ts";
 import type { ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
@@ -248,6 +253,10 @@ export async function wireMcp(options: McpWireOptions) {
       .filter(({ server }) => selected.has(server))
       .map(({ resource, endpoint }) => endpoint ?? resource);
     let pinFailure: unknown;
+    /** The last pins every check passed: reused when a relaunch's lookup keeps failing. */
+    let lastPins: GatewayHostPin[] | undefined;
+    /** Relaunches in a row whose lookup failed outright. */
+    let lookupFailures = 0;
     const [runKey, adminKey, gatewayKey] = await Promise.all([
       generateSigningKey(),
       generateSigningKey(),
@@ -327,9 +336,26 @@ export async function wireMcp(options: McpWireOptions) {
             .then((pins) => {
               if (pins.some(({ hostname }) => hostname.replace(/\.$/, "") === brokerHost))
                 throw new Error("MCP upstream hostname conflicts with the broker");
+              lastPins = pins;
+              lookupFailures = 0;
               return pins;
             })
             .catch((error: unknown) => {
+              // A relaunch whose lookup fails outright (DNS down) twice in a row reuses the last
+              // pins every check passed, so a DNS outage longer than the restart budget doesn't
+              // stop MCP (P2-R3i L1); TLS still checks each upstream's name. A refused answer
+              // (private, or mixed) is never retried this way, and a first launch needs a good
+              // lookup.
+              if (
+                error instanceof RetryableGatewayStartError &&
+                lastPins &&
+                ++lookupFailures >= 2
+              ) {
+                options.onError?.(
+                  new Error("MCP: an upstream's DNS lookup failed; relaunching with its last pins"),
+                );
+                return lastPins;
+              }
               pinFailure = error;
               throw error;
             });
