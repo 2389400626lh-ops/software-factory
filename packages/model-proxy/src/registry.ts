@@ -28,9 +28,10 @@ export type ReserveResult =
   | {
       ok: false;
       /**
-       * `budget`: the run is alive but may not spend this. `unavailable`: the reservation couldn't
-       * be recorded where the run's spend is kept (`onAccount`), so nothing was set aside. The
-       * rest: the run may not spend at all.
+       * `budget`: the run is alive but may not spend this. `unavailable`: for now it may not
+       * spend at all, and asking again later may succeed: the reservation couldn't be recorded
+       * where the run's spend is kept (`onAccount`), so nothing was set aside, or the run is held
+       * (`holdRun`); `reason` says which. The rest: the run may not spend at all.
        */
       code: "unknown_run" | "revoked" | "expired" | "budget" | "unavailable";
       reason: string;
@@ -47,6 +48,8 @@ interface RunState {
   revoked: boolean;
   /** Its tokens are per lease (`issueLease`), not the run's one token (`issue`). */
   leases: boolean;
+  /** Why its spending is held (`holdRun`), until `releaseRun`. */
+  held?: string;
 }
 
 /** One lease's token (ADR-0018): it lapses with the lease, and its spend counts for the run. */
@@ -289,6 +292,7 @@ export class RunRegistry {
     if (existing && !existing.leases)
       throw new Error(`run ${grant.runId} has a run token, not lease tokens`);
     if (existing?.revoked) throw new Error(`run ${grant.runId} was revoked`);
+    if (existing?.held !== undefined) throw new Error(existing.held);
     const state =
       existing ??
       runState(
@@ -337,6 +341,17 @@ export class RunRegistry {
     if (!lease || lease.revoked || this.#now() >= lease.expiresAt) return false;
     lease.expiresAt = Math.min(Math.max(lease.expiresAt, expiresAt), lease.cap);
     return true;
+  }
+
+  /**
+   * What a live lease token's record would be once `renewLease(id, expiresAt)` moved it, without
+   * moving it: a caller that keeps the record keeps this one first, and renews only once it is
+   * kept. Undefined where `renewLease` would refuse.
+   */
+  leaseRenewal(id: string, expiresAt: number): LeaseTokenRecord | undefined {
+    const record = this.leaseRecord(id);
+    if (!record || this.#now() >= record.expiresAt) return undefined;
+    return { ...record, expiresAt: Math.min(Math.max(record.expiresAt, expiresAt), record.cap) };
   }
 
   /**
@@ -402,7 +417,8 @@ export class RunRegistry {
    * Takes back a lease run's account a process kept before it restarted, before any of its lease
    * tokens (`restoreLease`). Its requests in flight then can't be settled now, and their
    * reservations are charged in full: a reply the process never saw may still have been served
-   * and billed. Refused (false) for a run already held, or a record that doesn't add up.
+   * and billed. Refused (false) for a run this registry has already, or a record that doesn't add
+   * up.
    */
   restoreRun(record: RunAccountRecord): boolean {
     if (this.#byRun.has(record.runId)) return false;
@@ -444,6 +460,30 @@ export class RunRegistry {
   }
 
   /**
+   * Holds a lease run's spending (P2-R2d N2): its requests are refused (`unavailable`, with
+   * `reason`) and no lease token is minted for it, until `releaseRun`. `factory up
+   * --serve-workers` holds each run it restores until its account has been checked against what
+   * the run's recorded events say it spent. False: no such lease run.
+   */
+  holdRun(runId: string, reason: string): boolean {
+    const state = this.#byRun.get(runId)?.state;
+    if (!state?.leases) return false;
+    state.held = reason;
+    return true;
+  }
+
+  /** Lets a held run spend again (`holdRun`). */
+  releaseRun(runId: string): void {
+    const state = this.#byRun.get(runId)?.state;
+    if (state) delete state.held;
+  }
+
+  /** Why a run's spending is held, if it is (`holdRun`). */
+  heldRun(runId: string): string | undefined {
+    return this.#byRun.get(runId)?.state.held;
+  }
+
+  /**
    * Lowers a lease run's allowance to at most `remaining` from now: what the run's recorded events
    * say is left of its caps, checked again after a restart. Never raises it.
    */
@@ -468,7 +508,7 @@ export class RunRegistry {
 
   /**
    * Recognizes a lease token this registry's process minted before it restarted. Refused (false)
-   * for an id revoked or already held, a record past its expiry, or a run whose account wasn't
+   * for an id revoked or already present, a record past its expiry, or a run whose account wasn't
    * restored first (`restoreRun`): every lease of a run spends from the run's one account.
    */
   restoreLease(record: LeaseTokenRecord): boolean {
@@ -580,6 +620,7 @@ export class RunRegistry {
       if (this.#now() >= l.expiresAt)
         return { ok: false, code: "expired", reason: "lease token expired" };
     }
+    if (s.held !== undefined) return { ok: false, code: "unavailable", reason: s.held };
     const b = s.grant.budget;
     if (b.maxRequests !== undefined && s.requests >= b.maxRequests) {
       return { ok: false, code: "budget", reason: "request budget used up" };
@@ -616,7 +657,11 @@ export class RunRegistry {
       s.requests -= 1;
       s.reservedTokens -= tokens;
       s.reservedUsd -= usd;
-      return { ok: false, code: "unavailable", reason: "the run's spend can't be recorded" };
+      return {
+        ok: false,
+        code: "unavailable",
+        reason: "the proxy can't record this request's spend",
+      };
     }
     return { ok: true, reservation: { runId, tokens, usd, estInputTokens, maxOutputTokens } };
   }

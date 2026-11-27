@@ -437,6 +437,9 @@ describe("lease tokens across a coordinator restart", () => {
     expect(await ask(before.url, two.value.token, 70)).toBe(402);
     await before.close();
     const after = await startModelProxy(options);
+    // As `factory up` does at its start: the restored run's account is checked against its
+    // recorded spend before it spends (P2-R2d N2).
+    after.leaseTokens(source);
     // The same answer after the restart, for both restored tokens.
     expect(after.registry.summary("r_1")).toMatchObject({ tokens: spent });
     expect(await ask(after.url, one.value.token, 70)).toBe(402);

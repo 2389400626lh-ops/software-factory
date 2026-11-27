@@ -7,7 +7,17 @@ export interface RunningProxy {
   /** For example `http://127.0.0.1:55610`. */
   url: string;
   port: number;
-  close: () => Promise<void>;
+  /**
+   * Starts stopping: no new connection, and a new request on an open one is answered 503 at
+   * once. Resolves once the requests already in flight have finished, or after `ms`, whichever
+   * is first; true if none is left.
+   */
+  drain: (ms: number) => Promise<boolean>;
+  /**
+   * Stops (after `drain(drainMs)`, by default 0): every connection left is cut, and a response
+   * cut short settles as the handler settles a dropped client's.
+   */
+  close: (opts?: { drainMs?: number }) => Promise<void>;
 }
 
 function toRequest(req: IncomingMessage, origin: string): Request {
@@ -83,7 +93,17 @@ export async function serveProxy(
   opts: { port: number; hostname?: string },
 ): Promise<RunningProxy> {
   const hostname = opts.hostname ?? "127.0.0.1";
+  let stopping = false;
+  /** Requests in flight: from their arrival until their response has been written or cut. */
+  let open = 0;
+  let drained: (() => void) | undefined;
   const server = createServer((req, res) => {
+    if (stopping) {
+      res.writeHead(503, { "content-type": "application/json", connection: "close" });
+      res.end('{"type":"error","error":{"type":"api_error","message":"the proxy is stopping"}}');
+      return;
+    }
+    open += 1;
     req.socket.setNoDelay(true);
     const origin = `http://${hostname}`;
     handler(toRequest(req, origin))
@@ -91,6 +111,10 @@ export async function serveProxy(
       .catch(() => {
         if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
         res.end('{"type":"error","error":{"type":"api_error","message":"proxy error"}}');
+      })
+      .finally(() => {
+        open -= 1;
+        if (open === 0) drained?.();
       });
   });
   await new Promise<void>((resolve, reject) => {
@@ -98,14 +122,39 @@ export async function serveProxy(
     server.listen(opts.port, hostname, () => resolve());
   });
   const port = (server.address() as AddressInfo).port;
+  let closed: Promise<void> | undefined;
+  /** Stops listening, and lets idle connections go: resolves once every connection has. */
+  const stop = () => {
+    stopping = true;
+    closed ??= new Promise<void>((resolve) => server.close(() => resolve()));
+    if (typeof server.closeIdleConnections === "function") server.closeIdleConnections();
+    return closed;
+  };
+  async function drain(ms: number) {
+    stop();
+    if (open > 0 && ms > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          drained = resolve;
+        }),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, ms);
+        }),
+      ]);
+      clearTimeout(timer);
+    }
+    return open === 0;
+  }
   return {
     server,
     url: `http://${hostname}:${port}`,
     port,
-    close: () =>
-      new Promise<void>((resolve) => {
-        server.closeAllConnections();
-        server.close(() => resolve());
-      }),
+    drain,
+    async close({ drainMs = 0 } = {}) {
+      await drain(drainMs);
+      server.closeAllConnections();
+      await stop();
+    },
   };
 }
