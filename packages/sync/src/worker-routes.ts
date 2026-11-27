@@ -1,8 +1,9 @@
 /**
  * `WORKER_ROUTES` (ADR-0014): the coordinator's `WorkerService` as a `SyncRoutes` group the sync
- * server mounts after authentication, and lease blobs. One POST route per method, whose body is
- * the method's arguments after `worker` (`{ hello }`, `{ claim }`, `{ fence }`, `{ fence, report }`,
- * `{ fence, reason }`), answered with its `Result`: `{ "ok": true, "value": … }` with 200, or
+ * server mounts after authentication, lease blobs, and a fanout branch's blackboard (P2-32b). One
+ * POST route per method, whose body is the method's arguments after `worker` (`{ hello }`,
+ * `{ claim }`, `{ fence }`, `{ fence, report }`, `{ fence, reason }`, `{ fence, note }`), answered
+ * with its `Result`: `{ "ok": true, "value": … }` with 200, or
  * `{ "ok": false, "error": WorkerRefusal }` with a 4xx or 5xx status. Malformed requests get a
  * `SyncErrorBody`.
  *
@@ -43,10 +44,15 @@ import {
   type SyncErrorCode,
   type SyncRoutes,
   WORKER_ROUTES,
+  type WorkerBlackboard,
 } from "./contract.ts";
 
-/** What the routes call: the dispatcher (`createScheduler(…).workers`). */
-export type WorkerRoutesService = WorkerService & Pick<Dispatcher, "admit" | "blobs">;
+/**
+ * What the routes call: the dispatcher (`createScheduler(…).workers`). Without `blackboard` the
+ * blackboard routes answer 404.
+ */
+export type WorkerRoutesService = WorkerService &
+  Pick<Dispatcher, "admit" | "blobs"> & { blackboard?: WorkerBlackboard };
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -288,6 +294,31 @@ export function workerRoutes(
               fence,
               body.report as Parameters<WorkerService["report"]>[2],
             ),
+          );
+        }
+        case WORKER_ROUTES.blackboardRead:
+        case WORKER_ROUTES.blackboardAppend: {
+          // Under the lease the body names; the dispatcher checks it is the worker's, live, and a
+          // branch of a fanout that shares a blackboard.
+          const board = service.blackboard;
+          if (!board) return syncError(404, "not_found", "No such worker route.");
+          if (!isFence(body.fence)) return syncError(400, "invalid", "fence is missing.");
+          if (path === WORKER_ROUTES.blackboardRead)
+            return answer(await board.read(worker, body.fence));
+          const note = body.note;
+          if (
+            !isRecord(note) ||
+            typeof note.text !== "string" ||
+            (note.previousDigest !== undefined && typeof note.previousDigest !== "string")
+          )
+            return syncError(400, "invalid", "note needs its text, and the revision read.");
+          return answer(
+            await board.append(worker, body.fence, {
+              text: note.text,
+              ...(typeof note.previousDigest === "string"
+                ? { previousDigest: note.previousDigest }
+                : {}),
+            }),
           );
         }
         default:

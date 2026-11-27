@@ -51,12 +51,14 @@ import type {
 import type { Fence } from "@agentrail/core";
 import type {
   AuthorityState,
+  BlackboardNote,
   BlobReferences,
   BlobStore,
   CoordinatorAuthority,
   EffectAttempt,
   LeaseId,
   Result,
+  WorkerRefusal,
 } from "@agentrail/workflow";
 
 /** The protocol version every hello names. A peer that speaks another one is refused. */
@@ -90,9 +92,10 @@ export const SYNC_ROUTES = {
 } as const;
 
 /**
- * The worker protocol (ADR-0014), one POST route per `WorkerService` method, plus lease blobs.
- * Bodies are the method's arguments after `worker` (`{ hello }`, `{ claim }`, `{ fence }`,
- * `{ fence, report }`, `{ fence, reason }`); answers are its `Result`.
+ * The worker protocol (ADR-0014), one POST route per `WorkerService` method, plus lease blobs
+ * and a fanout branch's blackboard (P2-32b). Bodies are the method's arguments after `worker`
+ * (`{ hello }`, `{ claim }`, `{ fence }`, `{ fence, report }`, `{ fence, reason }`,
+ * `{ fence, note }`); answers are its `Result`.
  */
 export const WORKER_ROUTES = {
   hello: `${SYNC_PREFIX}/worker/hello`,
@@ -109,7 +112,48 @@ export const WORKER_ROUTES = {
    * including 200, records an `UploadReceipt` for the lease, which `report` checks.
    */
   blob: `${SYNC_PREFIX}/worker/blobs/:hash`,
+  /**
+   * `BlackboardReadRequest` (`{ fence }`) → `BlackboardView`: the run's blackboard (P2-37), for a
+   * fanout branch's live lease whose fanout shares one. Another lease is `not_allowed`.
+   */
+  blackboardRead: `${SYNC_PREFIX}/worker/blackboard/read`,
+  /**
+   * `BlackboardAppendRequest` (`{ fence, note }`) → `BlackboardAppended`: a note on the board,
+   * over the revision the writer read (`previousDigest`; omitted for an empty board). A note over
+   * an older revision is `invalid_report` (read it again). The note is keyed by the lease and what
+   * it says, so a retry lands once and gets the first answer, whatever was written since.
+   */
+  blackboardAppend: `${SYNC_PREFIX}/worker/blackboard/append`,
 } as const;
+
+/** `WORKER_ROUTES.blackboardRead`'s body. */
+export type BlackboardReadRequest = { fence: Fence };
+
+/** The run's blackboard: its notes in order, and its revision (none before the first note). */
+export type BlackboardView = { notes: BlackboardNote[]; digest?: string };
+
+/** A note to append: at most `BLACKBOARD_NOTE_CHARS` characters, and the revision read. */
+export type BlackboardAppend = { text: string; previousDigest?: string };
+
+/** `WORKER_ROUTES.blackboardAppend`'s body. */
+export type BlackboardAppendRequest = { fence: Fence; note: BlackboardAppend };
+
+/** The note recorded, and the board's revision after it. */
+export type BlackboardAppended = { noteId: string; digest: string };
+
+/**
+ * The two blackboard routes as calls, under one lease: the coordinator's dispatcher
+ * (`Dispatcher.blackboard`) serves them, and the worker's client makes them. `worker` is the node
+ * the transport proved, never one taken from a body.
+ */
+export type WorkerBlackboard = {
+  read(worker: NodeId, fence: Fence): Promise<Result<BlackboardView, WorkerRefusal>>;
+  append(
+    worker: NodeId,
+    fence: Fence,
+    note: BlackboardAppend,
+  ): Promise<Result<BlackboardAppended, WorkerRefusal>>;
+};
 
 /**
  * The coordinator's data plane (ADR-0014): sandbox git and model traffic that a worker host's
