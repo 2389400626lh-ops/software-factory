@@ -17,7 +17,7 @@
  * - an upload receipt per blob a lease uploaded (`UploadReceipt` in `@agentrail/sync`);
  * - the run's accepted head per push ref, with its provenance; a live lease's close writes it in
  *   the transaction that checks the lease is still live (R1a-H7), for a hand-back the log took
- *   only (R3f M1).
+ *   only: its committed `lease.released`, not just the release's receipt (R3f M1, R3h M1).
  *
  * They are local to the coordinator's store, in its `lease` bucket beside core's lease rows (whose
  * keys are run streams, `run:<id>`; none of these keys starts so). A replica never needs them: it
@@ -210,18 +210,41 @@ export const accessIn = (tx: StoreTransaction, leaseId: string) =>
   read<AccessRecord>(tx, accessKey(leaseId));
 
 /**
- * Whether the log took the lease's hand-back (`lease_released`, keyed `release:<leaseId>`): core's
+ * Whether the log decided the lease's release (`lease_released`, keyed `release:<leaseId>`): core's
  * receipt for it, read inside the caller's transaction. A release the log refused (its clock
- * ahead, say) has none, and the lease still stands (R1f-M2, P2-20 blocker 8).
+ * ahead, say) has none, and the lease still stands (R1f-M2, P2-20 blocker 8). A receipt alone
+ * isn't a hand-back: one decided after the attempt ended (a cancel) commits nothing
+ * (`handedBackIn`).
  */
 export async function releasedIn(tx: StoreTransaction, leaseId: string): Promise<boolean> {
   return (await tx.get("receipt", `release:${leaseId}`)) !== undefined;
 }
 
 /**
+ * Whether the log took the lease's hand-back (R3h M1): its release's receipt (`releasedIn`) names
+ * a `lease.released` of this lease that the same commit appended, read inside the caller's
+ * transaction. A release decided once the attempt had ended (a cancel released the lease first)
+ * has a receipt with no events: the attempt isn't offered again, so the lease hands nothing back.
+ */
+export async function handedBackIn(tx: StoreTransaction, leaseId: string): Promise<boolean> {
+  const raw = await tx.get("receipt", `release:${leaseId}`);
+  if (raw === undefined) return false;
+  const { events } = JSON.parse(raw) as { events?: readonly string[] };
+  for (const id of events ?? []) {
+    const event = await tx.event(id);
+    if (
+      event?.type === "lease.released" &&
+      (event.payload as { leaseId?: unknown }).leaseId === leaseId
+    )
+      return true;
+  }
+  return false;
+}
+
+/**
  * A run's accepted head for its ref, written inside the caller's transaction: the one that checks
  * the live fence of the lease whose close it comes from (R1a-H7), that the log took its hand-back
- * (R3f M1), and marks that close's head taken (P2-F38, H5).
+ * (`handedBackIn`, R3f M1, R3h M1), and marks that close's head taken (P2-F38, H5).
  */
 export const acceptHeadIn = (tx: StoreTransaction, head: AcceptedHead) =>
   write(tx, headKey(head.runId, head.ref), { current: head } satisfies HeadRecord);
