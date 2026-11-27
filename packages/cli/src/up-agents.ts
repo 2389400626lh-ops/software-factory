@@ -249,7 +249,13 @@ export interface AgentsRuntime {
 /** What `factory up` passes `startServer` for Wave 3 (P2-38's options and P2-39's mounts). */
 export type AgentsServerOptions = Pick<
   StartOptions,
-  "context" | "connections" | "push" | "link" | "mcp" | "factoryMcpSessions"
+  | "context"
+  | "connections"
+  | "push"
+  | "link"
+  | "mcp"
+  | "factoryMcpSessions"
+  | "factoryMcpSessionRevoke"
 >;
 
 /** The coordinator the server calls; `fallback` takes actions on runs the engine doesn't know. */
@@ -1379,6 +1385,12 @@ export async function prepareAgents(input: {
       factoryMcpSessions: (body) =>
         gate.run(
           () => (factoryMcp ? factoryMcp.issueSession(body) : notReady()),
+          () => notReady(),
+        ),
+      // And their revocation (`factory mcp session --revoke`, P2-F60, R3e N5): the same channels.
+      factoryMcpSessionRevoke: (body) =>
+        gate.run(
+          () => (factoryMcp ? factoryMcp.revokeSession(body) : notReady()),
           () => notReady(),
         ),
     },
