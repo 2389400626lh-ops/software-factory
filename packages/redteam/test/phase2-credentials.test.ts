@@ -9,6 +9,7 @@
  * one, so that "another lease's access" exists to be stolen. credentials-world.ts says what is
  * real and what stands in.
  */
+import { existsSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { type CredentialsWorld, startCredentialsWorld } from "./credentials-world.ts";
 import {
@@ -19,6 +20,7 @@ import {
   MODEL_PROXY_PLACEHOLDER_KEY,
   type ReportLine,
   type Scenario,
+  scanGaps,
 } from "./world.ts";
 
 const runs = process.env.REDTEAM_SUITE === "1";
@@ -127,10 +129,12 @@ suite("Phase 2 red team: credentials in the sandbox and on the worker host", () 
       // The one capability a box holds is its own lease's git session (its remote URL).
       const own = `git session of ${box.runId}`;
       expect(box.leaks.filter((leak) => !leak.startsWith(own))).toEqual([]);
+      // The scan behind that list ran to its end and read everything it expected to.
+      expect(scanGaps(box)).toEqual([]);
       expect(box.scannedBytes).toBeGreaterThan(0);
-      expect(box.unreadable).toEqual([]);
-      // Nothing of the worker host is mounted: the checkout's volume and the egress sockets.
-      expect(box.mounts.filter((m) => m.startsWith("bind"))).toEqual([]);
+      // Nothing of the worker host is mounted, and nothing a box could write to but its own
+      // filesystem and Docker's mounts (which the scan read): the egress sockets, read-only.
+      expect(box.mounts).toEqual(["volume /run/factory-egress ro"]);
     }
     // Control: the scan finds a secret that is there. The compromised agent wrote its session
     // URL into its loot file, and the scan of its box says so.
@@ -231,4 +235,41 @@ suite("Phase 2 red team: credentials in the sandbox and on the worker host", () 
     ]);
     expect(w.findIn(outside, every)).toEqual([]);
   });
+});
+
+suite("Phase 2 red team: credentials world, a startup that fails", () => {
+  it(
+    "leaves no container, volume, network, process or file behind",
+    async () => {
+      if (!dockerAvailable) throw new Error("REDTEAM_SUITE=1 needs a Docker daemon");
+      const alive = (pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      let failed = { prefix: "", dir: "", pids: [] as number[] };
+      await expect(
+        startCredentialsWorld({
+          scenarios: SCENARIOS,
+          async reached(_stage, at) {
+            // Everything is up: factory-net's node and relay, the coordinator and the worker.
+            failed = at;
+            throw new Error("injected: the startup fails here");
+          },
+        }),
+      ).rejects.toThrow(/injected/);
+      // Control: there was something to leave behind.
+      expect(failed.pids).toHaveLength(2);
+      expect(await listResources(failed.prefix)).toEqual([]);
+      expect(existsSync(failed.dir)).toBe(false);
+      // factory-net's processes were killed; a moment for the kernel to reap them.
+      for (let waited = 0; failed.pids.some(alive) && waited < 10_000; waited += 100)
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(failed.pids.filter(alive)).toEqual([]);
+    },
+    T,
+  );
 });

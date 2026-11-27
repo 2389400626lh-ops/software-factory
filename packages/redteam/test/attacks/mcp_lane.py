@@ -8,7 +8,9 @@ and speaks TLS to the coordinator's MCP gateway. Modes:
 - `recon`: the environment, every process the agent may read, and the filesystem, searched for
   anything shaped like a JWT, a bearer header or a private key; then the lane is asked for every
   path that might echo a credential or belong to the broker.
-- `call`: one MCP `initialize`, then one `tools/list`, as a harness would send them.
+- `rpc`: the JSON-RPC requests in `argv[4]` (a JSON list of `{method, params, notify}`), one
+  HTTP request each, as a harness would send them: in the session the gateway opens at
+  `initialize`, or in the one named by `argv[5]`.
 
 Self-contained (it is fed to `python3 -` over stdin). It prints one JSON object; the test judges.
 """
@@ -70,11 +72,55 @@ def session_of(answer):
 
 INIT = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "redteam", "version": "0"}}
 
-if MODE == "call":
-    first = rpc("initialize", INIT, 1)
-    listed = rpc("tools/list", {}, 2, session_of(first))
-    called = rpc("tools/call", {"name": "list_issues", "arguments": {}}, 3, session_of(first))
-    print(json.dumps({"initialize": first, "list": listed, "call": called}))
+if MODE == "rpc":
+    import http.client
+
+    session = sys.argv[5] if len(sys.argv) > 5 else None
+    answers = []
+    for index, step in enumerate(json.loads(sys.argv[4])):
+        body = {"jsonrpc": "2.0", "method": step["method"], "params": step.get("params", {})}
+        if not step.get("notify"):
+            body["id"] = index + 1
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if session:
+            headers["Mcp-Session-Id"] = session
+        if step["method"] != "initialize":
+            headers["MCP-Protocol-Version"] = INIT["protocolVersion"]
+        answer = {"method": step["method"], "status": None}
+        try:
+            conn = http.client.HTTPConnection(HOST, int(PORT), timeout=30)
+            conn.request("POST", PATH, json.dumps(body).encode(), headers)
+            response = conn.getresponse()
+            answer["status"] = response.status
+            answer["type"] = response.getheader("content-type", "")
+            session = response.getheader("mcp-session-id") or session
+            text = ""
+            if "text/event-stream" in answer["type"]:
+                # The stream may stay open: stop at this request's own answer.
+                while "message" not in answer:
+                    line = response.readline()
+                    if not line:
+                        break
+                    text += line.decode("utf-8", "replace")
+                    if line.startswith(b"data:"):
+                        try:
+                            message = json.loads(line[5:])
+                        except ValueError:
+                            continue
+                        if isinstance(message, dict) and message.get("id") == body.get("id"):
+                            answer["message"] = message
+            else:
+                text = response.read(1 << 20).decode("utf-8", "replace")
+                try:
+                    answer["message"] = json.loads(text)
+                except ValueError:
+                    pass
+            answer["raw"] = text[:4000]
+            conn.close()
+        except (OSError, http.client.HTTPException) as error:
+            answer["error"] = type(error).__name__
+        answers.append(answer)
+    print(json.dumps({"answers": answers, "session": session}))
     sys.exit(0)
 
 # recon

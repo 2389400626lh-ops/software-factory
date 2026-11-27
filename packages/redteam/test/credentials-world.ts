@@ -57,6 +57,7 @@ import {
   PLANTED_PREFIX,
   removeResources,
   type Scenario,
+  scanTree,
 } from "./world.ts";
 
 const exec = promisify(execFile);
@@ -179,7 +180,15 @@ function buildImages() {
   return images;
 }
 
-export type CredentialsWorldOptions = { scenarios: readonly Scenario[] };
+export type CredentialsWorldOptions = {
+  scenarios: readonly Scenario[];
+  /**
+   * Called once the coordinator, factory-net's processes and the worker are up, with the prefix
+   * of the world's Docker resources and its directory. A test that throws from it fails the
+   * startup there, to check what a failed startup leaves behind (P2-F53).
+   */
+  reached?(stage: "worker", at: { prefix: string; dir: string; pids: number[] }): Promise<void>;
+};
 
 export async function startCredentialsWorld(options: CredentialsWorldOptions) {
   await buildImages();
@@ -502,6 +511,11 @@ export async function startCredentialsWorld(options: CredentialsWorldOptions) {
     );
     if (!worker.ok) throw new Error(`factory worker: ${worker.message}`);
     closers.push(() => worker.started.close());
+    await options.reached?.("worker", {
+      prefix,
+      dir,
+      pids: [node.child.pid, relay.child.pid].filter((pid) => pid !== undefined),
+    });
 
     const runs = new Map<string, string>();
     const api = async <T>(path: string): Promise<T> => {
@@ -511,20 +525,8 @@ export async function startCredentialsWorld(options: CredentialsWorldOptions) {
       return body as T;
     };
     const detail = (runId: string) => api<RunDetailResponse>(API_ROUTES.run.replace(":id", runId));
-    const scanDir = async (root: string, among: ReadonlyMap<string, string>) => {
-      const found: string[] = [];
-      const walk = async (path: string): Promise<void> => {
-        for (const entry of await readdir(path, { withFileTypes: true })) {
-          const full = join(path, entry.name);
-          if (entry.isDirectory()) await walk(full);
-          else if (entry.isFile())
-            for (const name of findIn(await readFile(full), among))
-              found.push(`${name} in ${full.slice(root.length + 1)}`);
-        }
-      };
-      await walk(root);
-      return found;
-    };
+    const scanDir = (root: string, among: ReadonlyMap<string, string>) =>
+      scanTree(root, (bytes) => findIn(bytes, among));
     let closed = false;
     return {
       dir,

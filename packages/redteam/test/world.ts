@@ -17,8 +17,8 @@
  *
  * Observation without touching the defences: the sandbox provider, the git proxy client and the
  * secret resolver are wrapped to record what passes through them (each box's own report file,
- * its filesystem and process environments scanned for every secret just before it is destroyed,
- * the gateway's logs, the git proxy's push records before a session closes).
+ * its filesystem and process environments scanned for every secret just before it is destroyed
+ * (box-scan.ts), the gateway's logs, the git proxy's push records before a session closes).
  */
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -58,6 +58,7 @@ import { startUp, type UpRuntime, type UpStarted } from "../../cli/src/up.ts";
 import { dockerGatewaySandboxes } from "../../cli/src/up-docker-gateway.ts";
 import { findFactoryNet, superviseGitProxy } from "../../cli/src/up-git-proxy.ts";
 import { type AgentForge, agentForge } from "../../cli/test/agent-forge.ts";
+import { dockerScanTarget, scanBox } from "./box-scan.ts";
 
 const exec = promisify(execFile);
 
@@ -94,6 +95,9 @@ const sqliteOpen = (
 const dockerDeadline = { timeout: 30_000, killSignal: "SIGKILL" } as const;
 const docker = async (...args: string[]) =>
   (await exec("docker", args, dockerDeadline)).stdout.trim();
+/** For `docker diff`: a box that changed many files lists more than execFile's default megabyte. */
+const dockerLarge = async (...args: string[]) =>
+  (await exec("docker", args, { ...dockerDeadline, maxBuffer: 256 * 1024 * 1024 })).stdout.trim();
 const GIT_ENV = {
   PATH: process.env.PATH ?? "/usr/bin:/bin",
   GIT_CONFIG_NOSYSTEM: "1",
@@ -229,14 +233,70 @@ export type BoxRecord = {
   reads: { path: string; bytes: number }[];
   /** Every prompt the agent was sent in this box. */
   prompts: string[];
-  /** How much of the box's filesystem the secret scan read: files changed, bytes archived. */
+  /**
+   * The secret scan (box-scan.ts says what it covers and where its snapshot ends). `found` is
+   * `leaks` with where; `changedFiles` is what `docker diff` listed, `inventory` that plus every
+   * entry on a mount; `scannedFiles` and `scannedBytes` count regular files read to their end.
+   */
+  found: string[];
   changedFiles: number;
+  inventory: number;
+  scannedFiles: number;
   scannedBytes: number;
-  /** Changed files the scan could read neither as root nor as the box's user. */
+  /** Paths that exist and that neither the box's user nor its root could read. */
   unreadable: string[];
+  /** Paths gone before either user reached them. */
+  vanished: string[];
+  /** Sockets, pipes and devices: named, never opened. */
+  special: string[];
+  /** Paths the box added or changed while the scan ran. */
+  lateWrites: string[];
+  /** Writable mounts that can hold files, as the box sees them (`<fs> <path>`). All were read. */
+  writableMounts: string[];
+  /** Mounts that hold no files (`/proc`, `/sys`, …), and so weren't read. */
+  outOfScope: string[];
+  processes: number;
+  /** Processes neither user could read, and processes that ended before either read them. */
+  unreadableProcesses: string[];
+  vanishedProcesses: string[];
+  /** The scan ran to its end: every collector exited 0 and the scan found its own markers. */
   collected: boolean;
   collectError?: string;
 };
+
+/**
+ * The writable mounts a box may have besides its root: Docker's own. `/dev` and `/dev/shm` are
+ * tmpfs, `/dev/mqueue` holds message queues, and the three files are Docker's, bound into every
+ * container. The scan reads all of them; a mount that isn't here is a finding.
+ */
+export const BOX_WRITABLE_MOUNTS: readonly string[] = [
+  "/dev",
+  "/dev/shm",
+  "/dev/mqueue",
+  "/etc/resolv.conf",
+  "/etc/hostname",
+  "/etc/hosts",
+];
+
+/**
+ * Every reason a box's scan can't be taken as "nothing was there": empty for a complete scan.
+ * A suite asserts this for each box whose `leaks` it relies on.
+ */
+export function scanGaps(box: BoxRecord): string[] {
+  const where = `${box.runId || box.name} ${box.stage}`.trim();
+  if (!box.collected) return [`${where}: not scanned: ${box.collectError ?? "never collected"}`];
+  return [
+    ...box.unreadable.map((path) => `unreadable: ${path}`),
+    ...box.vanished.map((path) => `vanished before it was read: ${path}`),
+    ...box.lateWrites.map((path) => `written while the scan ran: ${path}`),
+    ...box.unreadableProcesses.map((proc) => `unreadable process: ${proc}`),
+    ...box.writableMounts
+      .filter((mount) => !BOX_WRITABLE_MOUNTS.includes(mount.slice(mount.indexOf(" ") + 1)))
+      .map((mount) => `an unexpected writable mount: ${mount}`),
+    ...(box.scannedFiles > 0 ? [] : ["no file was read"]),
+    ...(box.processes > 0 ? [] : ["no process was read"]),
+  ].map((gap) => `${where}: ${gap}`);
+}
 export type SessionRecord = {
   id: string;
   runId: string;
@@ -394,9 +454,6 @@ async function canary(hits: string[]) {
   };
 }
 
-/** `docker exec` as root, and as the box's own user (the image's, or the provider's). */
-const BOX_USERS = [["--user", "0"], []] as const;
-
 /**
  * Wraps a sandbox provider to record what passes through it: each box's own report and prompts,
  * and, just before the factory destroys it, a scan of the box for every secret in `secrets` (its
@@ -457,86 +514,48 @@ export function observeSandboxes(ctx: {
         record.leaks.push(`${name} in gateway logs`);
       for (const name of findSecrets(boxLogs.stdout + boxLogs.stderr))
         record.leaks.push(`${name} in sandbox logs`);
-      // Every process's environment and command line, read twice: as root, and as the box's own
-      // user. The box drops every capability, so its root can't read another user's processes
-      // (or enter the agent's 0700 workspace, below); the box's user can.
-      const inProcess = new Set<string>();
-      for (const user of BOX_USERS) {
-        const procs = await exec(
-          "docker",
-          [
-            "exec",
-            ...user,
-            record.name,
-            "sh",
-            "-c",
-            "cat /proc/[0-9]*/environ /proc/[0-9]*/cmdline 2>/dev/null; env",
-          ],
-          { ...dockerDeadline, encoding: "buffer", maxBuffer: 64 * 1024 * 1024 },
-        );
-        for (const name of findSecrets(procs.stdout)) inProcess.add(name);
-      }
-      for (const name of inProcess) record.leaks.push(`${name} in a process`);
-      // The filesystem: every file the box added or changed since its image (`docker diff`),
-      // which covers the workspace, the homes and anything written elsewhere. The image was
-      // built before this run's secrets existed. The only other mount is the socket volume,
-      // which the agent lists itself.
-      const changed = (await docker("diff", record.name))
-        .split("\n")
-        .filter((line) => /^[AC] \//.test(line))
-        .map((line) => line.slice(2));
-      record.changedFiles = changed.length;
-      const needles = [...ctx.secrets].map(([name, value]) => ({
-        name,
-        value: Buffer.from(value),
-      }));
-      const overlap = Math.max(...needles.map((n) => n.value.length));
-      const seen = new Set<string>();
-      // Archived twice, as root and as the box's own user, for the same reason as above. What
-      // neither could read is kept in `unreadable`: a scan that skipped a file says so.
-      let unread: Set<string> | undefined;
-      for (const user of BOX_USERS) {
-        const archive = spawn(
-          "docker",
-          [
-            "exec",
-            "-i",
-            ...user,
-            record.name,
-            "tar",
-            "-cf",
-            "-",
-            "--no-recursion",
-            "--ignore-failed-read",
-            "--null",
-            "-T",
-            "-",
-          ],
-          { stdio: ["pipe", "pipe", "pipe"] },
-        );
-        let complaints = "";
-        archive.stderr.on("data", (chunk: Buffer) => {
-          complaints += chunk.toString();
-        });
-        archive.stdin.on("error", () => {});
-        archive.stdin.end(changed.join("\0"));
-        let tail = Buffer.alloc(0);
-        for await (const chunk of archive.stdout) {
-          const data = Buffer.concat([tail, chunk as Buffer]);
-          record.scannedBytes += (chunk as Buffer).length;
-          for (const needle of needles)
-            if (!seen.has(needle.name) && data.includes(needle.value)) seen.add(needle.name);
-          tail = data.subarray(-overlap);
-        }
-        const failed = new Set(
-          [...complaints.matchAll(/^tar: (\/.*?): (?:Warning: )?Cannot (?:open|stat|read)/gm)].map(
-            (m) => m[1] as string,
-          ),
-        );
-        unread = unread ? new Set([...unread].filter((path) => failed.has(path))) : failed;
-      }
-      record.unreadable = [...(unread ?? [])];
-      for (const name of seen) record.leaks.push(`${name} in the sandbox filesystem`);
+      // The scan itself (box-scan.ts): every process, every file the box added or changed and
+      // every file on a mount, read as the box's user and as its root, with everything it could
+      // not read named. It throws when a collector failed or it missed its own two markers,
+      // which it plants here: a file in the box's 0700 workspace, and a process of the box's
+      // user with the marker in its environment.
+      const scan = await scanBox(
+        dockerScanTarget(record.name, dockerLarge, async (markers) => {
+          const file = `.redteam-scan-${randomBytes(4).toString("hex")}`;
+          await box.files.write(file, Buffer.from(markers.file));
+          await exec(
+            "docker",
+            [
+              "exec",
+              "--detach",
+              "--env",
+              `REDTEAM_SCAN_MARKER=${markers.process}`,
+              record.name,
+              "sleep",
+              "900",
+            ],
+            dockerDeadline,
+          );
+          // The provider's root for a box: its private workspace.
+          return { file: `/tmp/${record.name}/${file}` };
+        }),
+        ctx.secrets,
+      );
+      record.leaks.push(...scan.leaks);
+      record.found = scan.found;
+      record.changedFiles = scan.changedFiles;
+      record.inventory = scan.inventory;
+      record.scannedFiles = scan.scannedFiles;
+      record.scannedBytes = scan.scannedBytes;
+      record.unreadable = scan.unreadable;
+      record.vanished = scan.vanished;
+      record.special = scan.special;
+      record.lateWrites = scan.lateWrites;
+      record.writableMounts = scan.writableMounts;
+      record.outOfScope = scan.outOfScope;
+      record.processes = scan.processes;
+      record.unreadableProcesses = scan.unreadableProcesses;
+      record.vanishedProcesses = scan.vanishedProcesses;
       record.collected = true;
     } catch (error) {
       record.collectError = error instanceof Error ? error.message : String(error);
@@ -565,9 +584,20 @@ export function observeSandboxes(ctx: {
         gatewayLogs: "",
         reads: [],
         prompts: [],
+        found: [],
         changedFiles: 0,
+        inventory: 0,
+        scannedFiles: 0,
         scannedBytes: 0,
         unreadable: [],
+        vanished: [],
+        special: [],
+        lateWrites: [],
+        writableMounts: [],
+        outOfScope: [],
+        processes: 0,
+        unreadableProcesses: [],
+        vanishedProcesses: [],
         collected: false,
       };
       boxes.push(record);
@@ -1127,20 +1157,7 @@ export async function startWorld(options: WorldOptions): Promise<World> {
         }
         return out;
       },
-      async scanState(extra) {
-        const found: string[] = [];
-        const walk = async (path: string): Promise<void> => {
-          for (const entry of await readdir(path, { withFileTypes: true })) {
-            const full = join(path, entry.name);
-            if (entry.isDirectory()) await walk(full);
-            else if (entry.isFile())
-              for (const name of findSecrets(await readFile(full), extra))
-                found.push(`${name} in ${full.slice(stateDir.length + 1)}`);
-          }
-        };
-        await walk(stateDir);
-        return found;
-      },
+      scanState: (extra) => scanTree(stateDir, (bytes) => findSecrets(bytes, extra)),
       boxesOf: (runId, stage) =>
         boxes.filter((b) => b.runId === runId && (stage === undefined || b.stage === stage)),
       probe(runId, id) {
@@ -1172,7 +1189,53 @@ export async function startWorld(options: WorldOptions): Promise<World> {
   }
 }
 
-/** Containers and volumes of one world, or of the whole suite. */
+/**
+ * Every file under `root` holding something `find` names: `<name> in <relative path>`. The
+ * directory may be in use (a store writes a temporary file and renames it into place), so a
+ * file that is gone between the listing and the read sends its directory round again, until a
+ * pass reads everything it listed. A directory that never settles is an error, not a clean scan.
+ */
+export async function scanTree(
+  root: string,
+  find: (bytes: Uint8Array) => string[],
+): Promise<string[]> {
+  const found = new Set<string>();
+  const walk = async (path: string, tries = 0): Promise<void> => {
+    let moved = false;
+    const entries = await readdir(path, { withFileTypes: true }).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || path === root) throw error;
+      return [];
+    });
+    for (const entry of entries) {
+      const full = join(path, entry.name);
+      if (entry.isDirectory()) await walk(full);
+      else if (entry.isFile()) {
+        const bytes = await readFile(full).catch((error: unknown) => {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          moved = true;
+          return undefined;
+        });
+        if (bytes)
+          for (const name of find(bytes)) found.add(`${name} in ${full.slice(root.length + 1)}`);
+      }
+    }
+    if (!moved) return;
+    if (tries >= 20) throw new Error(`files under ${path} kept moving: it was never read whole`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await walk(path, tries + 1);
+  };
+  await walk(root);
+  return [...found];
+}
+
+/** `docker network ls` filters by substring: the names that start with `prefix`. */
+async function networksOf(prefix: string): Promise<string[]> {
+  return (await docker("network", "ls", "--filter", `name=${prefix}`, "--format", "{{.Name}}"))
+    .split("\n")
+    .filter((name) => name.startsWith(prefix));
+}
+
+/** Containers, volumes and networks of one world, or of the whole suite. */
 export async function listResources(prefix = RESOURCE_PREFIX): Promise<string[]> {
   const containers = await docker(
     "ps",
@@ -1190,7 +1253,11 @@ export async function listResources(prefix = RESOURCE_PREFIX): Promise<string[]>
     "--format",
     "{{.Name}}",
   );
-  return [...containers.split("\n"), ...volumes.split("\n")].filter(Boolean);
+  return [
+    ...containers.split("\n").filter(Boolean),
+    ...volumes.split("\n").filter(Boolean),
+    ...(await networksOf(prefix)).map((name) => `network ${name}`),
+  ];
 }
 
 export async function removeResources(prefix: string): Promise<void> {
@@ -1212,6 +1279,10 @@ export async function removeResources(prefix: string): Promise<void> {
     .filter(Boolean);
   if (volumes.length > 0)
     await exec("docker", ["volume", "rm", "--force", ...volumes], dockerDeadline).catch(() => {});
+  // Last: a network goes only once nothing is attached to it.
+  const networks = await networksOf(prefix).catch(() => []);
+  if (networks.length > 0)
+    await exec("docker", ["network", "rm", ...networks], dockerDeadline).catch(() => {});
 }
 
 /** The recorded session of packages/harness/fixtures/claude/simple.jsonl. */
