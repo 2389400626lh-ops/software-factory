@@ -3,13 +3,18 @@ import { deliveryEndpoint, utf8 } from "./bytes.ts";
 import type { DeliveryResult, NotificationTransport, Notifier } from "./contract.ts";
 import { post, successful, transient } from "./http.ts";
 import { encryptPushMessage } from "./push-encryption.ts";
-import type { PushRegistration, PushSubscriptions } from "./push-subscriptions.ts";
+import {
+  maxSubscriptions,
+  type PushRegistration,
+  type PushSubscriptions,
+} from "./push-subscriptions.ts";
 import type { VapidSigner } from "./vapid.ts";
 
 export function createWebPushNotifier(options: {
   subscriptions: PushSubscriptions;
   vapid: VapidSigner;
   transport: NotificationTransport;
+  loopbackTest?: boolean;
 }): Notifier {
   return {
     channel: "web_push",
@@ -29,7 +34,7 @@ export function createWebPushNotifier(options: {
       }
 
       let result: DeliveryResult = { ok: true };
-      for (const subscription of subscriptions) {
+      for (const subscription of subscriptions.slice(0, maxSubscriptions)) {
         if (signal?.aborted) return { ok: false, error: { code: "aborted" }, retryable: false };
         const attempt = await send(subscription);
         if (!attempt.ok && (result.ok || attempt.retryable)) result = attempt;
@@ -41,7 +46,7 @@ export function createWebPushNotifier(options: {
         let body: Uint8Array<ArrayBuffer>;
         let authorization: string;
         try {
-          endpoint = deliveryEndpoint(subscription.endpoint);
+          endpoint = deliveryEndpoint(subscription.endpoint, options.loopbackTest);
           body = await encryptPushMessage(message, subscription.keys);
           authorization = await options.vapid.authorization(endpoint.href);
         } catch {

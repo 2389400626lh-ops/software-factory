@@ -2,7 +2,9 @@
 import type { InboxItemKind, User } from "@agentrail/contracts";
 import { directoryView, soloDirectory } from "@agentrail/directory";
 import { describe, expect, it } from "vitest";
-import { routeNotification } from "../src/index.ts";
+import { demoAgent } from "../../server/src/demo-agent.ts";
+import { createProjection, toEvents } from "../../server/src/index.ts";
+import { type NotificationChannel, routeNotification } from "../src/index.ts";
 
 const user = (id: string, roles: User["roles"], status: User["status"] = "active"): User => ({
   id,
@@ -35,6 +37,48 @@ const item = {
 };
 
 describe("Inbox routing", () => {
+  it("routes one notification to each active projected approver", () => {
+    const eligible = ["alice.user", "dev.user", "admin.user"].map((id) => ({
+      kind: "user" as const,
+      id,
+    }));
+    const owner = { kind: "user" as const, id: "alice.user" };
+    const now = 1700000000000;
+    const { seed, live } = demoAgent(now, owner);
+    const p = createProjection({ owner, now: () => now });
+    for (const event of toEvents([...seed, ...live.map((f) => ({ ...f, at: now }))])) {
+      p.apply(
+        event.type === "approval.requested"
+          ? {
+              ...event,
+              payload: {
+                ...event.payload,
+                quorum: [{ group: "reviewers", required: 1, eligible }],
+              },
+            }
+          : event,
+      );
+    }
+    const approval = p.inbox().find((item) => item.kind === "approval");
+    if (!approval) throw new Error("Expected an approval");
+    expect(approval.assignees).toEqual(eligible);
+    const routes = [{ channels: ["web_push"] as const }];
+    for (const row of [approval, { ...approval, assignees: [...eligible, owner] }]) {
+      expect(routeNotification(row, directory, routes).map((r) => r.notification.userId)).toEqual(
+        eligible.map((u) => u.id),
+      );
+    }
+    expect(routeNotification({ ...approval, assignees: [] }, directory, routes)).toHaveLength(1);
+  });
+
+  it("skips unimplemented Teams routes from persisted configuration", () => {
+    const channels: NotificationChannel[] = JSON.parse('["teams","slack"]');
+    const routed = routeNotification({ ...item, owner: "user:dev.user" }, directory, [
+      { channels },
+    ]);
+    expect(routed.map((route) => route.channel)).toEqual(["slack"]);
+  });
+
   it("routes each Inbox kind to its exact owner", () => {
     const kinds: InboxItemKind[] = [
       "approval",
@@ -63,7 +107,7 @@ describe("Inbox routing", () => {
     const routes = routeNotification({ ...item, owner: "role:maintainer" }, directory, [
       { channels: ["web_push", "slack"] },
       { kinds: ["blocked"], channels: ["web_push"] },
-      { kinds: ["question"], channels: ["teams"] },
+      { kinds: ["question"], channels: ["slack"] },
     ]);
     expect(routes.map(({ channel, notification }) => [notification.userId, channel])).toEqual([
       ["admin.user", "web_push"],

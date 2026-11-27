@@ -1,8 +1,9 @@
 // Synthetic notifications and loopback push service following RFC 8030 and RFC 8291.
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { deliveryEndpoint } from "../src/bytes.ts";
 import {
   createFilePushSubscriptions,
   createVapidSigner,
@@ -28,6 +29,76 @@ async function withStore(test: (path: string) => Promise<void>) {
 }
 
 describe("Web Push delivery", () => {
+  it("refuses private literal endpoints before registering a browser", async () => {
+    await withStore(async (path) => {
+      const store = createFilePushSubscriptions(path);
+      for (const endpoint of [
+        "http://127.0.0.1",
+        ...[
+          "127.0.0.1",
+          "[::1]",
+          "169.254.169.254",
+          "10.0.0.1",
+          "100.64.0.1",
+          "172.31.0.1",
+          "192.168.2.1",
+          "[fd01::3]",
+          "[fe80::2]",
+          "[::ffff:192.168.1.2]",
+          "198.19.1.1",
+          "[2002::1]",
+          "[2001:db8::1]",
+        ].map((host) => `https://${host}`),
+      ]) {
+        expect(() => deliveryEndpoint(endpoint)).toThrow();
+        await expect(store.put("alice.user", { endpoint, keys: receiver })).rejects.toThrow();
+      }
+      expect(store.list("alice.user")).toEqual([]);
+      for (const host of ["8.8.8.8", "[2606:4700:4700::1111]", "push.example.test"]) {
+        expect(deliveryEndpoint(`https://${host}`).hostname).toBe(host);
+      }
+    });
+  });
+
+  it("caps subscriptions per user while allowing replacement at the limit", async () => {
+    await withStore(async (path) => {
+      const store = createFilePushSubscriptions(path);
+      const put = (id: string, i: number) =>
+        store.put(id, { endpoint: `https://push.example.test/${i}`, keys: receiver });
+      await Promise.all(Array.from({ length: 16 }, (_, i) => put("alice.user", i)));
+      await expect(put("alice.user", 16)).rejects.toThrow();
+      await put("dev.user", 16);
+      await put("alice.user", 0);
+      expect(store.list("alice.user")).toHaveLength(16);
+      expect(store.list("dev.user")).toHaveLength(1);
+    });
+  });
+
+  it("keeps older registrations manageable and bounds each delivery", async () => {
+    await withStore(async (path) => {
+      const rows = Array.from({ length: 17 }, (_, i) => ({
+        userId: notification.userId,
+        endpoint: `https://push.example.test/${i}`,
+        registrationId: String(i),
+        keys: receiver,
+      }));
+      writeFileSync(path, JSON.stringify(rows));
+      const store = createFilePushSubscriptions(path);
+      expect(store.list(notification.userId)).toHaveLength(17);
+      let sends = 0;
+      const notifier = createWebPushNotifier({
+        subscriptions: store,
+        vapid: { publicKey: "unused", authorization: async () => "test-vapid" },
+        transport: async () => {
+          sends++;
+          return new Response(null, { status: 201 });
+        },
+      });
+      expect(await notifier.deliver(notification)).toEqual({ ok: true });
+      expect(sends).toBe(16);
+    });
+  });
+
   it("persists subscriptions by user and removes 404 and 410 registrations", async () => {
     const requests: {
       path: string | undefined;
@@ -49,7 +120,7 @@ describe("Web Push delivery", () => {
       },
       async (origin) => {
         await withStore(async (path) => {
-          const store = createFilePushSubscriptions(path);
+          const store = createFilePushSubscriptions(path, { loopbackTest: true });
           for (const status of [201, 404, 410, 503])
             await store.put(notification.userId, {
               endpoint: `${origin}/${status}`,
@@ -66,10 +137,12 @@ describe("Web Push delivery", () => {
             ["sign", "verify"],
           );
           const vapid = await createVapidSigner({
+            loopbackTest: true,
             privateKey: await crypto.subtle.exportKey("jwk", pair.privateKey),
             subject: "mailto:push@example.test",
           });
           const notifier = createWebPushNotifier({
+            loopbackTest: true,
             subscriptions: reopened,
             vapid,
             transport: fetch,
@@ -104,7 +177,7 @@ describe("Web Push delivery", () => {
   it("preserves a fresh registration when an older request reports expiration", async () => {
     await withStore(async (path) => {
       const store = createFilePushSubscriptions(path);
-      const subscription = { endpoint: "http://127.0.0.1/push", keys: receiver };
+      const subscription = { endpoint: "https://push.example.test/push", keys: receiver };
       const previous = await store.put(notification.userId, subscription);
       const notifier = createWebPushNotifier({
         subscriptions: store,

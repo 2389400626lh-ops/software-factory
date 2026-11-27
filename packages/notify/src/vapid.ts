@@ -10,6 +10,7 @@ export interface VapidSigner {
 export async function createVapidSigner(options: {
   privateKey: webcrypto.JsonWebKey;
   subject: string;
+  loopbackTest?: boolean;
 }): Promise<VapidSigner> {
   const subject = options.subject;
   const contact = URL.parse(subject);
@@ -32,7 +33,7 @@ export async function createVapidSigner(options: {
   return {
     publicKey,
     async authorization(endpoint, nowMs = Date.now()) {
-      const aud = deliveryEndpoint(endpoint).origin;
+      const aud = deliveryEndpoint(endpoint, options.loopbackTest).origin;
       const exp = Math.floor(nowMs / 1000) + 12 * 60 * 60;
       const claims = base64url(utf8.encode(JSON.stringify({ aud, exp, sub: subject })));
       const token = `${header}.${claims}`;

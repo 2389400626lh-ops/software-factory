@@ -1,3 +1,4 @@
+import { allowedOutboundUrl } from "../../net/src/outbound.ts";
 import { assertPublicOnly, publicJwks, type SigningKey } from "./keys.ts";
 
 import { parseScope } from "./oauth.ts";
@@ -27,18 +28,25 @@ export interface Provider {
   loopbackTest?: boolean;
 }
 
-export function endpoint(value: unknown, config: Provider): URL {
+export function endpoint(
+  value: unknown,
+  config: Provider,
+  scope: "issuer" | "resource" = "issuer",
+): URL {
   const url = new URL(field(value));
-  const origins = [config.resource, config.issuer, ...(config.additionalOrigins ?? [])];
-  if (
-    !origins.some((allowed) => new URL(allowed).origin === url.origin) ||
-    (url.protocol !== "https:" &&
-      !(config.loopbackTest && url.protocol === "http:" && url.hostname === "127.0.0.1")) ||
-    url.username ||
-    url.password ||
-    url.hash
-  )
-    fail("Untrusted OAuth endpoint");
+  if (!allowedOutboundUrl(url, config.loopbackTest)) fail("Untrusted OAuth endpoint");
+  const resource = new URL(config.resource).origin;
+  if (scope === "resource") {
+    if (url.origin !== resource) fail("Untrusted resource metadata origin");
+  } else {
+    const issuer = new URL(config.issuer).origin;
+    if (
+      url.origin !== issuer &&
+      (url.origin === resource ||
+        !config.additionalOrigins?.some((allowed) => new URL(allowed).origin === url.origin))
+    )
+      fail("Untrusted authorization server origin");
+  }
   return url;
 }
 
@@ -91,15 +99,23 @@ export async function object(response: Response): Promise<Json> {
   return body as Json;
 }
 
-export function request(url: URL, init?: RequestInit): Promise<Response> {
+/** Wave 3 must supply a transport that refuses private and reserved addresses after DNS
+ * resolution and dials only the validated address, e.g. through factory-net. */
+export type OAuthTransport = (url: URL, init: RequestInit) => Promise<Response>;
+
+export function request(transport: OAuthTransport, url: URL, init: RequestInit): Promise<Response> {
   const timeout = AbortSignal.timeout(15_000);
-  const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
-  return fetch(url, { ...init, signal, redirect: "error" });
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+  return transport(url, { ...init, signal, redirect: "error" });
 }
 
-async function metadata(urls: URL[]): Promise<Json> {
+async function metadata(
+  transport: OAuthTransport,
+  signal: AbortSignal,
+  urls: URL[],
+): Promise<Json> {
   for (const url of new Set(urls.map(String))) {
-    const res = await request(new URL(url));
+    const res = await request(transport, new URL(url), { signal });
     if (res.ok) return object(res);
     await res.body?.cancel();
     if (res.status !== 404 && res.status !== 405) break;
@@ -133,11 +149,11 @@ function bearerParameters(header: string) {
   return parameters;
 }
 
-export async function discover(config: Provider) {
-  const resource = endpoint(config.resource, config);
+export async function discover(config: Provider, transport: OAuthTransport, signal: AbortSignal) {
+  const resource = endpoint(config.resource, config, "resource");
   const issuer = endpoint(config.issuer, config);
   if (issuer.search) fail("Invalid authorization server issuer");
-  const advertised = await request(resource);
+  const advertised = await request(transport, resource, { signal });
   const challenge = advertised.status === 401 ? advertised.headers.get("www-authenticate") : null;
   await advertised.body?.cancel();
   const parameters = bearerParameters(challenge ?? "");
@@ -146,8 +162,10 @@ export async function discover(config: Provider) {
   if (!required || required.some((scope) => !config.scopes.includes(scope)))
     fail("Resource requires scopes outside the configured connection");
   const protectedResource = await metadata(
+    transport,
+    signal,
     hint
-      ? [endpoint(hint, config)]
+      ? [endpoint(hint, config, "resource")]
       : [
           wellKnown(resource, "oauth-protected-resource"),
           wellKnown(resource, "oauth-protected-resource", false),
@@ -159,7 +177,7 @@ export async function discover(config: Provider) {
     !protectedResource.authorization_servers.includes(config.issuer)
   )
     fail("Protected resource or issuer mismatch");
-  const as = await metadata([
+  const as = await metadata(transport, signal, [
     wellKnown(issuer, "oauth-authorization-server"),
     wellKnown(issuer, "openid-configuration"),
     new URL(`${config.issuer.replace(/\/$/, "")}/.well-known/openid-configuration`),

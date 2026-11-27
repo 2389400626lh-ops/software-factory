@@ -46,6 +46,19 @@ describe("Webhook receiver verification", () => {
     ).toMatchObject({ ok: true });
   });
 
+  it("accepts up to eight candidate signatures", async () => {
+    const verify = await createWebhookVerifier(secret);
+    for (const n of [8, 9]) {
+      const headers = new Headers({
+        ...vector,
+        "webhook-signature": Array(n).fill(vector["webhook-signature"]).join(" "),
+      });
+      expect((await verify(headers, new TextEncoder().encode(delivery.body), nowMs)).ok).toBe(
+        n === 8,
+      );
+    }
+  });
+
   it("rejects past and future deliveries outside the replay window", async () => {
     const verify = await createWebhookVerifier(secret);
     const headers = new Headers(vector);
@@ -114,6 +127,7 @@ describe("Webhook sending", () => {
         const sleeps: number[] = [];
         const recorded: number[] = [];
         const sender = await createWebhookSender({
+          loopbackTest: true,
           endpoint,
           secret,
           transport: fetch,
@@ -153,7 +167,7 @@ describe("Webhook sending", () => {
     const waits: number[] = [];
     let failure: "transport" | "http" = "transport";
     const sender = await createWebhookSender({
-      endpoint: "http://127.0.0.1/webhook",
+      endpoint: "https://example.test/webhook",
       secret,
       transport: async () => {
         if (failure === "transport") throw new Error("lost response");
