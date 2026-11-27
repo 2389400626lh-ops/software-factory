@@ -14,9 +14,10 @@ export type Result<T, E = ResourceError> = { ok: true; value: T } | { ok: false;
 /**
  * Why a resource couldn't be had.
  *
- * - `lock_mismatch`: a digest didn't match its pin or its lock. Never retried, never fetched
- *   anew: the run fails closed until a person looks.
- * - `resource_not_found`: the backend has no such bundle, skill or version.
+ * - `lock_mismatch`: a digest didn't match its pin or its lock, or the lock itself is missing,
+ *   damaged or disagrees with what the catalog carries. Never retried, never fetched anew: the
+ *   run fails closed until a person looks.
+ * - `resource_not_found`: the backend has no such bundle, skill or version (and no pin for it).
  * - `resource_invalid`: the content breaks a rule (an unsafe path, a symlink, no `SKILL.md`, an
  *   MCP server the profile doesn't grant, too large).
  * - `policy_denied`: the profile doesn't allow it (no search, a namespace outside the policy,
@@ -61,7 +62,10 @@ export type Provenance = {
   /** The git catalog's repository and the reviewed commit read. */
   repository?: string;
   commit?: string;
-  /** ARR's own lock digest, kept as provenance only (ADR-0003). */
+  /**
+   * ARR's own lock digest (ADR-0003). For a bundle, provenance only; for a skill ARR served, ARR's
+   * digest of it, which the ARR backend has checked against the bytes.
+   */
   arrLock?: string;
 };
 
@@ -90,7 +94,11 @@ export type SkillCandidate = {
   version: string;
   /** The factory digest the backend's lock records, when it has a factory lock (git). */
   locked?: string;
-  /** ARR's digest for the skill, when ARR found it: the fetch must carry the same. */
+  /**
+   * ARR's digest for the skill, when ARR found it: the fetch must carry the same, and the ARR
+   * backend checks the fetched bytes against it with ARR's algorithm. A candidate with neither
+   * this nor `locked` is refused.
+   */
   arrDigest?: string;
   description: string;
   /** Higher is better. Backends score however they like; ties go by id. */

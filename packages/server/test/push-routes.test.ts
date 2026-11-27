@@ -1,6 +1,7 @@
 // TEAM_API_ROUTES.pushKey, pushSubscriptions and pushSubscription (P2-38) over P2-25's file
 // store. Synthetic subscriptions, shaped like PushSubscription.toJSON() (W3C Push API); the keys
 // are fresh P-256 points, the endpoints fake push services.
+import { readFileSync, renameSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,10 +30,11 @@ afterEach(async () => {
   while (apps.length) apps.pop()?.close();
   while (cleanup.length) await cleanup.pop()?.();
 });
-async function setup() {
+async function setup(publish?: typeof renameSync) {
   const dir = await mkdtemp(join(tmpdir(), "sf-p2-38-push-"));
   cleanup.push(() => rm(dir, { recursive: true, force: true }));
-  const subscriptions = createFilePushSubscriptions(join(dir, "push.json"));
+  const path = join(dir, "push.json");
+  const subscriptions = createFilePushSubscriptions(path, publish ? { publish } : {});
   const app = await teamApp({ push: { publicKey: PUBLIC_KEY, subscriptions } });
   apps.push(app);
   const subscribe = async (endpoint: string, as: "peer" | "owner" = "peer") =>
@@ -40,7 +42,7 @@ async function setup() {
       method: "POST",
       body: { endpoint, keys: await keys() },
     });
-  return { ...app, subscriptions, subscribe };
+  return { ...app, subscriptions, subscribe, path };
 }
 
 describe("push routes", () => {
@@ -100,6 +102,48 @@ describe("push routes", () => {
     });
     expect(badKeys.status).toBe(400);
     expect(h.subscriptions.list(ALICE)).toEqual([]);
+  });
+
+  it("keeps the endpoint with its owner until that person releases it", async () => {
+    const h = await setup();
+    const endpoint = "https://push.example.test/shared-browser";
+    const body = { endpoint, keys: await keys() };
+    const register = (as: "peer" | "owner") =>
+      h[as](TEAM_API_ROUTES.pushSubscriptions, { method: "POST", body });
+    const first = await register("peer");
+    const { registrationId } = (await first.json()) as PushRegistrationResponse;
+    expect((await register("owner")).status).toBe(409);
+    expect((await h.subscribe(endpoint, "owner")).status).toBe(409);
+    const reopened = createFilePushSubscriptions(h.path);
+    expect(reopened.list(ALICE)).toMatchObject([{ registrationId, ...body }]);
+    expect(reopened.list(OWNER_ID)).toHaveLength(0);
+    expect((await h.peer(one(registrationId), { method: "DELETE" })).status).toBe(204);
+    expect((await register("owner")).status).toBe(201);
+  });
+
+  it("preserves a full set on a failed rotation and commits competing replacements atomically", async () => {
+    let fail = false;
+    const h = await setup((tmp, target) => {
+      if (fail && readFileSync(tmp, "utf8").includes("/failed"))
+        throw Error("injected publish failure");
+      renameSync(tmp, target);
+    });
+    const base = "https://push.example.test/send/";
+    for (let i = 0; i < 16; i++) expect((await h.subscribe(base + i)).status).toBe(201);
+    const original = h.subscriptions.list(ALICE);
+    fail = true;
+    expect((await h.subscribe(`${base}failed`)).status).toBe(500);
+    expect(createFilePushSubscriptions(h.path).list(ALICE)).toEqual(original);
+    const responses = await Promise.all(["a", "b"].map((suffix) => h.subscribe(base + suffix)));
+    expect(responses.map((r) => r.status)).toEqual([201, 201]);
+    const held = createFilePushSubscriptions(h.path).list(ALICE);
+    expect(held.slice(0, 14)).toEqual(original.slice(2));
+    expect(
+      held
+        .slice(14)
+        .map((r) => r.endpoint)
+        .sort(),
+    ).toEqual([`${base}a`, `${base}b`]);
   });
 
   it("replaces the oldest registration with a 17th", async () => {

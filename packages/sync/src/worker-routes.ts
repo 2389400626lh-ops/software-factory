@@ -303,8 +303,20 @@ export function workerRoutes(
           const board = service.blackboard;
           if (!board) return syncError(404, "not_found", "No such worker route.");
           if (!isFence(body.fence)) return syncError(400, "invalid", "fence is missing.");
-          if (path === WORKER_ROUTES.blackboardRead)
-            return answer(await board.read(worker, body.fence));
+          if (path === WORKER_ROUTES.blackboardRead) {
+            const { after, limit } = body;
+            if (
+              (after !== undefined && typeof after !== "string") ||
+              (limit !== undefined && (!Number.isSafeInteger(limit) || (limit as number) < 1))
+            )
+              return syncError(400, "invalid", "after is a note id, and limit a positive integer.");
+            return answer(
+              await board.read(worker, body.fence, {
+                ...(typeof after === "string" ? { after } : {}),
+                ...(typeof limit === "number" ? { limit } : {}),
+              }),
+            );
+          }
           const note = body.note;
           if (
             !isRecord(note) ||

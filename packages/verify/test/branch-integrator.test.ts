@@ -1,18 +1,19 @@
-import { execFile, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { createDiffLimitsEvaluator } from "@agentrail/gates";
 import { type GitProxy, gitChangeHash, type IntegrationRequest } from "@agentrail/workflow";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startFakeGitProxy } from "../../agent-stage/test/fake-git-proxy.ts";
-import { findFactoryNet, superviseGitProxy } from "../../cli/src/up-git-proxy.ts";
+import { createGitBranchIntegrator, sweepGitIntegrationScratch } from "../src/branch-integrator.ts";
+import { createGatePassRunner, directoryBlobStore, gitChangeSource } from "../src/index.ts";
 import {
-  crossProcessHarness,
-  factoryNetBinary,
-  SLUG,
-} from "../../cli/test/serve-workers/support.ts";
-import { createGitBranchIntegrator } from "../src/index.ts";
+  hasFactoryNet,
+  serveIntegrationUpstream,
+  withFactoryNetProxy,
+} from "./branch-integrator-proxy.ts";
 
 const run = promisify(execFile);
 const runId = "run-integrator";
@@ -86,7 +87,7 @@ function integrator(proxy: GitProxy, upstream: string, scratchDir: string) {
     proxy,
     cloneUrl: () => upstream,
     gitCredential: credential,
-    scratchDir,
+    cacheDir: scratchDir,
   });
 }
 
@@ -167,7 +168,9 @@ describe("git branch integration", () => {
       value: [{ ref: targetRef, newSha: change.git.headSha, accepted: true }],
     });
     expect([...proxy.closed]).toEqual(["gs_1"]);
-    expect(await readdir(scratch)).toEqual([]);
+    expect(
+      (await readdir(scratch)).filter((name) => name.startsWith("factory-integrate-")),
+    ).toEqual([]);
   }, 30_000);
 
   it("reports conflict paths with unusual characters and leaves the fanout ref absent", async () => {
@@ -181,7 +184,9 @@ describe("git branch integration", () => {
     await expect(target()).rejects.toThrow();
     expect(await proxy.pushes("gs_1")).toEqual({ ok: true, value: [] });
     expect([...proxy.closed]).toEqual(["gs_1"]);
-    expect(await readdir(scratch)).toEqual([]);
+    expect(
+      (await readdir(scratch)).filter((name) => name.startsWith("factory-integrate-")),
+    ).toEqual([]);
   }, 30_000);
 
   it("recovers a lost answer with a fresh integrator and no second push", async () => {
@@ -212,74 +217,321 @@ describe("git branch integration", () => {
     expect(await git(bare, "ls-tree", "--name-only", targetRef)).not.toContain("base-moved.txt");
   }, 30_000);
 
-  it.each(["symlink", "submodule"])(
-    "refuses a %s before pushing",
-    async (kind) => {
-      await fixture.branch(1, (work) =>
-        kind === "symlink"
-          ? symlink("README.md", join(work, "unsafe"))
-          : git(work, "clone", "--template=", bare, join(work, "unsafe")),
-      );
-      await fixture.branch(2, (work) => writeFile(join(work, "second.txt"), "second\n"));
-      expect(await integrate()).toMatchObject({
-        ok: false,
-        error: { code: "unsupported_git_entry", retryable: false },
+  it("merges two partitions with an untouched symlink and gitlink in the base", async () => {
+    await git(fixture.work, "switch", "main");
+    await mkdir(join(fixture.work, "docs"));
+    await symlink("../README.md", join(fixture.work, "docs/README.md"));
+    await git(fixture.work, "add", "docs/README.md");
+    await git(
+      fixture.work,
+      "update-index",
+      "--add",
+      "--cacheinfo",
+      `160000,${fixture.request.baseSha},vendor`,
+    );
+    await git(fixture.work, "commit", "-m", "Add untouched links to base");
+    await git(fixture.work, "push", "origin", "main");
+    fixture = await partitions(bare, await mkdtemp(join(dir, "linked-")));
+    await cleanPartitions(fixture);
+    const change = merged(await integrate());
+    expect(await git(bare, "ls-tree", "-r", targetRef, "docs", "vendor")).toMatch(
+      /^120000 blob [a-f0-9]+\tdocs\/README.md\n160000 commit [a-f0-9]+\tvendor$/,
+    );
+    const record = vi.fn(async () => ({ ok: true as const, value: undefined }));
+    const runner = createGatePassRunner({
+      changes: gitChangeSource({ cloneUrl: () => bare, cacheDir: join(dir, "gate-cache") }),
+      plan: async () => ({
+        ok: true,
+        value: {
+          gates: {
+            diff: { kind: "builtin.diff_limits", max_files: 1, enforcement: "hard_mandatory" },
+          },
+          runners: {},
+        },
+      }),
+      runEvents: async () => [],
+      record,
+      blobs: directoryBlobStore(join(dir, "blobs")),
+      evaluators: [createDiffLimitsEvaluator()],
+    });
+    const pass = await runner.run(
+      {
+        runId,
+        stage,
+        passId: "merged-diff",
+        change,
+        gates: ["diff"],
+        workItem: {
+          id: "w_1",
+          title: "Add partition files",
+          source: { type: "manual" },
+          requester: { kind: "user", id: "test-requester" },
+          domain: "software",
+          createdAt: "2026-11-27T00:00:00.000Z",
+        },
+      },
+      AbortSignal.timeout(30_000),
+    );
+    // Each partition changes one file. The limit only fails on the combined artifact.
+    expect(pass).toMatchObject({ ok: true, value: { outcome: "failed" } });
+    expect(record).toHaveBeenCalledWith(runId, [
+      expect.objectContaining({
+        type: "gate.result_recorded",
+        payload: expect.objectContaining({ artifactHash: change.hash, result: "fail" }),
+      }),
+    ]);
+  }, 30_000);
+
+  it("merges a clean tree whose recursive listing exceeds 16 MiB", async () => {
+    const blob = await git(bare, "rev-parse", "main:README.md");
+    const entries = Array.from(
+      { length: 60_000 },
+      (_, n) => `100644 blob ${blob}\t${"x".repeat(230)}${n}.txt\n`,
+    ).join("");
+    expect(Buffer.byteLength(entries)).toBeGreaterThan(16 * 1024 * 1024);
+    const treeWith = async (extra: string) => {
+      const proc = run("git", ["mktree"], { cwd: bare });
+      proc.child.stdin?.end(extra + entries);
+      return (await proc).stdout.trim();
+    };
+    const base = await git(bare, "commit-tree", await treeWith(""), "-m", "Large base");
+    fixture.request.baseSha = base;
+    for (const branch of ["b1", "b2"]) {
+      const extra = `100644 blob ${blob}\t${branch}.txt\n`;
+      const head = await git(bare, "commit-tree", await treeWith(extra), "-p", base, "-m", branch);
+      const change = {
+        repo: fixture.request.repo,
+        baseRef: "main",
+        baseSha: base,
+        headSha: head,
+        ref: ref(branch),
+      };
+      await git(bare, "update-ref", change.ref, head);
+      fixture.request.branches.push({
+        branch,
+        partition: branch,
+        change: { name: "change", type: "git/change", hash: gitChangeHash(change), git: change },
       });
-      await expect(target()).rejects.toThrow();
-      expect(await proxy.pushes("gs_1")).toEqual({ ok: true, value: [] });
-      expect(await readdir(scratch)).toEqual([]);
+    }
+    merged(await integrate());
+    expect(await git(bare, "show", `${targetRef}:b1.txt`)).toBe("base");
+    expect(await git(bare, "show", `${targetRef}:b2.txt`)).toBe("base");
+  }, 60_000);
+
+  it("uses cached pinned commits across instances and fetches new partition heads", async () => {
+    const [first] = await cleanPartitions(fixture);
+    if (!first) throw new Error("missing partition head");
+    merged(await integrate());
+    // The first pinned object is no longer available anywhere on the forge.
+    await git(bare, "update-ref", "-d", targetRef);
+    await git(bare, "update-ref", "-d", ref("b1"));
+    await git(bare, "reflog", "expire", "--expire=now", "--all");
+    await git(bare, "gc", "--prune=now");
+    await expect(git(bare, "cat-file", "-t", first)).rejects.toThrow();
+    const original = fixture.request.branches[0];
+    if (!original) throw new Error("missing partition");
+    const next = await fixture.branch(3, (work) => writeFile(join(work, "third.txt"), "third"));
+    fixture.request.branches = [original, ...fixture.request.branches.slice(-1)];
+    fixture.request.integrationId = "integration-2";
+    merged(await integrate());
+    expect(await git(bare, "show", `${targetRef}:first.txt`)).toBe("first");
+    expect(await git(bare, "show", "-s", "--format=%P", targetRef)).toContain(next);
+  }, 30_000);
+
+  it("gives the integration more time than the proxy session", async () => {
+    await cleanPartitions(fixture);
+    const stop = new AbortController().signal;
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const before = Date.now();
+      merged(await integrator(proxy, upstream, scratch).integrate(fixture.request, stop));
+      const session = proxy.opened[0];
+      if (!session) throw new Error("missing session");
+      expect(timeout.mock.calls[0]?.[0]).toBeGreaterThan(session.expiresAt - before);
+    } finally {
+      timeout.mockRestore();
+    }
+  }, 30_000);
+
+  it("creates the state directory before integrating", async () => {
+    await cleanPartitions(fixture);
+    await rm(scratch, { recursive: true });
+    merged(await integrate());
+    expect(
+      (await readdir(scratch)).filter((name) => name.startsWith("factory-integrate-")),
+    ).toEqual([]);
+  }, 30_000);
+
+  it("sweeps abandoned scratch directories and keeps the cache and unrelated entries", async () => {
+    await cleanPartitions(fixture);
+    merged(await integrate());
+    const stale = await mkdtemp(join(scratch, "factory-integrate-"));
+    const kept = join(scratch, "keep");
+    const outside = await mkdtemp(join(dir, "outside-"));
+    await writeFile(kept, "keep");
+    await symlink(outside, join(scratch, "factory-integrate-link"));
+    const cache = (await readdir(scratch)).filter((name) => name.endsWith(".git"));
+    expect(cache).toHaveLength(1);
+    await sweepGitIntegrationScratch(scratch);
+    expect((await readdir(scratch)).filter((name) => name.endsWith(".git"))).toEqual(cache);
+    expect(await readdir(scratch)).not.toContain(stale.slice(scratch.length + 1));
+    expect(await readFile(kept, "utf8")).toBe("keep");
+    expect(await readdir(outside)).toEqual([]);
+  }, 30_000);
+
+  it("replaces a previously published merge for a new id and never replays a stale push", async () => {
+    await cleanPartitions(fixture);
+    const original = { ...fixture.request, branches: [...fixture.request.branches] };
+    const first = merged(await integrate());
+    await fixture.branch(3, (work) => writeFile(join(work, "redone.txt"), "redone"));
+    fixture.request.branches = fixture.request.branches.slice(-1);
+    fixture.request.integrationId = "integration-2";
+
+    const second = merged(await integrate());
+    expect(second.git.headSha).not.toBe(first.git.headSha);
+    expect(await target()).toBe(second.git.headSha);
+    expect(
+      merged(
+        await integrator(proxy, upstream, scratch).integrate(original, AbortSignal.timeout(30_000)),
+      ),
+    ).toEqual(first);
+    expect(await target()).toBe(second.git.headSha);
+  }, 30_000);
+
+  it("reconciles a landed push with no response before processing a newer integration", async () => {
+    await cleanPartitions(fixture);
+    const original = { ...fixture.request, branches: [...fixture.request.branches] };
+    const unreliable: GitProxy = {
+      ...proxy,
+      async open(request) {
+        const session = await proxy.open(request);
+        if (!session.ok) return session;
+        const server = await serveIntegrationUpstream("/integration.git", session.value.remoteUrl, {
+          losePushReply: true,
+        });
+        lossyServer = server;
+        return { ok: true, value: { ...session.value, remoteUrl: server.url } };
+      },
+    };
+    let lossyServer: Awaited<ReturnType<typeof serveIntegrationUpstream>> | undefined;
+    try {
+      const result = await integrator(unreliable, upstream, scratch).integrate(
+        original,
+        AbortSignal.timeout(30_000),
+      );
+      expect(result).toMatchObject({ ok: false, error: { code: "push_failed", retryable: true } });
+      const landed = await target();
+      await fixture.branch(3, (work) => writeFile(join(work, "newer.txt"), "newer"));
+      fixture.request.branches = fixture.request.branches.slice(-1);
+      fixture.request.integrationId = "integration-2";
+      const next = merged(await integrate());
+      const replay = merged(
+        await integrator(proxy, upstream, scratch).integrate(original, AbortSignal.timeout(30_000)),
+      );
+      expect(replay.git.headSha).toBe(landed);
+      expect(await target()).toBe(next.git.headSha);
+    } finally {
+      await lossyServer?.close();
+    }
+  }, 30_000);
+
+  it("refuses reuse of one integration id with different inputs", async () => {
+    await cleanPartitions(fixture);
+    const original = merged(await integrate());
+    await fixture.branch(3, (work) => writeFile(join(work, "redone.txt"), "redone"));
+    expect(await integrate()).toMatchObject({ ok: false, error: { code: "invalid_integration" } });
+    expect(await target()).toBe(original.git.headSha);
+  }, 30_000);
+
+  it("does not replace an unrelated target even after publishing an integration", async () => {
+    const [foreign] = await cleanPartitions(fixture);
+    merged(await integrate());
+    if (!foreign) throw new Error("missing partition");
+    await git(bare, "update-ref", targetRef, foreign);
+    await fixture.branch(3, (work) => writeFile(join(work, "redone.txt"), "redone"));
+    fixture.request.branches = fixture.request.branches.slice(-1);
+    fixture.request.integrationId = "integration-2";
+    expect(await integrate()).toMatchObject({ ok: false, error: { code: "target_changed" } });
+    expect(await target()).toBe(foreign);
+  }, 30_000);
+
+  it("rejects reserved branch ids as integration stages before opening the proxy", async () => {
+    await cleanPartitions(fixture);
+    fixture.request.stage = { ...stage, id: "b3" };
+    fixture.request.targetRef = ref("b3");
+    expect(await integrate()).toMatchObject({ ok: false, error: { code: "invalid_integration" } });
+    expect(proxy.opened).toEqual([]);
+  }, 30_000);
+  (hasFactoryNet ? it : it.skip)(
+    "integrates and recovers through the factory-net git proxy binary",
+    async () => {
+      await cleanPartitions(fixture);
+      const forgePath = `/${fixture.request.repo}.git`;
+      const upstreamSession = await proxy.open({
+        runId,
+        stage,
+        repo: fixture.request.repo,
+        upstream,
+        pushRefs: [targetRef],
+        credential,
+        reach: "loopback",
+        expiresAt: Date.now() + 600_000,
+      });
+      if (!upstreamSession.ok) throw new Error("could not open test forge");
+      const forge = await serveIntegrationUpstream(forgePath, upstreamSession.value.remoteUrl);
+      try {
+        await withFactoryNetProxy(async (sidecar) => {
+          const sessions: string[] = [];
+          const track = {
+            ...sidecar,
+            async open(request: Parameters<GitProxy["open"]>[0]) {
+              const result = await sidecar.open(request);
+              if (result.ok) sessions.push(result.value.id);
+              return result;
+            },
+          };
+          const integrate = () =>
+            integrator(track, forge.url, scratch).integrate(
+              fixture.request,
+              AbortSignal.timeout(30_000),
+            );
+          const first = await integrate();
+          const change = merged(first);
+          expect(await target()).toBe(change.git.headSha);
+          const [pushed] = sessions;
+          if (!pushed) throw new Error("expected a Git session");
+          expect(await sidecar.pushes(pushed)).toMatchObject({
+            ok: true,
+            value: [{ ref: targetRef, newSha: change.git.headSha, accepted: true }],
+          });
+          expect(await integrate()).toEqual(first);
+          const [, retry] = sessions;
+          if (!retry) throw new Error("expected a retry session");
+          expect(await sidecar.pushes(retry)).toEqual({ ok: true, value: [] });
+
+          await fixture.branch(3, (work) => writeFile(join(work, "updated.txt"), "updated"));
+          fixture.request.branches = fixture.request.branches.slice(-1);
+          fixture.request.integrationId = "integration-2";
+          const replacement = merged(await integrate());
+          expect(await target()).toBe(replacement.git.headSha);
+          const [, , second] = sessions;
+          if (!second) throw new Error("expected a replacement session");
+          expect(await sidecar.pushes(second)).toMatchObject({
+            ok: true,
+            value: [
+              {
+                ref: targetRef,
+                oldSha: change.git.headSha,
+                newSha: replacement.git.headSha,
+                accepted: true,
+              },
+            ],
+          });
+        });
+      } finally {
+        await forge.close();
+      }
     },
-    30_000,
+    600_000,
   );
 });
-
-const hasFactoryNet =
-  findFactoryNet(process.env) !== undefined || spawnSync("go", ["version"]).status === 0;
-
-(hasFactoryNet ? it : it.skip)(
-  "integrates and recovers through the factory-net git proxy binary",
-  async () => {
-    const binary = await factoryNetBinary();
-    if (!binary) throw new Error("factory-net is unavailable");
-    const harness = await crossProcessHarness({ shortPaths: true });
-    try {
-      const fixture = await partitions(harness.forge.bare, harness.dir, SLUG);
-      await cleanPartitions(fixture);
-      const started = await superviseGitProxy({ binary, args: ["--git-port", "0"] });
-      if (!started.ok) throw new Error(started.error.message);
-      try {
-        const { proxy } = started.value;
-        const sessions: string[] = [];
-        const track = {
-          ...proxy,
-          async open(request: Parameters<GitProxy["open"]>[0]) {
-            const result = await proxy.open(request);
-            if (result.ok) sessions.push(result.value.id);
-            return result;
-          },
-        };
-        const integrate = () =>
-          integrator(track, harness.forgeHttp, harness.dir).integrate(
-            fixture.request,
-            AbortSignal.timeout(30_000),
-          );
-        const first = await integrate();
-        const change = merged(first);
-        expect(await git(harness.forge.bare, "rev-parse", targetRef)).toBe(change.git.headSha);
-        const [pushed] = sessions;
-        expect(await proxy.pushes(pushed as string)).toMatchObject({
-          ok: true,
-          value: [{ ref: targetRef, newSha: change.git.headSha, accepted: true }],
-        });
-        expect(await integrate()).toEqual(first);
-        expect(sessions).toHaveLength(2);
-        expect(await proxy.pushes(sessions[1] as string)).toEqual({ ok: true, value: [] });
-      } finally {
-        await started.value.close();
-      }
-    } finally {
-      await harness.close();
-    }
-  },
-  600_000,
-);

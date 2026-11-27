@@ -174,7 +174,13 @@ export function createLinearSessionAdapter(installation: LinearInstallation) {
       const verified = linearAdapter.authenticate(delivery, secrets);
       if (!verified.ok) return verified;
       const parsed = parse(verified.delivery);
-      if (!parsed.ok) return { ok: false, code: "unsupported", message: parsed.message };
+      if (!parsed.ok)
+        return {
+          ok: false,
+          code: "unsupported",
+          message: parsed.message,
+          authenticated: true,
+        };
       const event = parsed.observations[0];
       return event
         ? {

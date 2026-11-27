@@ -27,6 +27,7 @@ import {
   type ContextSearchResponse,
   type ContextWriteInfo,
   type ContextWriteResponse,
+  type EventId,
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
 import type { Context, Hono } from "hono";
@@ -180,20 +181,23 @@ function writeKey(c: Context, caller: Caller, what: string): string {
     .digest("hex")}`;
 }
 
+function staleRevision(c: Context, current?: string) {
+  return c.json(
+    {
+      ok: false,
+      error: "stale revision: the record changed since it was read",
+      code: "stale_revision",
+      ...(current && { current }),
+    },
+    409,
+  );
+}
 function refusal(c: Context, result: Exclude<WriteResult, { ok: true }>, action: AccessAction) {
   switch (result.error) {
     case "not_allowed":
       return denied(c, "role_required", action);
     case "stale_revision":
-      return c.json(
-        {
-          ok: false,
-          error: "stale revision: the record changed since it was read",
-          code: "stale_revision",
-          ...(result.current ? { current: result.current } : {}),
-        },
-        409,
-      );
+      return staleRevision(c, result.current);
     case "unknown_record":
       return c.json({ ok: false, error: "unknown context record", code: result.error }, 404);
     case "invalid_record":
@@ -236,9 +240,29 @@ export function contextRoutes(
     return service ? helpers.caller(c) : undefined;
   }
 
-  async function written(c: Context, recordId: string, status: 200 | 201) {
-    const record = await service?.get(recordId);
-    if (!record) return error(c, 500, "the record was written but can't be read");
+  async function written(
+    c: Context,
+    recordId: string,
+    events: readonly EventId[],
+    status: 200 | 201,
+    change?: ContextRecordChange,
+  ) {
+    const history = await service?.history(recordId);
+    const event = events.at(-1);
+    // A replay returns the original event ids, even if later revisions have already committed.
+    let record = history?.find((r) => r.event === event);
+    if (!event && change && history) {
+      // A no-op receipt has no events. A retirement is terminal; an unchanged edit
+      // acknowledged an active revision with the supplied content digest.
+      const matches = history.filter((r) =>
+        change.kind === "retire"
+          ? r.status === "retired"
+          : r.status === "active" && r.digest === change.expect,
+      );
+      if (matches.length > 1) return staleRevision(c, history.at(-1)?.digest);
+      record = matches[0];
+    }
+    if (!record) return error(c, 500, "the acknowledged record revision can't be read");
     return c.json(
       { recordId, revision: record.revision, digest: record.digest } satisfies ContextWriteResponse,
       status,
@@ -291,7 +315,7 @@ export function contextRoutes(
       record,
     );
     if (!result.ok) return refusal(c, result, action);
-    return written(c, result.recordId, 201);
+    return written(c, result.recordId, result.events, 201);
   });
 
   app.get(TEAM_API_ROUTES.contextRecord, async (c) => {
@@ -308,6 +332,10 @@ export function contextRoutes(
     return c.json({ record: recordView(record), revisions } satisfies ContextRecordResponse);
   });
 
+  // A same-content edit has no event. When its receipt matches one active revision
+  // in immutable history, return that revision and digest (200). If content was
+  // reverted and the digest occurs more than once, return 409 stale_revision with
+  // the current digest so the client can reload.
   app.post(TEAM_API_ROUTES.contextRecord, async (c) => {
     const who = caller(c);
     if (!service || !who) return error(c, 404, "no team context");
@@ -341,7 +369,7 @@ export function contextRoutes(
         ? await service.revise(by, id, change.expect, change.content)
         : await service.retire(by, id, change.expect, change.reason);
     if (!result.ok) return refusal(c, result, action);
-    return written(c, id, 200);
+    return written(c, id, result.events, 200, change);
   });
 }
 

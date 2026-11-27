@@ -138,8 +138,10 @@ func (n *Node) WhoIs(ctx context.Context, addr string) (*apitype.WhoIsResponse, 
 // Listen implements api.Tailnet.
 func (n *Node) Listen(addr string) (net.Listener, error) { return n.srv.Listen("tcp", addr) }
 
-// ListenTLS implements api.Tailnet.
-func (n *Node) ListenTLS(addr string) (net.Listener, error) { return n.srv.ListenTLS("tcp", addr) }
+// CertPair implements api.Tailnet.
+func (n *Node) CertPair(ctx context.Context, domain string) ([]byte, []byte, error) {
+	return n.lc.CertPair(ctx, domain)
+}
 
 // Dial implements api.Tailnet.
 func (n *Node) Dial(ctx context.Context, addr string) (net.Conn, error) {

@@ -50,6 +50,8 @@ import type {
 } from "@agentrail/contracts";
 import type { Fence } from "@agentrail/core";
 import type {
+  AttemptAccess,
+  AttemptAssignment,
   AuthorityState,
   BlackboardNote,
   BlobReferences,
@@ -126,11 +128,56 @@ export const WORKER_ROUTES = {
   blackboardAppend: `${SYNC_PREFIX}/worker/blackboard/append`,
 } as const;
 
-/** `WORKER_ROUTES.blackboardRead`'s body. */
-export type BlackboardReadRequest = { fence: Fence };
+/**
+ * A lease's MCP access (P2-F48, additive): the run token the coordinator minted for the lease, as
+ * it mints a local attempt's (the same grants, through its broker), for a profile that names MCP
+ * servers and a worker whose hello said `mcp`. It rides in the claim's answer as `access.mcp`,
+ * beside the git session and the model token (`WorkerAttemptAccess`), and is never written
+ * anywhere on the worker host.
+ *
+ * The worker host adds it outside the sandbox, as a local attempt's egress gateway does: the
+ * sandbox's harness names only `gateway.factory.internal:<port>` on the worker host, whose TLS
+ * front holds the token for the attempt and forwards to the coordinator's gateway. A worker on
+ * the coordinator's host (the Unix socket) dials `authority`'s port on loopback, pinning `caPem`;
+ * a relayed worker sends `DATA_PLANE.mcp` through its relay, and the coordinator's data plane
+ * forwards it to the same front under the lease's grant, which names this token. It lapses with
+ * the lease: the broker's deadline for the lease and the data-plane grant move with each renewal
+ * and end when the lease does, as the model token's do; the token itself runs to the lease's cap.
+ */
+export type LeaseMcpAccess = {
+  /** The run JWT, `Authorization: Bearer` at the gateway. Never in the sandbox, a log or an event. */
+  token: string;
+  /** Epoch ms on the coordinator's clock: the lease's deadline when it was minted. */
+  expiresAt: number;
+  /** The gateway's TLS front as the coordinator's host reaches it: `gateway.factory.internal:<port>`. */
+  authority: string;
+  /** The front's certificate (PEM), the trust anchor for `authority`'s name. Public. */
+  caPem: string;
+};
 
-/** The run's blackboard: its notes in order, and its revision (none before the first note). */
-export type BlackboardView = { notes: BlackboardNote[]; digest?: string };
+/** `AttemptAssignment.access` as the worker routes carry it: `mcp` when the lease has one. */
+export type WorkerAttemptAccess = AttemptAccess & { mcp?: LeaseMcpAccess };
+
+/** A claim's answer as the worker routes carry it (`WorkerAttemptAccess`). */
+export type WorkerAttemptAssignment = Omit<AttemptAssignment, "access"> & {
+  access: WorkerAttemptAccess;
+};
+
+/**
+ * `WORKER_ROUTES.blackboardRead`'s body: under which lease, and which page (Wave 3b, P2-R3a L1):
+ * the notes after the note id `after` (from the start without it), at most `limit` of them (50 by
+ * default, at most 200).
+ */
+export type BlackboardReadRequest = { fence: Fence; after?: string; limit?: number };
+
+/** A page of the run's blackboard request: where it starts, and how long it is. */
+export type BlackboardPage = { after?: string; limit?: number };
+
+/**
+ * A page of the run's blackboard: its notes in order, the board's revision (none before the first
+ * note), and `next`, the `after` of the following page, when there is one.
+ */
+export type BlackboardView = { notes: BlackboardNote[]; digest?: string; next?: string };
 
 /** A note to append: at most `BLACKBOARD_NOTE_CHARS` characters, and the revision read. */
 export type BlackboardAppend = { text: string; previousDigest?: string };
@@ -147,7 +194,11 @@ export type BlackboardAppended = { noteId: string; digest: string };
  * the transport proved, never one taken from a body.
  */
 export type WorkerBlackboard = {
-  read(worker: NodeId, fence: Fence): Promise<Result<BlackboardView, WorkerRefusal>>;
+  read(
+    worker: NodeId,
+    fence: Fence,
+    page?: BlackboardPage,
+  ): Promise<Result<BlackboardView, WorkerRefusal>>;
   append(
     worker: NodeId,
     fence: Fence,
@@ -166,13 +217,17 @@ export type WorkerBlackboard = {
  * | `/model/anthropic/<rest>`, `/model/openai/<rest>`     | the model proxy's `/anthropic/<rest>`, `/openai/<rest>` |
  * | `/git/<session>/<secret>/info/refs?service=git-upload-pack` or `git-receive-pack` | the git proxy's data listener, `/<session>/<secret>/info/refs?…` |
  * | `/git/<session>/<secret>/git-upload-pack`, `/git/<session>/<secret>/git-receive-pack` | the git proxy's data listener, `/<session>/<secret>/<service>` |
+ * | `/mcp` (POST, GET, DELETE; no query), `Authorization: Bearer <run token>` (P2-F48) | the MCP gateway's loopback TLS front, `/mcp`, its certificate pinned |
  *
  * The git proxy's session API (`/git/sessions…` on factory-net's Unix socket) is never reachable
- * through it: `/git/sessions` has too few segments to be a data path.
+ * through it: `/git/sessions` has too few segments to be a data path. `/mcp` is forwarded only
+ * with the bearer a live lease grant names (`LeaseMcpAccess`), and only when the coordinator
+ * started the data plane with its gateway's front; otherwise it is 404.
  */
 export const DATA_PLANE = {
   model: "/model/",
   git: "/git/",
+  mcp: "/mcp",
   modelProviders: ["anthropic", "openai"],
   gitServices: ["info/refs", "git-upload-pack", "git-receive-pack"],
 } as const;

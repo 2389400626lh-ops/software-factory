@@ -14,6 +14,7 @@ type Timing = { signedAt?: number; occurredAt?: number };
 type EventProof = Timing & { eventKey?: string; resource?: string };
 type Verified = Extract<VerifyResult, { ok: true }>;
 type Refusal = Extract<VerifyResult, { ok: false }>;
+export type AuthenticationResult = Verified | (Refusal & { authenticated?: true });
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 export const DAY_MS = 86_400_000;
 
@@ -109,14 +110,14 @@ type AdapterOptions = {
 
 export type PushAdapter = Omit<IntakeAdapter, "verify"> & {
   verify(delivery: InboundDelivery, secrets: SourceSecrets, now: number): VerifyResult;
-  authenticate(delivery: InboundDelivery, secrets: SourceSecrets): VerifyResult;
+  authenticate(delivery: InboundDelivery, secrets: SourceSecrets): AuthenticationResult;
   readonly defaultMaxAgeMs?: number;
   freshness(delivery: VerifiedDelivery, now: number, maxAgeMs?: number): Refusal | undefined;
 };
 
 export function signedAdapter(options: AdapterOptions): PushAdapter {
   const decode = options.decode ?? jsonBody;
-  function authenticate(inbound: InboundDelivery, source: SourceSecrets): VerifyResult {
+  function authenticate(inbound: InboundDelivery, source: SourceSecrets): AuthenticationResult {
     if (inbound.sourceId !== source.sourceId || (inbound.transport === "relay" && !options.relay))
       return refuse(
         "unsupported",
@@ -149,9 +150,13 @@ export function signedAdapter(options: AdapterOptions): PushAdapter {
     if (!valid) return refuse("bad_signature", "Provider signature did not match");
 
     const payload = decode(body);
-    if (!payload) return refuse("unsupported", "Signed payload has an unsupported format");
+    if (!payload)
+      return {
+        ...refuse("unsupported", "Signed payload has an unsupported format"),
+        authenticated: true,
+      };
     const proof = options.inspect(payload);
-    if ("code" in proof) return proof;
+    if ("code" in proof) return { ...proof, authenticated: true };
     const { eventKey, occurredAt, resource } = proof;
     const signedAt =
       options.mode === "slack" && timestamp && /^\d+$/.test(timestamp)
@@ -164,7 +169,10 @@ export function signedAdapter(options: AdapterOptions): PushAdapter {
       claimed !== undefined &&
       claimed !== resource
     )
-      return refuse("inconsistent", "Sentry resource header disagrees with the signed payload");
+      return {
+        ...refuse("inconsistent", "Sentry resource header disagrees with the signed payload"),
+        authenticated: true,
+      };
 
     return {
       ok: true,

@@ -157,6 +157,8 @@ export function missingOf(value: unknown): MissingConnection[] | undefined {
     out.push({
       resource: m.resource,
       subject: typeof m.subject === "string" ? m.subject : "",
+      // Whose grant it would be (Wave 3b): the requester's own, or the team's (absent: team).
+      ...(m.scope === "own" || m.scope === "team" ? { scope: m.scope } : {}),
       reason,
       ...(scopes.length > 0 ? { missingScopes: scopes } : {}),
     });

@@ -28,10 +28,13 @@
  *
  * `prepareAgents` builds everything and checks what can be checked before anything starts (the
  * configuration compiles, every secret it names is stored, a pool can run agents, a GitHub
- * identity, factory-net, the store's authority). `start(url)` starts the loops once the server
- * listens; `close()` stops them in reverse order: the worker listeners, Slack and the webhook
- * listener, intake and reviews, then the scheduler (which hands running attempts back), then the
- * MCP gateway and the proxies.
+ * identity, factory-net, the store's authority). It sweeps the lease table (in solo mode too)
+ * before any listener opens, and only then opens the input gate that everything the server calls
+ * passes (P2-R3a M7). `start(url)` starts the loops once the server listens. `close()` first stops
+ * input (`stopInput`: the gate admits nothing more, and what it admitted finishes; `factory up`
+ * calls it before closing the server), then stops the rest in reverse order: the worker
+ * listeners, Slack and the webhook listener, intake and reviews, then the scheduler (which hands
+ * running attempts back), then the MCP gateway and the proxies.
  *
  * With `--serve-workers` (ADR-0014) this process is a team's coordinator: no agent runs here, and
  * every attempt is claimed by a worker (`factory worker`) through the worker routes, with a git
@@ -92,6 +95,7 @@ import {
   type GitAuth,
   gitChangeSource,
   type JudgeAccess,
+  sweepGitIntegrationScratch,
   type VerifierSettings,
 } from "@agentrail/verify";
 import {
@@ -107,6 +111,7 @@ import {
   type FactoryDocument,
   type GitProxy,
   type PreflightOptions,
+  passRunner,
   type Result,
   readFactoryDir,
   type SchedulerOptions,
@@ -132,9 +137,10 @@ import {
 } from "./up-github.ts";
 import { wireIntake } from "./up-intake.ts";
 import { type IntegrationSettings, loadIntegrations } from "./up-integrations.ts";
-import { wireMcp } from "./up-mcp.ts";
+import { remoteMcpAccess, wireMcp } from "./up-mcp.ts";
 import type { McpGatewayRuntime } from "./up-mcp-docker.ts";
 import {
+  agentStagesOf,
   loadPricesFile,
   type ModelProxy,
   spendOf,
@@ -154,13 +160,14 @@ import {
   type ServeWorkersRuntime,
   type ServingWorkers,
   serveWorkersAccess,
+  serveWorkersMcp,
   startServeWorkers,
-  tailnetHosts,
   teamDirectory,
   teamOptions,
 } from "./up-serve-workers.ts";
 import { runTelemetry } from "./up-telemetry.ts";
 import { upConnection } from "./up-verify.ts";
+import { wireWebTls } from "./up-web-tls.ts";
 
 /** What tests (and later adapters) can replace. Everything has a production default. */
 export interface AgentsRuntime {
@@ -226,6 +233,13 @@ export interface AgentsRuntime {
   relayFetch?: RelayConnection["fetch"];
   /** Linear's GraphQL endpoint (tests: a loopback fake). */
   linearEndpoint?: string;
+  /**
+   * Runs solo mode's startup sweep (P2-R3a M7). Default: runs it. Tests hold it, to see that
+   * nothing is admitted until it ends.
+   */
+  startupSweep?: (sweep: () => Promise<boolean>) => Promise<unknown>;
+  /** How long shutdown waits for admitted requests (default `DRAIN_MS`, 10 s). */
+  drainMs?: number;
 }
 
 /** What `factory up` passes `startServer` for Wave 3 (P2-38's options and P2-39's mounts). */
@@ -266,6 +280,14 @@ export type AgentsStarted = {
   factoryMcp(): ReturnType<typeof wireFactoryMcp> | undefined;
   /** Starts the loops. `url` is the web app's base URL, for pull request bodies and check runs. */
   start(url: string): void;
+  /**
+   * Admits no more input from the server or a listener, and waits (at most `drainMs`) for what
+   * was admitted (P2-R3a M7). `close` does this first; `factory up` calls it before it closes
+   * the server, so a request in flight finishes against services that are still running.
+   */
+  stopInput(): Promise<void>;
+  /** The input gate's state, and how many admitted calls are running (tests, diagnostics). */
+  input: Pick<InputGate, "state" | "inFlight">;
   close(): Promise<void>;
 };
 
@@ -329,6 +351,20 @@ export function workflowsResponse(factory: CompiledFactory): WorkflowsResponse {
   }));
 }
 
+/**
+ * The pools of every workflow that runs agents: what a pool check refuses here, and what a worker
+ * may serve. A workflow whose agents are all fanout branches runs agents too (P2-R3a H6).
+ */
+export function agentPools(
+  factory: CompiledFactory,
+): Map<string, CompiledWorkflow["pools"][string]> {
+  const pools = new Map<string, CompiledWorkflow["pools"][string]>();
+  for (const w of factory.workflows)
+    if (agentStagesOf(w).length > 0)
+      for (const [name, spec] of Object.entries(w.pools)) pools.set(name, spec);
+  return pools;
+}
+
 /** CEL for intake `when` and dedupe-key templates, declaring each binding by its value. */
 function intakeCel(expression: string, bindings: Record<string, unknown>) {
   const variables = Object.fromEntries(Object.entries(bindings).map(([k, v]) => [k, fromValue(v)]));
@@ -376,6 +412,8 @@ export async function prepareAgents(input: {
   const { args, rt, source, owner, warn } = input;
   const env = rt.env ?? process.env;
   const now = rt.now ?? Date.now;
+  /** Closed until recovery is done, and again from the start of shutdown (P2-R3a M7). */
+  const gate = inputGate();
 
   // 1. Configuration: .factory/ compiled, with its agents.
   const factoryDir = join(input.root, ".factory");
@@ -513,10 +551,7 @@ export async function prepareAgents(input: {
     env,
     ...(rt.localProvider ? { localProvider: rt.localProvider } : {}),
   });
-  const pools = new Map<string, CompiledWorkflow["pools"][string]>();
-  for (const w of factory.workflows)
-    if (w.definition.spec.stages.some((s) => s.kind === "agent"))
-      for (const [name, spec] of Object.entries(w.pools)) pools.set(name, spec);
+  const pools = agentPools(factory);
   // A coordinator serving workers runs no agent itself: each worker checks its own sandboxes.
   const refusals = plan
     ? []
@@ -776,14 +811,21 @@ export async function prepareAgents(input: {
         now,
       });
       sandboxes.useMcp?.({ gateway: mcp.gateway, resolveSecret: mcp.resolveSecret });
-      if (plan)
-        warn(
-          "MCP: agents run on workers here, and a worker's sandbox can't reach this coordinator's MCP gateway yet; profiles with MCP servers run without them on workers",
-        );
     } catch (error) {
       await stopProxies();
       return fail(`MCP: ${error instanceof Error ? error.message : String(error)}`);
     }
+  // MCP on a team's workers (P2-F48): each lease's run token rides its handover, and factory-net's
+  // data plane forwards the worker's `/mcp` to the gateway's TLS front. `lease` runs at claim time,
+  // after the scheduler exists.
+  const workerMcp =
+    plan && mcp
+      ? serveWorkersMcp({
+          mint: remoteMcpAccess(mcp),
+          lease: (id) => scheduler.workers.lease(id),
+          gateway: mcp.gateway,
+        })
+      : undefined;
 
   // 8. Gate passes, agent stages, the scheduler, the coordinator.
   const judge = rt.judge ?? judgeFrom(env);
@@ -798,11 +840,8 @@ export async function prepareAgents(input: {
           error: { code: "config_missing", message: "the run's configuration isn't stored" },
         };
       const config = engine.config(view.configDigest) as CompiledWorkflow;
-      const def = config.definition.spec.stages.find((s) => s.id === stage.id);
-      const runner =
-        (def && "runner" in def && typeof def.runner === "string" ? def.runner : undefined) ??
-        config.definition.spec.defaults?.runner ??
-        config.factoryDefaults.runner;
+      // A fanout branch's pass uses its own stage's runner, the merge pass the fanout's (P2-R3a M5).
+      const runner = passRunner(config, stage);
       return {
         ok: true,
         value: { gates: config.gates, runners: config.runners, ...(runner ? { runner } : {}) },
@@ -913,6 +952,10 @@ export async function prepareAgents(input: {
     now,
     ...(rt.liveGraceMs === undefined ? {} : { graceMs: rt.liveGraceMs }),
   });
+  // The integrator's bare caches and scratch clones live under the state directory; a crash's
+  // leftover scratch goes before anything integrates (P2-R3b L14).
+  const integrateDir = join(input.stateDir, "integrate");
+  await sweepGitIntegrationScratch(integrateDir);
   const scheduler = createScheduler({
     engine,
     executor,
@@ -935,6 +978,7 @@ export async function prepareAgents(input: {
               gitProxy: gitProxy as GitProxy,
               gitCredential,
               model: modelProxy.leaseTokens({ runConfig, judgeCatalog, authorLogin: bot.login }),
+              ...(workerMcp ? { mcp: workerMcp } : {}),
             }),
             ...(mcp ? { broker: mcp.leaseAccess } : {}),
           },
@@ -954,6 +998,7 @@ export async function prepareAgents(input: {
       proxy: gitProxy as GitProxy,
       cloneUrl,
       gitCredential,
+      cacheDir: integrateDir,
     }),
     onError: (error) =>
       warn(`scheduler: ${error instanceof Error ? error.message : String(error)}`),
@@ -1060,6 +1105,7 @@ export async function prepareAgents(input: {
         heartbeatMs: Math.max(1000, rt.heartbeatMs ?? Math.floor((rt.leaseTtlMs ?? 60_000) / 3)),
         log: (line) => warn(line),
         warn,
+        ...(workerMcp ? { mcp: workerMcp } : {}),
       });
     } catch (error) {
       intakeStop.abort();
@@ -1068,18 +1114,40 @@ export async function prepareAgents(input: {
       await telemetry.close();
       return fail(`can't serve workers: ${error instanceof Error ? error.message : String(error)}`);
     }
+  } else {
+    // Solo mode's startup sweep (P2-R3a M7), as a team's coordinator sweeps before its listeners:
+    // a lease that ran out while this factory was down is reclaimed, and every lease no longer
+    // live loses its access, before any input (webhooks, the web app, /mcp) is admitted.
+    try {
+      const sweep = () => scheduler.workers.sweep();
+      await (rt.startupSweep ? rt.startupSweep(sweep) : sweep());
+    } catch (error) {
+      intakeStop.abort();
+      await intake.close().catch(() => undefined);
+      await stopProxies();
+      await telemetry.close();
+      return fail(
+        `can't recover the leases: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   // The web app on the tailnet (`--web-port`), behind factory-net, answering only its own names.
+  // Over HTTPS when `integrations.web.https` says where its certificate comes from (P2-F55): web
+  // push on phones needs a secure origin.
   let webTailnet: NonNullable<TeamOptions["tailnet"]> | undefined;
+  let webOrigin: string | undefined;
   if (plan?.tailnet && args.webPort !== undefined) {
     try {
-      webTailnet = {
+      const web = await wireWebTls({
         net: plan.tailnet.net,
         stateDir: input.stateDir,
         port: args.webPort,
-        hosts: await tailnetHosts(plan.tailnet.net, args.webPort),
-      };
+        configDir: factoryDir,
+        ...(configured?.web?.https ? { https: configured.web.https } : {}),
+      });
+      webTailnet = web.listener;
+      webOrigin = web.origin;
     } catch (error) {
       await serving?.close();
       intakeStop.abort();
@@ -1092,8 +1160,7 @@ export async function prepareAgents(input: {
 
   // 11b. People (P2-31) and push intake (P2-34), once the coordinator and the team's listeners
   // exist. Slack's links point at the web app where teammates reach it: the tailnet's.
-  const webHost = webTailnet?.hosts.find((h) => h.includes(".")) ?? webTailnet?.hosts[0];
-  const webBaseUrl = webHost ? `http://${webHost}` : `http://127.0.0.1:${args.port}`;
+  const webBaseUrl = webOrigin ?? `http://127.0.0.1:${args.port}`;
   if (integrations.slack && !plan)
     warn(
       "Slack: a solo factory's Slack app knows nobody (only a team's directory links Slack accounts, after factory team init on a --serve-workers coordinator), so its cards, commands and mentions come from people it doesn't admit",
@@ -1105,10 +1172,12 @@ export async function prepareAgents(input: {
   let people: Awaited<ReturnType<typeof wirePeople>> | undefined;
   let pushIntake: Awaited<ReturnType<NonNullable<typeof pushWiring>["start"]>> | undefined;
   try {
-    if (integrations.slack || integrations.webPush) {
+    // Outbound webhooks alone start notifications too (P2-R3a H3, P2-F50).
+    if (integrations.slack || integrations.webPush || integrations.webhooks?.length) {
       const slack = integrations.slack;
       people = await wirePeople({
         stateDir: input.stateDir,
+        webhooks: integrations.webhooks ?? [],
         owner,
         webBaseUrl,
         source,
@@ -1204,9 +1273,22 @@ export async function prepareAgents(input: {
     await pollAll();
   }
   let closing: Promise<void> | undefined;
+  // Recovery is done and every listener this process opens is open: input is admitted from now
+  // until shutdown begins (P2-R3a M7).
+  gate.open();
+  const drainMs = rt.drainMs ?? DRAIN_MS;
+  const stopInput = () =>
+    (stopping ??= gate.drain(drainMs).then((all) => {
+      if (!all)
+        warn(
+          `${gate.inFlight()} request(s) still running after ${Math.round(drainMs / 1000)} s; stopping anyway`,
+        );
+    }));
+  let stopping: Promise<void> | undefined;
+  const link = people?.link;
 
   return {
-    coordinator: routed(coordinator, engine),
+    coordinator: routed(coordinator, engine, gate),
     blobs,
     workflows: () => workflowsResponse(factory),
     factory,
@@ -1218,36 +1300,54 @@ export async function prepareAgents(input: {
     team:
       plan && serving
         ? {
-            ...teamOptions({
-              node: plan.identity.coordinator,
-              engine,
-              nodes: () => (serving as ServingWorkers).nodes(),
-            }),
+            ...gatedTeam(
+              gate,
+              teamOptions({
+                node: plan.identity.coordinator,
+                engine,
+                nodes: () => (serving as ServingWorkers).nodes(),
+              }),
+            ),
             ...(webTailnet ? { tailnet: webTailnet } : {}),
           }
         : undefined,
+    // Everything the server calls passes the input gate (P2-R3a M7): the connection routes too,
+    // in solo mode as in a team's (P2-R3a H1), whenever MCP runs.
     server: {
-      context: { service: contextService },
+      context: { service: gated(gate, contextService) },
       ...(mcp
         ? {
             connections: {
-              host: mcp.connectionHost,
-              broker: mcp.broker,
+              host: gated(gate, mcp.connectionHost),
+              broker: gated(gate, mcp.broker),
               teamSubject: mcp.teamSubject,
               // wireMcp tells the engine itself once a grant is stored (connectionsChanged).
             },
           }
         : {}),
       ...(people?.push
-        ? { push: { publicKey: people.push.publicKey, subscriptions: people.push.subscriptions } }
+        ? {
+            push: {
+              publicKey: people.push.publicKey,
+              subscriptions: gated(gate, people.push.subscriptions),
+            },
+          }
         : {}),
-      ...(people?.link ? { link: people.link } : {}),
+      ...(link
+        ? {
+            link: (request, caller) =>
+              gate.run(
+                () => link(request, caller),
+                () => unavailable(request),
+              ),
+          }
+        : {}),
       // The factory MCP (P2-32), from `start` on, when the server's origin is known.
-      mcp: async (request) => {
-        if (factoryMcp) return factoryMcp.handle(request);
-        await request.body?.cancel().catch(() => undefined);
-        return new Response(null, { status: 503, headers: { "retry-after": "1" } });
-      },
+      mcp: (request) =>
+        gate.run(
+          () => (factoryMcp ? factoryMcp.handle(request) : unavailable(request)),
+          () => unavailable(request),
+        ),
     },
     integrations,
     hooks: pushIntake?.hooks ? { port: pushIntake.hooks.port } : undefined,
@@ -1271,8 +1371,13 @@ export async function prepareAgents(input: {
           warn(`people: ${error instanceof Error ? error.message : String(error)}`),
         );
     },
+    stopInput,
+    input: gate,
     close() {
       closing ??= (async () => {
+        // Nothing the server or a listener hands in is admitted any more, and what was admitted
+        // has finished, before anything it may use is closed (P2-R3a M7).
+        await stopInput();
         // No worker claims anything more once the coordinator is stopping.
         await serving?.close();
         // Then nothing more comes in: Slack, the webhook listener and the relay.
@@ -1356,21 +1461,145 @@ export async function runEvents(source: CoreSource, runId: string): Promise<Fact
 function routed(
   coordinator: Coordinator,
   engine: ReturnType<typeof workflowEngine>,
+  gate: InputGate,
 ): RoutedCoordinator {
+  const refused = () =>
+    Promise.resolve({
+      ok: false as const,
+      error: { code: "unavailable", message: "factory up is starting or stopping: try again" },
+    });
   const out: RoutedCoordinator = {
-    submitWorkItem: (r) => coordinator.submitWorkItem(r),
-    recordIntake: (p) => coordinator.recordIntake(p),
-    estimate: (r) => coordinator.estimate(r),
-    async act(runId, action, actor, key, ...rest: unknown[]) {
-      if (out.fallback && (await engine.view(runId)) === null) return out.fallback(runId, action);
-      return (coordinator.act as (...a: unknown[]) => Promise<Result<void>>)(
-        runId,
-        action,
-        actor,
-        key,
-        ...rest,
-      );
-    },
+    submitWorkItem: (r) => gate.run(() => coordinator.submitWorkItem(r), refused),
+    recordIntake: (p) => gate.run(() => coordinator.recordIntake(p), refused),
+    estimate: (r) => gate.run(() => coordinator.estimate(r), refused),
+    act: (runId, action, actor, key, ...rest: unknown[]) =>
+      gate.run(async () => {
+        if (out.fallback && (await engine.view(runId)) === null) return out.fallback(runId, action);
+        return (coordinator.act as (...a: unknown[]) => Promise<Result<void>>)(
+          runId,
+          action,
+          actor,
+          key,
+          ...rest,
+        );
+      }, refused),
   };
   return out;
+}
+
+// ─── The input gate (P2-R3a M7) ─────────────────────────────────────────────────────────────────
+
+/** How long shutdown waits for admitted requests before it closes what they use anyway. */
+export const DRAIN_MS = 10_000;
+
+/**
+ * What every input `factory up` serves passes: the coordinator, context, connection, push, link
+ * and factory MCP calls the server makes (on every listener: loopback, the owner socket, the
+ * tailnet), and the directory changes. Closed until startup has recovered (`open`); `drain` (at
+ * shutdown) admits nothing more and waits for what was admitted, so the services those calls
+ * depend on are closed only after them.
+ */
+export type InputGate = {
+  readonly state: "starting" | "open" | "draining";
+  open(): void;
+  /** `work()` if open, counted until it settles (a promise) or returns; else `refused()`. */
+  run<T>(work: () => T, refused: () => T): T;
+  /** Admits nothing more; resolves once nothing admitted is running (true) or after `ms` (false). */
+  drain(ms: number): Promise<boolean>;
+  /** Calls admitted and still running. */
+  inFlight(): number;
+};
+
+export function inputGate(): InputGate {
+  let state: InputGate["state"] = "starting";
+  let running = 0;
+  const idle: (() => void)[] = [];
+  const settled = () => {
+    if (--running === 0) for (const resolve of idle.splice(0)) resolve();
+  };
+  return {
+    get state() {
+      return state;
+    },
+    open() {
+      if (state === "starting") state = "open";
+    },
+    run(work, refused) {
+      if (state !== "open") return refused();
+      running++;
+      let result: ReturnType<typeof work>;
+      try {
+        result = work();
+      } catch (error) {
+        settled();
+        throw error;
+      }
+      // Any thenable is counted until it settles (not only a native promise).
+      if (typeof (result as { then?: unknown } | null)?.then === "function")
+        return Promise.resolve(result).finally(settled) as typeof result;
+      settled();
+      return result;
+    },
+    async drain(ms) {
+      state = "draining";
+      if (running === 0) return true;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          new Promise<boolean>((resolve) => idle.push(() => resolve(true))),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), ms);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    inFlight: () => running,
+  };
+}
+
+/** Why a call was refused at the gate. */
+export class FactoryUnavailable extends Error {
+  readonly code = "unavailable";
+  constructor() {
+    super("factory up is starting or stopping: try again");
+  }
+}
+
+/** `target`, each of whose methods passes `gate`: refused, it throws `FactoryUnavailable`. */
+export function gated<T extends object>(gate: InputGate, target: T): T {
+  return new Proxy(target, {
+    get(object, key) {
+      const value: unknown = Reflect.get(object, key, object);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) =>
+        gate.run(
+          () => (value as (...a: unknown[]) => unknown).apply(object, args),
+          () => {
+            throw new FactoryUnavailable();
+          },
+        );
+    },
+  });
+}
+
+/** A team's server options, whose directory changes pass the gate (reads don't). */
+function gatedTeam(gate: InputGate, team: TeamOptions): TeamOptions {
+  const change = team.changeDirectory;
+  if (!change) return team;
+  return {
+    ...team,
+    changeDirectory: (...args) =>
+      gate.run(
+        () => change(...args),
+        () => Promise.reject(new FactoryUnavailable()),
+      ),
+  };
+}
+
+/** 503: starting or stopping. A request body nobody reads is cancelled. */
+async function unavailable(request: Request): Promise<Response> {
+  await request.body?.cancel().catch(() => undefined);
+  return new Response(null, { status: 503, headers: { "retry-after": "1" } });
 }

@@ -45,6 +45,7 @@ import { checkCel, isTemplate, scopeOf } from "./cel.ts";
 import type { AgentDefinition, Result } from "./contract.ts";
 import { BRANCH, branchGates } from "./fanout.ts";
 import { type ExtendsEntry, isRec, type Rec, resolveExtendsIn } from "./overlay.ts";
+import { globsMayOverlap } from "./partition-overlap.ts";
 import { builtinTemplates } from "./templates.ts";
 
 /** One parsed YAML document of a `.factory/` directory. */
@@ -480,7 +481,15 @@ async function compileOne(
           `select.judge names ${select.judge}, a ${kind} gate; a judge is an llm_judge gate`,
         );
     }
-    if (select?.keep !== undefined && stage.width !== undefined && select.keep > stage.width)
+    // A person's answer names one branch, and the kept branch's outputs become the run's
+    // (P2-R3a M4): a person's pick keeps exactly one.
+    if (select?.strategy === "human" && select.keep !== undefined && select.keep !== 1)
+      ctx.err(
+        path("select", "keep"),
+        "select-keep",
+        `select.keep is ${select.keep}, but with strategy human a person picks one branch: keep is 1`,
+      );
+    else if (select?.keep !== undefined && stage.width !== undefined && select.keep > stage.width)
       ctx.err(
         path("select", "keep"),
         "select-keep",
@@ -494,7 +503,8 @@ async function compileOne(
         `${stage.id}'s branches must output exactly one git/change: ${stage.partitions ? "integrate merges them" : "their gates run on it"}`,
       );
     const ids = new Set<string>();
-    for (const [j, partition] of (stage.partitions ?? []).entries()) {
+    const partitions = stage.partitions ?? [];
+    for (const [j, partition] of partitions.entries()) {
       if (ids.has(partition.id))
         ctx.err(
           path("partitions", j, "id"),
@@ -502,12 +512,31 @@ async function compileOne(
           `partition ${partition.id} is named twice`,
         );
       ids.add(partition.id);
-      for (const bad of parseGlobs(partition.paths).invalid)
+      const invalid = parseGlobs(partition.paths).invalid;
+      for (const bad of invalid)
         ctx.err(
           path("partitions", j, "paths"),
           "invalid-glob",
           `partition ${partition.id}'s path ${bad.pattern}: ${bad.error}`,
         );
+      // Each path belongs to one partition (P2-R3a H7): a glob that may match a path an earlier
+      // partition's glob matches is refused. "May": only globs provably disjoint pass. An
+      // invalid glob is reported as such, above, and compared with nothing.
+      const valid = (globs: readonly string[]) => parseGlobs(globs).globs.map((g) => g.pattern);
+      const own = new Set(valid(partition.paths));
+      for (const [k, glob] of partition.paths.entries()) {
+        if (!own.has(glob)) continue;
+        const earlier = partitions
+          .slice(0, j)
+          .flatMap((p) => valid(p.paths).map((g) => ({ id: p.id, glob: g })))
+          .find((x) => globsMayOverlap(x.glob, glob));
+        if (earlier)
+          ctx.err(
+            path("partitions", j, "paths", k),
+            "partition-overlap",
+            `partition ${partition.id}'s path ${glob} can match a path that partition ${earlier.id}'s ${earlier.glob} matches; each path belongs to one partition`,
+          );
+      }
     }
   };
 

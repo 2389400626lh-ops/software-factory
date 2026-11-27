@@ -9,11 +9,15 @@
  *
  * Checks, all failing closed:
  * - the server's lock for the release must exist and equal the lock the export was made under;
- * - a searched skill's fetch must carry the ARR digest the search reported (the resolver checks
- *   it against `SkillCandidate.arrDigest`).
+ * - a searched skill's ARR digest must be a well-formed digest, in the search hit and the fetch;
+ * - a fetched skill's bytes must give the ARR digest ARR reported for them, recomputed here with
+ *   ARR's own algorithm (`ArrBackendOptions.arrDigest`), so changed bytes under an unchanged
+ *   label fail;
+ * - the fetch must carry the ARR digest the search reported (the resolver checks it against
+ *   `SkillCandidate.arrDigest`).
  */
 import { bundleDigest, skillDigest } from "./digest.ts";
-import { parseManifest } from "./rules.ts";
+import { isDigest, parseManifest } from "./rules.ts";
 import {
   err,
   type FetchedSkill,
@@ -59,6 +63,15 @@ export interface ArrClient {
   ): Promise<Result<{ files: ResourceFile[]; arrDigest: string }>>;
 }
 
+export type ArrBackendOptions = {
+  /**
+   * ARR's digest of one skill release, computed with ARR's own algorithm over the files it
+   * exported. The control plane supplies the implementation that matches its ARR version; a
+   * searched skill's bytes are checked against the digest ARR reported with it.
+   */
+  arrDigest(skill: { id: string; version: string; files: readonly ResourceFile[] }): string;
+};
+
 function sameLock(a: ArrLock, b: ArrLock): boolean {
   const norm = (l: ArrLock) =>
     JSON.stringify([
@@ -70,7 +83,7 @@ function sameLock(a: ArrLock, b: ArrLock): boolean {
   return norm(a) === norm(b);
 }
 
-export function createArrBackend(client: ArrClient): ResourceBackend {
+export function createArrBackend(client: ArrClient, options: ArrBackendOptions): ResourceBackend {
   const provenance = (arrLock?: string): Provenance => ({
     served: "arr",
     origin: "arr",
@@ -124,6 +137,25 @@ export function createArrBackend(client: ArrClient): ResourceBackend {
     async skill(id, version, signal) {
       const got = await client.skill(id, version, signal);
       if (!got.ok) return got;
+      const reported = got.value.arrDigest;
+      if (!isDigest(reported)) {
+        return err("lock_mismatch", `ARR served ${id}@${version} without a well-formed digest`);
+      }
+      let actual: string;
+      try {
+        actual = options.arrDigest({ id, version, files: got.value.files });
+      } catch (error) {
+        return err(
+          "lock_mismatch",
+          `ARR's digest of ${id}@${version} can't be computed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (actual !== reported) {
+        return err(
+          "lock_mismatch",
+          `the bytes ARR served for ${id}@${version} give ${actual}, but ARR reported ${reported}`,
+        );
+      }
       return ok({
         id,
         version,
@@ -132,12 +164,19 @@ export function createArrBackend(client: ArrClient): ResourceBackend {
         provenance: provenance(got.value.arrDigest),
       });
     },
-    async search(query, options, signal) {
-      const hits = await client.search(query, options, signal);
+    async search(query, searchOptions, signal) {
+      const hits = await client.search(query, searchOptions, signal);
       if (!hits.ok) return hits;
+      const bad = hits.value.find((h) => !isDigest(h.arrDigest));
+      if (bad) {
+        return err(
+          "lock_mismatch",
+          `ARR's search found ${bad.id}@${bad.version} without a well-formed digest`,
+        );
+      }
       return ok(
         // ARR has no factory digest for a skill: the resolver holds the fetch to ARR's own.
-        hits.value.slice(0, options.limit).map((h, i) => ({
+        hits.value.slice(0, searchOptions.limit).map((h, i) => ({
           id: h.id,
           version: h.version,
           arrDigest: h.arrDigest,

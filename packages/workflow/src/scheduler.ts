@@ -39,6 +39,8 @@
  */
 import type { NodeId, Principal, StageInstance } from "@agentrail/contracts";
 import type { Delivered, Json } from "@agentrail/core";
+import { gitChangeHash } from "./canonical.ts";
+import { type ChangeStats, UNKNOWN_CHANGE } from "./cel.ts";
 import type {
   AgentStageExecutor,
   BranchIntegrator,
@@ -46,6 +48,7 @@ import type {
   EffectRequest,
   EffectResult,
   GatePassRunner,
+  IntegrationResult,
   Result,
 } from "./contract.ts";
 import { pullNumberOf } from "./decide.ts";
@@ -380,7 +383,25 @@ export function createScheduler(options: SchedulerOptions) {
         ok: false as const,
         error: { code: "integrator_threw", message: errorText(error), retryable: true },
       }));
-    return JSON.parse(JSON.stringify(result)) as Json;
+    // An answer that isn't a merge goes to the decider as it came; it checks it.
+    const value = result.ok ? (result.value as Partial<IntegrationResult> | undefined) : undefined;
+    if (value?.outcome !== "merged") return JSON.parse(JSON.stringify(result)) as Json;
+    // The merge's paths and size, read here before its answer is decided (P2-R3a H8): the
+    // decider classifies the merged change and may move on in the same decision, so its
+    // statistics travel with the answer instead of waiting for a cache that has none yet. Read
+    // only for a change whose hash is of its own commits (the decider refuses any other), and
+    // `unknown` when the description isn't there: never an empty change.
+    const merged = value.change;
+    let stats: ChangeStats | undefined;
+    if (merged?.git && gitChangeHash(merged.git) === merged.hash) {
+      try {
+        stats = await engine.describe(merged);
+      } catch (error) {
+        report(error);
+      }
+    }
+    const answer = { ok: true, value, stats: stats ?? UNKNOWN_CHANGE };
+    return JSON.parse(JSON.stringify(answer)) as Json;
   }
 
   // ── After the merge ────────────────────────────────────────────────────────────────────────

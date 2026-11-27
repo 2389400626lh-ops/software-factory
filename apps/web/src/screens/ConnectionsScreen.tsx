@@ -4,7 +4,7 @@
  * (the fixture placeholder, or "not available yet" over the API).
  */
 import { useState } from "react";
-import { ConnectFlow } from "@/components/team/ConnectFlow";
+import { ConnectFlowWith } from "@/components/team/ConnectFlow";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -13,23 +13,48 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useConnections, useNode, useViewer } from "@/data/react";
 import { replicaText } from "@/model/access";
-import { mayConnect, type ServerRow, serverRows, whyNotConnect } from "@/model/connections";
+import {
+  type Grant,
+  mayConnect,
+  type Scope,
+  type ServerRow,
+  serverRows,
+  whyNotConnect,
+} from "@/model/connections";
 import { gated } from "./Gated.tsx";
 import { ConnectionsScreen as SoloConnectionsScreen } from "./SettingsScreens.tsx";
 
 const SoloConnections = gated(SoloConnectionsScreen, "catalog", "Connections");
 
 /** `/connections`: the team's screen in team mode, Phase 1's otherwise. */
-export function ConnectionsRoute({ connect }: { connect?: string | undefined }) {
+export function ConnectionsRoute({
+  connect,
+  scope,
+}: {
+  connect?: string | undefined;
+  scope?: Scope | undefined;
+}) {
   const viewer = useViewer();
   if (viewer.mode !== "team") return <SoloConnections />;
-  return <TeamConnectionsScreen {...(connect ? { initial: connect } : {})} />;
+  return (
+    <TeamConnectionsScreen
+      {...(connect ? { initial: connect } : {})}
+      {...(connect && scope ? { need: scope } : {})}
+    />
+  );
 }
 
 const when = (at: string | undefined) => {
   if (!at) return "";
   const t = Date.parse(at);
   return Number.isFinite(t) ? ` · since ${new Date(t).toLocaleDateString()}` : "";
+};
+
+/** Whose grant runs use on this server (`servers[].grant`), in a person's words. */
+const RUNS_USE: Record<Grant, string> = {
+  team: "Runs use the team's connection.",
+  requester:
+    "Runs use their requester's own connection; the team's only for a requester who isn't in the directory.",
 };
 
 function Grants({ row }: { row: ServerRow }) {
@@ -54,11 +79,22 @@ function Grants({ row }: { row: ServerRow }) {
   );
 }
 
-export function TeamConnectionsScreen({ initial }: { initial?: string }) {
+export function TeamConnectionsScreen({
+  initial,
+  need,
+}: {
+  initial?: string;
+  /** With `initial`, from a blocked run's link: whose grant that run needs */
+  need?: Scope;
+}) {
   const viewer = useViewer();
   const node = useNode();
   const list = useConnections();
   const [open, setOpen] = useState<string | undefined>(initial);
+  /** The run's need holds only for the server its link opened; any other is the person's pick */
+  const [needFor, setNeedFor] = useState<{ server: string; scope: Scope } | undefined>(
+    initial && need ? { server: initial, scope: need } : undefined,
+  );
   const [busy, setBusy] = useState(false);
   const canAny = mayConnect(viewer, node, "own") || mayConnect(viewer, node, "team");
   const rows = list.data ? serverRows(list.data) : undefined;
@@ -100,11 +136,19 @@ export function TeamConnectionsScreen({ initial }: { initial?: string }) {
                   {row.scopes.length > 0 ? (
                     <p className="sf-muted">Asks for: {row.scopes.join(", ")}</p>
                   ) : null}
+                  {row.grant ? (
+                    <p className="sf-muted" data-runs-use={row.grant}>
+                      {RUNS_USE[row.grant]}
+                    </p>
+                  ) : null}
                   {canAny ? (
                     <Button
                       size="sm"
                       variant={row.own || row.team ? "secondary" : "primary"}
-                      onClick={() => setOpen(row.name)}
+                      onClick={() => {
+                        setNeedFor(undefined);
+                        setOpen(row.name);
+                      }}
                     >
                       {row.own || row.team ? "Connect again" : `Connect ${row.name}`}
                     </Button>
@@ -121,6 +165,7 @@ export function TeamConnectionsScreen({ initial }: { initial?: string }) {
           onOpenChange={(o) => {
             if (!o) {
               setOpen(undefined);
+              setNeedFor(undefined);
               list.reload();
             }
           }}
@@ -129,7 +174,13 @@ export function TeamConnectionsScreen({ initial }: { initial?: string }) {
             busy ? "Closing this ends the attempt." : "Sign in to the server to grant access."
           }
         >
-          <ConnectFlow server={open} onConnected={() => list.reload()} onBusy={setBusy} />
+          <ConnectFlowWith
+            server={open}
+            scope={needFor?.server === open ? needFor.scope : undefined}
+            connections={list.data}
+            onListChanged={list.reload}
+            onBusy={setBusy}
+          />
         </Dialog>
       )}
     </div>

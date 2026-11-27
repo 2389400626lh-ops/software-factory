@@ -143,6 +143,38 @@ describe("the blackboard over the worker routes", () => {
     expect((await c.t.checkLog()).matches).toBe(true);
   });
 
+  it("pages the board through the routes: after, limit and next (P2-R3a L1)", async () => {
+    const { alice, bob, submit } = await start();
+    await submit("acme.fanout-blackboard");
+    const a = await lease(alice, "a-1");
+    const b = await lease(bob, "b-1");
+    const board = alice.service.blackboard;
+    let digest: string | undefined;
+    for (let i = 1; i <= 5; i += 1) {
+      const r = await board.append(alice.node, a.lease.fence, {
+        text: `note ${i}`,
+        ...(digest ? { previousDigest: digest } : {}),
+      });
+      if (!r.ok) throw new Error(JSON.stringify(r));
+      digest = r.value.digest;
+    }
+    const seen: string[] = [];
+    let after: string | undefined;
+    for (let pages = 0; pages < 5; pages += 1) {
+      const page = await bob.service.blackboard.read(bob.node, b.lease.fence, {
+        limit: 2,
+        ...(after ? { after } : {}),
+      });
+      if (!page.ok) throw new Error(JSON.stringify(page));
+      expect(page.value.notes.length).toBeLessThanOrEqual(2);
+      expect(page.value.digest).toBe(digest);
+      seen.push(...page.value.notes.map((n) => n.text));
+      after = page.value.next;
+      if (!after) break;
+    }
+    expect(seen).toEqual(["note 1", "note 2", "note 3", "note 4", "note 5"]);
+  });
+
   it("refuses another worker's lease, a run's own lease, a board not shared, and an ended lease", async () => {
     const { c, alice, bob, submit } = await start();
     await submit("acme.fanout-blackboard");
@@ -213,6 +245,10 @@ describe("the blackboard over the worker routes", () => {
       [WORKER_ROUTES.blackboardAppend, { fence }],
       [WORKER_ROUTES.blackboardAppend, { fence, note: { text: 7 } }],
       [WORKER_ROUTES.blackboardAppend, { fence, note: { text: "x", previousDigest: 1 } }],
+      // A page names a note id to start after, and a positive whole number of notes.
+      [WORKER_ROUTES.blackboardRead, { fence, after: 3 }],
+      [WORKER_ROUTES.blackboardRead, { fence, limit: 0 }],
+      [WORKER_ROUTES.blackboardRead, { fence, limit: 2.5 }],
     ] as const)
       expect(await call(alice.identity, path, body)).toMatchObject({
         status: 400,

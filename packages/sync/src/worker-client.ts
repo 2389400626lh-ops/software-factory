@@ -131,7 +131,7 @@ export function workerClient(
     release: (_worker, fence, reason) => call(WORKER_ROUTES.release, { fence, reason }),
     /** The run's blackboard under a branch's lease; a retried note lands once. */
     blackboard: {
-      read: (_worker, fence) => call(WORKER_ROUTES.blackboardRead, { fence }),
+      read: (_worker, fence, page = {}) => call(WORKER_ROUTES.blackboardRead, { fence, ...page }),
       append: (_worker, fence, note) => call(WORKER_ROUTES.blackboardAppend, { fence, note }),
     },
   };

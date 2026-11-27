@@ -334,6 +334,7 @@ export function createProjection(options: ProjectionOptions) {
           if (b.retriesUsed !== undefined)
             info.retries = { used: b.retriesUsed, max: run.retriesMax ?? b.retriesUsed };
           if (b.connection !== undefined) info.connection = b.connection;
+          if (b.connectionScope !== undefined) info.connectionScope = b.connectionScope;
           if (b.pool !== undefined) info.pool = b.pool;
           if (b.dependsOn !== undefined) info.dependsOn = b.dependsOn;
           if (b.conflictsWith !== undefined) info.conflictsWith = b.conflictsWith;

@@ -39,18 +39,11 @@ type IntakeRuntime = {
 
 type RequesterDirectory = Pick<DirectoryView, "resolve" | "roles">;
 
-const reasons = new Set([
-  "missing_signature",
-  "bad_signature",
-  "stale",
-  "inconsistent",
-  "unsupported",
-  "unsupported_event",
-  "malformed",
-]);
 const linearSessionTypes = new Set<string>([LINEAR_SESSION_CREATED, LINEAR_SESSION_PROMPTED]);
-const linearOverlapMs = 60_000;
+// Allow for both provider clock skew and delayed visibility of sessions and prompts.
+const linearOverlapMs = 300_000;
 const linearInitialLookbackMs = 300_000;
+const refusalWarningIntervalMs = 60_000;
 
 function auditRecord(
   sourceType: string,
@@ -58,8 +51,7 @@ function auditRecord(
   reason?: string,
 ): IntakeEventReceivedPayload {
   const { sourceId, body } = delivery;
-  // Use no unverified provider ids or headers. A refused delivery cannot take a valid
-  // event's admission key, even when the same body is later delivered with a valid proof.
+  // Keep audit ids separate from work admission ids and keep unverified headers out of the log.
   const digest = createHash("sha256")
     .update(JSON.stringify([sourceId, sourceType, reason ?? null]))
     .update(body)
@@ -136,24 +128,39 @@ export function wireIntake(options: IntakeOptions) {
     const replayed = await intake.resumePending(coordinator, store);
     if (!replayed.ok) throw Error("Could not replay pending push intake");
 
+    // One entry per configured source. Keep diagnostics local to this process.
+    const refusals = new Map<string, { count: number; reported: number; reportedAt: number }>();
+
+    function reportRefusals() {
+      const at = now();
+      for (const [sourceId, stats] of refusals) {
+        if (stats.count === stats.reported || at - stats.reportedAt < refusalWarningIntervalMs)
+          continue;
+        stats.reported = stats.count;
+        stats.reportedAt = at;
+        onWarning(`Intake source ${sourceId}: ${stats.count} unauthenticated deliveries refused`);
+      }
+    }
+
     async function receive(delivery: InboundDelivery) {
       const sourceType = routeTypes.get(delivery.sourceId);
       if (!sourceType) return "rejected" as const;
-      const result = await intake.processDelivery(
-        delivery,
-        now(),
-        await directory(),
-        coordinator,
-        store,
-      );
-      const reason = result.ok ? undefined : result.error.code;
-      if (result.ok && result.value.matches.length) return "accepted" as const;
-      if (reason && !reasons.has(reason)) return "unavailable" as const;
-      const written = await coordinator.recordIntake(auditRecord(sourceType, delivery, reason));
-      if (!written.ok) return "unavailable" as const;
-      if (reason === "bad_signature" || reason === "missing_signature")
+      const at = now();
+      const result = await intake.processDelivery(delivery, at, directory, coordinator, store);
+      if (!result.ok && !("authenticated" in result)) return "unavailable" as const;
+      if (!result.ok && !result.authenticated) {
+        const { sourceId } = delivery;
+        const stats = refusals.get(sourceId) ?? { count: 0, reported: 0, reportedAt: -Infinity };
+        stats.count = Math.min(stats.count + 1, Number.MAX_SAFE_INTEGER);
+        refusals.set(sourceId, stats);
         return "unauthorized" as const;
-      return reason ? ("rejected" as const) : ("accepted" as const);
+      }
+      if (result.ok && result.value.matches.length) return "accepted" as const;
+      const written = await coordinator.recordIntake(
+        auditRecord(sourceType, delivery, result.ok ? undefined : result.error.code),
+      );
+      if (!written.ok) return "unavailable" as const;
+      return result.ok ? ("accepted" as const) : ("rejected" as const);
     }
 
     const polls: { sourceId: string; run(): Promise<void> }[] = relays.map(
@@ -262,6 +269,12 @@ export function wireIntake(options: IntakeOptions) {
     let closing: Promise<void> | undefined;
     return {
       hooks,
+      diagnostics() {
+        return Array.from(refusals, ([sourceId, { count }]) => ({
+          sourceId,
+          unauthenticatedRefusals: count,
+        }));
+      },
       poll() {
         if (stop.signal.aborted) return Promise.resolve();
         polling ??= Promise.all(
@@ -274,7 +287,7 @@ export function wireIntake(options: IntakeOptions) {
             }
           }),
         )
-          .then(() => {})
+          .then(reportRefusals)
           .finally(() => {
             polling = undefined;
           });

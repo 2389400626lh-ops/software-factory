@@ -20,8 +20,9 @@ Solo mode supports direct user owners.
 `createFilePushSubscriptions` stores browser endpoints and keys in a coordinator-local
 0600 file. Supply an existing private parent directory and access the file from
 one coordinator process. Call `put` and `remove` with the user ID authenticated by
-the server. A user can register up to 16 endpoints. Each endpoint belongs to one user at a time, and each registration has
-its own ID. On HTTP 404 or 410, Web Push removes that registration if it still
+the server. A user can register up to 16 endpoints. The registration route replaces the oldest
+in the same save that installs a new endpoint at the limit. An endpoint stays with
+its owner until released. Each registration has its own ID. On HTTP 404 or 410, Web Push removes that registration if it still
 exists. Other failures preserve it.
 
 `createVapidSigner` takes the application's P-256 ECDSA private JWK and a contact
@@ -59,14 +60,19 @@ bytes. Use a distinct secret per destination. Pass the raw secret bytes to the
 sender and verifier. If the secret is distributed as a `whsec_` string, strip the
 prefix and base64-decode the remainder first.
 
-The sender declares `at_least_once`. It retries transport failures, HTTP 408 and
-429, and HTTP 5xx, with up to five attempts and delays of 1, 2, 4, and 8 seconds.
-For an outbox, record each attempt before dispatch and call
-`sender.attempt(delivery, attemptNumber, signal)` with that persisted number.
-Schedule the next attempt only when the result supplies `retryAfterMs`.
-`sender.deliver(delivery, recordAttempt, signal)` runs the same policy in-process
-for a fresh delivery. Its caller supplies the attempt recorder. Recovery after a
-process restart uses the outbox and `attempt`.
+The sender declares `at_least_once`. The coordinator checkpoints the pending IDs,
+bodies and attempt numbers before dispatch. Each destination sends independently.
+After transport or HTTP failures, the coordinator retries with delays starting at
+one second and doubling to a maximum of 60 seconds. It keeps trying for at least
+24 hours from the first attempt, including across restarts.
+
+After an unsuccessful attempt past that window, the coordinator logs the delivery
+ID and retains the destination, exact body, ID, attempt count, times and final error
+in `deadLetters` in the coordinator's private `people-outbox.json`. A removed
+destination or invalid delivery also goes there. Operators can inspect that file
+after restart. The standalone `sender.deliver(delivery, recordAttempt, signal)`
+helper makes up to five attempts for transport errors, HTTP 408, 429 or 5xx.
+The durable outbox calls `sender.attempt` directly.
 
 ### Receiver verification
 

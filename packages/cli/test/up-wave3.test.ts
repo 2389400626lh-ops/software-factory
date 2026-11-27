@@ -373,10 +373,10 @@ describe("a team's coordinator with Wave 3 configured", () => {
       repo: SLUG,
       requester: { kind: "system", id: "sentry" },
     });
+    // The forged delivery got its 401 without touching the log (P2-R3b H2): only the signed one
+    // is recorded, once, however often it arrived.
     const received = (await events(s)).filter((e) => e.type === "intake.event_received");
-    expect(received.map((e) => (e.payload as { outcome: string }).outcome)).toEqual(
-      expect.arrayContaining(["rejected", "matched"]),
-    );
+    expect(received.map((e) => (e.payload as { outcome: string }).outcome)).toEqual(["matched"]);
   }, 90_000);
 
   it("runs the Slack app on one Socket Mode connection, links a person on the tailnet, and serves web push", async () => {
@@ -429,9 +429,16 @@ describe("a team's coordinator with Wave 3 configured", () => {
       const page = await tailnet.request(8443, "GET", "/link");
       expect(page.status).toBe(200);
       expect(page.text).toContain("Link your Slack account");
-      const linked = await tailnet.request(8443, "POST", "/link", {
+      const preview = await tailnet.request(8443, "POST", "/link", {
         headers: { "content-type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ code }).toString(),
+      });
+      expect(preview.status).toBe(200);
+      const confirm = preview.text.match(/name="confirm" value="([^"]+)"/)?.[1];
+      if (!confirm) throw Error("missing confirmation");
+      const linked = await tailnet.request(8443, "POST", "/link", {
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ confirm }).toString(),
       });
       expect(linked).toMatchObject({ status: 200, text: "Slack account linked." });
       const bound = (await events(s)).filter((e) => e.type === "user.identity_bound").at(-1);

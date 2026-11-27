@@ -30,6 +30,7 @@ import { type GatewayDeployment, superviseGateway } from "../../mcp-gateway/src/
 import { allowedOutboundUrl } from "../../net/src/outbound.ts";
 import { type OutboundTransport, outboundTransport } from "../../net/src/outbound-transport.ts";
 import type { ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
+import type { LeaseMcpAccess } from "../../sync/src/contract.ts";
 import type { AgentStageRequest } from "../../workflow/src/contract.ts";
 import type { LeaseAccess } from "../../workflow/src/dispatch.ts";
 import type { PreflightOptions } from "../../workflow/src/preflight.ts";
@@ -498,5 +499,54 @@ function withoutAuthorize(input: {
         throw new Error("OAuth metadata differs from the broker deployment");
       return { connect: input.connect };
     },
+  };
+}
+
+// ─── MCP for remote workers (P2-F48) ─────────────────────────────────────────────────────────────
+
+/** A worker's lease as the dispatcher recorded it, when the lease's access is opened. */
+export type RemoteMcpLease = {
+  request: Pick<AgentStageRequest, "runId" | "profile">;
+  leaseId: string;
+  /** Epoch ms: when the dispatcher granted it, its deadline now, and its hard cap. */
+  grantedAt: number;
+  expiresAt: number;
+  cap: number;
+};
+
+/**
+ * A worker's lease's MCP access (P2-F48): the run token its attempt presents at this
+ * coordinator's gateway. It is minted by `openAttempt`, as a local attempt's is: the profile
+ * checked against the deployment, the same subject, the same allowed tools, and the broker's lease
+ * registered with the lease's deadline and cap, so the dispatcher's `leaseAccess` renews and
+ * revokes it with the lease. The binding `openAttempt` makes on this host is closed at once: this
+ * coordinator's own sandboxes never present a worker's token. Undefined: the profile names no MCP
+ * server. Throws what `openAttempt` throws (a profile wider than the deployment, a connection
+ * gone, the broker refusing the lease).
+ */
+export function remoteMcpAccess(
+  mcp: Pick<Awaited<ReturnType<typeof wireMcp>>, "openAttempt" | "resolveSecret" | "gateway">,
+) {
+  return async (
+    lease: RemoteMcpLease,
+    signal?: AbortSignal,
+  ): Promise<LeaseMcpAccess | undefined> => {
+    const { leaseId: id, grantedAt, expiresAt, cap } = lease;
+    const opened = await mcp.openAttempt(lease.request, { id, grantedAt, expiresAt, cap }, signal);
+    if (!opened) return undefined;
+    try {
+      const authority = new URL(opened.mcpServers.gateway ?? "http://invalid").host;
+      // The token is held only behind its binding: ask for it as this host's egress gateway would.
+      const bound = opened.bindSandbox({
+        ttlMs: 1_000,
+        network: { mode: "allowlist", allow: [authority] },
+      });
+      const binding = bound.secretBindings?.find(({ host }) => host === authority);
+      const token = binding && (await mcp.resolveSecret(binding));
+      if (!token) throw new Error("the lease's MCP run token isn't held");
+      return { token, expiresAt, authority, caPem: mcp.gateway.caPem };
+    } finally {
+      opened.close();
+    }
   };
 }

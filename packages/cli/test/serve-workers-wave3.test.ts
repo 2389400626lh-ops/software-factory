@@ -216,8 +216,8 @@ it.skipIf(!hasGit)(
       const runId = runs[0]?.id as string;
       expect(runs[0]?.workItem).toMatchObject({ title: "Checkout failed" });
 
-      // 3. Its connection check passes; a worker claims the attempt and pushes.
-      await harness.worker("a");
+      // 3. Its connection check passes; a worker that offers MCP claims the attempt and pushes.
+      await harness.worker("a", "push", { mcp: true });
       // 4. The pull request, and the review offered to the approver on Slack.
       const review = await harness.until(
         () => harness.detail(runId),

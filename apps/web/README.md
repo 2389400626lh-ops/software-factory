@@ -185,16 +185,31 @@ every call answers `NO_TEAM` without a request). The server side is P2-38's; the
   this browser or with a device code. It reads `connect`'s NDJSON stream (`model/connections.ts`):
   the link it shows must be `https:` (or loopback `http:`), and opens in a new tab with
   `noopener`; a stream that ends before `connected` or `error` failed; closing the dialog aborts
-  the request. From a `needs_connection` block it starts on the scope the block's sentence names
-  ("for bot:…" is the team's), and says when only an admin can give it.
+  the request. Wave 3b (P2-F52): "in this browser" is offered only where `ConnectionsResponse.flows`
+  lists `browser` (its callback is on the coordinator's own loopback, so only the factory's
+  machine); elsewhere the device code, and a refused browser sign-in (403) goes on with the code,
+  saying why. Whose grant a run needs is the block's `blocked.connectionScope` (absent: the
+  team's), never its sentence; the Inbox and the run's link (`&scope=own|team`) carry it, and the
+  flow starts there and says when only an admin can give it. Each server shows whose grant runs use
+  (`servers[].grant`), and the copy says plainly when a connection won't unblock the run (an own
+  grant on a team-grant server). With no run to go by, someone who may connect both picks one.
+  `?data=fixtures&team=1` serves both flows; the fixture client's `connectFlows: ["device"]` is a
+  teammate's browser.
 - **Notifications** (`/notifications`): web push in this browser. "Turn on" asks for permission
   first (while the click counts), then subscribes with `pushKey`'s VAPID key through the service
   worker (`public/sw.js`) and registers the subscription; the registration id is kept in
-  `localStorage` to unregister on "Turn off". Where push can't work the screen says why instead of
+  `localStorage` to unregister on "Turn off". "Off" is said only once the browser's subscription
+  is gone (read back after unsubscribing) and the factory's registration removed, found again by
+  re-registering the endpoint when no id is kept; a failure stays "on" and can be retried. On
+  load the screen reconciles with the factory (`reconcilePush`): a registration it removed is
+  registered again, and a subscription made with an older key shows as off. The page declares
+  Home Screen installation (`public/manifest.webmanifest`, standalone, and the Apple web-app meta
+  tags), which iPhone and iPad need for push. Where push can't work the screen says why instead of
   offering the switch: plain HTTP (it needs HTTPS or localhost), no push support, iPhone or iPad
   outside the home screen, notifications blocked, push off on the factory (404 on `pushKey`), a
   replica. The service worker shows only the item's kind and run (the push carries
-  `{ runId, itemId, kind }`) and opens the run on a click; it caches nothing.
+  `{ runId, itemId, kind }`) and opens the run on a click, after checking the parsed URL is this
+  origin and exactly `/` or `/runs/<run id>` (anything else opens the Inbox); it caches nothing.
 - **Context** (`/context`, `/context/$recordId`): search with words, kinds, tags, repository,
   path, level, run, and retired or superseded records; a record with its scope, relations, what
   replaced it, its body (Markdown as React elements; only `https:` and `mailto:` links) and every
@@ -203,6 +218,9 @@ every call answers `NO_TEAM` without a request). The server side is P2-38's; the
   P2-28's by a test): a note takes requester, a run summary or anything else maintainer. A
   revision names the digest the person read; on `stale_revision` nothing is saved, the form keeps
   the text, shows the revision that is current now, and saves over it only when pressed again.
+  That second save waits until the reload has landed and the new revision shows, with every field
+  it replaces (title, body, where it applies, tags), and names exactly that revision's digest
+  (`writeGate`); a reload in flight or failed holds it, with "Load it again" (P2-F52).
 
 To try it: `?data=fixtures&team=1`, then Connections, Notifications and Context in the nav. In
 ⌘K, "Simulate: Jun revises the merge-queue decision" makes an open revision stale.

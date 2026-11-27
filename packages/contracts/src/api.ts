@@ -406,6 +406,11 @@ export const TEAM_API_ROUTES = {
    * GET (`read`): one record with its revisions (`ContextRecordResponse`). POST a
    * `ContextRecordChange` (revise or retire) naming the digest the writer read: 200,
    * `ContextWriteResponse`, or 409 `stale_revision` with the current digest.
+   *
+   * A write's answer is always the revision and digest that write made, never the head at answer
+   * time (Wave 3b, P2-F50). A retried write that changed nothing answers 200 with the revision it
+   * matched in the record's history. When that match is ambiguous (the record went A, B, A), it
+   * answers 409 `stale_revision` with the current digest, and the writer reads the record again.
    */
   contextRecord: `${API_PREFIX}/context/:id`,
 } as const;
@@ -784,6 +789,12 @@ export type AccessRefusal =
   | "read_only_replica"
   /** 403: the caller is a tagged node (a worker), which is not a person. */
   | "not_a_person"
+  /**
+   * 403 (Wave 3b): this connect flow can't reach this caller. The browser flow's callback listens
+   * on the coordinator host, so a teammate elsewhere uses the device flow;
+   * `ConnectionsResponse.flows` lists the flows this caller may use.
+   */
+  | "flow_unavailable"
   /**
    * 503: this replica is still copying the coordinator's baseline of history, so anything it
    * answered could be partial; `coordinator` is where to read meanwhile.
