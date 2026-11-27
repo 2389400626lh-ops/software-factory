@@ -17,6 +17,7 @@
 import type { FactoryEvent, NodeId } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
 import {
+  BLACKBOARD_PAGE,
   type ChangeStats,
   type CompiledFactory,
   canonical,
@@ -410,5 +411,48 @@ describe("R3d M6: an MCP attempt runs only where it can run with MCP", () => {
     const plainRun = await submit(c, "acme.plain");
     const b = await take(c, sshOnly, "s-2");
     expect(b.ok && b.value?.request.runId).toBe(plainRun);
+  });
+});
+
+// ─── L1 ──────────────────────────────────────────────────────────────────────────────────────
+
+describe("R3d L1: a branch starts with the blackboard's newest page, and the cursor of older notes", () => {
+  it("gives a late branch a bounded board: the newest page, how many came before, and where they end", async () => {
+    const { c, alice, bob } = await start();
+    await submit(c, "acme.fanout");
+    const a = await alice.assigned("a-1");
+    const total = BLACKBOARD_PAGE * 2 + 20;
+    const digests: string[] = [];
+    for (let i = 1; i <= total; i++) {
+      const r = await c.dispatcher.blackboard.append("alice-mbp", a.lease.fence, {
+        text: `Note ${i}.`,
+        ...(digests.length === 0 ? {} : { previousDigest: digests.at(-1) }),
+      });
+      if (!r.ok) throw new Error(JSON.stringify(r));
+      digests.push(r.value.digest);
+    }
+    // b2 is claimed late, against the large board.
+    const b = await bob.assigned("b-1");
+    const input = b.request.inputs.find((i) => i.name === "fanout_blackboard");
+    expect(input?.type).toBe("fanout/blackboard");
+    const blob = await c.t.blobs.get(input?.hash ?? "");
+    const text = new TextDecoder().decode(blob?.content);
+    const listed = text.split("\n").filter((l) => l.startsWith("- n_"));
+    // The newest page only, in order, ending with the board's latest note.
+    expect(listed).toHaveLength(BLACKBOARD_PAGE);
+    expect(listed[0]).toContain(`Note ${total - BLACKBOARD_PAGE + 1}.`);
+    expect(listed.at(-1)).toContain(`Note ${total}.`);
+    expect(text).not.toContain("Note 1.");
+    // The board's revision (what a note is written over), how many older notes there are, and
+    // the cursor they end at: `after` it, a read gives the notes listed.
+    const olderEnd = digests[total - BLACKBOARD_PAGE - 1] ?? "";
+    expect(text).toContain(`Revision: ${digests.at(-1)}`);
+    expect(text).toContain(`${total - BLACKBOARD_PAGE} older notes`);
+    expect(text).toContain(olderEnd);
+    const after = await c.dispatcher.blackboard.read("bob-mbp", b.lease.fence, { after: olderEnd });
+    expect(after.ok && after.value.notes.map((n) => n.text)[0]).toBe(
+      `Note ${total - BLACKBOARD_PAGE + 1}.`,
+    );
+    expect(new TextEncoder().encode(text).byteLength).toBeLessThan(BLACKBOARD_PAGE * 200);
   });
 });

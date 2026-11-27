@@ -357,8 +357,16 @@ export function noteDigest(
 
 export const noteIdOf = (n: number) => `n_${String(n).padStart(2, "0")}`;
 
-/** What a branch is shown of the blackboard when its attempt starts. */
+/**
+ * The board as a branch's request carries it when the branch starts (P2-R3d L1): bounded to its
+ * newest page (`BLACKBOARD_PAGE` notes), however long the board has grown, with the board's
+ * revision (what a note is written over). When older notes came before them, it says how many,
+ * and the cursor they end at: a read from the start pages through them, and a read `after` that
+ * cursor gives the notes listed here.
+ */
 export function renderBlackboard(notes: readonly BlackboardNote[], digest?: string): string {
+  const newest = notes.slice(-BLACKBOARD_PAGE);
+  const older = notes.length - newest.length;
   const lines = [
     "# The run's blackboard",
     "",
@@ -366,8 +374,14 @@ export function renderBlackboard(notes: readonly BlackboardNote[], digest?: stri
     `Revision: ${digest ?? "none (no notes yet)"}. Name it when you append a note.`,
     "",
   ];
+  const end = older > 0 ? notes[older - 1] : undefined;
+  if (end)
+    lines.push(
+      `${older} older ${older === 1 ? "note comes" : "notes come"} before the newest ${newest.length}, shown here. Read ${older === 1 ? "it" : "them"} with \`blackboard.read\`, a page at a time from the start; ${older === 1 ? "it ends" : "they end"} at revision ${end.digest} (${end.noteId}), and a read after that revision gives the notes below.`,
+      "",
+    );
   if (notes.length === 0) lines.push("(No notes yet.)");
-  for (const n of notes) lines.push(`- ${n.noteId} (${n.branch}): ${n.text.replace(/\s+/g, " ")}`);
+  for (const n of newest) lines.push(`- ${n.noteId} (${n.branch}): ${n.text.replace(/\s+/g, " ")}`);
   return `${lines.join("\n")}\n`;
 }
 
