@@ -191,6 +191,13 @@ Between a claim and the assignment the coordinator holds a lease it hasn't hande
 - **Leases still within their TTL** renew as soon as the coordinator is back, and their grants are renewed with them. Choose a TTL longer than a restart: the default 60 s covers a process restart, not a reboot.
 - **A claim retried across the restart** releases its lease, as above.
 - **Sessions and tokens.** The git proxy's sessions live in factory-net. If factory-net restarted too, they are gone, the sandbox's pushes fail, and the attempt fails as retryable.
+- **What a restart keeps** (P2-F35, review P2-R2a H3, H4, H6):
+  - an orderly stop leaves factory-net's data plane and its grants running, as a crash does, so grants lapse on factory-net's clock either way;
+  - at startup the coordinator reclaims its data plane on the same port, keeping every grant under its original deadline and cap, and takes over exposures whose target no longer answers;
+  - the model proxy binds the port it had (kept in its lease file), so a sandbox lane opened before the restart keeps working, and each run's spend account (settled usage, with reservations in flight charged in full) comes back before its lease tokens do, so a restart never refills a budget;
+  - a coordinator's own git proxy (one machine) outlives it while any session lives, and the next start takes it over;
+  - a renewal that finds a lease's git session, data-plane grant or model token gone is answered `stale_fence` (`released`), and the attempt is offered again at once.
+- **A session's upstream credential** is refreshed only by the process that opened the session: one that outlives a restart keeps its current credential until it expires.
 - **Outbox rows are redelivered** under ADR-0018's effect rules, lookups after the ambiguity wait from this start.
 - **Timers fire late, never twice:** a timer row is finished in the transaction that appends its event.
 - **Workers keep running** to their deadlines and retry hello with backoff. Their sandboxes' model calls fail while the coordinator is down; the harnesses retry those.

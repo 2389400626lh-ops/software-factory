@@ -77,7 +77,7 @@ Not supported in Phase 2. It is a recovery, and recovery is Phase 3. What Phase 
   0. read the store's authority record before replaying, verifying against or serving it (P2-F37): a replica's copy is refused by every start, and a store bound to a team's coordinator by every start but `--agents --serve-workers`;
   1. migrate the store if it is a Phase 1 store (below);
   2. sweep the lease table: revoke the git session, the data-plane grant and the model token of every lease that expired while the coordinator was down;
-  3. open the data plane and the sync and worker listeners;
+  3. open the data plane and the sync and worker listeners, reclaiming the data plane and any exposure factory-net still holds for this coordinator (ADR-0014, "What a restart keeps"); worker calls are served on the Unix socket and the tailnet only, never on the HTTPS listener, which serves replica sync and device enrollment;
   4. start the outbox, under the ambiguity wait (below).
 - **Leases still within their TTL** renew as soon as the coordinator is back. The default TTL of 60 s covers a process restart, not a reboot.
 - **Timers fire late, never twice:** a timer row is finished in the transaction that appends its event.
