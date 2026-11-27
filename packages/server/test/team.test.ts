@@ -340,13 +340,36 @@ describe("team transports", () => {
     h.snapshot(null);
     const cmd = { kind: "initialize", id: owner, github: { kind: "github", login: "sam", id: 42 } };
     const init = () => wire(TEAM_API_ROUTES.users, "POST", cmd, false);
-    expect((await h.app.fetch(init())).status).toBe(404);
+    expect((await h.app.fetch(init())).status).toBe(403);
+    expect((await h.peer(TEAM_API_ROUTES.users, "POST", cmd)).status).toBe(403);
+    expect(
+      (
+        await h.app.fetchOn("owner_socket")(
+          wire(
+            TEAM_API_ROUTES.users,
+            "POST",
+            { kind: "set_roles", id: owner, roles: ["admin"] },
+            false,
+          ),
+        )
+      ).status,
+    ).toBe(404);
+    expect(
+      (await h.app.fetchOn("owner_socket")(wire(TEAM_API_ROUTES.loginCode, "POST", {}, false)))
+        .status,
+    ).toBe(404);
     expect((await h.app.fetchOn("owner_socket")(init())).status).toBe(202);
     expect(h.team.changeDirectory).toHaveBeenCalledWith(
       { ...cmd, authenticatedBy: { kind: "owner_socket" } },
       { kind: "user", id: owner },
       expect.any(String),
     );
+    h.snapshot(directory());
+    const duplicate = await h.app.fetchOn("owner_socket")(init());
+    expect(duplicate.status).toBe(409);
+    expect(await duplicate.json()).toMatchObject({ code: "duplicate", ok: false });
+    expect((await h.app.fetch(init())).status).toBe(403);
+    expect(h.team.changeDirectory).toHaveBeenCalledTimes(1);
   });
 
   it("serves a read replica only to its own owner, through baseline and login", async () => {

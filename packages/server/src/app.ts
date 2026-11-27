@@ -26,11 +26,12 @@ import {
   type WorkItemCreated,
 } from "@agentrail/contracts";
 import { type Context, Hono } from "hono";
+import type { TeamCommand } from "../../directory/src/index.ts";
 import { BlobUnavailable } from "../../sync/src/blobs.ts";
 import type { BlobStore, Coordinator, WorkItemRequest } from "../../workflow/src/contract.ts";
 import { directoryCommand } from "./directory-request.ts";
 import { blobPolicies } from "./policies.ts";
-import { isRefusal, parseAction, parseWorkItem, SHA256 } from "./requests.ts";
+import { isRecord, isRefusal, parseAction, parseWorkItem, SHA256 } from "./requests.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
 import { type SseOptions, sseHub } from "./sse.ts";
 import { notBuiltPage, serveStatic } from "./static.ts";
@@ -202,11 +203,50 @@ export function createApp(options: AppOptions) {
   });
 
   if (team) {
+    async function changeDirectory(
+      c: Context,
+      command: TeamCommand,
+      actor: Principal,
+      authenticatedBy: DirectoryAuthentication,
+    ) {
+      if (!team?.changeDirectory) return error(c, 501, "directory changes unavailable");
+      const result = await team.changeDirectory(
+        { ...command, authenticatedBy },
+        actor,
+        c.req.header("idempotency-key") ?? randomUUID(),
+      );
+      if (!result.ok)
+        return result.error === "role_required"
+          ? denied(c, "role_required", "directory.manage")
+          : c.json({ ok: false, error: result.error, code: result.error }, 409);
+      return c.json({ ok: true }, 202);
+    }
     app.use("*", async (c, next) => {
       const listener = c.env?.listener ?? "loopback";
+      const directoryPost = c.req.path === TEAM_API_ROUTES.users && c.req.method === "POST";
+      const input = directoryPost ? await jsonBody(c) : undefined;
+      const initializing = input?.ok && isRecord(input.value) && input.value.kind === "initialize";
+      if (initializing && listener !== "owner_socket") return denied(c, "role_required");
       if (team.replica && listener === "tailnet") return denied(c, "unauthenticated");
       const snapshot = team.replica ? undefined : await team.directory();
       const teamMode = Boolean(team.replica || snapshot);
+      if (initializing && !team.replica) {
+        if (snapshot)
+          return c.json(
+            { ok: false, error: "directory already initialized", code: "duplicate" },
+            409,
+          );
+        const command = directoryCommand(input.value);
+        if (command?.kind !== "initialize")
+          return error(c, 400, "invalid directory initialization");
+        return changeDirectory(
+          c,
+          command,
+          { kind: "user", id: command.id },
+          { kind: "owner_socket" },
+        );
+      }
+      if (directoryPost && !teamMode) return error(c, 404, "no team directory");
       if (c.req.path === TEAM_API_ROUTES.loginCode && c.req.method === "POST") {
         if (!teamMode) return error(c, 404, "no team directory");
         if (listener !== "owner_socket") return denied(c, "role_required");
@@ -235,6 +275,15 @@ export function createApp(options: AppOptions) {
       const current = await team.directory();
       const caller = resolveCaller(team, current, auth.proof, auth.via);
       if (!caller?.view.can(caller.actor, "read")) return denied(c, "unauthenticated");
+      if (input) {
+        if (!caller.view.can(caller.actor, "directory.manage"))
+          return denied(c, "role_required", "directory.manage");
+        if (!input.ok) return input.response;
+        const command = directoryCommand(input.value);
+        if (!command || command.kind === "initialize")
+          return error(c, 400, "invalid directory command");
+        return changeDirectory(c, command, caller.actor, caller.proof);
+      }
       c.set("caller", caller);
       return next();
     });
@@ -245,33 +294,6 @@ export function createApp(options: AppOptions) {
       const head = await source.head();
       if (head) c.header(HEAD_HEADER, head);
       return c.json(directoryResponse(caller, caller.snapshot));
-    });
-    app.post(TEAM_API_ROUTES.users, async (c) => {
-      const caller = c.get("caller");
-      if (!caller && c.env?.listener !== "owner_socket") return error(c, 404, "no team directory");
-      if (caller && !caller.view.can(caller.actor, "directory.manage"))
-        return denied(c, "role_required", "directory.manage");
-      const parsed = await jsonBody(c);
-      if (!parsed.ok) return parsed.response;
-      const command = directoryCommand(parsed.value);
-      if (!command) return error(c, 400, "invalid directory command");
-      if (command.kind === "initialize" && c.env?.listener !== "owner_socket")
-        return denied(c, "role_required");
-
-      if (!team.changeDirectory) return error(c, 501, "directory changes unavailable");
-      const actor =
-        command.kind === "initialize" ? { kind: "user" as const, id: command.id } : caller?.actor;
-      if (!actor) return error(c, 404, "no team directory");
-      const result = await team.changeDirectory(
-        { ...command, authenticatedBy: caller?.proof ?? { kind: "owner_socket" } },
-        actor,
-        c.req.header("idempotency-key") ?? randomUUID(),
-      );
-      if (!result.ok)
-        return result.error === "role_required"
-          ? denied(c, "role_required", "directory.manage")
-          : c.json({ ok: false, error: result.error, code: result.error }, 409);
-      return c.json({ ok: true }, 202);
     });
     app.get(TEAM_API_ROUTES.nodes, async (c) => {
       const caller = c.get("caller");
