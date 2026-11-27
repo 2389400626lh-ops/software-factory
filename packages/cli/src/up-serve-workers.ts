@@ -9,7 +9,7 @@
  * | identity | `coordinatorIdentity` (coordinator-identity.ts): the node id kept in the state directory, the machine's key; core binds the store to it |
  * | lease access | the git proxy's sessions, a model-proxy token per lease (`mt:<leaseId>`), factory-net's data-plane grants on the tailnet |
  * | sync listener | `<state dir>/sync.sock` (0600, `unixListener`), and with `--tailnet-socket` a private socket factory-net exposes on `--sync-port` (`tailnetListener`) |
- * | routes | `syncRoutes` over core's commit log (`sourceLog`), and `workerRoutes` over the dispatcher, re-proving a worker's grant before an assignment with `reauthenticateWith` |
+ * | routes | `syncRoutes` over core's commit log (`sourceLog`), and `workerRoutes` over the dispatcher, re-proving a worker's grant before an assignment with `reauthenticateWith`; the device-key HTTPS listener serves `syncRoutes` only, and refuses every worker route (`noWorkersOverHttps`): it has no data plane |
  * | authentication | the Unix socket's owner (every pool, both roles), or WhoIs on the tailnet with the directory as it stands now |
  *
  * **Startup order** (ADR-0018, "Restart"):
@@ -38,14 +38,17 @@ import type { CoreSource, TeamOptions } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
 import {
   type CoreLog,
+  errorResponse,
   fileNodeKeys,
   type PeerAddress,
   type PeerAuthenticator,
   type PeerListener,
   type PeerSeen,
   reauthenticateWith,
+  SYNC_ROUTES,
   type SyncRoutes,
   sourceLog,
+  syncError,
   syncRoutes,
   syncServer,
   tailnetAuthenticator,
@@ -419,6 +422,23 @@ export async function tailnetHosts(
   return [...new Set(names)].map((name) => (port === 80 ? name : `${name}:${port}`));
 }
 
+/**
+ * The worker routes on the device-key HTTPS listener: refused, every one. A worker's sandboxes
+ * need the coordinator's data plane for their git and model traffic, which only the Unix socket
+ * (this host) and the tailnet (factory-net's) have, so an attempt claimed here couldn't run.
+ */
+export const noWorkersOverHttps: SyncRoutes = {
+  prefix: SYNC_ROUTES.worker,
+  async handle() {
+    return errorResponse(
+      syncError(
+        "forbidden",
+        "this coordinator serves workers over its Unix socket and the tailnet, where its data plane is; its HTTPS listener serves replicas and device enrollment only",
+      ),
+    );
+  },
+};
+
 export type ServingWorkers = {
   identity: CoordinatorIdentity;
   /** Where workers and replicas reach this coordinator. */
@@ -532,17 +552,16 @@ export async function startServeWorkers(input: {
         ),
       );
     }
-    // Device-key HTTPS (P2-23): its own authenticator and the node-admin socket beside it.
+    // Device-key HTTPS (P2-23): its own authenticator and the node-admin socket beside it. It
+    // serves replicas and device enrollment only: it has no data plane for a worker's sandboxes,
+    // so a worker's call is refused before the dispatcher sees it (P2-R2a M2).
     const https = plan.https;
     if (https) {
       const up = await wireDeviceCoordinator({
         stateDir: input.stateDir,
         engine: engine.core as unknown as Parameters<typeof wireDeviceCoordinator>[0]["engine"],
         tls: https,
-        routes: (reauthenticate) => [
-          syncRoutes({ log, blobs, onPeer }),
-          workerRoutes(known.observe(input.scheduler.workers), { reauthenticate }),
-        ],
+        routes: () => [syncRoutes({ log, blobs, onPeer }), noWorkersOverHttps],
         signal: stop.signal,
       });
       closing.push(up.closed);

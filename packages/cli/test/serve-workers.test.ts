@@ -5,6 +5,7 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import {
@@ -14,8 +15,9 @@ import {
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
 import { send } from "@agentrail/net";
+import { deviceKey, httpsTransport, workerClient } from "@agentrail/sync";
 import { afterEach, describe, expect, it } from "vitest";
-import { nodeCommand } from "../src/node.ts";
+import { nodeCommand, readDeviceProfile } from "../src/node.ts";
 import { type ReplicaStarted, replicaServer, startReplica } from "../src/replica.ts";
 import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
 import {
@@ -404,7 +406,7 @@ describe("factory up --serve-workers with workers in other processes", () => {
   }, 180_000);
 
   (hasOpenssl ? it : it.skip)(
-    "a replica joined with a device key follows the coordinator over HTTPS, with no tailnet",
+    "over HTTPS with device keys, with no tailnet: a replica follows the coordinator, and an enrolled worker is refused before dispatch",
     async () => {
       h = await crossProcessHarness();
       const tls = selfSigned(h.dir);
@@ -414,7 +416,6 @@ describe("factory up --serve-workers with workers in other processes", () => {
         heartbeatMs: 1000,
         extra: { httpsPort: port, tlsCert: tls.cert, tlsKey: tls.key },
       });
-      await h.worker("a");
       const init = await postOwner(join(h.stateDir, "owner.sock"), TEAM_API_ROUTES.users, {
         kind: "initialize",
         id: "tester.owner",
@@ -422,18 +423,70 @@ describe("factory up --serve-workers with workers in other processes", () => {
       });
       expect(init).toMatchObject({ ok: true, value: { status: 202 } });
       h.readAsOwner();
+      const origin = `https://127.0.0.1:${port}`;
+      const ca = readFileSync(tls.cert);
+      // An attempt is ready, and no worker is on the Unix socket yet.
       const issue = h.issue("Over HTTPS");
       const runId = await h.runOf(issue.number);
-      await runFinished(h, runId);
+      // A worker device enrolled over HTTPS, with the worker role and the pool (P2-R2a M2): the
+      // HTTPS listener has no data plane, so its calls are refused before the dispatcher.
+      const workerToken = await nodeCommand(
+        { kind: "token", role: "worker", pools: ["workers"], stateDir: h.stateDir },
+        { cwd: h.dir },
+      );
+      expect(workerToken).toMatchObject({ code: 0 });
+      const laptopWorker = join(h.dir, "laptop-worker");
+      // Its own node id: the replica below joins from this host too, under the host's name.
+      await mkdir(laptopWorker, { recursive: true, mode: 0o700 });
+      await writeFile(
+        join(laptopWorker, "device-origin.json"),
+        JSON.stringify({ node: "laptop-worker", origin }),
+        { mode: 0o600 },
+      );
+      expect(
+        await nodeCommand(
+          { kind: "join", origin, token: workerToken.stdout.trim(), stateDir: laptopWorker },
+          { cwd: h.dir, ca },
+        ),
+      ).toMatchObject({ code: 0 });
+      const device = await readDeviceProfile(laptopWorker);
+      const overHttps = workerClient({
+        transport: httpsTransport({ node: device.node, key: await deviceKey(laptopWorker), ca }),
+        coordinator: { transport: "https", origin },
+      });
+      const refused = {
+        ok: false,
+        error: { code: "not_allowed", message: expect.stringContaining("HTTPS listener") },
+      };
+      expect(
+        await overHttps.hello(device.node, {
+          protocol: 1,
+          version: "test",
+          pools: ["workers"],
+          providers: ["local"],
+          harnesses: ["claude-code"],
+          capacity: { agents: 1 },
+        }),
+      ).toMatchObject(refused);
+      expect(
+        await overHttps.claim(
+          device.node,
+          { claimId: "https-claim-1", free: 1, pools: ["workers"], waitMs: 1000 },
+          AbortSignal.timeout(15_000),
+        ),
+      ).toMatchObject(refused);
+      // The lease table is as it was: nothing granted, the attempt still waiting.
+      expect(grantedTo(await h.detail(runId))).toEqual([]);
+      await h.worker("a");
+      const done = await runFinished(h, runId);
+      expect(grantedTo(done)).toEqual(["worker-a"]);
       // The owner mints a join token on the coordinator's node-admin socket; the laptop joins.
       const token = await nodeCommand(
         { kind: "token", role: "replica", pools: [], stateDir: h.stateDir },
         { cwd: h.dir },
       );
       expect(token).toMatchObject({ code: 0 });
-      const origin = `https://127.0.0.1:${port}`;
       const laptop = join(h.dir, "laptop");
-      const ca = readFileSync(tls.cert);
       const joined = await nodeCommand(
         { kind: "join", origin, token: token.stdout.trim(), stateDir: laptop },
         { cwd: h.dir, ca },
