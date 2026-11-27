@@ -59,6 +59,11 @@ export type PushEnv = {
   userAgent?: string;
   /** Launched from the home screen (`display-mode: standalone`) */
   standalone?: boolean;
+  /**
+   * Waits between lookups of the browser's subscription when one fails (R3d M4); a timer by
+   * default, injected under test
+   */
+  sleep?: (ms: number) => Promise<void>;
 };
 
 export const SW_URL = "/sw.js";
@@ -155,21 +160,69 @@ export type PushState =
   /** `note`: why it is off though this browser had subscribed (the factory's key changed) */
   | { on: false; note?: string }
   /**
+   * The browser couldn't say whether it is subscribed (its service worker or push manager threw,
+   * every time it was asked): not "off", since it may well be on, and the factory's registration
+   * is kept (R3d M4). Checking again asks once more.
+   */
+  | { on: false; unknown: true; note: string }
+  /**
    * `registrationId` is undefined when this browser lost it (cleared storage); `note` says when
    * the factory couldn't confirm the registration (`reconcilePush`)
    */
   | { on: true; endpoint: string; registrationId?: string; note?: string };
 
-/** Is this browser subscribed, and under which registration? Never asks for permission. */
-export async function pushState(env: PushEnv): Promise<PushState> {
-  if (!pushAvailability(env).ok || !env.serviceWorker) return { on: false };
-  const reg = await env.serviceWorker.getRegistration("/").catch(() => undefined);
-  const sub = await reg?.pushManager.getSubscription().catch(() => null);
+/**
+ * This browser's subscription: `null` only when the browser answered that it has none (no service
+ * worker registered for the app, or a registration without a subscription); `undefined` when it
+ * couldn't say (a lookup threw). One lookup, no retry.
+ */
+async function lookupSub(env: PushEnv): Promise<PushSub | null | undefined> {
+  try {
+    const reg = await env.serviceWorker?.getRegistration("/");
+    return (await reg?.pushManager.getSubscription()) ?? null;
+  } catch {
+    return undefined;
+  }
+}
+
+/** How often the subscription is looked up before the browser's state counts as unknown. */
+export const LOOKUP_TRIES = 3;
+const LOOKUP_PAUSE_MS = 250;
+const timer = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * This browser's subscription, asking again after a lookup that threw (R3d M4): a service worker
+ * that is still starting, or a push manager that failed once, is not an answer. `undefined` once
+ * every try threw.
+ */
+async function currentSub(env: PushEnv): Promise<PushSub | null | undefined> {
+  const sleep = env.sleep ?? timer;
+  for (let i = 1; ; i++) {
+    const sub = await lookupSub(env);
+    if (sub !== undefined || i >= LOOKUP_TRIES) return sub;
+    await sleep(LOOKUP_PAUSE_MS * i);
+  }
+}
+
+export const STATE_UNKNOWN =
+  "The browser couldn't say whether it is subscribed, so the factory keeps this browser's registration. Check again in a moment.";
+
+/** The state for a subscription the browser named (or none), with the kept registration id. */
+function stateOf(sub: PushSub | null, storage: StorageLike | undefined): PushState {
   if (!sub) return { on: false };
-  const stored = readStored(env.storage);
+  const stored = readStored(storage);
   return stored?.endpoint === sub.endpoint
     ? { on: true, endpoint: sub.endpoint, registrationId: stored.id }
     : { on: true, endpoint: sub.endpoint };
+}
+
+/** Is this browser subscribed, and under which registration? Never asks for permission. */
+export async function pushState(env: PushEnv): Promise<PushState> {
+  if (!pushAvailability(env).ok || !env.serviceWorker) return { on: false };
+  const sub = await currentSub(env);
+  return sub === undefined
+    ? { on: false, unknown: true, note: STATE_UNKNOWN }
+    : stateOf(sub, env.storage);
 }
 
 type PushClient = Pick<FactoryClient, "pushKey" | "registerPush" | "unregisterPush">;
@@ -237,16 +290,6 @@ export async function turnOnPush(env: PushEnv, client: PushClient): Promise<Resu
   };
 }
 
-/** This browser's subscription, if any; `undefined` when the browser couldn't say. */
-async function currentSub(env: PushEnv): Promise<PushSub | null | undefined> {
-  try {
-    const reg = await env.serviceWorker?.getRegistration("/");
-    return (await reg?.pushManager.getSubscription()) ?? null;
-  } catch {
-    return undefined;
-  }
-}
-
 export const STILL_SUBSCRIBED =
   "This browser is still subscribed, so the factory may still send here. Try again; if it keeps failing, block notifications for this site in the browser's settings.";
 
@@ -301,24 +344,29 @@ export const KEY_CHANGED =
 /**
  * This browser's push state, checked with the factory (P2-R3c M3), for the settings screen on load.
  * `pushState` reads only the browser, which can outlive the factory's side:
- * - no subscription: off, and a registration still kept for it is removed;
+ * - the browser couldn't say whether it is subscribed, even asked again (R3d M4): unknown, and
+ *   nothing is removed, since a lookup that threw is not an absence;
+ * - no subscription, as the browser answered: off, and a registration still kept for it is
+ *   removed;
  * - a subscription made with another key than the factory's now: off, with `KEY_CHANGED`;
  * - otherwise the subscription is registered again (the factory keeps one per endpoint, so this
  *   restores one it removed and changes nothing else), and the new id is kept. When the factory
  *   can't be asked, the browser's state stands, with a note.
  */
 export async function reconcilePush(env: PushEnv, client: PushClient): Promise<PushState> {
-  const state = await pushState(env);
   const stored = readStored(env.storage);
-  if (!state.on) {
+  // Where push can't work here at all (insecure, unsupported, blocked), nothing reaches this
+  // browser: what is kept for it goes
+  const sub = pushAvailability(env).ok ? await currentSub(env) : null;
+  if (sub === undefined) return { on: false, unknown: true, note: STATE_UNKNOWN };
+  const state = stateOf(sub, env.storage);
+  if (!sub) {
     if (stored) {
       const r = await client.unregisterPush(stored.id);
       if (r.ok) writeStored(env.storage, undefined);
     }
     return state;
   }
-  const sub = await currentSub(env);
-  if (!sub) return { on: false };
   const key = await client.pushKey();
   if (!key.ok)
     return key.error === PUSH_OFF

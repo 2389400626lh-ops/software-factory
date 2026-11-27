@@ -7,7 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ReasonInput } from "@/components/agent/ReasonInput";
 import { RetryEffectBody, RetryEffectFooter } from "@/components/agent/RetryEffect";
 import { GateSummary, RiskBadge, RunStateBadge, StageRail } from "@/components/bits";
-import { ConnectFlow } from "@/components/team/ConnectFlow";
+import { ConnectDialog } from "@/components/team/ConnectDialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog } from "@/components/ui/dialog";
@@ -26,12 +26,10 @@ import {
   useNow,
   usePeople,
   useRuns,
-  useViewer,
 } from "@/data/react";
 import { minutes, money, plural, relative } from "@/lib/format";
 import { frictionFor } from "@/model/approval";
 import { checkBulkApprove } from "@/model/bulk";
-import { neededScope } from "@/model/connections";
 import {
   type Availability,
   MIN_REASON,
@@ -50,13 +48,7 @@ import {
   toggleSelected,
   triageOrder,
 } from "@/model/inbox";
-import {
-  CONNECTION_RECHECK_S,
-  connectionHelp,
-  type EffectKey,
-  effectKeyOf,
-  phaseOf,
-} from "@/model/phase";
+import { type EffectKey, effectKeyOf, phaseOf } from "@/model/phase";
 import { BLOCKED } from "@/model/states";
 import type { InboxItem, Principal, RunSummary, SemanticState } from "@/model/types";
 import { usePrefs } from "@/theme/prefs";
@@ -856,81 +848,6 @@ function RetryEffectDialog({
       footer={<RetryEffectFooter effect={effect} onClose={onClose} onSend={onSend} />}
     >
       <RetryEffectBody effect={effect} />
-    </Dialog>
-  );
-}
-
-/**
- * A run blocked `needs_connection` (P2-24): which server, how to connect it, and that the engine
- * checks again every minute and as soon as a connection changes. "Check again" sends `retry`,
- * which checks now. In team mode the dialog starts the Connect flow for the named server
- * (P2-33); solo mode, and a block that names no server, keep `factory connect`.
- */
-function ConnectDialog({
-  item,
-  onClose,
-  onCheck,
-}: {
-  item: InboxItem;
-  onClose: () => void;
-  onCheck: () => void;
-}) {
-  const help = connectionHelp(item);
-  const viewer = useViewer();
-  const [busy, setBusy] = useState(false);
-  const flow = viewer.mode === "team" && help?.server !== undefined;
-  // Whose grant the run needs, as the block says (Wave 3b), never read from its sentence
-  const need = neededScope(item.blocked);
-  if (flow && help?.server)
-    return (
-      <Dialog
-        open
-        onOpenChange={(o) => !o && onClose()}
-        title={`Connect ${help.server}`}
-        description={`${item.title}: ${item.blocked?.detail ?? ""}`}
-        footer={
-          <>
-            <Button variant="secondary" onClick={onClose}>
-              Close
-            </Button>
-            <Button variant="primary" onClick={onCheck} disabled={busy} data-check-connections>
-              Check again
-            </Button>
-          </>
-        }
-      >
-        <div className="sf-stack" data-needs-connection={help.server}>
-          <ConnectFlow server={help.server} {...(need ? { scope: need } : {})} onBusy={setBusy} />
-          <p className="sf-muted">
-            The factory checks again every {CONNECTION_RECHECK_S} seconds, and as soon as a
-            connection changes; "Check again" checks now. Or, on the factory's machine, run{" "}
-            <code>{help.command}</code>.
-          </p>
-        </div>
-      </Dialog>
-    );
-  return (
-    <Dialog
-      open
-      onOpenChange={(o) => !o && onClose()}
-      title={help?.server ? `Connect ${help.server}` : "Connect the server this run needs"}
-      description={`${item.title}: ${item.blocked?.detail ?? ""}`}
-      footer={
-        <>
-          <Button variant="secondary" onClick={onClose}>
-            Close
-          </Button>
-          <Button variant="primary" onClick={onCheck} data-check-connections>
-            Check again
-          </Button>
-        </>
-      }
-    >
-      <div className="sf-stack" data-needs-connection={help?.server ?? ""}>
-        <p>On the factory's machine, run:</p>
-        <pre className="sf-mono">{help?.command}</pre>
-        <p className="sf-muted">{help?.text}</p>
-      </div>
     </Dialog>
   );
 }
