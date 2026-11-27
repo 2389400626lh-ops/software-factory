@@ -25,9 +25,10 @@ const run = promisify(execFile);
 const component = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
 const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const branchId = /^b[1-9][0-9]*$/;
-const sessionMs = 10 * 60_000;
 const integrationMs = 12 * 60_000;
 const scratchPrefix = "factory-integrate-";
+const cacheName = /^repo-.+\.git$/;
+const cacheRunRef = /^refs\/factory-cache\/(?:runs|remote\/refs\/heads\/factory)\/([^/]+)\//;
 const author = { name: "Factory", email: "factory@localhost" };
 
 const fail = (code: string, message: string, retryable = false) => ({
@@ -62,7 +63,7 @@ function validRequest(request: IntegrationRequest): boolean {
   );
 }
 
-function gitIn(cwd: string, signal: AbortSignal, gitDir?: string, remoteUrl?: string) {
+function gitCommand(cwd: string, signal: AbortSignal, gitDir?: string, remoteUrl?: string) {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
     HOME: cwd,
@@ -89,24 +90,33 @@ function gitIn(cwd: string, signal: AbortSignal, gitDir?: string, remoteUrl?: st
           GIT_CONFIG_VALUE_0: remoteUrl,
         }),
   };
-  return async (...args: string[]) =>
-    (
-      await run(
-        "git",
-        [
-          "-c",
-          "core.hooksPath=/dev/null",
-          "-c",
-          "protocol.allow=never",
-          "-c",
-          "protocol.http.allow=always",
-          "-c",
-          "http.followRedirects=false",
-          ...args,
-        ],
-        { cwd, env, signal, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 },
-      )
-    ).stdout;
+  return async (args: string[], input?: string) => {
+    const result = run(
+      "git",
+      [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.http.allow=always",
+        "-c",
+        "http.followRedirects=false",
+        ...args,
+      ],
+      { cwd, env, signal, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 },
+    );
+    if (input !== undefined) {
+      // Git's exit status handles a failed transaction, including when it closes stdin early.
+      result.child.stdin?.on("error", () => {}).end(input);
+    }
+    return (await result).stdout;
+  };
+}
+
+function gitIn(cwd: string, signal: AbortSignal, gitDir?: string, remoteUrl?: string) {
+  const execute = gitCommand(cwd, signal, gitDir, remoteUrl);
+  return (...args: string[]) => execute(args);
 }
 
 type Git = ReturnType<typeof gitIn>;
@@ -140,16 +150,51 @@ const absent = (error: unknown) =>
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-/** Call before the coordinator starts integrations. The persistent bare caches are kept. */
-export async function sweepGitIntegrationScratch(cacheDir: string): Promise<void> {
+type IsRunFinished = (runId: string) => boolean | Promise<boolean>;
+
+async function removeCacheLocks(dir: string): Promise<void> {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) await removeCacheLocks(path);
+    else if (entry.isFile() && entry.name.endsWith(".lock")) await rm(path, { force: true });
+  }
+}
+
+async function pruneCacheRefs(repo: string, isRunFinished: IsRunFinished): Promise<void> {
+  const git = gitCommand(repo, AbortSignal.timeout(integrationMs), repo);
+  const refs = await git(["for-each-ref", "--format=%(refname)", "refs/factory-cache/"]);
+  const finished = new Map<string, boolean>();
+  const deletes = [];
+  for (const ref of refs.split("\n")) {
+    // Old SHA-only pins carry no run id. Keep them for retries from older coordinators.
+    const runId = cacheRunRef.exec(ref)?.[1];
+    if (!runId) continue;
+    if (!finished.has(runId)) finished.set(runId, await isRunFinished(runId));
+    if (finished.get(runId)) deletes.push(`delete ${ref}\n`);
+  }
+  if (deletes.length > 0) await git(["update-ref", "--no-deref", "--stdin"], deletes.join(""));
+}
+
+/** Call before integrations start, with exclusive ownership of the coordinator state. */
+export async function sweepGitIntegrationScratch(
+  cacheDir: string,
+  isRunFinished?: IsRunFinished,
+): Promise<void> {
   const entries = await readdir(cacheDir, { withFileTypes: true }).catch((error: unknown) => {
     if (absent(error)) return [];
     throw error;
   });
   await Promise.all(
     entries
-      .filter((entry) => entry.isDirectory() && entry.name.startsWith(scratchPrefix))
-      .map((entry) => rm(join(cacheDir, entry.name), { recursive: true, force: true })),
+      .filter((entry) => entry.isDirectory())
+      .map(async ({ name }) => {
+        const path = resolve(cacheDir, name);
+        if (name.startsWith(scratchPrefix)) await rm(path, { recursive: true, force: true });
+        else if (cacheName.test(name)) {
+          await removeCacheLocks(path);
+          if (isRunFinished) await pruneCacheRefs(path, isRunFinished);
+        }
+      }),
   );
 }
 
@@ -186,16 +231,18 @@ async function prepareCache(root: string, gitDir: string, format: string, signal
   }
 }
 
-async function acquireCommits(git: Git, ids: Set<string>, refs: Map<string, string>) {
+async function acquireCommits(
+  git: Git,
+  runId: string,
+  ids: Set<string>,
+  refs: Map<string, string>,
+) {
   const missing = new Set<string>();
   for (const sha of ids) {
     if ((await git("cat-file", "-t", sha).catch(() => "")).trim() !== "commit") missing.add(sha);
   }
-  if (missing.size === 0) return true;
-
-  // Keep fetched commits reachable for Git's next fetch negotiation and for retries after a
-  // branch ref moves. Fetch advertised tips by name, then ask for any exact SHA still missing.
-  const pin = (sha: string) => `refs/factory-cache/commits/${sha}`;
+  // Fetch advertised tips by name, then ask for any exact SHA still missing.
+  const pin = (sha: string) => `refs/factory-cache/runs/${runId}/commits/${sha}`;
   const advertised = [...refs].filter(([, sha]) => missing.has(sha));
   const fetch = (specs: string[]) =>
     git(
@@ -219,8 +266,9 @@ async function acquireCommits(git: Git, ids: Set<string>, refs: Map<string, stri
     if ((await git("cat-file", "-t", sha).catch(() => "")).trim() !== "commit") exact.push(sha);
   }
   if (exact.length > 0) await fetch(exact.map((sha) => `${sha}:${pin(sha)}`));
-  for (const sha of missing) {
-    if ((await git("cat-file", "-t", sha)).trim() !== "commit") return false;
+  // Pin even the commits already in the cache, which may be reachable only from another run.
+  for (const sha of ids) {
+    if (missing.has(sha) && (await git("cat-file", "-t", sha)).trim() !== "commit") return false;
     await git("update-ref", pin(sha), sha);
   }
   return true;
@@ -381,7 +429,8 @@ export function createGitBranchIntegrator(options: GitBranchIntegratorOptions): 
           credential: (refresh) =>
             options.gitCredential(request.repo, AbortSignal.any([refresh, signal])),
           reach: "loopback",
-          expiresAt: Date.now() + sessionMs,
+          // The integration timer already started before preparing the repository.
+          expiresAt: Date.now() + integrationMs,
         });
         if (!session.ok) return failure;
         sessionId = session.value.id;
@@ -436,7 +485,7 @@ export function createGitBranchIntegrator(options: GitBranchIntegratorOptions): 
         const base = request.baseSha;
         const ids = new Set([base, ...heads]);
         if (oldHead) ids.add(oldHead);
-        if (!(await acquireCommits(git, ids, refs)))
+        if (!(await acquireCommits(git, request.runId, ids, refs)))
           return fail("invalid_integration", "The recorded revisions must name commits");
 
         failure = fail("merge_failed", "Could not merge the partition commits");
