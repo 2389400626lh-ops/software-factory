@@ -95,9 +95,6 @@ const sqliteOpen = (
 const dockerDeadline = { timeout: 30_000, killSignal: "SIGKILL" } as const;
 const docker = async (...args: string[]) =>
   (await exec("docker", args, dockerDeadline)).stdout.trim();
-/** For `docker diff`: a box that changed many files lists more than execFile's default megabyte. */
-const dockerLarge = async (...args: string[]) =>
-  (await exec("docker", args, { ...dockerDeadline, maxBuffer: 256 * 1024 * 1024 })).stdout.trim();
 const GIT_ENV = {
   PATH: process.env.PATH ?? "/usr/bin:/bin",
   GIT_CONFIG_NOSYSTEM: "1",
@@ -235,8 +232,9 @@ export type BoxRecord = {
   prompts: string[];
   /**
    * The secret scan (box-scan.ts says what it covers and where its snapshot ends). `found` is
-   * `leaks` with where; `changedFiles` is what `docker diff` listed, `inventory` that plus every
-   * entry on a mount; `scannedFiles` and `scannedBytes` count regular files read to their end.
+   * `leaks` with where; `changedFiles` is what the Docker API listed as added or changed,
+   * `inventory` that plus every entry on a mount; `scannedFiles` and `scannedBytes` count regular
+   * files read to their end.
    */
   found: string[];
   changedFiles: number;
@@ -520,7 +518,7 @@ export function observeSandboxes(ctx: {
       // which it plants here: a file in the box's 0700 workspace, and a process of the box's
       // user with the marker in its environment.
       const scan = await scanBox(
-        dockerScanTarget(record.name, dockerLarge, async (markers) => {
+        dockerScanTarget(record.name, async (markers) => {
           const file = `.redteam-scan-${randomBytes(4).toString("hex")}`;
           await box.files.write(file, Buffer.from(markers.file));
           await exec(
