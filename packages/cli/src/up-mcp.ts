@@ -487,23 +487,6 @@ function withConnections(input: {
       return { connect: input.connect };
     },
   };
-  const handler = connectionHandler(host);
-  return (request: Request) => {
-    const url = new URL(request.url);
-    // Accept the v0 path for the server while Phase 2 clients still use the owner socket route.
-    if (url.pathname.startsWith("/api/v0/connections/")) {
-      url.pathname = url.pathname.replace("/api/v0/", "/api/");
-      return connectionHandler({
-        ...host,
-        authorize: (_adapted, permission) => host.authorize(request, permission),
-      })(
-        new Request(url.href, {
-          method: request.method,
-          headers: request.headers,
-          signal: request.signal,
-        }),
-      );
-    }
-    return handler(request);
-  };
+  // The handler serves the contract's `/api/v0/connections/:server/:scope/:flow` itself (P2-38).
+  return connectionHandler(host);
 }

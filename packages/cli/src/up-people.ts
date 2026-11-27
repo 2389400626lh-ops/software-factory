@@ -1,0 +1,232 @@
+import { join } from "node:path";
+import type { ApprovalInboxItem, Principal } from "@agentrail/contracts";
+import {
+  createPushIntake,
+  openPushAdmissionStore,
+  type PushIntakeOptions,
+} from "@agentrail/intake";
+import {
+  createFilePushSubscriptions,
+  createVapidSigner,
+  createWebhookSender,
+  createWebPushNotifier,
+  type NotificationRoute,
+  type NotificationTransport,
+  type PushSubscriptions,
+  type VapidSigner,
+  type WebhookSender,
+} from "@agentrail/notify";
+import type { PolicyBook, ReadModelSource } from "@agentrail/server";
+import {
+  createSlackApp,
+  createSocketModeClient,
+  runUrl,
+  slackWebApi,
+  systemClock,
+  type WebSocketLike,
+} from "@agentrail/slack";
+import type { Coordinator, DirectoryView } from "@agentrail/workflow";
+import { type LinkWriter, peopleLinks } from "./up-people-links.ts";
+import { peopleOutbox } from "./up-people-outbox.ts";
+
+export { peopleDirectoryDomain } from "./up-people-links.ts";
+export type PeoplePush = {
+  publicKey: string;
+  vapid: VapidSigner;
+  subscriptions: PushSubscriptions;
+};
+export type PeopleOptions = {
+  stateDir: string;
+  owner: Principal;
+  webBaseUrl: string;
+  source: ReadModelSource & { sync?: () => Promise<number> };
+  policies?: PolicyBook;
+  directory: () => DirectoryView | Promise<DirectoryView>;
+  coordinator: Pick<Coordinator, "act" | "recordIntake" | "submitWorkItem">;
+  transport: NotificationTransport;
+  slack?: {
+    team: string;
+    appToken: string;
+    botToken: string;
+    intake: PushIntakeOptions;
+    webSocket: (url: string) => WebSocketLike;
+    writeLink: LinkWriter;
+  };
+  push?: Parameters<typeof createVapidSigner>[0];
+  routes?: readonly NotificationRoute[];
+  webhooks?: readonly { id: string; endpoint: string; secret: Uint8Array }[];
+  now?: () => number;
+  onWarning: (message: string) => void;
+};
+
+/** Construct after coordinator admission. Start once listeners are ready and await stop before releasing the store. */
+export async function wirePeople(options: PeopleOptions) {
+  const { stateDir, source, transport, slack } = options;
+  const now = options.now ?? Date.now;
+  const vapid = options.push && (await createVapidSigner(options.push));
+  const push: PeoplePush | undefined = vapid && {
+    vapid,
+    publicKey: vapid.publicKey,
+    subscriptions: createFilePushSubscriptions(join(stateDir, "push-subscriptions.json")),
+  };
+  const notifier = push && createWebPushNotifier({ ...push, transport });
+  const webhooks = new Map<string, WebhookSender>();
+  for (const hook of options.webhooks ?? []) {
+    if (webhooks.has(hook.id)) throw Error("Duplicate webhook destination");
+    webhooks.set(hook.id, await createWebhookSender({ ...hook, transport }));
+  }
+  function slackApp(config: NonNullable<PeopleOptions["slack"]>) {
+    const sources = config.intake.sources.filter(
+      (s) => s.type.startsWith("slack.") && s.filter?.transport !== "webhook",
+    );
+    const intake = createPushIntake({ ...config.intake, sources });
+    if (!intake.ok) throw Error(intake.error.join(", "));
+    const admissions = openPushAdmissionStore(join(stateDir, "slack-admissions"));
+    const links = peopleLinks(
+      join(stateDir, "slack-links.json"),
+      config.writeLink,
+      now,
+      new URL(options.webBaseUrl).origin,
+      options.directory,
+    );
+    const web = slackWebApi({
+      appToken: config.appToken,
+      botToken: config.botToken,
+      fetch: transport,
+    });
+    const app = createSlackApp({
+      sources: sources.map((s) => s.id as string),
+      teams: [config.team],
+      clock: { ...systemClock, now },
+      intake: intake.value,
+      admissions,
+      directory: options.directory,
+      coordinator: options.coordinator,
+      links,
+      web,
+      webBaseUrl: options.webBaseUrl,
+      onError: options.onWarning,
+      async approvals(run, id) {
+        await source.sync?.();
+        const items = await source.inbox();
+        return items.find(
+          (i): i is ApprovalInboxItem =>
+            i.kind === "approval" && i.run.id === run && i.approval.approvalId === id,
+        );
+      },
+      async outcomes(run, id) {
+        await source.sync?.();
+        return (await source.getRun(run))?.approvals?.find((a) => a.approvalId === id);
+      },
+    });
+    const socket = createSocketModeClient({
+      openConnection: web.openConnection,
+      handle: app.handle,
+      webSocket: config.webSocket,
+      onEvent: (event) => {
+        if (event.kind === "stopped" && event.reason !== "stopped") options.onWarning(event.reason);
+      },
+    });
+    return {
+      app,
+      links,
+      socket,
+      web,
+      async resume() {
+        const result = await intake.value.resumePending(options.coordinator, admissions);
+        if (!result.ok) throw Error(result.error.code);
+      },
+    };
+  }
+  const channel = slack && slackApp(slack);
+  const channels = [
+    ...(channel ? ["slack" as const] : []),
+    ...(notifier ? ["web_push" as const] : []),
+  ];
+  const routes = options.routes ?? (channels.length ? [{ channels }] : []);
+  if (routes.some((route) => route.channels.some((c) => !channels.includes(c))))
+    throw Error("Notification route uses an unconfigured channel");
+  const outbox = peopleOutbox({
+    path: join(stateDir, "people-outbox.json"),
+    slackEnabled: !!channel,
+    source,
+    owner: options.owner,
+    directory: options.directory,
+    ...(options.policies && { policies: options.policies }),
+    routes,
+    webhooks,
+    now,
+    warn: options.onWarning,
+    async notify({ channel: kind, notification, item }) {
+      const directory = await options.directory();
+      const user = directory.user(notification.userId);
+      if (directory.mode === "team" && user?.status !== "active") return { ok: true };
+      if (kind === "web_push" && notifier) return notifier.deliver(notification);
+      if (kind === "slack" && channel && slack) {
+        const identity = user?.identities.find((i) => i.kind === "slack" && i.team === slack.team);
+        if (identity?.kind !== "slack") return { ok: true };
+        const result =
+          item.kind === "approval"
+            ? await channel.app.postApproval(identity.user, item)
+            : await channel.web.postMessage({
+                channel: identity.user,
+                text: `Your factory Inbox has a ${item.kind.replaceAll("_", " ")} item: ${runUrl(options.webBaseUrl, item.run.id)}`,
+              });
+        if (!result.ok)
+          return {
+            ok: false,
+            error: { code: result.error },
+            retryable:
+              [
+                "network",
+                "ratelimited",
+                "internal_error",
+                "fatal_error",
+                "service_unavailable",
+                "request_timeout",
+                "http_408",
+              ].includes(result.error) || /^http_5/.test(result.error),
+          };
+        return { ok: true };
+      }
+      return { ok: false, error: { code: "channel_unconfigured" }, retryable: false };
+    },
+  });
+  if (channel) source.enableSlack?.();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let unsubscribe: (() => void) | undefined;
+  const wake = () =>
+    void outbox.poll().catch(() => options.onWarning("Could not process notification outbox"));
+  let starting: Promise<void> | undefined;
+  let stopped = false;
+  async function start() {
+    await channel?.resume();
+    if (stopped) return;
+    channel?.socket.start();
+    if (!routes.length && !webhooks.size) return;
+    unsubscribe = source.subscribe(wake);
+    timer = setInterval(wake, 1000);
+    timer.unref();
+    wake();
+  }
+  return {
+    push,
+    slack: channel?.app,
+    link: channel?.links.handle,
+    poll: outbox.poll,
+    start: () =>
+      (starting ??= start().catch((error) => {
+        starting = undefined;
+        throw error;
+      })),
+    async stop() {
+      stopped = true;
+      unsubscribe?.();
+      clearInterval(timer);
+      await starting?.catch(() => {});
+      await channel?.socket.stop();
+      await channel?.app.idle();
+      await outbox.idle();
+    },
+  };
+}
