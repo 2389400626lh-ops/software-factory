@@ -19,6 +19,7 @@ export {
   type LeaseTokenRecord,
   modelMatches,
   type RegistryOptions,
+  type RunAccountRecord,
   RunRegistry,
 } from "./registry.ts";
 export { type RunningProxy, serveProxy } from "./server.ts";

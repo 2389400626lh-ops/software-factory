@@ -13,6 +13,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { findFactoryNet, superviseGitProxy } from "../src/up-git-proxy.ts";
@@ -129,6 +130,52 @@ async function httpBackend(root: string) {
   };
 }
 
+/** The forge: acme/widget.git with one commit on main, served over smart HTTP. */
+async function bareForge(dir: string) {
+  const work = join(dir, "work");
+  await mkdir(work);
+  await git(dir, ["init", "-q", "-b", "main", "--template=", work]);
+  await writeFile(join(work, "README.md"), "# widget\n");
+  await git(work, ["add", "-A"]);
+  await git(work, [
+    "-c",
+    "user.name=F",
+    "-c",
+    "user.email=f@example.test",
+    "commit",
+    "-q",
+    "-m",
+    "base",
+  ]);
+  await mkdir(join(dir, "forge", "acme"), { recursive: true });
+  await git(dir, ["clone", "-q", "--bare", work, join(dir, "forge", "acme", "widget.git")]);
+  return httpBackend(join(dir, "forge"));
+}
+
+async function factoryNet(dir: string) {
+  if (found) return found;
+  const binary = join(dir, "factory-net");
+  await run("go", ["build", "-p", "2", "-o", binary, "./cmd/factory-net"], { cwd: moduleDir });
+  return binary;
+}
+
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+async function waitFor(check: () => boolean, what: string, ms = 30_000) {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`no ${what} in ${ms} ms`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
 let dir: string;
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "sf-p1-32-gitproxy-"));
@@ -138,30 +185,8 @@ afterEach(() => rm(dir, { recursive: true, force: true }));
 (hasGo ? it : it.skip)(
   "clones and pushes through a supervised factory-net, refuses other refs, restarts it, and stops it",
   async () => {
-    let binary = found;
-    if (!binary) {
-      binary = join(dir, "factory-net");
-      await run("go", ["build", "-p", "2", "-o", binary, "./cmd/factory-net"], { cwd: moduleDir });
-    }
-    // The forge: acme/widget.git with one commit on main.
-    const work = join(dir, "work");
-    await mkdir(work);
-    await git(dir, ["init", "-q", "-b", "main", "--template=", work]);
-    await writeFile(join(work, "README.md"), "# widget\n");
-    await git(work, ["add", "-A"]);
-    await git(work, [
-      "-c",
-      "user.name=F",
-      "-c",
-      "user.email=f@example.test",
-      "commit",
-      "-q",
-      "-m",
-      "base",
-    ]);
-    await mkdir(join(dir, "forge", "acme"), { recursive: true });
-    await git(dir, ["clone", "-q", "--bare", work, join(dir, "forge", "acme", "widget.git")]);
-    const forge = await httpBackend(join(dir, "forge"));
+    const binary = await factoryNet(dir);
+    const forge = await bareForge(dir);
     const logs: string[] = [];
     const started = await superviseGitProxy({
       binary,
@@ -236,6 +261,125 @@ afterEach(() => rm(dir, { recursive: true, force: true }));
       await forge.close();
       expect(existsSync(socket)).toBe(false);
       expect(supervised.pid()).toBeUndefined();
+    }
+  },
+  600_000,
+);
+
+// P2-R2a H4: the coordinator's git proxy lived and died with it, so an attempt outliving a
+// coordinator restart lost its session, and the restarted coordinator a way to reach it.
+(hasGo ? it : it.skip)(
+  "a proxy kept for a coordinator outlives it while its sessions live, and the next start takes it over",
+  async () => {
+    const binary = await factoryNet(dir);
+    const forge = await bareForge(dir);
+    const stateDir = join(dir, "state");
+    const runId = "r_0123456789abcdef0123456789abcdee";
+    const ref = `refs/heads/factory/${runId}/implement`;
+    const pids: number[] = [];
+    let stderr = "";
+    try {
+      // The coordinator opens a session through its kept proxy, then dies (SIGKILL).
+      const config = join(dir, "kept.json");
+      await writeFile(
+        config,
+        JSON.stringify({
+          binary,
+          keepFor: stateDir,
+          keepaliveMs: 2000,
+          upstream: `http://127.0.0.1:${forge.port}/acme/widget.git`,
+          runId,
+          ref,
+          expiresInMs: 8000,
+        }),
+      );
+      const coordinator = spawn(
+        process.execPath,
+        [fileURLToPath(new URL("./up-git-proxy/kept-proc.ts", import.meta.url)), config],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      coordinator.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString();
+      });
+      const line = await new Promise<{ id: string; remoteUrl: string; pid: number }>(
+        (resolve, reject) => {
+          let out = "";
+          coordinator.stdout.on("data", (chunk: Buffer) => {
+            out += chunk.toString();
+            const nl = out.indexOf("\n");
+            if (nl !== -1) resolve(JSON.parse(out.slice(0, nl)));
+          });
+          coordinator.once("exit", (code) => reject(new Error(`exited ${code}: ${stderr}`)));
+        },
+      );
+      pids.push(line.pid);
+      const exited = new Promise((r) => coordinator.once("exit", r));
+      coordinator.kill("SIGKILL");
+      await exited;
+
+      // With no coordinator, the session still answers, through the same proxy.
+      expect(alive(line.pid)).toBe(true);
+      const clone = join(dir, "clone");
+      await git(dir, ["clone", "-q", line.remoteUrl, clone]);
+
+      // The next start takes that proxy over and reaches the session it didn't open.
+      const logs: string[] = [];
+      const next = await superviseGitProxy({
+        binary,
+        keepFor: stateDir,
+        keepaliveMs: 2000,
+        onLog: (l) => logs.push(l),
+      });
+      if (!next.ok) throw new Error(next.error.message);
+      expect(next.value.pid()).toBe(line.pid);
+      expect(logs.join("\n")).toMatch(/took over/);
+      const extended = await next.value.proxy.extend?.(line.id, Date.now() + 10_000);
+      expect(extended?.ok).toBe(true);
+      await writeFile(join(clone, "fix.txt"), "fixed\n");
+      await git(clone, ["add", "-A"]);
+      await git(clone, [
+        "-c",
+        "user.name=Bot",
+        "-c",
+        "user.email=b@example.test",
+        "commit",
+        "-q",
+        "-m",
+        "fix",
+      ]);
+      await git(clone, ["push", "-q", "origin", `HEAD:${ref}`]);
+      const frozen = await next.value.proxy.freeze?.(line.id);
+      expect(frozen?.ok).toBe(true);
+      const pushes = await next.value.proxy.pushes(line.id);
+      expect(pushes.ok && pushes.value.map((p) => [p.ref, p.accepted])).toEqual([[ref, true]]);
+
+      // An orderly stop with the session live leaves the proxy serving it until it lapses, on
+      // the proxy's clock, and no longer.
+      await next.value.close();
+      expect(alive(line.pid)).toBe(true);
+      await waitFor(
+        () => !alive(line.pid),
+        "the kept proxy exiting after its last session",
+        20_000,
+      );
+
+      // Nothing left to take over: a new proxy, which an orderly stop with no session ends.
+      const third = await superviseGitProxy({ binary, keepFor: stateDir, keepaliveMs: 2000 });
+      if (!third.ok) throw new Error(third.error.message);
+      const pid = third.value.pid() as number;
+      pids.push(pid);
+      expect(pid).not.toBe(line.pid);
+      await third.value.close();
+      expect(alive(pid)).toBe(false);
+      expect(existsSync(join(stateDir, "git-proxy"))).toBe(false);
+    } finally {
+      for (const pid of pids)
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          // Gone.
+        }
+      await forge.close();
     }
   },
   600_000,

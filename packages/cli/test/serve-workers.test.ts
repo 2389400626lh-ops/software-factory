@@ -5,6 +5,7 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import {
@@ -14,16 +15,19 @@ import {
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
 import { send } from "@agentrail/net";
+import { deviceKey, httpsTransport, workerClient } from "@agentrail/sync";
 import { afterEach, describe, expect, it } from "vitest";
-import { nodeCommand } from "../src/node.ts";
+import { nodeCommand, readDeviceProfile } from "../src/node.ts";
 import { type ReplicaStarted, replicaServer, startReplica } from "../src/replica.ts";
 import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
+import { findFactoryNet } from "../src/up-git-proxy.ts";
 import {
   crossProcessHarness,
   DONE,
   eventsOf,
   type Harness,
   type Line,
+  TAILNET,
 } from "./serve-workers/support.ts";
 
 const sqliteOpen = (
@@ -82,6 +86,8 @@ async function replicaOf(
 }
 
 const hasOpenssl = spawnSync("openssl", ["version"]).status === 0;
+const hasFactoryNet =
+  findFactoryNet(process.env) !== undefined || spawnSync("go", ["version"]).status === 0;
 
 /** A self-signed certificate for 127.0.0.1, as P2-23's own test makes one. */
 function selfSigned(dir: string) {
@@ -232,6 +238,175 @@ describe("factory up --serve-workers with workers in other processes", () => {
     expect(h.pullsOf(second)).toHaveLength(1);
     expect(h.doneComments(two.number)).toHaveLength(1);
   }, 240_000);
+
+  // P2-R2a H4: the model proxy came back on a new port, so a lane opened before the restart was
+  // pinned to a dead one; and the git proxy was restarted on a new socket (the old one exiting
+  // with its coordinator), so the attempt's session was gone.
+  (hasFactoryNet ? it : it.skip)(
+    "an attempt's lane and git session outlive a coordinator restart on this machine, with the production git proxy",
+    async () => {
+      h = await crossProcessHarness();
+      const timing = { ttlMs: 12_000, heartbeatMs: 2000, gitProxy: "kept" as const };
+      let c = await h.coordinator(timing);
+      const w = await h.worker("a", "wait", { lane: true });
+      const issue = h.issue("Keep the lane");
+      const runId = await h.runOf(issue.number);
+      const session = String(
+        (await w.waitFor((l) => l.event === "session" && l.runId === runId, "the session")).id,
+      );
+      await w.waitFor(
+        probeOf(runId, 0, (l) => l.git === true && l.model === 200),
+        "the lane's model calls and the session working",
+      );
+      await c.kill();
+      c = await h.coordinator(timing);
+      const back = Date.now();
+      // The lane opened before the restart reaches the restarted proxy, with the lease's token.
+      await w.waitFor(
+        probeOf(runId, back, (l) => l.git === true && l.model === 200),
+        "the same lane and session working after the restart",
+      );
+      // The attempt pushes through the session it opened before the restart, and the restarted
+      // coordinator freezes and reads that session to accept the report.
+      await h.release(runId);
+      const pushed = await w.waitFor((l) => l.event === "pushed" && l.runId === runId, "the push");
+      const done = await runFinished(h, runId);
+      expect(grantedTo(done)).toEqual(["worker-a"]);
+      expect(eventsOf(done, "lease.expired")).toHaveLength(0);
+      // One pull request, of the head pushed through that session.
+      const pulls = h.pullsOf(runId);
+      expect(pulls).toHaveLength(1);
+      const head = execFileSync("git", ["rev-parse", `refs/heads/${pulls[0]?.head}`], {
+        cwd: h.forge.bare,
+      })
+        .toString()
+        .trim();
+      expect(head).toBe(pushed.head);
+      expect(session).toMatch(/^gs:/);
+    },
+    240_000,
+  );
+
+  // P2-R2a H3: on the tailnet, factory-net outlives the coordinator. A restarted coordinator was
+  // refused its own data plane and sync port (409), and an orderly stop removed the grants a
+  // running lease needed.
+  for (const how of ["killed", "stopped"] as const)
+    (hasFactoryNet ? it : it.skip)(
+      `a coordinator ${how} on the tailnet reclaims its data plane and listener, and the running lease keeps its access`,
+      async () => {
+        h = await crossProcessHarness({ shortPaths: true });
+        if (!(await h.tailnet())) throw new Error("no factory-net");
+        const timing = { ttlMs: 12_000, heartbeatMs: 2000, tailnet: true };
+        let c = await h.coordinator(timing);
+        const w = await h.worker("a", "wait", { tailnet: true });
+        const issue = h.issue(`Restart ${how}`);
+        const runId = await h.runOf(issue.number);
+        // The lease's git session and model token, through the relay and the data plane.
+        await w.waitFor(
+          probeOf(runId, 0, (l) => l.git === true && l.model === 200),
+          "the lease's access through the data plane",
+        );
+        const before = await h.tailnetListeners();
+        expect(Object.keys(before).sort()).toEqual([
+          String(TAILNET.syncPort),
+          String(TAILNET.dataPlanePort),
+        ]);
+        if (how === "killed") await c.kill();
+        else await c.stop();
+        c = await h.coordinator(timing);
+        const back = Date.now();
+        // The data plane is the one factory-net kept (its listener, its grants); a killed
+        // coordinator's sync port is taken over on its listener too.
+        const after = await h.tailnetListeners();
+        expect(after[TAILNET.dataPlanePort]).toBe(before[TAILNET.dataPlanePort]);
+        if (how === "killed") expect(after[TAILNET.syncPort]).toBe(before[TAILNET.syncPort]);
+        else expect(after[TAILNET.syncPort]).toBeDefined();
+        // The original lease renews, and its original model token and git session still work.
+        await w.waitFor(
+          probeOf(runId, back, (l) => l.git === true && l.model === 200),
+          "the same lease's access after the restart",
+        );
+        await h.release(runId);
+        const done = await runFinished(h, runId);
+        expect(grantedTo(done)).toEqual(["worker-a"]);
+        expect(eventsOf(done, "lease.expired")).toHaveLength(0);
+        expect(h.pullsOf(runId)).toHaveLength(1);
+      },
+      240_000,
+    );
+
+  (hasFactoryNet ? it : it.skip)(
+    "factory-net restarted with the coordinator on the tailnet: the renewing worker hears its access is gone, and the attempt runs again at once",
+    async () => {
+      h = await crossProcessHarness({ shortPaths: true });
+      if (!(await h.tailnet())) throw new Error("no factory-net");
+      // A TTL far longer than the test: the attempt can only come back by being handed back.
+      const timing = { ttlMs: 60_000, heartbeatMs: 1000, tailnet: true };
+      let c = await h.coordinator(timing);
+      const w = await h.worker("a", "wait", { tailnet: true });
+      const issue = h.issue("Lose the data plane");
+      const runId = await h.runOf(issue.number);
+      await w.waitFor(
+        probeOf(runId, 0, (l) => l.git === true && l.model === 200),
+        "the lease's access through the data plane",
+      );
+      await c.kill();
+      await h.restartTailnetNode();
+      c = await h.coordinator(timing);
+      // The lease's grant and session went with factory-net, and nothing can put them back: its
+      // renewal hands it back, and the worker is offered the attempt again with new access.
+      const again = await h.until(
+        () => h?.detail(runId) as Promise<RunDetailResponse>,
+        (d) => grantedTo(d).length === 2,
+        "the attempt granted again",
+        30_000,
+      );
+      expect(eventsOf(again, "lease.released")).toHaveLength(1);
+      expect(eventsOf(again, "lease.expired")).toHaveLength(0);
+      await h.release(runId);
+      const done = await runFinished(h, runId);
+      expect(grantedTo(done)).toEqual(["worker-a", "worker-a"]);
+      expect(h.pullsOf(runId)).toHaveLength(1);
+    },
+    240_000,
+  );
+
+  (hasFactoryNet ? it : it.skip)(
+    "a coordinator down longer than a lease on the tailnet: the data-plane grant lapses on factory-net's clock, and the attempt runs again",
+    async () => {
+      h = await crossProcessHarness({ shortPaths: true });
+      if (!(await h.tailnet())) throw new Error("no factory-net");
+      const timing = { ttlMs: 3000, heartbeatMs: 1000, tailnet: true };
+      const c = await h.coordinator(timing);
+      const a = await h.worker("a", "hang", { tailnet: true });
+      const issue = h.issue("Outlast the coordinator on the tailnet");
+      const runId = await h.runOf(issue.number);
+      await a.waitFor(
+        probeOf(runId, 0, (l) => l.git === true && l.model === 200),
+        "the lease's access through the data plane",
+      );
+      const killed = Date.now();
+      await c.kill();
+      // No coordinator renews it: the grant lapses at the lease's expiry, on factory-net's clock.
+      const lapsed = await a.waitFor(
+        probeOf(runId, killed, (l) => l.git === false && l.model !== 200),
+        "the data-plane grant lapsed",
+        30_000,
+      );
+      expect((lapsed.at as number) - killed).toBeLessThan(2 * timing.ttlMs + 3000);
+      // Back again: the sweep records the stall, and the attempt runs again.
+      await a.kill();
+      await h.coordinator(timing);
+      await h.worker("b", "push", { tailnet: true });
+      const done = await runFinished(h, runId);
+      expect(statuses(done)).toContain("stalled");
+      expect(eventsOf(done, "lease.expired")).toHaveLength(1);
+      // The fake tailnet has one worker identity: both attempts were worker-a's.
+      expect(grantedTo(done)).toEqual(["worker-a", "worker-a"]);
+      expect(h.pullsOf(runId)).toHaveLength(1);
+    },
+    240_000,
+  );
 
   it("a coordinator down longer than a lease: the worker's git session lapses on the git proxy's clock alone", async () => {
     h = await crossProcessHarness();
@@ -404,7 +579,7 @@ describe("factory up --serve-workers with workers in other processes", () => {
   }, 180_000);
 
   (hasOpenssl ? it : it.skip)(
-    "a replica joined with a device key follows the coordinator over HTTPS, with no tailnet",
+    "over HTTPS with device keys, with no tailnet: a replica follows the coordinator, and an enrolled worker is refused before dispatch",
     async () => {
       h = await crossProcessHarness();
       const tls = selfSigned(h.dir);
@@ -414,7 +589,6 @@ describe("factory up --serve-workers with workers in other processes", () => {
         heartbeatMs: 1000,
         extra: { httpsPort: port, tlsCert: tls.cert, tlsKey: tls.key },
       });
-      await h.worker("a");
       const init = await postOwner(join(h.stateDir, "owner.sock"), TEAM_API_ROUTES.users, {
         kind: "initialize",
         id: "tester.owner",
@@ -422,18 +596,70 @@ describe("factory up --serve-workers with workers in other processes", () => {
       });
       expect(init).toMatchObject({ ok: true, value: { status: 202 } });
       h.readAsOwner();
+      const origin = `https://127.0.0.1:${port}`;
+      const ca = readFileSync(tls.cert);
+      // An attempt is ready, and no worker is on the Unix socket yet.
       const issue = h.issue("Over HTTPS");
       const runId = await h.runOf(issue.number);
-      await runFinished(h, runId);
+      // A worker device enrolled over HTTPS, with the worker role and the pool (P2-R2a M2): the
+      // HTTPS listener has no data plane, so its calls are refused before the dispatcher.
+      const workerToken = await nodeCommand(
+        { kind: "token", role: "worker", pools: ["workers"], stateDir: h.stateDir },
+        { cwd: h.dir },
+      );
+      expect(workerToken).toMatchObject({ code: 0 });
+      const laptopWorker = join(h.dir, "laptop-worker");
+      // Its own node id: the replica below joins from this host too, under the host's name.
+      await mkdir(laptopWorker, { recursive: true, mode: 0o700 });
+      await writeFile(
+        join(laptopWorker, "device-origin.json"),
+        JSON.stringify({ node: "laptop-worker", origin }),
+        { mode: 0o600 },
+      );
+      expect(
+        await nodeCommand(
+          { kind: "join", origin, token: workerToken.stdout.trim(), stateDir: laptopWorker },
+          { cwd: h.dir, ca },
+        ),
+      ).toMatchObject({ code: 0 });
+      const device = await readDeviceProfile(laptopWorker);
+      const overHttps = workerClient({
+        transport: httpsTransport({ node: device.node, key: await deviceKey(laptopWorker), ca }),
+        coordinator: { transport: "https", origin },
+      });
+      const refused = {
+        ok: false,
+        error: { code: "not_allowed", message: expect.stringContaining("HTTPS listener") },
+      };
+      expect(
+        await overHttps.hello(device.node, {
+          protocol: 1,
+          version: "test",
+          pools: ["workers"],
+          providers: ["local"],
+          harnesses: ["claude-code"],
+          capacity: { agents: 1 },
+        }),
+      ).toMatchObject(refused);
+      expect(
+        await overHttps.claim(
+          device.node,
+          { claimId: "https-claim-1", free: 1, pools: ["workers"], waitMs: 1000 },
+          AbortSignal.timeout(15_000),
+        ),
+      ).toMatchObject(refused);
+      // The lease table is as it was: nothing granted, the attempt still waiting.
+      expect(grantedTo(await h.detail(runId))).toEqual([]);
+      await h.worker("a");
+      const done = await runFinished(h, runId);
+      expect(grantedTo(done)).toEqual(["worker-a"]);
       // The owner mints a join token on the coordinator's node-admin socket; the laptop joins.
       const token = await nodeCommand(
         { kind: "token", role: "replica", pools: [], stateDir: h.stateDir },
         { cwd: h.dir },
       );
       expect(token).toMatchObject({ code: 0 });
-      const origin = `https://127.0.0.1:${port}`;
       const laptop = join(h.dir, "laptop");
-      const ca = readFileSync(tls.cert);
       const joined = await nodeCommand(
         { kind: "join", origin, token: token.stdout.trim(), stateDir: laptop },
         { cwd: h.dir, ca },

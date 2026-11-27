@@ -11,6 +11,10 @@
  * whether the model proxy still takes the lease's token, with the time. Those keep going after the
  * attempt ends, to watch the lease's grants lapse on their own clocks.
  *
+ * With `lane`, the attempt opens one production sandbox lane (up-sandboxes.ts) as it starts, and
+ * every model call, probes included, goes through that lane with the placeholder key, as a
+ * harness's would: the lane holds the token and the model proxy's address it was opened with.
+ *
  * argv[2]: a JSON file with the coordinator's socket, this worker's node id and its script.
  */
 import { execFile } from "node:child_process";
@@ -19,12 +23,14 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { MODEL_PROXY_PLACEHOLDER_KEY } from "@agentrail/harness";
 import {
   type AgentStageExecutor,
   type AgentStageOutcome,
   type AgentStageRequest,
   gitChangeHash,
 } from "@agentrail/workflow";
+import { agentSandboxes } from "../../src/up-sandboxes.ts";
 import { type WorkerExecutorContext, worker } from "../../src/worker.ts";
 
 const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
@@ -33,6 +39,9 @@ const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
   node: string;
   script: "push" | "wait" | "hang";
   control: string;
+  lane?: boolean;
+  /** Over the tailnet: factory-net's socket, the coordinator's host and port, and the relay. */
+  tailnet?: { socket: string; host: string; port: number; relay: string };
 };
 
 const parent = process.ppid;
@@ -69,21 +78,32 @@ async function modelCall(base: string | undefined, token: string | undefined) {
   }
 }
 
+/** One model call: where the attempt reaches the proxy, with what key. */
+type Model = () => ReturnType<typeof modelCall>;
+
 /** Watches one session's grants until the process dies. */
-function probe(runId: string, remoteUrl: string, ctx: WorkerExecutorContext, token?: string) {
+function probe(runId: string, remoteUrl: string, model: Model) {
   let dead = 0;
   const loop = async () => {
     let answered = false;
+    let gitError: string | undefined;
     try {
       await run("git", ["ls-remote", remoteUrl], { env: GIT_ENV, timeout: 5000 });
       answered = true;
-    } catch {
+    } catch (error) {
       answered = false;
+      gitError = String((error as { stderr?: unknown }).stderr ?? error).slice(0, 300);
     }
-    const model = await modelCall(ctx.modelProxyUrl(), token);
-    emit({ event: "probe", runId, git: answered, model: model.status });
+    const called = await model();
+    emit({
+      event: "probe",
+      runId,
+      git: answered,
+      model: called.status,
+      ...(gitError ? { gitError } : {}),
+    });
     // Both grants gone for good: nothing more to watch.
-    dead = !answered && model.status !== 200 ? dead + 1 : 0;
+    dead = !answered && called.status !== 200 ? dead + 1 : 0;
     if (dead < 5) setTimeout(loop, 400);
   };
   void loop();
@@ -107,7 +127,27 @@ function scripted(ctx: WorkerExecutorContext): AgentStageExecutor {
       const work = await mkdtemp(join(tmpdir(), "sf-p2-20-agent-"));
       try {
         const token = ctx.token(request);
-        emit({ event: "model", runId, ...(await modelCall(ctx.modelProxyUrl(), token)) });
+        let model: Model = () => modelCall(ctx.modelProxyUrl(), token);
+        if (config.lane) {
+          // One lane for the attempt, opened now: the production local lane's key-swapping
+          // forwarder, pinned to the model proxy's address as it is now.
+          const lanes = agentSandboxes({ devLocal: true, env: process.env });
+          const opened = await lanes.open(
+            {
+              runId,
+              stage,
+              pool: request.pool,
+              runToken: token ?? "",
+              modelProxyUrl: ctx.modelProxyUrl() ?? "",
+            },
+            hooks.signal,
+          );
+          if (!opened.ok) return { kind: "failed", error: opened.error, retryable: true, usage };
+          // It stays open after the attempt, for the probes, until the process dies.
+          const lane = opened.value;
+          model = () => modelCall(lane.modelProxyUrl, MODEL_PROXY_PLACEHOLDER_KEY);
+        }
+        emit({ event: "model", runId, ...(await model()) });
         const opened = await ctx.git.open({
           runId,
           stage,
@@ -121,7 +161,7 @@ function scripted(ctx: WorkerExecutorContext): AgentStageExecutor {
         if (!opened.ok) return { kind: "failed", error: opened.error, retryable: true, usage };
         const session = opened.value;
         emit({ event: "session", runId, id: session.id });
-        probe(runId, session.remoteUrl, ctx, token);
+        probe(runId, session.remoteUrl, model);
         if (config.script === "hang") await until(() => false, hooks.signal);
         if (config.script === "wait")
           await until(() => existsSync(join(config.control, `go-${runId}`)), hooks.signal);
@@ -188,7 +228,17 @@ function scripted(ctx: WorkerExecutorContext): AgentStageExecutor {
 const stop = new Promise<string>((resolve) => process.once("SIGTERM", () => resolve("SIGTERM")));
 process.exitCode = await worker(
   {
-    coordinator: { transport: "unix", socketPath: config.socket },
+    ...(config.tailnet
+      ? {
+          coordinator: {
+            transport: "tailnet" as const,
+            host: config.tailnet.host,
+            port: config.tailnet.port,
+          },
+          tailnetSocket: config.tailnet.socket,
+          relay: config.tailnet.relay,
+        }
+      : { coordinator: { transport: "unix" as const, socketPath: config.socket } }),
     pools: ["workers"],
     capacity: 2,
     stateDir: config.stateDir,

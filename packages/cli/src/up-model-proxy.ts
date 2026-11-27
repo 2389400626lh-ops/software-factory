@@ -14,6 +14,11 @@
  *   ceiling would start over at the full limit each time `factory up` restarts.
  * - The token is revoked when the run ends (`revokeEnded`, called with the runs still active),
  *   and every token is revoked at shutdown.
+ * - With `--serve-workers` (`leaseFile`), tokens are per lease and outlive a coordinator restart
+ *   (ADR-0014): the file keeps each lease token's record (its SHA-256, never the token), each run's
+ *   account (the allowance, what its requests settled, and what was set aside for requests in
+ *   flight, written before each request is sent; P2-R2a H6), and the proxy's port, which a
+ *   restarted proxy binds again so a running sandbox lane's forwarder still reaches it (H4).
  *
  * The proxy listens on 127.0.0.1 only. Boxes never reach it directly with a token: the egress
  * lane (up-sandboxes.ts) swaps the placeholder key the harness sends for the run's token.
@@ -35,6 +40,7 @@ import {
   type PriceTableResult,
   type Provider,
   priceFor,
+  type RunAccountRecord,
   type RunningProxy,
   RunRegistry,
   serveProxy,
@@ -76,10 +82,41 @@ export type ModelProxyOptions = {
    * Where lease tokens are kept across a restart (`factory up --serve-workers`): each token's
    * record, its SHA-256 and never the token, written before the mint answers, so a worker whose
    * attempt outlives a coordinator restart keeps using its token once the coordinator is back
-   * (ADR-0014: "leases still within their TTL renew as soon as the coordinator is back").
+   * (ADR-0014: "leases still within their TTL renew as soon as the coordinator is back"); each
+   * run's account, written before each of its requests is sent, so a restart never gives a run
+   * back what it spent (P2-R2a H6); and the port, bound again at the next start unless `port`
+   * says otherwise, so lanes opened before a restart reach the proxy after it (H4).
    */
   leaseFile?: string;
 };
+
+/** What `leaseFile` holds (version 2). */
+type LeaseFile = {
+  version: 2;
+  /** The port the proxy listened on: a restart binds it again. */
+  port?: number;
+  runs: RunAccountRecord[];
+  leases: LeaseTokenRecord[];
+};
+
+/** A lease file's contents, or an empty one for a missing, unreadable or older file. */
+function readLeaseFile(path: string): LeaseFile {
+  try {
+    const value = JSON.parse(readFileSync(path, "utf8")) as Partial<LeaseFile> | null;
+    if (value && value.version === 2 && Array.isArray(value.runs) && Array.isArray(value.leases))
+      return {
+        version: 2,
+        ...(Number.isInteger(value.port) && (value.port as number) > 0
+          ? { port: value.port as number }
+          : {}),
+        runs: value.runs,
+        leases: value.leases,
+      };
+  } catch {
+    // None kept yet.
+  }
+  return { version: 2, runs: [], leases: [] };
+}
 
 /** What a lease token's budget and models come from: the run's pinned workflow and its limits. */
 export type LeaseTokenSource = {
@@ -292,9 +329,41 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
   const providers = Object.keys(upstreams) as Provider[];
   const prices = normalizePriceTable(options.prices);
   const hasPrices = Object.keys(prices).length > 0;
+  const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+  const leaseFile = options.leaseFile;
+  const stored = leaseFile ? readLeaseFile(leaseFile) : undefined;
+  // Lease tokens minted before a restart, recognized again until their leases end.
+  const kept = new Map<string, LeaseTokenRecord>();
+  let port: number | undefined;
+  let restoring = true;
+  /**
+   * Writes the lease file as things stand now, at once (H6): a run's account is on disk before
+   * its request is sent. False: it couldn't be written.
+   */
+  function persist(): boolean {
+    if (!leaseFile || restoring) return true;
+    const live = new Set(registry.liveLeases());
+    for (const id of kept.keys()) if (!live.has(id)) kept.delete(id);
+    const file: LeaseFile = {
+      version: 2,
+      ...(port === undefined ? {} : { port }),
+      runs: registry.leaseRuns().flatMap((runId) => registry.runAccount(runId) ?? []),
+      leases: [...kept.values()],
+    };
+    try {
+      const temp = `${leaseFile}.${process.pid}.tmp`;
+      writeFileSync(temp, `${JSON.stringify(file)}\n`, { mode: 0o600 });
+      renameSync(temp, leaseFile);
+      return true;
+    } catch (error) {
+      options.log?.(`model proxy: can't keep the lease tokens: ${message(error)}`);
+      return false;
+    }
+  }
   const registry = new RunRegistry({
     now,
     ...(hasPrices ? { prices } : {}),
+    ...(leaseFile ? { onAccount: () => persist() } : {}),
     unpricedModel: "allow",
     ...(options.onWarn
       ? {
@@ -339,10 +408,26 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
     },
     ...(options.fetch ? { fetch: options.fetch } : {}),
   });
-  const running: RunningProxy = await serveProxy(handler, {
-    port: options.port ?? 0,
-    hostname: "127.0.0.1",
-  });
+  // The runs' accounts first, then their lease tokens: every lease of a run spends from one.
+  const restoredRuns = new Set<string>();
+  for (const run of stored?.runs ?? []) if (registry.restoreRun(run)) restoredRuns.add(run.runId);
+  for (const record of stored?.leases ?? [])
+    if (registry.restoreLease(record)) kept.set(record.id, record);
+  restoring = false;
+  // The port a restarted proxy had, so lanes opened before the restart still reach it (H4).
+  let running: RunningProxy;
+  const wanted = options.port ?? stored?.port;
+  try {
+    running = await serveProxy(handler, { port: wanted ?? 0, hostname: "127.0.0.1" });
+  } catch (error) {
+    if (options.port !== undefined || wanted === undefined) throw error;
+    options.log?.(
+      `model proxy: port ${wanted} is taken (${message(error)}): listening on another one, so sandboxes that were running before the restart can't reach the proxy`,
+    );
+    running = await serveProxy(handler, { port: 0, hostname: "127.0.0.1" });
+  }
+  port = running.port;
+  persist();
   const issued = new Map<string, Promise<string>>();
   const revoked = new Set<string>();
 
@@ -405,6 +490,16 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
         revoked.add(runId);
         ended.push(runId);
       }
+      // A lease run's account goes with the run, once none of its lease tokens is live: the
+      // dispatcher revokes those with their leases.
+      const holding = new Set(
+        registry.liveLeases().flatMap((id) => kept.get(id)?.runId ?? leaseRuns.get(id) ?? []),
+      );
+      for (const runId of registry.leaseRuns()) {
+        if (active.has(runId) || holding.has(runId)) continue;
+        registry.revoke(runId);
+        ended.push(runId);
+      }
       return ended;
     },
     live: () => [...issued.keys()],
@@ -417,38 +512,28 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
     },
   };
 
-  const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-  // Lease tokens minted before a restart, recognized again until their leases end.
-  const kept = new Map<string, LeaseTokenRecord>();
-  const leaseFile = options.leaseFile;
-  if (leaseFile) {
-    let records: LeaseTokenRecord[] = [];
+  /** The run of each lease token minted here (a restored one's is in `kept`). */
+  const leaseRuns = new Map<string, string>();
+  /**
+   * A restored run's allowance, checked again against what its recorded events say it spent
+   * (the same rule a first mint follows): lowered if they say less is left, never raised.
+   */
+  async function reconcile(source: LeaseTokenSource, runId: string) {
     try {
-      records = JSON.parse(readFileSync(leaseFile, "utf8")) as LeaseTokenRecord[];
-    } catch {
-      // None kept yet.
+      const { limits } = await source.runConfig(runId);
+      const spent = options.spentBy ? await options.spentBy(runId) : undefined;
+      registry.tightenRun(runId, budget(limits, spent));
+    } catch (error) {
+      options.log?.(`model proxy: can't check run ${runId}'s spend again: ${message(error)}`);
     }
-    for (const record of Array.isArray(records) ? records : [])
-      if (registry.restoreLease(record)) kept.set(record.id, record);
-  }
-  let saving: Promise<void> = Promise.resolve();
-  function persist(): Promise<void> {
-    if (!leaseFile) return Promise.resolve();
-    const text = `${JSON.stringify([...kept.values()])}\n`;
-    const next = saving.then(() => {
-      const temp = `${leaseFile}.${process.pid}.tmp`;
-      writeFileSync(temp, text, { mode: 0o600 });
-      renameSync(temp, leaseFile);
-    });
-    saving = next.catch((error: unknown) =>
-      options.log?.(`model proxy: can't keep the lease tokens: ${message(error)}`),
-    );
-    return next;
   }
   function leaseTokens(source: LeaseTokenSource): LeaseTokens {
+    const checking = Promise.all([...restoredRuns].map((runId) => reconcile(source, runId)));
+    restoredRuns.clear();
     return {
       async mint(lease) {
         try {
+          await checking;
           const { limits, workflow } = await source.runConfig(lease.runId);
           const spent = options.spentBy ? await options.spentBy(lease.runId) : undefined;
           const token = await registry.issueLease({
@@ -460,10 +545,15 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
             expiresAt: lease.expiresAt,
             cap: lease.cap,
           });
+          leaseRuns.set(lease.id, lease.runId);
           const record = registry.leaseRecord(lease.id);
           if (record && leaseFile) {
             kept.set(lease.id, record);
-            await persist();
+            if (!persist()) {
+              registry.revokeLease(lease.id);
+              kept.delete(lease.id);
+              throw new Error("the lease token couldn't be kept across a restart");
+            }
           }
           return { ok: true, value: { token, expiresAt: lease.expiresAt } };
         } catch (error) {
@@ -475,7 +565,7 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
         const record = registry.leaseRecord(id);
         if (renewed && record && kept.has(id)) {
           kept.set(id, record);
-          void persist().catch(() => undefined);
+          persist();
         }
         return renewed
           ? { ok: true, value: undefined }
@@ -486,7 +576,8 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
       },
       async revoke(id) {
         registry.revokeLease(id);
-        if (kept.delete(id)) await persist().catch(() => undefined);
+        leaseRuns.delete(id);
+        if (kept.delete(id)) persist();
       },
     };
   }

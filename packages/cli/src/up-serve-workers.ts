@@ -9,7 +9,7 @@
  * | identity | `coordinatorIdentity` (coordinator-identity.ts): the node id kept in the state directory, the machine's key; core binds the store to it |
  * | lease access | the git proxy's sessions, a model-proxy token per lease (`mt:<leaseId>`), factory-net's data-plane grants on the tailnet |
  * | sync listener | `<state dir>/sync.sock` (0600, `unixListener`), and with `--tailnet-socket` a private socket factory-net exposes on `--sync-port` (`tailnetListener`) |
- * | routes | `syncRoutes` over core's commit log (`sourceLog`), and `workerRoutes` over the dispatcher, re-proving a worker's grant before an assignment with `reauthenticateWith` |
+ * | routes | `syncRoutes` over core's commit log (`sourceLog`), and `workerRoutes` over the dispatcher, re-proving a worker's grant before an assignment with `reauthenticateWith`; the device-key HTTPS listener serves `syncRoutes` only, and refuses every worker route (`noWorkersOverHttps`): it has no data plane |
  * | authentication | the Unix socket's owner (every pool, both roles), or WhoIs on the tailnet with the directory as it stands now |
  *
  * **Startup order** (ADR-0018, "Restart"):
@@ -20,6 +20,17 @@
  *    git session, model token and data-plane grant, and its attempt is reclaimed;
  * 3. the data plane and the sync and worker listeners open;
  * 4. only then does the scheduler start (the outbox, under core's ambiguity wait).
+ *
+ * **A restart within a lease's TTL** (ADR-0014; P2-R2a H3). factory-net outlives the coordinator,
+ * and with it the data plane, its grants and the coordinator's exposures. Step 3 reclaims them: the
+ * data plane is started again on its port (factory-net keeps the listener and every grant, and
+ * points it at the model proxy as it is now), and a listener exposed to a socket that died with
+ * the old process is taken over. An orderly stop leaves the data plane and its grants alone, as a
+ * crash does, so a worker's lease still within its TTL renews and keeps its access once the
+ * coordinator is back; each grant lapses on factory-net's clock otherwise. A renewal whose grant,
+ * git session or model token is gone (factory-net or a proxy restarted too: their secrets aren't
+ * kept, so nothing can put them back) hands the lease back and tells the worker so
+ * (`surfaceLostAccess`), and the attempt is offered again at once.
  */
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -38,14 +49,17 @@ import type { CoreSource, TeamOptions } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
 import {
   type CoreLog,
+  errorResponse,
   fileNodeKeys,
   type PeerAddress,
   type PeerAuthenticator,
   type PeerListener,
   type PeerSeen,
   reauthenticateWith,
+  SYNC_ROUTES,
   type SyncRoutes,
   sourceLog,
+  syncError,
   syncRoutes,
   syncServer,
   tailnetAuthenticator,
@@ -110,6 +124,11 @@ export type ServeWorkersPlan = {
     syncPort: number;
     dataPlanePort: number;
   };
+  /**
+   * Access a renewal found gone, by id (a git session, a data-plane grant, a model token): what
+   * `serveWorkersAccess` saw its enforcer answer, and `startServeWorkers` reports to the worker.
+   */
+  lost?: Set<string>;
   /** Device-key HTTPS (P2-23): the listener's address, certificate and key. */
   https?: {
     host: string;
@@ -144,7 +163,7 @@ export function planServeWorkers(
     );
   mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 });
   const { coordinator, key } = identity.value;
-  const plan: ServeWorkersPlan = { identity: { coordinator, key }, socketPath };
+  const plan: ServeWorkersPlan = { identity: { coordinator, key }, socketPath, lost: new Set() };
   if (args.httpsPort !== undefined && args.tlsCert && args.tlsKey) {
     const read = (flag: string, file: string) => {
       try {
@@ -218,34 +237,129 @@ export async function liveLease(store: EventStore, leaseId: string, now: number)
 }
 
 /**
- * Where an attempt's sandbox reaches the git proxy from: a relayed worker's relay and a sandbox on
- * this host's loopback reach it on loopback; a Docker box on this host, from the bridge.
+ * Where an attempt's sandbox reaches the git proxy from: always loopback (P2-R2a H1). A coordinator
+ * serving workers runs no agent itself, and each worker lane reaches the proxy from this host's
+ * loopback or through its relay's: a relayed worker's relay dials the data plane; on this host,
+ * the Docker egress gateway forwards to loopback (a bridge address is refused by its allowlist),
+ * an SSH box's reverse tunnel ends on loopback, and the local provider is loopback.
  */
-export function gitReach(request: AgentStageRequest, worker: WorkerGrant): "loopback" | "docker" {
-  if (worker.relay) return "loopback";
-  return request.pool.spec.providers.some((p) => p.type === "docker") ? "docker" : "loopback";
+export function gitReach(_request: AgentStageRequest, _worker: WorkerGrant): "loopback" | "docker" {
+  return "loopback";
 }
 
-/** What each lease gets (ADR-0014, ADR-0018): its git session, its model token, its relay grant. */
+/**
+ * What each lease gets (ADR-0014, ADR-0018): its git session, its model token, its relay grant.
+ * A renewal that its enforcer answers with "no such grant" (a session, grant or token gone) is
+ * noted in `plan.lost`, for `surfaceLostAccess`.
+ */
 export function serveWorkersAccess(input: {
   plan: ServeWorkersPlan;
   gitProxy: GitProxy;
   gitCredential: NonNullable<LeaseAccess["git"]>["credential"];
   model: NonNullable<LeaseAccess["model"]>;
 }): LeaseAccess {
+  input.plan.lost ??= new Set();
+  const lost = input.plan.lost;
   const plane = input.plan.tailnet?.dataPlane;
+  const git = input.gitProxy;
+  const model = input.model;
+  /** A renewal's answer: `codes` say the thing renewed is gone. */
+  const noted = <T extends { ok: boolean; error?: { code: string } }>(
+    id: string,
+    result: T,
+    codes: readonly string[],
+  ): T => {
+    if (!result.ok && result.error && codes.includes(result.error.code)) lost.add(id);
+    return result;
+  };
+  const extend = git.extend?.bind(git);
+  const freeze = git.freeze?.bind(git);
+  const renewToken = model.renew?.bind(model);
   return {
-    git: { proxy: input.gitProxy, credential: input.gitCredential, reach: gitReach },
-    model: input.model,
+    git: {
+      proxy: {
+        open: (request) => git.open(request),
+        pushes: (sessionId) => git.pushes(sessionId),
+        close: (sessionId) => {
+          lost.delete(sessionId);
+          return git.close(sessionId);
+        },
+        ...(extend
+          ? {
+              extend: async (sessionId: string, expiresAt: number) =>
+                noted(sessionId, await extend(sessionId, expiresAt), ["not_found"]),
+            }
+          : {}),
+        ...(freeze ? { freeze } : {}),
+      },
+      credential: input.gitCredential,
+      reach: gitReach,
+    },
+    model: {
+      ...model,
+      mint: (lease) => model.mint(lease),
+      revoke: (id) => {
+        lost.delete(id);
+        return model.revoke(id);
+      },
+      ...(renewToken
+        ? {
+            renew: async (id: string, expiresAt: number) =>
+              noted(id, await renewToken(id, expiresAt), ["model_token"]),
+          }
+        : {}),
+    },
     ...(plane
       ? {
           dataPlane: {
             installGrant: (grant) => plane.installGrant(grant),
-            renewGrant: (id, expiresAt) => plane.renewGrant(id, expiresAt),
-            revokeGrant: (id) => plane.revokeGrant(id),
+            renewGrant: async (id, expiresAt) =>
+              noted(id, await plane.renewGrant(id, expiresAt), ["not_found"]),
+            revokeGrant: (id) => {
+              lost.delete(id);
+              return plane.revokeGrant(id);
+            },
           },
         }
       : {}),
+  };
+}
+
+/**
+ * A worker's renewal, after the dispatcher renewed its lease: if any of the lease's access is gone
+ * (`plan.lost`: its enforcer no longer holds it, and its secret was never kept, so it can't be put
+ * back), the lease is handed back, so the attempt is offered again at once, and the worker hears
+ * plainly why (`stale_fence`, `released`) rather than renewing a lease its sandbox can't use.
+ */
+export function surfaceLostAccess(
+  service: WorkerRoutesService,
+  store: EventStore,
+  lost: Set<string>,
+): WorkerRoutesService {
+  return {
+    ...service,
+    async renew(worker, fence) {
+      const renewed = await service.renew(worker, fence);
+      if (!renewed.ok || lost.size === 0) return renewed;
+      const record = await store.transaction((tx) => accessIn(tx, renewed.value.leaseId));
+      const held: { id: string; what: string }[] = [];
+      if (record?.git) held.push({ id: record.git.sessionId, what: "its git session" });
+      if (record?.dataPlane)
+        held.push({ id: record.dataPlane.grantId, what: "its data-plane grant" });
+      if (record?.model) held.push({ id: record.model.id, what: "its model token" });
+      const gone = held.filter((g) => lost.has(g.id));
+      if (gone.length === 0) return renewed;
+      for (const g of gone) lost.delete(g.id);
+      await service.release(worker, fence, "shutdown");
+      return {
+        ok: false,
+        error: {
+          code: "stale_fence",
+          reason: "released",
+          message: `The lease can't keep its access: ${gone.map((g) => g.what).join(" and ")} ${gone.length > 1 ? "are" : "is"} gone (factory-net or a proxy restarted, and access is never kept in a form that can be put back). The lease was handed back, and the attempt is offered again.`,
+        },
+      };
+    },
   };
 }
 
@@ -419,6 +533,23 @@ export async function tailnetHosts(
   return [...new Set(names)].map((name) => (port === 80 ? name : `${name}:${port}`));
 }
 
+/**
+ * The worker routes on the device-key HTTPS listener: refused, every one. A worker's sandboxes
+ * need the coordinator's data plane for their git and model traffic, which only the Unix socket
+ * (this host) and the tailnet (factory-net's) have, so an attempt claimed here couldn't run.
+ */
+export const noWorkersOverHttps: SyncRoutes = {
+  prefix: SYNC_ROUTES.worker,
+  async handle() {
+    return errorResponse(
+      syncError(
+        "forbidden",
+        "this coordinator serves workers over its Unix socket and the tailnet, where its data plane is; its HTTPS listener serves replicas and device enrollment only",
+      ),
+    );
+  },
+};
+
 export type ServingWorkers = {
   identity: CoordinatorIdentity;
   /** Where workers and replicas reach this coordinator. */
@@ -482,11 +613,13 @@ export async function startServeWorkers(input: {
         `${seen.peer.node} claims a log this coordinator doesn't hold (${seen.code}); it was refused`,
       );
   };
+  plan.lost ??= new Set();
+  const workers = surfaceLostAccess(input.scheduler.workers, input.store, plan.lost);
   const serve = async (listener: PeerListener, authenticator: PeerAuthenticator) => {
     const routes: SyncRoutes[] = [
       syncRoutes({ log, blobs, onPeer }),
       // Without `reauthenticate` every tailnet worker's claim is refused (R1a-H8).
-      workerRoutes(known.observe(input.scheduler.workers), {
+      workerRoutes(known.observe(workers), {
         reauthenticate: reauthenticateWith(authenticator),
       }),
     ];
@@ -502,7 +635,9 @@ export async function startServeWorkers(input: {
 
   try {
     const addresses: PeerAddress[] = [];
-    // 3. The data plane first, then the listeners that hand out its grants.
+    // 3. The data plane first, then the listeners that hand out its grants. One that outlived a
+    // previous start is reclaimed, its grants kept; and it is never stopped from here, so the
+    // grants of leases that outlive this process lapse on factory-net's clock, not before.
     const tailnet = plan.tailnet;
     if (tailnet) {
       const started = await tailnet.dataPlane.start({
@@ -511,7 +646,6 @@ export async function startServeWorkers(input: {
       });
       if (!started.ok)
         fail(`factory-net refused to start the data plane: ${started.error.message}`);
-      opened.push(() => tailnet.dataPlane.stop());
     }
     addresses.push(
       await serve(
@@ -532,17 +666,16 @@ export async function startServeWorkers(input: {
         ),
       );
     }
-    // Device-key HTTPS (P2-23): its own authenticator and the node-admin socket beside it.
+    // Device-key HTTPS (P2-23): its own authenticator and the node-admin socket beside it. It
+    // serves replicas and device enrollment only: it has no data plane for a worker's sandboxes,
+    // so a worker's call is refused before the dispatcher sees it (P2-R2a M2).
     const https = plan.https;
     if (https) {
       const up = await wireDeviceCoordinator({
         stateDir: input.stateDir,
         engine: engine.core as unknown as Parameters<typeof wireDeviceCoordinator>[0]["engine"],
         tls: https,
-        routes: (reauthenticate) => [
-          syncRoutes({ log, blobs, onPeer }),
-          workerRoutes(known.observe(input.scheduler.workers), { reauthenticate }),
-        ],
+        routes: () => [syncRoutes({ log, blobs, onPeer }), noWorkersOverHttps],
         signal: stop.signal,
       });
       closing.push(up.closed);

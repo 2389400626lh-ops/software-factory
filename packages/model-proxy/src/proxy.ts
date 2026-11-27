@@ -324,6 +324,11 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
           found.lease?.id,
         );
         if (!reserved.ok) {
+          if (reserved.code === "unavailable") {
+            // Nothing is sent that the run's account couldn't record (H6).
+            record({ ...base, model, status: 503, outcome: "refused_budget" });
+            return jsonError(503, "api_error", "the proxy can't record this request's spend");
+          }
           if (reserved.code !== "budget") {
             // Revoked or expired while the body was being read: same answer as at the door.
             record({ ...base, model, status: 401, outcome: "refused_auth" });

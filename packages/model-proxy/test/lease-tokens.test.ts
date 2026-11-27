@@ -180,9 +180,14 @@ describe("lease tokens", () => {
     const before = harness();
     const token = await before.registry.issueLease(lease({ expiresAt: 10_000, cap: 20_000 }));
     const record = before.registry.leaseRecord("mt:r_1:implement:1:g1e1");
+    const account = before.registry.runAccount("r_1");
     expect(record).toMatchObject({ id: "mt:r_1:implement:1:g1e1", runId: "r_1", cap: 20_000 });
     expect(JSON.stringify(record)).not.toContain(token);
+    expect(JSON.stringify(account)).not.toContain(token);
     const after = harness();
+    // A lease token spends from its run's account, so the account comes back first.
+    expect(after.registry.restoreLease(record as NonNullable<typeof record>)).toBe(false);
+    expect(after.registry.restoreRun(account as NonNullable<typeof account>)).toBe(true);
     expect(after.registry.restoreLease(record as NonNullable<typeof record>)).toBe(true);
     expect(await after.registry.lookup(token)).toMatchObject({ ok: true, runId: "r_1" });
     expect((await after.handler(chat(token))).status).toBe(200);
@@ -195,6 +200,7 @@ describe("lease tokens", () => {
     // A record whose lease lapsed while the proxy was down is not restored.
     const late = harness();
     late.clock.now = 10_000;
+    expect(late.registry.restoreRun(account as NonNullable<typeof account>)).toBe(true);
     expect(late.registry.restoreLease(record as NonNullable<typeof record>)).toBe(false);
   });
 
@@ -203,5 +209,164 @@ describe("lease tokens", () => {
     await expect(h.registry.issueLease(lease({ expiresAt: 60_000, cap: 50_000 }))).rejects.toThrow(
       /within its cap/,
     );
+  });
+});
+
+// P2-R2a H6: restoring a lease token used to restore the allowance it was minted with, so a run
+// that had spent 70 of 100 tokens could spend 70 more after a restart.
+describe("a run's spend across a proxy restart", () => {
+  const MODEL = "test-model";
+  const used = (input: number, output: number) => ({
+    inputTokens: input,
+    outputTokens: output,
+    cacheTokens: 0,
+  });
+  // $1 per input token, $2 per output token: dollar sums are easy to read.
+  const prices = { [MODEL]: { inputUsdPerMTok: 1_000_000, outputUsdPerMTok: 2_000_000 } };
+  /** A registry whose accounts are kept (as `factory up` keeps them, in its lease file). */
+  function kept(opts: { prices?: typeof prices; keep?: () => boolean } = {}) {
+    const clock = { now: 1 };
+    const changed: string[] = [];
+    const registry = new RunRegistry({
+      now: () => clock.now,
+      ...(opts.prices ? { prices: opts.prices } : {}),
+      onAccount: (runId) => {
+        changed.push(runId);
+        return opts.keep ? opts.keep() : true;
+      },
+    });
+    return { clock, registry, changed };
+  }
+  /** What a restarted process gets back: the run's account, then its live lease tokens. */
+  function restart(from: RunRegistry, ids: string[], opts: { prices?: typeof prices } = {}) {
+    const next = kept(opts);
+    const account = from.runAccount("r_1");
+    if (!account) throw new Error("no account");
+    expect(next.registry.restoreRun(JSON.parse(JSON.stringify(account)))).toBe(true);
+    for (const id of ids) {
+      const record = from.leaseRecord(id);
+      if (!record) throw new Error(`no record for ${id}`);
+      expect(next.registry.restoreLease(JSON.parse(JSON.stringify(record)))).toBe(true);
+    }
+    return next;
+  }
+  const reserve = (r: RunRegistry, id: string, output: number) =>
+    r.reserve("r_1", MODEL, 0, output, "openai", id);
+
+  it("keeps what a run settled: 70 of 100 spent leaves 30, before and after", async () => {
+    const before = kept();
+    await before.registry.issueLease(lease({ budget: { maxTokens: 100 } }));
+    const id = "mt:r_1:implement:1:g1e1";
+    const first = reserve(before.registry, id, 70);
+    if (!first.ok) throw new Error(first.reason);
+    before.registry.settle(first.reservation, MODEL, used(0, 70), "openai");
+    expect(reserve(before.registry, id, 70)).toMatchObject({ ok: false, code: "budget" });
+    // Every change to the account was handed over to be kept, the reservation before its send.
+    expect(before.changed).toEqual(["r_1", "r_1"]);
+    const after = restart(before.registry, [id]);
+    expect(after.registry.settledTokens("r_1")).toBe(70);
+    expect(reserve(after.registry, id, 70)).toMatchObject({ ok: false, code: "budget" });
+    expect(reserve(after.registry, id, 31)).toMatchObject({ ok: false, code: "budget" });
+    expect(reserve(after.registry, id, 30)).toMatchObject({ ok: true });
+  });
+
+  it("gives every lease token of the run one allowance, restored or minted after", async () => {
+    const before = kept();
+    await before.registry.issueLease(lease({ budget: { maxTokens: 100 } }));
+    await before.registry.issueLease(
+      lease({ leaseId: "r_1:review:1:g1e2", budget: { maxTokens: 100 } }),
+    );
+    const a = "mt:r_1:implement:1:g1e1";
+    const b = "mt:r_1:review:1:g1e2";
+    const spent = reserve(before.registry, a, 40);
+    if (!spent.ok) throw new Error(spent.reason);
+    before.registry.settle(spent.reservation, MODEL, used(0, 40), "openai");
+    const other = reserve(before.registry, b, 30);
+    if (!other.ok) throw new Error(other.reason);
+    before.registry.settle(other.reservation, MODEL, used(0, 30), "openai");
+    const after = restart(before.registry, [a, b]);
+    // 30 left between them: one takes it, and then neither, nor a lease minted later, has more.
+    expect(reserve(after.registry, b, 31)).toMatchObject({ ok: false, code: "budget" });
+    expect(reserve(after.registry, a, 30)).toMatchObject({ ok: true });
+    expect(reserve(after.registry, b, 1)).toMatchObject({ ok: false, code: "budget" });
+    await after.registry.issueLease(
+      lease({ leaseId: "r_1:implement:2:g1e3", budget: { maxTokens: 1_000_000 } }),
+    );
+    expect(reserve(after.registry, "mt:r_1:implement:2:g1e3", 1)).toMatchObject({
+      ok: false,
+      code: "budget",
+    });
+  });
+
+  it("charges a request still in flight at the restart in full: its answer may have been billed", async () => {
+    const before = kept();
+    await before.registry.issueLease(lease({ budget: { maxTokens: 100 } }));
+    const id = "mt:r_1:implement:1:g1e1";
+    const settled = reserve(before.registry, id, 20);
+    if (!settled.ok) throw new Error(settled.reason);
+    before.registry.settle(settled.reservation, MODEL, used(0, 20), "openai");
+    // Set aside, sent, and never settled: the process died first.
+    expect(reserve(before.registry, id, 50)).toMatchObject({ ok: true });
+    expect(before.registry.runAccount("r_1")).toMatchObject({ tokens: 20, reservedTokens: 50 });
+    const after = restart(before.registry, [id]);
+    expect(after.registry.settledTokens("r_1")).toBe(70);
+    expect(reserve(after.registry, id, 31)).toMatchObject({ ok: false, code: "budget" });
+    expect(reserve(after.registry, id, 30)).toMatchObject({ ok: true });
+  });
+
+  it("keeps a run's dollars as it keeps its tokens", async () => {
+    const before = kept({ prices });
+    await before.registry.issueLease(lease({ budget: { maxTokens: 10_000, maxUsd: 100 } }));
+    const id = "mt:r_1:implement:1:g1e1";
+    const first = reserve(before.registry, id, 35);
+    if (!first.ok) throw new Error(first.reason);
+    // $10 in, $60 out: $70 of $100.
+    before.registry.settle(first.reservation, MODEL, used(10, 30), "openai");
+    expect(before.registry.settledUsd("r_1")).toBe(70);
+    expect(reserve(before.registry, id, 20)).toMatchObject({ ok: false, code: "budget" });
+    const after = restart(before.registry, [id], { prices });
+    expect(after.registry.settledUsd("r_1")).toBe(70);
+    expect(reserve(after.registry, id, 16)).toMatchObject({ ok: false, code: "budget" });
+    expect(reserve(after.registry, id, 15)).toMatchObject({ ok: true });
+  });
+
+  it("is lowered, never raised, by what the run's recorded events say is left", async () => {
+    const before = kept();
+    await before.registry.issueLease(lease({ budget: { maxTokens: 100 } }));
+    const id = "mt:r_1:implement:1:g1e1";
+    const first = reserve(before.registry, id, 20);
+    if (!first.ok) throw new Error(first.reason);
+    before.registry.settle(first.reservation, MODEL, used(0, 20), "openai");
+    const after = restart(before.registry, [id]);
+    // The events say only 10 is left: 10 it is.
+    after.registry.tightenRun("r_1", { maxTokens: 10 });
+    expect(reserve(after.registry, id, 11)).toMatchObject({ ok: false, code: "budget" });
+    // They say 500 is left: still 10.
+    after.registry.tightenRun("r_1", { maxTokens: 500 });
+    expect(reserve(after.registry, id, 10)).toMatchObject({ ok: true });
+    expect(reserve(after.registry, id, 1)).toMatchObject({ ok: false, code: "budget" });
+  });
+
+  it("refuses a request whose reservation can't be kept, and sends nothing", async () => {
+    let keep = true;
+    const h = harness();
+    const registry = new RunRegistry({ now: () => h.clock.now, onAccount: () => keep });
+    let dispatched = 0;
+    const handler = createModelProxy({
+      registry,
+      upstreams: { openai: UPSTREAM },
+      now: () => h.clock.now,
+      fetch: (async () => {
+        dispatched += 1;
+        return Response.json({ usage: { prompt_tokens: 10, completion_tokens: 20 } });
+      }) as unknown as typeof fetch,
+    });
+    const token = await registry.issueLease(lease());
+    expect((await handler(chat(token))).status).toBe(200);
+    keep = false;
+    expect((await handler(chat(token))).status).toBe(503);
+    expect(dispatched).toBe(1);
+    expect(registry.summary("r_1")).toMatchObject({ requests: 1, tokens: 30 });
+    expect(registry.runAccount("r_1")).toMatchObject({ reservedTokens: 0 });
   });
 });
