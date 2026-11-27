@@ -219,12 +219,13 @@ await step("refusal: the requester sees why and can't decide", async () => {
     "refused",
     "document.querySelector('[data-can-decide=false]')?.innerText.includes('Separation of duties')",
   );
+  // The requester can't approve their own run, nor reject it: they may only withdraw it (ADR-0015).
   if (
     !(await js(
-      `__btn('Approve').disabled && __btn('Request changes').disabled && __btn('Reject').disabled`,
+      `__btn('Approve').disabled && __btn('Request changes').disabled && !__btn('Reject') && !__btn('Withdraw request').disabled`,
     ))
   )
-    throw new Error("buttons not disabled");
+    throw new Error("the requester's decision buttons are wrong");
 });
 
 await step("question: a suggested answer fills the box; sending resumes the run", async () => {
