@@ -43,9 +43,11 @@ import {
 } from "../src/index.ts";
 import { archiveState, restoreState } from "../src/resume-state.ts";
 import {
+  bindModelLane,
   chooseProvider,
   modelBindingName,
   modelBindings,
+  modelLaneBindingName,
   sandboxSpec,
 } from "../src/sandbox-spec.ts";
 import { createSecretGuard, redactDeep, sessionUrlSecrets } from "../src/secrets.ts";
@@ -444,6 +446,33 @@ describe("sandbox spec", () => {
       ok: true,
       value: undefined,
     });
+  });
+
+  it("P2-R3f H2: renames only the run's model binding to the lane's own", () => {
+    const model = "127.0.0.1:7360";
+    const mcp = "gateway.factory.internal:7443";
+    const spec = {
+      ttlMs: 10_000,
+      network: { mode: "allowlist" as const, allow: [model, mcp] },
+      secretBindings: [
+        { name: modelBindingName("r_1"), host: model },
+        { name: "mcp:lane", host: mcp },
+      ],
+    };
+    const lane = modelLaneBindingName("r_1", "one");
+    expect(lane).toBe("model-proxy:r_1/one");
+    expect(bindModelLane(spec, "r_1", lane)).toEqual({
+      ...spec,
+      secretBindings: [
+        { name: lane, host: model },
+        { name: "mcp:lane", host: mcp },
+      ],
+    });
+    // The spec it was given is unchanged; another run's binding, or none, is left as it is.
+    expect(spec.secretBindings[0]?.name).toBe(modelBindingName("r_1"));
+    expect(bindModelLane(spec, "r_2", lane)).toBe(spec);
+    const unbound = { ttlMs: 10_000 };
+    expect(bindModelLane(unbound, "r_1", lane)).toBe(unbound);
   });
 
   it("allows egress only to the proxies and the runner's hosts, and refuses what it can't enforce", () => {

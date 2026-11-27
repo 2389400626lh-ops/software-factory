@@ -129,12 +129,35 @@ export function defaultEgress(input: EgressInput): Step<EgressPolicy | undefined
 }
 
 /**
- * The name of the run's model-proxy binding in `SandboxSpec.secretBindings`. The worker's
- * `resolveSecret` maps it to the run's `sfrun_` token, which the egress gateway puts in place of
- * the harness's placeholder key outside the box (ADR-0011).
+ * The name of the run's model-proxy binding in `SandboxSpec.secretBindings`, as the executor
+ * builds the spec. The egress gateway puts the token it resolves to in place of the harness's
+ * placeholder key outside the box (ADR-0011). Sibling lanes of one run (fanout branches, each
+ * with its own lease and token) build the same name, so a provider they share renames it to
+ * the lane's own first (`bindModelLane`).
  */
 export function modelBindingName(runId: string): string {
   return `model-proxy:${runId}`;
+}
+
+/** One lane's own model binding name: the run's, then the lane's id after a `/` (P2-R3f H2). */
+export function modelLaneBindingName(runId: string, lane: string): string {
+  return `${modelBindingName(runId)}/${lane}`;
+}
+
+/**
+ * The spec with the run's model binding renamed to one lane's own (P2-R3f H2): a resolver
+ * shared by sibling lanes then finds only that lane's token, and only while the lane is open.
+ * Any other binding is left as it is; a model binding of another run resolves to nothing.
+ */
+export function bindModelLane(spec: SandboxSpec, runId: string, name: string): SandboxSpec {
+  const run = modelBindingName(runId);
+  if (!spec.secretBindings?.some((binding) => binding.name === run)) return spec;
+  return {
+    ...spec,
+    secretBindings: spec.secretBindings.map((binding) =>
+      binding.name === run ? { ...binding, name } : binding,
+    ),
+  };
 }
 
 /** Only a provider that enforces the MCP route may attach its opaque lease binding. */
