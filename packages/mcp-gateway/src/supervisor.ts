@@ -49,13 +49,18 @@ export interface DockerGatewayLaunch {
 }
 
 export interface GatewayDockerRunner {
-  /** Return the immutable container ID. If startup fails, clean up any partial launch. */
+  /**
+   * Return the immutable container ID. If startup fails, clean up any partial launch.
+   * Throw RetryableGatewayStartError to use the supervisor's restart budget.
+   */
   start(launch: DockerGatewayLaunch): Promise<string>;
   /** Resolve when the container exits, for any exit status. Honor cancellation of the wait. */
   wait(id: string, signal: AbortSignal): Promise<void>;
   /** Force-remove by ID and clean up the staged config and environment. Idempotent. */
   remove(id: string): Promise<void>;
 }
+
+export class RetryableGatewayStartError extends Error {}
 
 export interface GatewaySupervisorOptions {
   readonly deployment: GatewayDeployment;
@@ -151,11 +156,21 @@ export async function superviseGateway(
     securityOpt: ["no-new-privileges:true"],
   };
 
-  for (let exits = 0; !signal.aborted; exits += 1) {
+  for (let restarts = 0; restarts <= MAX_RESTARTS && !signal.aborted; restarts += 1) {
+    if (restarts > 0) {
+      try {
+        await setTimeout(RESTART_DELAY_MS, undefined, { signal });
+      } catch {
+        // Cancellation during the restart delay leaves no container to remove.
+        break;
+      }
+    }
+
     let id: string;
     try {
       id = await docker.start(launch);
-    } catch {
+    } catch (error) {
+      if (error instanceof RetryableGatewayStartError) continue;
       return { ok: false, error: { code: "start_failed" } };
     }
 
@@ -166,21 +181,15 @@ export async function superviseGateway(
     } catch {
       waitFailed = !signal.aborted;
     }
-    if (now() - started >= 60_000) exits = 0;
+    if (now() - started >= 60_000) restarts = 0;
     try {
       await docker.remove(id);
     } catch {
       return { ok: false, error: { code: "remove_failed" } };
     }
     if (waitFailed) return { ok: false, error: { code: "wait_failed" } };
-    if (signal.aborted) break;
-    if (exits === MAX_RESTARTS) return { ok: false, error: { code: "restart_limit" } };
-    try {
-      await setTimeout(RESTART_DELAY_MS, undefined, { signal });
-    } catch {
-      // Cancellation during the restart delay leaves no container to remove.
-      break;
-    }
   }
-  return { ok: true, value: undefined };
+  return signal.aborted
+    ? { ok: true, value: undefined }
+    : { ok: false, error: { code: "restart_limit" } };
 }

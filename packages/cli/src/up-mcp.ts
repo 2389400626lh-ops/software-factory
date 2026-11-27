@@ -333,6 +333,7 @@ export async function wireMcp(options: McpWireOptions) {
               pinFailure = error;
               throw error;
             });
+          pinFailure = undefined;
           stop.signal.throwIfAborted();
           return docker.start({ ...launch, hostPins });
         },

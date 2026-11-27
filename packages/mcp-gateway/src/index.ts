@@ -14,5 +14,6 @@ export {
   type GatewaySupervisorOptions,
   lintGatewayRuntime,
   PINNED_GATEWAY_IMAGE,
+  RetryableGatewayStartError,
   superviseGateway,
 } from "./supervisor.ts";

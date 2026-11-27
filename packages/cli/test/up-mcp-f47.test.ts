@@ -50,7 +50,7 @@ afterEach(async () => {
 
 async function setup(
   overrides: Partial<deployment.McpWireOptions> = {},
-  stopGateway = Promise.withResolvers<void>(),
+  waitForExit = (_launch: number) => Promise.withResolvers<void>().promise,
 ) {
   const stateDir = overrides.stateDir ?? (await mkdtemp(join(tmpdir(), "sf-p2-f47-mcp-")));
   cleanup.push(() => rm(stateDir, { recursive: true, force: true }));
@@ -98,7 +98,7 @@ async function setup(
           const end = () => abort.resolve();
           signal.addEventListener("abort", end, { once: true });
           try {
-            await Promise.race([stopGateway.promise, abort.promise]);
+            await Promise.race([waitForExit(launches), abort.promise]);
           } finally {
             signal.removeEventListener("abort", end);
           }
@@ -276,7 +276,7 @@ it("cleans stale launch directories while preserving broker state", async () => 
 
 it("reports unavailable preflight, refuses bindings and warns once after exhausting restarts", async () => {
   const exit = Promise.withResolvers<void>();
-  const f = await setup({}, exit);
+  const f = await setup({}, () => exit.promise);
   await f.connect(actor, tracker, "team-tracker");
   await f.connect(actor, review, "team-review");
   const check = () =>
@@ -305,6 +305,69 @@ it("reports unavailable preflight, refuses bindings and warns once after exhaust
   expect(f.warnings).toEqual(["MCP gateway stopped (restart_limit)"]);
 }, 10_000);
 
+it("recovers the gateway and preflight after a transient lookup error on restart", async () => {
+  const exit = Promise.withResolvers<void>();
+  const restarted = Promise.withResolvers<void>();
+  let trackerLookups = 0;
+  const f = await setup(
+    {
+      async gatewayLookup(host) {
+        if (host === "review.example") return [{ address: "8.8.8.8" }];
+        trackerLookups++;
+        if (trackerLookups === 2)
+          throw Object.assign(new Error("Lookup failed"), { code: "EAI_AGAIN" });
+        return [{ address: trackerLookups === 1 ? "1.1.1.1" : "1.0.0.1" }];
+      },
+    },
+    (launch) => {
+      if (launch === 1) return exit.promise;
+      restarted.resolve();
+      return Promise.withResolvers<void>().promise;
+    },
+  );
+  await f.connect(actor, tracker, "team-tracker");
+  await f.connect(actor, review, "team-review");
+  const check = () =>
+    f.mcp.preflight.check.check(
+      {
+        runId: "test-run",
+        stage,
+        actor,
+        needs: [tracker, review].map((resource) => ({ resource, scopes: ["read"] })),
+      },
+      signal(),
+    );
+  expect(await check()).toEqual({ ok: true, value: [] });
+  exit.resolve();
+  await Promise.race([restarted.promise, f.mcp.gatewayExit]);
+  expect(f.launches()).toBe(2);
+  expect(trackerLookups).toBe(3);
+  expect(f.launch()?.hostPins).toContainEqual({ hostname: "tracker.example", address: "1.0.0.1" });
+  expect(await check()).toEqual({ ok: true, value: [] });
+  expect(f.warnings).toEqual([]);
+}, 10_000);
+
+it("counts persistent lookup errors against the gateway restart budget", async () => {
+  const exit = Promise.withResolvers<void>();
+  let trackerLookups = 0;
+  const f = await setup(
+    {
+      async gatewayLookup(host) {
+        if (host === "review.example") return [{ address: "8.8.8.8" }];
+        if (++trackerLookups > 1)
+          throw Object.assign(new Error("Lookup failed"), { code: "EAI_AGAIN" });
+        return [{ address: "1.1.1.1" }];
+      },
+    },
+    () => exit.promise,
+  );
+  exit.resolve();
+  expect(await f.mcp.gatewayExit).toEqual({ ok: false, error: { code: "restart_limit" } });
+  expect(trackerLookups).toBe(4);
+  expect(f.launches()).toBe(1);
+  expect(f.warnings).toEqual(["MCP gateway stopped (restart_limit)"]);
+}, 10_000);
+
 it("refreshes gateway host pins on restart and refuses an unsafe replacement answer", async () => {
   const exit = Promise.withResolvers<void>();
   let trackerLookups = 0;
@@ -318,7 +381,7 @@ it("refreshes gateway host pins on restart and refuses an unsafe replacement ans
         return [{ address: "1.0.0.1" }, { address: "127.0.0.1" }];
       },
     },
-    exit,
+    () => exit.promise,
   );
   expect(f.launch()?.hostPins).toContainEqual({ hostname: "tracker.example", address: "1.1.1.1" });
   exit.resolve();
