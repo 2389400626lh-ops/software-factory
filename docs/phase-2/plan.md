@@ -955,7 +955,7 @@ Every re-check was cross-vendor except on the red team: after OpenAI's safety fi
 - Run 1 (`972147f`) failed the secret scan and the release smoke (fixed in `aa1494c` and `05040d2`); 5 of 160 Postgres tests timed out under the load of twelve fix tasks.
 - Runs 2 (`fb08e2b`) and 3 (`b97a247`) passed everything, Postgres on a real postgres:17 container included, except gateway-stack.
 - Gateway-stack failed one test in each of runs 1 to 3, a different test each time: the upstream's in-memory audit read back wrong. Run alone straight after, it passed (42 of 42, and 35 of 35 mutations caught). Each failure came right after the red team's Docker suite.
-- Run 4 (`fa95262`) moves gateway-stack before the red team, to test that: **pending**.
+- Run 4 (`fa95262`) moved gateway-stack before the red team: it still failed, in its first two audit tests, so the red team isn't the cause. Everything else passed: `bun run check` (Vitest 4,085, Bun 4,091), Postgres on postgres:17, the sandbox suite, the red team (Vitest and Bun), the MCP gateway suites, factory-net, cel-wasm, packaging, and the release build and smoke test. The gateway-stack failure has shown up only in a local serial run, never alone or in CI; its cause is not found. If it shows up in CI, investigate it there.
 
 **Behaviour changes.**
 - **Connect:** browser sign-in works only on the coordinator host; elsewhere it gets 403 `flow_unavailable`, and the device flow. Solo mode serves Connect on loopback, and `factory connect` finds it (the default port, or `--port`).
