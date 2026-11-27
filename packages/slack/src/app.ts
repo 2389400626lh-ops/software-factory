@@ -19,8 +19,11 @@
  * - An accepted vote is one vote, not the decision. The approval is read again afterwards: while
  *   its quorum is still open the card shows who voted and how many votes are in, and keeps its
  *   button for the next approver; only once the approval no longer waits does it become the final
- *   card. Card updates for one message go out in the order they were decided, and a final card is
- *   never followed by an open one, so a slower read of an earlier vote can't reopen it.
+ *   card, which says how it closed as recorded (`outcomes`): "Approved by" only for a satisfied
+ *   approval, the recorded outcome otherwise (a requester's withdrawal is a rejection), and neutral
+ *   text when that can't be read (R2d N12). Card updates for one message go out in the order they
+ *   were decided, and a final card is never followed by an open one, so a slower read of an
+ *   earlier vote can't reopen it.
  */
 import { createHash } from "node:crypto";
 import type { ApprovalInboxItem, Principal, SlackIdentity } from "@agentrail/contracts";
@@ -34,6 +37,7 @@ import type {
 import type { Coordinator, DirectoryView, Result } from "@agentrail/workflow";
 import {
   APPROVE_ACTION_ID,
+  type ApprovalStatus,
   approvalCard,
   type Card,
   cardMode,
@@ -66,6 +70,15 @@ export type ApprovalLookup = (
   approvalId: string,
 ) => Promise<ApprovalInboxItem | undefined>;
 
+/**
+ * The approval's recorded status, as the run shows it (`ApprovalView.status`), or undefined when
+ * there is no such approval.
+ */
+export type ApprovalOutcomeLookup = (
+  runId: string,
+  approvalId: string,
+) => Promise<{ status: ApprovalStatus } | undefined>;
+
 export type SlackAppOptions = {
   /** The Slack intake sources configured for Socket Mode. Every delivery is offered to each. */
   sources: readonly string[];
@@ -77,6 +90,11 @@ export type SlackAppOptions = {
   /** The directory as it stands now. Called per envelope. */
   directory: () => DirectoryView;
   approvals: ApprovalLookup;
+  /**
+   * Read once an approval a Slack vote went to no longer waits, so its card says how it closed.
+   * Absent, refused or not final: the card closes with neutral text and a link, never "Approved".
+   */
+  outcomes?: ApprovalOutcomeLookup;
   links: LinkCodes;
   web: Pick<SlackWebApi, "postMessage" | "postEphemeral" | "update">;
   /** The factory's web UI, for links on cards and replies. */
@@ -299,6 +317,17 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
     return reply(envelope, intakeReply(result.matches, slackIdentity(p.team_id, p.user_id)));
   }
 
+  /** An approval's recorded status once it no longer waits; undefined when it can't be read. */
+  async function outcomeOf(runId: string, approvalId: string) {
+    if (!options.outcomes) return undefined;
+    try {
+      return (await options.outcomes(runId, approvalId))?.status;
+    } catch {
+      report("Slack card closed without its outcome: the approval's status couldn't be read");
+      return undefined;
+    }
+  }
+
   async function interaction(envelope: Envelope): Promise<AckDecision> {
     const p = envelope.payload;
     if (p.type !== "block_actions") return { ack: true };
@@ -372,7 +401,13 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
           approvalCard(current, { webBaseUrl: options.webBaseUrl, voted }),
           false,
         );
-      else updateCard(channel, messageTs, decidedCard(item.title, voted, url), true);
+      else {
+        // Gone from the Inbox says only that it no longer waits: it may have been satisfied, or
+        // rejected or withdrawn on another channel since this vote. The card says what was
+        // recorded, and nothing it can't read (R2d N12).
+        const status = await outcomeOf(value.run, value.approval);
+        updateCard(channel, messageTs, decidedCard(item.title, { voted, status }, url), true);
+      }
     }
     return { ack: true };
   }

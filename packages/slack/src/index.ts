@@ -1,6 +1,7 @@
 // @agentrail/slack: the Slack app over Socket Mode (P2-26). See the README.
 export {
   type ApprovalLookup,
+  type ApprovalOutcomeLookup,
   createSlackApp,
   type SlackApp,
   type SlackAppOptions,
@@ -9,6 +10,7 @@ export {
 } from "./app.ts";
 export {
   APPROVE_ACTION_ID,
+  type ApprovalStatus,
   approvalCard,
   type Card,
   type CardMode,

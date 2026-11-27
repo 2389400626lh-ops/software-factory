@@ -22,6 +22,9 @@
  *   slow store or a TTL longer than the attempt can't move the lease, its renewal's answer or
  *   report admission past it.
  * - M1: a sweep waits one heartbeat in all, however many of its closes stall.
+ *
+ * And re-check P2-R2d's N7 (P2-F44): a fractional-hour stage limit gives a whole-millisecond cap,
+ * rounded down, through claim, renewal and expiry.
  */
 import { describe, expect, it } from "vitest";
 import { gitSessionIdOf, PUSH_RECORDS } from "../src/index.ts";
@@ -609,6 +612,55 @@ describe("lease renewal and the hard cap (ADR-0018)", () => {
       error: { code: "stale_fence" },
     });
   });
+});
+
+describe("a fractional-hour stage limit (R2d N7)", () => {
+  // Valid under the schema; 0.333333 h is 1,199,998.8 ms, which core's lease can't take as a
+  // deadline. The cap is the whole millisecond below it, never above.
+  for (const [hours, ms] of [
+    [0.25, 900_000],
+    [0.333333, 1_199_998],
+  ] as const) {
+    it(`claims, renews and expires a lease with max_hours: ${hours}`, async () => {
+      const { c, alice, runId } = await setup({ limits: { max_hours: hours } });
+      const a = await alice.assigned("c-1");
+      const { leaseId, record } = await c.granted(runId);
+      const cap = record.cap;
+      expect(Number.isSafeInteger(cap)).toBe(true);
+      expect(cap - record.grantedAt).toBe(ms + 600_000);
+      expect(cap - record.grantedAt).toBeLessThanOrEqual(hours * 3_600_000 + 600_000);
+      expect(await leaseRow(c, a.lease.fence.stream)).toMatchObject({ until: cap });
+      // The worker heartbeats every 20 s, each renewal a full TTL, until the last TTL before the cap.
+      while (c.clock.now + 20_000 <= cap - 60_000) {
+        c.clock.now += 20_000;
+        expect(await alice.renew(a.lease.fence)).toMatchObject({
+          ok: true,
+          value: { ttlMs: 60_000 },
+        });
+      }
+      c.clock.now = cap - 30_000;
+      expect(await alice.renew(a.lease.fence)).toMatchObject({
+        ok: true,
+        value: { expiresAt: cap, ttlMs: 30_000 },
+      });
+      c.clock.now = cap - 10_000;
+      expect(await alice.renew(a.lease.fence)).toMatchObject({
+        ok: true,
+        value: { expiresAt: cap, ttlMs: 10_000 },
+      });
+      c.clock.now = cap;
+      expect(await alice.renew(a.lease.fence)).toMatchObject({
+        ok: false,
+        error: { code: "stale_fence" },
+      });
+      // Past the cap the sweep closes it as expired, and its grants go with it.
+      c.clock.now = cap + 1;
+      await c.sweep();
+      expect((await c.dispatcher.lease(leaseId))?.closed?.why).toBe("expired");
+      expect(c.plane.grant(`dp:${leaseId}`)?.revoked).toBe(true);
+      expect(c.models.valid(`mt:${leaseId}`)).toBe(false);
+    });
+  }
 });
 
 describe("push evidence past 256 records", () => {

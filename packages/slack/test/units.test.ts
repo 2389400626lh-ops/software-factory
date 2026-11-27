@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   approvalCard,
   cardMode,
+  decidedCard,
   decodeCardValue,
   encodeCardValue,
   LINK_CODE_TTL_MS,
@@ -164,6 +165,46 @@ describe("card mode", () => {
 
   it("builds run URLs under the base path, encoding the id", () => {
     expect(runUrl("https://f.example/ui", "run 1")).toBe("https://f.example/ui/runs/run%201");
+  });
+});
+
+describe("the closed card (R2d N12)", () => {
+  const url = "https://factory.example/runs/run_7";
+  const voted = { slackUser: "U0DEV42" };
+  const body = (status?: Parameters<typeof decidedCard>[1]["status"]) => {
+    const card = decidedCard(
+      "Ship <!channel> the fix",
+      { voted, ...(status ? { status } : {}) },
+      url,
+    );
+    return { text: card.text, all: `${card.text} ${JSON.stringify(card.blocks)}` };
+  };
+
+  it("says approved only for a satisfied approval", () => {
+    expect(body("satisfied").text).toBe("Approved by <@U0DEV42>: Ship &lt;!channel&gt; the fix");
+    for (const status of [
+      "rejected",
+      "changes_requested",
+      "expired",
+      "invalidated",
+      "open",
+    ] as const)
+      expect(body(status).all).not.toMatch(/Approved/);
+    expect(body().all).not.toMatch(/Approved/);
+  });
+
+  it("names each other recorded outcome, and is neutral when none is known", () => {
+    expect(body("rejected").text).toMatch(/^Rejected: /);
+    expect(body("changes_requested").text).toMatch(/^Changes requested: /);
+    expect(body("expired").text).toMatch(/^Expired: /);
+    expect(body("invalidated").text).toMatch(/^No longer valid: /);
+    expect(body("open").text).toMatch(/^No longer waiting: /);
+    expect(body().text).toMatch(/^No longer waiting: /);
+    expect(body().all).toContain("The outcome is in the factory");
+    for (const status of [undefined, "rejected", "satisfied"] as const) {
+      expect(body(status).all).toContain(url);
+      expect(body(status).all).not.toContain("<!channel>");
+    }
   });
 });
 

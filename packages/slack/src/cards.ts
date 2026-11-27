@@ -10,7 +10,7 @@
  * isn't trusted: an interaction re-reads the approval, re-checks this mode, and the coordinator
  * refuses a decision whose bindings differ from the approval's.
  */
-import type { ApprovalInboxItem, Binding } from "@agentrail/contracts";
+import type { ApprovalInboxItem, ApprovalView, Binding } from "@agentrail/contracts";
 
 export const APPROVE_ACTION_ID = "factory.approve";
 /** Slack's limit on a button's value. */
@@ -220,20 +220,51 @@ export function approvalCard(
   return { text, blocks };
 }
 
+/** An approval's recorded status (`ApprovalView.status`). */
+export type ApprovalStatus = ApprovalView["status"];
+
+/** How a closed card names the approval's recorded outcome; absent: not known, or not final. */
+const CLOSED: Partial<Record<ApprovalStatus, string>> = {
+  rejected: "Rejected",
+  changes_requested: "Changes requested",
+  expired: "Expired",
+  invalidated: "No longer valid",
+};
+
 /**
- * What a card becomes once the approval no longer waits, after a Slack vote that was accepted:
- * the vote that closed it, or the last one before it closed.
+ * What a card becomes once the approval no longer waits, after a Slack vote that was accepted
+ * (`voted`: that vote's Slack user). `status` is the approval's recorded outcome, when it could be
+ * read. Only a `satisfied` approval is "Approved by" the voter (the vote that closed it, or the
+ * last one before it closed). Any other outcome is named as recorded (a requester's withdrawal is
+ * recorded as a rejection), and when only the approval's disappearance from the Inbox is known the
+ * card closes with neutral text and a link to the outcome: it never says "Approved" for an
+ * approval that wasn't (R2d N12).
  */
-export function decidedCard(title: string, approver: { slackUser: string }, url: string): Card {
-  const text = `Approved by <@${approver.slackUser}>`;
+export function decidedCard(
+  title: string,
+  closure: { voted: { slackUser: string }; status?: ApprovalStatus | undefined },
+  url: string,
+): Card {
+  const { voted, status } = closure;
+  const name = escapeMrkdwn(clip(title, 140));
+  const outcome = status === undefined ? undefined : CLOSED[status];
+  const [text, note] =
+    status === "satisfied"
+      ? [`Approved by <@${voted.slackUser}>`, undefined]
+      : outcome !== undefined
+        ? [outcome, `<@${voted.slackUser}>'s vote was recorded before it closed.`]
+        : [
+            "No longer waiting",
+            `<@${voted.slackUser}>'s vote was recorded. The outcome is in the factory.`,
+          ];
   return {
-    text: `${text}: ${escapeMrkdwn(clip(title, 140))}`,
+    text: `${text}: ${name}`,
     blocks: [
       {
         type: "section",
         text: {
           type: "mrkdwn",
-          text: `${text}: *${escapeMrkdwn(clip(title, 140))}*\n${mrkdwnLink(url, "Open in the factory")}`,
+          text: `${text}: *${name}*${note ? `\n${note}` : ""}\n${mrkdwnLink(url, "Open in the factory")}`,
         },
       },
     ],

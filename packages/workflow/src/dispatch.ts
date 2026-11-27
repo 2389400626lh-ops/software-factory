@@ -413,12 +413,22 @@ export const PUSH_RECORDS = 256;
 
 const same = (a: StageInstance, b: StageInstance) => a.id === b.id && a.attempt === b.attempt;
 
-/** ADR-0018's hard cap: the attempt's time limit plus ten minutes, or six hours without one. */
-const hardCap = (from: number, request: AgentStageRequest) =>
-  from +
-  (request.limits.maxMinutes === undefined
-    ? 6 * 3_600_000
-    : request.limits.maxMinutes * 60_000 + 600_000);
+/**
+ * ADR-0018's hard cap: the attempt's time limit plus ten minutes, or six hours without one, as the
+ * whole epoch millisecond core's lease takes (R2d N7). A fractional limit (`max_hours: 0.333333`
+ * is 1,199,998.8 ms) is rounded down, never up, so the cap is never later than the limit allows;
+ * a limit too large to add to the clock safely gives the latest safe millisecond, and one that
+ * isn't a number at all (NaN, negative) counts as no time left, never as no limit.
+ */
+const hardCap = (from: number, request: AgentStageRequest) => {
+  const minutes = request.limits.maxMinutes;
+  const span =
+    minutes === undefined
+      ? 6 * 3_600_000
+      : (minutes >= 0 ? Math.floor(minutes * 60_000) : 0) + 600_000;
+  const at = Math.floor(from) + span;
+  return Number.isSafeInteger(at) ? at : Number.MAX_SAFE_INTEGER;
+};
 
 /** A frozen session's push records, and what they prove. */
 type Evidence = { pushes: GitPushRecord[]; frozen: boolean; complete: boolean };
