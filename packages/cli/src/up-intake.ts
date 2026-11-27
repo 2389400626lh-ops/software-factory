@@ -33,7 +33,15 @@ type IntakeOptions = Omit<PushIntakeOptions, "adapters"> & {
 };
 
 type IntakeRuntime = {
+  /** What new deliveries go to: factory up's gated coordinator, refused while it starts or drains. */
   coordinator: Pick<Coordinator, "recordIntake" | "submitWorkItem">;
+  /**
+   * What startup's replay of pending admissions goes to (P2-R3f H1). Startup has checked the
+   * store's authority, and no listener is open yet, so this is the coordinator itself: the gated
+   * one is closed until startup ends, and a pending admission (a delivery refused during the last
+   * shutdown, say) would otherwise stop every start. Default: `coordinator`.
+   */
+  replay?: Pick<Coordinator, "recordIntake" | "submitWorkItem">;
   directory: () => RequesterDirectory | Promise<RequesterDirectory>;
 };
 
@@ -122,10 +130,10 @@ export function wireIntake(options: IntakeOptions) {
     },
   };
 
-  async function start({ coordinator, directory }: IntakeRuntime) {
+  async function start({ coordinator, replay, directory }: IntakeRuntime) {
     const stop = new AbortController();
     const store = openPushAdmissionStore(join(stateDir, "push-admission"));
-    const replayed = await intake.resumePending(coordinator, store);
+    const replayed = await intake.resumePending(replay ?? coordinator, store);
     if (!replayed.ok) throw Error("Could not replay pending push intake");
 
     // One entry per configured source. Keep diagnostics local to this process.

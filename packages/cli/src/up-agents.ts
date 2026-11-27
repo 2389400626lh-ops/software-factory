@@ -1254,6 +1254,9 @@ export async function prepareAgents(input: {
     if (pushWiring)
       pushIntake = await pushWiring.start({
         coordinator: routed(coordinator, engine, gate),
+        // Startup's replay of pending admissions isn't new input: the gate is still closed, and
+        // the store's authority was checked before this (P2-R3f H1).
+        replay: coordinator,
         directory,
       });
   } catch (error) {

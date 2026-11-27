@@ -382,7 +382,16 @@ describe("shutdown", () => {
     expect(done.body).toContain('"tools"');
     await closing;
     expect(watched.closes).toEqual(["gateway"]);
-  }, 90_000);
+
+    // The refused delivery may have left a pending admission: the next start replays it, rather
+    // than refuse to start (P2-R3f H1), and the sender's retry is the same one run.
+    const again = await start(w, { hooksPort }, { gateway: watchedGateway().gateway });
+    expect((await deliver(hooksPort)).status).toBe(200);
+    const runs = (await (await fetch(`${again.url}/api/v0/runs`)).json()) as {
+      workItem?: { title?: string };
+    }[];
+    expect(runs.filter((r) => r.workItem?.title === "Checkout failed")).toHaveLength(1);
+  }, 120_000);
 });
 
 describe("solo mode with MCP (P2-R3a H1, the factory up side)", () => {
