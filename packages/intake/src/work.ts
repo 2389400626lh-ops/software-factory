@@ -32,7 +32,7 @@
  */
 import { createHash } from "node:crypto";
 import type { Admission, IntakeEventReceivedPayload, Principal } from "@agentrail/contracts";
-import type { Coordinator, WorkItemRequest } from "@agentrail/workflow";
+import type { Coordinator, DirectoryView, WorkItemRequest } from "@agentrail/workflow";
 import { nextDue, previousDue } from "./cron.ts";
 import { renderDedupeKey } from "./dedupe.ts";
 import {
@@ -70,6 +70,8 @@ export type RejectionNotice = {
   sourceId?: string;
 };
 
+type IssueRequesterDirectory = Pick<DirectoryView, "resolve" | "user">;
+
 export interface WorkIntakeOptions {
   coordinator: Pick<Coordinator, "submitWorkItem" | "recordIntake">;
   /** `intake.sources` (and workflows' own sources, with `workflow` set). Other types are skipped. */
@@ -80,6 +82,8 @@ export interface WorkIntakeOptions {
   repos?: readonly string[];
   /** The factory's bot login: the default assignee for `github.issue_assigned` and `github.issue`. */
   botLogin?: string;
+  /** Reads the current directory to resolve a human issue actor with a stable GitHub ID. */
+  requesterDirectory?: () => IssueRequesterDirectory | Promise<IssueRequesterDirectory>;
   /** Evaluates `when` expressions and `{{ }}` dedupe-key templates. Without it, they are errors. */
   cel?: CelEvaluator;
   /**
@@ -109,6 +113,8 @@ interface TrackedIssue {
   submitted: Record<string, string>;
   /** A delivery that may have reached the coordinator before a crash. */
   pending?: string;
+  /** The exact requester sent with the pending delivery, even if a binding changes on retry. */
+  pendingRequester?: Principal;
   failing?: Failure & { fingerprint: string };
 }
 interface IssueRepoCursor {
@@ -240,6 +246,14 @@ export function workIntake(deps: WorkIntakeDeps) {
     return { miss: source.labels.length ? "label_missing" : "not_assigned" };
   }
 
+  async function issuePrincipal({ login, id, bot }: Login): Promise<Principal | undefined> {
+    if (bot || id === undefined) return undefined;
+    const directory = await options.requesterDirectory?.();
+    if (!directory) return undefined;
+    const principal = directory.resolve({ kind: "github", login, id });
+    return principal.kind === "user" && directory.user(principal.id) ? principal : undefined;
+  }
+
   /** Decides one observation and records it. Throws on a failure worth retrying. */
   async function handleIssue(
     repo: string,
@@ -321,13 +335,17 @@ export function workIntake(deps: WorkIntakeDeps) {
       });
       return;
     }
-    const principal: Principal = {
+    const fallback: Principal = {
       kind: requester.bot ? "bot" : "user",
       id: requester.login,
       displayName: requester.login,
     };
     const resumed = tracked.pending === deliveryId;
+    // Cursors written before directory lookup have only the pending delivery ID.
+    const principal =
+      (resumed ? tracked.pendingRequester : await issuePrincipal(requester)) ?? fallback;
     tracked.pending = deliveryId;
+    tracked.pendingRequester = principal;
     deps.save();
     const accepted = await submit({
       source: { type: source.type, externalId, url: issue.url, deliveryId },
@@ -377,6 +395,7 @@ export function workIntake(deps: WorkIntakeDeps) {
     tracked.fingerprint = issue.fingerprint;
     tracked.seq++;
     delete tracked.pending;
+    delete tracked.pendingRequester;
     delete tracked.failing;
     return true;
   }

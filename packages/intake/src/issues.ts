@@ -11,6 +11,7 @@ export type Get = (
 export interface Login {
   login: string;
   bot: boolean;
+  id?: number;
 }
 export interface Issue {
   number: number;
@@ -38,7 +39,12 @@ function string(value: unknown): string {
 export function login(value: unknown): Login {
   const user = object(value);
   const name = string(user.login);
-  return { login: name, bot: user.type === "Bot" || /\[bot\]$/i.test(name) };
+  const id = user.id;
+  return {
+    login: name,
+    bot: user.type === "Bot" || /\[bot\]$/i.test(name),
+    ...(typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? { id } : {}),
+  };
 }
 
 /** `undefined` for a pull request: GitHub's issues API lists both, and PRs are not issues here. */
