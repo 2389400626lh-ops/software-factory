@@ -5,21 +5,21 @@
  * - otherwise, same-origin HTTP API v0 when a server answers `/api/v0/health` (served by
  *   `factory up`, or through the Vite dev proxy to one);
  * - a server that answers but refuses who we are (no `factory login` session, a replica still
- *   copying history): that, with what to do, never the demo data in its place;
+ *   copying history), at its first request (`health`) or its second (`me`): that, with what to
+ *   do, never the demo data in its place;
  * - otherwise the demo data, with the reason shown next to the "demo data" badge.
  *
  * The demo is solo, like Phase 1. `&team=1` makes it a team (roles, the directory, nodes), and
  * `&node=replica` or `&node=copying` makes it a read replica, stale or still copying history.
  */
 import type { AccessError, HealthResponse } from "@agentrail/contracts";
-import type { FactoryClient } from "./client.ts";
-import { connectHttpClient, type FetchLike } from "./http-client.ts";
+import { connectHttpClient, type FetchLike, type HttpClient } from "./http-client.ts";
 import type { EventSourceFactory, Timers } from "./sse.ts";
 
 export type Selection =
-  | { source: "api"; client: FactoryClient; version: string }
+  | { source: "api"; client: HttpClient; health: HealthResponse; version: string }
   | { source: "fixtures"; reason: string }
-  | { source: "refused"; reason: string; health: HealthResponse; access: AccessError };
+  | { source: "refused"; reason: string; health?: HealthResponse; access: AccessError };
 
 export type SelectEnv = {
   /** location.search */
@@ -60,9 +60,9 @@ export async function selectClient(env: SelectEnv): Promise<Selection> {
     return {
       source: "refused",
       reason: r.error,
-      health: r.refused.health,
+      ...(r.refused.health ? { health: r.refused.health } : {}),
       access: r.refused.access,
     };
   if (!r.ok) return { source: "fixtures", reason: `no factory server answered: ${r.error}` };
-  return { source: "api", client: r.client, version: r.health.version };
+  return { source: "api", client: r.client, health: r.health, version: r.health.version };
 }
