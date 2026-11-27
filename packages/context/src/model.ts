@@ -14,6 +14,11 @@
  * model remembers, for each node, how many context events came before each of its events.
  *
  * The model is in memory and rebuilt from the log at start, as the server's read models are.
+ *
+ * What a read returns can't change the model. Everything folded is a deep-frozen copy of the
+ * event's values, and every list a view builds is frozen, so a reader holding a record (its
+ * content, scope, tags, relations, `supersededBy`, who wrote it) or a reservation can't change
+ * what a later read, search or pack sees under the same position and digest.
  */
 import {
   type Actor,
@@ -26,7 +31,7 @@ import {
   parseEventId,
   type Sha256,
 } from "@agentrail/contracts";
-import { holderKey, isContextEvent, type PathConflict } from "./domain.ts";
+import { holderKey, isContextEvent, maySupersede, type PathConflict } from "./domain.ts";
 import { pathsOverlap } from "./paths.ts";
 
 /** How many context events came before a point of the log, counting the one at it. */
@@ -83,6 +88,21 @@ type Version = Written & {
 type Entry = { id: string; kind: ContextRecordKind; versions: Version[] };
 type Change = { position: Position; state: "held" | "released" | "expired"; expiresAt: number };
 type Held = Omit<Reservation, "expiresAt"> & { changes: Change[] };
+
+/** No record supersedes this one: one frozen list for all. */
+const NONE = Object.freeze([]) as unknown as string[];
+
+/** A deep-frozen copy of a value from an event, so nothing a reader is handed can change it. */
+function frozen<T>(value: T): T {
+  return deepFreeze(structuredClone(value));
+}
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const inner of Object.values(value)) deepFreeze(inner);
+  }
+  return value;
+}
 
 /** The last item written at or before `position`. The list is in position order. */
 function at<T extends { position: Position }>(list: readonly T[], position: Position) {
@@ -143,12 +163,8 @@ export function contextModel() {
    */
   const nodes = new Map<string, { last: number; marks: [seq: number, position: Position][] }>();
 
-  const written = (e: EventEnvelope): Written => ({
-    position,
-    event: e.id,
-    at: e.occurredAt,
-    by: e.actor,
-  });
+  const written = (e: EventEnvelope): Written =>
+    Object.freeze({ position, event: e.id, at: e.occurredAt, by: frozen(e.actor) });
 
   function fold(e: EventEnvelope) {
     if (!isContextEvent(e)) return;
@@ -164,7 +180,13 @@ export function contextModel() {
           records.set(id, entry);
           order.push({ id, position });
         }
-        entry.versions.push({ ...written(e), revision, digest, status: "active", content });
+        entry.versions.push({
+          ...written(e),
+          revision,
+          digest,
+          status: "active",
+          content: frozen(content),
+        });
         return;
       }
       case "context.record_retired": {
@@ -195,8 +217,8 @@ export function contextModel() {
         const held: Held = {
           id,
           repository,
-          paths,
-          holder,
+          paths: frozen(paths),
+          holder: frozen(holder),
           ttlMs,
           ...(purpose === undefined ? {} : { purpose }),
           acquired: written(e),
@@ -272,7 +294,7 @@ export function contextModel() {
       created: pick(entry.versions[0] as Version),
       written: pick(version),
       ...(version.reason === undefined ? {} : { retiredReason: version.reason }),
-      supersededBy: superseding().get(entry.id) ?? [],
+      supersededBy: superseding().get(entry.id) ?? NONE,
     });
     const current = (id: string) => {
       const entry = records.get(id);
@@ -300,12 +322,17 @@ export function contextModel() {
         if (version.status !== "active") continue;
         for (const { type, target } of version.content.relations ?? []) {
           const list = incoming.get(target) ?? [];
-          list.push({ type, from: entry.id, to: target });
+          list.push(Object.freeze({ type, from: entry.id, to: target }));
           incoming.set(target, list);
-          if (type === "supersedes")
+          // A replacement counts only where its kind may replace the target's: a note can't
+          // displace a convention (`maySupersede`). A target not written yet is replaced by
+          // nothing it could be read as.
+          const replaced = current(target)?.entry.kind;
+          if (type === "supersedes" && replaced && maySupersede(entry.kind, replaced))
             superseding.set(target, [...(superseding.get(target) ?? []), entry.id]);
         }
       }
+      for (const list of superseding.values()) Object.freeze(list);
       edges = { incoming, superseding };
       return edges;
     }

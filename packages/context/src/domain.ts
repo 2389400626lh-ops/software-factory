@@ -443,6 +443,12 @@ export class ContextCommandError extends Error {
 
 export type ContextViews = { contextRecord: RecordHead | null; contextPaths: PathLeases };
 
+/** Whether content names a record it replaces. Content that isn't well formed is refused later. */
+const replaces = (content: ContextRecordContent | undefined) => {
+  const relations: unknown = content?.relations;
+  return Array.isArray(relations) && relations.some((r) => r?.type === "supersedes");
+};
+
 /** The kinds an agent may write, about its own run. */
 const AGENT_KINDS: readonly ContextRecordKind[] = ["note", "run_summary"];
 
@@ -450,7 +456,7 @@ const AGENT_KINDS: readonly ContextRecordKind[] = ["note", "run_summary"];
  * Who may write what when no policy is given (solo mode, and tests):
  * - a person or the system: anything, except a reservation held in another person's name;
  * - an agent: notes and run summaries that name its own run, revisions of those, and
- *   reservations held by its own run;
+ *   reservations held by its own run. It names no record it replaces (`supersedes`);
  * - an effector: nothing.
  */
 export function defaultMayWrite(
@@ -466,6 +472,9 @@ export function defaultMayWrite(
     return holder.kind === "run" && holder.runId === actor.runId;
   }
   if (actor.kind !== "agent") return true;
+  // An agent may revise only its own run's records, so it can't name one to replace: the
+  // decider can't see whose the target is.
+  if (command.kind !== "retire" && replaces(command.content)) return false;
   if (command.kind === "create")
     return AGENT_KINDS.includes(command.recordKind) && command.content.runId === actor.runId;
   const head = state.contextRecord;
@@ -475,16 +484,43 @@ export function defaultMayWrite(
   return own && (command.kind === "retire" || command.content.runId === actor.runId);
 }
 
+/** The `AccessAction` (ADR-0015) writing a record of this kind takes. */
+export function kindAccess(kind: ContextRecordKind | undefined): AccessAction {
+  if (kind === "note") return "work_items.create";
+  return kind === "run_summary" ? "runs.act_any" : "workflows.propose";
+}
+
+/**
+ * The record-writing actions, weakest first. ADR-0015's roles make this a chain: every role
+ * granted `runs.act_any` is granted `work_items.create`, and every role granted
+ * `workflows.propose` is granted both.
+ */
+const AUTHORITY: readonly AccessAction[] = [
+  "work_items.create",
+  "runs.act_any",
+  "workflows.propose",
+];
+
+/**
+ * Whether a record of kind `from` may replace one of kind `to`. A supersession displaces its target
+ * from searches and packs, which is a write to what agents read there, so it takes the authority
+ * to write the target: the replacing kind's access is at least the target's. A note can replace a
+ * note, never a convention. The read model applies this to every revision, created or revised,
+ * so a policy that lets someone write a record can't let them displace what they couldn't write.
+ */
+export function maySupersede(from: ContextRecordKind, to: ContextRecordKind): boolean {
+  return AUTHORITY.indexOf(kindAccess(from)) >= AUTHORITY.indexOf(kindAccess(to));
+}
+
 /**
  * The `AccessAction` (ADR-0015) a person needs for a context command, for a `mayWrite` built on
  * the directory. Reading records is `read`. Conventions, decisions, specs and runbooks go into
- * every agent's prompt, so writing one asks what proposing a workflow change asks.
+ * every agent's prompt, so writing one asks what proposing a workflow change asks. A record's
+ * `supersedes` relations count only toward targets its kind may replace (`maySupersede`).
  */
 export function accessFor(command: ContextCommand, head: RecordHead | null): AccessAction {
   if (!isRecordCommand(command)) return "work_items.create";
-  const kind = command.kind === "create" ? command.recordKind : head?.kind;
-  if (kind === "note") return "work_items.create";
-  return kind === "run_summary" ? "runs.act_any" : "workflows.propose";
+  return kindAccess(command.kind === "create" ? command.recordKind : head?.kind);
 }
 
 export type ContextDomainOptions = {

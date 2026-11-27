@@ -443,7 +443,7 @@ describe("the context pack", () => {
           if (o.why === "over_budget") expect(o.tokens as number).toBeGreaterThan(o.left as number);
           if (o.why === "retired") expect(view.get(o.id)?.status).toBe("retired");
           if (o.why === "superseded")
-            expect(view.get(o.id)?.supersededBy.sort()).toEqual(o.supersededBy);
+            expect([...(view.get(o.id)?.supersededBy ?? [])].sort()).toEqual(o.supersededBy);
           if (o.why === "missing") expect(view.get(o.id)).toBeUndefined();
         }
         // Deterministic: again from this view, and from the log folded afresh.
