@@ -90,7 +90,26 @@ export interface AppOptions {
   connections?: ConnectionsOptions;
   /** P2-38: web push registrations (`pushKey`, `pushSubscriptions`, `pushSubscription`; P2-31). */
   push?: PushOptions;
+  /**
+   * P2-39: P2-31's Slack link page, GET and POST `LINK_ROUTE`, on a coordinator's tailnet listener
+   * only, for a caller the directory knows (WhoIs). It gets the caller the server authenticated.
+   */
+  link?: (
+    request: Request,
+    caller: { actor: Principal; proof: DirectoryAuthentication },
+  ) => Promise<Response>;
+  /**
+   * P2-39: the factory MCP (P2-32) at `MCP_ROUTE`, on the loopback listener only. Its handler
+   * checks the origin and its own bearer session on every request, so it is answered before the
+   * browser checks (Host, Origin, the directory), which no MCP client passes.
+   */
+  mcp?: (request: Request) => Promise<Response>;
 }
+
+/** Where the Slack link page is (P2-31): `<web app>/link`. */
+export const LINK_ROUTE = "/link";
+/** Where the factory MCP is (P2-32). */
+export const MCP_ROUTE = "/mcp";
 
 /** Content Security Policy for the built web app. React 19 hoists `<style>` elements, so styles
  * need 'unsafe-inline'; scripts never do. */
@@ -235,6 +254,18 @@ export function createApp(options: AppOptions) {
       c.res.headers.set("cache-control", "no-store");
   });
 
+  // The factory MCP authenticates every request itself (a bearer per session), on loopback only.
+  if (options.mcp) {
+    const mcp = options.mcp;
+    app.all(MCP_ROUTE, async (c, next) => {
+      if ((c.env?.listener ?? "loopback") !== "loopback") return next();
+      const response = await mcp(c.req.raw);
+      const headers = new Headers(response.headers);
+      if (!headers.has("cache-control")) headers.set("cache-control", "no-store");
+      return new Response(response.body, { status: response.status, headers });
+    });
+  }
+
   // Check Host and Origin against the listener that actually accepted the connection.
   app.use("*", async (c, next) => {
     const host = c.req.header("host");
@@ -322,9 +353,15 @@ export function createApp(options: AppOptions) {
       const read = c.req.method === "GET" || c.req.method === "HEAD";
       const api = c.req.path === "/api" || c.req.path.startsWith("/api/");
       const session = sessions.valid(c.req.header("cookie") ?? "");
+      // The Slack link page is a person's own, on the tailnet: authenticated like the API.
+      const link =
+        options.link !== undefined &&
+        !team.replica &&
+        listener === "tailnet" &&
+        c.req.path === LINK_ROUTE;
       // The web app's files hold no factory data. Each is answered here, never routed onward
       // without a caller.
-      if (read && !api) {
+      if (read && !api && !link) {
         // On a coordinator they need nothing, so a browser without a session loads the app, asks
         // health and is told to run `factory login`.
         if (!team.replica) return webApp(c);
@@ -651,6 +688,15 @@ export function createApp(options: AppOptions) {
   contextRoutes(app, options.context, { error, jsonBody, caller: teamCaller });
   connectionRoutes(app, options.connections, { error, caller: coordinatorCaller, stillMay });
   pushRoutes(app, options.push, { error, jsonBody, caller: coordinatorCaller });
+
+  if (options.link) {
+    const link = options.link;
+    app.on(["GET", "POST"], LINK_ROUTE, async (c, next) => {
+      const caller = coordinatorCaller(c);
+      if (!caller || c.env?.listener !== "tailnet") return next();
+      return link(c.req.raw, { actor: caller.actor, proof: caller.proof });
+    });
+  }
 
   // Known API paths with the wrong method.
   const allowed: [string, string][] = [
