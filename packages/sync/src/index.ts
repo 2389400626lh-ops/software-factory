@@ -36,7 +36,9 @@ export {
   syncError,
 } from "./codec.ts";
 export * from "./contract.ts";
+export * from "./device.ts";
 export { requestOverUnix, serveHttp } from "./http.ts";
+export * from "./https.ts";
 export { fileNodeKeys, memoryNodeKeys, type NodeKeys } from "./keys.ts";
 export {
   discloseEvent,
