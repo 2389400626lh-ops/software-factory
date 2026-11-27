@@ -29,7 +29,13 @@ export type FakeIssue = {
   updatedAt: number;
   /** Listed by the issues API as a pull request. */
   pullRequest?: boolean;
-  events: { event: "labeled" | "assigned"; actor: string; label?: string; assignee?: string }[];
+  events: {
+    event: "labeled" | "assigned";
+    actor: string;
+    actorId?: number;
+    label?: string;
+    assignee?: string;
+  }[];
 };
 
 function issueJson(issue: FakeIssue) {
@@ -116,7 +122,7 @@ export function issueForge(options: { pageSize?: number } = {}) {
           issue.events.map((e, i) => ({
             id: 5000 + i,
             event: e.event,
-            actor: user(e.actor),
+            actor: { ...user(e.actor), ...(e.actorId === undefined ? {} : { id: e.actorId }) },
             created_at: "2026-11-01T00:00:00Z",
             ...(e.label ? { label: { name: e.label, color: "ededed" } } : {}),
             ...(e.assignee ? { assignee: user(e.assignee), assigner: user(e.actor) } : {}),
@@ -148,8 +154,9 @@ export function issueForge(options: { pageSize?: number } = {}) {
       roles.set(login, { permission, role_name: role });
     },
     /** Adds an issue labelled (or assigned) by `actor`. */
-    add(fields: Partial<FakeIssue> & { actor?: string } = {}): FakeIssue {
-      const { actor = "maintainer", ...rest } = fields;
+    add(fields: Partial<FakeIssue> & { actor?: string; actorId?: number } = {}): FakeIssue {
+      const { actor = "maintainer", actorId, ...rest } = fields;
+      const eventActor = { actor, ...(actorId === undefined ? {} : { actorId }) };
       const issue: FakeIssue = {
         number: next++,
         title: "Fix the widget",
@@ -162,9 +169,10 @@ export function issueForge(options: { pageSize?: number } = {}) {
         events: [],
         ...rest,
       };
-      for (const label of issue.labels) issue.events.push({ event: "labeled", actor, label });
+      for (const label of issue.labels)
+        issue.events.push({ event: "labeled", ...eventActor, label });
       for (const assignee of issue.assignees)
-        issue.events.push({ event: "assigned", actor, assignee });
+        issue.events.push({ event: "assigned", ...eventActor, assignee });
       issues.push(issue);
       return issue;
     },

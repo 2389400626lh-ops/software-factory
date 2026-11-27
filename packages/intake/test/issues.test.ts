@@ -1,8 +1,12 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validateRef } from "@agentrail/contracts";
+import { type Identity, validateRef } from "@agentrail/contracts";
+import type { TeamCommand } from "@agentrail/directory";
+import { runIdFor } from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { directoryNow, teamDirectory } from "../../cli/src/up-serve-workers.ts";
+import { setup } from "../../workflow/test/fixture.ts";
 import {
   compileWorkSources,
   createPoller,
@@ -104,6 +108,132 @@ describe("issue intake", () => {
     expect(coordinator.recorded[0]?.workflow).toBe("dev.issue-to-pr");
     expect(coordinator.submitted[0]?.workflow).toBe("dev.issue-to-pr@2");
     expect(coordinator.submitted[0]?.requester.id).toBe("maintainer");
+  });
+
+  it("keeps the legacy requester shape when the directory has no bound user", async () => {
+    const lookups: Identity[] = [];
+    const requesterDirectory = () => ({
+      resolve(identity: Identity) {
+        lookups.push(identity);
+        return { kind: "user" as const, id: "writer" };
+      },
+      user: () => undefined,
+    });
+    gh.add({ labels: ["factory"], actor: "writer", actorId: 207 });
+    gh.add({ labels: ["factory"], actor: "writer" });
+    gh.add({ labels: ["factory"], actor: "writer", actorId: -1 });
+    await once({ requesterDirectory });
+    expect(lookups).toEqual([{ kind: "github", login: "writer", id: 207 }]);
+    const fallback = { kind: "user", id: "writer", displayName: "writer" };
+    expect(coordinator.submitted.map((item) => item.requester)).toEqual([
+      fallback,
+      fallback,
+      fallback,
+    ]);
+  });
+
+  it("records a bound GitHub requester for Slack approval and keeps it through rebinding and replay", async () => {
+    const t = await setup({
+      engine: { directory: teamDirectory },
+      docs: [
+        {
+          file: ".factory/workflows/team-intake.yaml",
+          data: {
+            apiVersion: "factory/v1beta1",
+            kind: "WorkflowTemplate",
+            metadata: { name: "team-intake", version: 1 },
+            extends: "dev.issue-to-pr@1",
+            spec: {
+              approvals: {
+                review: { approvers: { resolver: "codeowners", fallback: "role:approver" } },
+              },
+            },
+          },
+        },
+      ],
+    });
+    const admin = { kind: "user", id: "admin.user" } as const;
+    const requester = { kind: "user", id: "writer.user" } as const;
+    const reviewer = { kind: "user", id: "reviewer.user" } as const;
+    const next = { kind: "user", id: "next.user" } as const;
+    const github = { kind: "github", login: "old-writer", id: 207 } as const;
+    const selfSlack = { kind: "slack", team: "TACME", user: "UWRITER" } as const;
+    const reviewSlack = { ...selfSlack, user: "UREVIEWER" } as const;
+    let commands = 0;
+    async function manage(command: TeamCommand) {
+      const result = await t.engine.core.handle({
+        key: `test-directory:${++commands}`,
+        stream: "directory",
+        actor: admin,
+        body: { ...command, authenticatedBy: { kind: "owner_socket" } },
+      });
+      expect(result.ok).toBe(true);
+    }
+    await manage({
+      kind: "initialize",
+      id: admin.id,
+      github: { ...github, login: "admin", id: 1 },
+    });
+    await manage({
+      kind: "add_user",
+      user: { id: requester.id, roles: ["requester", "approver"], identities: [github, selfSlack] },
+    });
+    await manage({
+      kind: "add_user",
+      user: { id: reviewer.id, roles: ["approver"], identities: [reviewSlack] },
+    });
+    await manage({ kind: "add_user", user: { id: next.id, roles: ["requester"], identities: [] } });
+
+    const issue = gh.add({ labels: ["factory"], actor: "writer", actorId: github.id });
+    const runId = runIdFor(`github.example/${repo}#${issue.number}`);
+    const requesterDirectory = directoryNow(t.store, admin);
+    const sources = [{ ...labeled, workflow: "team-intake" }];
+    // Simulate a crash after the real coordinator commits the run, before it records intake.
+    await once({
+      requesterDirectory,
+      sources,
+      coordinator: {
+        ...t.coordinator,
+        recordIntake: async () => ({ ok: false, error: { code: "unavailable", message: "test" } }),
+      },
+    });
+    await t.drain();
+    const view = await t.view(runId);
+    expect(view.workItem?.requester).toEqual(requester);
+    const approval = Object.values(view.approvals).at(-1);
+    if (!approval) throw Error("Expected a review approval");
+    const action = {
+      kind: "decide",
+      decision: "approve",
+      approvalId: approval.approvalId,
+      bindsTo: approval.bindsTo,
+    } as const;
+    expect(
+      await t.coordinator.act(runId, action, requester, "self-approval", {
+        channel: "slack",
+        authenticatedBy: selfSlack,
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: "separation_of_duties" },
+    });
+
+    await manage({ kind: "unbind_identity", id: requester.id, identity: github });
+    await manage({ kind: "bind_identity", id: next.id, identity: github });
+    expect((await requesterDirectory()).resolve({ ...github, login: "writer" })).toEqual(next);
+    now += 1000;
+    await once({ requesterDirectory, sources, coordinator: t.coordinator });
+    expect((await t.events()).filter((event) => event.type === "intake.event_received")).toEqual([
+      expect.objectContaining({ payload: expect.objectContaining({ outcome: "matched" }) }),
+    ]);
+    expect((await t.view(runId)).workItem?.requester).toEqual(requester);
+    expect(
+      await t.coordinator.act(runId, action, reviewer, "independent-approval", {
+        channel: "slack",
+        authenticatedBy: reviewSlack,
+      }),
+    ).toEqual({ ok: true, value: undefined });
+    expect((await t.view(runId)).approvals[approval.approvalId]?.status).toBe("satisfied");
   });
 
   it("skips pull requests in the issues list and records unmatched issues once", async () => {
