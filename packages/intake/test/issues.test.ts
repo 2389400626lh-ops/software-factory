@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Identity, validateRef } from "@agentrail/contracts";
-import type { TeamCommand } from "@agentrail/directory";
+import { directoryView, type TeamCommand } from "@agentrail/directory";
 import { runIdFor } from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { directoryNow, teamDirectory } from "../../cli/src/up-serve-workers.ts";
@@ -129,6 +129,24 @@ describe("issue intake", () => {
       fallback,
       fallback,
       fallback,
+    ]);
+  });
+
+  it("keeps the GitHub identity when a recycled login has only a login binding", async () => {
+    const identity = { kind: "github", login: "writer" } as const;
+    const id = "alice.user";
+    const directory = directoryView({
+      owner: "admin.user",
+      users: [{ id, roles: ["requester"], identities: [identity], status: "active" }],
+      groups: [],
+      bindings: [{ id, identity, from: new Date(now).toISOString() }],
+    });
+    gh.add({ labels: ["factory"], actor: "writer", actorId: 999 });
+
+    await once({ requesterDirectory: () => directory });
+
+    expect(coordinator.submitted.map((item) => item.requester)).toEqual([
+      { kind: "user", id: "writer", displayName: "writer" },
     ]);
   });
 
