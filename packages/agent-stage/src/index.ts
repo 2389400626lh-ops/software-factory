@@ -49,10 +49,16 @@ export {
 } from "./sandbox-spec.ts";
 export { createSecretGuard } from "./secrets.ts";
 export type {
+  CatalogSkillRef,
   FetchedSkill,
   GitSkillFetcherOptions,
   SkillFetcher,
   SkillFile,
   SkillRef,
 } from "./skills.ts";
-export { createGitSkillFetcher, parseSkillRef } from "./skills.ts";
+export {
+  combineSkills,
+  createGitSkillFetcher,
+  fromResolved,
+  parseSkillRef,
+} from "./skills.ts";

@@ -13,14 +13,19 @@ export interface ConnectionHost extends Omit<ConnectRuntime, "prompt" | "signal"
   ): Promise<string | undefined>;
 }
 
-/** Mount POST connections on the authenticated owner socket. Publish GET metadata at clientUrl. */
+/** Where the coordinator's API serves `connectionHandler`: `TEAM_API_ROUTES.connect`. */
+export const CONNECT_ROUTE =
+  /^\/api\/v0\/connections\/([a-z][a-z0-9-]{0,62})\/(own|team)\/(browser|device)$/;
+
+/**
+ * POST `TEAM_API_ROUTES.connect` (`/api/v0/connections/:server/:scope/:flow`), mounted by the
+ * coordinator's server behind its authentication (P2-38). Publish GET metadata at clientUrl.
+ */
 export function connectionHandler(host: ConnectionHost) {
   return async (req: Request): Promise<Response> => {
     if (req.method === "GET" && req.url === host.clientUrl)
       return jsonResponse(200, clientMetadataDocument(host.clientUrl, host.key));
-    const match = /^\/api\/connections\/([a-z][a-z0-9-]{0,62})\/(own|team)\/(browser|device)$/.exec(
-      new URL(req.url).pathname,
-    );
+    const match = CONNECT_ROUTE.exec(new URL(req.url).pathname);
     if (req.method !== "POST" || !match) return jsonResponse(404, { error: "not_found" });
     const team = match[2] === "team";
     const permission = team ? "connections.manage" : "work_items.create";

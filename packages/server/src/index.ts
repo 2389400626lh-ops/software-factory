@@ -10,6 +10,18 @@ export {
   SECURITY_HEADERS,
 } from "./app.ts";
 export {
+  type ConnectionsOptions,
+  connectionRoutes,
+} from "./connection-routes.ts";
+export {
+  type ContextRoutesOptions,
+  type ContextRoutesService,
+  contextRoutes,
+  recordView,
+  searchQuery,
+  writeInfo,
+} from "./context-routes.ts";
+export {
   type CatalogFact,
   type CoreSource,
   type CoreSourceOptions,
@@ -36,6 +48,7 @@ export {
   summarizeGates,
   tierOfKind,
 } from "./projection.ts";
+export { type PushOptions, parseSubscription, pushRoutes } from "./push-routes.ts";
 export { type Listening, PortInUseError, type Serve, type ServeOptions } from "./serve.ts";
 export { type RunningServer, type StartOptions, startServer } from "./server.ts";
 export {
