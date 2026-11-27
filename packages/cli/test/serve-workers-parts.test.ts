@@ -4,6 +4,7 @@
  * node list, and lease tokens kept across a coordinator restart.
  */
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { engine } from "@agentrail/core";
@@ -325,6 +326,7 @@ describe("lease tokens across a coordinator restart", () => {
       }),
     };
     const before = await startModelProxy(options);
+    const port = before.url;
     const minted = await before.leaseTokens(source).mint({
       id: "mt:r_1:implement:1:g1e1",
       runId: "r_1",
@@ -337,15 +339,94 @@ describe("lease tokens across a coordinator restart", () => {
     expect(kept).toContain("mt:r_1:implement:1:g1e1");
     expect(kept).not.toContain(minted.value.token);
     expect(statSync(leaseFile).mode & 0o777).toBe(0o600);
-    // The process dies without revoking anything; the next one reads the records.
+    // The process dies without revoking anything; the next one reads the records, and listens
+    // where the first one did.
+    await before.close();
     const after = await startModelProxy(options);
+    expect(after.url).toBe(port);
     expect(await after.registry.lookup(minted.value.token)).toMatchObject({
       ok: true,
       lease: { leaseId: "r_1:implement:1:g1e1" },
     });
     await after.leaseTokens(source).revoke("mt:r_1:implement:1:g1e1");
     expect(readFileSync(leaseFile, "utf8")).not.toContain("mt:r_1");
+    await after.close();
+  });
+
+  // P2-R2a H6: the restored token had its full allowance back.
+  it("keep the run's spend: 70 of 100 tokens spent leaves 30 after a restart", async () => {
+    const leaseFile = join(dir, "model-leases.json");
+    let output = 70;
+    const options = {
+      env: { ANTHROPIC_API_KEY: "test-token-anthropic" },
+      leaseFile,
+      maxTokensPerRun: 100,
+      live: async () => true,
+      fetch: (async () =>
+        Response.json({
+          usage: { input_tokens: 0, output_tokens: output },
+        })) as unknown as typeof fetch,
+    };
+    const source = {
+      runConfig: async () => ({
+        limits: {},
+        workflow: {
+          definition: { spec: { stages: [{ id: "implement", kind: "agent" }] } },
+          factoryDefaults: {},
+          gates: {},
+          agents: {},
+        } as never,
+      }),
+    };
+    // A request asks for `max` output tokens, on a connection of its own (the proxy restarts on
+    // the same port, and a pooled connection to the old one is gone).
+    const body = (max: number) => JSON.stringify({ model: "claude-sonnet-5-5", max_tokens: max });
+    const ask = (url: string, token: string, max: number) =>
+      new Promise<number>((resolve, reject) => {
+        const req = request(
+          `${url}/anthropic/v1/messages`,
+          {
+            method: "POST",
+            agent: false,
+            headers: { "x-api-key": token, "content-type": "application/json" },
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on("error", reject);
+        req.end(body(max));
+      });
+    const before = await startModelProxy(options);
+    const lease = (n: number) => ({
+      id: `mt:r_1:implement:${n}:g1e${n}`,
+      runId: "r_1",
+      leaseId: `r_1:implement:${n}:g1e${n}`,
+      expiresAt: Date.now() + 60_000,
+      cap: Date.now() + 600_000,
+    });
+    const tokens = before.leaseTokens(source);
+    const one = await tokens.mint(lease(1));
+    const two = await tokens.mint(lease(2));
+    if (!one.ok || !two.ok) throw new Error("not minted");
+    // The input a request is reserved for: its body's size, 3 bytes a token.
+    const input = (max: number) => Math.ceil(body(max).length / 3);
+    expect(await ask(before.url, one.value.token, 1)).toBe(200);
+    const spent = 70;
+    output = 1;
+    // 70 spent: 70 more doesn't fit, for either lease of the run.
+    expect(before.registry.summary("r_1")).toMatchObject({ tokens: spent });
+    expect(await ask(before.url, two.value.token, 70)).toBe(402);
     await before.close();
+    const after = await startModelProxy(options);
+    // The same answer after the restart, for both restored tokens.
+    expect(after.registry.summary("r_1")).toMatchObject({ tokens: spent });
+    expect(await ask(after.url, one.value.token, 70)).toBe(402);
+    expect(await ask(after.url, two.value.token, 70)).toBe(402);
+    const left = 100 - spent - input(10);
+    expect(await ask(after.url, two.value.token, left + 1)).toBe(402);
+    expect(await ask(after.url, two.value.token, left)).toBe(200);
     await after.close();
   });
 });

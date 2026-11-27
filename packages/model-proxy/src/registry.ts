@@ -27,8 +27,12 @@ export type ReserveResult =
   | { ok: true; reservation: Reservation }
   | {
       ok: false;
-      /** `budget`: the run is alive but may not spend this. The rest: the run may not spend at all. */
-      code: "unknown_run" | "revoked" | "expired" | "budget";
+      /**
+       * `budget`: the run is alive but may not spend this. `unavailable`: the reservation couldn't
+       * be recorded where the run's spend is kept (`onAccount`), so nothing was set aside. The
+       * rest: the run may not spend at all.
+       */
+      code: "unknown_run" | "revoked" | "expired" | "budget" | "unavailable";
       reason: string;
     };
 
@@ -83,18 +87,39 @@ export interface LeaseTokenGrant {
  * A lease token as it can be kept across a restart of the proxy's process (ADR-0018: the access
  * records survive a coordinator restart, never the secrets). It holds the token's SHA-256, which
  * is what the registry keeps anyway: enough to recognize the token again, useless to present.
+ * Its run's scope and spend are the run's account (`RunAccountRecord`), restored first.
  */
 export interface LeaseTokenRecord {
   id: string;
   leaseId: string;
   runId: string;
-  providers: Provider[];
-  models: string[];
-  budget: RunGrant["budget"];
   expiresAt: number;
   cap: number;
   /** Hex SHA-256 of the token. */
   hash: string;
+}
+
+/**
+ * A run's spend as it can be kept across a restart of the proxy's process (P2-R2a H6): the scope
+ * and the allowance its first lease token was minted with, what its requests have settled, and
+ * what was set aside for requests still in flight. Every lease token of the run spends from it,
+ * so a restored token, or one minted later, has only what the run has left.
+ */
+export interface RunAccountRecord {
+  runId: string;
+  providers: Provider[];
+  models: string[];
+  budget: RunGrant["budget"];
+  requests: number;
+  /** Settled spend. */
+  tokens: number;
+  usd: number;
+  /**
+   * Set aside for requests in flight when the record was taken. A restore charges it in full: a
+   * request the process never saw answered may have been served and billed (`restoreRun`).
+   */
+  reservedTokens: number;
+  reservedUsd: number;
 }
 
 /** How long a revoked lease token's id is remembered, so a mint that arrives late mints nothing. */
@@ -126,6 +151,13 @@ export interface RegistryOptions {
   unpricedModel?: "refuse" | "allow";
   /** Called once per distinct unpriced model when `unpricedModel: "allow"` skips dollar checks. */
   onUnpricedModel?: (model: string, provider?: Provider) => void;
+  /**
+   * Called synchronously whenever a lease run's account changes (`runAccount`): a reservation set
+   * aside, before its request is sent, and a request settled. The caller keeps the account where
+   * a restarted process finds it. False (or a throw) on a reservation: it couldn't be kept, so the
+   * reservation is undone and refused (`unavailable`), and nothing is spent unrecorded.
+   */
+  onAccount?: (runId: string) => boolean;
 }
 
 async function sha256Hex(text: string): Promise<string> {
@@ -196,6 +228,7 @@ export class RunRegistry {
   #prices: PriceTable;
   #unpricedModel: "refuse" | "allow";
   #onUnpricedModel?: (model: string, provider?: Provider) => void;
+  #onAccount?: (runId: string) => boolean;
   #warnedUnpriced = new Set<string>();
 
   constructor(opts: RegistryOptions = {}) {
@@ -203,6 +236,17 @@ export class RunRegistry {
     this.#prices = normalizePriceTable(opts.prices);
     this.#unpricedModel = opts.unpricedModel ?? "refuse";
     if (opts.onUnpricedModel) this.#onUnpricedModel = opts.onUnpricedModel;
+    if (opts.onAccount) this.#onAccount = opts.onAccount;
+  }
+
+  /** Tells `onAccount` a lease run's account changed. False: it couldn't be kept. */
+  #account(state: RunState): boolean {
+    if (!state.leases || !this.#onAccount) return true;
+    try {
+      return this.#onAccount(state.grant.runId) !== false;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -316,14 +360,10 @@ export class RunRegistry {
     const lease = this.#leases.get(id);
     const state = lease && this.#byRun.get(lease.runId)?.state;
     if (!lease?.hash || lease.revoked || !state) return undefined;
-    const { providers, models, budget } = state.grant;
     return {
       id: lease.id,
       leaseId: lease.leaseId,
       runId: lease.runId,
-      providers,
-      models,
-      budget,
       expiresAt: lease.expiresAt,
       cap: lease.cap,
       hash: lease.hash,
@@ -331,29 +371,112 @@ export class RunRegistry {
   }
 
   /**
+   * A lease run's account as it stands (`restoreRun`): undefined for a run with a Phase 1 token,
+   * a revoked run, or one this registry doesn't hold.
+   */
+  runAccount(runId: string): RunAccountRecord | undefined {
+    const state = this.#byRun.get(runId)?.state;
+    if (!state?.leases || state.revoked) return undefined;
+    const { providers, models, budget } = state.grant;
+    return {
+      runId,
+      providers: [...providers],
+      models: [...models],
+      budget: { ...budget },
+      requests: state.requests,
+      tokens: state.tokens,
+      usd: state.usd,
+      reservedTokens: state.reservedTokens,
+      reservedUsd: state.reservedUsd,
+    };
+  }
+
+  /** The runs whose tokens are per lease, live (not revoked): what `runAccount` describes. */
+  leaseRuns(): string[] {
+    return [...this.#byRun]
+      .filter(([, { state }]) => state.leases && !state.revoked)
+      .map(([runId]) => runId);
+  }
+
+  /**
+   * Takes back a lease run's account a process kept before it restarted, before any of its lease
+   * tokens (`restoreLease`). Its requests in flight then can't be settled now, and their
+   * reservations are charged in full: a reply the process never saw may still have been served
+   * and billed. Refused (false) for a run already held, or a record that doesn't add up.
+   */
+  restoreRun(record: RunAccountRecord): boolean {
+    if (this.#byRun.has(record.runId)) return false;
+    const count = (v: unknown): v is number =>
+      typeof v === "number" && Number.isFinite(v) && v >= 0;
+    const b = record.budget;
+    if (
+      typeof record.runId !== "string" ||
+      !Array.isArray(record.providers) ||
+      !Array.isArray(record.models) ||
+      !b ||
+      !count(b.maxTokens) ||
+      (b.maxUsd !== undefined && !count(b.maxUsd)) ||
+      (b.maxRequests !== undefined && !count(b.maxRequests)) ||
+      ![
+        record.requests,
+        record.tokens,
+        record.usd,
+        record.reservedTokens,
+        record.reservedUsd,
+      ].every(count)
+    )
+      return false;
+    const state = runState(
+      {
+        runId: record.runId,
+        providers: [...record.providers],
+        models: [...record.models],
+        budget: { ...b },
+        expiresAt: Number.MAX_SAFE_INTEGER,
+      },
+      true,
+    );
+    state.requests = record.requests;
+    state.tokens = record.tokens + record.reservedTokens;
+    state.usd = record.usd + record.reservedUsd;
+    this.#byRun.set(record.runId, { state });
+    return true;
+  }
+
+  /**
+   * Lowers a lease run's allowance to at most `remaining` from now: what the run's recorded events
+   * say is left of its caps, checked again after a restart. Never raises it.
+   */
+  tightenRun(runId: string, remaining: { maxTokens: number; maxUsd?: number }): void {
+    const state = this.#byRun.get(runId)?.state;
+    if (!state?.leases) return;
+    const b = state.grant.budget;
+    const spentTokens = state.tokens + state.reservedTokens;
+    const tokens = Math.min(b.maxTokens, spentTokens + Math.max(0, remaining.maxTokens));
+    const spentUsd = state.usd + state.reservedUsd;
+    const usd =
+      remaining.maxUsd === undefined
+        ? b.maxUsd
+        : Math.min(b.maxUsd ?? Number.POSITIVE_INFINITY, spentUsd + Math.max(0, remaining.maxUsd));
+    if (tokens === b.maxTokens && usd === b.maxUsd) return;
+    state.grant = {
+      ...state.grant,
+      budget: { ...b, maxTokens: tokens, ...(usd === undefined ? {} : { maxUsd: usd }) },
+    };
+    this.#account(state);
+  }
+
+  /**
    * Recognizes a lease token this registry's process minted before it restarted. Refused (false)
-   * for an id revoked or already held, a record past its expiry, or a run holding a run token.
-   * The run's counters start from `budget`: what the run had left when the caller asked.
+   * for an id revoked or already held, a record past its expiry, or a run whose account wasn't
+   * restored first (`restoreRun`): every lease of a run spends from the run's one account.
    */
   restoreLease(record: LeaseTokenRecord): boolean {
     this.#prune();
     if (this.#tombstones.has(record.id) || this.#leases.has(record.id)) return false;
     if (this.#now() >= record.expiresAt || !/^[a-f0-9]{64}$/.test(record.hash)) return false;
-    const existing = this.#byRun.get(record.runId)?.state;
-    if (existing && (!existing.leases || existing.revoked)) return false;
-    const state =
-      existing ??
-      runState(
-        {
-          runId: record.runId,
-          providers: record.providers,
-          models: record.models,
-          budget: record.budget,
-          expiresAt: Number.MAX_SAFE_INTEGER,
-        },
-        true,
-      );
-    if (!existing) this.#byRun.set(record.runId, { state });
+    const state = this.#byRun.get(record.runId)?.state;
+    if (!state?.leases || state.revoked) return false;
     const lease: LeaseState = {
       id: record.id,
       leaseId: record.leaseId,
@@ -402,6 +525,7 @@ export class RunRegistry {
     const entry = this.#byRun.get(runId);
     if (!entry) return false;
     entry.state.revoked = true;
+    this.#account(entry.state);
     return true;
   }
 
@@ -487,6 +611,13 @@ export class RunRegistry {
     s.requests += 1;
     s.reservedTokens += tokens;
     s.reservedUsd += usd;
+    // Kept before the request is sent (H6): a restart charges what was set aside here.
+    if (!this.#account(s)) {
+      s.requests -= 1;
+      s.reservedTokens -= tokens;
+      s.reservedUsd -= usd;
+      return { ok: false, code: "unavailable", reason: "the run's spend can't be recorded" };
+    }
     return { ok: true, reservation: { runId, tokens, usd, estInputTokens, maxOutputTokens } };
   }
 
@@ -504,6 +635,7 @@ export class RunRegistry {
     if (price) {
       s.usd += usageCostUsd(price, usage);
     }
+    this.#account(s);
   }
 
   /** Tokens already settled for the run (not counting other requests in flight). */
