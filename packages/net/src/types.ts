@@ -72,8 +72,9 @@ export interface TaggedWhoIs extends WhoIsBase {
 /**
  * "none": plain HTTP inside the tailnet; WireGuard encrypts and authenticates.
  * "tailnet-cert": HTTPS with a certificate from the control plane (Tailscale SaaS only).
+ * "files": HTTPS with a PEM chain and key read by factory-net.
  */
-export type TlsMode = "none" | "tailnet-cert";
+export type TlsMode = "none" | "tailnet-cert" | "files";
 
 /** POST /expose */
 export interface ExposeRequest {
@@ -82,6 +83,8 @@ export interface ExposeRequest {
   /** "http://127.0.0.1:<port>" or "unix:/abs/path.sock". */
   target: string;
   tls?: TlsMode;
+  /** Absolute paths on the factory-net host, required with tls: "files". */
+  tlsFiles?: { certFile: string; keyFile: string };
   /** Require a 0600 Unix socket in a 0700 directory owned by factory-net’s user. */
   private?: boolean;
   /** Stable owner of a managed exposure. Reconciliation requires the same owner. */

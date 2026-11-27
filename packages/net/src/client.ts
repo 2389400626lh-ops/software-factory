@@ -69,6 +69,8 @@ export function createNetClient(opts: NetClientOptions): NetClient {
   const timeoutMs = opts.timeoutMs ?? 10_000;
 
   const { call, json } = socketAPI(opts.socketPath, timeoutMs);
+  // Initial issuance can take up to a minute in factory-net.
+  const certificateAPI = socketAPI(opts.socketPath, opts.timeoutMs ?? 65_000);
 
   const client: NetClient = {
     status: () => json("GET", "/status", isStatus),
@@ -78,7 +80,10 @@ export function createNetClient(opts: NetClientOptions): NetClient {
     listExposed: () =>
       json("GET", "/expose", (v): v is Exposure[] => Array.isArray(v) && v.every(isExposure)),
 
-    expose: (req) => json("POST", "/expose", isExposure, JSON.stringify(req)),
+    expose: (req) => {
+      const request = req.tls === "tailnet-cert" ? certificateAPI.json : json;
+      return request("POST", "/expose", isExposure, JSON.stringify(req));
+    },
 
     async unexpose(port, owner) {
       const query = owner === undefined ? "" : `?owner=${encodeURIComponent(owner)}`;
@@ -177,7 +182,7 @@ function isExposure(v: unknown): v is Exposure {
     isObject(v) &&
     typeof v.port === "number" &&
     typeof v.target === "string" &&
-    (v.tls === "none" || v.tls === "tailnet-cert")
+    (v.tls === "none" || v.tls === "tailnet-cert" || v.tls === "files")
   );
 }
 

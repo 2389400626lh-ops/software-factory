@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import { connect } from "node:net";
 import { dirname, isAbsolute } from "node:path";
 import { getRequestListener } from "@hono/node-server";
-import { listenPrivateUnix } from "../../net/src/index.ts";
+import { type ExposeRequest, listenPrivateUnix } from "../../net/src/index.ts";
 import type { TeamOptions } from "./team.ts";
 
 type Fetch = (request: Request) => Response | Promise<Response>;
@@ -68,9 +68,31 @@ export async function ownerListener(path: string, fetch: Fetch) {
   }
 }
 
-export async function tailnetListener(options: NonNullable<TeamOptions["tailnet"]>, fetch: Fetch) {
+export type TailnetListenerOptions = NonNullable<TeamOptions["tailnet"]> & {
+  /** Use PEM files for the HTTPS listener. The team app uses tls: "tailnet-cert" for its HTTPS origin check. */
+  tlsFiles?: NonNullable<ExposeRequest["tlsFiles"]>;
+};
+
+export async function tailnetListener(options: TailnetListenerOptions, fetch: Fetch) {
+  const tls = options.tls ?? "none";
+  const handle: Fetch =
+    tls === "none"
+      ? fetch
+      : (request) => {
+          // The Unix hop is HTTP. Set the browser-facing scheme from the listener configuration.
+          const url = new URL(request.url);
+          url.protocol = "https:";
+          url.port = String(options.port);
+          const init: RequestInit & { duplex?: "half" } = {
+            method: request.method,
+            headers: request.headers,
+            signal: request.signal,
+            ...(request.body === null ? {} : { body: request.body, duplex: "half" }),
+          };
+          return fetch(new Request(url.href, init));
+        };
   const socket = await listenPrivateUnix(
-    getRequestListener(fetch, { overrideGlobalObjects: false }),
+    getRequestListener(handle, { overrideGlobalObjects: false }),
     options.stateDir,
   );
   try {
@@ -78,9 +100,9 @@ export async function tailnetListener(options: NonNullable<TeamOptions["tailnet"
       target: socket.target,
       port: options.port,
       private: true,
-      tls: options.tls ?? "none",
+      ...(options.tlsFiles ? { tls: "files", tlsFiles: options.tlsFiles } : { tls }),
     });
-    if (!result.ok) throw new Error(`tailnet browser exposure failed: ${result.error.code}`);
+    if (!result.ok) throw new Error(`tailnet browser exposure failed: ${result.error.message}`);
     return {
       async close() {
         try {

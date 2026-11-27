@@ -87,7 +87,15 @@ const (
 	// issues for the node's MagicDNS name. Needs Tailscale's hosted control
 	// plane with HTTPS enabled; Headscale doesn't issue certificates.
 	TLSTailnetCert = "tailnet-cert"
+	// TLSFiles serves HTTPS with an operator-provided PEM chain and key.
+	TLSFiles = "files"
 )
+
+// CertificateFiles are absolute paths on factory-net's host.
+type CertificateFiles struct {
+	CertFile string `json:"certFile"`
+	KeyFile  string `json:"keyFile"`
+}
 
 // ExposeRequest is the body of POST /expose.
 type ExposeRequest struct {
@@ -96,8 +104,10 @@ type ExposeRequest struct {
 	// Target is a loopback HTTP origin ("http://127.0.0.1:8080") or a Unix
 	// socket ("unix:/path/to/sock") that serves the requests.
 	Target string `json:"target"`
-	// TLS is "none" (default) or "tailnet-cert".
+	// TLS is "none" (default), "tailnet-cert", or "files".
 	TLS string `json:"tls,omitempty"`
+	// TLSFiles supplies the PEM paths when TLS is "files".
+	TLSFiles *CertificateFiles `json:"tlsFiles,omitempty"`
 	// Private requires an owner-only Unix socket in an owner-only directory.
 	Private bool `json:"private,omitempty"`
 }

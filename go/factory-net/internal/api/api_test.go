@@ -368,10 +368,13 @@ func TestExposeValidation(t *testing.T) {
 
 func TestExposeTailnetCertNeedsControlSupport(t *testing.T) {
 	f := newFake(runningStatus())
-	f.tlsErr = io.ErrUnexpectedEOF // stands in for "you must enable HTTPS"
+	f.st.CertDomains = []string{tlsHost}
+	f.certPair = func(context.Context, string) ([]byte, []byte, error) {
+		return nil, nil, io.ErrUnexpectedEOF
+	}
 	_, hs := newTestServer(t, f)
 	code, b, _ := do(t, "POST", hs.URL+"/expose", `{"port":443,"target":"http://127.0.0.1:1","tls":"tailnet-cert"}`)
-	if code != 409 || errCode(t, b) != CodeConflict {
+	if code != 409 || errCode(t, b) != CodeConflict || !strings.Contains(string(b), "unexpected EOF") {
 		t.Errorf("got %d %s", code, b)
 	}
 	f.st = needsLoginStatus()

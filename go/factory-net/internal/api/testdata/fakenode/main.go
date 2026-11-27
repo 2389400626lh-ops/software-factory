@@ -117,7 +117,9 @@ func (t *tailnet) Listen(addr string) (net.Listener, error) {
 	}}, nil
 }
 
-func (t *tailnet) ListenTLS(addr string) (net.Listener, error) { return t.Listen(addr) }
+func (t *tailnet) CertPair(context.Context, string) ([]byte, []byte, error) {
+	return nil, nil, errors.New("the fake tailnet does not issue certificates")
+}
 
 func (t *tailnet) Dial(ctx context.Context, addr string) (net.Conn, error) {
 	_, p, err := net.SplitHostPort(addr)

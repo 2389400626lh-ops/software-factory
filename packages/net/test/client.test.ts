@@ -164,6 +164,27 @@ describe("expose", () => {
     expect(del).toEqual({ ok: true, value: undefined });
     expect(seen[1]).toMatchObject({ method: "DELETE", url: "/expose/80" });
   });
+
+  it("passes PEM paths and accepts file-backed HTTPS exposures", async () => {
+    const request = {
+      port: 443,
+      target: "unix:/tmp/test-web.sock",
+      tls: "files" as const,
+      tlsFiles: { certFile: "/tmp/test-cert.pem", keyFile: "/tmp/test-key.pem" },
+    };
+    const exposure = {
+      port: request.port,
+      target: request.target,
+      tls: request.tls,
+      url: "https://worker-1.factory.internal",
+    };
+    handler = reply(201, JSON.stringify(exposure));
+    const client = createNetClient({ socketPath });
+    expect(await client.expose(request)).toEqual({ ok: true, value: exposure });
+    expect(JSON.parse(seen[0]?.body ?? "")).toEqual(request);
+    handler = reply(200, JSON.stringify([exposure]));
+    expect(await client.listExposed()).toEqual({ ok: true, value: [exposure] });
+  });
 });
 
 describe("fetch through the tailnet", () => {

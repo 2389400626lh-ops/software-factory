@@ -25,7 +25,7 @@ type fakeTailnet struct {
 	listeners map[string]net.Listener           // keyed by tailnet addr, e.g. ":80"
 	routes    map[string]string                 // tailnet ip:port -> loopback addr
 	dialed    []string
-	tlsErr    error
+	certPair  func(context.Context, string) ([]byte, []byte, error)
 }
 
 func newFake(st *ipnstate.Status) *fakeTailnet {
@@ -72,11 +72,11 @@ func (f *fakeTailnet) Listen(addr string) (net.Listener, error) {
 	}}, nil
 }
 
-func (f *fakeTailnet) ListenTLS(addr string) (net.Listener, error) {
-	if f.tlsErr != nil {
-		return nil, f.tlsErr
+func (f *fakeTailnet) CertPair(ctx context.Context, domain string) ([]byte, []byte, error) {
+	if f.certPair == nil {
+		return nil, nil, errors.New("no certificate provider in this test")
 	}
-	return f.Listen(addr)
+	return f.certPair(ctx, domain)
 }
 
 func (f *fakeTailnet) Dial(ctx context.Context, addr string) (net.Conn, error) {
