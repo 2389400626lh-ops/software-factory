@@ -10,6 +10,8 @@ import {
   createLinearClient,
   createLinearEffectors,
   createLinearSessionAdapter,
+  LINEAR_SESSION_CREATED,
+  LINEAR_SESSION_PROMPTED,
   pollLinearSessions,
 } from "../src/index.ts";
 import {
@@ -224,6 +226,86 @@ describe("Linear app session intake", () => {
       body: created.promptContext,
       requester: { id: "test.user" },
     });
+  });
+});
+
+describe("Linear app sessions through the push intake", () => {
+  it("submits a session once, keyed by the session, whether a webhook or a poll sees it first", async () => {
+    const api = await fakeGraphql((operation) => {
+      if (operation === "PollSessions")
+        return { data: { ...appActor, agentSessions: page([graphqlSession]) } };
+      if (operation === "PollPrompts")
+        return { data: { ...appActor, agentActivities: page([graphqlPrompt]) } };
+      throw Error("Unexpected operation");
+    });
+    const compiled = createPushIntake({
+      sources: [
+        { id: sourceId, type: LINEAR_SESSION_CREATED, workflow: "dev.fix" },
+        { id: sourceId, type: LINEAR_SESSION_PROMPTED, workflow: "dev.followup" },
+      ],
+      sourceSecrets: [{ sourceId, secrets: [secret] }],
+      adapters: { [sourceId]: createLinearSessionAdapter(installation) },
+    });
+    if (!compiled.ok) throw Error(compiled.error.join(", "));
+    const directory: Pick<DirectoryView, "resolve" | "roles"> = {
+      resolve: (identity) => ({
+        kind: "user",
+        id: identity.kind === "linear" ? `linear.${identity.user}` : "unknown.user",
+      }),
+      roles: () => ["requester"],
+    };
+    const requests: WorkItemRequest[] = [];
+    const coordinator = {
+      recordIntake: async () => ({ ok: true as const, value: undefined }),
+      submitWorkItem: async (request: WorkItemRequest) => {
+        requests.push(request);
+        return { ok: true as const, value: { workItemId: "item", runId: "run", duplicate: false } };
+      },
+    };
+    const root = mkdtempSync(join(tmpdir(), "sf-p2-f33-"));
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const store = openPushAdmissionStore(join(root, "admissions"));
+
+    // The creation arrives by webhook first; the prompt is seen by polling first.
+    expect(
+      await compiled.value.processDelivery(
+        signed(created),
+        start + 1_000,
+        directory,
+        coordinator,
+        store,
+      ),
+    ).toMatchObject({ ok: true });
+    api.advance(10_000);
+    const polled = await pollLinearSessions(
+      api.client,
+      { ...installation, sourceId, since: start, through: api.options.now() },
+      signal,
+    );
+    if (!polled.ok) throw Error(polled.error.message);
+    expect(polled.value).toHaveLength(2);
+    for (const event of polled.value)
+      expect(
+        await compiled.value.recordAndSubmit(event, directory, coordinator, store),
+      ).toMatchObject({ ok: true });
+    const promptedAt = Date.parse(prompted.createdAt);
+    expect(
+      await compiled.value.processDelivery(
+        signed(prompted, promptedAt),
+        promptedAt + 1_000,
+        directory,
+        coordinator,
+        store,
+      ),
+    ).toMatchObject({ ok: true, value: { matches: [{ record: { outcome: "matched" } }] } });
+
+    expect(
+      requests.map(({ workflow, source }) => [workflow, source.type, source.externalId]),
+    ).toEqual([
+      ["dev.fix", LINEAR_SESSION_CREATED, graphqlSession.id],
+      ["dev.followup", LINEAR_SESSION_PROMPTED, graphqlSession.id],
+    ]);
+    expect(requests[0]).toMatchObject({ body: created.promptContext });
   });
 });
 

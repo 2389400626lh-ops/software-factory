@@ -9,10 +9,13 @@ import { setup } from "../../workflow/test/fixture.ts";
 import {
   createPushIntake,
   type InboundDelivery,
+  linearAdapter,
   openPushAdmissionStore,
+  type PushIntakeOptions,
+  type VerifiedDelivery,
   type WorkSourceConfig,
 } from "../src/index.ts";
-import { actor, linear, organizationId } from "./fixtures/linear.ts";
+import { actor, linear, linearSession, organizationId } from "./fixtures/linear.ts";
 import { pagerduty } from "./fixtures/pagerduty.ts";
 import { sentry } from "./fixtures/sentry.ts";
 import { slackCommand } from "./fixtures/slack.ts";
@@ -339,4 +342,126 @@ it("prunes completed admissions past the configured age and retains pending work
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+describe("injected push adapters", () => {
+  const sessionId = linearSession.agentSession.id;
+  const types = ["linear.agent_session_created", "linear.agent_session_prompted"] as const;
+  // Stands in for @agentrail/linear's session adapter, which this package can't import: one
+  // delivery id and the session as external id, whichever event or transport carries it.
+  const sessionAdapter: NonNullable<PushIntakeOptions["adapters"]>[string] = {
+    provider: "linear",
+    types,
+    authenticate: linearAdapter.authenticate,
+    freshness: linearAdapter.freshness,
+    verify: linearAdapter.verify,
+    parse(delivery: VerifiedDelivery) {
+      const body = JSON.parse(new TextDecoder().decode(delivery.body));
+      const prompted = body.action === "prompted";
+      return {
+        ok: true,
+        observations: [
+          {
+            source: { id: delivery.sourceId, provider: "linear", auth: delivery.auth },
+            deliveryId: `${delivery.sourceId}:${prompted ? "prompt" : "session"}:${sessionId}`,
+            type: prompted ? types[1] : types[0],
+            externalId: sessionId,
+            title: "Fix checkout",
+            actor: {
+              externalId: actor.id,
+              bot: false,
+              identity: { kind: "linear", organization: organizationId, user: actor.id },
+            },
+            fields: {},
+          },
+        ],
+      };
+    },
+  };
+  const sources: WorkSourceConfig[] = [
+    { id: "linear_app", type: types[0], workflow: "dev.fix" },
+    { id: "linear_app", type: types[1], workflow: "dev.followup" },
+  ];
+  const sourceSecrets = [{ sourceId: "linear_app", secrets: ["test-token-linear_app"] }];
+
+  it("keeps the built-in adapter, and refuses shared ids, for sources without one", () => {
+    expect(createPushIntake({ sources, sourceSecrets })).toMatchObject({
+      ok: false,
+      error: ["source linear_app: duplicate id"],
+    });
+    expect(createPushIntake({ sources: [sources[1] as WorkSourceConfig] })).toMatchObject({
+      ok: false,
+      error: [expect.stringContaining("unsupported push source type")],
+    });
+  });
+
+  it("routes each event type of one signed route to its own workflow", async () => {
+    const compiled = createPushIntake({
+      sources,
+      sourceSecrets,
+      adapters: { linear_app: sessionAdapter },
+    });
+    if (!compiled.ok) throw Error(compiled.error.join(", "));
+    const requests: WorkItemRequest[] = [];
+    const coordinator = {
+      recordIntake: async () => ({ ok: true as const, value: undefined }),
+      submitWorkItem: async (request: WorkItemRequest) => {
+        requests.push(request);
+        return { ok: true as const, value: { workItemId: "i", runId: "r", duplicate: false } };
+      },
+    };
+    const root = mkdtempSync(join(tmpdir(), "sf-p2-f33-"));
+    try {
+      const store = openPushAdmissionStore(join(root, "admissions"));
+      for (const payload of [linearSession, { ...linearSession, action: "prompted" }]) {
+        const result = await compiled.value.processDelivery(
+          inbound("linear_app", payload, "linear"),
+          now,
+          directory,
+          coordinator,
+          store,
+        );
+        expect(result).toMatchObject({ ok: true });
+      }
+      const polled = observation(compiled.value, inbound("linear_app", linearSession, "linear"));
+      expect(
+        await compiled.value.recordAndSubmit(
+          { ...polled, source: { ...polled.source, auth: "poll" } },
+          directory,
+          coordinator,
+          store,
+        ),
+      ).toMatchObject({ ok: true });
+      expect(requests.map(({ workflow, source }) => [workflow, source.externalId])).toEqual([
+        ["dev.fix", sessionId],
+        ["dev.followup", sessionId],
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses an adapter for an unknown source, a type it lacks, or mixed maximum ages", () => {
+    expect(
+      createPushIntake({
+        sources: [sources[0] as WorkSourceConfig],
+        adapters: { other_app: sessionAdapter },
+      }),
+    ).toMatchObject({ ok: false, error: [expect.stringContaining("other_app")] });
+    expect(
+      createPushIntake({ sources: [linearSource], adapters: { checkout_linear: sessionAdapter } }),
+    ).toMatchObject({ ok: false, error: [expect.stringContaining("unsupported push source")] });
+    expect(
+      createPushIntake({
+        sources: [sources[0] as WorkSourceConfig, { ...sources[1], filter: { maxAge: "1h" } }],
+        adapters: { linear_app: sessionAdapter },
+      }),
+    ).toMatchObject({ ok: false, error: [expect.stringContaining("same maxAge")] });
+    expect(
+      createPushIntake({
+        sources: [sources[0] as WorkSourceConfig, sources[0] as WorkSourceConfig],
+        adapters: { linear_app: sessionAdapter },
+      }),
+    ).toMatchObject({ ok: false, error: ["source linear_app: duplicate id"] });
+  });
 });
