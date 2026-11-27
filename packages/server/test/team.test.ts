@@ -636,6 +636,27 @@ describe("review P2-R2b fixes", () => {
     expect(h.coordinator.act).toHaveBeenCalledTimes(1);
   });
 
+  it("lets an approver's guide through to the decider, which knows whether it answers a review", async () => {
+    const h = await setup();
+    h.role("approver");
+    const original = h.source.getRun;
+    h.source.getRun = async (...args) => {
+      const detail = await original(...args);
+      return (
+        detail && { ...detail, run: { ...detail.run, requester: { kind: "user", id: owner } } }
+      );
+    };
+    const path = API_ROUTES.runActions.replace(":id", "r_demo913");
+    const guide = { kind: "guide", message: "check the migration first" } as const;
+    expect((await h.peer(path, "POST", guide)).status).toBe(202);
+    expect(h.coordinator.act.mock.calls[0]?.[1]).toEqual(guide);
+    // Nothing else an approver may not do on someone else's run gets through.
+    expect((await h.peer(path, "POST", { kind: "cancel" })).status).toBe(403);
+    h.role("viewer");
+    expect((await h.peer(path, "POST", guide)).status).toBe(403);
+    expect(h.coordinator.act).toHaveBeenCalledTimes(1);
+  });
+
   it("H3: a team coordinator's health and web app need nothing; its data still does", async () => {
     const dir = await mkdtemp("/tmp/sf21-web-");
     cleanup.push(() => rm(dir, { recursive: true, force: true }));

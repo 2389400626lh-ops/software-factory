@@ -244,6 +244,10 @@ export function actionRefusal(
     case "cancel":
       if (caller.view.can(caller.actor, "runs.act_any")) return;
       if (requester && caller.view.can(caller.actor, "runs.act_own", { requester })) return;
+      // A review's guidance comes from its approvers (ADR-0015: `approvals.decide`). Only the
+      // decider knows whether this guide answers an open review, and it re-checks the role in the
+      // action's own transaction, so an approver's guide goes through to it.
+      if (request.kind === "guide" && caller.view.can(caller.actor, "approvals.decide")) return;
       if (caller.view.can(caller.actor, "runs.act_own", { requester: caller.actor }))
         return denied(c, "not_own_run");
       action = "runs.act_own";
