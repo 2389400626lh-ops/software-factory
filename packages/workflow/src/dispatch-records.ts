@@ -16,7 +16,8 @@
  *   checks (P2-20 blocker 1);
  * - an upload receipt per blob a lease uploaded (`UploadReceipt` in `@agentrail/sync`);
  * - the run's accepted head per push ref, with its provenance; a live lease's close writes it in
- *   the transaction that checks the lease is still live (R1a-H7).
+ *   the transaction that checks the lease is still live (R1a-H7), for a hand-back the log took
+ *   only (R3f M1).
  *
  * They are local to the coordinator's store, in its `lease` bucket beside core's lease rows (whose
  * keys are run streams, `run:<id>`; none of these keys starts so). A replica never needs them: it
@@ -219,8 +220,8 @@ export async function releasedIn(tx: StoreTransaction, leaseId: string): Promise
 
 /**
  * A run's accepted head for its ref, written inside the caller's transaction: the one that checks
- * the live fence of the lease whose close it comes from (R1a-H7), and marks that close's head
- * taken (P2-F38, H5).
+ * the live fence of the lease whose close it comes from (R1a-H7), that the log took its hand-back
+ * (R3f M1), and marks that close's head taken (P2-F38, H5).
  */
 export const acceptHeadIn = (tx: StoreTransaction, head: AcceptedHead) =>
   write(tx, headKey(head.runId, head.ref), { current: head } satisfies HeadRecord);

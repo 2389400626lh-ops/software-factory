@@ -52,7 +52,7 @@ import type {
   IntegrationResult,
   Result,
 } from "./contract.ts";
-import { changeStats, pullNumberOf } from "./decide.ts";
+import { changeStats, pullNumberOf, recordableStats } from "./decide.ts";
 import {
   createDispatcher,
   type DispatchTimers,
@@ -402,7 +402,9 @@ export function createScheduler(options: SchedulerOptions) {
     // decider classifies the merged change and may move on in the same decision, so its
     // statistics travel with the answer instead of waiting for a cache that has none yet. Read
     // only for a change whose hash is of its own commits (the decider refuses any other), and
-    // `unknown` when the description isn't there: never an empty change.
+    // `unknown` when the description isn't there: never an empty change. Bounded as the event
+    // records them before the answer is serialized (R3f M3): a merge too large for them (paths
+    // or bytes) is still a merge, with `unknown` statistics, never an answer too large to record.
     const merged = value.change;
     let stats: ChangeStats | undefined;
     if (merged?.git && gitChangeHash(merged.git) === merged.hash) {
@@ -412,7 +414,7 @@ export function createScheduler(options: SchedulerOptions) {
         report(error);
       }
     }
-    const answer = { ok: true, value, stats: stats ?? UNKNOWN_CHANGE };
+    const answer = { ok: true, value, stats: recordableStats(stats ?? UNKNOWN_CHANGE) };
     return JSON.parse(JSON.stringify(answer)) as Json;
   }
 

@@ -426,6 +426,24 @@ export class LeaseLapsed extends Error {
   }
 }
 
+/**
+ * A worker's report or note (an `agent_outcome`, a branch's `blackboard_append`) that this process
+ * can't decide yet: the run's pinned configuration isn't loaded (its blob couldn't be read on a
+ * cold engine, R3f M2). Not an `ActionRefusal` either: the run domain aborts the transaction
+ * (`ConfigUnavailable`), so no receipt says it was decided, nothing is recorded and no head is
+ * accepted, and the dispatcher answers `unavailable`, which the worker retries. A retry of one
+ * already decided gets its first answer from its receipt, which core reads before deciding.
+ */
+export const CONFIG_UNAVAILABLE = "config_unavailable";
+
+/** Thrown by the run domain's `decide` for a `CONFIG_UNAVAILABLE` refusal: its transaction is undone. */
+export class ConfigUnavailable extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigUnavailable";
+  }
+}
+
 // ─── The working copy ─────────────────────────────────────────────────────────────────────────
 
 type M = {
@@ -3330,14 +3348,26 @@ function statsOf(value: unknown): ChangeStats | undefined {
 export const MERGE_STATS_PATHS = 10_000;
 
 /**
- * A merge's statistics as `fanout.integrated` records them: `unknown` for a merge touching more
- * than `MERGE_STATS_PATHS` paths, or naming an empty one, which the event can't carry.
+ * The most bytes a merge's recorded statistics take, as JSON in UTF-8 (R3f M3): a quarter of the
+ * 4 MiB an effect's result and a commit may be (`COMMIT_LIMITS.commitBytes`), so the merge's
+ * answer, which carries them, and the commit that records them, with the merge's change and the
+ * events that follow it, stay well inside that limit.
  */
-function recordable(
+export const MERGE_STATS_BYTES = 1024 * 1024;
+
+/**
+ * A merge's statistics as `fanout.integrated` records them: `unknown` for a merge touching more
+ * than `MERGE_STATS_PATHS` paths, whose statistics take more than `MERGE_STATS_BYTES` (long
+ * paths), or naming an empty one, which the event can't carry. The scheduler bounds them so
+ * before the merge's answer is serialized (R3f M3), and the decider again whatever it reads.
+ */
+export function recordableStats(
   stats: ChangeStats | typeof UNKNOWN_CHANGE,
 ): ChangeStats | typeof UNKNOWN_CHANGE {
   if (stats === UNKNOWN_CHANGE) return stats;
   if (stats.paths.length > MERGE_STATS_PATHS || stats.paths.some((p) => p === ""))
+    return UNKNOWN_CHANGE;
+  if (new TextEncoder().encode(JSON.stringify(stats)).byteLength > MERGE_STATS_BYTES)
     return UNKNOWN_CHANGE;
   return stats;
 }
@@ -3488,7 +3518,7 @@ function onIntegrated(m: M, cmd: Extract<RunCommand, { type: "integrate_result" 
   // M1): the risk rules and any `when` decided below see them, and so does every later decision,
   // in this process or after a restart, whatever a cache holds. A row delivered before Wave 3b
   // carries none: they are read from the cache once, here, and recorded.
-  const stats = recordable(
+  const stats = recordableStats(
     statsOf(r.stats) ?? m.deps.contents.stats(change.hash) ?? UNKNOWN_CHANGE,
   );
   emit(m, "fanout.integrated", {
@@ -4142,10 +4172,16 @@ export function decideRun(
   const config =
     (digest === undefined ? undefined : deps.configs.get(digest)) ??
     (view !== null && TERMINAL.has(view.status) ? ENDED : undefined);
-  if (!config)
+  if (!config) {
+    // A worker's report or note is refused for now, never answered as decided (R3f M2).
+    const worker = body.type === "agent_outcome" || body.type === "blackboard_append";
     return {
-      refusal: { code: "not_applicable", message: "The run's configuration isn't loaded." },
+      refusal: {
+        code: worker ? CONFIG_UNAVAILABLE : "not_applicable",
+        message: "The run's configuration isn't loaded.",
+      },
     };
+  }
   const m: M = {
     s: view as RunView,
     now,

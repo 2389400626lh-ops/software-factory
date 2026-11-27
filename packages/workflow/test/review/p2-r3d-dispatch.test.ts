@@ -13,6 +13,11 @@
  * - L1: a branch's request carries the blackboard's newest page, and the cursor of older notes.
  * - R3e N1 (the dispatcher's half): a run held for a worker (`heldFor`) is claimed only by that
  *   worker's `claimRun`.
+ * - R3f M1 (Wave 3d, P2-F67): the sweep that closes a canceled branch's live lease keeps its push
+ *   as the lease's evidence and makes it no accepted head, through a restart too; a hand-back's
+ *   close still makes its push the branch's head, which a resumed lease is checked against.
+ * - R3f M2: a cold coordinator that can't load the run's pinned config refuses a branch's report
+ *   as retryable, with no receipt and no head; once the config loads, the retry is recorded once.
  */
 import type { FactoryEvent, NodeId } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
@@ -34,6 +39,16 @@ import {
   ofType,
   type Worker,
 } from "../dispatch-harness.ts";
+
+/** Waits (on real time, briefly) until `done` holds. */
+async function until(done: () => boolean | Promise<boolean>) {
+  for (let i = 0; i < 2_000; i++) {
+    if (await done()) return;
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  throw new Error("timed out waiting");
+}
+
 import { factoryYaml, loadAgent, runnerYaml, setup } from "../fixture.ts";
 
 const sha = (n: number) => n.toString(16).padStart(40, "0");
@@ -177,6 +192,70 @@ describe("R3d H3: a branch's report is admitted against its lease in the transac
       ok: false,
       error: { code: "stale_fence" },
     });
+    // The ordinary sweep closes b1's lease, still live, as canceled (R3f M1): its push is kept
+    // as the lease's evidence (the frozen, complete snapshot of its own session), and becomes no
+    // head; the session goes.
+    const ref = a.request.pushRef ?? "";
+    const session = a.access.git?.id ?? "";
+    await c.sweep();
+    const swept = await c.dispatcher.lease(a.lease.leaseId);
+    expect(swept?.closed?.why).toBe("canceled");
+    expect(swept?.closing).toBeUndefined();
+    expect(swept?.snapshot).toMatchObject({ sessionId: session, frozen: true, complete: true });
+    expect(swept?.snapshot?.pushes.filter((p) => p.accepted)).toMatchObject([
+      { ref, newSha: sha(1) },
+    ]);
+    expect(await c.dispatcher.acceptedHead(runId, ref)).toBeUndefined();
+    expect(c.git.session(session)?.closed).toBe(true);
+    expect(await c.t.engine.core.receipt(`outcome:${a.lease.leaseId}`)).toBeUndefined();
+    // A new process on the same store sweeps before it serves: still no head, no receipt.
+    await c.restart();
+    expect(await c.dispatcher.acceptedHead(runId, ref)).toBeUndefined();
+    expect(await c.t.engine.core.receipt(`outcome:${a.lease.leaseId}`)).toBeUndefined();
+    expect((await c.dispatcher.lease(a.lease.leaseId))?.snapshot?.sessionId).toBe(session);
+    expect((await c.t.view(runId)).status).toBe("canceled");
+    expect((await c.t.checkLog()).matches).toBe(true);
+  });
+
+  it("still makes a branch's hand-back its head when a restart cut the close short, and resumes a lease on it", async () => {
+    const { c, alice, runId, a } = await twoBranches();
+    const ref = a.request.pushRef ?? "";
+    const session = a.access.git?.id ?? "";
+    c.git.push(session, ref, sha(1));
+    // The coordinator stops just after the log took b1's hand-back, before its close began.
+    let stopped = false;
+    c.hooked.afterWrite(
+      (bucket, key) => bucket === "receipt" && key === `release:${a.lease.leaseId}`,
+      async () => {
+        stopped = true;
+        await new Promise(() => {});
+      },
+    );
+    void alice.release(a.lease.fence);
+    await until(() => stopped);
+    expect((await c.dispatcher.lease(a.lease.leaseId))?.closed).toBeUndefined();
+    // The new process's sweep finds the lease live and no longer the branch's: it closes it, and
+    // the hand-back's push, taken under the live fence, is the branch's accepted head.
+    await c.restart();
+    expect(await c.dispatcher.acceptedHead(runId, ref)).toMatchObject({
+      sha: sha(1),
+      leaseId: a.lease.leaseId,
+      sessionId: session,
+      push: { ref, newSha: sha(1), accepted: true },
+    });
+    expect((await c.dispatcher.lease(a.lease.leaseId))?.closing).toBeUndefined();
+    expect(c.git.session(session)?.closed).toBe(true);
+    // b1 is offered again; a lease whose session pushes nothing reports that head, and it counts.
+    const carol = c.worker("carol-mbp");
+    await carol.hello();
+    const again = await carol.assigned("c-1");
+    expect(again.request.pushRef).toBe(ref);
+    expect(again.lease.fence.stream).toBe(a.lease.fence.stream);
+    expect(await carol.report(again.lease.fence, carol.change(again.request, sha(1)))).toEqual({
+      ok: true,
+      value: { leaseId: again.lease.leaseId, duplicate: false },
+    });
+    expect(branchEvents(await c.t.events(runId), "stage.submitted", "b1")).toHaveLength(1);
     expect((await c.t.checkLog()).matches).toBe(true);
   });
 
@@ -629,5 +708,53 @@ describe("R3e N1: a run held for a worker is claimed only by that worker's claim
     failing = false;
     const a = await take(c, alice, "a-2");
     expect(a.ok && a.value?.request.runId).toBe(runId);
+  });
+});
+
+describe("R3f M2: a branch's report a cold coordinator can't decide yet is refused as retryable", () => {
+  it("records nothing while the run's pinned config can't be loaded, and the retry once it can", async () => {
+    const { c, alice, runId, a } = await twoBranches();
+    const digest = (await c.t.view(runId)).configDigest;
+    // The blob store can't serve the run's pinned config, and a new process has none cached.
+    const blobs = c.t.blobs;
+    const get = blobs.get.bind(blobs);
+    let withheld = true;
+    blobs.get = async (hash) => (withheld && hash === digest ? null : get(hash));
+    await c.restart();
+    await alice.hello();
+    const ref = a.request.pushRef ?? "";
+    c.git.push(a.access.git?.id ?? "", ref, sha(1));
+    const outcome = alice.change(a.request, sha(1));
+    const first = await alice.report(a.lease.fence, outcome);
+    expect(first).toMatchObject({ ok: false, error: { code: "unavailable" } });
+    expect(first.ok ? undefined : first.error.retryAfterMs).toBeGreaterThan(0);
+    // Nothing says it was decided: no receipt, no head, no event, and the branch still runs.
+    expect(await c.t.engine.core.receipt(`outcome:${a.lease.leaseId}`)).toBeUndefined();
+    expect(await c.dispatcher.acceptedHead(runId, ref)).toBeUndefined();
+    const before = await c.t.events(runId);
+    expect(branchEvents(before, "stage.submitted", "b1")).toHaveLength(0);
+    expect(branchEvents(before, "fanout.branch_completed", "b1")).toHaveLength(0);
+    const leased = (await c.t.view(runId)).fanout?.branches.find((b) => b.branch === "b1");
+    expect(leased).toMatchObject({ phase: "leased", lease: { leaseId: a.lease.leaseId } });
+    // The config can be read again: the same report is recorded, once, and makes the head.
+    withheld = false;
+    expect(await alice.report(a.lease.fence, outcome)).toEqual({
+      ok: true,
+      value: { leaseId: a.lease.leaseId, duplicate: false },
+    });
+    expect(await alice.report(a.lease.fence, outcome)).toEqual({
+      ok: true,
+      value: { leaseId: a.lease.leaseId, duplicate: true },
+    });
+    const after = await c.t.events(runId);
+    expect(branchEvents(after, "stage.submitted", "b1")).toHaveLength(1);
+    expect(branchEvents(after, "fanout.branch_completed", "b1")).toHaveLength(1);
+    expect(await c.dispatcher.acceptedHead(runId, ref)).toMatchObject({
+      sha: sha(1),
+      leaseId: a.lease.leaseId,
+    });
+    const receipt = await c.t.engine.core.receipt(`outcome:${a.lease.leaseId}`);
+    expect(receipt?.events.length).toBeGreaterThan(0);
+    expect((await c.t.checkLog()).matches).toBe(true);
   });
 });
