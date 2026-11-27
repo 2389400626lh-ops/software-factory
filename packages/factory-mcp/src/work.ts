@@ -10,6 +10,7 @@ import {
 } from "@agentrail/workflow";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import { z } from "zod";
+import type { BlackboardPage } from "../../sync/src/contract.ts";
 import type { Session } from "./sessions.ts";
 
 /**
@@ -92,10 +93,10 @@ export function sessionWork(d: Dispatcher, claimRun: ClaimRun, s: Session, engin
       };
     },
     /** The run's blackboard, under this session's own lease of a fanout branch that shares one. */
-    async board(id: string) {
+    async board(id: string, page: BlackboardPage) {
       const rec = await owned(id);
       if (!rec) return lost;
-      const r = await d.blackboard.read(s.worker, rec.fence);
+      const r = await d.blackboard.read(s.worker, rec.fence, page);
       return r.ok ? { ok: true, ...r.value } : refused(r.error);
     },
     /**
