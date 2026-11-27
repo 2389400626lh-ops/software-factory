@@ -489,14 +489,14 @@ const MUTATIONS: readonly Mutation[] = [
     edits: [
       {
         file: "packages/model-proxy/src/registry.ts",
-        find: "    this.#byRun.set(grant.runId, { state });\n    const bytes =",
-        replace: "    const bytes =",
+        find: "    this.#byRun.set(grant.runId, { state });\n    const token = newToken();",
+        replace: "    const token = newToken();",
       },
       {
         file: "packages/model-proxy/src/registry.ts",
-        find: "    this.#byHash.set(hash, state);\n    return token;",
+        find: "    this.#byHash.set(hash, { state });\n    return token;",
         replace:
-          "    this.#byRun.set(grant.runId, { state });\n    this.#byHash.set(hash, state);\n    return token;",
+          "    this.#byRun.set(grant.runId, { state });\n    this.#byHash.set(hash, { state });\n    return token;",
       },
     ],
     suite: "unit",

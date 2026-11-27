@@ -147,10 +147,21 @@ export function watchInbox(options: WatchOptions): InboxWatch {
     const parser = sseParser();
     const decoder = new TextDecoder();
     const reader = res.body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (parser.feed(decoder.decode(value, { stream: true })).length > 0) scheduleRefresh();
+    // Stopping ends the read at once. A network fetch's body fails when its signal aborts, but a
+    // body that doesn't watch the signal (an in-process server, a proxy) would keep delivering
+    // keepalives, and this loop would read them forever.
+    const cancel = () => {
+      reader.cancel().catch(() => {});
+    };
+    abort.signal.addEventListener("abort", cancel, { once: true });
+    try {
+      while (!stopped) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (parser.feed(decoder.decode(value, { stream: true })).length > 0) scheduleRefresh();
+      }
+    } finally {
+      abort.signal.removeEventListener("abort", cancel);
     }
   }
 
