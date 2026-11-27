@@ -1,11 +1,14 @@
-import { symlink } from "node:fs/promises";
-import { join } from "node:path";
+import { access, chmod, readFile, symlink, writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   bundleDigest,
   checkTextSkill,
   computeLock,
   formatLock,
+  MAX_BUNDLE_MCP,
+  MAX_BUNDLE_SKILLS,
+  MAX_BYTES,
   openGitTree,
   parseLock,
   parseManifest,
@@ -122,6 +125,21 @@ describe("bundle.yaml", () => {
     ];
     for (const yaml of bad) expect(manifest(yaml).ok, yaml).toBe(false);
   });
+
+  it("names at most so many skills and MCP servers", () => {
+    const skills = (n: number) =>
+      `skills: [${Array.from({ length: n }, (_, i) => `acme/s${i}@1.0.0`).join(", ")}]\n`;
+    const mcp = (n: number) =>
+      `mcp:\n${Array.from({ length: n }, (_, i) => `  - { server: s${i}, url: 'https://gw.example.test/mcp/s${i}' }\n`).join("")}`;
+    const head = "agent: acme/b\nversion: 1.0.0\n";
+    expect(manifest(head + skills(MAX_BUNDLE_SKILLS)).ok).toBe(true);
+    expect(manifest(head + skills(MAX_BUNDLE_SKILLS + 1))).toMatchObject({
+      ok: false,
+      message: expect.stringContaining("names more than"),
+    });
+    expect(manifest(head + mcp(MAX_BUNDLE_MCP)).ok).toBe(true);
+    expect(manifest(head + mcp(MAX_BUNDLE_MCP + 1)).ok).toBe(false);
+  });
 });
 
 describe("text skills", () => {
@@ -213,6 +231,95 @@ describe("the git reader", () => {
         retryable: true,
       });
       expect(await git(catalog.repo, ["status", "--porcelain"])).toBe("");
+    } finally {
+      await catalog.cleanup();
+    }
+  }, 30_000);
+
+  /** A `git` that logs each call's arguments, then runs the real one. */
+  async function loggingGit(dir: string): Promise<{ bin: string; reads: () => Promise<number> }> {
+    let real = "";
+    for (const d of (process.env.PATH ?? "").split(delimiter)) {
+      try {
+        await access(join(d, "git"));
+        real = join(d, "git");
+        break;
+      } catch {}
+    }
+    const log = join(dir, "git.log");
+    const bin = join(dir, "logging-git");
+    await writeFile(log, "");
+    await writeFile(bin, `#!/bin/sh\necho "$*" >> '${log}'\nexec '${real}' "$@"\n`);
+    await chmod(bin, 0o755);
+    const reads = async () =>
+      (await readFile(log, "utf8")).split("\n").filter((l) => l.startsWith("cat-file blob")).length;
+    return { bin, reads };
+  }
+
+  it("stops reading blobs once a shared budget would be crossed", async () => {
+    const catalog = await makeCatalog();
+    try {
+      const twenty = `${"x".repeat(19)}\n`;
+      const commit = await catalog.commitFiles(
+        {
+          "skills/acme/big/1.0.0/a.md": twenty,
+          "skills/acme/big/1.0.0/b.md": twenty,
+          "skills/acme/big/1.0.0/c.md": twenty,
+        },
+        "three files of 20 bytes",
+      );
+      const { bin, reads } = await loggingGit(catalog.dir);
+      const opened = await openGitTree(catalog.repo, commit, { git: bin }, signal);
+      if (!opened.ok) throw new Error(opened.error.message);
+      const budget = { files: 10, bytes: 30 };
+      const got = await opened.value.files(
+        ".factory/resources/skills/acme/big/1.0.0",
+        signal,
+        budget,
+      );
+      expect(got.ok ? undefined : got.error).toMatchObject({
+        code: "resource_invalid",
+        message: expect.stringContaining("read budget"),
+      });
+      // The first blob fit; the second would have crossed the budget, so it wasn't read.
+      expect(await reads()).toBe(1);
+      expect(budget).toEqual({ files: 9, bytes: 10 });
+      // A single file read takes from the same budget.
+      const one = await opened.value.file(
+        ".factory/resources/skills/acme/big/1.0.0/a.md",
+        signal,
+        budget,
+      );
+      expect(one.ok ? undefined : one.error.code).toBe("resource_invalid");
+      expect(await reads()).toBe(1);
+      await opened.value.close();
+    } finally {
+      await catalog.cleanup();
+    }
+  }, 30_000);
+
+  it("refuses a directory over the size limit from its listing, reading nothing", async () => {
+    const catalog = await makeCatalog();
+    try {
+      const commit = await catalog.commitFiles(
+        {
+          "skills/acme/huge/1.0.0/SKILL.md": "---\nname: huge\n---\n",
+          "skills/acme/huge/1.0.0/blob.txt": "y".repeat(MAX_BYTES + 1),
+        },
+        "over 4 MiB in one skill",
+      );
+      const { bin, reads } = await loggingGit(catalog.dir);
+      const opened = await openGitTree(catalog.repo, commit, { git: bin }, signal);
+      if (!opened.ok) throw new Error(opened.error.message);
+      const got = await opened.value.files(".factory/resources/skills/acme/huge/1.0.0", signal);
+      expect(got.ok ? undefined : got.error.message).toContain("larger than");
+      const one = await opened.value.file(
+        ".factory/resources/skills/acme/huge/1.0.0/blob.txt",
+        signal,
+      );
+      expect(one.ok ? undefined : one.error.message).toContain("larger than");
+      expect(await reads()).toBe(0);
+      await opened.value.close();
     } finally {
       await catalog.cleanup();
     }

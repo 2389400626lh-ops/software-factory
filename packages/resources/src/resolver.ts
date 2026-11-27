@@ -10,6 +10,13 @@
  *
  * A mismatch is `lock_mismatch`, never retried. Nothing is fetched anew to replace a copy that
  * failed its check, and no other version is tried: the run stops until a person looks.
+ *
+ * A searched skill is held to a digest recorded apart from the bytes: the git lock's factory
+ * digest, or ARR's own digest, which the ARR backend recomputes over the bytes it served. A
+ * candidate with neither is refused.
+ *
+ * A bundle's MCP servers point where the deployment says (`mcpGateway`), never where the bundle
+ * says: a bundle naming another destination for a granted server is refused.
  */
 import { bundleDigest, type SkillPin, skillDigest } from "./digest.ts";
 import type { MirrorEntry, MirrorKey, ResourceMirror } from "./mirror.ts";
@@ -20,6 +27,10 @@ import {
   checkTextSkill,
   ID,
   isDigest,
+  MAX_QUERY_BYTES,
+  MAX_SEARCH_RESULTS,
+  MAX_TOTAL_BYTES,
+  MAX_TOTAL_FILES,
   NAMESPACE,
   nameOf,
   namespaceOf,
@@ -46,6 +57,12 @@ export type ResolverOptions = {
   mirror?: ResourceMirror;
   /** A verified copy the mirror couldn't store. The resolution still succeeds. */
   onMirrorError?: (key: MirrorKey, error: unknown) => void;
+  /**
+   * The deployment's credential-free gateway URL for an MCP server, or undefined when it has
+   * none. A resolved bundle's MCP servers carry these URLs. Without this, a bundle that names an
+   * MCP server doesn't resolve.
+   */
+  mcpGateway?: (server: string) => string | undefined;
 };
 
 /** Extra candidates asked of a search, for those skipped (not text-only, a name taken). */
@@ -72,12 +89,24 @@ export function createResourceResolver(options: ResolverOptions): ResourceResolv
     }
   }
 
-  async function store(key: MirrorKey, entry: MirrorEntry): Promise<void> {
-    if (!mirror) return;
+  /**
+   * Keeps a verified copy. True when the mirror holds it afterwards: stored now, or a copy it
+   * already had that matches the key. A write error is reported, never fatal.
+   */
+  async function store(key: MirrorKey, entry: MirrorEntry): Promise<boolean> {
+    if (!mirror) return false;
     try {
       await mirror.put(key, entry);
+      return true;
     } catch (error) {
       options.onMirrorError?.(key, error);
+    }
+    if (key.kind !== "skill") return false;
+    try {
+      const kept = await mirror.get(key);
+      return kept !== undefined && skillDigest(key.id, key.version, kept.files) === key.digest;
+    } catch {
+      return false;
     }
   }
 
@@ -155,6 +184,14 @@ export function createResourceResolver(options: ResolverOptions): ResourceResolv
     const what = `bundle ${pin.agent}@${pin.version}`;
     const problem = checkFiles(what, files);
     if (problem) return err("resource_invalid", problem);
+    const all = [files, ...skills.map((s) => s.files)].flat();
+    const bytes = all.reduce((n, f) => n + f.content.byteLength, 0);
+    if (all.length > MAX_TOTAL_FILES || bytes > MAX_TOTAL_BYTES) {
+      return err(
+        "resource_invalid",
+        `${what} with its skills is larger than ${MAX_TOTAL_FILES} files or ${MAX_TOTAL_BYTES} bytes`,
+      );
+    }
     const manifest = parseManifest(files);
     if (!manifest.ok) return err("resource_invalid", `${what}: ${manifest.message}`);
     const m = manifest.value;
@@ -265,17 +302,20 @@ export function createResourceResolver(options: ResolverOptions): ResourceResolv
     const resolved = assemble(pin, f.files, skills, f.provenance);
     if (!resolved.ok) return resolved;
 
-    // 3. Keep the verified copy: skills first, so a bundle in the mirror implies its skills.
-    for (const s of skills) {
-      await store(
-        { kind: "skill", id: s.id, version: s.version, digest: s.digest },
-        {
-          files: s.files,
-          provenance: s.provenance,
-        },
-      );
+    // 3. Keep the verified copy: skills first, and the bundle only once every skill is kept, so
+    //    a bundle in the mirror implies its skills. A failed skill write leaves no bundle entry,
+    //    and the next resolution fetches again instead of finding a bundle without its skills.
+    if (mirror) {
+      let complete = true;
+      for (const s of skills) {
+        const kept = await store(
+          { kind: "skill", id: s.id, version: s.version, digest: s.digest },
+          { files: s.files, provenance: s.provenance },
+        );
+        complete &&= kept;
+      }
+      if (complete) await store(key, { files: f.files, skills: pins, provenance: f.provenance });
     }
-    await store(key, { files: f.files, skills: pins, provenance: f.provenance });
     return resolved;
   }
 
@@ -295,16 +335,34 @@ export function createResourceResolver(options: ResolverOptions): ResourceResolv
       }
       const resolved = await bundle(pin, signal);
       if (!resolved.ok) return resolved;
-      // A bundle never widens the profile: every MCP server it names must be granted.
+      // A bundle never widens the profile: every MCP server it names must be granted, and it
+      // reaches that server through the deployment's gateway, wherever the bundle points.
+      const what = `bundle ${pin.agent}@${pin.version}`;
       const granted = new Set(base.mcp.map((g) => g.server));
-      const extra = resolved.value.mcp.find((m) => !granted.has(m.server));
-      if (extra) {
-        return err(
-          "resource_invalid",
-          `bundle ${pin.agent}@${pin.version} names MCP server ${extra.server}, which profile ${profile.name} doesn't grant`,
-        );
+      const mcp: ResolvedBundle["mcp"] = [];
+      for (const m of resolved.value.mcp) {
+        if (!granted.has(m.server)) {
+          return err(
+            "resource_invalid",
+            `${what} names MCP server ${m.server}, which profile ${profile.name} doesn't grant`,
+          );
+        }
+        const url = options.mcpGateway?.(m.server);
+        if (url === undefined) {
+          return err(
+            "resource_invalid",
+            `${what} names MCP server ${m.server}, which this deployment has no gateway for`,
+          );
+        }
+        if (url !== m.url) {
+          return err(
+            "resource_invalid",
+            `${what} points MCP server ${m.server} at ${m.url}; this deployment's gateway for it is ${url}`,
+          );
+        }
+        mcp.push({ server: m.server, url });
       }
-      return ok({ ...base, bundle: resolved.value });
+      return ok({ ...base, bundle: { ...resolved.value, mcp } });
     },
 
     async searchSkills(profile, query, loaded, signal) {
@@ -320,22 +378,23 @@ export function createResourceResolver(options: ResolverOptions): ResourceResolv
           `profile ${profile.name} allows no more extra skills (${loaded.extras} of ${policy.max ?? 0})`,
         );
       }
+      if (new TextEncoder().encode(query).byteLength > MAX_QUERY_BYTES) {
+        return err("policy_denied", `a skill search is at most ${MAX_QUERY_BYTES} bytes`);
+      }
       if (!backend) return err("resource_unavailable", "there is no catalog to search");
       const taken = new Set(loaded.taken);
+      const limit = Math.min(room + taken.size + SEARCH_SLACK, MAX_SEARCH_RESULTS);
       let found: Awaited<ReturnType<ResourceBackend["search"]>>;
       try {
-        found = await backend.search(
-          query,
-          { namespaces, limit: room + taken.size + SEARCH_SLACK },
-          signal,
-        );
+        found = await backend.search(query, { namespaces, limit }, signal);
       } catch (error) {
         return unavailable(`searching ${backend.kind}`, error);
       }
       if (!found.ok) return found;
       const skills: ResolvedSkill[] = [];
       const skipped: { id: string; version: string; reason: string }[] = [];
-      for (const c of found.value) {
+      // The backend keeps to the limit too; this doesn't rely on it.
+      for (const c of found.value.slice(0, limit)) {
         if (skills.length >= room) break;
         // The backend filters by namespace too; this doesn't rely on it.
         if (!ID.test(c.id) || !VERSION.test(c.version) || !namespaces.includes(namespaceOf(c.id))) {
@@ -349,10 +408,20 @@ export function createResourceResolver(options: ResolverOptions): ResourceResolv
           });
           continue;
         }
+        // The bytes are held to a digest recorded apart from them: the factory lock's, or ARR's.
+        if (c.locked === undefined && c.arrDigest === undefined) {
+          return err(
+            "lock_mismatch",
+            `${backend.kind} found ${c.id}@${c.version} with no recorded digest to check it against`,
+          );
+        }
+        if (c.locked !== undefined && !isDigest(c.locked))
+          return err("lock_mismatch", `the lock's digest for ${c.id}@${c.version} is malformed`);
+        if (c.arrDigest !== undefined && !isDigest(c.arrDigest)) {
+          return err("lock_mismatch", `ARR's digest for ${c.id}@${c.version} is malformed`);
+        }
         let one: Result<ResolvedSkill | undefined> = ok(undefined);
         if (c.locked !== undefined) {
-          if (!isDigest(c.locked))
-            return err("lock_mismatch", `the lock's digest for ${c.id}@${c.version} is malformed`);
           one = await mirroredSkill({ id: c.id, version: c.version, digest: c.locked }, true);
         }
         if (one.ok && one.value === undefined) {

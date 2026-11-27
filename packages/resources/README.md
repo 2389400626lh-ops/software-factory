@@ -3,9 +3,9 @@
 Resources per task (architecture plan §5.7, ADR-0003): a TaskProfile picks what an agent gets, and the control plane resolves it at run start, checked against its pins.
 
 - **The profile catalog** (`loadProfiles`, `readProfileDirectory`): TaskProfiles from `.factory/profiles/`, validated against the v1beta1 schema. Each `match` is type-checked against the WorkItem schema when the catalog loads.
-- **The classifier** (`catalog.classify(work, named?)`): the profile a stage or agent names, else the first in catalog order (file name order) whose CEL `match` is true. It reports every match, and every match that couldn't be evaluated. A failed match never selects its profile, so the run gets fewer resources, never more.
-- **`ResourceResolver`** (`createResourceResolver`): the profile's pinned bundle (`resources.arr`) and extra text skills, from the mirror first and then one backend.
-- **Backends:** the git catalog (`createGitCatalog`, the default) and ARR (`createArrBackend` over an `ArrClient`, optional).
+- **The classifier** (`catalog.classify(work, { named?, eligible })`): the profile a stage or agent names, else the first in catalog order (file name order) whose CEL `match` is true. `eligible` is the caller's authoritative set of profiles this work item may get; a profile outside it is never selected, by name (`policy_denied`) or by match. A match that can't be evaluated (an error, the CEL cost limit, not a bool) before any true match fails classification (`resource_invalid`): it might have won, and file-name order says nothing about which profile is narrower. One after the winner is reported in `failed`. The work item is CEL input only.
+- **`ResourceResolver`** (`createResourceResolver`): the profile's pinned bundle (`resources.arr`) and extra text skills, from the mirror first and then one backend. `mcpGateway` gives the deployment's gateway URL for each MCP server.
+- **Backends:** the git catalog (`createGitCatalog`, the default) and ARR (`createArrBackend` over an `ArrClient` and ARR's own digest algorithm, optional).
 - **The mirror** (`createFsMirror`, `createMemoryMirror`): verified copies keyed by (kind, id, version, digest), for offline runs and replays.
 
 ## The git catalog
@@ -44,18 +44,28 @@ So a profile's one pin covers every byte. ARR's own lock digest is checked for c
 
 Each of these is `lock_mismatch`, never retried:
 
+- the git catalog has no lock file, or a damaged one;
+- the catalog carries a resource its lock doesn't pin, or pins one it doesn't carry (a resource it neither pins nor carries is `resource_not_found`);
 - the backend's lock doesn't record the profile's pin;
 - the bytes don't match the lock;
 - a skill doesn't match its pin;
 - a mirror copy doesn't match its key, or can't be read;
-- ARR's export disagrees with the server's lock.
+- ARR's export disagrees with the server's lock;
+- a searched skill has no digest recorded apart from its bytes, or its bytes don't match it (the git lock's factory digest, or ARR's digest recomputed with ARR's algorithm).
 
 Nothing is fetched anew to replace a copy that failed, and no other version is tried. A damaged mirror copy must be removed by hand.
 
+A mirror hit is checked against the pin it is stored under and doesn't consult the backend, so offline runs and replays resolve. A successful resolution from the mirror says the bytes are the ones pinned, not that today's catalog lock still records them. A bundle entry is written only after every skill it names is in the mirror, so a failed skill write leaves no bundle entry and the next run fetches again.
+
 These are `resource_invalid`:
 
-- a bundle naming an MCP server the profile doesn't grant;
-- an unsafe path, or content over 200 files or 4 MiB.
+- a bundle naming an MCP server the profile doesn't grant, one the deployment has no gateway for, or one at another URL than the deployment's gateway (a bundle never sets where an MCP server is);
+- an unsafe path, or content over 200 files or 4 MiB;
+- a bundle with all its skills over 1,000 files or 16 MiB, or naming more than 50 skills or 32 MCP servers.
+
+## Bounded work
+
+Reads are bounded before they happen. The git reader sizes every blob from the tree listing, refuses a directory over its limits without reading it, and charges each blob to a shared read budget as it loads: a bundle and all its skills share one. A skill search's query is at most 1 KiB (longer ones reach no backend) and is scored on at most 32 words. A catalog search reads at most 1,000 approved skills' `SKILL.md`, and 16 MiB of them in all; a catalog with more approved skills in the searched namespaces is refused. The resolver asks one search for at most 100 candidates.
 
 ## Text-skill search
 

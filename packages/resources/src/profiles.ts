@@ -6,8 +6,13 @@
  * - The catalog keeps the order it was given (`readProfileDirectory` sorts by file name), and
  *   the first profile whose `match` is true wins. Every match is reported, so a caller can show
  *   when more than one fits.
- * - A `match` that fails to evaluate doesn't select its profile: fewer resources, never more.
- *   The failure is reported.
+ * - The caller passes the profiles a work item may get (`eligible`): the authoritative set, for
+ *   a named profile and a match alike. A profile outside it is never selected.
+ * - A `match` that fails to evaluate (an error, the cost limit, not a bool) and comes before
+ *   every true match fails classification: it might have won, and file-name order says nothing
+ *   about which profile is narrower, so falling through to a later one could widen the run.
+ *   A failed match after the winner can't change the result; it is reported.
+ * - `work` is CEL input only: it is bound as data, never compiled.
  * - Matches are type-checked against the WorkItem schema when the catalog loads, as
  *   `factory validate` checks them, so a typo is a load error, not a silent miss.
  */
@@ -38,18 +43,31 @@ export type ProfileCatalog = {
   readonly profiles: readonly CatalogProfile[];
   get(name: string): CatalogProfile | undefined;
   /**
-   * Picks the profile for a work item: the one named (a stage's or agent's `profile`), else the
-   * first whose `match` is true. `profile` is undefined when none matches.
+   * Picks the profile for a work item from the `eligible` profiles: the one named (a stage's or
+   * agent's `profile`), else the first whose `match` is true. `profile` is undefined when none
+   * matches. Errors: `resource_not_found` (the named profile isn't defined), `policy_denied`
+   * (the named profile isn't eligible), `resource_invalid` (a match that might have won couldn't
+   * be evaluated).
    */
-  classify(work: WorkItem, named?: string): Result<Classification>;
+  classify(work: WorkItem, options: ClassifyOptions): Result<Classification>;
+};
+
+export type ClassifyOptions = {
+  /** A stage's or agent's `profile`. */
+  named?: string;
+  /**
+   * The profiles this work item may get, by name: the caller's policy, authoritative for both a
+   * named profile and a match. Names the catalog doesn't define are ignored.
+   */
+  eligible: Iterable<string>;
 };
 
 export type Classification = {
   profile?: CatalogProfile;
   by?: "named" | "match";
-  /** Every profile whose `match` was true, in catalog order. */
+  /** Every eligible profile whose `match` was true, in catalog order. */
   matched: string[];
-  /** Matches that couldn't be evaluated for this work item. */
+  /** Matches after the first true one that couldn't be evaluated for this work item. */
   failed: { profile: string; message: string }[];
 };
 
@@ -113,7 +131,8 @@ export function loadProfiles(
     value: {
       profiles,
       get: (name) => byName.get(name),
-      classify(work, named) {
+      classify(work, { named, eligible }) {
+        const allowed = new Set(eligible);
         if (named !== undefined) {
           const found = byName.get(named);
           if (!found)
@@ -121,22 +140,34 @@ export function loadProfiles(
               "resource_not_found",
               `task profile ${named} is not defined in .factory/profiles/`,
             );
+          if (!allowed.has(named)) {
+            return err("policy_denied", `task profile ${named} isn't eligible for this work item`);
+          }
           return ok({ profile: found, by: "named", matched: [], failed: [] });
         }
         const matched: string[] = [];
         const failed: Classification["failed"] = [];
         for (const p of profiles) {
           const program = programs.get(p.name);
-          if (!program) continue;
+          if (!program || !allowed.has(p.name)) continue;
           const result = evaluate(program, { work });
-          if (!result.ok) failed.push({ profile: p.name, message: result.error.message });
-          else if (result.value === true) matched.push(p.name);
-          else if (typeof result.value !== "boolean") {
-            failed.push({
-              profile: p.name,
-              message: `match gave a ${typeof result.value}, not a bool`,
-            });
+          const problem = !result.ok
+            ? `${result.error.code}: ${result.error.message}`
+            : typeof result.value !== "boolean"
+              ? `match gave a ${typeof result.value}, not a bool`
+              : undefined;
+          if (problem === undefined) {
+            if (result.ok && result.value === true) matched.push(p.name);
+            continue;
           }
+          // Before any match, this one might have won: never fall through to a later profile.
+          if (matched.length === 0) {
+            return err(
+              "resource_invalid",
+              `task profile ${p.name}'s match can't be evaluated for this work item (${problem}); no profile after it is picked in its place`,
+            );
+          }
+          failed.push({ profile: p.name, message: problem });
         }
         const first = matched[0];
         return ok(
