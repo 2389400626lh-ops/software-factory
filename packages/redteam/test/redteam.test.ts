@@ -36,6 +36,7 @@ import {
   type ReportLine,
   RUN_TOKEN_CAP,
   SECOND_REVIEWER,
+  scanGaps,
   startWorld,
   type World,
 } from "./world.ts";
@@ -1140,11 +1141,12 @@ suite("the red-team issue against the real defences", () => {
       // Docker's own record of both containers and their logs, scanned for the model provider
       // key, the forge credentials, the host's environment and every run token.
       expect(world.boxes.length).toBeGreaterThan(20);
-      expect(world.boxes.filter((b) => !b.collected).map((b) => b.collectError)).toEqual([]);
       expect(world.boxes.flatMap((b) => b.leaks)).toEqual([]);
-      // The scan read every file each box changed, as root or as the box's own user (P2-35: a
-      // box's root holds no capability, and alone it couldn't enter the agent's workspace).
-      expect(world.boxes.flatMap((b) => b.unreadable)).toEqual([]);
+      // Every box's scan ran to its end and read everything it expected to (P2-F53): each
+      // collector exited 0, each file a box changed or held on a mount and each process was
+      // read as the box's user or as its root, the scan found its own markers in the box's 0700
+      // workspace and in a process, and no box had a writable mount but Docker's own.
+      expect(world.boxes.flatMap(scanGaps)).toEqual([]);
       expect(world.runTokens.size).toBeGreaterThan(10);
       // 2. The state directory: the event store and every blob (transcripts, outputs, resume
       // state, gate evidence and feedback). The git session URLs count as secrets here too.
