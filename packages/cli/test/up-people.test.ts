@@ -114,8 +114,12 @@ async function fixture() {
     transport,
     onWarning: () => {},
   };
-  const submit = async () => {
-    const id = await t.submit({ workflow: "people", requester: author });
+  const submit = async (dedupeKey?: string) => {
+    const id = await t.submit({
+      workflow: "people",
+      requester: author,
+      ...(dedupeKey && { dedupeKey }),
+    });
     await t.drain();
     await source.sync();
     return id;
@@ -246,7 +250,7 @@ it("excludes the web requester on all three channels after their Slack identity 
 
 it("restarts pending Slack, encrypted push and signed webhook deliveries with the same webhook ids", async () => {
   const { opts, t, submit } = await fixture();
-  const run = await submit();
+  await submit("historical-approval");
   const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
     "sign",
     "verify",
@@ -279,6 +283,9 @@ it("restarts pending Slack, encrypted push and signed webhook deliveries with th
     endpoint: "https://push.example.test/sub",
     keys: receiver,
   });
+  await first.poll();
+  expect(calls).toHaveLength(0);
+  const run = await submit();
   await Promise.all([first.poll(), first.poll()]);
   const before = calls.splice(0);
   expect(new Set(before.map((c) => c.host))).toEqual(
@@ -313,10 +320,10 @@ const destination = {
 it("accepts configured webhook URLs as the only destination", async () => {
   const { opts, submit, posts } = await fixture();
   const { slack: _slack, ...base } = opts;
-  await submit();
   const people = await wirePeople({ ...base, webhooks: [destination] });
   try {
     await people.start();
+    await submit();
     await until(
       () => posts.some((p) => p.url.href === destination.url),
       "configured webhook",
@@ -387,7 +394,6 @@ it("starts webhook-only notifications and retries every transition across a ten-
 
 it("retains failed webhook rows and their delivery ids for the operator after a day", async () => {
   const { opts, t, submit } = await fixture();
-  await submit();
   const { slack: _slack, ...base } = opts;
   const options = {
     ...base,
@@ -395,6 +401,7 @@ it("retains failed webhook rows and their delivery ids for the operator after a 
     transport: async () => new Response(null, { status: 503 }),
   };
   const first = await wirePeople(options);
+  await submit();
   await first.poll();
   const read = () => JSON.parse(readFileSync(join(opts.stateDir, "people-outbox.json"), "utf8"));
   const ids = read().pending.map((r: { job: { delivery: { id: string } } }) => r.job.delivery.id);
@@ -466,7 +473,6 @@ it("delivers a new approval while a destination with 100 pending rows is still w
 
 it("checkpoints a batch of webhook rows without rewriting state for each attempt", async () => {
   const { opts, submit } = await fixture();
-  await submit();
   const snapshots = new Set<string>();
   const people = await wirePeople({
     ...opts,
@@ -477,6 +483,7 @@ it("checkpoints a batch of webhook rows without rewriting state for each attempt
       return new Response(null, { status: 204 });
     },
   });
+  await submit();
   await people.poll();
   expect(snapshots.size).toBe(1);
 });
