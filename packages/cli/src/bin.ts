@@ -1,16 +1,18 @@
 #!/usr/bin/env bun
+import { join } from "node:path";
 import { platformCredentialStore } from "@agentrail/github-app";
 import { serveBun } from "@agentrail/server/serve-bun";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
 import { parseArgs } from "./args.ts";
+import { connectCommand } from "./connect.ts";
 import { explain } from "./explain.ts";
 import { gateRun } from "./gate.ts";
 import { githubApp } from "./github-app.ts";
 import { ledgerImport } from "./ledger.ts";
 import { run, runAsync } from "./main.ts";
 import { plan } from "./plan.ts";
-import { checkoutWebDir, up } from "./up.ts";
+import { checkoutWebDir, defaultStateDir, up } from "./up.ts";
 import { dockerGatewaySandboxes } from "./up-docker-gateway.ts";
 
 const argv = process.argv.slice(2);
@@ -22,7 +24,14 @@ const sqlite = async () =>
     ? await import("@agentrail/store/sqlite-bun")
     : await import("@agentrail/store/sqlite-node")
   ).open;
-if (parsed.command === "gate" || parsed.command === "ledger") {
+if (parsed.command === "connect") {
+  process.exitCode = await connectCommand(
+    parsed.args,
+    join(defaultStateDir(process.cwd()), "owner.sock"),
+    console.log,
+    console.error,
+  );
+} else if (parsed.command === "gate" || parsed.command === "ledger") {
   const sqliteDriver = await sqlite();
   const io = {
     openStore: (path: string) => openSqlite(sqliteDriver, path),
