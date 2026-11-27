@@ -2,6 +2,9 @@
  * The coordinator's installation id (ADR-0018, P2-R2a M10): 256 random bits kept outside the state
  * directory, the key a store is bound by, and the one check that admits a coordinator to a store
  * that is bound already. Every "machine" here is a temporary configuration directory.
+ *
+ * And two rules of P2-R2d: the id is never kept with the state it proves (N6), and deriving an
+ * identity writes nothing, so only a name the store admitted is kept in `coordinator.json` (N10).
  */
 import {
   chmodSync,
@@ -25,9 +28,11 @@ import {
   type CoordinatorIdentity,
   coordinatorIdentity,
   INSTALLATION_FILE,
+  installationApart,
   installationDir,
   installationKey,
   isInstallationKey,
+  keepCoordinatorNode,
   storeBinding,
 } from "../src/coordinator-identity.ts";
 import { replicaDomain } from "../src/replica.ts";
@@ -71,6 +76,113 @@ describe("where the installation id lives", () => {
     expect(installationDir({ XDG_CONFIG_HOME: "cfg" }, "/home/u", "linux")).toBe(
       "/home/u/.config/agentrail",
     );
+  });
+});
+
+describe("the installation id is kept apart from the state directory (P2-R2d N6)", () => {
+  const refusal = (config: string, state: string) => {
+    const apart = installationApart(config, state);
+    if (apart.ok) throw new Error(`${config} and ${state} were taken as apart`);
+    return apart.error;
+  };
+  let state = "";
+  beforeEach(() => {
+    state = join(dir, "state");
+    mkdirSync(state, { mode: 0o700 });
+  });
+
+  it("an ordinary installation, with its own configuration directory, is apart", () => {
+    // Made already or not, and beside the state directory or far from it.
+    expect(installationApart(machine("a"), state)).toEqual({ ok: true });
+    keyOf(machine("a"));
+    expect(installationApart(machine("a"), state)).toEqual({ ok: true });
+    expect(installationApart(join(dir, "agentrail"), state)).toEqual({ ok: true });
+    // A name that only starts like the state directory's is another directory.
+    expect(installationApart(join(dir, "state-config", "agentrail"), state)).toEqual({ ok: true });
+    expect(installationApart(join(dir, "agentrail"), join(dir, "agentrail-state"))).toEqual({
+      ok: true,
+    });
+    // And the user's real one, from any state directory a test makes.
+    expect(installationApart(installationDir(), state)).toEqual({ ok: true });
+  });
+
+  it("refuses the same directory", () => {
+    const error = refusal(state, state);
+    expect(error).toContain("is the state directory");
+    expect(error).toContain("No id was made or read");
+    // Written another way, it is still the same directory.
+    expect(refusal(join(state, "sub", ".."), `${state}/`)).toContain("is the state directory");
+  });
+
+  it("refuses an id inside the state directory, made already or not, and says how to move it", () => {
+    for (const config of [join(state, "agentrail"), join(state, "deep", "config", "agentrail")]) {
+      const error = refusal(config, state);
+      expect(error).toContain(`${config} is inside the state directory ${state}`);
+      expect(error).toContain("XDG_CONFIG_HOME");
+      expect(error).toContain(`move that file into the id's new directory`);
+      expect(error).toContain(join(config, INSTALLATION_FILE));
+      // Asking made nothing.
+      expect(existsSync(config)).toBe(false);
+    }
+    keyOf(join(state, "agentrail"));
+    expect(refusal(join(state, "agentrail"), state)).toContain("is inside the state directory");
+  });
+
+  it("refuses a state directory inside the id's directory, and says how to move it", () => {
+    const config = machine("a");
+    for (const inner of [join(config, "state"), join(config, "teams", "one", "state")]) {
+      const error = refusal(config, inner);
+      expect(error).toContain(`the state directory ${inner} is inside ${config}`);
+      expect(error).toContain("--state-dir");
+    }
+    mkdirSync(join(config, "state"), { recursive: true });
+    expect(refusal(config, join(config, "state"))).toContain("is inside");
+  });
+
+  it("follows symbolic links: a path that only looks apart is refused", () => {
+    // The configuration root is a link into the state directory.
+    mkdirSync(join(state, "hidden"));
+    symlinkSync(join(state, "hidden"), join(dir, "config-link"));
+    const linked = join(dir, "config-link", "agentrail");
+    const error = refusal(linked, state);
+    expect(error).toContain("is inside the state directory");
+    // Both spellings are shown, so the person sees where the link led.
+    expect(error).toContain(linked);
+    expect(error).toContain("hidden");
+
+    // The id's own directory is a link to the state directory itself.
+    mkdirSync(join(dir, "c"));
+    symlinkSync(state, join(dir, "c", "agentrail"));
+    expect(refusal(join(dir, "c", "agentrail"), state)).toContain("is the state directory");
+
+    // The state directory is reached through a link, and the id is under the real one.
+    symlinkSync(state, join(dir, "state-link"));
+    expect(refusal(join(state, "agentrail"), join(dir, "state-link"))).toContain(
+      "is inside the state directory",
+    );
+    // The state directory is a link into the id's directory.
+    mkdirSync(join(machine("b"), "store"), { recursive: true });
+    symlinkSync(join(machine("b"), "store"), join(dir, "state-in-config"));
+    expect(refusal(machine("b"), join(dir, "state-in-config"))).toContain("is inside");
+
+    // A link that points at a place under the state directory that isn't there yet.
+    symlinkSync(join(state, "later", "config"), join(dir, "dangling"));
+    expect(refusal(join(dir, "dangling", "agentrail"), state)).toContain(
+      "is inside the state directory",
+    );
+    // Links that lead elsewhere change nothing.
+    mkdirSync(join(dir, "elsewhere"));
+    symlinkSync(join(dir, "elsewhere"), join(dir, "fine-link"));
+    expect(installationApart(join(dir, "fine-link", "agentrail"), state)).toEqual({ ok: true });
+  });
+
+  it("refuses when it can't tell", () => {
+    // Links in a loop: the file system can't say where the directory is.
+    symlinkSync(join(dir, "loop-b"), join(dir, "loop-a"));
+    symlinkSync(join(dir, "loop-a"), join(dir, "loop-b"));
+    const error = refusal(join(dir, "loop-a", "agentrail"), state);
+    expect(error).toContain("can't tell");
+    expect(error).toContain("No id was made or read");
   });
 });
 
@@ -169,12 +281,73 @@ describe("the coordinator's identity and its key", () => {
     const made = coordinatorIdentity(state, { host: () => "mini", key: () => keyOf(config) });
     expect(made).toEqual({
       ok: true,
-      value: { coordinator: "mini", key: keyOf(config), created: true },
+      value: { coordinator: "mini", key: keyOf(config), kept: false },
     });
+    keepCoordinatorNode(state, "mini");
     // The state directory holds the node id and nothing of the key or the id.
     const kept = readFileSync(join(state, "coordinator.json"), "utf8");
     expect(kept).not.toContain("install:");
     expect(kept).not.toContain(readFileSync(join(config, INSTALLATION_FILE), "utf8").trim());
+  });
+});
+
+describe("the node id kept in coordinator.json (P2-R2d N10)", () => {
+  const key = () => "install:test";
+  const file = () => join(dir, "coordinator.json");
+
+  it("deriving an identity writes nothing, whatever name it comes to", () => {
+    for (const options of [{ node: "typo" }, { host: () => "mini" }, { node: "mini" }]) {
+      expect(coordinatorIdentity(dir, { ...options, key })).toMatchObject({
+        ok: true,
+        value: { kept: false },
+      });
+      expect(readdirSync(dir)).toEqual([]);
+    }
+  });
+
+  it("is written only when asked, private, and then names the node on every start", () => {
+    keepCoordinatorNode(dir, "mini");
+    expect(statSync(file()).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(file(), "utf8"))).toEqual({ node: "mini" });
+    // A restart, under a new host name: the kept name, and nothing to write.
+    expect(coordinatorIdentity(dir, { host: () => "renamed", key })).toEqual({
+      ok: true,
+      value: { coordinator: "mini", key: "install:test", kept: true },
+    });
+    // --node names the candidate, and the file stays as it was until the store admits it.
+    const before = readFileSync(file(), "utf8");
+    expect(coordinatorIdentity(dir, { node: "other", key })).toEqual({
+      ok: true,
+      value: { coordinator: "other", key: "install:test", kept: false },
+    });
+    expect(readFileSync(file(), "utf8")).toBe(before);
+    expect(readdirSync(dir)).toEqual(["coordinator.json"]);
+  });
+
+  it("keeps a file that names the node already, and replaces one that names another", () => {
+    // What a running coordinator publishes for its workers stays when the name is the same.
+    writeFileSync(file(), JSON.stringify({ node: "mini", modelProxy: "http://127.0.0.1:1" }));
+    const before = readFileSync(file(), "utf8");
+    keepCoordinatorNode(dir, "mini");
+    expect(readFileSync(file(), "utf8")).toBe(before);
+    // A name left by a start the store never took, or a file that isn't one: replaced.
+    keepCoordinatorNode(dir, "other");
+    expect(JSON.parse(readFileSync(file(), "utf8"))).toEqual({ node: "other" });
+    writeFileSync(file(), "{");
+    keepCoordinatorNode(dir, "mini");
+    expect(JSON.parse(readFileSync(file(), "utf8"))).toEqual({ node: "mini" });
+  });
+
+  it("a file that can't be read as one stops the derivation, and --node must be a node id", () => {
+    expect(coordinatorIdentity(dir, { node: "not a node", key })).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("isn't a node id"),
+    });
+    writeFileSync(file(), "{");
+    expect(coordinatorIdentity(dir, { key })).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("can't read"),
+    });
   });
 });
 
@@ -272,13 +445,20 @@ describe("admitting a coordinator to a store", () => {
     }
   });
 
-  it("refuses another node id on the same installation", async () => {
+  it("refuses another node id on the same installation, naming the one to start it as", async () => {
     const store = memoryStore();
     await bind(store, mini(A()));
-    expect(await admitCoordinator(store, { coordinator: "other", key: A() })).toMatchObject({
-      ok: false,
-      error: expect.stringContaining("coordinator other"),
-    });
+    const before = await record(store);
+    const refused = await admitCoordinator(store, { coordinator: "other", key: A() });
+    expect(refused.ok).toBe(false);
+    const error = (refused as { error: string }).error;
+    expect(error).toContain("coordinator other");
+    expect(error).toContain("this store's coordinator is mini, not other");
+    expect(error).toContain("--node mini");
+    expect(await record(store)).toBe(before);
+    // On another installation the name isn't the trouble, so it isn't the advice.
+    const copied = await admitCoordinator(store, { coordinator: "other", key: B() });
+    expect((copied as { error: string }).error).not.toContain("--node mini");
   });
 
   it("refuses a store bound by any other kind of key, and never moves it", async () => {

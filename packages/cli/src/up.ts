@@ -17,7 +17,10 @@ import {
 import type { EventStore } from "@agentrail/store";
 import {
   admitCoordinator,
+  installationApart,
+  installationDir,
   installationKey,
+  keepCoordinatorNode,
   ownerSocketPath,
   type StoreBinding,
   storeBinding,
@@ -249,13 +252,24 @@ export async function startUp(
             : `${key.error}. A team's coordinator is bound to its installation's id, so factory up --serve-workers doesn't start without one.`,
         );
       };
+      const stateDir = dirname(storePath);
       try {
-        plan = planServeWorkers(args, dirname(storePath), rt.cwd, {
+        // Where the id is kept, before one is made or read: never with the store it proves
+        // (P2-R2d N6). A key a test supplies has no id file to place.
+        if (!rt.agents?.serveWorkers?.machineKey) {
+          const apart = installationApart(rt.installation?.dir ?? installationDir(), stateDir);
+          if (!apart.ok) throw new Error(apart.error);
+        }
+        // The candidate is only derived here. The store says whether it is this coordinator's,
+        // and only a name it admits is kept in coordinator.json: a refused start leaves no name
+        // behind to refuse the corrected one (P2-R2d N10).
+        plan = planServeWorkers(args, stateDir, rt.cwd, {
           ...rt.agents?.serveWorkers,
           machineKey: rt.agents?.serveWorkers?.machineKey ?? installed,
         });
         const admitted = await admitCoordinator(store, plan.identity);
         if (!admitted.ok) throw new Error(admitted.error);
+        keepCoordinatorNode(stateDir, plan.identity.coordinator);
       } catch (error) {
         await cleanup();
         return { ok: false, message: String((error as Error)?.message ?? error) };

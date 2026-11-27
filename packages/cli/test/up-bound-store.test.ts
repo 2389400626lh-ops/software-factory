@@ -4,8 +4,21 @@
  *
  * The fixtures are SQLite stores as a team's coordinator, a replica and solo mode leave them. The
  * "machines" are temporary configuration directories, each with its own installation id.
+ *
+ * Also P2-R2d N6 (the id is never kept with the state it proves) and N10 (a refused start leaves
+ * no node name behind), as `factory up` meets them.
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { API_ROUTES } from "@agentrail/contracts";
@@ -306,5 +319,155 @@ describe("factory up --serve-workers and the installation id (P2-R2a M10)", () =
       identity: { coordinator: "mini", key: "machine:derived" },
     });
     expect(start.errors.join("")).not.toContain("--rebuild");
+  }, 60_000);
+});
+
+const sidecar = () => join(state, "coordinator.json");
+const keptNode = () => (JSON.parse(readFileSync(sidecar(), "utf8")) as { node: string }).node;
+/** A machine named `host`, with machine `name`'s installation id. */
+const hosted = (name: string, host: string): Partial<UpRuntime> => ({
+  installation: { dir: machine(name) },
+  agents: { serveWorkers: { host: () => host } },
+});
+
+describe("factory up --serve-workers keeps the id apart from the state directory (P2-R2d N6)", () => {
+  /** A start whose installation id would be kept in `config`. */
+  const placed = (config: string): Partial<UpRuntime> => ({
+    installation: { dir: config },
+    agents: { serveWorkers: { host: () => "mini" } },
+  });
+
+  it("refuses to make an id in or around the state directory, before the store is admitted", async () => {
+    mkdirSync(join(state, "hidden"));
+    symlinkSync(join(state, "hidden"), join(dir, "config-link"));
+    const around = join(dir, "around");
+    const layouts: { config: string; stateDir?: string; says: string }[] = [
+      { config: state, says: "is the state directory" },
+      { config: join(state, "agentrail"), says: "is inside the state directory" },
+      { config: join(state, "config", "agentrail"), says: "is inside the state directory" },
+      // The same place, reached through a link outside the state directory.
+      { config: join(dir, "config-link", "agentrail"), says: "is inside the state directory" },
+      // The other way round: the state directory under the id's.
+      { config: around, stateDir: join(around, "state"), says: "is inside" },
+    ];
+    for (const { config, stateDir, says } of layouts) {
+      const start = runtime(placed(config));
+      const result = await startUp(args({ ...TEAM, ...(stateDir ? { stateDir } : {}) }), start.rt);
+      if (result.ok) {
+        await result.started.close();
+        throw new Error(`factory up started with its id in ${config}`);
+      }
+      expect(result.message).toContain("this installation's id would be kept with the store");
+      expect(result.message).toContain(says);
+      expect(result.message).toContain("No id was made or read");
+      expect(start.serves).toBe(0);
+      // No id anywhere, no node name, and the store was bound to nothing.
+      expect(existsSync(join(config, INSTALLATION_FILE))).toBe(false);
+      expect(existsSync(join(state, "hidden", "agentrail"))).toBe(false);
+      expect(existsSync(join(stateDir ?? state, "coordinator.json"))).toBe(false);
+    }
+    expect(await binding()).toEqual({ kind: "unbound" });
+  }, 60_000);
+
+  it("refuses to use an id already inside the state directory, and starts once it is moved out", async () => {
+    // As a version before this check left it: the id under the state directory, the store bound.
+    const inside = join(state, "config", "agentrail");
+    const made = installationKey({ dir: inside });
+    if (!made.ok) throw new Error(made.error);
+    await coordinatorStore({ coordinator: "mini", key: made.value.key });
+    const bound = await binding();
+
+    const message = await refused(runtime(placed(inside)), TEAM);
+    expect(message).toContain(`${inside} is inside the state directory ${state}`);
+    expect(message).toContain(join(inside, INSTALLATION_FILE));
+    expect(message).toContain("move that file");
+    expect(existsSync(sidecar())).toBe(false);
+
+    // Moved as the message says: the same id, kept apart, still starts its store.
+    mkdirSync(machine("a"), { recursive: true, mode: 0o700 });
+    renameSync(join(inside, INSTALLATION_FILE), join(machine("a"), INSTALLATION_FILE));
+    expect(await refused(runtime(named("a")), TEAM)).toMatch(ADMITTED);
+    expect(keyOf("a")).toBe(made.value.key);
+    expect(await binding()).toEqual(bound);
+  }, 60_000);
+
+  it("leaves an ordinary installation as it was: its id beside, not in, the state directory", async () => {
+    // A configuration directory next to the state directory, and one whose name starts like it.
+    for (const config of [machine("a"), join(dir, "state-config", "agentrail")]) {
+      expect(await refused(runtime(placed(config)), TEAM)).toMatch(ADMITTED);
+      expect(existsSync(join(config, INSTALLATION_FILE))).toBe(true);
+    }
+    expect(readdirSync(state).sort()).not.toContain(INSTALLATION_FILE);
+  }, 60_000);
+});
+
+describe("factory up --serve-workers and the node name it keeps (P2-R2d N10)", () => {
+  it("a refused --node leaves no coordinator.json, and the corrected start passes", async () => {
+    // A bound store with its own installation id and no coordinator.json beside it.
+    await coordinatorStore({ coordinator: "mini", key: keyOf("a") });
+    for (let i = 0; i < 2; i++) {
+      const message = await refused(runtime(named("a")), { ...TEAM, node: "mini-typo" });
+      expect(message).toContain("this store's coordinator is mini, not mini-typo");
+      expect(message).toContain("--node mini");
+      expect(message).toContain("Nothing was rebound or written");
+      expect(existsSync(sidecar())).toBe(false);
+    }
+    // Corrected at once: admitted, and only now is the name kept.
+    expect(await refused(runtime(named("a")), { ...TEAM, node: "mini" })).toMatch(ADMITTED);
+    expect(keptNode()).toBe("mini");
+    // And from then on without --node, whatever the host is called.
+    expect(await refused(runtime(hosted("a", "renamed")), TEAM)).toMatch(ADMITTED);
+    expect(keptNode()).toBe("mini");
+  }, 60_000);
+
+  it("a refused host name leaves none either", async () => {
+    await coordinatorStore({ coordinator: "mini", key: keyOf("a") });
+    const message = await refused(runtime(hosted("a", "renamed")), TEAM);
+    expect(message).toContain("this store's coordinator is mini, not renamed");
+    expect(existsSync(sidecar())).toBe(false);
+    // Another installation's start is refused for its id, and keeps no name either.
+    keyOf("b");
+    expect(await refused(runtime(named("b")), TEAM)).toContain("another coordinator identity");
+    expect(existsSync(sidecar())).toBe(false);
+    expect(await refused(runtime(hosted("a", "renamed")), { ...TEAM, node: "mini" })).toMatch(
+      ADMITTED,
+    );
+    expect(keptNode()).toBe("mini");
+  }, 60_000);
+
+  it("a refused --node leaves a coordinator.json that is there as it was", async () => {
+    await coordinatorStore({ coordinator: "mini", key: keyOf("a") });
+    // What a running coordinator leaves: its name, and where its model proxy was.
+    const published = `${JSON.stringify({ node: "mini", modelProxy: "http://127.0.0.1:1" })}\n`;
+    writeFileSync(sidecar(), published, { mode: 0o600 });
+    const message = await refused(runtime(named("a")), { ...TEAM, node: "other" });
+    expect(message).toContain("this store's coordinator is mini, not other");
+    expect(readFileSync(sidecar(), "utf8")).toBe(published);
+    expect(readdirSync(state).filter((name) => name.startsWith("coordinator.json"))).toEqual([
+      "coordinator.json",
+    ]);
+    expect(await refused(runtime(named("a")), TEAM)).toMatch(ADMITTED);
+    expect(readFileSync(sidecar(), "utf8")).toBe(published);
+  }, 60_000);
+
+  it("a wrong name an earlier version left behind doesn't block the right one", async () => {
+    await coordinatorStore({ coordinator: "mini", key: keyOf("a") });
+    // What the refused start used to write.
+    writeFileSync(sidecar(), `${JSON.stringify({ node: "mini-typo" })}\n`, { mode: 0o600 });
+    // By itself the kept name is still refused, and says which name the store has.
+    expect(await refused(runtime(named("a")), TEAM)).toContain("--node mini");
+    expect(keptNode()).toBe("mini-typo");
+    // The store's own name is admitted, and replaces it.
+    expect(await refused(runtime(named("a")), { ...TEAM, node: "mini" })).toMatch(ADMITTED);
+    expect(keptNode()).toBe("mini");
+    expect(await refused(runtime(named("a")), TEAM)).toMatch(ADMITTED);
+  }, 60_000);
+
+  it("a store bound to nothing takes the name it is started under, and a corrected one after", async () => {
+    // The start fails later, for another reason, before anything binds the store.
+    expect(await refused(runtime(named("a")), { ...TEAM, node: "mini-typo" })).toMatch(ADMITTED);
+    expect(await binding()).toEqual({ kind: "unbound" });
+    expect(await refused(runtime(named("a")), { ...TEAM, node: "mini" })).toMatch(ADMITTED);
+    expect(keptNode()).toBe("mini");
   }, 60_000);
 });

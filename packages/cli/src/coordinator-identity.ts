@@ -5,12 +5,16 @@
  *   under any other identity, or under none, may not write the store, so a store copied to a
  *   second machine is not a second coordinator.
  *   - `coordinator` is this node's id. It is chosen once (`--node`, else the host name) and kept in
- *     `coordinator.json` in the state directory, so a restart names the same node.
+ *     `coordinator.json` in the state directory, so a restart names the same node. The file is a
+ *     note of it, written only once the store has admitted the name (`keepCoordinatorNode`): the
+ *     store's binding is what decides, so a refused start leaves no name behind (P2-R2d N10).
  *   - `key` names this installation, not the state directory and not the machine's name. It is the
  *     digest of the **installation id**: 256 random bits, made on first use and kept 0600 in the
  *     user's configuration directory (`installationDir`), never in or beside the store. The store
  *     records only the digest, so a state directory copied to another machine carries nothing
- *     that produces the key there: that machine has its own id, and the store is refused.
+ *     that produces the key there: that machine has its own id, and the store is refused. A
+ *     layout that would put the id inside the state directory, or the state directory around it,
+ *     is refused before an id is made or read (`installationApart`, P2-R2d N6).
  *   - A store bound to any other identity is refused (`admitCoordinator`). Nothing rebinds a store.
  * - **The sockets** live in the 0700 state directory, found the way `factory up` finds it
  *   (`--state-dir`, else the default): `sync.sock` serves the sync and worker routes (ADR-0013),
@@ -32,6 +36,8 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   type Stats,
@@ -39,7 +45,7 @@ import {
   writeSync,
 } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { NodeId } from "@agentrail/contracts";
 import { type Stored, storedRole } from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
@@ -99,6 +105,94 @@ export function installationDir(
   return join(home, ".config", "agentrail");
 }
 
+const codeOf = (error: unknown) => (error as { code?: unknown } | null)?.code;
+const textOf = (error: unknown) => String((error as Error)?.message ?? error);
+
+/**
+ * Where `path` really is: every symbolic link in it followed, as far as the path exists. What
+ * isn't there yet is kept as written under its nearest existing directory, and a link that points
+ * at nothing yet is followed to where it points. The native call, because it also gives a
+ * directory its one spelling where letter case doesn't tell two names apart. Throws when the
+ * file system can't say.
+ */
+function locate(path: string, hops = 40): string {
+  let at = resolve(path);
+  const rest: string[] = [];
+  for (;;) {
+    try {
+      return join((realpathSync.native ?? realpathSync)(at), ...rest);
+    } catch (error) {
+      if (codeOf(error) !== "ENOENT" && codeOf(error) !== "ENOTDIR") throw error;
+    }
+    let target: string | undefined;
+    try {
+      if (lstatSync(at).isSymbolicLink()) target = readlinkSync(at);
+    } catch {
+      // Not there at all: its parent decides.
+    }
+    if (target !== undefined) {
+      if (hops <= 0) throw new Error(`too many symbolic links at ${at}`);
+      return locate(join(resolve(dirname(at), target), ...rest), hops - 1);
+    }
+    const parent = dirname(at);
+    if (parent === at) return join(at, ...rest);
+    rest.unshift(basename(at));
+    at = parent;
+  }
+}
+
+/** Whether `inner` is `outer` or under it. Both are `locate`d. */
+const within = (inner: string, outer: string) =>
+  inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : `${outer}${sep}`);
+
+/**
+ * Whether the installation id's directory and a state directory are apart (ADR-0018, P2-R2d N6):
+ * neither the same directory nor one inside the other, wherever symbolic links lead. An id kept
+ * in or under the state directory is copied with the store, and a state directory under the id's
+ * directory is copied with the id, so either way one copy carries both the store and what proves
+ * its installation. Asked before an id is made or read, and before the store is admitted. It only
+ * reads; `dir` needn't exist yet.
+ */
+export function installationApart(
+  dir: string,
+  stateDir: string,
+): { ok: true } | { ok: false; error: string } {
+  let id: string;
+  let state: string;
+  try {
+    id = locate(dir);
+    state = locate(stateDir);
+  } catch (error) {
+    return {
+      ok: false,
+      error: `can't tell whether this installation's id directory ${dir} is apart from the state directory ${stateDir}: ${textOf(error)}. The id is never kept in a state directory, so factory up --serve-workers doesn't start until it can tell. No id was made or read, and the store wasn't started.`,
+    };
+  }
+  const idInState = within(id, state);
+  if (!idInState && !within(state, id)) return { ok: true };
+  // Where a link led is said only when the paths as written don't show the trouble themselves.
+  const [asGiven, stateAsGiven] = [resolve(dir), resolve(stateDir)];
+  const plain = within(asGiven, stateAsGiven) || within(stateAsGiven, asGiven);
+  const shown = (given: string, real: string) =>
+    plain || resolve(given) === real ? given : `${given} (which is ${real})`;
+  const idDir = shown(dir, id);
+  const stateShown = shown(stateDir, state);
+  const where =
+    id === state
+      ? `${idDir} is the state directory ${stateShown} itself`
+      : idInState
+        ? `${idDir} is inside the state directory ${stateShown}`
+        : `the state directory ${stateShown} is inside ${idDir}`;
+  const file = join(dir, INSTALLATION_FILE);
+  const move = idInState
+    ? `Keep the id somewhere else: it lives in $XDG_CONFIG_HOME/agentrail when XDG_CONFIG_HOME is set, else under your home directory, so point XDG_CONFIG_HOME outside the state directory (or unset it), or move the state directory and pass its new place as --state-dir. If ${file} exists and a store is bound to it, move that file into the id's new directory first (mv, keeping its mode 600), so the store still starts.`
+    : `Move the state directory out of it: stop factory up, move ${stateDir} somewhere outside ${dir}, and pass that place as --state-dir. Or pass another --state-dir for a new store.`;
+  return {
+    ok: false,
+    error: `this installation's id would be kept with the store: ${where}. A copy or backup of that directory would then carry both a team's store and the id that proves its installation, so the copy would start as this coordinator. ${move} No id was made or read, and the store wasn't started.`,
+  };
+}
+
 export type InstallationKey = {
   /** What a store is bound by: `install:` and the digest of the id. The id itself stays in `file`. */
   key: string;
@@ -108,8 +202,6 @@ export type InstallationKey = {
 };
 
 const INSTALLATION_ID = /^[0-9a-f]{64}$/;
-const codeOf = (error: unknown) => (error as { code?: unknown } | null)?.code;
-const textOf = (error: unknown) => String((error as Error)?.message ?? error);
 
 /** Writes a new id, whole and on disk, unless one is there already. Throws when it can't. */
 function createInstallationId(dir: string, file: string) {
@@ -223,15 +315,21 @@ function writeInfo(file: string, info: CoordinatorInfo) {
 }
 
 /**
- * This coordinator's identity: its node id from `coordinator.json` (written on the first start,
- * from `node` or the host name), and this installation's key (`installationKey`; `key` replaces
- * it). `node` naming another id than the one already kept is refused: core would refuse the store
- * anyway, after binding nothing. A key that can't be had is an error, and nothing is written.
+ * This coordinator's identity, derived and nothing more: no file is written, so a start the
+ * store then refuses leaves nothing behind (P2-R2d N10).
+ *
+ * - The node id is `node` (`--node`) when given, else the one `coordinator.json` keeps, else the
+ *   host name. Whether the name is right is the store's to say (`admitCoordinator`): a bound
+ *   store is bound to one name for good, and an unbound one takes the name it is started under.
+ *   The caller keeps the name with `keepCoordinatorNode` once the store admits it. `kept` says
+ *   whether `coordinator.json` already names it.
+ * - The key is this installation's (`installationKey`; `key` replaces it). A key that can't be
+ *   had is an error.
  */
 export function coordinatorIdentity(
   stateDir: string,
   options: { node?: string; key?: () => string; host?: () => string } = {},
-): { ok: true; value: CoordinatorIdentity & { created: boolean } } | { ok: false; error: string } {
+): { ok: true; value: CoordinatorIdentity & { kept: boolean } } | { ok: false; error: string } {
   const file = join(stateDir, COORDINATOR_FILE);
   let kept: CoordinatorInfo | undefined;
   try {
@@ -241,11 +339,6 @@ export function coordinatorIdentity(
   }
   if (options.node !== undefined && !isNodeId(options.node))
     return { ok: false, error: `--node ${options.node} isn't a node id` };
-  if (kept && options.node !== undefined && options.node !== kept.node)
-    return {
-      ok: false,
-      error: `this state directory's coordinator is ${kept.node}, not ${options.node}: a team's coordinator keeps its node id for good (its store is bound to it)`,
-    };
   let key: string;
   if (options.key) {
     try {
@@ -258,9 +351,25 @@ export function coordinatorIdentity(
     if (!installation.ok) return installation;
     key = installation.value.key;
   }
-  const node = kept?.node ?? options.node ?? nodeIdFromHost((options.host ?? hostname)());
-  if (!kept) writeInfo(file, { node });
-  return { ok: true, value: { coordinator: node, key, created: !kept } };
+  const node = options.node ?? kept?.node ?? nodeIdFromHost((options.host ?? hostname)());
+  return { ok: true, value: { coordinator: node, key, kept: kept?.node === node } };
+}
+
+/**
+ * Keeps this coordinator's node id in `coordinator.json`, for the next start and for workers on
+ * this machine. Call it only for a name the store has admitted (`admitCoordinator`). A file that
+ * names the node already is left as it is; one that names another node was left by a start that
+ * never bound the store (or by a version that wrote it before asking the store), and is replaced.
+ */
+export function keepCoordinatorNode(stateDir: string, node: NodeId) {
+  const file = join(stateDir, COORDINATOR_FILE);
+  let kept: CoordinatorInfo | undefined;
+  try {
+    kept = readInfo(file);
+  } catch {
+    // Not a file this version wrote whole: replaced.
+  }
+  if (kept?.node !== node) writeInfo(file, { node });
 }
 
 /**
@@ -330,6 +439,12 @@ export async function admitCoordinator(
     return { ok: false, error: "this store is a replica's copy, and a replica never writes" };
   const held = binding.identity;
   if (held.coordinator === identity.coordinator && held.key === identity.key) return { ok: true };
+  // This installation's store, started under another name: said as that, with the name to use.
+  if (held.key === identity.key)
+    return {
+      ok: false,
+      error: `this store's coordinator is ${held.coordinator}, not ${identity.coordinator}: a team's coordinator keeps its node id for good (its store is bound to it). The store's: ${named(held)}. This one: ${named(identity)}. Start it with --node ${held.coordinator}. Nothing was rebound or written.`,
+    };
   return {
     ok: false,
     error: `this store is bound to another coordinator identity. The store's: ${named(held)}. This one: ${named(identity)}. A team has one coordinator, and its store stays on the installation that started it: this is a store copied from another machine, another --node, or an installation id that was replaced. If this is the store's own machine, restore its installation id file; otherwise start this coordinator on a new store (--state-dir <dir>). Nothing was rebound or written.`,
