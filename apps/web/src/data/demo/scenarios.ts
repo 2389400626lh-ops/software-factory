@@ -1761,6 +1761,94 @@ export function outcomeUnknownRun(now: number, log: Log): AgentRun {
   return finish(d);
 }
 
+/** The MCP server the demo's blocked investigation needs (P2-24, `blocked.connection`). */
+export const MISSING_CONNECTION = "sentry";
+
+/**
+ * Phase 2 (P2-24): the attempt's connection check couldn't run yet, so the run waits `queued`
+ * with reason `checking_connections`, and `detail` says why; it is tried again until it can.
+ */
+export function checkingConnectionsRun(now: number, log: Log): AgentRun {
+  const d = draft(log, now, {
+    n: "a19",
+    title: "Summarize last week's checkout errors",
+    body: "Pull the top checkout errors from Sentry and group them by cause.",
+    issue: 1074,
+    cls: "feature",
+    risk: "low",
+    age: 6,
+    triage: "triageLocale",
+  });
+  triaged(d);
+  const stage = { id: "implement", attempt: 1 };
+  d.status("running", "queued", 2, {
+    reason: "checking_connections",
+    detail: "Checking the connections implement needs.",
+    stage,
+  });
+  const detail =
+    "The connection check for implement couldn't run (the broker didn't answer); it is tried again until it can.";
+  d.status("queued", "queued", 3, { reason: "checking_connections", detail, stage });
+  d.run.status = "queued";
+  d.run.reason = "checking_connections";
+  d.run.detail = detail;
+  d.run.stages = rail("implement", "pending", { skipPlan: true });
+  d.run.currentStage = "implement";
+  spend(d, 0.09, 1);
+  return finish(d);
+}
+
+/**
+ * Phase 2 (P2-24): the attempt needs an MCP server nobody connected, so the run is blocked
+ * `needs_connection` with `blocked.connection` naming it. Connecting it (`factory connect`) and
+ * a recheck, every minute or at once when a connection changes, let the run continue.
+ */
+export function needsConnectionRun(now: number, log: Log): AgentRun {
+  const d = draft(log, now, {
+    n: "a20",
+    title: "Find why checkout p99 latency doubled",
+    body: "Checkout p99 went from 400 ms to 900 ms after Tuesday's deploy.",
+    issue: 1075,
+    cls: "bugfix",
+    risk: "low",
+    age: 25,
+    triage: "triageReadme",
+  });
+  triaged(d);
+  const stage = { id: "implement", attempt: 1 };
+  d.status("running", "queued", 2, {
+    reason: "checking_connections",
+    detail: "Checking the connections implement needs.",
+    stage,
+  });
+  const detail = `implement needs a connection to ${MISSING_CONNECTION} for bot:acme. Connect it, and the run continues.`;
+  d.status("queued", "blocked", 2, {
+    reason: "needs_connection",
+    detail,
+    stage,
+    waiting: { owner: OWNER, deadline: iso(d.t0 + (2 + 7 * 24 * 60) * MIN) },
+    blocked: { connection: MISSING_CONNECTION },
+  });
+  d.run.status = "blocked";
+  d.run.reason = "needs_connection";
+  d.run.detail = detail;
+  d.run.blocked = { reason: "needs_connection", connection: MISSING_CONNECTION };
+  d.run.waiting = waiting(OWNER, d.t0 + 2 * MIN);
+  d.run.stages = rail("implement", "pending", { skipPlan: true });
+  d.run.currentStage = "implement";
+  spend(d, 0.09, 1);
+  return finish(d);
+}
+
+/** Every Phase 2 demo run: the team demo adds them; the solo demo stays as it was. */
+export function phase2Runs(now: number, log: Log): AgentRun[] {
+  return [
+    outcomeUnknownRun(now, log),
+    checkingConnectionsRun(now, log),
+    needsConnectionRun(now, log),
+  ];
+}
+
 /** The effective workflows of the demo factory, as GET workflows serves them. */
 export const DEMO_WORKFLOWS: WorkflowsResponse = [
   {

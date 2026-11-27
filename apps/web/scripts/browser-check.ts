@@ -456,6 +456,36 @@ await step(
   },
 );
 
+await step("needs_connection: factory connect for the named server, then Check again", async () => {
+  await go("/?data=fixtures&team=1");
+  await until(
+    "the row",
+    "document.body.innerText.includes('Find why checkout p99 latency doubled')",
+  );
+  await js(HELPERS);
+  await js(
+    `__click('Connect, then check', [...document.querySelectorAll('.sf-row')].find((r) => r.innerText.includes('Find why checkout p99')))`,
+  );
+  await until(
+    "dialog",
+    "document.querySelector('dialog[open] [data-needs-connection=sentry]')?.innerText.includes('factory connect sentry')",
+  );
+  await js(`document.querySelector('dialog[open] [data-check-connections]').click()`);
+  // No longer blocked: it moves on its own, checking its connections
+  await until(
+    "checking",
+    "document.querySelector('[data-phase-row=checking_connections]')?.innerText.includes('Find why checkout p99') && ![...document.querySelectorAll('.sf-inbox__list .sf-row:not([data-phase-row])')].some((r) => r.innerText.includes('Find why checkout p99'))",
+  );
+});
+
+await step("checking_connections: a queued run says what it waits for", async () => {
+  await go("/runs/r_a19?data=fixtures&team=1");
+  await until(
+    "label and detail",
+    "document.body.innerText.includes('checking connections') && document.body.innerText.includes(\"couldn't run (the broker didn't answer)\")",
+  );
+});
+
 await step("replica banner: stale, and still copying history", async () => {
   await go("/?data=fixtures&node=replica");
   await until(

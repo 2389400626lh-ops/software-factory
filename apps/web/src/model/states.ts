@@ -131,7 +131,8 @@ export const BLOCKED: Record<BlockedReason, BlockedMeta> = {
   needs_connection: {
     label: "needs connection",
     ownerRole: "connection_admin",
-    action: { id: "connect", label: "Connect" },
+    // Connected with `factory connect <server>` (the web Connect flow is P2-33), then checked again
+    action: { id: "connect", label: "Connect, then check" },
     glyph: "⚑",
   },
   budget_exceeded: {

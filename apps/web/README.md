@@ -32,7 +32,7 @@ Which data the app shows:
 | `bun run --cwd apps/web dev` with `factory up` running | API v0 through the dev proxy: `/api` goes to `127.0.0.1:$FACTORY_PORT` (default 7347, the `factory up` default; or set `FACTORY_API` to an origin). The proxy rewrites Host, and Origin only for requests from the dev page itself, so the server's DNS-rebinding and CSRF checks still hold |
 | Nothing answers `/api/v0/health` within 1.5 s | Demo fixtures, with a **demo data** badge in the nav (hover it for the reason) |
 | `?data=fixtures` in the URL | Demo fixtures, always |
-| `?data=fixtures&team=1` | The demo as a team (Phase 2): roles, the directory, nodes, and a run blocked as `outcome_unknown` |
+| `?data=fixtures&team=1` | The demo as a team (Phase 2): roles, the directory, nodes, and runs blocked as `outcome_unknown` and `needs_connection`, and one queued while its connection check can't run |
 | `?data=fixtures&node=replica` or `&node=copying` | The team demo answered by a read replica: 12 commits behind, or still copying history |
 | A server that answers but refuses who we are (401 without a `factory login` session, 503 `replica_syncing`) | A page that says so and what to do, never the demo data in its place; a replica still copying reloads once it holds the history |
 
@@ -157,9 +157,19 @@ offers it, and none of what follows shows. In team mode (`MeResponse.mode: "team
   the block's `run.status_changed` carries (`blocked.effect`). "Check, then retry", from the Inbox
   or the run, sends `retry` with that key: the factory looks it up first and can't do it twice.
 
+- **`needs_connection`** (P2-24): the run names the MCP server (`blocked.connection`). The Inbox's
+  "Connect, then check" and the run say to run `factory connect <server>` on the factory's machine
+  (the web Connect flow is P2-33), that the engine checks again every 60 s and as soon as a
+  connection changes, and offer "Check again", which sends `retry`. No `connect` request is sent:
+  it isn't a `RunActionRequest`.
+- **`checking_connections`**: a `queued` run whose attempt waits for its connection check reads
+  "checking connections" wherever the state is shown, with the server's `detail` (for instance a
+  check that can't run yet), and lists under "Moving on its own" in the Inbox.
+
 To try it: `?data=fixtures&team=1`, then switch "Acting as" between Avery (admin), Jun
 (maintainer), Priya (approver and requester), Marco (requester) and Sam (viewer); "Show the build
-number in the footer" is the `outcome_unknown` run. Add `&node=replica` or `&node=copying` for
+number in the footer" is the `outcome_unknown` run, "Find why checkout p99 latency doubled" the
+`needs_connection` one, and "Summarize last week's checkout errors" is checking connections. Add `&node=replica` or `&node=copying` for
 the banner. The new routes are read from `TEAM_API_ROUTES` (`TEAM_ROUTES` in
 `data/http-client.ts`, held equal by a test), not `API_ROUTES`, until the server serves them.
 
