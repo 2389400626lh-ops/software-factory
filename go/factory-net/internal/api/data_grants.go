@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/agentrail-co/software-factory/go/factory-net/internal/gitproxy"
 )
 
 type dataGrantRequest struct {
@@ -39,23 +41,26 @@ type dataGrant struct {
 }
 
 var grantID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,256}$`)
-var gitSessionID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+func validGrantID(id string) bool {
+	return id != "." && id != ".." && grantID.MatchString(id)
+}
 
 func dataKey(peer, kind, value string) dataGrantKey {
 	return dataGrantKey{peer: peer, kind: kind, hash: sha256.Sum256([]byte(value))}
 }
 
 func (q dataGrantRequest) keys() ([]dataGrantKey, bool) {
-	if q.ID == "." || q.ID == ".." || !grantID.MatchString(q.ID) || !grantID.MatchString(q.PeerID) ||
+	if !validGrantID(q.ID) || !grantID.MatchString(q.PeerID) ||
 		(q.ModelToken == "" && q.GitSessionID == "") {
 		return nil, false
 	}
 	keys := make([]dataGrantKey, 0, 2)
 	if q.GitSessionID != "" {
-		if !gitSessionID.MatchString(q.GitSessionID) {
+		if !gitproxy.ValidSessionID(q.GitSessionID) {
 			return nil, false
 		}
-		keys = append(keys, dataKey(q.PeerID, "git", q.GitSessionID))
+		keys = append(keys, dataKey(q.PeerID, "git", gitproxy.SessionPathSegment(q.GitSessionID)))
 	}
 	if q.ModelToken != "" {
 		if len(q.ModelToken) > 8192 || strings.ContainsAny(q.ModelToken, ", \t\r\n\x00") {
@@ -84,16 +89,28 @@ func (s *Server) handleInstallDataGrant(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	now := time.Now()
-	delay := time.UnixMilli(q.ExpiresAt).Sub(now)
-	if delay <= 0 {
-		writeError(w, http.StatusBadRequest, CodeBadRequest, "data-plane expiry must be in the future")
-		return
-	}
 	if q.MaxExpiresAt == 0 {
 		q.MaxExpiresAt = q.ExpiresAt
 	}
 	if q.MaxExpiresAt < q.ExpiresAt {
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "data-plane expiry exceeds grant cap")
+		return
+	}
+	if cap, revoked := s.revokedGrants[q.ID]; revoked {
+		if cap == 0 || now.UnixMilli() < cap {
+			if cap == 0 {
+				// DELETE carries only the ID. Learn the immutable cap from the
+				// first delayed install while refusing to activate the grant.
+				s.rememberRevokedGrant(q.ID, q.MaxExpiresAt)
+			}
+			writeError(w, http.StatusConflict, CodeConflict, "data-plane grant was revoked")
+			return
+		}
+		delete(s.revokedGrants, q.ID)
+	}
+	delay := time.UnixMilli(q.ExpiresAt).Sub(now)
+	if delay <= 0 {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "data-plane expiry must be in the future")
 		return
 	}
 	if s.grants[q.ID] != nil {
@@ -155,12 +172,36 @@ func (s *Server) handleRenewDataGrant(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRevokeDataGrant(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validGrantID(id) {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid data-plane grant ID")
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if g := s.grants[r.PathValue("id")]; g != nil {
+	if g := s.grants[id]; g != nil {
 		s.removeDataGrant(g)
+	} else if _, revoked := s.revokedGrants[id]; !revoked && !s.closing {
+		s.revokedGrants[id] = 0
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// Caller holds s.mu.
+func (s *Server) rememberRevokedGrant(id string, cap int64) {
+	delay := time.Until(time.UnixMilli(cap))
+	if delay <= 0 {
+		delete(s.revokedGrants, id)
+		return
+	}
+	s.revokedGrants[id] = cap
+	time.AfterFunc(delay, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.revokedGrants[id] == cap {
+			delete(s.revokedGrants, id)
+		}
+	})
 }
 
 // Caller holds s.mu.
@@ -171,6 +212,9 @@ func (s *Server) removeDataGrant(g *dataGrant) {
 	}
 	g.timer.Stop()
 	g.cancel()
+	if !s.closing {
+		s.rememberRevokedGrant(g.id, g.maxExpiresAt)
+	}
 }
 
 func (s *Server) dataGrantFor(r *http.Request) context.Context {

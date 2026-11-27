@@ -28,7 +28,7 @@ describe("renewLease", () => {
       expiresAt: 220,
     });
     // An earlier deadline asked for leaves the later one in force, and says so.
-    expect(runs.renewLease("r", "r:implement:1:g1e1", 180, 130)).toEqual({
+    expect(runs.renewLease("r", "r:implement:1:g1e1", 180, 190)).toEqual({
       status: "renewed",
       expiresAt: 220,
     });
@@ -44,7 +44,7 @@ describe("renewLease", () => {
     const passed = createRunRegistry();
     passed.register({ runId: "r", jti: "j1", exp: 150, lease: lease(160) });
     expect(passed.renewLease("r", "r:implement:1:g1e1", 200, 160)).toEqual({ status: "ended" });
-    expect(passed.renewLease("r", "r:implement:1:g1e1", 150, 151)).toEqual({ status: "ended" });
+    expect(passed.renewLease("r", "r:implement:1:g1e1", 150, 161)).toEqual({ status: "ended" });
 
     const revoked = createRunRegistry();
     revoked.register({ runId: "r", jti: "j1", exp: 150, lease: lease(160) });

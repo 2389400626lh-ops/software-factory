@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"tailscale.com/client/tailscale/apitype"
@@ -45,6 +46,12 @@ func TestDataGrantsExpireAndCanBeRevoked(t *testing.T) {
 	req := httptest.NewRequest("POST", "/model/openai/v1/responses", nil)
 	req.Header.Set("Authorization", "Bearer test-token-model")
 	req.RemoteAddr = "100.64.0.1:55555"
+	call("DELETE", "/data-plane/grants/never-installed", "", 204)
+	install("never-installed", time.Now().Add(time.Minute), 0, 409)
+	call("DELETE", "/data-plane/grants/never-installed", "", 204)
+	if s.dataGrantFor(req) != nil {
+		t.Fatal("delayed install acquired a revoked grant")
+	}
 	const short = 300 * time.Millisecond
 	install("expired", time.Now().Add(-time.Second), 0, 400)
 	install("expiring", time.Now().Add(short), 0, 204)
@@ -87,7 +94,46 @@ func TestDataGrantsExpireAndCanBeRevoked(t *testing.T) {
 	case <-time.After(2 * short):
 	}
 	call("DELETE", "/data-plane/grants/renewed", "", 204)
+	install("renewed", time.Now().Add(time.Second), cap, 409)
 	if renewed.Err() == nil || s.dataGrantFor(req) != nil {
 		t.Fatal("revocation left grant active")
 	}
+}
+
+func TestDataGrantTombstonesExpireAtCap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := New(Config{})
+		s.dataPlane = &exposure{}
+		h := s.Handler()
+		const base = "/data-plane/grants"
+		call := func(method, path, body string, want int) {
+			t.Helper()
+			res := httptest.NewRecorder()
+			h.ServeHTTP(res, httptest.NewRequest(method, path, strings.NewReader(body)))
+			if res.Code != want {
+				t.Fatalf("%s %s: got %d, want %d", method, path, res.Code, want)
+			}
+		}
+		install := func(id string, cap time.Time, want int) {
+			t.Helper()
+			body := fmt.Sprintf(`{"id":%q,"peerId":"worker","gitSessionId":"gs:run.1","expiresAt":%d,"maxExpiresAt":%d}`,
+				id, time.Now().Add(time.Second).UnixMilli(), cap.UnixMilli())
+			call("POST", base, body, want)
+		}
+		cap := time.Now().Add(2 * time.Second)
+		call("DELETE", base+"/unknown", "", 204)
+		install("unknown", cap, 409)
+		install("known", cap, 204)
+		call("DELETE", base+"/known", "", 204)
+		install("known", cap, 409)
+		install("unknown", cap, 409)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if len(s.revokedGrants) != 0 {
+			t.Fatal("revoked IDs retained after their cap")
+		}
+		install("unknown", cap.Add(time.Second), 204)
+		call("DELETE", base+"/unknown", "", 204)
+		install("known", cap.Add(time.Second), 204)
+	})
 }

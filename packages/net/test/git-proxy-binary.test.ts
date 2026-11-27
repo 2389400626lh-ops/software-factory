@@ -57,6 +57,7 @@ if (!hasGo)
         const maxExpiresAt = expiresAt + 60_000;
         let credentialCalls = 0;
         const req = {
+          id: "gs:run-binary:implement.1",
           runId: "run-binary",
           stage: { id: "implement", attempt: 1 },
           repo: "owner/project",
@@ -82,6 +83,7 @@ if (!hasGo)
         const session = await client.open(req);
         if (!session.ok) throw new Error(session.error.message);
         const { id, remoteUrl } = session.value;
+        expect(id).toBe(req.id);
         const url = `${remoteUrl}/info/refs?service=git-upload-pack`;
         const res = await fetch(url, { headers: { authorization: "Bearer test-token-override" } });
         expect(res.status).toBe(200);
@@ -130,15 +132,34 @@ if (!hasGo)
           authorization ===
             `Basic ${Buffer.from("x-access-token:test-token-renewed").toString("base64")}`,
         ).toBe(true);
+        const reopened = await client.open(req);
+        expect(
+          reopened.ok &&
+            reopened.value.id === id &&
+            reopened.value.remoteUrl === remoteUrl &&
+            reopened.value.expiresAt === renewedExpiry,
+        ).toBe(true);
         await client.close(id);
         expect((await fetch(url)).status).toBe(404);
         expect(await client.pushes(id)).toEqual(pushes);
+        expect(await client.open(req)).toMatchObject({
+          ok: false,
+          error: { code: "conflict", status: 409 },
+        });
+        await client.close("gs:unknown");
         const unfrozen = await client.open({
           ...req,
+          id: "..",
           stage: { ...req.stage, attempt: 2 },
           expiresAt: renewedExpiry,
         });
         if (!unfrozen.ok) throw new Error(unfrozen.error.message);
+        expect(unfrozen.value.id).toBe("..");
+        const dotIdFetch = await fetch(
+          `${unfrozen.value.remoteUrl}/info/refs?service=git-upload-pack`,
+        );
+        expect(dotIdFetch.status).toBe(200);
+        await dotIdFetch.text();
         await client.close(unfrozen.value.id);
         expect(await client.freeze(unfrozen.value.id)).toEqual({
           ok: true,
