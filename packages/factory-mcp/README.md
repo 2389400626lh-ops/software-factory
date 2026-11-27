@@ -24,7 +24,7 @@ Issuing a session removes expired grants, and `sessions.prune()` performs the sa
 | `context.pack` | Assemble context and the work item within a token budget. |
 | `context.record` | Create a repository note attributed to the session's run. |
 | `paths.reserve`, `paths.release` | Take an advisory path lease or release this session's reservation. |
-| `blackboard.read` | Under the session's lease of a fanout branch that shares a blackboard: the run's notes and its revision. |
+| `blackboard.read` | Read notes under the session's lease of a fanout branch that shares a blackboard. The default page holds 50 notes. Set `limit` to 1–200 and pass the returned `next` cursor as `after` to continue. Each page includes the board's current revision once it has a note. |
 | `blackboard.append` | Under that lease: a note (at most 2000 characters) over the revision read, omitted for an empty board. A note over an older revision is refused (`invalid_report`: read it again). The same note retried lands once and gets its first answer. |
 
 The dispatcher checks the fence, blob receipts and frozen Git push evidence when it records an outcome. The workflow runs the stage's configured gates. For Git delivery on the coordinator host, push from the developer's checkout to the returned `remoteUrl`, using `HEAD:<pushRef>` as the refspec. Submit the same commit SHA as the declared output's `headSha`. The URL contains a short-lived lease secret that can appear in the MCP client's tool transcript. It grants repository fetch and permits pushes only to the assigned ref. The proxy freezes pushes on submission and closes the session on lease cleanup. Keep the capability URL out of repository files and logs.

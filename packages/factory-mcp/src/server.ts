@@ -1,6 +1,7 @@
 import { type ContextService, idFor, RECORD_LIMITS, SEARCH_LIMITS } from "@agentrail/context";
 import {
   BLACKBOARD_NOTE_CHARS,
+  BLACKBOARD_PAGE_MAX,
   type Dispatcher,
   resolveAgent,
   type WorkflowEngine,
@@ -198,9 +199,17 @@ function tools(opts: Options, s: Session) {
     ),
     tool(
       "blackboard.read",
-      "Read the run's blackboard under this session's lease of a fanout branch that shares one: sibling branches' notes, and the revision to name when appending.",
-      z.strictObject({ leaseId }),
-      ({ leaseId }) => work.board(leaseId),
+      "Read a page of notes under this session's fanout-branch lease. Pass the returned next cursor as after to continue. Use the board's digest when appending.",
+      z.strictObject({
+        leaseId,
+        after: key.optional(),
+        limit: z.int().min(1).max(BLACKBOARD_PAGE_MAX).optional(),
+      }),
+      ({ leaseId, after, limit }) =>
+        work.board(leaseId, {
+          ...(after !== undefined && { after }),
+          ...(limit !== undefined && { limit }),
+        }),
     ),
     tool(
       "blackboard.append",

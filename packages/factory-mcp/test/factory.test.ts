@@ -428,6 +428,53 @@ it("lets each branch's session read the blackboard and append under its own leas
   await Promise.all([one.close(), two.close(), narrow.close()]);
 });
 
+it("pages blackboard notes using the returned cursor and checks the page arguments", async () => {
+  const f = await fixture("acme.fanout");
+  const c = await client(f.token, f.handle);
+  try {
+    const { claim } = await c.call("work.claim", { key: "page" });
+    const leaseId = claim.leaseId;
+    const first = await c.call("blackboard.append", { leaseId, text: "First" });
+    const second = await c.call("blackboard.append", {
+      leaseId,
+      text: "Second",
+      previousDigest: first.digest,
+    });
+    const page = await c.call("blackboard.read", { leaseId, limit: 1 });
+    expect(page).toEqual({
+      ok: true,
+      notes: [expect.objectContaining({ noteId: first.noteId })],
+      digest: second.digest,
+      next: expect.any(String),
+    });
+    expect(await c.call("blackboard.read", { leaseId, after: page.next, limit: 200 })).toEqual({
+      ok: true,
+      notes: [expect.objectContaining({ noteId: second.noteId })],
+      digest: second.digest,
+    });
+    expect(
+      await c.call("blackboard.read", { leaseId, after: `sha256:${"0".repeat(64)}` }),
+    ).toMatchObject({
+      ok: false,
+      error: "invalid_report",
+    });
+    for (const args of [
+      { limit: 0 },
+      { limit: 201 },
+      { limit: 1.5 },
+      { limit: "1" },
+      { after: 1 },
+      { after: "" },
+      { after: "x".repeat(129) },
+    ])
+      await expect(c.call("blackboard.read", { leaseId, ...args })).rejects.toThrow(
+        "Invalid tool arguments",
+      );
+  } finally {
+    await c.close();
+  }
+});
+
 it("requires context.record for a progress message and lets a child renew only its own claim", async () => {
   const f = await fixture();
   const parent = await client(f.token, f.handle);
