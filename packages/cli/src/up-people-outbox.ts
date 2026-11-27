@@ -1,27 +1,16 @@
-import type { EventId, InboxItem, Principal } from "@agentrail/contracts";
-import {
-  type DeliveryResult,
-  type Notification,
-  type NotificationChannel,
-  type NotificationRoute,
-  routeNotification,
-  runWebhookDelivery,
-  type WebhookAttemptResult,
-  type WebhookDelivery,
-  type WebhookSender,
+import type { EventId, Principal } from "@agentrail/contracts";
+import type {
+  DeliveryResult,
+  NotificationRoute,
+  WebhookAttemptResult,
+  WebhookDelivery,
+  WebhookSender,
 } from "@agentrail/notify";
-import {
-  createProjection,
-  type PolicyBook,
-  type ReadModelSource,
-  runIdOf,
-} from "@agentrail/server";
+import type { PolicyBook, ReadModelSource } from "@agentrail/server";
 import type { DirectoryView } from "@agentrail/workflow";
+import { type Destinations, type Job, notificationCollection } from "./up-people-collection.ts";
 import { privateState } from "./up-people-state.ts";
 
-type Job =
-  | { kind: "webhook"; destination: string; delivery: WebhookDelivery }
-  | { kind: "inbox"; channel: NotificationChannel; notification: Notification; item: InboxItem };
 type Pending = { job: Job; attempt: number; due: number; key?: string; firstAttemptAt?: number };
 type Reserved = Pending & { key: string };
 type DeadLetter = {
@@ -34,11 +23,14 @@ type DeadLetter = {
 };
 type State = {
   cursor?: EventId;
-  active: Record<string, string[]>;
+  destinations?: Destinations;
+  discardedDeadLetters?: number;
+  active?: Record<string, string[]>;
   pending: Pending[];
   deadLetters?: DeadLetter[];
 };
 type Outcome = { result: WebhookAttemptResult; startedAt: number; at: number };
+const deadLetterLimit = 256;
 const day = 24 * 60 * 60 * 1000;
 
 function destination(job: Job) {
@@ -47,10 +39,11 @@ function destination(job: Job) {
     : `${job.channel}:${job.notification.userId}`;
 }
 
-export function peopleOutbox(options: {
+export async function peopleOutbox(options: {
   path: string;
   slackEnabled: boolean;
-  source: Pick<ReadModelSource, "events" | "head">;
+  backfill?: boolean;
+  source: Pick<ReadModelSource, "events" | "head"> & { sync?: () => Promise<number> };
   owner: Principal;
   policies?: PolicyBook;
   directory: () => DirectoryView | Promise<DirectoryView>;
@@ -60,83 +53,54 @@ export function peopleOutbox(options: {
   now: () => number;
   warn: (message: string) => void;
 }) {
-  const file = privateState<State>(options.path, () => ({ active: {}, pending: [] }));
-  const makeProjection = () =>
-    createProjection({
-      owner: options.owner,
-      slackEnabled: options.slackEnabled,
-      ...(options.policies && { policies: options.policies }),
-    });
-  let projection = makeProjection();
-  let projectionCursor: EventId | undefined;
-  // Restore the read model to the exact event cut at which its deliveries were queued.
-  // After a crash the log can be ahead of the outbox, never the other way round.
-  async function collect(state: State, through: EventId) {
-    const needsInbox = options.routes.length > 0;
-    while (needsInbox && projectionCursor !== state.cursor) {
-      const page = await options.source.events({
-        ...(projectionCursor && { after: projectionCursor }),
-        limit: 256,
-      });
-      if (!page.ok || !page.events.length)
-        throw Error("Notification cursor is missing from the event log");
-      for (const e of page.events) {
-        projection.apply(e);
-        projectionCursor = e.id as EventId;
-        if (projectionCursor === state.cursor) break;
-      }
-    }
-    const page = await options.source.events({
-      ...(state.cursor && { after: state.cursor }),
-      limit: 128,
-    });
-    if (!page.ok) throw Error("Notification cursor is missing from the event log");
-    if (!page.events.length) return false;
-    const directory = needsInbox ? await options.directory() : undefined;
-    const active = new Map(Object.entries(state.active));
-    for (const event of page.events) {
-      for (const destination of options.webhooks.keys()) {
-        const delivery = runWebhookDelivery(destination, event);
-        if (delivery)
-          state.pending.push({
-            job: { kind: "webhook", destination, delivery },
-            attempt: 0,
-            due: 0,
-          });
-      }
-      if (directory) {
-        projection.apply(event);
-        projectionCursor = event.id as EventId;
-        const runId = runIdOf(event);
-        if (runId) {
-          const digest = projection.approvalConfigDigest(runId);
-          if (digest) await options.policies?.prime?.(digest);
-          const previous = new Set(active.get(runId));
-          const current: string[] = [];
-          for (const item of projection.inbox().filter((i) => i.run.id === runId)) {
-            for (const route of routeNotification(item, directory, options.routes)) {
-              const key = JSON.stringify([
-                item.id,
-                item.kind,
-                item.since,
-                route.channel,
-                route.notification.userId,
-              ]);
-              current.push(key);
-              if (!previous.has(key))
-                state.pending.push({ job: { kind: "inbox", item, ...route }, attempt: 0, due: 0 });
-            }
-          }
-          if (current.length) active.set(runId, current);
-          else active.delete(runId);
-        }
-      }
-      state.cursor = event.id as EventId;
-      if (state.cursor === through) break;
-    }
-    state.active = Object.fromEntries(active);
-    return state.cursor !== through && page.events.length === 128;
+  const file = privateState<State>(options.path, () => ({ destinations: {}, pending: [] }));
+  const collection = notificationCollection(options);
+  let cached: State | undefined;
+  function read() {
+    cached ??= file.read();
+    return cached;
   }
+
+  // Older checkpoints identify destinations only in their pending, failed and
+  // active rows. Preserve their progress wherever the old file supplies evidence.
+  function migrate(state: State) {
+    const destinations: Destinations = {};
+    const cursor = state.cursor ?? null;
+    for (const row of state.pending) {
+      const job = row.job;
+      destinations[job.kind === "webhook" ? `webhook:${job.destination}` : job.channel] = {
+        cursor,
+      };
+    }
+    for (const row of state.deadLetters ?? [])
+      destinations[`webhook:${row.destination}`] = { cursor };
+    for (const [run, keys] of Object.entries(state.active ?? {})) {
+      for (const key of keys) {
+        const channel = JSON.parse(key)[3];
+        if (channel !== "slack" && channel !== "web_push") continue;
+        destinations[channel] ??= { cursor };
+        const dest = destinations[channel];
+        dest.active ??= {};
+        dest.active[run] ??= [];
+        dest.active[run].push(key);
+      }
+    }
+    delete state.active;
+    delete state.cursor;
+    state.destinations = destinations;
+    return destinations;
+  }
+  function prune(state: State) {
+    const excess = (state.deadLetters?.length ?? 0) - deadLetterLimit;
+    if (excess <= 0) return false;
+    state.deadLetters?.sort((a, b) => a.failedAt - b.failedAt).splice(0, excess);
+    state.discardedDeadLetters = (state.discardedDeadLetters ?? 0) + excess;
+    return true;
+  }
+  const initial = read();
+  const legacy = !initial.destinations;
+  const registered = await collection.register(initial.destinations ?? migrate(initial));
+  if (prune(initial) || registered || legacy) file.write(initial);
 
   const busy = new Set<string>();
   const workers = new Set<Promise<void>>();
@@ -206,14 +170,13 @@ export function peopleOutbox(options: {
   // Each pass checkpoints completed outcomes, the event cut and all new reservations
   // together. A crash before the next checkpoint replays the same delivery id and bytes.
   async function pass() {
-    const state = file.read();
-    const cursor = state.cursor;
+    const state = read();
     const head = stopping ? undefined : await options.source.head();
-    if (head && head !== cursor) {
-      while (await collect(state, head)) {
-        // Collect up to this pass's cut even if more events keep arriving.
-      }
-    }
+    const collected =
+      head &&
+      (await collection.collect(state.destinations ?? {}, head, (job) => {
+        state.pending.push({ job, attempt: 0, due: 0 });
+      }));
     const warnings: string[] = [];
     state.pending = state.pending.filter((row) => {
       const outcome = row.key && completed.get(row.key);
@@ -232,7 +195,10 @@ export function peopleOutbox(options: {
         groups.set(lane, batch);
       }
     }
-    if (state.cursor !== cursor || groups.size || completed.size) file.write(state);
+    if (collected || groups.size || completed.size) {
+      prune(state);
+      file.write(state);
+    }
     completed.clear();
     for (const warning of warnings) options.warn(warning);
     // Start Inbox lanes first, even if the log queued a large webhook backlog first.
@@ -264,8 +230,8 @@ export function peopleOutbox(options: {
       return pass();
     });
     writer = queued.catch(() => {
-      projection = makeProjection();
-      projectionCursor = undefined;
+      // Recover from partial collection or a failed checkpoint at the durable cut.
+      cached = undefined;
     });
     return queued;
   }

@@ -53,6 +53,8 @@ export type PeopleOptions = {
     writeLink: LinkWriter;
   };
   push?: Parameters<typeof createVapidSigner>[0];
+  /** Replay history for newly configured notification destinations. Defaults to false. */
+  backfill?: boolean;
   routes?: readonly NotificationRoute[];
   webhooks?: readonly ({ id: string; secret: Uint8Array } & (
     | { url: string }
@@ -156,9 +158,10 @@ export async function wirePeople(options: PeopleOptions) {
   const routes = options.routes ?? (channels.length ? [{ channels }] : []);
   if (routes.some((route) => route.channels.some((c) => !channels.includes(c))))
     throw Error("Notification route uses an unconfigured channel");
-  const outbox = peopleOutbox({
+  const outbox = await peopleOutbox({
     path: join(stateDir, "people-outbox.json"),
     slackEnabled: !!channel,
+    ...(options.backfill && { backfill: true }),
     source,
     owner: options.owner,
     directory: options.directory,
