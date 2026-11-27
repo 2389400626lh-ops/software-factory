@@ -378,10 +378,13 @@ describe("injected push adapters", () => {
       };
     },
   };
-  const sources: WorkSourceConfig[] = [
-    { id: "linear_app", type: types[0], workflow: "dev.fix" },
-    { id: "linear_app", type: types[1], workflow: "dev.followup" },
-  ];
+  const createdSource: WorkSourceConfig = { id: "linear_app", type: types[0], workflow: "dev.fix" };
+  const promptedSource: WorkSourceConfig = {
+    id: "linear_app",
+    type: types[1],
+    workflow: "dev.followup",
+  };
+  const sources = [createdSource, promptedSource];
   const sourceSecrets = [{ sourceId: "linear_app", secrets: ["test-token-linear_app"] }];
 
   it("keeps the built-in adapter, and refuses shared ids, for sources without one", () => {
@@ -389,7 +392,7 @@ describe("injected push adapters", () => {
       ok: false,
       error: ["source linear_app: duplicate id"],
     });
-    expect(createPushIntake({ sources: [sources[1] as WorkSourceConfig] })).toMatchObject({
+    expect(createPushIntake({ sources: [promptedSource] })).toMatchObject({
       ok: false,
       error: [expect.stringContaining("unsupported push source type")],
     });
@@ -444,7 +447,7 @@ describe("injected push adapters", () => {
   it("refuses an adapter for an unknown source, a type it lacks, or mixed maximum ages", () => {
     expect(
       createPushIntake({
-        sources: [sources[0] as WorkSourceConfig],
+        sources: [createdSource],
         adapters: { other_app: sessionAdapter },
       }),
     ).toMatchObject({ ok: false, error: [expect.stringContaining("other_app")] });
@@ -453,13 +456,13 @@ describe("injected push adapters", () => {
     ).toMatchObject({ ok: false, error: [expect.stringContaining("unsupported push source")] });
     expect(
       createPushIntake({
-        sources: [sources[0] as WorkSourceConfig, { ...sources[1], filter: { maxAge: "1h" } }],
+        sources: [createdSource, { ...promptedSource, filter: { maxAge: "1h" } }],
         adapters: { linear_app: sessionAdapter },
       }),
     ).toMatchObject({ ok: false, error: [expect.stringContaining("same maxAge")] });
     expect(
       createPushIntake({
-        sources: [sources[0] as WorkSourceConfig, sources[0] as WorkSourceConfig],
+        sources: [createdSource, createdSource],
         adapters: { linear_app: sessionAdapter },
       }),
     ).toMatchObject({ ok: false, error: ["source linear_app: duplicate id"] });

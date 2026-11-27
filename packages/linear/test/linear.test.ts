@@ -307,7 +307,7 @@ describe("Linear session polling", () => {
   });
 
   it("refuses a page that is not newest first, which would end paging early", async () => {
-    for (const [sessions, prompts] of [
+    const ascending: [unknown[], unknown[]][] = [
       [[session("1", at(1), { id: appUserId }), session("2", at(2), { id: appUserId })], []],
       [
         [],
@@ -316,7 +316,8 @@ describe("Linear session polling", () => {
           { ...graphqlPrompt, createdAt: at(2) },
         ],
       ],
-    ])
+    ];
+    for (const [sessions, prompts] of ascending)
       expect(await poll(sessions, prompts)).toEqual({
         ok: false,
         error: {
