@@ -1,135 +1,220 @@
-import { type FactoryMcpSessionRequest, TEAM_API_ROUTES } from "@agentrail/contracts";
-import { sessionRequest } from "@agentrail/factory-mcp";
+import { createReadStream } from "node:fs";
+import { type FileHandle, open, unlink } from "node:fs/promises";
+import { resolve } from "node:path";
+import {
+  type FactoryMcpSessionRequest,
+  type FactoryMcpSessionRevoke,
+  TEAM_API_ROUTES,
+} from "@agentrail/contracts";
+import { sessionRequest, sessionResponse } from "@agentrail/factory-mcp";
 import type { Outcome } from "./main.ts";
-import type { OwnerResponse } from "./team-client.ts";
+import type { OwnerResult } from "./team-client.ts";
 import { DEFAULT_PORT } from "./up-args.ts";
 
-export const MCP_SESSION_USAGE =
-  "factory mcp session --run <id> [--scopes <scope,...>] [--ttl <seconds>] [--state-dir <team-dir> | --port <solo-port>]";
+const channelUsage = "[--state-dir <team-dir> | --port <solo-port>]";
+export const MCP_SESSION_USAGE = [
+  `factory mcp session --run <id> (--write <new-config-file> | --token-only) [--scopes <scope,...>] [--ttl <seconds>] ${channelUsage}`,
+  `factory mcp session --revoke [--token-file <file>] ${channelUsage} (default input: stdin)`,
+].join("\n  ");
 
-export type McpSessionArgs = {
-  request: FactoryMcpSessionRequest;
-  stateDir?: string;
-  port?: number;
-};
+type Channel = { stateDir?: string; port?: number };
+export type McpSessionArgs = Channel &
+  (
+    | { kind: "write"; request: FactoryMcpSessionRequest; path: string }
+    | { kind: "token-only"; request: FactoryMcpSessionRequest }
+    | { kind: "revoke"; tokenFile?: string }
+  );
 
 export function parseMcpSession(argv: readonly string[]) {
   if (argv.includes("--help") || argv.includes("-h")) return { command: "help" } as const;
   const invalid = { command: "error", message: MCP_SESSION_USAGE } as const;
   if (argv[0] !== "session") return invalid;
   const flags = new Map<string, string>();
-  for (let i = 1; i < argv.length; i += 2) {
+  for (let i = 1; i < argv.length; i++) {
     const flag = argv[i];
-    const value = argv[i + 1];
+    if (!flag || flags.has(flag)) return invalid;
+    if (flag === "--revoke" || flag === "--token-only") {
+      flags.set(flag, "");
+      continue;
+    }
+    const value = argv[++i];
     if (
-      !flag ||
-      !["--run", "--scopes", "--ttl", "--state-dir", "--port"].includes(flag) ||
-      flags.has(flag) ||
+      !["--run", "--scopes", "--ttl", "--write", "--token-file", "--state-dir", "--port"].includes(
+        flag,
+      ) ||
       !value ||
       value.startsWith("-")
     )
       return invalid;
     flags.set(flag, value);
   }
+  const port = flags.has("--port") ? Number(flags.get("--port")) : undefined;
+  const stateDir = flags.get("--state-dir");
+  if (port !== undefined && (stateDir || !Number.isInteger(port) || port < 1 || port > 65535))
+    return invalid;
+  const channel = { ...(stateDir && { stateDir }), ...(port && { port }) };
+  const write = flags.get("--write");
+  const tokenFile = flags.get("--token-file");
+  if (flags.has("--revoke")) {
+    if (["--run", "--scopes", "--ttl", "--write", "--token-only"].some((key) => flags.has(key)))
+      return invalid;
+    return {
+      command: "mcp-session",
+      args: { ...channel, kind: "revoke", ...(tokenFile && { tokenFile }) },
+    } as const;
+  }
   const runId = flags.get("--run");
-  if (!runId) return invalid;
-  const requested = flags.get("--scopes");
+  if (!runId || tokenFile || Boolean(write) === flags.has("--token-only")) return invalid;
+  const scopes = flags.get("--scopes");
   const ttl = flags.get("--ttl");
   const request: FactoryMcpSessionRequest = {
     runId,
-    ...(requested !== undefined && { scopes: requested.split(",").map((scope) => scope.trim()) }),
+    ...(scopes !== undefined && { scopes: scopes.split(",").map((scope) => scope.trim()) }),
     ...(ttl !== undefined && { ttlSeconds: Number(ttl) }),
   };
-  const port = flags.has("--port") ? Number(flags.get("--port")) : undefined;
-  const stateDir = flags.get("--state-dir");
-  if (
-    !sessionRequest.safeParse(request).success ||
-    (port !== undefined && (stateDir || !Number.isInteger(port) || port < 1 || port > 65535))
-  )
-    return invalid;
-  return {
-    command: "mcp-session",
-    args: { request, ...(stateDir && { stateDir }), ...(port && { port }) },
-  } as const;
+  if (!sessionRequest.safeParse(request).success) return invalid;
+  const args: McpSessionArgs = write
+    ? { ...channel, kind: "write", request, path: write }
+    : { ...channel, kind: "token-only", request };
+  return { command: "mcp-session", args } as const;
 }
 
 const failure = (message: string): Outcome => ({ code: 1, stderr: `${message}\n`, stdout: "" });
+const success = (stdout: string): Outcome => ({ code: 0, stderr: "", stdout });
+const bearer = /^[A-Za-z0-9_-]{43}$/;
 
-async function postLoopback(port: number, body: FactoryMcpSessionRequest): Promise<OwnerResponse> {
-  const origin = `http://127.0.0.1:${port}`;
-  const response = await fetch(origin + TEAM_API_ROUTES.factoryMcpSessions, {
+async function post(
+  args: Channel,
+  cwd: string,
+  route: string,
+  body: FactoryMcpSessionRequest | FactoryMcpSessionRevoke,
+): Promise<OwnerResult> {
+  if (args.port === undefined) {
+    const { ownerSocketPath, postOwner } = await import("./team-client.ts");
+    const owner = await postOwner(ownerSocketPath(cwd, args.stateDir), route, body);
+    if (owner.ok) {
+      // An uninitialized team has a socket but takes session requests on solo loopback.
+      const { status, body } = owner.value;
+      const solo =
+        status === 403 &&
+        typeof body === "object" &&
+        body !== null &&
+        "code" in body &&
+        body.code === "role_required";
+      if (args.stateDir || !solo) return owner;
+    } else if (args.stateDir || owner.error.kind !== "no_socket") return owner;
+  }
+  const origin = `http://127.0.0.1:${args.port ?? DEFAULT_PORT}`;
+  const response = await fetch(origin + route, {
     method: "POST",
     redirect: "error",
     signal: AbortSignal.timeout(15_000),
     headers: { origin, "content-type": "application/json" },
     body: JSON.stringify(body),
   });
-  if (response.status !== 201) {
-    await response.body?.cancel();
-    return { status: response.status, body: undefined };
+  let data: unknown;
+  if (response.status === 201) data = await response.json();
+  else await response.body?.cancel();
+  return { ok: true, value: { status: response.status, body: data } };
+}
+
+function refused(status: number): Outcome {
+  if (status === 403)
+    return failure(
+      "Use the team's owner socket (--state-dir) or the solo coordinator's loopback port (--port).",
+    );
+  if (status === 404)
+    return failure("Factory MCP is unavailable or the run is unknown or finished.");
+  if (status === 409)
+    return failure("Another session holds this run. Revoke it or wait for it to expire.");
+  return failure(`Factory MCP refused the session request (HTTP ${status}).`);
+}
+
+async function readToken(path?: string): Promise<string | undefined> {
+  if (!path && process.stdin.isTTY) return;
+  const source = path ? createReadStream(path) : process.stdin;
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of source) {
+    const buffer = Buffer.from(chunk);
+    bytes += buffer.length;
+    if (bytes > 16 * 1024) return;
+    chunks.push(buffer);
   }
-  return { status: response.status, body: await response.json() };
+  const input = Buffer.concat(chunks).toString("utf8").trim();
+  if (bearer.test(input)) return input;
+  // Accept the config produced by --write as well as the raw output of --token-only.
+  const header = JSON.parse(input)?.mcpServers?.factory?.headers?.Authorization;
+  if (typeof header === "string") return /^Bearer ([A-Za-z0-9_-]{43})$/.exec(header)?.[1];
 }
 
 export async function mcpSessionCommand(args: McpSessionArgs, cwd: string): Promise<Outcome> {
-  try {
-    let response: OwnerResponse | undefined;
-    if (args.port === undefined) {
-      const { ownerSocketPath, postOwner } = await import("./team-client.ts");
-      const owner = await postOwner(
-        ownerSocketPath(cwd, args.stateDir),
-        TEAM_API_ROUTES.factoryMcpSessions,
-        args.request,
-      );
-      if (owner.ok) {
-        // An uninitialized team coordinator has a socket, but issues grants on solo loopback.
-        const { status, body } = owner.value;
-        const solo =
-          status === 403 &&
-          typeof body === "object" &&
-          body !== null &&
-          "code" in body &&
-          body.code === "role_required";
-        if (args.stateDir || !solo) response = owner.value;
-      } else if (args.stateDir || owner.error.kind !== "no_socket")
-        return failure(owner.error.message);
+  const revoke = (token: string) =>
+    post(args, cwd, TEAM_API_ROUTES.factoryMcpSessionRevoke, { token });
+  if (args.kind === "revoke") {
+    const token = await readToken(args.tokenFile && resolve(cwd, args.tokenFile)).catch(
+      () => undefined,
+    );
+    if (!token)
+      return failure("Read a session token or Factory MCP config from a pipe or --token-file.");
+    try {
+      const response = await revoke(token);
+      if (!response.ok) return failure(response.error.message);
+      return response.value.status === 204 ? success("") : refused(response.value.status);
+    } catch {
+      return failure("Could not revoke the session. Check the coordinator address and factory up.");
     }
-    response ??= await postLoopback(args.port ?? DEFAULT_PORT, args.request);
-    if (response.status === 404)
-      return failure("Factory MCP is unavailable or the run is unknown or finished.");
-    if (response.status === 403)
+  }
+
+  const path = args.kind === "write" ? resolve(cwd, args.path) : undefined;
+  let file: FileHandle | undefined;
+  if (path) {
+    try {
+      // Reserve the destination before issuing a grant. O_EXCL also refuses dangling symlinks.
+      file = await open(path, "wx", 0o600);
+    } catch {
       return failure(
-        "Use the team's owner socket (--state-dir) or the solo coordinator's loopback port (--port).",
+        "Cannot create a new private MCP config at --write. Choose an unused writable path.",
       );
-    if (response.status !== 201)
-      return failure(`Factory MCP refused the session request (HTTP ${response.status}).`);
-    const body = response.body;
-    if (
-      typeof body !== "object" ||
-      !body ||
-      !("url" in body) ||
-      typeof body.url !== "string" ||
-      !("token" in body) ||
-      typeof body.token !== "string" ||
-      !/^[A-Za-z0-9_-]{43}$/.test(body.token)
-    )
-      return failure("Factory MCP returned an invalid session.");
-    const endpoint = new URL(body.url);
-    if (
-      endpoint.protocol !== "http:" ||
-      endpoint.hostname !== "127.0.0.1" ||
-      `${endpoint.origin}/mcp` !== body.url
-    )
-      return failure("Factory MCP returned an invalid endpoint.");
-    // Both substitutions have constrained alphabets. Print the bearer only in the configuration.
-    return {
-      code: 0,
-      stdout: `claude mcp add --transport http factory '${body.url}' --header 'Authorization: Bearer ${body.token}'\n`,
-      stderr: "",
+    }
+  }
+  let delivered = false;
+  try {
+    const response = await post(args, cwd, TEAM_API_ROUTES.factoryMcpSessions, args.request);
+    if (!response.ok) return failure(response.error.message);
+    if (response.value.status !== 201) return refused(response.value.status);
+    const parsed = sessionResponse.safeParse(response.value.body);
+    if (!parsed.success) return failure("Factory MCP returned an invalid session.");
+    const session = parsed.data;
+    if (!file) return success(`${session.token}\n`);
+    const factory = {
+      type: "http",
+      url: session.url,
+      headers: { Authorization: `Bearer ${session.token}` },
     };
+    try {
+      await file.chmod(0o600);
+      await file.writeFile(`${JSON.stringify({ mcpServers: { factory } }, null, 2)}\n`);
+      await file.sync();
+      await file.close();
+      delivered = true;
+    } catch {
+      const ended = await revoke(session.token).catch(() => undefined);
+      return failure(
+        ended?.ok && ended.value.status === 204
+          ? "Could not write the MCP config. The grant was revoked."
+          : "Could not write the MCP config or confirm revocation. The grant will expire at its TTL.",
+      );
+    }
+    return success(`Endpoint ${session.url}\nExpires ${session.expiresAt}\n`);
   } catch {
     return failure(
       "Could not obtain a Factory MCP session. Check the coordinator address and factory up.",
     );
+  } finally {
+    if (file && path && !delivered) {
+      await file.close().catch(() => undefined);
+      await unlink(path).catch(() => undefined);
+    }
   }
 }

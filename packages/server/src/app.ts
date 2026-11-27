@@ -106,6 +106,7 @@ export interface AppOptions {
   mcp?: (request: Request) => Promise<Response>;
   /** Issue a run-scoped bearer for the owner on the coordinator host. */
   factoryMcpSessions?: (body: unknown) => Promise<Response>;
+  factoryMcpSessionRevoke?: (body: unknown) => Promise<Response>;
 }
 
 /** Where the Slack link page is (P2-31): `<web app>/link`. */
@@ -289,19 +290,24 @@ export function createApp(options: AppOptions) {
     await next();
   });
 
-  app.post(TEAM_API_ROUTES.factoryMcpSessions, async (c) => {
-    const listener = c.env?.listener ?? "loopback";
-    if (team?.replica) return denied(c, "read_only_replica");
-    const allowed = async () =>
-      listener === ((await team?.directory()) ? "owner_socket" : "loopback");
-    if (listener === "tailnet" || !(await allowed())) return denied(c, "role_required");
-    if (!options.factoryMcpSessions) return error(c, 404, "Factory MCP is unavailable");
-    const body = await jsonBody(c);
-    if (!body.ok) return body.response;
-    // A solo coordinator can initialize its team while a loopback request is uploading.
-    if (team && !(await allowed())) return denied(c, "role_required");
-    return options.factoryMcpSessions(body.value);
-  });
+  for (const [route, handle] of [
+    [TEAM_API_ROUTES.factoryMcpSessions, options.factoryMcpSessions],
+    [TEAM_API_ROUTES.factoryMcpSessionRevoke, options.factoryMcpSessionRevoke],
+  ] as const) {
+    app.post(route, async (c) => {
+      const listener = c.env?.listener ?? "loopback";
+      if (team?.replica) return denied(c, "read_only_replica");
+      const allowed = async () =>
+        listener === ((await team?.directory()) ? "owner_socket" : "loopback");
+      if (listener === "tailnet" || !(await allowed())) return denied(c, "role_required");
+      if (!handle) return error(c, 404, "Factory MCP is unavailable");
+      const body = await jsonBody(c);
+      if (!body.ok) return body.response;
+      // A solo coordinator can initialize its team while a loopback request is uploading.
+      if (team && !(await allowed())) return denied(c, "role_required");
+      return handle(body.value);
+    });
+  }
 
   if (team) {
     async function changeDirectory(

@@ -2,17 +2,37 @@
 
 Mount the handler returned by `wireFactoryMcp({ origin, engine, context, dispatcher, claimRun })` at `/mcp` on the coordinator. Pass the dispatcher's own `claimRun` (`dispatcher.claimRun`); `factoryMcpHandler` defaults to it. Use the externally configured upstream origin, the composed context service and the scheduler's existing dispatcher. The handler uses the official SDK's stateless Streamable HTTP transport. Each request authenticates its own bearer. Tool discovery and calls share the same allowlist.
 
-Run the session command on the coordinator host with the active run ID.
+## Claim and submit from Claude Code (milestone 2c, check 5)
 
-```sh
-factory mcp session --run r_example --scopes work.get,work.claim,progress,submit --ttl 3600
-```
+1. On the coordinator host, select an active intake run with a Git-producing agent stage and configured gates. To exercise this with competing workers online, use a run waiting for input or approval **before** the desired attempt. Copy its run ID from the web UI and set `run_id` to it. An existing lease runs to completion or expiry.
+2. From the developer checkout, create a private configuration outside the repository. Use a fresh directory for each session.
 
-Paste the printed command into the shell to configure your MCP client. It contains the loopback endpoint and the session bearer. Scope defaults to all tools. The TTL is in seconds, defaults to one hour and can be up to eight hours. In team mode the CLI uses the owner socket under the factory state directory (select it with `--state-dir`). In solo mode it uses loopback (select a custom port with `--port`).
+   ```sh
+   config_dir=$(mktemp -d)
+   config="$config_dir/factory.json"
+   factory mcp session --run "$run_id" --scopes work.get,work.claim,progress,submit --write "$config"
+   claude --mcp-config "$config"
+   ```
 
-Issue an upstream credential with `sessions.issue({ runId, scopes, expiresAt })` on the trusted coordinator. Expiry is Unix time in milliseconds. Give the gateway the scoped Factory bearer through its upstream credential path. The session store retains a SHA-256 lookup key, run, allowed tools, expiry and independent worker identity. A child issued with `sessions.child(parentToken, grant)` needs the same run, a proper subset of scopes and an earlier expiry. Each child has its own worker identity. It cannot renew, submit or use the blackboard under its parent's claim. It can claim a ready attempt when its scopes allow that.
+   Issuance holds the run's ready and future attempts for this session's worker. The CLI creates the file exclusively with mode 0600 and prints the endpoint and expiry. Claude reads the bearer from the file. Both command lines contain only its path. The endpoint uses coordinator loopback. In team mode, select a custom owner socket directory with `--state-dir <dir>`; in solo mode, select a custom loopback port with `--port <port>`. Scopes default to all tools. `--ttl` takes seconds, defaults to 3600, and allows up to 28800.
+3. Answer the pending question or obtain the normal approval. In Claude Code, use `work.get`, then `work.claim` with a fresh retry key for the attempt. Retry the same request with the same key if its reply was lost. A null claim means there is no eligible ready attempt yet. Call `progress` with the returned lease ID at the heartbeat interval while working.
+4. Push the commit through the claim's `remoteUrl` to its `pushRef`. Call `submit` with the lease ID and the declared output name and `headSha`. In the run timeline, confirm that the configured gates ran on the artifact for that SHA. Repeat on a solo coordinator with its local worker enabled and on a team coordinator with a matching worker online.
+5. Exit Claude Code and revoke the session using the same coordinator channel. After revocation, remove the local credential.
 
-Issuing a session removes expired grants, and `sessions.prune()` performs the same cleanup on demand. `sessions.revoke(token)` invalidates the bearer and descendants issued under it. Previously issued child grants predate parent tracking and can be revoked individually.
+   ```sh
+   factory mcp session --revoke --token-file "$config" && rm "$config"
+   rmdir "$config_dir"
+   ```
+
+Only one owner-issued session can hold a run. A second request receives HTTP 409 until the first expires or is revoked. To reserve a run after upgrading from a version without holds, issue a new owner session. A session issued without `work.claim` still holds the run, so include that scope to take an attempt. Every MCP request checks the bearer and the run's terminal state. Revocation ends the session and its descendants and returns HTTP 204 even on a repeat. An attempt already leased resumes normal dispatch after the lease ends.
+
+Scripts can request `--token-only` in place of `--write`. Its stdout is the raw bearer followed by a newline. Pipe that output directly to the program that needs it. For revocation, `--revoke` reads a raw token or the generated configuration from redirected stdin, or from `--token-file`.
+
+## Coordinator credentials
+
+The owner issuance route calls `sessions.issueHeld({ runId, scopes, expiresAt })`. Pass `factorySessions(engine.options.store, engine.clock).heldFor` to the scheduler's `heldFor` option. The issuer and dispatcher read the same durable grant. A caller inside lease admission can pass its store transaction as the second argument to the lookup.
+
+The trusted coordinator can also issue an upstream credential with `sessions.issue({ runId, scopes, expiresAt })` for the gateway. Expiry is Unix time in milliseconds. The store retains a SHA-256 lookup key, run, scopes, expiry, worker identity and the owner hold when one was issued. Gateway credentials and child grants can claim eligible work on unheld runs. A child issued with `sessions.child(parentToken, grant)` has a separate worker identity, a proper subset of scopes, the same run and an earlier expiry. Its parent owns the leases the parent claimed. Issuance prunes expired grants. `sessions.prune()` also prunes on demand. Child grants issued before parent tracking can be revoked individually.
 
 | Tool | Operation |
 | --- | --- |
@@ -36,7 +56,7 @@ The dispatcher checks the fence, blob receipts and frozen Git push evidence when
 - The candidates are cut to the named run's ready attempts **before** a pool slot is reserved or a lease granted, so no other run is ever leased. The worker's grant, pool, tags, providers, harnesses and the pool's cap are checked as for any claim.
 - A claim id answers one run: the same worker retrying it for the same run gets the original assignment (while the lease is live and not yet renewed, as for `claim`); a retry for another run, or through `claim` for any run, is refused `not_allowed`, with nothing granted, handed back or replayed. After a coordinator restart the lease's record names its run, and a retry for another run is refused the same way. Another worker's claim with the same id is a new claim.
 - With a valid worker grant and no eligible attempt (an unknown, finished or leased run), it answers `{ ok: true, value: null }` after the requested wait. Factory MCP requests zero wait.
-- **Fanout:** a fanout's branches are the run's attempts. Each claim leases at most one ready branch, in branch order, under the branch's own lease (`run:<id>/b<n>`), so sessions bound to one run share its branches out. A branch whose lease ran out is offered again to the next claim for the run.
+- **Fanout:** a fanout's branches are the run's attempts. Each claim leases at most one ready branch, in branch order, under the branch's own lease (`run:<id>/b<n>`), so the holding session can claim successive branches. On an unheld run, eligible workers can share the branches. A branch whose lease ran out is offered again to the next eligible claim.
 
 The dispatcher tests are in `packages/workflow/test/claim-run.test.ts`: two ready runs sharing a pool, an unknown, leased or finished run beside a ready one, two sessions racing for one attempt, pool saturation (and a long-polled claim taking the named run when a slot frees), a repeated claim id under a different worker or target run (racing, and after a restart), and a fanout's branches. Each checks the lease log as well as the returned assignment.
 
