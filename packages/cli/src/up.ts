@@ -15,7 +15,15 @@ import {
   startServer,
 } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
-import { ownerSocketPath } from "./coordinator-identity.ts";
+import {
+  admitCoordinator,
+  installationKey,
+  isLegacyKey,
+  legacyMachineKey,
+  ownerSocketPath,
+  type StoreBinding,
+  storeBinding,
+} from "./coordinator-identity.ts";
 import {
   checkoutRoot,
   type InstallPathOptions,
@@ -58,6 +66,12 @@ export interface UpRuntime {
   /** Gap between the demo's live events (default 4 s). */
   demoLiveMs?: number;
   now?: () => number;
+  /**
+   * A team coordinator's installation id (coordinator-identity.ts): the directory that holds it
+   * (default `installationDir()`), and the first version's key, which a store bound by it is
+   * moved off once (default `legacyMachineKey`).
+   */
+  installation?: { dir?: string; legacyKey?: () => string };
 }
 
 export interface UpStarted {
@@ -118,6 +132,25 @@ function prepareStateDir(dir: string) {
     writeFileSync(ignore, "# Local factory state (event store). Never commit it.\n*\n");
 }
 
+/**
+ * Why `factory up` with these flags may not start a store that is bound already (ADR-0018,
+ * P2-R2a H2), or undefined when it may. Asked of every start, before the store is replayed,
+ * verified against or served: without `--agents --serve-workers` the server has no team checks,
+ * so a team's history (a coordinator's store, or a replica's copy of one) is never served by it.
+ * A store that was never bound, promoted in solo mode or not, starts as it always has.
+ */
+export function boundStoreRefusal(
+  binding: StoreBinding,
+  args: Pick<UpArgs, "agents" | "serveWorkers" | "verify">,
+): string | undefined {
+  if (binding.kind === "unbound") return undefined;
+  if (binding.kind === "replica")
+    return `this store is a replica's copy of ${binding.following ? `${binding.following}'s` : "a team coordinator's"} log. factory up never serves or writes one: its owner reads it with \`factory replica\`. Start factory up on its own state directory (--state-dir <dir>). Nothing was read or served.`;
+  if (args.agents && args.serveWorkers) return undefined;
+  const how = args.agents ? "--agents without --serve-workers" : args.verify ? "--verify" : "plain";
+  return `this store is bound to the team coordinator ${binding.identity.coordinator}, and factory up (${how}) has no team checks: a team's history is served only by its coordinator. Start it with \`factory up --agents --serve-workers\` on its own machine. A copy of a team's store can't be run as a solo factory. Nothing was read or served.`;
+}
+
 /** Starts everything. Errors that the user can fix come back as `{ ok: false }`. */
 export async function startUp(
   args: UpArgs,
@@ -164,6 +197,23 @@ export async function startUp(
     };
   }
 
+  // What the store already is, before anything replays, verifies against or serves it.
+  let binding: StoreBinding;
+  try {
+    binding = await storeBinding(store);
+  } catch (error) {
+    await store.close().catch(() => undefined);
+    return {
+      ok: false,
+      message: `cannot start on the event store ${storePath}: ${String((error as Error)?.message ?? error)}`,
+    };
+  }
+  const refusal = boundStoreRefusal(binding, args);
+  if (refusal) {
+    await store.close().catch(() => undefined);
+    return { ok: false, message: refusal };
+  }
+
   let source: CoreSource | undefined;
   let server: RunningServer | undefined;
   let liveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -183,10 +233,38 @@ export async function startUp(
   try {
     // A team's coordinator: its identity first, so every engine on the store carries it (the
     // server's own engine writes as the workflow engine's node, under the same identity).
+    const warn = (message: string) => rt.err(`factory up: ${message}\n`);
     let plan: ServeWorkersPlan | undefined;
     if (args.agents && args.serveWorkers) {
+      // The key is this installation's (never derived from the machine's name or id). A store
+      // bound to an installation's key already is never given a new one to be compared with:
+      // if this machine's id is missing, that is said, and nothing is made.
+      const bound = binding.kind === "coordinator" ? binding.identity : undefined;
+      const installed = () => {
+        const key = installationKey({
+          ...(rt.installation?.dir ? { dir: rt.installation.dir } : {}),
+          create: !bound || isLegacyKey(bound.key),
+        });
+        if (key.ok) return key.value.key;
+        throw new Error(
+          bound
+            ? `this store is bound to coordinator ${bound.coordinator}, installation ${bound.key}, and ${key.error}. Only the installation that started a team's store runs it: restore that id file on this machine, or start this coordinator on a new store (--state-dir <dir>). No new id was made, and nothing was rebound or written.`
+            : `${key.error}. A team's coordinator is bound to its installation's id, so factory up --serve-workers doesn't start without one.`,
+        );
+      };
       try {
-        plan = planServeWorkers(args, dirname(storePath), rt.cwd, rt.agents?.serveWorkers);
+        plan = planServeWorkers(args, dirname(storePath), rt.cwd, {
+          ...rt.agents?.serveWorkers,
+          machineKey: rt.agents?.serveWorkers?.machineKey ?? installed,
+        });
+        const admitted = await admitCoordinator(store, plan.identity, {
+          legacyKey: rt.installation?.legacyKey ?? legacyMachineKey,
+        });
+        if (!admitted.ok) throw new Error(admitted.error);
+        if (admitted.migratedFrom)
+          warn(
+            `this store was bound by an earlier version to this machine's derived key (${admitted.migratedFrom}); it is now bound to this installation's id (${plan.identity.key}), and the derived key no longer starts it. Replicas of this coordinator hold the old key: run \`factory replica --rebuild\` on each, once.`,
+          );
       } catch (error) {
         await cleanup();
         return { ok: false, message: String((error as Error)?.message ?? error) };
@@ -198,7 +276,6 @@ export async function startUp(
         ? { node: WORKFLOW_NODE, owner, identity: plan.identity }
         : { node: args.demo ? "demo" : "local", owner },
     );
-    const warn = (message: string) => rt.err(`factory up: ${message}\n`);
     if (args.agents) {
       const root = dirname(defaultStateDir(rt.cwd));
       if (!isDir(join(root, ".factory"))) {

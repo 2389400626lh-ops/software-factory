@@ -149,6 +149,70 @@ describe("factory login over the owner socket", () => {
     );
   });
 
+  it("never repeats a refusal's or an error's own text, which could carry login material", async () => {
+    // Synthetic login material, where a mismatched or failing server could put it.
+    const LEAK = "test-code-leak-9f8e7d6c5b4a";
+    const link = `http://127.0.0.1:4100/login?code=${LEAK}`;
+    const answers: { status: number; body: unknown; says: RegExp }[] = [
+      {
+        status: 400,
+        body: { ok: false, error: `bad request for ${link}` },
+        says: /^factory login: factory up rejected the request to open a login link as malformed\.\n$/,
+      },
+      {
+        status: 403,
+        body: { ok: false, error: `not the owner: ${link}`, code: "unauthenticated" },
+        says: /^factory login: factory up didn't accept the owner socket as proof of who you are, so it refused to open a login link\.\n$/,
+      },
+      {
+        status: 403,
+        body: { ok: false, error: link, code: "role_required", needs: ["admin", LEAK] },
+        says: /^factory login: You may not open a login link: it needs the admin role, and the owner socket's user doesn't hold it\.\n$/,
+      },
+      {
+        status: 403,
+        body: { ok: false, error: link, code: "not_a_person" },
+        says: /^factory login: factory up refused to open a login link: the caller is a node, not a person\.\n$/,
+      },
+      {
+        // A code this CLI doesn't know is not printed either.
+        status: 403,
+        body: { ok: false, error: link, code: LEAK },
+        says: /^factory login: factory up refused to open a login link \(403\)\.\n$/,
+      },
+      {
+        status: 403,
+        body: {
+          ok: false,
+          error: link,
+          code: "read_only_replica",
+          coordinator: { node: LEAK, url: link },
+        },
+        says: /^factory login: This factory is a read-only replica, so it can't open a login link\. Run the command on the coordinator\.\n$/,
+      },
+      {
+        status: 503,
+        body: { ok: false, error: link, code: "replica_syncing", coordinator: { node: LEAK } },
+        says: /^factory login: This replica is still copying the coordinator's history and can't open a login link yet\. Try again shortly, or use the coordinator\.\n$/,
+      },
+      {
+        status: 500,
+        body: { ok: false, error: `crashed while minting ${link}`, code: LEAK, url: link },
+        says: /^factory login: factory up couldn't open a login link: it answered 500\.\n$/,
+      },
+      { status: 500, body: link, says: /it answered 500\.\n$/ },
+    ];
+    for (const { status, body, says } of answers) {
+      const owner = await serve({ status, body });
+      const out = await login(owner.stateDir);
+      expect(out.code).toBe(1);
+      expect(out.stdout).toBe("");
+      expect(out.stderr).toMatch(says);
+      expect(out.stderr).not.toContain(LEAK);
+      expect(out.stderr).not.toContain("code=");
+    }
+  });
+
   it("says solo mode needs no login on a 404", async () => {
     const owner = await serve({ status: 404, body: { ok: false, error: "not found" } });
     const out = await login(owner.stateDir);

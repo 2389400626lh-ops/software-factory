@@ -140,12 +140,23 @@ function serverText(body: unknown): string | undefined {
   return typeof error === "string" && error !== "" ? error.slice(0, 500) : undefined;
 }
 
-function withServer(message: string, body: unknown): string {
-  const text = serverText(body);
+/**
+ * How much of an answer's body a diagnostic may repeat. `fixed` repeats none of it: the sentence
+ * is chosen by the HTTP status and a code this CLI knows, and nothing the server wrote is copied
+ * (`factory login`, whose answers can carry a login code). The default also quotes the server's
+ * `error` text and the coordinator it names, which help with a directory change.
+ */
+export type Diagnostics = { fixed?: boolean };
+
+const ROLES = new Set<string>(["admin", "maintainer", "approver", "requester", "viewer"]);
+
+function withServer(message: string, body: unknown, how: Diagnostics): string {
+  const text = how.fixed ? undefined : serverText(body);
   return text ? `${message} (factory up said: ${text})` : message;
 }
 
-function coordinatorHint(body: unknown): string {
+function coordinatorHint(body: unknown, how: Diagnostics): string {
+  if (how.fixed) return "the coordinator";
   const coordinator = record(record(body).coordinator);
   const node = typeof coordinator.node === "string" ? coordinator.node : undefined;
   const url = typeof coordinator.url === "string" ? coordinator.url : undefined;
@@ -154,7 +165,11 @@ function coordinatorHint(body: unknown): string {
 }
 
 /** A 401, 403 or 503 refusal (`AccessError`), as a sentence for the person who ran the command. */
-export function describeAccessError(body: unknown, what: string): string | undefined {
+export function describeAccessError(
+  body: unknown,
+  what: string,
+  how: Diagnostics = {},
+): string | undefined {
   const { code, needs } = record(body) as Partial<AccessError>;
   if (typeof code !== "string" || !ACCESS_REFUSALS.has(code)) return undefined;
   switch (code) {
@@ -162,24 +177,33 @@ export function describeAccessError(body: unknown, what: string): string | undef
       return withServer(
         `factory up didn't accept the owner socket as proof of who you are, so it refused to ${what}.`,
         body,
+        how,
       );
     case "role_required": {
-      const roles = Array.isArray(needs) ? (needs as Role[]) : [];
+      // Only roles this CLI knows: `needs` is the server's, and is never copied as it came.
+      const roles = (Array.isArray(needs) ? (needs as unknown[]) : []).filter(
+        (role): role is Role => typeof role === "string" && ROLES.has(role),
+      );
       return withServer(
         `You may not ${what}: it needs the ${roles.length ? roles.join(" or ") : "admin"} role, and the owner socket's user doesn't hold it.`,
         body,
+        how,
       );
     }
     case "not_own_run":
-      return withServer(`You may not ${what}: it acts on someone else's run.`, body);
+      return withServer(`You may not ${what}: it acts on someone else's run.`, body, how);
     case "restricted":
-      return withServer(`You may not ${what}: it reads restricted data.`, body);
+      return withServer(`You may not ${what}: it reads restricted data.`, body, how);
     case "read_only_replica":
-      return `This factory is a read-only replica, so it can't ${what}. Run the command on ${coordinatorHint(body)}.`;
+      return `This factory is a read-only replica, so it can't ${what}. Run the command on ${coordinatorHint(body, how)}.`;
     case "not_a_person":
-      return withServer(`factory up refused to ${what}: the caller is a node, not a person.`, body);
+      return withServer(
+        `factory up refused to ${what}: the caller is a node, not a person.`,
+        body,
+        how,
+      );
     case "replica_syncing":
-      return `This replica is still copying the coordinator's history and can't ${what} yet. Try again shortly, or use ${coordinatorHint(body)}.`;
+      return `This replica is still copying the coordinator's history and can't ${what} yet. Try again shortly, or use ${coordinatorHint(body, how)}.`;
   }
   return undefined;
 }
@@ -193,36 +217,46 @@ export function describeDirectoryRefusal(body: unknown): string | undefined {
       return withServer(
         "The directory refused the change: that id is taken, or an identity is already bound to another user (unbind it there first). For `team init`, the team directory already exists.",
         body,
+        {},
       );
     case "unknown_user":
       return withServer(
         "The directory refused the change: it has no user with that id (`factory team add` adds one).",
         body,
+        {},
       );
     case "last_admin":
       return withServer(
         "The directory refused the change: it would leave the team with no active admin. Make someone else an admin first.",
         body,
+        {},
       );
     case "unknown_member":
       return withServer(
         "The directory refused the change: the group names a user the directory doesn't have.",
         body,
+        {},
       );
     case "unstable_identity":
       return withServer(
         "The directory refused the change: admins, maintainers and approvers must be bound by stable ids. Give GitHub identities their numeric id (--github login:12345) and tailnet identities their user id (--tailnet login:67890).",
         body,
+        {},
       );
   }
   return undefined;
 }
 
 /** Any non-2xx answer that isn't one of the refusals above. */
-export function describeOtherStatus(status: number, body: unknown, what: string): string {
+export function describeOtherStatus(
+  status: number,
+  body: unknown,
+  what: string,
+  how: Diagnostics = {},
+): string {
   if (status === 400)
-    return withServer(`factory up rejected the request to ${what} as malformed.`, body);
+    return withServer(`factory up rejected the request to ${what} as malformed.`, body, how);
   if (status === 401 || status === 403)
-    return withServer(`factory up refused to ${what} (${status}).`, body);
-  return withServer(`factory up couldn't ${what}: it answered ${status}.`, body);
+    return withServer(`factory up refused to ${what} (${status}).`, body, how);
+  return withServer(`factory up couldn't ${what}: it answered ${status}.`, body, how);
 }

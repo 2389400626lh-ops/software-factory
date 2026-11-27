@@ -10,12 +10,20 @@
  * | the domain | the run and directory domains in one engine (`composeDomains`), so the replica holds the directory's projection beside the runs' |
  * | serving | the replica's server (P2-21, `packages/server`): the owner socket in the state directory and `factory login` sessions, read-only, 503 `replica_syncing` until the baseline. Passed in as `ReplicaRuntime.serve`; without it the replica copies and serves nothing |
  *
+ * **A cold start offline** (P2-R2a M9). A tailnet replica's node id is its factory-net host name,
+ * which factory-net reports only while it is on the tailnet. The replica keeps the name it joined
+ * under in `replica.json`, so a copy that is already whole (it follows a coordinator and holds the
+ * baseline) starts on the kept name when factory-net is down or still coming up: its owner reads
+ * it from disk, stale and saying so, and the transport is retried on the replicator's backoff. No
+ * request leaves until factory-net is back under that same name. A first copy, a partial one and
+ * `--rebuild` still need the tailnet first.
+ *
  * A replica writes nothing the coordinator sees and never promotes (Phase 3). It is granted only
  * to tagged replica nodes and to machines whose owner may `read_restricted`; the coordinator
  * decides that from the transport (WhoIs and the directory), not from anything said here.
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
@@ -46,7 +54,7 @@ import {
 } from "@agentrail/sync";
 import { directoryBlobStore } from "@agentrail/verify";
 import { runBlobReferences, runDomain } from "@agentrail/workflow";
-import { nodeIdFromHost, OWNER_SOCKET } from "./coordinator-identity.ts";
+import { isNodeId, nodeIdFromHost, OWNER_SOCKET } from "./coordinator-identity.ts";
 import { VERSION } from "./main.ts";
 import { readDeviceProfile } from "./node.ts";
 import type { ReplicaArgs } from "./replica-args.ts";
@@ -220,20 +228,97 @@ function prepareDir(dir: string) {
     writeFileSync(ignore, "# A replica's copy of a team's log. Never commit it.\n*\n");
 }
 
-function unixNode(stateDir: string, node: string | undefined, host: () => string): NodeId {
-  const file = join(stateDir, REPLICA_FILE);
-  let kept: string | undefined;
+/** The replica's own identity, as `replica.json` keeps it: its node id, and the transport it is on. */
+type KeptReplica = { node?: NodeId; transport?: string };
+
+function keptReplica(stateDir: string): KeptReplica {
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as { node?: unknown };
-    if (typeof parsed.node === "string") kept = parsed.node;
+    const parsed = JSON.parse(readFileSync(join(stateDir, REPLICA_FILE), "utf8")) as {
+      node?: unknown;
+      transport?: unknown;
+    };
+    return {
+      ...(typeof parsed.node === "string" && isNodeId(parsed.node) ? { node: parsed.node } : {}),
+      ...(typeof parsed.transport === "string" ? { transport: parsed.transport } : {}),
+    };
   } catch {
     // First start.
+    return {};
   }
+}
+
+/** Writes `replica.json` whole: to a temporary name, then renamed, 0600. */
+function keepReplica(stateDir: string, kept: KeptReplica) {
+  const file = join(stateDir, REPLICA_FILE);
+  const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(temp, `${JSON.stringify(kept)}\n`, { mode: 0o600 });
+  renameSync(temp, file);
+}
+
+function unixNode(stateDir: string, node: string | undefined, host: () => string): NodeId {
+  const kept = keptReplica(stateDir).node;
   const chosen =
     node ?? kept ?? `${nodeIdFromHost(host()).slice(0, 50)}-r${randomBytes(3).toString("hex")}`;
-  if (chosen !== kept)
-    writeFileSync(file, `${JSON.stringify({ node: chosen })}\n`, { mode: 0o600 });
+  if (chosen !== kept) keepReplica(stateDir, { node: chosen });
   return chosen;
+}
+
+type Net = Pick<NetClient, "fetch" | "status">;
+
+/** This node's name on the tailnet, or why factory-net can't say (it is down, or not Running). */
+async function tailnetSelf(
+  net: Net,
+): Promise<{ node: NodeId } | { node?: undefined; why: string }> {
+  try {
+    const status = await net.status();
+    if (!status.ok) return { why: ` (${status.error.message})` };
+    if (status.value.self) return { node: status.value.self.hostName };
+    return { why: "" };
+  } catch (error) {
+    return { why: ` (${String((error as Error)?.message ?? error)})` };
+  }
+}
+
+/**
+ * The tailnet transport of a replica that joined as `node`. Unless factory-net was seen on the
+ * tailnet under that name (`confirmed`), and again after any failed call, a request first asks
+ * factory-net who it is: while it can't say, the call fails as `unreachable` and the replicator
+ * retries on its backoff; under another name, nothing is sent as `node`.
+ */
+export function joinedTransport(
+  inner: PeerTransport,
+  net: Net,
+  node: NodeId,
+  confirmed: boolean,
+): PeerTransport {
+  let sure = confirmed;
+  return {
+    async request(peer, request) {
+      if (!sure) {
+        const self = await tailnetSelf(net);
+        if (self.node === undefined)
+          return {
+            ok: false,
+            error: {
+              code: "unreachable",
+              message: `factory-net isn't on the tailnet${self.why}; serving this copy from disk and retrying`,
+            },
+          };
+        if (self.node !== node)
+          return {
+            ok: false,
+            error: {
+              code: "unreachable",
+              message: `factory-net is on the tailnet as ${self.node}, and this replica joined as ${node}: nothing is sent under the old name. Restart factory replica to follow as ${self.node}`,
+            },
+          };
+        sure = true;
+      }
+      const answer = await inner.request(peer, request);
+      if (!answer.ok && answer.error.code !== "aborted") sure = false;
+      return answer;
+    },
+  };
 }
 
 /** One line for a status change a person reads. */
@@ -276,6 +361,8 @@ export async function startReplica(
       : args.coordinator;
   let node: NodeId;
   let transport: PeerTransport;
+  /** Set when factory-net couldn't name this node, and the kept name stands in: why it couldn't. */
+  let offline: string | undefined;
   if (coordinator.transport === "unix") {
     node = unixNode(stateDir, args.node, host);
     transport = rt.transport ?? unixTransport({ node });
@@ -303,17 +390,41 @@ export async function startReplica(
   } else {
     const net =
       rt.net ?? createNetClient({ socketPath: resolve(rt.cwd, args.tailnetSocket as string) });
-    const status = await net.status();
-    const self = status.ok ? status.value.self : undefined;
-    if (!self)
-      return {
-        ok: false,
-        message: `factory-net isn't on the tailnet${status.ok ? "" : ` (${status.error.message})`}: start factory-net node first`,
-      };
-    node = self.hostName;
+    const self = await tailnetSelf(net);
+    const kept = keptReplica(stateDir);
+    if (self.node !== undefined) {
+      node = self.node;
+      // Kept for a start without factory-net: the name this replica joined the tailnet under.
+      if (kept.node !== node || kept.transport !== "tailnet")
+        try {
+          keepReplica(stateDir, { node, transport: "tailnet" });
+        } catch (error) {
+          return {
+            ok: false,
+            message: `cannot write ${join(stateDir, REPLICA_FILE)}: ${String(error)}`,
+          };
+        }
+    } else {
+      const down = `factory-net isn't on the tailnet${self.why}`;
+      if (args.rebuild)
+        return {
+          ok: false,
+          message: `${down}: --rebuild copies the coordinator's log from the start, so start factory-net node first`,
+        };
+      // Only a replica that joined over the tailnet from this state directory has a name to keep.
+      if (kept.node === undefined || kept.transport !== "tailnet")
+        return { ok: false, message: `${down}: start factory-net node first` };
+      node = kept.node;
+      offline = down;
+    }
     transport =
       rt.transport ??
-      tailnetTransport({ net, node, ...(coordinator.port ? { port: coordinator.port } : {}) });
+      joinedTransport(
+        tailnetTransport({ net, node, ...(coordinator.port ? { port: coordinator.port } : {}) }),
+        net,
+        node,
+        offline === undefined,
+      );
   }
 
   const storePath = join(stateDir, "replica.sqlite");
@@ -337,6 +448,30 @@ export async function startReplica(
         ? `the replica's store ${storePath} is in use by another process (is another \`factory replica\` running?)`
         : `cannot open the replica's store ${storePath}: ${text}`,
     };
+  }
+  if (offline !== undefined) {
+    // Without the tailnet only a whole copy starts: one that follows a coordinator and holds the
+    // baseline. A first copy has nothing to serve, and a partial one serves nothing either way.
+    let whole = false;
+    try {
+      const state = await log.authority();
+      whole =
+        state.state === "replica" &&
+        state.following !== undefined &&
+        (await log.baseline()) === true;
+    } catch {
+      whole = false;
+    }
+    if (!whole) {
+      await log.close();
+      return {
+        ok: false,
+        message: `${offline}, and this replica doesn't hold a whole copy yet: start factory-net node first`,
+      };
+    }
+    rt.err(
+      `factory replica: ${offline}. Serving ${node}'s copy from disk, as of its last sync; following resumes when factory-net is back on the tailnet as ${node}.\n`,
+    );
   }
   const blobs = replicaBlobs({
     cache: directoryBlobStore(join(stateDir, "blobs")),

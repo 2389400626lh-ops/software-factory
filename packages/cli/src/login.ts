@@ -5,6 +5,11 @@
  * The code is a bearer secret for an owner session. It appears once, inside the printed link, on
  * stdout: never on stderr, in an error message, or anywhere else, even when the answer is
  * malformed.
+ *
+ * So every diagnostic here is a fixed sentence, chosen by the HTTP status and by an `AccessError`
+ * code this CLI knows (`FIXED`). Nothing else from an answer's body is printed: not the server's
+ * `error` text, not a coordinator it names, not an unknown code. A server that put a login link
+ * into a refusal (a mismatched version, a failure that echoes its state) can't get it to stderr.
  */
 import { type LoginCodeResponse, TEAM_API_ROUTES } from "@agentrail/contracts";
 import type { LoginArgs } from "./login-args.ts";
@@ -26,6 +31,8 @@ export interface LoginRuntime {
 }
 
 const WHAT = "open a login link";
+/** Diagnostics that repeat nothing of the answer's body (`Diagnostics` in team-client.ts). */
+const FIXED = { fixed: true } as const;
 
 /** The link to print, or undefined when the answer isn't a `LoginCodeResponse` worth trusting. */
 function readAnswer(body: unknown): { url: string; expiresAt: number } | undefined {
@@ -88,7 +95,7 @@ export async function loginCommand(args: LoginArgs, rt: LoginRuntime): Promise<n
     message =
       "This factory up has no login route: it is in solo mode, where the web UI needs no login (open it directly), or it predates factory login.";
   else if (status === 401 || status === 403 || status === 503)
-    message = describeAccessError(body, WHAT);
-  rt.err(`factory login: ${message ?? describeOtherStatus(status, body, WHAT)}\n`);
+    message = describeAccessError(body, WHAT, FIXED);
+  rt.err(`factory login: ${message ?? describeOtherStatus(status, body, WHAT, FIXED)}\n`);
   return 1;
 }
