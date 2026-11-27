@@ -5,7 +5,7 @@
  * and web push on the tailnet, and MCP's preflight and connection routes. No agent runs: in team
  * mode an attempt waits for a worker, and none comes.
  */
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -25,6 +25,14 @@ import { openSqlite } from "@agentrail/store";
 import { afterEach, describe, expect, it } from "vitest";
 import { type FakeGitProxy, startFakeGitProxy } from "../../agent-stage/test/fake-git-proxy.ts";
 import { openEncryptedVault, secret } from "../../broker/src/index.ts";
+import {
+  appUserId,
+  graphqlSession,
+  organizationId,
+  page,
+  person,
+} from "../../linear/test/fixtures/linear.ts";
+import { createRelayApp, memoryRelayStore, registerEndpoint } from "../../relay/src/index.ts";
 import type { ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
 import { fakeSocketModeServer, until } from "../../slack/test/fake-slack.ts";
 import { PRIYA, slashCommand, TEAM } from "../../slack/test/fixtures.ts";
@@ -88,8 +96,8 @@ metadata: { name: default }
 spec:
   verify_commands: { test: "true" }
 `;
-/** One agent stage whose profile names the tracker MCP server (or none). */
-const workflowYaml = (profile: boolean) => `apiVersion: factory/v1beta1
+/** One agent stage whose profile names the tracker MCP server (or none), and a Linear note. */
+const workflowYaml = (profile: boolean, linear = false) => `apiVersion: factory/v1beta1
 kind: WorkflowTemplate
 metadata: { name: acme.triage, version: 1 }
 spec:
@@ -100,7 +108,7 @@ spec:
       agent: implement
 ${profile ? "      profile: tracker\n" : ""}      permissions: workspace_write
       outputs: [change]
-`;
+${linear ? "    - { id: note, kind: effect, effector: linear.comment, with: { body: Done } }\n" : ""}`;
 const PROFILE_YAML = `apiVersion: factory/v1beta1
 kind: TaskProfile
 metadata: { name: tracker }
@@ -132,6 +140,8 @@ async function setup(options: {
   profile?: boolean;
   team?: boolean;
   pool?: string;
+  /** The workflow ends with a Linear comment (its effector exists only with Linear). */
+  linear?: boolean;
   args?: Partial<UpArgs>;
   rt?: Partial<AgentsRuntime>;
   /** Before factory up starts, with its state directory. */
@@ -151,7 +161,7 @@ async function setup(options: {
   for (const [path, text] of Object.entries({
     "factory.yaml": factoryYaml(options.integrations ?? "", options.sources ?? "", options.pool),
     "runners/default.yaml": RUNNER_YAML,
-    "workflows/acme.yaml": workflowYaml(options.profile === true),
+    "workflows/acme.yaml": workflowYaml(options.profile === true, options.linear === true),
     ...(options.profile ? { "profiles/tracker.yaml": PROFILE_YAML } : {}),
   })) {
     await mkdir(dirname(join(checkout, ".factory", path)), { recursive: true });
@@ -535,6 +545,130 @@ describe("a team's coordinator with Wave 3 configured", () => {
     await poll(detail, (d) => d.run.status !== "blocked", "the run unblocked");
     await s.started.close();
     expect(gateway.removed()).toBe(1);
+  }, 90_000);
+});
+
+describe("a team's coordinator polling Linear and the relay", () => {
+  it("admits a polled Linear session and a PagerDuty incident the relay kept, and has Linear's effectors", async () => {
+    const pd = "pd";
+    const origin = "https://relay.example.invalid";
+    const accountToken = "test-token-relay-account";
+    const relayStore = memoryRelayStore();
+    const relay = createRelayApp({ store: relayStore, accountToken, publicOrigin: origin });
+    const relayFetch = async (request: Request) => relay.app.fetch(request);
+    const { endpoint, url } = await registerEndpoint(
+      { origin, fetch: relayFetch },
+      pd,
+      accountToken,
+    );
+    // A PagerDuty incident the relay holds while the coordinator is away.
+    const incident = JSON.stringify({
+      event: {
+        id: "ea100000-1234-5678-9000-000000000039",
+        event_type: "incident.triggered",
+        resource_type: "incident",
+        occurred_at: new Date().toISOString(),
+        data: {
+          id: "PTEST39",
+          type: "incident",
+          title: "Checkout latency",
+          html_url: "https://pagerduty.example/incidents/PTEST39",
+          service: { id: "PTEST02", type: "service_reference" },
+        },
+      },
+    });
+    const pdSecret = "test-token-pagerduty-signing";
+    const signature = createHmac("sha256", pdSecret).update(incident).digest("hex");
+    expect(
+      (
+        await relay.app.fetch(
+          new Request(url, {
+            method: "POST",
+            body: incident,
+            headers: {
+              "content-type": "application/json",
+              "x-pagerduty-signature": `v1=${signature}`,
+            },
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    // Linear: one session the app is assigned once its requester is in the directory (the loops
+    // poll once at start, before that).
+    let session: typeof graphqlSession | undefined;
+    const linearCalls: string[] = [];
+    const s = await setup({
+      team: true,
+      linear: true,
+      sources: `      - id: linear_app
+        type: linear.agent_session_created
+        filter: { repo: ${SLUG} }
+        workflow: acme.triage
+      - id: ${pd}
+        type: pagerduty.incident_triggered
+        filter: { repo: ${SLUG} }
+        workflow: acme.triage
+`,
+      integrations: `    linear: { source: linear_app, organization: ${organizationId}, app_user: ${appUserId}, poll: true }
+    relay: { origin: ${origin}, endpoints: { ${pd}: ${endpoint.endpointId} } }
+`,
+      rt: {
+        secrets: memorySecretStore({
+          "linear.token": "test-token-linear-app",
+          [`intake.${pd}.signing_secret`]: pdSecret,
+          // The PEM in base64 on one line, as a Keychain prompt takes it.
+          [`relay.${pd}.private_key`]: Buffer.from(endpoint.privateKey).toString("base64"),
+        }),
+        relayFetch,
+        linearEndpoint: "http://127.0.0.1:9/graphql",
+        transport: async (target, init) => {
+          if (target.href !== "http://127.0.0.1:9/graphql")
+            throw new Error(`unexpected call to ${target.origin}`);
+          const { query } = JSON.parse(String(init.body)) as { query: string };
+          linearCalls.push(
+            `${new Headers(init.headers).get("authorization")} ${query.split("(")[0]}`,
+          );
+          return Response.json({
+            data: {
+              viewer: { id: appUserId, app: true },
+              organization: { id: organizationId },
+              ...(query.includes("PollSessions")
+                ? { agentSessions: page(session ? [session] : []) }
+                : { agentActivities: page([]) }),
+            },
+          });
+        },
+      },
+    });
+    await teamInit(s);
+    const added = await owner(s, "POST", TEAM_API_ROUTES.users, {
+      kind: "add_user",
+      user: {
+        id: "avery.dev",
+        roles: ["requester"],
+        identities: [{ kind: "linear", organization: organizationId, user: person.id }],
+      },
+    });
+    expect(added.status).toBe(202);
+    session = {
+      ...graphqlSession,
+      id: "50000000-0000-4000-8000-000000000039",
+      createdAt: new Date(Date.now() - 1000).toISOString(),
+    };
+    await s.started.agents?.pollOnce();
+    const runs = await poll(
+      async () => (await owner<RunsResponse>(s, "GET", API_ROUTES.runs)).json(),
+      (list) => list.length === 2,
+      "a run from Linear and one from the relay",
+    );
+    expect(runs.map((r) => r.workItem.title).sort()).toEqual([
+      "Checkout latency",
+      "Fix the keyboard shortcut",
+    ]);
+    // Linear was asked with the token from the credential store.
+    expect(linearCalls.some((c) => c.includes("test-token-linear-app"))).toBe(true);
+    // The relay was acknowledged once the incident's intake committed.
+    expect(relayStore.pull(endpoint.endpointId, 0, Date.now()).deliveries).toEqual([]);
   }, 90_000);
 });
 

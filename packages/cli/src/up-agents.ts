@@ -1205,6 +1205,7 @@ export async function prepareAgents(input: {
   /** A scan that starts now: one already in flight is waited for first. */
   async function pollOnce() {
     await intake.poll();
+    await pushIntake?.poll();
     await pollAll();
   }
   let closing: Promise<void> | undefined;

@@ -4,7 +4,12 @@
   "description": "factory.yaml: intake, pools, routing, defaults and budgets for one repository.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
   "properties": {
     "apiVersion": {
       "$ref": "common.schema.json#/$defs/ApiVersion"
@@ -23,7 +28,10 @@
     "Pack": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "version"],
+      "required": [
+        "name",
+        "version"
+      ],
       "properties": {
         "name": {
           "$ref": "common.schema.json#/$defs/Name"
@@ -42,7 +50,10 @@
           "$ref": "common.schema.json#/$defs/IntakeSourceFields"
         }
       ],
-      "required": ["type", "workflow"],
+      "required": [
+        "type",
+        "workflow"
+      ],
       "properties": {
         "workflow": {
           "$ref": "common.schema.json#/$defs/WorkflowRef"
@@ -53,7 +64,10 @@
     "RoutingRule": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["when", "pool"],
+      "required": [
+        "when",
+        "pool"
+      ],
       "properties": {
         "when": {
           "$ref": "common.schema.json#/$defs/Cel"
@@ -66,7 +80,9 @@
     "RoutingDefault": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["default"],
+      "required": [
+        "default"
+      ],
       "properties": {
         "default": {
           "$ref": "common.schema.json#/$defs/PoolRef"
@@ -77,7 +93,9 @@
       "type": "object",
       "if": {
         "type": "object",
-        "required": ["default"]
+        "required": [
+          "default"
+        ]
       },
       "then": {
         "$ref": "#/$defs/RoutingDefault"
@@ -93,7 +111,9 @@
         "daily": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["max_cost_usd"],
+          "required": [
+            "max_cost_usd"
+          ],
           "properties": {
             "max_cost_usd": {
               "type": "number",
@@ -104,7 +124,9 @@
         "monthly": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["max_cost_usd"],
+          "required": [
+            "max_cost_usd"
+          ],
           "properties": {
             "max_cost_usd": {
               "type": "number",
@@ -138,7 +160,9 @@
         "daily": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["max_cost_usd"],
+          "required": [
+            "max_cost_usd"
+          ],
           "properties": {
             "max_cost_usd": {
               "type": "number",
@@ -149,7 +173,9 @@
         "monthly": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["max_cost_usd"],
+          "required": [
+            "max_cost_usd"
+          ],
           "properties": {
             "max_cost_usd": {
               "type": "number",
@@ -159,10 +185,187 @@
         }
       }
     },
+    "Integrations": {
+      "description": "The coordinator's connections to outside services, by name and address only. Every secret (tokens, signing secrets, keys) lives in the coordinator's credential store, never here: factory up names each one it needs and can't find.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "slack": {
+          "description": "The Slack app (one Socket Mode connection): cards, the link flow, commands and mentions. Its app-level and bot tokens are the secrets slack.app_token and slack.bot_token.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "team"
+          ],
+          "properties": {
+            "team": {
+              "description": "The workspace's (or Enterprise Grid organization's) id.",
+              "type": "string",
+              "pattern": "^[TE][A-Z0-9]{2,}$"
+            }
+          }
+        },
+        "linear": {
+          "description": "The Linear app installation behind a Linear intake source. Its OAuth app actor token is the secret linear.token.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "organization",
+            "app_user"
+          ],
+          "properties": {
+            "source": {
+              "description": "The id of the intake source its agent sessions arrive on.",
+              "$ref": "common.schema.json#/$defs/Identifier"
+            },
+            "organization": {
+              "$ref": "#/$defs/LinearId"
+            },
+            "app_user": {
+              "description": "The app's own user id in the organization.",
+              "$ref": "#/$defs/LinearId"
+            },
+            "poll": {
+              "description": "Also poll Linear for agent sessions (no webhook needed). Default false.",
+              "type": "boolean"
+            }
+          }
+        },
+        "relay": {
+          "description": "The webhook relay (ADR-0017) for Sentry and PagerDuty sources that can't reach this machine. Each endpoint's private key is the secret relay.<source>.private_key.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "origin",
+            "endpoints"
+          ],
+          "properties": {
+            "origin": {
+              "type": "string",
+              "pattern": "^https://[^/?#@]+/?$"
+            },
+            "endpoints": {
+              "description": "The relay endpoint id of each source, by source id.",
+              "type": "object",
+              "propertyNames": {
+                "pattern": "^[a-z][a-z0-9_]{0,62}$"
+              },
+              "additionalProperties": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              },
+              "minProperties": 1
+            }
+          }
+        },
+        "mcp": {
+          "description": "The MCP servers task profiles may name, behind the coordinator's gateway and broker (ADR-0006). The factory's OAuth client key, and the key of its encrypted grant vault, are made on first use and kept in the credential store.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "servers"
+          ],
+          "properties": {
+            "client_id_url": {
+              "description": "The factory's Client ID Metadata Document, when the servers' authorization servers take one.",
+              "type": "string",
+              "pattern": "^https://"
+            },
+            "servers": {
+              "type": "object",
+              "propertyNames": {
+                "pattern": "^[a-z][a-z0-9-]{0,62}$"
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/McpServer"
+              },
+              "minProperties": 1
+            }
+          }
+        },
+        "push": {
+          "description": "Web push notifications. The VAPID key is made on first use and kept in the credential store.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "subject"
+          ],
+          "properties": {
+            "subject": {
+              "description": "Who push services may contact: a mailto: or https: URI.",
+              "type": "string",
+              "pattern": "^(?:mailto:.+|https://.+)$"
+            }
+          }
+        }
+      }
+    },
+    "LinearId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "McpServer": {
+      "description": "One MCP server: its resource, and the OAuth authorization server the broker gets its tokens from.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resource",
+        "issuer",
+        "token_endpoint",
+        "client_id",
+        "scopes"
+      ],
+      "properties": {
+        "resource": {
+          "description": "The server's resource URI (RFC 8707), its MCP endpoint unless endpoint says otherwise.",
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "endpoint": {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "issuer": {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "token_endpoint": {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "revocation_endpoint": {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "client_id": {
+          "description": "The factory's client id at the authorization server: the Client ID Metadata Document's URL, or a registered id.",
+          "type": "string",
+          "minLength": 1
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "revocation_cascades": {
+          "description": "Whether revoking an access token also ends the refresh grant it came from. Default true, which protects the shared grant until the provider's behaviour is known.",
+          "type": "boolean"
+        }
+      }
+    },
     "FactorySpec": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["pools", "routing"],
+      "required": [
+        "pools",
+        "routing"
+      ],
       "properties": {
         "packs": {
           "description": "Domain packs this factory uses. Their digests are pinned in factory.lock.",
@@ -209,7 +412,9 @@
           "minItems": 1,
           "contains": {
             "type": "object",
-            "required": ["default"]
+            "required": [
+              "default"
+            ]
           },
           "minContains": 1,
           "maxContains": 1
@@ -219,6 +424,9 @@
         },
         "budgets": {
           "$ref": "#/$defs/Budgets"
+        },
+        "integrations": {
+          "$ref": "#/$defs/Integrations"
         },
         "retention": {
           "description": "How long artifact bytes are kept, by artifact type or '<pack>/*'. Deleting bytes leaves a tombstone.",
