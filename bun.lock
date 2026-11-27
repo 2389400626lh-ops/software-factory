@@ -127,6 +127,20 @@
         "yaml": "2.8.1",
       },
     },
+    "packages/context": {
+      "name": "@agentrail/context",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/core": "workspace:*",
+        "@agentrail/store": "workspace:*",
+      },
+      "devDependencies": {
+        "@agentrail/workflow": "workspace:*",
+        "fast-check": "4.11.0",
+        "yaml": "2.9.1",
+      },
+    },
     "packages/contracts": {
       "name": "@agentrail/contracts",
       "version": "0.0.0",
@@ -476,6 +490,8 @@
     "@agentrail/cel": ["@agentrail/cel@workspace:packages/cel"],
 
     "@agentrail/cli": ["@agentrail/cli@workspace:packages/cli"],
+
+    "@agentrail/context": ["@agentrail/context@workspace:packages/context"],
 
     "@agentrail/contracts": ["@agentrail/contracts@workspace:packages/contracts"],
 

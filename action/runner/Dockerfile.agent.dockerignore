@@ -10,6 +10,7 @@
 !packages/budgets/package.json
 !packages/cel/package.json
 !packages/cli/package.json
+!packages/context/package.json
 !packages/contracts/package.json
 !packages/core/package.json
 !packages/directory/package.json

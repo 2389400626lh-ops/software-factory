@@ -920,6 +920,104 @@
       "then": {
         "$ref": "#/$defs/NodeRetiredEvent"
       }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "context.record_created"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ContextRecordCreatedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "context.record_revised"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ContextRecordRevisedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "context.record_retired"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ContextRecordRetiredEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "context.paths_reserved"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ContextPathsReservedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "context.reservation_renewed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ContextReservationRenewedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "context.reservation_released"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ContextReservationReleasedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "context.reservation_expired"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/ContextReservationExpiredEvent"
+      }
     }
   ],
   "$defs": {
@@ -990,7 +1088,14 @@
         "group.removed",
         "directory.default_role_set",
         "node.joined",
-        "node.retired"
+        "node.retired",
+        "context.record_created",
+        "context.record_revised",
+        "context.record_retired",
+        "context.paths_reserved",
+        "context.reservation_renewed",
+        "context.reservation_released",
+        "context.reservation_expired"
       ]
     },
     "TemplatePin": {
@@ -5097,6 +5202,607 @@
         },
         "stream": {
           "const": "directory"
+        }
+      }
+    },
+    "ContextRecordKind": {
+      "description": "What a context record is (architecture plan \u00a75.8). decision: a choice the team made and why. spec: what something must do. convention: how the team writes code here. runbook: how to carry out a task. note: anything else worth keeping. run_summary: what one run did and learned.",
+      "type": "string",
+      "enum": ["decision", "spec", "convention", "runbook", "note", "run_summary"]
+    },
+    "ContextRepository": {
+      "description": "'<owner>/<name>', as a work item names its repository.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+      "maxLength": 200
+    },
+    "ContextPaths": {
+      "description": "Path globs relative to the repository root. A glob that names a directory covers everything inside it. The context service takes globs of at most 256 characters made of literal characters, '?', '*' and a whole-segment '**', so it can tell whether two globs overlap.",
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/Glob"
+      },
+      "uniqueItems": true,
+      "minItems": 1,
+      "maxItems": 32
+    },
+    "ContextTeamScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level"],
+      "properties": {
+        "level": {
+          "const": "team"
+        }
+      }
+    },
+    "ContextRepositoryScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level", "repository"],
+      "properties": {
+        "level": {
+          "const": "repository"
+        },
+        "repository": {
+          "$ref": "#/$defs/ContextRepository"
+        }
+      }
+    },
+    "ContextPathsScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level", "repository", "paths"],
+      "properties": {
+        "level": {
+          "const": "paths"
+        },
+        "repository": {
+          "$ref": "#/$defs/ContextRepository"
+        },
+        "paths": {
+          "$ref": "#/$defs/ContextPaths"
+        }
+      }
+    },
+    "ContextScope": {
+      "description": "Where a context record applies: the whole team, one repository, or some paths of one repository.",
+      "type": "object",
+      "required": ["level"],
+      "properties": {
+        "level": {
+          "type": "string",
+          "enum": ["team", "repository", "paths"]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "level": {
+                "const": "team"
+              }
+            },
+            "required": ["level"]
+          },
+          "then": {
+            "$ref": "#/$defs/ContextTeamScope"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "level": {
+                "const": "repository"
+              }
+            },
+            "required": ["level"]
+          },
+          "then": {
+            "$ref": "#/$defs/ContextRepositoryScope"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "level": {
+                "const": "paths"
+              }
+            },
+            "required": ["level"]
+          },
+          "then": {
+            "$ref": "#/$defs/ContextPathsScope"
+          }
+        }
+      ]
+    },
+    "ContextRelation": {
+      "description": "A link from this record to another. supersedes: this record replaces the target, which readers then leave out. depends_on: this record needs the target to make sense. blocks: the target can't go ahead until this record is dealt with. derived_from: this record was written from the target.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "target"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["supersedes", "depends_on", "blocks", "derived_from"]
+        },
+        "target": {
+          "description": "The other record's id.",
+          "$ref": "common.schema.json#/$defs/Id"
+        }
+      }
+    },
+    "ContextRecordContent": {
+      "description": "One revision of a context record: everything a revision can change. A revision replaces the whole content.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "title", "body"],
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/ContextScope"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "body": {
+          "description": "Markdown.",
+          "type": "string",
+          "maxLength": 32768
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_.-]{0,62}$"
+          },
+          "uniqueItems": true,
+          "maxItems": 16
+        },
+        "relations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ContextRelation"
+          },
+          "maxItems": 64
+        },
+        "runId": {
+          "description": "The run the record came from. A run_summary always names its run.",
+          "$ref": "common.schema.json#/$defs/RunId"
+        }
+      }
+    },
+    "ContextReservationRunHolder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "runId"],
+      "properties": {
+        "kind": {
+          "const": "run"
+        },
+        "runId": {
+          "$ref": "common.schema.json#/$defs/RunId"
+        },
+        "branch": {
+          "$ref": "#/$defs/Branch"
+        }
+      }
+    },
+    "ContextReservationUserHolder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": {
+          "const": "user"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "ContextReservationHolder": {
+      "description": "Who holds a path reservation: a run (or one fanout branch of it), or a person working by hand.",
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["run", "user"]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "run"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/ContextReservationRunHolder"
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "user"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "$ref": "#/$defs/ContextReservationUserHolder"
+          }
+        }
+      ]
+    },
+    "ContextRecordCreatedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["recordId", "kind", "revision", "digest", "content"],
+      "properties": {
+        "recordId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "kind": {
+          "$ref": "#/$defs/ContextRecordKind"
+        },
+        "revision": {
+          "const": 1
+        },
+        "digest": {
+          "description": "The digest of this revision: the SHA-256 of the canonical JSON of { recordId, kind, content }.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "content": {
+          "$ref": "#/$defs/ContextRecordContent"
+        }
+      }
+    },
+    "ContextRecordCreatedEvent": {
+      "description": "A context record was written for the first time. Its stream is 'context:record:<recordId>'.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "stream"],
+      "properties": {
+        "type": {
+          "const": "context.record_created"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ContextRecordCreatedPayload"
+        },
+        "stream": {
+          "type": "string",
+          "pattern": "^context:record:[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+        }
+      }
+    },
+    "ContextRecordRevisedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["recordId", "kind", "revision", "previousDigest", "digest", "content"],
+      "properties": {
+        "recordId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "kind": {
+          "$ref": "#/$defs/ContextRecordKind"
+        },
+        "revision": {
+          "description": "The record's revision number after this change: one more than before.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "previousDigest": {
+          "description": "The revision the writer read, which this one replaces.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "digest": {
+          "description": "The digest of this revision.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "content": {
+          "$ref": "#/$defs/ContextRecordContent"
+        }
+      }
+    },
+    "ContextRecordRevisedEvent": {
+      "description": "A context record's content was replaced. The writer named the revision it had read; a writer who read an older one is refused, so nobody overwrites a revision they never saw.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "stream"],
+      "properties": {
+        "type": {
+          "const": "context.record_revised"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ContextRecordRevisedPayload"
+        },
+        "stream": {
+          "type": "string",
+          "pattern": "^context:record:[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+        }
+      }
+    },
+    "ContextRecordRetiredPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["recordId", "kind", "revision", "digest"],
+      "properties": {
+        "recordId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "kind": {
+          "$ref": "#/$defs/ContextRecordKind"
+        },
+        "revision": {
+          "description": "The record's revision number after this change. The content is the retired revision's.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "digest": {
+          "description": "The revision that was retired.",
+          "$ref": "common.schema.json#/$defs/Sha256"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        }
+      }
+    },
+    "ContextRecordRetiredEvent": {
+      "description": "A context record was retired: it stays readable, and search and context packs leave it out.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "stream"],
+      "properties": {
+        "type": {
+          "const": "context.record_retired"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ContextRecordRetiredPayload"
+        },
+        "stream": {
+          "type": "string",
+          "pattern": "^context:record:[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+        }
+      }
+    },
+    "ContextPathsReservedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reservationId", "repository", "paths", "holder", "ttlMs", "expiresAt"],
+      "properties": {
+        "reservationId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "repository": {
+          "$ref": "#/$defs/ContextRepository"
+        },
+        "paths": {
+          "$ref": "#/$defs/ContextPaths"
+        },
+        "holder": {
+          "$ref": "#/$defs/ContextReservationHolder"
+        },
+        "ttlMs": {
+          "description": "How long each heartbeat keeps the lease.",
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 86400000
+        },
+        "expiresAt": {
+          "description": "When the lease ends without a heartbeat.",
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        }
+      }
+    },
+    "ContextPathsReservedEvent": {
+      "description": "A holder took a lease on some paths of a repository, so parallel work can keep clear of them (architecture plan \u00a75.8). The lease ends at 'expiresAt' unless a heartbeat renews it. Its stream is 'context:paths:<repository>'.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "stream"],
+      "properties": {
+        "type": {
+          "const": "context.paths_reserved"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ContextPathsReservedPayload"
+        },
+        "stream": {
+          "type": "string",
+          "pattern": "^context:paths:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+        }
+      }
+    },
+    "ContextReservationRenewedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reservationId", "repository", "previousExpiresAt", "expiresAt"],
+      "properties": {
+        "reservationId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "repository": {
+          "$ref": "#/$defs/ContextRepository"
+        },
+        "previousExpiresAt": {
+          "description": "The deadline this heartbeat replaced.",
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "expiresAt": {
+          "description": "The new deadline.",
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        }
+      }
+    },
+    "ContextReservationRenewedEvent": {
+      "description": "The holder's heartbeat moved a path reservation's deadline. A deadline never moves earlier.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "stream"],
+      "properties": {
+        "type": {
+          "const": "context.reservation_renewed"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ContextReservationRenewedPayload"
+        },
+        "stream": {
+          "type": "string",
+          "pattern": "^context:paths:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+        }
+      }
+    },
+    "ContextReservationReleasedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reservationId", "repository", "expiresAt"],
+      "properties": {
+        "reservationId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "repository": {
+          "$ref": "#/$defs/ContextRepository"
+        },
+        "expiresAt": {
+          "description": "The deadline the reservation had.",
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        }
+      }
+    },
+    "ContextReservationReleasedEvent": {
+      "description": "The holder gave a path reservation up before its deadline.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "stream"],
+      "properties": {
+        "type": {
+          "const": "context.reservation_released"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ContextReservationReleasedPayload"
+        },
+        "stream": {
+          "type": "string",
+          "pattern": "^context:paths:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+        }
+      }
+    },
+    "ContextReservationExpiredPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reservationId", "repository", "expiresAt"],
+      "properties": {
+        "reservationId": {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        "repository": {
+          "$ref": "#/$defs/ContextRepository"
+        },
+        "expiresAt": {
+          "description": "The deadline that passed.",
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        }
+      }
+    },
+    "ContextReservationExpiredEvent": {
+      "description": "A path reservation's deadline passed with no heartbeat. The coordinator's timer records it; the reservation stopped counting at 'expiresAt' whether or not this event has been written yet.",
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "context.reservation_expired"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/ContextReservationExpiredPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          }
+        },
+        "stream": {
+          "type": "string",
+          "pattern": "^context:paths:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
         }
       }
     }
