@@ -22,6 +22,7 @@
  */
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -129,6 +130,30 @@ export function buildImages(): Promise<unknown> {
     ),
   ]);
   return images;
+}
+
+let builtFactoryNet: Promise<string | undefined> | undefined;
+/**
+ * factory-net for suites that run in the general check too (Phase 2's in-process attacks):
+ * FACTORY_NET_BIN or go/factory-net/bin/factory-net, else built once per process with Go, in a
+ * directory of its own that lives as long as the process (CI has no checkout binary). Undefined:
+ * no binary and no Go.
+ */
+export function factoryNetBinary(): Promise<string | undefined> {
+  const found = findFactoryNet(process.env);
+  if (found) return Promise.resolve(found);
+  if (spawnSync("go", ["version"]).status !== 0) return Promise.resolve(undefined);
+  builtFactoryNet ??= (async () => {
+    const own = mkdtempSync(join(tmpdir(), "sf-p2-35-bin-"));
+    process.once("exit", () => rmSync(own, { recursive: true, force: true }));
+    const binary = join(own, "factory-net");
+    await exec("go", ["build", "-p", "2", "-o", binary, "./cmd/factory-net"], {
+      cwd: join(repoRoot, "go", "factory-net"),
+      timeout: 600_000,
+    });
+    return binary;
+  })();
+  return builtFactoryNet;
 }
 
 /** FACTORY_NET_BIN or go/factory-net/bin/factory-net, else built with Go into `dir`. */
@@ -277,7 +302,7 @@ export type World = {
 };
 
 /** Smart HTTP for the forge's repository, as the git proxy's upstream: credential required. */
-async function forgeGitServer(bare: string, credential: string, hits: World["forgeGit"]) {
+export async function forgeGitServer(bare: string, credential: string, hits: World["forgeGit"]) {
   const expected = `Basic ${Buffer.from(`x-access-token:${credential}`).toString("base64")}`;
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
