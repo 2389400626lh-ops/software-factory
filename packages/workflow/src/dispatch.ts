@@ -387,12 +387,15 @@ export type DispatcherOptions = {
    * R3e N1: the worker a run is held for, or undefined when it is held for none. A held run's
    * attempts (its agent attempt, and each fanout branch) go only to that worker's `claimRun` for
    * that run: never to another worker, never to the coordinator's own local worker, and never to
-   * an unrestricted `claim`, the held worker's included. Asked on every look at the run, so a
-   * hold that ends (its session expired or was revoked) frees the run at once. A lookup that
-   * throws holds the run for nobody: it is reported, and the run is skipped for every claim until
-   * the lookup answers. `factory up` passes the live Factory MCP sessions' lookup (P2-F60).
+   * an unrestricted `claim`, the held worker's included. Asked when a claim picks its candidates
+   * (no `tx`), and again in the transaction that finally admits the lease (`tx`: read the hold in
+   * it), so a hold placed while a claim was being prepared still wins: that claim hands its lease
+   * back, and the attempt is offered again at once. A hold that ends (its session expired or was
+   * revoked) frees the run at once. A lookup that throws holds the run for nobody: it is reported,
+   * and the run is skipped for every claim until the lookup answers. `factory up` passes the live
+   * Factory MCP sessions' lookup (P2-F60, `factorySessions(store, clock).heldFor`).
    */
-  heldFor?(runId: string): NodeId | undefined | Promise<NodeId | undefined>;
+  heldFor?(runId: string, tx?: StoreTransaction): NodeId | undefined | Promise<NodeId | undefined>;
   onError?(error: unknown): void;
 };
 
@@ -1875,9 +1878,7 @@ export function createDispatcher(options: DispatcherOptions) {
     const active = await engine.active();
     for (const runId of target === undefined ? active : active.filter((id) => id === target)) {
       // A run held for a worker (R3e N1) is that worker's, through `claimRun` for it, alone.
-      const holder = await holderOf(runId);
-      if (holder !== undefined && (holder === null || target !== runId || worker !== holder))
-        continue;
+      if (heldAway(await holderOf(runId), runId, worker, target)) continue;
       let v = await engine.view(runId);
       if (v && !engine.config(v.configDigest)) v = await engine.prepare(runId);
       if (!v || TERMINAL.has(v.status)) continue;
@@ -1912,18 +1913,35 @@ export function createDispatcher(options: DispatcherOptions) {
   }
 
   /**
-   * The worker `runId` is held for (`heldFor`, R3e N1): undefined when none, `null` when the lookup
-   * failed, which holds it for nobody.
+   * The worker `runId` is held for (`heldFor`, R3e N1), read in `tx` when one is given: undefined
+   * when none, `null` when the lookup failed, which holds it for nobody.
    */
-  async function holderOf(runId: string): Promise<NodeId | null | undefined> {
+  async function holderOf(
+    runId: string,
+    tx?: StoreTransaction,
+  ): Promise<NodeId | null | undefined> {
     if (!options.heldFor) return undefined;
     try {
-      return (await options.heldFor(runId)) ?? undefined;
+      return (await (tx ? options.heldFor(runId, tx) : options.heldFor(runId))) ?? undefined;
     } catch (error) {
       onError(error);
       return null;
     }
   }
+
+  /**
+   * Whether a hold keeps `worker`'s claim (cut to `target`, or for any run) from `runId`'s
+   * attempts (R3e N1): only the held worker's `claimRun` for that run takes them.
+   */
+  const heldAway = (
+    holder: NodeId | null | undefined,
+    runId: string,
+    worker: NodeId,
+    target: string | null | undefined,
+  ) => holder !== undefined && (holder === null || target !== runId || worker !== holder);
+
+  /** Handovers given up to a hold placed while they were prepared (R3e N1): no answer at all. */
+  const yielded = new WeakSet<Refused>();
 
   const notCoordinator = () => refuse("not_coordinator", "This node no longer grants leases.");
   const tooSlow = () =>
@@ -2044,11 +2062,14 @@ export function createDispatcher(options: DispatcherOptions) {
    */
   const handable =
     (record: AccessRecord, replay: boolean) =>
-    async (tx: StoreTransaction): Promise<"closed" | "taken" | "canceled" | undefined> => {
+    async (tx: StoreTransaction): Promise<"closed" | "taken" | "canceled" | "held" | undefined> => {
       const r = await accessIn(tx, record.leaseId);
       if (!r || r.closed || r.handingBack) return "closed";
       if (replay && r.renewed) return "taken";
-      return current(await runIn(tx, record.runId), record) ? undefined : "canceled";
+      if (!current(await runIn(tx, record.runId), record)) return "canceled";
+      // The run held for another worker meanwhile (R3e N1), read in this transaction.
+      const holder = await holderOf(record.runId, tx);
+      return heldAway(holder, record.runId, record.worker, record.claimTarget) ? "held" : undefined;
     };
 
   /**
@@ -2103,6 +2124,18 @@ export function createDispatcher(options: DispatcherOptions) {
       }
       if (refused.reason === "canceled")
         return abandon(h, lease, { why: "canceled", refusal: notTheRuns() }, replay);
+      // Held for another worker while this was prepared (R3e N1): handed back, so the attempt is
+      // offered again at once, to the worker it is held for. A fresh claim gets no assignment
+      // (`yielded`); a replay is told its lease was released.
+      if (refused.reason === "held") {
+        const refusal = refuse(
+          "stale_fence",
+          "The run is held for another worker: this assignment isn't handed out.",
+          { reason: "released" },
+        );
+        yielded.add(refusal);
+        return abandon(h, lease, { why: "released", refusal }, replay);
+      }
       // Someone else's to clean up: whoever closed the lease, or the worker that renewed it.
       return stale(
         await records.get(record.leaseId),
@@ -2337,7 +2370,8 @@ export function createDispatcher(options: DispatcherOptions) {
           ),
         });
       const done = await commit(h, record, opened.value, true);
-      if (!done.ok) return done;
+      // A hold placed while this was prepared took the attempt (R3e N1): this claim gets none.
+      if (!done.ok) return yielded.has(done) ? undefined : done;
       handedOut.set(leaseId, done.value.confirmed);
       return ok({ claimId, lease: done.value.lease, request, access: done.value.access });
     } finally {

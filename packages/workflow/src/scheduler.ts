@@ -39,6 +39,7 @@
  */
 import type { NodeId, Principal, StageInstance } from "@agentrail/contracts";
 import type { Delivered, Json } from "@agentrail/core";
+import type { StoreTransaction } from "@agentrail/store";
 import { gitChangeHash } from "./canonical.ts";
 import { type ChangeStats, UNKNOWN_CHANGE } from "./cel.ts";
 import type {
@@ -149,10 +150,13 @@ export type SchedulerOptions = {
   /**
    * R3e N1: the worker a run is held for, or undefined (`DispatcherOptions.heldFor`). A held
    * run's attempts go only to that worker's `claimRun` for the run: the in-process worker and
-   * every other worker, and any unrestricted claim, pass it over. `factory up` passes the live
-   * Factory MCP sessions' lookup, so a session issued for a run claims its attempts.
+   * every other worker, and any unrestricted claim, pass it over. Asked when a claim picks its
+   * candidates, and again with `tx` in the transaction that finally admits the lease, so a hold
+   * placed while a claim was prepared still wins. `factory up` passes the live Factory MCP
+   * sessions' lookup (`factorySessions(store, clock).heldFor`), so a session issued for a run
+   * claims its attempts.
    */
-  heldFor?(runId: string): NodeId | undefined | Promise<NodeId | undefined>;
+  heldFor?(runId: string, tx?: StoreTransaction): NodeId | undefined | Promise<NodeId | undefined>;
 };
 
 /**

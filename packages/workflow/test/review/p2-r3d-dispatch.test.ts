@@ -569,6 +569,46 @@ describe("R3e N1: a run held for a worker is claimed only by that worker's claim
     expect(await take(c, alice, "a-2")).toEqual({ ok: true, value: null });
   });
 
+  it("lets a hold placed while a claim is prepared win: that claim hands its lease back, and the held worker gets the attempt", async () => {
+    const held = new Map<string, NodeId>();
+    const asked: { runId: string; tx: boolean }[] = [];
+    const c = await coordinatorFor({
+      factory: await factory([plain]),
+      workflow: "acme.plain",
+      ttlMs: TTL,
+      // The shape of `factorySessions(store, clock).heldFor`: read in the caller's transaction.
+      heldFor: async (runId, tx) => {
+        asked.push({ runId, tx: tx !== undefined });
+        return held.get(runId);
+      },
+    });
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    const runId = await c.submit();
+    await c.t.drain();
+    // Alice's claim picks the run while nothing holds it; then, while it is prepared (the grant
+    // check that comes after the candidates are chosen), a session is issued for the run.
+    c.hooks.checking = () => {
+      held.set(runId, SESSION);
+    };
+    expect(await take(c, alice, "a-1")).toEqual({ ok: true, value: null });
+    // The final admission read the hold in its own transaction, and handed the lease back.
+    expect(asked.some((a) => a.runId === runId && a.tx)).toBe(true);
+    const events = await c.t.events(runId);
+    const granted = ofType(events, "lease.granted").map(
+      (e) => (e.payload as { leaseId: string; worker: string }).worker,
+    );
+    expect(granted).toEqual(["alice-mbp"]);
+    expect(ofType(events, "lease.released")).toHaveLength(1);
+    expect((await c.t.view(runId)).current).toMatchObject({ kind: "agent", phase: "ready" });
+    // The attempt is offered again at once, to the session's worker only.
+    expect(await take(c, alice, "a-2")).toEqual({ ok: true, value: null });
+    const session = await sessionWorker(c.dispatcher, SESSION);
+    const a = await session.claimRun(runId, "s-1");
+    expect(a.ok && a.value?.lease.fence.holder).toBe(SESSION);
+    expect((await c.t.checkLog()).matches).toBe(true);
+  });
+
   it("holds a run for nobody while its lookup fails, and says so", async () => {
     let failing = true;
     const c = await coordinatorFor({
