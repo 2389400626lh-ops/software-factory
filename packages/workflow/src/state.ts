@@ -145,6 +145,11 @@ export type EffectRecord = {
   /** How many times it was requested (the first request and each retry). */
   tries: number;
   /**
+   * How many times its current request was started: a delivery redelivered after the process
+   * delivering it died counts twice, and the first may have landed (ADR-0018).
+   */
+  starts?: number;
+  /**
    * `tries` when its outcome was last found unknown (`outcome_unknown`, ADR-0018), so the tries
    * after a person's retry count from there.
    */
@@ -796,7 +801,10 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
     }
     case "effect.started": {
       const fx = s.effects[e.payload.idempotencyKey];
-      if (fx) fx.status = "started";
+      if (fx) {
+        fx.status = "started";
+        fx.starts = (fx.starts ?? 0) + 1;
+      }
       break;
     }
     case "effect.succeeded": {

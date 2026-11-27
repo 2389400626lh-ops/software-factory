@@ -2530,7 +2530,9 @@ function unsettled(
 ): boolean {
   if (guaranteeOf(m.deps, fx.effect) !== "lookup") return false;
   const said = r.error.code === OUTCOME_UNKNOWN;
-  const earlier = fx.tries > 1;
+  // An earlier try (a retry follows one), or an earlier delivery of this try (redelivered after
+  // the delivering process died), may have landed.
+  const earlier = fx.tries > 1 || (fx.starts ?? 0) > 1;
   if (!r.retryable && !said && !earlier) return false;
   const revert = fx.stage.id === "revert";
   const retried = current || revert || isReviewResponse(fx, m.s.runId);

@@ -509,6 +509,40 @@ describe("an outcome a lookup can't settle goes to a person (ADR-0018)", () => {
     expect((await t.checkLog()).matches).toBe(true);
   });
 
+  it("blocks outcome_unknown when a redelivery of the same try is refused after a crash", async () => {
+    const first = await firstProcess();
+    const { t, forge } = first;
+    // The forge takes the first delivery of the pull request, and the process dies before it
+    // records the answer. The new process redelivers the same try, and that delivery is refused
+    // before it can look: the first may have landed, so it is no plain failure.
+    forge.crashOn((r) => r.effect === "github.open_pull_request");
+    const runId = await t.submit();
+    const key = `${runId}:open_pr:1:github.open_pull_request`;
+    void t.scheduler.tick().catch(() => {});
+    for (let i = 0; i < 50 && forge.written("github.open_pull_request", key) === 0; i++) {
+      void t.scheduler.tick().catch(() => {});
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    expect(forge.written("github.open_pull_request", key)).toBe(1);
+    first.clock.now += 300_001;
+    forge.refuseNext("github.open_pull_request", 1);
+    const next = await restart(first);
+    await next.t.drain();
+    next.advance(120_000);
+    await next.t.drain();
+    const events = await next.t.events(runId);
+    const ofKey = (type: string) =>
+      events.filter(
+        (e) => e.type === type && (e.payload as { idempotencyKey?: string }).idempotencyKey === key,
+      );
+    expect(ofKey("effect.started").length).toBeGreaterThanOrEqual(2);
+    const v = await next.t.view(runId);
+    expect(v.status).toBe("blocked");
+    expect(v.current).toMatchObject({ kind: "blocked", reason: "outcome_unknown", effect: key });
+    expect(forge.written("github.open_pull_request", key)).toBe(1);
+    expect((await next.t.checkLog()).matches).toBe(true);
+  });
+
   it("fails the run when a lookup's first try is refused, as before (P2-F38)", async () => {
     const first = await firstProcess();
     const { t, forge } = first;
