@@ -1,0 +1,96 @@
+# Notifications and outbound webhooks
+
+`@agentrail/notify` supplies routing, Web Push, and outbound webhook delivery for the
+coordinator.
+
+## Inbox notifications
+
+Pass the projected Inbox item, a current `DirectoryView`, and channel rules to
+`routeNotification`. Each result contains a channel and a notification for one user.
+A rule without `kinds` matches all kinds. Overlapping rules produce one result per
+user and channel.
+
+The recorded owner determines the recipients. In team mode a user owner must be an
+active directory user with that exact ID. A team owner or an explicit `group:…`,
+`team:…`, or `role:…` owner reference expands through the directory. Use the
+recorded Inbox owner for requester and fallback assignments, including those
+described in ADR-0015. Resolve identities at intake before recording the owner.
+Solo mode supports direct user owners.
+
+`createFilePushSubscriptions` stores browser endpoints and keys in a coordinator-local
+0600 file. Supply an existing private parent directory and access the file from
+one coordinator process. Call `put` and `remove` with the user ID authenticated by
+the server. Each endpoint belongs to one user at a time, and each registration has
+its own ID. On HTTP 404 or 410, Web Push removes that registration if it still
+exists. Other failures preserve it.
+
+`createVapidSigner` takes the application's P-256 ECDSA private JWK and a contact
+URI. Decode its base64url `publicKey` as bytes for the browser's
+`applicationServerKey`. The notifier encrypts the run ID, item ID, and Inbox kind
+with a fresh ECDH key and salt for each send, and uses a VAPID JWT scoped to the push
+service's origin. The service worker can use the run ID to open the authenticated
+web UI. The notifier declares `at_least_once`.
+
+The composition root supplies a transport for both channels. It should enforce
+egress policy, including validation of resolved destinations for browser-supplied
+push endpoints. Requests use manual redirects and a 10-second timeout signal.
+HTTPS endpoints are supported, with HTTP on `127.0.0.1` for local receivers.
+
+[ADR-0015](../../docs/decisions/0015-users-roles-identity.md) ·
+[RFC 8292](https://www.rfc-editor.org/rfc/rfc8292.html) ·
+[RFC 8291](https://www.rfc-editor.org/rfc/rfc8291.html) ·
+[RFC 8188](https://www.rfc-editor.org/rfc/rfc8188.html)
+
+## Run state webhooks
+
+For each configured destination, pass validated log events to
+`runWebhookDelivery(destinationId, event)`. Give each destination a stable ID.
+`run.created` reports the initial queued state. `run.status_changed` reports each
+recorded transition, with the run ID, old and new status, and reason when present.
+The projection is synchronous so the outbox can persist the returned delivery
+ID and serialized JSON body in the same transaction as the event.
+
+A sender posts the same body and ID on every attempt. `Webhook-Id` and
+`Idempotency-Key` both carry that ID. `Webhook-Timestamp` carries the send time in
+Unix seconds and `Webhook-Signature` carries the base64 HMAC-SHA256 prefixed with
+`v1,`. The input is the UTF-8 prefix `id.timestamp.` followed by the exact body
+bytes. Use a distinct secret per destination. Pass the raw secret bytes to the
+sender and verifier. If the secret is distributed as a `whsec_` string, strip the
+prefix and base64-decode the remainder first.
+
+The sender declares `at_least_once`. It retries transport failures, HTTP 408 and
+429, and HTTP 5xx, with up to five attempts and delays of 1, 2, 4, and 8 seconds.
+For an outbox, record each attempt before dispatch and call
+`sender.attempt(delivery, attemptNumber, signal)` with that persisted number.
+Schedule the next attempt only when the result supplies `retryAfterMs`.
+`sender.deliver(delivery, recordAttempt, signal)` runs the same policy in-process
+for a fresh delivery. Its caller supplies the attempt recorder. Recovery after a
+process restart uses the outbox and `attempt`.
+
+### Receiver verification
+
+Read the HTTP body as bytes and verify before JSON parsing.
+
+```ts
+const verify = await createWebhookVerifier(secretBytes);
+const body = new Uint8Array(await request.arrayBuffer());
+const result = await verify(request.headers, body);
+if (!result.ok) return new Response(null, { status: 400 });
+
+// Use result.id as the deduplication key before applying any side effects.
+const event = JSON.parse(new TextDecoder().decode(body));
+```
+
+The verifier accepts timestamps within five minutes in either direction and
+returns the signed delivery ID. Receivers must deduplicate verified IDs across
+retries and replays, including duplicates that arrive inside that time window.
+Record the ID in the same transaction as the receiver's effect where possible.
+
+[ADR-0018](../../docs/decisions/0018-coordinator-authority.md) ·
+[Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md)
+
+## Verification
+
+With Node 24 active, run `bun run test packages/notify` and
+`bun test packages/notify`. The HTTP tests use loopback receivers and the crypto
+tests use published RFC examples.
