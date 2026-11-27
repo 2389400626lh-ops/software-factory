@@ -211,7 +211,7 @@ A remote worker (`factory worker`) runs the same executor as the coordinator's o
 - **New contracts:**
   - `team-policy.schema.json` (`TeamPolicy`, `TeamPolicySpec`, `GateFloor`, `ApprovalFloors`, `NeverAuto`, `PolicyAllow`, `TeamBudgets`, `TeamPolicyPin`), a new `validate` kind;
   - events: `team_policy.set`, `budget.reserved`, `budget.released`;
-  - `RunCreatedPayload.teamPolicy`, `BlockedDetail.budget` and `BlockedInfo.budget` (`BudgetBlock`, with `BudgetScope` as a schema type), `StageStartedPayload.profileBy`, `WorkflowSpec.profiles`;
+  - `RunCreatedPayload.teamPolicy`, `BlockedDetail.budget` and `BlockedInfo.budget` (`BudgetBlock`, with the schema's `SpendScope`, the same shape as the workflow contract's `BudgetScope`), `StageStartedPayload.profileBy`, `WorkflowSpec.profiles`;
   - in the workflow contract: `TeamPolicyView`, `BudgetBook`, `BudgetScope`'s `team` member, `BudgetAdmissionInput.team` and `overridden`, `ProfileResolution`, `ProfileArchive`, `ResolvedProfileRef`, `AgentStageRequest.resources`, and `AgentStageRequest.context` (`AttemptContext`, §8);
   - in `api.ts`: `TEAM_API_ROUTES.teamPolicy` and `budgets`, `TeamPolicyResponse`, `TeamPolicyPut`, `TeamPolicyRefusal`, `BudgetsResponse`, and `retry`'s `overBudget`.
 - **The engine lane** (P2-40a): floors in `compile.ts` and `overlay.ts`, admission and profile selection in `decide.ts`, the pin check and the estimate in `coordinator.ts`, the budget book, `validate --team-policy` in `packages/cli/src/checks`.

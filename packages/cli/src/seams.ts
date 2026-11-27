@@ -33,6 +33,10 @@ export const KINDS: readonly DocumentKind[] = [
 /**
  * Runtime records: events, manifests, work items and read models. A repo never holds them, and
  * they have no `kind` field, so where a file sits (or `--kind`) says which schema applies.
+ *
+ * `TeamPolicy` (ADR-0019) is checked the same way: it is kept on the coordinator, never in a
+ * repository, so only `--kind TeamPolicy` names it (`factory validate policy.yaml --kind
+ * TeamPolicy`), and a `kind: TeamPolicy` file under `.factory/` is still an unknown kind.
  */
 export type RecordKind =
   | "Event"
@@ -40,7 +44,8 @@ export type RecordKind =
   | "ArtifactManifest"
   | "InboxItem"
   | "RunSummary"
-  | "EvidenceCard";
+  | "EvidenceCard"
+  | "TeamPolicy";
 
 export const RECORD_KINDS: readonly RecordKind[] = [
   "Event",
@@ -49,6 +54,7 @@ export const RECORD_KINDS: readonly RecordKind[] = [
   "InboxItem",
   "RunSummary",
   "EvidenceCard",
+  "TeamPolicy",
 ];
 
 export type Kind = DocumentKind | RecordKind;
