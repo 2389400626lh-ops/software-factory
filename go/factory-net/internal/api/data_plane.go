@@ -22,6 +22,7 @@ const factoryCapability = "agentrail.dev/cap/factory"
 type DataPlaneRequest struct {
 	Port        int    `json:"port"`
 	ModelTarget string `json:"modelTarget"`
+	Owner       string `json:"owner,omitempty"`
 }
 
 func (s *Server) handleDataPlane(w http.ResponseWriter, r *http.Request) {
@@ -92,6 +93,9 @@ func (s *Server) startDataPlane(req DataPlaneRequest, model *target) (bool, erro
 		return false, &apiError{http.StatusConflict, CodeConflict, "server is closing"}
 	}
 	old := s.dataPlane
+	if old != nil && old.owner != req.Owner {
+		return false, &apiError{http.StatusConflict, CodeConflict, "the data plane belongs to another coordinator"}
+	}
 	if old != nil && old.info.Port == req.Port {
 		old.plane.set(s.dataPlaneRoutes(model))
 		old.info.Target = req.ModelTarget
@@ -112,6 +116,7 @@ func (s *Server) startDataPlane(req DataPlaneRequest, model *target) (bool, erro
 		ln:    ln,
 		srv:   &http.Server{Handler: plane, ReadHeaderTimeout: 10 * time.Second, ErrorLog: log.New(io.Discard, "", 0)},
 		plane: plane,
+		owner: req.Owner,
 	}
 	s.dataPlane = e
 	go func() {

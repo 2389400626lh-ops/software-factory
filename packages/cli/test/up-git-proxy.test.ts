@@ -8,7 +8,7 @@
  */
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -16,7 +16,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { findFactoryNet, superviseGitProxy } from "../src/up-git-proxy.ts";
+import { findFactoryNet, keptGitProxyDir, superviseGitProxy } from "../src/up-git-proxy.ts";
 
 const run = promisify(execFile);
 const GIT_ENV = {
@@ -168,9 +168,9 @@ const alive = (pid: number) => {
   }
 };
 
-async function waitFor(check: () => boolean, what: string, ms = 30_000) {
+async function waitFor(check: () => boolean | Promise<boolean>, what: string, ms = 30_000) {
   const deadline = Date.now() + ms;
-  while (!check()) {
+  while (!(await check())) {
     if (Date.now() > deadline) throw new Error(`no ${what} in ${ms} ms`);
     await new Promise((r) => setTimeout(r, 50));
   }
@@ -181,6 +181,197 @@ beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "sf-p1-32-gitproxy-"));
 });
 afterEach(() => rm(dir, { recursive: true, force: true }));
+
+(hasGo ? it : it.skip)(
+  "keeps a session on the replacement proxy when the original exits during credential lookup",
+  async () => {
+    const options = { binary: await factoryNet(dir), keepFor: dir, restartDelayMs: 50 };
+    const started = await superviseGitProxy(options);
+    if (!started.ok) throw new Error(started.error.message);
+    const supervised = started.value;
+    const state = keptGitProxyDir(dir);
+    const runId = "r_0123456789abcdef0123456789abcded";
+    const expiresAt = Date.now() + 120_000;
+    const original = supervised.pid();
+    if (original === undefined) throw new Error("no original Git proxy");
+    let resume = () => {};
+    const waitForRestart = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    let credentialStarted = false;
+    try {
+      const opening = supervised.proxy.open({
+        id: "gs:replacement",
+        runId,
+        stage: { id: "implement", attempt: 1 },
+        repo: "acme/widget",
+        upstream: "http://127.0.0.1:1/acme/widget.git",
+        pushRefs: [`refs/heads/factory/${runId}/implement`],
+        reach: "loopback",
+        expiresAt,
+        credential: async () => {
+          credentialStarted = true;
+          await waitForRestart;
+          return { ok: true, value: { token: "test-token-upstream", expiresAt } };
+        },
+      });
+      await waitFor(() => credentialStarted, "credential lookup to start");
+      process.kill(original, "SIGKILL");
+      await waitFor(async () => {
+        if (supervised.pid() === original || supervised.pid() === undefined) return false;
+        const probe = await supervised.proxy.pushes("gs:replacement");
+        return !probe.ok && probe.error.code === "not_found";
+      }, "the replacement proxy");
+      resume();
+      expect((await opening).ok).toBe(true);
+      const saved = JSON.parse(await readFile(join(state, "proxy.json"), "utf8"));
+      expect(saved.sessionsUntil).toBe(expiresAt);
+    } finally {
+      resume();
+      const pid = supervised.pid();
+      await supervised.close();
+      if (pid !== undefined)
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          // Already gone.
+        }
+    }
+  },
+  60_000,
+);
+
+(hasGo ? it : it.skip)(
+  "retires each crashed proxy's keeper while the replacement stays up",
+  async () => {
+    const started = await superviseGitProxy({
+      binary: await factoryNet(dir),
+      keepFor: dir,
+      keepaliveMs: 3000,
+      restartDelayMs: 50,
+    });
+    if (!started.ok) throw new Error(started.error.message);
+    const current = started.value;
+    const retired: number[] = [];
+    const groupMembers = async (group: number) => {
+      const { stdout } = await run("ps", ["-A", "-o", "pgid=", "-o", "stat="]);
+      return stdout.split("\n").filter((line) => {
+        const [pgid, state] = line.trim().split(/\s+/);
+        // An orphan can briefly remain a zombie while the OS reaps it.
+        return Number(pgid) === group && state && !state.startsWith("Z");
+      }).length;
+    };
+    try {
+      for (let generation = 0; generation < 3; generation++) {
+        const pid = current.pid();
+        if (pid === undefined) throw new Error("no running proxy");
+        await waitFor(async () => (await groupMembers(pid)) >= 2, "the proxy and its keeper");
+        retired.push(pid);
+        process.kill(pid, "SIGKILL");
+        await waitFor(async () => {
+          if (current.pid() === pid || current.pid() === undefined) return false;
+          const probe = await current.proxy.pushes("sf-probe");
+          return !probe.ok && probe.error.code === "not_found";
+        }, "a replacement proxy answering");
+        await waitFor(async () => (await groupMembers(pid)) === 0, "the old group to exit", 10_000);
+      }
+      expect(await Promise.all(retired.map(groupMembers))).toEqual([0, 0, 0]);
+    } finally {
+      await current.close();
+      for (const pid of retired)
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          // Already gone.
+        }
+    }
+  },
+  60_000,
+);
+
+for (const operation of ["open", "extend"] as const)
+  (hasGo ? it : it.skip)(
+    `requires durable keeper metadata before it will ${operation} a Git session`,
+    async () => {
+      const options = { binary: await factoryNet(dir), keepFor: dir };
+      const started = await superviseGitProxy(options);
+      if (!started.ok) throw new Error(started.error.message);
+      const proxy = started.value.proxy;
+      const state = keptGitProxyDir(dir);
+      const runId = "r_0123456789abcdef0123456789abcdee";
+      const id = "gs:keeper-test";
+      const initial = Date.now() + 120_000;
+      const extended = initial + 120_000;
+      const open = () =>
+        proxy.open({
+          id,
+          runId,
+          stage: { id: "implement", attempt: 1 },
+          repo: "acme/widget",
+          upstream: "http://127.0.0.1:1/acme/widget.git",
+          pushRefs: [`refs/heads/factory/${runId}/implement`],
+          reach: "loopback",
+          expiresAt: initial,
+          maxExpiresAt: extended,
+          credential: async () => ({
+            ok: true,
+            value: { token: "test-token-upstream", expiresAt: extended },
+          }),
+        });
+      const pid = started.value.pid();
+      let closeReplacement: (() => Promise<void>) | undefined;
+      try {
+        if (operation === "extend") expect((await open()).ok).toBe(true);
+        const deadline = (await readdir(state)).find((name) =>
+          /^deadline(?:-[a-f\d-]+)?$/.test(name),
+        );
+        if (!deadline) throw new Error("no keeper deadline");
+        const metadata = operation === "open" ? "proxy.json" : deadline;
+        const blocked = join(state, `${metadata}.${process.pid}.tmp`);
+        await mkdir(blocked);
+        const refused = operation === "open" ? await open() : await proxy.extend?.(id, extended);
+        expect(refused?.ok).toBe(false);
+        if (refused && !refused.ok) expect(refused.error.code).toBe("git_proxy_persistence");
+        await rm(blocked, { recursive: true });
+        if (operation === "open") {
+          expect(await proxy.pushes(id)).toMatchObject({ ok: false, error: { code: "not_found" } });
+          expect((await open()).ok).toBe(true);
+        } else {
+          expect(await proxy.extend?.(id, initial)).toEqual({
+            ok: true,
+            value: { expiresAt: initial },
+          });
+          expect(await proxy.extend?.(id, extended)).toEqual({
+            ok: true,
+            value: { expiresAt: extended },
+          });
+        }
+        await started.value.close();
+        const next = await superviseGitProxy(options);
+        if (!next.ok) throw new Error(next.error.message);
+        closeReplacement = next.value.close;
+        expect(next.value.pid()).toBe(pid);
+        const acknowledged = operation === "extend" ? extended : initial;
+        expect(Number(await readFile(join(state, deadline), "utf8"))).toBe(
+          Math.ceil(acknowledged / 1000),
+        );
+        expect(await next.value.proxy.extend?.(id, acknowledged)).toEqual({
+          ok: true,
+          value: { expiresAt: acknowledged },
+        });
+      } finally {
+        await started.value.close();
+        await closeReplacement?.();
+        if (pid !== undefined)
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+            // Already gone.
+          }
+      }
+    },
+    60_000,
+  );
 
 (hasGo ? it : it.skip)(
   "clones and pushes through a supervised factory-net, refuses other refs, restarts it, and stops it",

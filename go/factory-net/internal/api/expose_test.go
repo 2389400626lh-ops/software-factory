@@ -8,8 +8,77 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
+
+func TestConcurrentReclaimsHaveOneWinner(t *testing.T) {
+	for range 5 {
+		tn := newFake(runningStatus())
+		server := New(Config{Tailnet: tn})
+		t.Cleanup(func() { server.Close(t.Context()) })
+		first, stop := privateServer(t, "first")
+		next, _ := privateServer(t, "next")
+		const port = 8780
+		if _, err := server.Expose(ExposeRequest{Port: port, Target: first}); err != nil {
+			t.Fatal(err)
+		}
+		stop()
+		const callers = 16
+		start := make(chan struct{})
+		replies := make(chan error, callers)
+		var ready sync.WaitGroup
+		ready.Add(callers)
+		for range callers {
+			go func() {
+				ready.Done()
+				<-start
+				_, err := server.Expose(ExposeRequest{Port: port, Target: next, Private: true})
+				replies <- err
+			}()
+		}
+		ready.Wait()
+		close(start)
+		winners := 0
+		for range callers {
+			if err := <-replies; err == nil {
+				winners++
+			} else if ae, ok := err.(*apiError); !ok || ae.status != http.StatusConflict {
+				t.Errorf("reclaim: %v", err)
+			}
+		}
+		if winners != 1 {
+			t.Fatalf("got %d winners, want 1", winners)
+		}
+	}
+}
+
+func TestExposureOwnerSurvivesTargetExit(t *testing.T) {
+	server := New(Config{Tailnet: newFake(runningStatus())})
+	t.Cleanup(func() { server.Close(t.Context()) })
+	h := server.Handler()
+	expose := func(owner, target, tls string, want int) {
+		t.Helper()
+		body := `{"port":8780,"private":true,"owner":` + jsonString(owner) + `,"target":` + jsonString(target) + `,"tls":` + jsonString(tls) + `}`
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, httptest.NewRequest("POST", "/expose", strings.NewReader(body)))
+		if res.Code != want {
+			t.Fatalf("expose: got %d want %d: %s", res.Code, want, res.Body)
+		}
+	}
+	first, stop := privateServer(t, "first")
+	next, _ := privateServer(t, "next")
+	expose("store-one", first, TLSNone, http.StatusCreated)
+	stop()
+	expose("store-two", next, TLSNone, http.StatusConflict)
+	expose("store-one", next, TLSTailnetCert, http.StatusConflict)
+	expose("store-one", next, TLSNone, http.StatusOK)
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, httptest.NewRequest("DELETE", "/expose/8780?owner=store-two", nil))
+	if res.Code != http.StatusConflict || len(server.Exposures(nil)) != 1 {
+		t.Fatalf("a different owner unexposed the port: %d %s", res.Code, res.Body)
+	}
+}
 
 // A private Unix-socket server, as a coordinator's sync listener is.
 func privateServer(t *testing.T, name string) (string, func()) {

@@ -117,7 +117,12 @@ function stop(watch: Watch) {
 
 /** Opens scoped remotes over the owner-only socket and renews their forge
  * credentials locally. Only the returned remote belongs in a sandbox. */
-export function createGitProxyClient(options: NetClientOptions): GitProxyClient {
+export function createGitProxyClient(
+  options: NetClientOptions & {
+    /** Record the expiry immediately before sending an open or extend. */
+    prepareSession?: (expiresAt: number) => Result<void>;
+  },
+): GitProxyClient {
   const { call, json } = socketAPI(options.socketPath, options.timeoutMs ?? 10_000);
   const watches = new Map<string, Watch>();
   const sessionPath = (id: string) => `/git/sessions/${id}`;
@@ -211,6 +216,13 @@ export function createGitProxyClient(options: NetClientOptions): GitProxyClient 
         stop(watch);
         return credential;
       }
+      // Credential lookup can outlive the proxy process. Prepare the generation that is
+      // serving the socket now, immediately before sending the request.
+      const prepared = options.prepareSession?.(expiresAt);
+      if (prepared && !prepared.ok) {
+        stop(watch);
+        return prepared;
+      }
       const { runId, stage, repo, upstream, pushRefs, reach } = request;
       const session = await json(
         "POST",
@@ -267,6 +279,8 @@ export function createGitProxyClient(options: NetClientOptions): GitProxyClient 
     async extend(id, expiresAt) {
       if (!validSessionID(id)) return badRequest("Invalid git session ID");
       if (!Number.isSafeInteger(expiresAt)) return badRequest("Invalid git session expiry");
+      const prepared = options.prepareSession?.(expiresAt);
+      if (prepared && !prepared.ok) return prepared;
       const watch = watches.get(id);
       if (watch) watch.extensions++;
       const result = await json(

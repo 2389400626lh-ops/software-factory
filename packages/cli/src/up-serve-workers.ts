@@ -32,7 +32,9 @@
  * kept, so nothing can put them back) hands the lease back and tells the worker so
  * (`surfaceLostAccess`), and the attempt is offered again at once.
  */
-import { mkdirSync, readFileSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { approvalPolicies } from "@agentrail/approvals";
 import type { EventEnvelope, NodeId, NodeSummary, Principal } from "@agentrail/contracts";
@@ -93,6 +95,11 @@ import {
 } from "./coordinator-identity.ts";
 import { wireDeviceCoordinator } from "./node-admin.ts";
 import { DEFAULT_DATA_PLANE_PORT, DEFAULT_SYNC_PORT, type UpArgs } from "./up-args.ts";
+import { GIT_PROXY_PERSISTENCE } from "./up-git-proxy.ts";
+
+// The dispatcher logs adapter failures after extending its lease. Keep this failure scoped to
+// the renewal that observed it, so the worker can retry without releasing the lease.
+const renewalAccess = new AsyncLocalStorage<{ gitPersistenceError?: string }>();
 
 /** factory-net's data plane, as the coordinator drives it (`createDataPlaneClient`). */
 export type DataPlane = Pick<
@@ -118,6 +125,7 @@ export type ServeWorkersPlan = {
   /** The sync socket's path. */
   socketPath: string;
   tailnet?: {
+    owner: string;
     socketPath: string;
     net: NonNullable<ServeWorkersRuntime["net"]>;
     dataPlane: DataPlane;
@@ -182,9 +190,19 @@ export function planServeWorkers(
   }
   if (args.tailnetSocket) {
     const netSocket = resolve(cwd, args.tailnetSocket);
+    const owner = createHash("sha256")
+      .update(JSON.stringify([coordinator, key, realpathSync(stateDir)]))
+      .digest("hex");
+    const net = rt.net ?? createNetClient({ socketPath: netSocket });
     plan.tailnet = {
+      owner,
       socketPath: netSocket,
-      net: rt.net ?? createNetClient({ socketPath: netSocket }),
+      net: {
+        whois: (addr) => net.whois(addr),
+        status: () => net.status(),
+        expose: (req) => net.expose({ ...req, owner }),
+        unexpose: (port) => net.unexpose(port, owner),
+      },
       dataPlane: rt.dataPlane ?? createDataPlaneClient({ socketPath: netSocket }),
       syncPort: args.syncPort ?? DEFAULT_SYNC_PORT,
       dataPlanePort: args.dataPlanePort ?? DEFAULT_DATA_PLANE_PORT,
@@ -286,8 +304,13 @@ export function serveWorkersAccess(input: {
         },
         ...(extend
           ? {
-              extend: async (sessionId: string, expiresAt: number) =>
-                noted(sessionId, await extend(sessionId, expiresAt), ["not_found"]),
+              extend: async (sessionId: string, expiresAt: number) => {
+                const result = await extend(sessionId, expiresAt);
+                const renewal = renewalAccess.getStore();
+                if (!result.ok && result.error.code === GIT_PROXY_PERSISTENCE && renewal)
+                  renewal.gitPersistenceError = result.error.message;
+                return noted(sessionId, result, ["not_found"]);
+              },
             }
           : {}),
         ...(freeze ? { freeze } : {}),
@@ -339,7 +362,16 @@ export function surfaceLostAccess(
   return {
     ...service,
     async renew(worker, fence) {
-      const renewed = await service.renew(worker, fence);
+      const access: { gitPersistenceError?: string } = {};
+      const renewed = await renewalAccess.run(access, () => service.renew(worker, fence));
+      if (renewed.ok && access.gitPersistenceError !== undefined)
+        return {
+          ok: false,
+          error: {
+            code: "unavailable",
+            message: `The Git session could not be renewed: ${access.gitPersistenceError}`,
+          },
+        };
       if (!renewed.ok || lost.size === 0) return renewed;
       const record = await store.transaction((tx) => accessIn(tx, renewed.value.leaseId));
       const held: { id: string; what: string }[] = [];
@@ -560,7 +592,7 @@ export type ServingWorkers = {
 };
 
 /**
- * Startup steps 2 and 3: sweeps the lease table, opens the data plane, then the listeners. The
+ * Startup steps 2 and 3: sweeps the lease table, acquires the listeners, then opens the data plane. The
  * caller starts the scheduler afterwards (step 4). On a failure, what opened is closed again.
  */
 export async function startServeWorkers(input: {
@@ -588,11 +620,11 @@ export async function startServeWorkers(input: {
 
   const stop = new AbortController();
   const closing: Promise<void>[] = [];
-  const opened: (() => Promise<unknown>)[] = [];
+  let ready = false;
   const closeAll = async () => {
+    ready = false;
     stop.abort();
     await Promise.allSettled(closing);
-    for (const undo of opened.reverse()) await undo().catch(() => undefined);
   };
   const log = sourceLog(engine.core as unknown as CoreLog, node);
   const blobs = {
@@ -628,25 +660,24 @@ export async function startServeWorkers(input: {
       routes,
       onError: (error) => input.warn(`sync route: ${(error as Error)?.message ?? String(error)}`),
     });
-    const up = await listener.listen(handler, stop.signal);
+    const up = await listener.listen(
+      (caller, request) =>
+        ready
+          ? handler(caller, request)
+          : Promise.resolve(
+              errorResponse(syncError("unavailable", "The coordinator is starting.")),
+            ),
+      stop.signal,
+    );
     closing.push(up.closed);
     return up.address;
   };
 
   try {
     const addresses: PeerAddress[] = [];
-    // 3. The data plane first, then the listeners that hand out its grants. One that outlived a
-    // previous start is reclaimed, its grants kept; and it is never stopped from here, so the
-    // grants of leases that outlive this process lapse on factory-net's clock, not before.
+    // 3. Acquire the listeners before changing the model route that existing grants use.
+    // The sync handlers wait for the data plane before serving workers.
     const tailnet = plan.tailnet;
-    if (tailnet) {
-      const started = await tailnet.dataPlane.start({
-        port: tailnet.dataPlanePort,
-        modelTarget: input.modelProxyUrl,
-      });
-      if (!started.ok)
-        fail(`factory-net refused to start the data plane: ${started.error.message}`);
-    }
     addresses.push(
       await serve(
         unixListener({ socketPath: plan.socketPath }),
@@ -681,8 +712,19 @@ export async function startServeWorkers(input: {
       closing.push(up.closed);
       addresses.push(up.address);
     }
-    // Workers on this machine reach the model proxy directly; they read where it is here.
+    // Publish the local address before reconciling the plane, the last fallible step.
     publishCoordinatorInfo(input.stateDir, { node, modelProxy: input.modelProxyUrl });
+    if (tailnet) {
+      const started = await tailnet.dataPlane.start({
+        port: tailnet.dataPlanePort,
+        modelTarget: input.modelProxyUrl,
+        owner: tailnet.owner,
+      });
+      if (!started.ok)
+        fail(`factory-net refused to start the data plane: ${started.error.message}`);
+    }
+    // Let grants for leases that outlive this process lapse on factory-net's clock.
+    ready = true;
     let closed: Promise<void> | undefined;
     return {
       identity: plan.identity,

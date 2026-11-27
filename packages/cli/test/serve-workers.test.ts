@@ -336,6 +336,51 @@ describe("factory up --serve-workers with workers in other processes", () => {
     );
 
   (hasFactoryNet ? it : it.skip)(
+    "a refused coordinator on another store leaves the first worker's model route serving",
+    async () => {
+      h = await crossProcessHarness({ shortPaths: true });
+      if (!(await h.tailnet())) throw new Error("no factory-net");
+      const second = {
+        stateDir: join(h.dir, "second"),
+        modelUpstream: (await h.startModelProvider()).url,
+      };
+      const timing = { ttlMs: 60_000, heartbeatMs: 1000, tailnet: true };
+      await h.coordinator(timing);
+      const w = await h.worker("a", "wait", { tailnet: true });
+      const runId = await h.runOf(h.issue("Keep the original model route").number);
+      await w.waitFor(
+        probeOf(runId, 0, (l) => l.model === 200),
+        "original model access",
+      );
+      const calls = h.model.calls.length;
+      await expect(
+        h.coordinator({
+          ...timing,
+          ...second,
+        }),
+      ).rejects.toThrow(/refused to expose the sync listener/);
+      const refusedAt = Date.now();
+      const after = await w.waitFor(
+        probeOf(runId, refusedAt, () => true),
+        "model call after refusal",
+      );
+      expect(after.model).toBe(200);
+      expect(h.model.calls.slice(calls)).toContain("POST /v1/messages");
+
+      // Even with a free sync port, another store on the same installation cannot move the plane.
+      await expect(
+        h.coordinator({
+          ...timing,
+          ...second,
+          extra: { syncPort: TAILNET.syncPort + 2 },
+        }),
+      ).rejects.toThrow(/refused to start the data plane/);
+      expect(await h.tailnetListeners()).not.toHaveProperty(String(TAILNET.syncPort + 2));
+    },
+    240_000,
+  );
+
+  (hasFactoryNet ? it : it.skip)(
     "factory-net restarted with the coordinator on the tailnet: the renewing worker hears its access is gone, and the attempt runs again at once",
     async () => {
       h = await crossProcessHarness({ shortPaths: true });

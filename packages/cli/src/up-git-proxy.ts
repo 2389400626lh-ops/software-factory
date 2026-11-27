@@ -20,8 +20,8 @@
  *   state directory (`<state dir>/git-proxy/git.sock`, or a private directory under the system
  *   temp directory named after the state directory when that path is too long for a socket).
  * - It still exits when its stdin closes, and its stdin is held open by a small keeper that lives
- *   until a deadline written beside the socket: the latest expiry of any session it was asked to
- *   open or extend, and while a coordinator supervises it, a minute ahead of now, kept moving. So
+ *   until its generation's deadline: the latest expiry of any session it was asked to open or
+ *   extend, and while a coordinator supervises it, a minute ahead of now, kept moving. So
  *   a coordinator that dies, or stops with sessions live, leaves the proxy serving those sessions
  *   until they lapse on its own clock, and no longer.
  * - The next start in the same state directory takes it over (its pid and the socket answering),
@@ -30,7 +30,7 @@
  *   it), which is followed for `onLog`.
  */
 import { type ChildProcess, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   accessSync,
   chmodSync,
@@ -259,7 +259,8 @@ const KEEPER = [
   'exec "$bin" git-proxy --exit-on-stdin-close --socket "$sock" --git-port 0 "$@" < "$fifo"',
 ].join("\n");
 
-type KeptState = { pid?: number | undefined; sessionsUntil?: number };
+type KeptState = { pid?: number; sessionsUntil?: number; generation?: string };
+export const GIT_PROXY_PERSISTENCE = "git_proxy_persistence";
 
 /**
  * Where the proxy kept for a state directory lives: `<state dir>/git-proxy`, or a private
@@ -315,7 +316,8 @@ async function keptGitProxy(
   }
   const socketPath = join(dir, "git.sock");
   const stateFile = join(dir, "proxy.json");
-  const deadlineFile = join(dir, "deadline");
+  const deadlinePath = (generation: string | undefined) =>
+    join(dir, generation === undefined ? "deadline" : `deadline-${generation}`);
   const logFile = join(dir, "proxy.log");
   const fifo = join(dir, "keep.fifo");
   const keepaliveMs = options.keepaliveMs ?? 60_000;
@@ -326,6 +328,10 @@ async function keptGitProxy(
   } catch {
     // Nothing kept yet.
   }
+  let generation =
+    typeof state.generation === "string" && /^[a-f0-9-]{36}$/.test(state.generation)
+      ? state.generation
+      : undefined;
   let sessionsUntil = Number.isSafeInteger(state.sessionsUntil)
     ? (state.sessionsUntil as number)
     : 0;
@@ -338,27 +344,28 @@ async function keptGitProxy(
   let logOffset = 0;
   let logBuffer = "";
 
-  const save = () => {
+  const save = (expires = sessionsUntil) => {
     const temp = `${stateFile}.${process.pid}.tmp`;
-    writeFileSync(temp, JSON.stringify({ pid, sessionsUntil } satisfies KeptState), {
-      mode: 0o600,
-    });
+    const snapshot = { pid, sessionsUntil: expires, generation };
+    writeFileSync(temp, JSON.stringify(snapshot), { mode: 0o600 });
     renameSync(temp, stateFile);
   };
   /** The keeper's deadline: every session's expiry, and a keepalive while supervised. */
-  const writeDeadline = () => {
-    const until = Math.max(sessionsUntil, stopping ? 0 : Date.now() + keepaliveMs);
+  const writeDeadline = (expires = sessionsUntil) => {
+    const deadlineFile = deadlinePath(generation);
+    const until = Math.max(expires, stopping ? 0 : Date.now() + keepaliveMs);
     const temp = `${deadlineFile}.${process.pid}.tmp`;
     writeFileSync(temp, `${Math.ceil(until / 1000)}\n`, { mode: 0o600 });
     renameSync(temp, deadlineFile);
   };
-  const keep = (what: () => void) => {
+  const keep = (what: () => void): Result<void> => {
     try {
       what();
+      return { ok: true, value: undefined };
     } catch (error) {
-      log(
-        `git proxy: can't write ${dir}: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      const message = `can't write Git proxy keeper metadata in ${dir}: ${error instanceof Error ? error.message : String(error)}`;
+      log(`git proxy: ${message}`);
+      return { ok: false, error: { code: GIT_PROXY_PERSISTENCE, message } };
     }
   };
   /** Whether a proxy answers on the socket (any HTTP answer will do). */
@@ -396,60 +403,102 @@ async function keptGitProxy(
     }
   }
 
-  function exited(why: string) {
-    if (stopping) return;
+  function exited(why: string, wasReady = true) {
+    const retired = deadlinePath(generation);
+    keep(() => rmSync(retired, { force: true }));
     pid = undefined;
     child = undefined;
+    if (stopping) return;
     log(`git proxy exited (${why}); restarting in ${Math.round(delay / 1000)} s`);
+    if (wasReady) scheduleRestart();
+  }
+
+  function scheduleRestart() {
+    if (stopping || restartTimer !== undefined) return;
     restartTimer = setTimeout(async () => {
+      restartTimer = undefined;
       if (stopping) return;
       restarts++;
       const up = await launch();
       if (up.ok) delay = options.restartDelayMs ?? 1000;
-      else log(`git proxy did not restart: ${up.error.message}`);
+      else {
+        log(`git proxy did not restart: ${up.error.message}`);
+        scheduleRestart();
+      }
     }, delay);
     restartTimer.unref?.();
     delay = Math.min(delay * 2, 30_000);
   }
 
   async function launch(): Promise<Result<void>> {
-    rmSync(socketPath, { force: true });
-    keep(writeDeadline);
-    const err = openSync(logFile, "w", 0o600);
+    const retired = deadlinePath(generation);
+    generation = randomUUID();
+    const deadlineFile = deadlinePath(generation);
+    // Sessions only live in their original proxy. A replacement has an independent keeper.
+    sessionsUntil = 0;
+    const prepared = keep(() => {
+      rmSync(retired, { force: true });
+      rmSync(socketPath, { force: true });
+      writeDeadline();
+    });
+    if (!prepared.ok) return prepared;
     logOffset = 0;
     logBuffer = "";
     let proc: ChildProcess;
     try {
-      proc = spawn(
-        "/bin/sh",
-        [
-          "-c",
-          KEEPER,
-          "sf-git-proxy",
-          options.binary,
-          socketPath,
-          deadlineFile,
-          fifo,
-          ...(options.args ?? []),
-        ],
-        { detached: true, stdio: ["ignore", "ignore", err] },
-      );
-    } finally {
-      closeSync(err);
+      const err = openSync(logFile, "w", 0o600);
+      try {
+        proc = spawn(
+          "/bin/sh",
+          [
+            "-c",
+            KEEPER,
+            "sf-git-proxy",
+            options.binary,
+            socketPath,
+            deadlineFile,
+            fifo,
+            ...(options.args ?? []),
+          ],
+          { detached: true, stdio: ["ignore", "ignore", err] },
+        );
+      } finally {
+        closeSync(err);
+      }
+    } catch (error) {
+      return { ok: false, error: { code: "git_proxy_spawn", message: String(error) } };
     }
     proc.unref();
     child = proc;
     pid = proc.pid;
-    keep(save);
+    const abandon = () => {
+      if (child !== proc) return;
+      child = undefined;
+      pid = undefined;
+      if (proc.pid !== undefined) killGroup(proc.pid);
+      keep(() => rmSync(deadlineFile, { force: true }));
+    };
+    let ready = false;
     proc.once("exit", (code, signal) => {
-      if (child === proc) exited(signal ?? `code ${code}`);
+      if (child !== proc) return;
+      if (proc.pid !== undefined) killGroup(proc.pid);
+      exited(signal ?? `code ${code}`, ready);
     });
     proc.once("error", (error) => log(`git proxy: ${error.message}`));
+    const saved = keep(save);
+    if (!saved.ok) {
+      abandon();
+      return saved;
+    }
     const deadline = Date.now() + (options.startTimeoutMs ?? 30_000);
     while (Date.now() < deadline) {
-      if (existsSync(socketPath) && (await answers())) return { ok: true, value: undefined };
-      if (proc.exitCode !== null || proc.signalCode !== null) {
+      if (existsSync(socketPath) && (await answers()) && child === proc) {
+        ready = true;
+        return { ok: true, value: undefined };
+      }
+      if (proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null) {
         follow();
+        abandon();
         return {
           ok: false,
           error: {
@@ -460,6 +509,7 @@ async function keptGitProxy(
       }
       await new Promise((r) => setTimeout(r, 25));
     }
+    abandon();
     return {
       ok: false,
       error: { code: "git_proxy_timeout", message: "factory-net did not open its socket" },
@@ -468,9 +518,16 @@ async function keptGitProxy(
 
   // Take over the proxy a previous start left running, or start one.
   const left = state.pid;
-  if (left !== undefined && Number.isSafeInteger(left) && alive(left) && (await answers())) {
+  if (
+    left !== undefined &&
+    Number.isSafeInteger(left) &&
+    left > 0 &&
+    alive(left) &&
+    (await answers())
+  ) {
     pid = left;
-    keep(writeDeadline);
+    const kept = keep(writeDeadline);
+    if (!kept.ok) return kept;
     try {
       logOffset = statSync(logFile).size;
     } catch {
@@ -481,6 +538,7 @@ async function keptGitProxy(
     const first = await launch();
     if (!first.ok) {
       stopping = true;
+      clearTimeout(restartTimer);
       if (pid !== undefined) killGroup(pid);
       return first;
     }
@@ -490,7 +548,7 @@ async function keptGitProxy(
   // restarted (one taken over isn't this process's child: its pid is watched).
   const ticker = setInterval(
     () => {
-      keep(writeDeadline);
+      if (pid !== undefined) keep(writeDeadline);
       follow();
     },
     Math.max(1000, Math.floor(keepaliveMs / 3)),
@@ -502,25 +560,21 @@ async function keptGitProxy(
   }, 1000);
   watcher.unref?.();
 
-  const client = createGitProxyClient({ socketPath });
-  /** A session's expiry, noted before the proxy is asked: the proxy outlives none of them. */
-  const note = (expiresAt: number) => {
-    if (!Number.isSafeInteger(expiresAt) || expiresAt <= sessionsUntil) return;
-    sessionsUntil = expiresAt;
-    keep(save);
-    keep(writeDeadline);
+  /** Acknowledged sessions must have both the keeper's deadline and the takeover state on disk. */
+  const prepareSession = (expiresAt: number): Result<void> => {
+    if (stopping || pid === undefined)
+      return { ok: false, error: { code: "unavailable", message: "the Git proxy is unavailable" } };
+    if (expiresAt <= sessionsUntil) return { ok: true, value: undefined };
+    const saved = keep(() => {
+      // If saving the state fails, a longer keeper deadline is harmless. A retry at the
+      // same expiry must still write both files before asking the proxy to extend the session.
+      writeDeadline(expiresAt);
+      save(expiresAt);
+    });
+    if (saved.ok) sessionsUntil = expiresAt;
+    return saved;
   };
-  const proxy: GitProxy = {
-    ...client,
-    open(request) {
-      note(request.expiresAt);
-      return client.open(request);
-    },
-    extend(sessionId, expiresAt) {
-      note(expiresAt);
-      return client.extend(sessionId, expiresAt);
-    },
-  };
+  const proxy = createGitProxyClient({ socketPath, prepareSession });
 
   async function stop() {
     if (stopping) return;
