@@ -186,6 +186,10 @@ function fakeCoordinator(view: () => TeamDirectoryView, now: () => number) {
     failRecord?: boolean;
     /** Runs after the approval lookup has read the approval, before it answers. */
     afterLookup?: (call: number) => Promise<void>;
+    /** Runs before the approval lookup reads the approval. */
+    beforeLookup?: (call: number) => Promise<void>;
+    /** The outcome lookup's answer instead of the approval's status (`"refuse"`: it throws). */
+    outcome?: "refuse" | "none";
     lookups: number;
   } = { lookups: 0 };
   const coordinator: Pick<Coordinator, "recordIntake" | "submitWorkItem" | "act"> = {
@@ -213,6 +217,7 @@ function fakeCoordinator(view: () => TeamDirectoryView, now: () => number) {
           approvalId: action.approvalId,
           actor,
           decision: action.decision,
+          ...(action.comment === undefined ? {} : { comment: action.comment }),
           channel: via?.channel ?? "web",
           ...(via?.authenticatedBy ? { authenticatedBy: via.authenticatedBy } : {}),
           bindsTo: action.bindsTo,
@@ -274,10 +279,18 @@ async function world(options: { teams?: string[] } = {}) {
     coordinator: fake.coordinator,
     directory: () => directoryView(snapshot),
     approvals: async (runId, approvalId) => {
+      const call = ++fake.control.lookups;
+      await fake.control.beforeLookup?.(call);
       const a = fake.approvals.get(approvalId);
       const item = a && a.runId === runId && a.state.status === "open" ? inboxItem(a) : undefined;
-      await fake.control.afterLookup?.(++fake.control.lookups);
+      await fake.control.afterLookup?.(call);
       return item;
+    },
+    outcomes: async (runId, approvalId) => {
+      if (fake.control.outcome === "refuse") throw Error("store busy");
+      if (fake.control.outcome === "none") return undefined;
+      const a = fake.approvals.get(approvalId);
+      return a && a.runId === runId ? { status: a.state.status } : undefined;
     },
     links,
     web: api,
@@ -594,6 +607,68 @@ describe("approval cards", () => {
     expect(sent.length).toBeGreaterThan(0);
     expect(actionable(sent.at(-1))).toBe(false);
     expect(sent.at(-1)?.text).toContain("Approved by");
+  });
+
+  describe("when the requester withdraws between a vote and its re-read (R2d N12)", () => {
+    /**
+     * A two-person approval: Dev's Slack vote is the first of two, and before the app reads the
+     * approval again the requester withdraws it on the web (a rejection with a reason), through the
+     * same coordinator and the real approval policies. The approval is gone from the Inbox at the
+     * re-read, rejected, not approved.
+     */
+    async function withdrawnAfterVote(outcome?: "refuse" | "none") {
+      const { w, approval, value, ts } = await withApproval("low", sam, 2);
+      if (outcome) w.control.outcome = outcome;
+      w.control.beforeLookup = async (call) => {
+        // Lookups: 1 is Dev's before the vote, 2 is Dev's re-read after it.
+        if (call !== 2) return;
+        expect(approval.state.status).toBe("open");
+        expect(approval.state.decisions).toHaveLength(1);
+        const withdrawn = await w.coordinator.act(
+          "run_1",
+          {
+            kind: "decide",
+            approvalId: "apr_1",
+            decision: "reject",
+            bindsTo,
+            comment: "Withdrawn: the totals need correcting first.",
+          },
+          sam,
+          "web-withdraw-1",
+          { channel: "web", authenticatedBy: slack(SAM) },
+        );
+        expect(withdrawn).toEqual({ ok: true, value: undefined });
+      };
+      const click = approveClick(DEV, value, { messageTs: ts, actionTs: "1795600001.000001" });
+      await w.deliver(click);
+      await w.app.idle();
+      expect(w.acked(click.envelope_id)).toHaveLength(1);
+      expect(w.control.lookups).toBe(2);
+      const final = updates(w).at(-1);
+      expect(updates(w)).toHaveLength(1);
+      expect(actionable(final)).toBe(false);
+      return { w, approval, final, all: `${final?.text} ${JSON.stringify(final?.blocks)}` };
+    }
+
+    it("closes the card as rejected, as recorded, never as approved", async () => {
+      const { approval, final, all } = await withdrawnAfterVote();
+      expect(approval.state.status).toBe("rejected");
+      expect(final?.text).toMatch(/^Rejected: /);
+      expect(all).not.toMatch(/Approved/);
+      expect(all).toContain(`<@${DEV}>'s vote was recorded`);
+      expect(all).toContain("https://factory.tail-test.ts.net/runs/run_1");
+    });
+
+    it("closes it with neutral text when the outcome can't be read, or isn't there", async () => {
+      for (const outcome of ["refuse", "none"] as const) {
+        const { w, approval, final, all } = await withdrawnAfterVote(outcome);
+        expect(approval.state.status).toBe("rejected");
+        expect(final?.text).toMatch(/^No longer waiting: /);
+        expect(all).not.toMatch(/Approved|Rejected/);
+        expect(all).toContain("The outcome is in the factory");
+        expect(w.errors.some((e) => e.includes("couldn't be read"))).toBe(outcome === "refuse");
+      }
+    });
   });
 
   it("lands a redelivered tap once", async () => {
