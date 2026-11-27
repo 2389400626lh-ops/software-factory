@@ -42,6 +42,8 @@ const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
   lane?: boolean;
   /** Over the tailnet: factory-net's socket, the coordinator's host and port, and the relay. */
   tailnet?: { socket: string; host: string; port: number; relay: string };
+  /** Offer MCP (P2-F48): the hello says so, and this host's MCP front opens. */
+  mcp?: boolean;
 };
 
 const parent = process.ppid;
@@ -252,6 +254,7 @@ process.exitCode = await worker(
     stop,
     executor: scripted,
     providers: ["local"],
+    ...(config.mcp ? { mcp: true } : {}),
     claimWaitMs: 2000,
     retryMs: 200,
   },

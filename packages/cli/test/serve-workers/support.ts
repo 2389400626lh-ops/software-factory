@@ -402,6 +402,11 @@ export type WorkerOptions = {
   lane?: boolean;
   /** Over the tailnet (`tailnet()` first): factory-net's transport, and the relay for its sandboxes. */
   tailnet?: boolean;
+  /**
+   * The worker offers MCP (P2-F48: `rt.mcp`): its hello says `mcp: true`, and it opens this host's
+   * MCP front. The dispatcher gives an attempt whose profile names MCP servers only to such a worker.
+   */
+  mcp?: boolean;
 };
 
 /** The tailnet ports the coordinator uses in these tests: any number does on the fake tailnet. */

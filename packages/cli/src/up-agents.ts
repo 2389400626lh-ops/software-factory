@@ -95,6 +95,7 @@ import {
   type GitAuth,
   gitChangeSource,
   type JudgeAccess,
+  sweepGitIntegrationScratch,
   type VerifierSettings,
 } from "@agentrail/verify";
 import {
@@ -110,6 +111,7 @@ import {
   type FactoryDocument,
   type GitProxy,
   type PreflightOptions,
+  passRunner,
   type Result,
   readFactoryDir,
   type SchedulerOptions,
@@ -135,7 +137,7 @@ import {
 } from "./up-github.ts";
 import { wireIntake } from "./up-intake.ts";
 import { type IntegrationSettings, loadIntegrations } from "./up-integrations.ts";
-import { wireMcp } from "./up-mcp.ts";
+import { remoteMcpAccess, wireMcp } from "./up-mcp.ts";
 import type { McpGatewayRuntime } from "./up-mcp-docker.ts";
 import {
   agentStagesOf,
@@ -158,13 +160,14 @@ import {
   type ServeWorkersRuntime,
   type ServingWorkers,
   serveWorkersAccess,
+  serveWorkersMcp,
   startServeWorkers,
-  tailnetHosts,
   teamDirectory,
   teamOptions,
 } from "./up-serve-workers.ts";
 import { runTelemetry } from "./up-telemetry.ts";
 import { upConnection } from "./up-verify.ts";
+import { wireWebTls } from "./up-web-tls.ts";
 
 /** What tests (and later adapters) can replace. Everything has a production default. */
 export interface AgentsRuntime {
@@ -808,14 +811,21 @@ export async function prepareAgents(input: {
         now,
       });
       sandboxes.useMcp?.({ gateway: mcp.gateway, resolveSecret: mcp.resolveSecret });
-      if (plan)
-        warn(
-          "MCP: agents run on workers here, and a worker's sandbox can't reach this coordinator's MCP gateway yet; profiles with MCP servers run without them on workers",
-        );
     } catch (error) {
       await stopProxies();
       return fail(`MCP: ${error instanceof Error ? error.message : String(error)}`);
     }
+  // MCP on a team's workers (P2-F48): each lease's run token rides its handover, and factory-net's
+  // data plane forwards the worker's `/mcp` to the gateway's TLS front. `lease` runs at claim time,
+  // after the scheduler exists.
+  const workerMcp =
+    plan && mcp
+      ? serveWorkersMcp({
+          mint: remoteMcpAccess(mcp),
+          lease: (id) => scheduler.workers.lease(id),
+          gateway: mcp.gateway,
+        })
+      : undefined;
 
   // 8. Gate passes, agent stages, the scheduler, the coordinator.
   const judge = rt.judge ?? judgeFrom(env);
@@ -830,11 +840,8 @@ export async function prepareAgents(input: {
           error: { code: "config_missing", message: "the run's configuration isn't stored" },
         };
       const config = engine.config(view.configDigest) as CompiledWorkflow;
-      const def = config.definition.spec.stages.find((s) => s.id === stage.id);
-      const runner =
-        (def && "runner" in def && typeof def.runner === "string" ? def.runner : undefined) ??
-        config.definition.spec.defaults?.runner ??
-        config.factoryDefaults.runner;
+      // A fanout branch's pass uses its own stage's runner, the merge pass the fanout's (P2-R3a M5).
+      const runner = passRunner(config, stage);
       return {
         ok: true,
         value: { gates: config.gates, runners: config.runners, ...(runner ? { runner } : {}) },
@@ -945,6 +952,10 @@ export async function prepareAgents(input: {
     now,
     ...(rt.liveGraceMs === undefined ? {} : { graceMs: rt.liveGraceMs }),
   });
+  // The integrator's bare caches and scratch clones live under the state directory; a crash's
+  // leftover scratch goes before anything integrates (P2-R3b L14).
+  const integrateDir = join(input.stateDir, "integrate");
+  await sweepGitIntegrationScratch(integrateDir);
   const scheduler = createScheduler({
     engine,
     executor,
@@ -967,6 +978,7 @@ export async function prepareAgents(input: {
               gitProxy: gitProxy as GitProxy,
               gitCredential,
               model: modelProxy.leaseTokens({ runConfig, judgeCatalog, authorLogin: bot.login }),
+              ...(workerMcp ? { mcp: workerMcp } : {}),
             }),
             ...(mcp ? { broker: mcp.leaseAccess } : {}),
           },
@@ -986,6 +998,7 @@ export async function prepareAgents(input: {
       proxy: gitProxy as GitProxy,
       cloneUrl,
       gitCredential,
+      cacheDir: integrateDir,
     }),
     onError: (error) =>
       warn(`scheduler: ${error instanceof Error ? error.message : String(error)}`),
@@ -1092,6 +1105,7 @@ export async function prepareAgents(input: {
         heartbeatMs: Math.max(1000, rt.heartbeatMs ?? Math.floor((rt.leaseTtlMs ?? 60_000) / 3)),
         log: (line) => warn(line),
         warn,
+        ...(workerMcp ? { mcp: workerMcp } : {}),
       });
     } catch (error) {
       intakeStop.abort();
@@ -1119,15 +1133,21 @@ export async function prepareAgents(input: {
   }
 
   // The web app on the tailnet (`--web-port`), behind factory-net, answering only its own names.
+  // Over HTTPS when `integrations.web.https` says where its certificate comes from (P2-F55): web
+  // push on phones needs a secure origin.
   let webTailnet: NonNullable<TeamOptions["tailnet"]> | undefined;
+  let webOrigin: string | undefined;
   if (plan?.tailnet && args.webPort !== undefined) {
     try {
-      webTailnet = {
+      const web = await wireWebTls({
         net: plan.tailnet.net,
         stateDir: input.stateDir,
         port: args.webPort,
-        hosts: await tailnetHosts(plan.tailnet.net, args.webPort),
-      };
+        configDir: factoryDir,
+        ...(configured?.web?.https ? { https: configured.web.https } : {}),
+      });
+      webTailnet = web.listener;
+      webOrigin = web.origin;
     } catch (error) {
       await serving?.close();
       intakeStop.abort();
@@ -1140,8 +1160,7 @@ export async function prepareAgents(input: {
 
   // 11b. People (P2-31) and push intake (P2-34), once the coordinator and the team's listeners
   // exist. Slack's links point at the web app where teammates reach it: the tailnet's.
-  const webHost = webTailnet?.hosts.find((h) => h.includes(".")) ?? webTailnet?.hosts[0];
-  const webBaseUrl = webHost ? `http://${webHost}` : `http://127.0.0.1:${args.port}`;
+  const webBaseUrl = webOrigin ?? `http://127.0.0.1:${args.port}`;
   if (integrations.slack && !plan)
     warn(
       "Slack: a solo factory's Slack app knows nobody (only a team's directory links Slack accounts, after factory team init on a --serve-workers coordinator), so its cards, commands and mentions come from people it doesn't admit",
@@ -1153,10 +1172,12 @@ export async function prepareAgents(input: {
   let people: Awaited<ReturnType<typeof wirePeople>> | undefined;
   let pushIntake: Awaited<ReturnType<NonNullable<typeof pushWiring>["start"]>> | undefined;
   try {
-    if (integrations.slack || integrations.webPush) {
+    // Outbound webhooks alone start notifications too (P2-R3a H3, P2-F50).
+    if (integrations.slack || integrations.webPush || integrations.webhooks?.length) {
       const slack = integrations.slack;
       people = await wirePeople({
         stateDir: input.stateDir,
+        webhooks: integrations.webhooks ?? [],
         owner,
         webBaseUrl,
         source,

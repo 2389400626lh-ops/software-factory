@@ -139,16 +139,7 @@ async function ownerCall(harness: Harness, method: string, path: string, body?: 
 
 const hasGit = spawnSync("git", ["--version"]).status === 0;
 
-/**
- * Wave 3b guard (P2-F45, for the lead to remove when P2-F48 lands): the dispatcher now gives an
- * attempt whose profile names MCP servers only to a worker whose hello says `mcp: true`
- * (`WorkerHello.mcp`). This test's worker says so only once P2-F48 makes `factory worker` reach
- * the coordinator's MCP gateway; until then its attempt waits for such a worker, and the test
- * would time out. Delete this constant and its use below with P2-F48's worker change.
- */
-const WORKERS_REACH_MCP = false;
-
-it.skipIf(!hasGit || !WORKERS_REACH_MCP)(
+it.skipIf(!hasGit)(
   "takes a Sentry issue through a worker, a Slack approval and MCP's connection check to a merged pull request",
   async () => {
     const socket = await fakeSocketModeServer();
@@ -225,8 +216,8 @@ it.skipIf(!hasGit || !WORKERS_REACH_MCP)(
       const runId = runs[0]?.id as string;
       expect(runs[0]?.workItem).toMatchObject({ title: "Checkout failed" });
 
-      // 3. Its connection check passes; a worker claims the attempt and pushes.
-      await harness.worker("a");
+      // 3. Its connection check passes; a worker that offers MCP claims the attempt and pushes.
+      await harness.worker("a", "push", { mcp: true });
       // 4. The pull request, and the review offered to the approver on Slack.
       const review = await harness.until(
         () => harness.detail(runId),
