@@ -424,9 +424,10 @@ describe("R3d L1: a branch starts with the blackboard's newest page, and the cur
     const total = BLACKBOARD_PAGE * 2 + 20;
     const digests: string[] = [];
     for (let i = 1; i <= total; i++) {
+      const previous = digests.at(-1);
       const r = await c.dispatcher.blackboard.append("alice-mbp", a.lease.fence, {
         text: `Note ${i}.`,
-        ...(digests.length === 0 ? {} : { previousDigest: digests.at(-1) }),
+        ...(previous === undefined ? {} : { previousDigest: previous }),
       });
       if (!r.ok) throw new Error(JSON.stringify(r));
       digests.push(r.value.digest);
