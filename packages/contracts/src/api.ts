@@ -385,6 +385,12 @@ export const TEAM_API_ROUTES = {
    * kept only as a digest.
    */
   factoryMcpSessions: `${API_PREFIX}/factory-mcp/sessions`,
+  /**
+   * POST a `FactoryMcpSessionRevoke` (Wave 3c, P2-R3e N5): ends a Factory MCP session and every
+   * child it made. The same channels as `factoryMcpSessions`. 204, also for a token already ended
+   * or never issued, so the answer says nothing about which tokens exist.
+   */
+  factoryMcpSessionRevoke: `${API_PREFIX}/factory-mcp/sessions/revoke`,
   /** GET: the coordinator's VAPID public key for web push (`PushKeyResponse`); 404 when web push is off. */
   pushKey: `${API_PREFIX}/push/key`,
   /**
@@ -458,6 +464,9 @@ export type FactoryMcpSessionRequest = {
   /** How long the session lives, at most 8 hours. Default 1 hour. */
   ttlSeconds?: number;
 };
+
+/** POST `TEAM_API_ROUTES.factoryMcpSessionRevoke`: the bearer to end, as it was issued. */
+export type FactoryMcpSessionRevoke = { token: string };
 
 /** The session a `FactoryMcpSessionRequest` made. Shown once; never logged. */
 export type FactoryMcpSessionResponse = {

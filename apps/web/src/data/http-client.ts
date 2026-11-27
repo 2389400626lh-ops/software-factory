@@ -112,6 +112,7 @@ export const TEAM_ROUTES = {
   connect: "/api/v0/connections/:server/:scope/:flow",
   connections: "/api/v0/connections",
   factoryMcpSessions: "/api/v0/factory-mcp/sessions",
+  factoryMcpSessionRevoke: "/api/v0/factory-mcp/sessions/revoke",
   pushKey: "/api/v0/push/key",
   pushSubscriptions: "/api/v0/push/subscriptions",
   pushSubscription: "/api/v0/push/subscriptions/:id",
