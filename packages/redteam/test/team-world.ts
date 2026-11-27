@@ -744,10 +744,43 @@ export async function startTeamWorld(options: { leaseTtlMs?: number; heartbeatMs
       };
     }
 
+    /**
+     * An honest attempt of `runId` by `worker`: claims until it holds one, pushes a commit that
+     * adds `file`, and reports the pushed head.
+     */
+    async function work(by: AttackWorker, runId: string, file: string) {
+      const hello = await by.hello();
+      if (!hello.ok) throw new Error(`hello refused: ${JSON.stringify(hello)}`);
+      const claimed = await until(
+        () => by.claim(`claim-${randomBytes(6).toString("hex")}`, 2000),
+        (r) => !r.ok || r.value !== null,
+        `${by.node} being offered an attempt of ${runId}`,
+      );
+      if (!claimed.ok || !claimed.value)
+        throw new Error(`claim refused: ${JSON.stringify(claimed)}`);
+      const assignment = claimed.value;
+      if (assignment.request.runId !== runId)
+        throw new Error(`${by.node} was offered ${assignment.request.runId}, not ${runId}`);
+      const pushed = await push(
+        assignment.access.git?.remoteUrl as string,
+        assignment.request.pushRef as string,
+        file,
+      );
+      if (!pushed.ok) throw new Error(`push failed: ${pushed.error}`);
+      const reported = await by.service.report(
+        by.node,
+        assignment.lease.fence,
+        submitted(assignment, pushed.head),
+      );
+      if (!reported.ok) throw new Error(`report refused: ${JSON.stringify(reported)}`);
+      return { assignment, head: pushed.head };
+    }
+
     let closed = false;
     return {
       dir,
       stateDir,
+      work,
       forge,
       started,
       agents,
