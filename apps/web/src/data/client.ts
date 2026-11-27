@@ -10,12 +10,16 @@ import type {
   ActionRefusal,
   Binding,
   CostEstimate,
+  DirectoryResponse,
   LedgerEntry,
+  NodeSummary,
+  NodeView,
   PlanComment,
   WorkflowsResponse,
   WorkItem,
   WorkItemCreateRequest,
 } from "@agentrail/contracts";
+import type { Viewer } from "../model/access.ts";
 import type { ApprovalBlocker, Channel } from "../model/approval.ts";
 import type { RunEvent } from "../model/events.ts";
 import type { Decision, InboxItem, Principal, RunDetail, RunSummary } from "../model/types.ts";
@@ -65,7 +69,11 @@ export type RunAction =
   | { kind: "pause" }
   | { kind: "resume" }
   | { kind: "cancel"; reason?: string }
-  | { kind: "retry" };
+  /**
+   * Try again. With `effect` (a run blocked as `outcome_unknown`, ADR-0018): re-request that
+   * effect under its own idempotency key, after a lookup, so it can't happen twice.
+   */
+  | { kind: "retry"; effect?: string };
 
 /** Where the data comes from: the demo fixtures or a running `factory up`. */
 export type DataSource = "fixtures" | "api";
@@ -94,6 +102,12 @@ export type Capabilities = {
    * a verify-only server, which shows no agent screens or actions.
    */
   agents: boolean;
+  /**
+   * Phase 2: why deciding or acting is missing for this viewer when the reason is theirs, not the
+   * server's: their role, or a read-only replica (`model/access.ts`, `narrow`). Absent in solo
+   * mode. Screens say it instead of `NOT_AVAILABLE`.
+   */
+  why?: { decide?: string; act?: string };
 };
 
 export const ALL_ACTIONS: ReadonlySet<RunAction["kind"]> = new Set<RunAction["kind"]>([
@@ -183,4 +197,24 @@ export interface FactoryClient {
   listWorkflows(): Promise<WorkflowsResponse>;
   /** One stored blob by `sha256:<hex>`; only blobs a run's events reference are served */
   getBlob(hash: string): Promise<Result<BlobText>>;
+
+  // Phase 2: people, roles and nodes (ADR-0015, ADR-0013). Solo mode has none of them.
+
+  /**
+   * Who the signed-in person is to the factory: solo (Phase 1: may do everything) or a team
+   * member with roles and the actions they permit (`MeResponse.can`).
+   */
+  viewer(): Viewer;
+  /**
+   * The node that answered (`HealthResponse.node`), asked again on each call so a replica's
+   * staleness stays current. Undefined: a solo or Phase 1 server.
+   */
+  node(): Promise<NodeView | undefined>;
+  /** Team mode: the directory. `view: "full"` (with identities) only for those who may see them */
+  getDirectory(): Promise<Result<DirectoryResponse>>;
+  /** Team mode, maintainers: the workers and replicas the coordinator knows, live */
+  listNodes(): Promise<Result<NodeSummary[]>>;
 }
+
+/** What the team calls answer in solo mode, where there is no team. */
+export const NO_TEAM = "This factory runs solo: it has no team. `factory team init` starts one.";

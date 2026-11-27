@@ -1,57 +1,42 @@
 /**
  * App shell: nav, Team/Mine switch, running-now pill, ⌘K command menu and the theme toggle.
  * Composed from affectUI's SegmentedControl, RunningNow, CommandMenu, IconButton, Kbd and Toaster.
+ *
+ * Phase 2, in team mode only: the Team and Nodes entries, who you are signed in as with your
+ * roles, and on a read replica the banner saying how stale it is (ADR-0015, ADR-0013). Solo mode
+ * shows none of them.
  */
 import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
+import { ReplicaBannerView } from "@/components/team/ReplicaBanner";
 import { Badge } from "@/components/ui/badge";
 import { IconButton } from "@/components/ui/icon-button";
 import { Kbd } from "@/components/ui/kbd";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Toaster } from "@/components/ui/toaster";
 import { Tooltip } from "@/components/ui/tooltip";
-import type { Capabilities, ConnectionState } from "@/data/client";
-import { useConnection, useFactory, useInbox, useMe, usePeople, useRuns } from "@/data/react";
+import type { ConnectionState } from "@/data/client";
+import {
+  useConnection,
+  useFactory,
+  useInbox,
+  useMe,
+  useNode,
+  useNow,
+  usePeople,
+  useRuns,
+  useViewer,
+} from "@/data/react";
+import { replicaBanner, type Viewer } from "@/model/access";
 import type { Scope } from "@/model/inbox";
 import { filterScope } from "@/model/inbox";
 import { isFinal } from "@/model/states";
 import { usePrefs } from "@/theme/prefs";
 import { CommandPalette } from "./CommandPalette";
+import { navItems } from "./nav.ts";
 import { RunningPill } from "./RunningPill";
 
-export type NavPath =
-  | "/"
-  | "/runs"
-  | "/work-items"
-  | "/workflows"
-  | "/review"
-  | "/insights"
-  | "/runners"
-  | "/connections";
-
-type NavItem = {
-  to: NavPath;
-  label: string;
-  count?: "inbox" | "runs" | "review";
-  section?: "settings";
-  /** Shown only when the client has this */
-  needs?: "catalog" | "ledger" | "workItems" | "workflows";
-};
-
-const NAV: NavItem[] = [
-  { to: "/", label: "Needs you", count: "inbox" },
-  { to: "/runs", label: "Runs", count: "runs" },
-  { to: "/work-items", label: "Work items", needs: "workItems" },
-  { to: "/workflows", label: "Workflows", needs: "workflows" },
-  { to: "/review", label: "Review queue", count: "review", needs: "catalog" },
-  { to: "/insights", label: "Insights", needs: "ledger" },
-  { to: "/runners", label: "Runners", section: "settings", needs: "catalog" },
-  { to: "/connections", label: "Connections", section: "settings", needs: "catalog" },
-];
-
-/** The nav entries this client can serve. */
-export const navItems = (caps: Capabilities): NavItem[] =>
-  NAV.filter((n) => n.needs === undefined || caps[n.needs]);
+export { type NavPath, navItems } from "./nav.ts";
 
 const CONNECTION_LABEL: Record<ConnectionState, string> = {
   live: "live",
@@ -64,6 +49,7 @@ const CONNECTION_LABEL: Record<ConnectionState, string> = {
 function DataSourceBadge() {
   const { client, demoReason, serverVersion } = useFactory();
   const connection = useConnection();
+  const node = useNode();
   if (client.source === "fixtures")
     return (
       <Tooltip content={demoReason ? `Demo data: ${demoReason}` : "Demo data"} side="right">
@@ -75,7 +61,8 @@ function DataSourceBadge() {
   const s = connection === "live" ? "pass" : connection === "offline" ? "fail" : "running";
   return (
     <span className="sf-nav__env sf-muted" data-source="api">
-      local{serverVersion ? ` · v${serverVersion}` : ""}
+      {node && node.role !== "solo" ? node.role : "local"}
+      {serverVersion ? ` · v${serverVersion}` : ""}
       {client.capabilities.agents ? "" : " · verify-only"} ·{" "}
       <span className="sf-s" data-s={s}>
         {CONNECTION_LABEL[connection]}
@@ -119,8 +106,9 @@ export function Shell() {
   const { theme, toggleTheme, scope, setScope } = usePrefs();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const me = useMe();
+  const viewer = useViewer();
   const { client } = useFactory();
-  const nav = navItems(client.capabilities);
+  const nav = navItems(client.capabilities, viewer);
   const inbox = useInbox();
   const runs = useRuns();
   const path = useRouterState({ select: (s) => s.location.pathname });
@@ -181,6 +169,7 @@ export function Shell() {
             </li>
           ))}
         </ul>
+        <SignedIn viewer={viewer} />
         <ActingAs />
       </nav>
       <div className="sf-main">
@@ -215,6 +204,7 @@ export function Shell() {
             />
           </div>
         </header>
+        <ReplicaBanner />
         <main id="main" className="sf-content" tabIndex={-1}>
           <Outlet />
         </main>
@@ -231,6 +221,37 @@ export function Shell() {
       <Toaster position="bottom-right" />
     </div>
   );
+}
+
+const VIA: Record<NonNullable<Viewer["via"]>, string> = {
+  loopback: "this machine",
+  owner_socket: "the owner's socket",
+  owner_session: "factory login",
+  tailnet: "the tailnet",
+  github_session: "GitHub",
+};
+
+/** Team mode: who you are signed in as, your roles and how the factory knows it was you. */
+function SignedIn({ viewer }: { viewer: Viewer }) {
+  const me = useMe();
+  if (viewer.mode !== "team") return null;
+  return (
+    <p className="sf-signedin" data-signed-in={viewer.id}>
+      <span>{me.name}</span>
+      <span className="sf-muted">
+        {viewer.roles.length > 0 ? viewer.roles.join(", ") : "no role"}
+        {viewer.via ? ` · via ${VIA[viewer.via]}` : ""}
+      </span>
+    </p>
+  );
+}
+
+/** The replica banner, from the node that answered; nothing on a coordinator or a solo factory. */
+function ReplicaBanner() {
+  const node = useNode();
+  const now = useNow(5_000);
+  const banner = replicaBanner(node, now);
+  return banner ? <ReplicaBannerView banner={banner} /> : null;
 }
 
 /** Fixture-only: switch who you are, to try separation of duties and quorum. */

@@ -13,7 +13,7 @@
  * domain on the same store; `sync()` (or `pollMs`) picks those events up.
  */
 import { type Actor, type FactoryEvent, type Principal, validate } from "@agentrail/contracts";
-import { type Domain, engine } from "@agentrail/core";
+import { type Domain, type EngineOptions, engine } from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
 import type { PolicyBook } from "./projection.ts";
 import { projectionSource, type ReadModelSource } from "./source.ts";
@@ -36,6 +36,7 @@ type Body = { type: string; typeVersion: number; payload: Json };
 export interface CoreSourceOptions {
   /** The local node id that appends (default "local"). */
   node?: string;
+  identity?: EngineOptions["identity"];
   owner?: Principal;
   /** Also re-read the log on this interval, for writers that bypass `append`. 0 disables. */
   pollMs?: number;
@@ -63,6 +64,7 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
     options.node ?? "local",
     passThrough as never,
     () => at ?? Date.now(),
+    options.identity ? { identity: options.identity } : {},
   );
   let cursor: number | string = 0;
   let skipped = 0;
@@ -134,6 +136,11 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
   const source: ReadModelSource = inner.source;
   return {
     ...source,
+    snapshot: () =>
+      store.transaction(async (tx) => ({
+        events: await tx.history(),
+        projections: await tx.projectionRows(),
+      })),
     append,
     sync,
     /** Non-catalog events the log holds (engine bookkeeping), which the API does not expose. */

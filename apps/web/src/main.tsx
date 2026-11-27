@@ -1,9 +1,10 @@
 import { RouterProvider } from "@tanstack/react-router";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { AccessRefused } from "@/components/team/AccessRefused";
 import { createFixtureClient } from "@/data/fixture-client";
-import { FactoryProvider } from "@/data/react";
-import { selectClient } from "@/data/select";
+import { FactoryProvider, NodeProvider } from "@/data/react";
+import { fixtureMode, selectClient } from "@/data/select";
 import type { EventSourceFactory } from "@/data/sse";
 import { holdStillWhileHidden } from "@/lib/still";
 import { applyTheme, initialTheme, PrefsProvider } from "@/theme/prefs";
@@ -33,15 +34,36 @@ selectClient({
   if (selection.source === "api") {
     tree = (
       <FactoryProvider client={selection.client} serverVersion={selection.version}>
-        <RouterProvider router={router} />
+        <NodeProvider>
+          <RouterProvider router={router} />
+        </NodeProvider>
       </FactoryProvider>
     );
+  } else if (selection.source === "refused") {
+    tree = (
+      <AccessRefused
+        access={selection.access}
+        health={selection.health}
+        fetchHealth={() =>
+          window
+            .fetch("/api/v0/health", { headers: { accept: "application/json" } })
+            .then((r) => (r.ok ? r.json() : undefined))
+        }
+        reload={() => window.location.reload()}
+      />
+    );
   } else {
-    const client = createFixtureClient({ now: Date.now(), latency: 120 });
+    const client = createFixtureClient({
+      now: Date.now(),
+      latency: 120,
+      ...fixtureMode(window.location.search),
+    });
     client.startLive();
     tree = (
       <FactoryProvider client={client} controls={client} demoReason={selection.reason}>
-        <RouterProvider router={router} />
+        <NodeProvider>
+          <RouterProvider router={router} />
+        </NodeProvider>
       </FactoryProvider>
     );
   }

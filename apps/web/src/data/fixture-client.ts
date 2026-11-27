@@ -3,7 +3,25 @@
  * candidate finishing, gates completing) through the same event reducer Phase 1 will use, and it
  * re-checks every decision with the model's safety rules, as the real server must.
  */
-import type { Principal as ContractPrincipal, WorkItem } from "@agentrail/contracts";
+import type {
+  AccessAction,
+  AccessError,
+  Principal as ContractPrincipal,
+  NodeView,
+  WorkItem,
+} from "@agentrail/contracts";
+import {
+  accessMessage,
+  actionsOf,
+  isReplica,
+  may,
+  mayAct,
+  maySeeIdentities,
+  maySeeNodes,
+  needOf,
+  soloViewer,
+  type Viewer,
+} from "../model/access.ts";
 import { checkApproval, frictionFor } from "../model/approval.ts";
 import { checkBulkApprove } from "../model/bulk.ts";
 import { applyRunEvent, type ReduceContext, type RunEvent } from "../model/events.ts";
@@ -14,6 +32,7 @@ import {
   type DecideInput,
   type FactoryClient,
   FULL_CAPABILITIES,
+  NO_TEAM,
   type Result,
   type RunAction,
   type Unsubscribe,
@@ -21,7 +40,8 @@ import {
 } from "./client.ts";
 import { toInboxItem, toRunDetail, toRunSummary } from "./contract-map.ts";
 import { type ActionOutcome, createDemoBackend } from "./demo/backend.ts";
-import { OWNER as DEMO_OWNER } from "./demo/scenarios.ts";
+import { OWNER as DEMO_OWNER, demoRuns, type Log, outcomeUnknownRun } from "./demo/scenarios.ts";
+import { DEMO_DIRECTORY, demoDirectory, demoNodes, demoNodeView, demoRoles } from "./demo/team.ts";
 import { type FixtureOptions, generateFixtures } from "./fixtures.ts";
 import { createRng } from "./rng.ts";
 
@@ -63,6 +83,13 @@ export type FixtureClientOptions = FixtureOptions & {
   scheduler?: Scheduler;
   /** Simulated server latency in ms (0 in tests) */
   latency?: number;
+  /**
+   * Phase 2: a team (roles, the directory, nodes; ADR-0015) instead of solo, and the node the
+   * demo answers as (a read replica, stale or still copying history; ADR-0013). Absent: solo,
+   * exactly as before.
+   */
+  team?: boolean;
+  node?: "replica" | "copying";
 };
 
 const SUMMARY_KEYS = [
@@ -113,8 +140,94 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
   let actingAs = fixtures.me;
   // The agent runs (Milestone 1b) live in a backend that speaks the API's own shapes; this client
   // maps its answers exactly as the HTTP client maps a server's
-  const agent = createDemoBackend({ now: () => scheduler.now() });
-  const viewer = (): ContractPrincipal => {
+  const team = opts.team === true || opts.node !== undefined;
+  // The team demo adds Phase 2's run blocked as outcome_unknown; the solo demo stays as it was
+  const log: Log = { next: 1 };
+  const agent = team
+    ? createDemoBackend({
+        now: () => scheduler.now(),
+        log,
+        runs: [...demoRuns(scheduler.now(), log), outcomeUnknownRun(scheduler.now(), log)],
+      })
+    : createDemoBackend({ now: () => scheduler.now() });
+  const nodeView = (): NodeView | undefined =>
+    team ? demoNodeView(opts.node ?? "coordinator", scheduler.now()) : undefined;
+  /** The acting person as the factory sees them: solo, or their directory roles (ADR-0015). */
+  const viewerNow = (): Viewer => {
+    if (!team) return soloViewer(actingAs);
+    const roles = demoRoles(actingAs);
+    const user = DEMO_DIRECTORY.users.find((u) => u.id === actingAs);
+    const identity = user?.identities.find((i) => i.kind === "tailnet");
+    return {
+      mode: "team",
+      id: actingAs,
+      roles,
+      can: actionsOf(roles),
+      via: actingAs === DEMO_DIRECTORY.owner ? "owner_session" : "tailnet",
+      ...(identity ? { identity } : {}),
+    };
+  };
+  let viewerCache: { id: string; viewer: Viewer } | undefined;
+  const currentViewer = (): Viewer => {
+    // The same object while the acting person stays, for useSyncExternalStore
+    if (viewerCache?.id !== actingAs) viewerCache = { id: actingAs, viewer: viewerNow() };
+    return viewerCache.viewer;
+  };
+  /** What the server would refuse before any action rule (401/403), as the HTTP client says it. */
+  const refusal = (need: AccessAction | "any_run_action", ok: boolean): Result | undefined => {
+    const node = nodeView();
+    if (isReplica(node)) {
+      const e: AccessError = {
+        ok: false,
+        error: "read-only replica",
+        code: "read_only_replica",
+        coordinator: {
+          node: node?.coordinator ?? "coordinator",
+          ...(node?.coordinatorUrl ? { url: node.coordinatorUrl } : {}),
+        },
+      };
+      return { ok: false, error: accessMessage(e) };
+    }
+    if (ok) return undefined;
+    const needs: Record<string, AccessError["needs"]> = {
+      "approvals.decide": ["approver"],
+      "work_items.create": ["requester"],
+      "gates.operate": ["maintainer"],
+      "runs.revert": ["approver"],
+      "runs.act_own": ["requester", "maintainer"],
+      "connections.manage": ["admin"],
+      any_run_action: ["maintainer"],
+    };
+    return {
+      ok: false,
+      error: accessMessage({
+        ok: false,
+        error: "role required",
+        code: need === "any_run_action" ? "not_own_run" : "role_required",
+        ...(needs[need] ? { needs: needs[need] } : {}),
+      }),
+    };
+  };
+  const requesterOf = (runId: string): string | undefined =>
+    agent.detail(runId, principal())?.run.requester?.id ?? runs.get(runId)?.requesterId;
+  const actRefusal = (runId: string, action: RunAction): Result | undefined => {
+    if (!team) return undefined;
+    const v = currentViewer();
+    const ok = mayAct(v, action.kind, requesterOf(runId) ?? "");
+    // Someone else's run, for a requester; no role that acts on runs at all, for anyone else
+    const steer = needOf(action.kind) === "runs.act_own";
+    return refusal(
+      steer ? (may(v, "runs.act_own") ? "any_run_action" : "runs.act_own") : needOf(action.kind),
+      ok,
+    );
+  };
+  const decideRefusal = (runId: string): Result | undefined => {
+    if (!team) return undefined;
+    const v = currentViewer();
+    const own = requesterOf(runId) === v.id;
+    return refusal("approvals.decide", may(v, "approvals.decide") || own);
+  };
+  const principal = (): ContractPrincipal => {
     const p = people.get(actingAs) as Principal;
     return { kind: p.kind === "user" ? "user" : "bot", id: p.id, displayName: p.name };
   };
@@ -502,7 +615,7 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     listPeople: () => wait(clone(fixtures.people)),
     listInbox: () =>
       wait([
-        ...agent.inbox(viewer()).map(toInboxItem),
+        ...agent.inbox(principal()).map(toInboxItem),
         ...clone(deriveInbox([...runs.values()], people)),
       ]),
     listRuns: () =>
@@ -511,7 +624,7 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
         ...[...runs.values()].map((r) => clone(toSummary(r))),
       ]),
     getRun(id) {
-      const detail = agent.detail(id, viewer());
+      const detail = agent.detail(id, principal());
       if (detail) return wait(toRunDetail(detail, people));
       return wait(runs.has(id) ? clone(runs.get(id) as RunDetail) : null);
     },
@@ -538,10 +651,12 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     },
     diffViewed: (runId) => wait(viewed(runId)),
     decide(input) {
+      const no = decideRefusal(input.runId);
+      if (no) return wait(no);
       if (!agent.has(input.runId)) return wait(decideNow(input));
       const mapped = toDecideRequest(input);
       if (!mapped.ok) return wait(mapped);
-      const r = outcome(agent.act(input.runId, mapped.request, viewer()));
+      const r = outcome(agent.act(input.runId, mapped.request, principal()));
       if (r.ok) {
         touched(input.runId);
         settle(input.runId);
@@ -580,18 +695,24 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
       return wait({ ok: true as const, value: { approved } });
     },
     act(runId, action) {
+      const no = actRefusal(runId, action);
+      if (no) return wait(no);
       if (!agent.has(runId)) return wait(actNow(runId, action));
       const mapped = toActionRequest(action);
       if (!mapped.ok) return wait(mapped);
-      const r = outcome(agent.act(runId, mapped.request, viewer()));
+      const r = outcome(agent.act(runId, mapped.request, principal()));
       if (r.ok) touched(runId);
       return wait(r);
     },
     listWorkItems: () => wait([...agent.workItems(), ...legacyWorkItems()]),
     createWorkItem(request) {
+      if (team) {
+        const no = refusal("work_items.create", may(currentViewer(), "work_items.create"));
+        if (no) return wait(no as Result<never>);
+      }
       if (request.title.trim().length === 0)
         return wait({ ok: false as const, error: "Give the work item a title" });
-      const made = agent.createWorkItem(request, viewer());
+      const made = agent.createWorkItem(request, principal());
       touched(made.runId);
       return wait({
         ok: true as const,
@@ -610,6 +731,26 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
               error: "This content isn't stored (it was deleted, or no run refers to it)",
             },
       );
+    },
+    viewer: currentViewer,
+    node: () => wait(nodeView()),
+    getDirectory() {
+      if (!team) return wait({ ok: false as const, error: NO_TEAM });
+      return wait({ ok: true as const, value: demoDirectory(maySeeIdentities(currentViewer())) });
+    },
+    listNodes() {
+      if (!team) return wait({ ok: false as const, error: NO_TEAM });
+      if (!maySeeNodes(currentViewer()))
+        return wait({
+          ok: false as const,
+          error: accessMessage({
+            ok: false,
+            error: "role required",
+            code: "role_required",
+            needs: ["maintainer"],
+          }),
+        });
+      return wait({ ok: true as const, value: demoNodes(scheduler.now()) });
     },
     setActingAs(userId) {
       if (!people.has(userId)) return;

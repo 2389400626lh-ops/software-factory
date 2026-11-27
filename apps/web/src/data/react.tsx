@@ -4,7 +4,13 @@
  * coalesced: a burst of events while a load is in flight causes one more load, not one per event.
  */
 
-import type { LedgerEntry, WorkflowsResponse } from "@agentrail/contracts";
+import type {
+  DirectoryResponse,
+  LedgerEntry,
+  NodeSummary,
+  NodeView,
+  WorkflowsResponse,
+} from "@agentrail/contracts";
 import {
   createContext,
   type ReactNode,
@@ -16,12 +22,15 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { narrow, type Viewer } from "@/model/access";
 import type { RunEvent } from "@/model/events";
 import type { InboxItem, Principal, RunDetail, RunSummary } from "@/model/types";
 import type {
   BlobText,
+  Capabilities,
   ConnectionState,
   FactoryClient,
+  Result,
   Unsubscribe,
   WorkItemRow,
 } from "./client.ts";
@@ -66,6 +75,83 @@ export function useMe(): Principal {
     [controls],
   );
   return useSyncExternalStore(subscribe, client.me, client.me);
+}
+
+/** The signed-in person's mode, roles and permitted actions (ADR-0015); solo in Phase 1. */
+export function useViewer(): Viewer {
+  const { client, controls } = useFactory();
+  const subscribe = useCallback(
+    (cb: () => void) => controls?.subscribeSession(cb) ?? (() => {}),
+    [controls],
+  );
+  return useSyncExternalStore(subscribe, client.viewer, client.viewer);
+}
+
+/** How often the node that answered is asked again: a replica's staleness changes by itself. */
+export const NODE_POLL_MS = 15_000;
+
+const NodeContext = createContext<NodeView | undefined>(undefined);
+
+/**
+ * Asks the node that answered (`HealthResponse.node`) now and every `NODE_POLL_MS`, for the
+ * replica banner and the buttons a replica can't offer. Wraps the app once, in the shell. A solo
+ * or Phase 1 server names no node and never becomes a replica, so it is asked once.
+ */
+export function NodeProvider({ children }: { children: ReactNode }) {
+  const { client } = useFactory();
+  const [node, setNode] = useState<NodeView | undefined>(undefined);
+  useEffect(() => {
+    let alive = true;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const ask = () =>
+      client.node().then(
+        (n) => {
+          if (!alive) return;
+          setNode(n);
+          if (n === undefined || n.role === "solo") {
+            if (timer !== undefined) clearInterval(timer);
+            timer = undefined;
+          } else if (timer === undefined) timer = setInterval(ask, NODE_POLL_MS);
+        },
+        () => {},
+      );
+    void ask();
+    return () => {
+      alive = false;
+      if (timer !== undefined) clearInterval(timer);
+    };
+  }, [client]);
+  return <NodeContext.Provider value={node}>{children}</NodeContext.Provider>;
+}
+
+/** The node that answered; undefined on a solo or Phase 1 server (and before the first answer). */
+export function useNode(): NodeView | undefined {
+  return useContext(NodeContext);
+}
+
+/**
+ * What this client can do, as this viewer on this node may use it, for one run (by its recorded
+ * requester) or runs in general. Solo mode: `client.capabilities` itself, unchanged.
+ */
+export function useCaps(requesterId?: string): Capabilities {
+  const { client } = useFactory();
+  const viewer = useViewer();
+  const node = useNode();
+  return useMemo(
+    () => narrow(client.capabilities, viewer, node, requesterId),
+    [client.capabilities, viewer, node, requesterId],
+  );
+}
+
+/** `useCaps` for many runs at once (Inbox rows): one function, by requester. */
+export function useCapsFor(): (requesterId: string | undefined) => Capabilities {
+  const { client } = useFactory();
+  const viewer = useViewer();
+  const node = useNode();
+  return useCallback(
+    (requesterId) => narrow(client.capabilities, viewer, node, requesterId ?? ""),
+    [client.capabilities, viewer, node],
+  );
 }
 
 type Live<T> = {
@@ -225,6 +311,46 @@ export function useBlob(hash: string | undefined): BlobState {
     };
   }, [client, hash]);
   return state;
+}
+
+/** A Result-returning read as a live value: `data` on success, `error` with its sentence. */
+function unwrap<T>(read: () => Promise<Result<T>>): () => Promise<T> {
+  return () =>
+    read().then((r) => {
+      if (!r.ok) throw new Error(r.error);
+      return r.value;
+    });
+}
+
+/** Team mode: the directory, reloaded when events arrive (a directory change is an event too). */
+export function useDirectory(): Live<DirectoryResponse> {
+  const { client } = useFactory();
+  const sub = useCallback((cb: (e: RunEvent) => void) => client.subscribe(cb), [client]);
+  return useLive(
+    unwrap(() => client.getDirectory()),
+    sub,
+    "directory",
+  );
+}
+
+/** How often the node list is read again: it is live state, not events. */
+export const NODES_POLL_MS = 10_000;
+
+/** Team mode, maintainers: the workers and replicas, read again every `NODES_POLL_MS`. */
+export function useNodes(): Live<NodeSummary[]> {
+  const { client } = useFactory();
+  const sub = useCallback((cb: (e: RunEvent) => void) => {
+    const t = setInterval(
+      () => cb({ type: "stream.resynced", runId: "", at: Date.now() }),
+      NODES_POLL_MS,
+    );
+    return () => clearInterval(t);
+  }, []);
+  return useLive(
+    unwrap(() => client.listNodes()),
+    sub,
+    "nodes",
+  );
 }
 
 /** People by id, loaded once. */

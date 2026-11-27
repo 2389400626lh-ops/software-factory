@@ -85,7 +85,10 @@ export function toActionRequest(action: RunAction): Mapped {
     case "guide":
       return { ok: true, request: { kind: "guide", message: action.text } };
     case "retry":
-      return { ok: true, request: { kind: "retry" } };
+      return {
+        ok: true,
+        request: action.effect ? { kind: "retry", effect: action.effect } : { kind: "retry" },
+      };
     case "cancel":
       return {
         ok: true,

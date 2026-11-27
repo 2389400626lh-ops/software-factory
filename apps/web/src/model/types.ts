@@ -343,6 +343,11 @@ export type BlockedInfo = {
   reason: BlockedReason;
   ownerId: string;
   detail: string;
+  /**
+   * `outcome_unknown` (ADR-0018): the idempotency key of the effect nobody could settle. `retry`
+   * with it re-requests that effect after a lookup. Known from the run's events, not its summary.
+   */
+  effect?: string;
 };
 
 /**

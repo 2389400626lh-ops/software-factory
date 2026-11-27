@@ -4,6 +4,7 @@
  * `coreSource` (over packages/core's event log in packages/store).
  */
 import {
+  type EventEnvelope,
   type EventId,
   type FactoryEvent,
   type InboxItem,
@@ -37,6 +38,8 @@ export interface LedgerQuery {
 }
 
 export interface ReadModelSource {
+  /** Owner-socket diagnostics for findings and replay, read in one store transaction. */
+  snapshot?(): Promise<{ events: EventEnvelope[]; projections: { key: string; value: string }[] }>;
   listRuns(): Promise<RunSummary[]>;
   /** Undefined when the run is unknown. */
   getRun(id: string, viewer?: Principal): Promise<RunDetailResponse | undefined>;
@@ -47,6 +50,7 @@ export interface ReadModelSource {
    */
   ledger(query?: LedgerQuery): Promise<LedgerEntry[]>;
   listWorkItems(): Promise<WorkItemsResponse>;
+  restrictedBlob?(hash: string): Promise<boolean>;
   referencesBlob(hash: string): Promise<boolean>;
   hasRun(id: string): Promise<boolean>;
   /** Events after a cursor. `unknown_event_id` when `after` is not in the log. */
@@ -149,6 +153,7 @@ export function projectionSource(options: MemorySourceOptions = {}) {
       return projection.inbox(viewer);
     },
     listWorkItems: async () => projection.listWorkItems(),
+    restrictedBlob: async (hash) => projection.restrictedBlob(hash),
     referencesBlob: async (hash) => projection.referencesBlob(hash),
     async ledger(query = {}) {
       entries ??= entriesOf(ledgerState);

@@ -18,7 +18,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/components/ui/toaster";
-import { useBlob, useFactory, useNow, useRun } from "@/data/react";
+import { useBlob, useCaps, useFactory, useNow, useRun } from "@/data/react";
 import { relative } from "@/lib/format";
 import {
   approvalAvailability,
@@ -43,6 +43,7 @@ export function PlanReviewScreen() {
   const navigate = useNavigate();
   const now = useNow(30_000);
   const { data: run, loading, error, reload } = useRun(runId);
+  const caps = useCaps(run?.requesterId);
   const versions = useMemo(
     () => (run ? planVersions(run) : { all: [] as never[] }),
     [run],
@@ -117,7 +118,7 @@ export function PlanReviewScreen() {
 
   const approval = approvalOfPlan(run, plan);
   const waiting = approval?.status === "open" && run.state === "awaiting_approval";
-  const availability = approvalAvailability(waiting ? approval : undefined, client.capabilities);
+  const availability = approvalAvailability(waiting ? approval : undefined, caps);
   const asked = feedbackOn(approvalOfPlan(run, versions.previous));
   const history = planHistory(run);
   const version = versions.all.findIndex((a) => a.hash === plan.hash) + 1;
@@ -245,7 +246,7 @@ export function PlanReviewScreen() {
             key={approval.approvalId}
             availability={availability}
             rules={approval.rules}
-            canWithdraw={mayWithdraw(approval, client.capabilities)}
+            canWithdraw={mayWithdraw(approval, caps)}
             subject={`this plan (version ${version})`}
             bindsTo={approval.bindsTo}
             comments={comments}
@@ -256,9 +257,9 @@ export function PlanReviewScreen() {
       ) : (
         approval && (
           <p className="sf-muted" data-approval-status={approval.status}>
-            {approvalAvailability(approval, client.capabilities).enabled
+            {approvalAvailability(approval, caps).enabled
               ? ""
-              : (approvalAvailability(approval, client.capabilities) as { reason: string }).reason}
+              : (approvalAvailability(approval, caps) as { reason: string }).reason}
             .{" "}
             <Link to="/runs/$runId" params={{ runId: run.id }} search={{ tab: "approvals" }}>
               See the decisions
