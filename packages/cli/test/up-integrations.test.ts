@@ -241,7 +241,10 @@ describe("two first starts sharing one credential store (P2-R3a H10)", () => {
    * (that there is none) only once both starts have asked, so both make one.
    */
   function bothAskFirst(store: SecretStore): SecretStore {
-    const asked = new Map<string, { count: number; both: PromiseWithResolvers<void> }>();
+    const asked = new Map<
+      string,
+      { count: number; both: { promise: Promise<void>; resolve: () => void } }
+    >();
     return {
       ...store,
       async get(name) {
