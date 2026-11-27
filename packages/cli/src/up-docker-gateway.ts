@@ -5,7 +5,8 @@
  * model proxy and the git proxy on this host's loopback and, for the model proxy, puts the run's
  * token in place of the harness's placeholder key. The agent stage asks for that token by name
  * (`modelBindingName(runId)`) on the model proxy's authority; this module keeps each open run's
- * token in memory and hands it to the gateway only for that exact authority. Nothing is written.
+ * token in memory and hands it to the gateway only for that exact authority. A worker relay
+ * shares one authority between Git and model traffic, so its token is bound to the model path.
  *
  * The gateway image is built from this repository, once per machine:
  *
@@ -88,11 +89,18 @@ const SANDBOX_ENV = {
 export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): AgentSandboxes {
   const gatewayImage = options.gatewayImage ?? GATEWAY_IMAGE;
   // Binding name → the run's token, for one authority, with a count of open lanes.
-  const bindings = new Map<string, { token: string; authority: string; lanes: number }>();
-  const resolveSecret: Resolve = async ({ name, host }) => {
+  const bindings = new Map<
+    string,
+    { token: string; authority: string; relay: boolean; lanes: number }
+  >();
+  const bindingFor = ({ name, host }: Parameters<Resolve>[0]) => {
     const binding = bindings.get(name);
-    return binding && binding.authority === host ? binding.token : undefined;
+    return binding?.authority === host ? binding : undefined;
   };
+  const resolveSecret: Resolve = Object.assign(
+    async (binding: Parameters<Resolve>[0]) => bindingFor(binding)?.token,
+    { relayModel: (binding: Parameters<Resolve>[0]) => bindingFor(binding)?.relay === true },
+  );
   let provider: SandboxProvider | undefined;
   const hasImage = options.hasImage ?? dockerImageExists;
   const dockerUp = options.dockerUp ?? dockerRunning;
@@ -122,18 +130,21 @@ export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): Agen
             resolveSecret: resolve,
           }))
       )(resolveSecret);
-      const port = new URL(context.modelProxyUrl).port;
+      const { port, pathname } = new URL(context.modelProxyUrl);
       if (!port)
         return {
           ok: false,
           error: { code: "gateway_config", message: "the model proxy has no explicit port" },
         };
       const authority = `127.0.0.1:${port}`;
+      const basePath = pathname.replace(/\/+$/, "");
+      const modelProxyUrl = `http://${authority}${basePath}`;
       const name = modelBindingName(context.runId);
       const existing = bindings.get(name);
       bindings.set(name, {
         token: context.runToken,
         authority,
+        relay: basePath === "/model",
         lanes: (existing?.lanes ?? 0) + 1,
       });
       let closed = false;
@@ -146,10 +157,10 @@ export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): Agen
               provider: box,
               env: SANDBOX_ENV,
               reach: "loopback",
-              modelProxyUrl: `http://${authority}`,
+              modelProxyUrl,
             },
           },
-          modelProxyUrl: `http://${authority}`,
+          modelProxyUrl,
           async close() {
             if (closed) return;
             closed = true;

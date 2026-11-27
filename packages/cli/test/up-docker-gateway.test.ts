@@ -5,13 +5,13 @@ import { join, resolve } from "node:path";
 import { modelBindingName } from "@agentrail/agent-stage";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import { describe, expect, it } from "vitest";
+import { modelBaseUrl } from "../../agent-stage/src/executor.ts";
+import { gatewayRoutes, type ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
 import {
   DOCKER_NOT_RUNNING,
   dockerGatewaySandboxes,
   gatewayBuild,
 } from "../src/up-docker-gateway.ts";
-
-type Resolve = (binding: { name: string; host: string }) => Promise<string | undefined>;
 
 const context = (runId: string, runToken: string) => ({
   runId,
@@ -25,7 +25,7 @@ const context = (runId: string, runToken: string) => ({
 });
 
 function setup(hasImage = true, dockerUp = true) {
-  let resolve: Resolve | undefined;
+  let resolve: ResolveSandboxSecret | undefined;
   const sandboxes = dockerGatewaySandboxes({
     hasImage: () => hasImage,
     dockerUp: () => dockerUp,
@@ -34,10 +34,68 @@ function setup(hasImage = true, dockerUp = true) {
       return createLocalProvider();
     },
   });
-  return { sandboxes, resolve: (b: { name: string; host: string }) => resolve?.(b) };
+  return {
+    sandboxes,
+    resolve: Object.assign(async (b: Parameters<ResolveSandboxSecret>[0]) => resolve?.(b), {
+      relayModel: (b: Parameters<ResolveSandboxSecret>[0]) => resolve?.relayModel?.(b) ?? false,
+    }),
+  };
 }
 
 describe("factory up --agents on Docker: the egress gateway", () => {
+  it("accepts loopback and refuses a Linux bridge Git destination for Unix workers", async () => {
+    const model = "127.0.0.1:7360";
+    const git = "127.0.0.1:7400";
+    const bridge = "172.17.0.1:7400";
+    const config = (gitHost: string) =>
+      gatewayRoutes(
+        {
+          ttlMs: 10_000,
+          network: { mode: "allowlist", allow: [gitHost, model] },
+          secretBindings: [{ name: modelBindingName("r_1"), host: model }],
+        },
+        async () => "test-token-model",
+      );
+    await expect(config(bridge)).rejects.toThrow("Invalid Docker egress destination");
+    await expect(config(git)).resolves.toEqual({
+      routes: [
+        { host: git, port: 7400 },
+        { host: model, port: 7360, token: "test-token-model" },
+      ],
+    });
+  });
+
+  it("preserves the model relay base path and scopes the shared port's credentials", async () => {
+    const { sandboxes, resolve } = setup();
+    const host = "127.0.0.1:7360";
+    const lane = await sandboxes.open(
+      { ...context("r_1", "test-token-model"), modelProxyUrl: `http://${host}/model/` },
+      new AbortController().signal,
+    );
+    if (!lane.ok) throw new Error(lane.error.message);
+    try {
+      const base = lane.value.sandboxes.docker?.modelProxyUrl;
+      expect(base).toBe(`http://${host}/model`);
+      expect(modelBaseUrl("codex", lane.value.modelProxyUrl)).toBe(
+        `http://${host}/model/openai/v1`,
+      );
+      expect(modelBaseUrl("claude-code", lane.value.modelProxyUrl)).toBe(
+        `http://${host}/model/anthropic`,
+      );
+      const config = await gatewayRoutes(
+        {
+          ttlMs: 10_000,
+          network: { mode: "allowlist", allow: [host] },
+          secretBindings: [{ name: modelBindingName("r_1"), host }],
+        },
+        resolve,
+      );
+      expect(config.routes).toEqual([{ host, port: 7360, token: "test-token-model", relay: true }]);
+    } finally {
+      await lane.value.close();
+    }
+  });
+
   it("hands a run's token to the gateway only for that run and the model proxy's authority", async () => {
     const { sandboxes, resolve } = setup();
     const signal = new AbortController().signal;

@@ -56,6 +56,52 @@ func TestForwarding(t *testing.T) {
 	}
 }
 
+func TestRelayCredentialRoutes(t *testing.T) {
+	const host = "127.0.0.1:1234"
+	const token = "test-token-model"
+	for _, c := range []struct {
+		path, key, auth, wantKey, wantAuth string
+		status                             int
+	}{
+		{"/git/gs:test/test-token-git/info/refs?service=git-upload-pack", "", "", "", "", http.StatusOK},
+		{"/git/gs:test/test-token-git/git-receive-pack", placeholder, "", "", "", http.StatusForbidden},
+		{"/git/gs:test/test-token-git/git-receive-pack", "", "Bearer " + placeholder, "", "", http.StatusForbidden},
+		{"/model/openai/v1/responses", "", "Bearer " + placeholder, "", "Bearer " + token, http.StatusOK},
+		{"/model/anthropic/v1/messages", placeholder, "", token, "", http.StatusOK},
+		{"/model/openai/v1/responses", "", "", "", "", http.StatusForbidden},
+		{"/modelish/openai/v1/responses", placeholder, "", "", "", http.StatusForbidden},
+		{"/%6dodel/openai/v1/responses", placeholder, "", "", "", http.StatusForbidden},
+		{"/model/openai/../../git/gs:test/test-token-git/git-receive-pack", placeholder, "", "", "", http.StatusForbidden},
+	} {
+		t.Run(c.path, func(t *testing.T) {
+			var reached atomic.Bool
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reached.Store(true)
+				if r.URL.RequestURI() != c.path || r.Header.Get("X-Api-Key") != c.wantKey ||
+					r.Header.Get("Authorization") != c.wantAuth {
+					t.Error("gateway changed the relay URL or forwarded unexpected credentials")
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer up.Close()
+			req := httptest.NewRequest(http.MethodPost, c.path, nil)
+			req.Host = host
+			if c.key != "" {
+				req.Header.Set("X-Api-Key", c.key)
+			}
+			if c.auth != "" {
+				req.Header.Set("Authorization", c.auth)
+			}
+			w := httptest.NewRecorder()
+			handler(route{Host: host, Token: token, Relay: true}, up.Listener.Addr().String(), up.Client().Transport).
+				ServeHTTP(w, req)
+			if w.Code != c.status || reached.Load() != (c.status == http.StatusOK) {
+				t.Fatalf("got %d, want %d with matching upstream access", w.Code, c.status)
+			}
+		})
+	}
+}
+
 func TestRefusalBeforeForwarding(t *testing.T) {
 	const host = "host.docker.internal:1234"
 	for _, c := range []struct {
