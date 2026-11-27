@@ -161,10 +161,10 @@ func TestDataPlaneStartedAgainKeepsItsPortAndGrants(t *testing.T) {
 	server := New(Config{Tailnet: tn, GitDataPort: 1})
 	t.Cleanup(func() { server.Close(t.Context()) })
 	h := server.Handler()
-	start := func(port int, target string) int {
+	start := func(port int, target, owner string) int {
 		t.Helper()
 		res := httptest.NewRecorder()
-		h.ServeHTTP(res, httptest.NewRequest("POST", "/data-plane", strings.NewReader(`{"port":`+strconv.Itoa(port)+`,"modelTarget":`+jsonString(target)+`}`)))
+		h.ServeHTTP(res, httptest.NewRequest("POST", "/data-plane", strings.NewReader(`{"port":`+strconv.Itoa(port)+`,"modelTarget":`+jsonString(target)+`,"owner":`+jsonString(owner)+`}`)))
 		return res.Code
 	}
 	ask := func(port string) (int, string) {
@@ -183,7 +183,7 @@ func TestDataPlaneStartedAgainKeepsItsPortAndGrants(t *testing.T) {
 		body, _ := io.ReadAll(res.Body)
 		return res.StatusCode, string(body)
 	}
-	if got := start(8765, before.URL); got != http.StatusCreated {
+	if got := start(8765, before.URL, "store-one"); got != http.StatusCreated {
 		t.Fatalf("first start: %d", got)
 	}
 	expires := time.Now().Add(time.Minute).UnixMilli()
@@ -198,8 +198,26 @@ func TestDataPlaneStartedAgainKeepsItsPortAndGrants(t *testing.T) {
 		t.Fatalf("before the restart: %d %q", code, got)
 	}
 
+	for _, port := range []int{8765, 8766} {
+		if got := start(port, after.URL, "store-two"); got != http.StatusConflict {
+			t.Fatalf("another store starting on %d got %d", port, got)
+		}
+	}
+	busy, err := tn.Listen(":8766")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	if got := start(8766, after.URL, "store-one"); got != http.StatusConflict {
+		t.Fatalf("move to occupied port: %d", got)
+	}
+	if code, got := ask(":8765"); code != 200 || !strings.HasPrefix(got, "before ") {
+		t.Fatalf("after refused starts: %d %q", code, got)
+	}
+	_ = busy.Close()
+
 	// The coordinator comes back with its model proxy elsewhere: same port, same listener.
-	if got := start(8765, after.URL); got != http.StatusOK {
+	if got := start(8765, after.URL, "store-one"); got != http.StatusOK {
 		t.Fatalf("start again: %d", got)
 	}
 	if tn.loopbackAddr(":8765") != listener {
@@ -222,7 +240,7 @@ func TestDataPlaneStartedAgainKeepsItsPortAndGrants(t *testing.T) {
 	}
 
 	// Started on another port: the new one opens first, the old one closes, the grant stays.
-	if got := start(8766, after.URL); got != http.StatusOK {
+	if got := start(8766, after.URL, "store-one"); got != http.StatusOK {
 		t.Fatalf("move: %d", got)
 	}
 	if tn.loopbackAddr(":8765") != "" {

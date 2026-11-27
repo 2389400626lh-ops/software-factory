@@ -547,4 +547,27 @@ describe("a renewal whose access is gone", () => {
     expect(released).toEqual(["r_1"]);
     expect(lost.size).toBe(0);
   });
+
+  it("returns a retryable refusal when the Git keeper could not persist an extension", async () => {
+    const answers: { git?: object } = {
+      git: { ok: false, error: { code: "git_proxy_persistence", message: "cannot keep expiry" } },
+    };
+    const { plan, leased } = access(answers);
+    const leaseId = "r_1:implement:1:g1e1";
+    const fence = { stream: "r_1", holder: "worker-a", epoch: 1, generation: 1 };
+    const service = {
+      async renew() {
+        await leased.git?.proxy.extend?.(`gs:${leaseId}`, 5);
+        // The dispatcher reports the lease update even when an access adapter failed.
+        return { ok: true, value: { leaseId, expiresAt: 4, ttlMs: 1000 } };
+      },
+    } as unknown as Parameters<typeof surfaceLostAccess>[0];
+    const surfaced = surfaceLostAccess(service, memoryStore(), plan.lost ?? new Set());
+    expect(await surfaced.renew("worker-a", fence)).toMatchObject({
+      ok: false,
+      error: { code: "unavailable", message: expect.stringContaining("cannot keep expiry") },
+    });
+    delete answers.git;
+    expect(await surfaced.renew("worker-a", fence)).toMatchObject({ ok: true });
+  });
 });

@@ -22,9 +22,10 @@ import (
 )
 
 type exposure struct {
-	info Exposure
-	ln   net.Listener
-	srv  *http.Server
+	info  Exposure
+	ln    net.Listener
+	srv   *http.Server
+	owner string
 	// The data plane's routes (startDataPlane), or an exposure's reverse proxy to its target,
 	// replaceable in place.
 	plane  *planeHandler
@@ -35,14 +36,14 @@ type exposure struct {
 //
 // A port exposed already is in use while its target answers. When its target no longer answers
 // (a server whose process died without unexposing, such as a coordinator that crashed and starts
-// its listener again on a new socket; P2-R2a H3), a new request takes the port over, keeping the
-// listener when the TLS mode is the same.
+// its listener again on a new socket; P2-R2a H3), the same owner can replace the target in place.
+// Changing TLS mode requires stopping the old exposure explicitly.
 func (s *Server) Expose(req ExposeRequest) (Exposure, error) {
-	e, _, err := s.expose(req)
+	e, _, err := s.expose(req, "")
 	return e, err
 }
 
-func (s *Server) expose(req ExposeRequest) (Exposure, bool, error) {
+func (s *Server) expose(req ExposeRequest, owner string) (Exposure, bool, error) {
 	if req.TLS == "" {
 		req.TLS = TLSNone
 	}
@@ -73,27 +74,27 @@ func (s *Server) expose(req ExposeRequest) (Exposure, bool, error) {
 		return Exposure{}, false, inUse()
 	}
 	if old := s.exposed[req.Port]; old != nil {
+		if old.owner != owner || old.info.TLS != req.TLS {
+			s.mu.Unlock()
+			return Exposure{}, false, inUse()
+		}
+		previous := old.target
 		s.mu.Unlock()
-		if old.target.answers(s.dialTimeout) {
+		if previous.answers(s.dialTimeout) {
 			return Exposure{}, false, inUse()
 		}
 		s.mu.Lock()
-		if s.closing || s.exposed[req.Port] != old {
-			s.mu.Unlock()
+		defer s.mu.Unlock()
+		// The original listener can stay in place across multiple replacements. Check that
+		// the target whose liveness we tested is still the one serving on it.
+		if s.closing || s.exposed[req.Port] != old || old.target != previous {
 			return Exposure{}, false, inUse()
 		}
-		if old.info.TLS == req.TLS {
-			old.plane.set(target.reverseProxy(s.logf))
-			old.info = Exposure{Port: req.Port, Target: req.Target, TLS: req.TLS}
-			old.target = target
-			info := old.info
-			s.mu.Unlock()
-			s.logf("expose: tailnet port %d taken over from a target that no longer answers -> %s", req.Port, req.Target)
-			return info, false, nil
-		}
-		delete(s.exposed, req.Port)
-		_ = old.srv.Close()
-		_ = old.ln.Close()
+		old.plane.set(target.reverseProxy(s.logf))
+		old.info.Target = req.Target
+		old.target = target
+		s.logf("expose: tailnet port %d taken over from a target that no longer answers -> %s", req.Port, req.Target)
+		return old.info, false, nil
 	}
 	defer s.mu.Unlock()
 	listen := s.tn.Listen
@@ -115,6 +116,7 @@ func (s *Server) expose(req ExposeRequest) (Exposure, bool, error) {
 		},
 		plane:  handler,
 		target: target,
+		owner:  owner,
 	}
 	s.exposed[req.Port] = e
 	go func() {
@@ -128,17 +130,26 @@ func (s *Server) expose(req ExposeRequest) (Exposure, bool, error) {
 
 // Unexpose stops serving a tailnet port. It reports whether it was exposed.
 func (s *Server) Unexpose(ctx context.Context, port int) bool {
+	return s.unexpose(ctx, port, "") == nil
+}
+
+func (s *Server) unexpose(ctx context.Context, port int, owner string) error {
 	s.mu.Lock()
-	e, ok := s.exposed[port]
+	e := s.exposed[port]
+	if e == nil {
+		s.mu.Unlock()
+		return &apiError{http.StatusNotFound, CodeNotFound, fmt.Sprintf("tailnet port %d is not exposed", port)}
+	}
+	if owner != "" && e.owner != owner {
+		s.mu.Unlock()
+		return &apiError{http.StatusConflict, CodeConflict, fmt.Sprintf("tailnet port %d is exposed by another owner", port)}
+	}
 	delete(s.exposed, port)
 	s.mu.Unlock()
-	if !ok {
-		return false
-	}
 	_ = e.srv.Shutdown(ctx)
 	_ = e.ln.Close()
 	s.logf("expose: tailnet port %d closed", port)
-	return true
+	return nil
 }
 
 // Close stops every exposure.
@@ -195,7 +206,10 @@ func (s *Server) handleListExposed(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleExpose(w http.ResponseWriter, r *http.Request) {
-	var req ExposeRequest
+	var req struct {
+		ExposeRequest
+		Owner string `json:"owner,omitempty"`
+	}
 	dec := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
@@ -205,7 +219,7 @@ func (s *Server) handleExpose(w http.ResponseWriter, r *http.Request) {
 	if req.TLS == TLSTailnetCert && !s.running(w, r.Context()) {
 		return
 	}
-	e, created, err := s.expose(req)
+	e, created, err := s.expose(req.ExposeRequest, req.Owner)
 	if err != nil {
 		writeAPIError(w, err)
 		return
@@ -227,8 +241,8 @@ func (s *Server) handleUnexpose(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "port must be a number")
 		return
 	}
-	if !s.Unexpose(r.Context(), port) {
-		writeError(w, http.StatusNotFound, CodeNotFound, fmt.Sprintf("tailnet port %d is not exposed", port))
+	if err := s.unexpose(r.Context(), port, r.URL.Query().Get("owner")); err != nil {
+		writeAPIError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

@@ -6,6 +6,8 @@ export interface DataPlaneRequest {
   port: number;
   /** A literal loopback HTTP origin or an absolute unix: socket for the model proxy. */
   modelTarget: string;
+  /** Stable coordinator and store identity, required again when reclaiming the plane. */
+  owner?: string;
 }
 
 /** One lease's relay access, bound to the stable node ID returned by WhoIs. */
@@ -65,7 +67,8 @@ function isDataPlane(v: unknown): v is DataPlaneRequest {
     v.port >= 1 &&
     v.port <= 65_535 &&
     "modelTarget" in v &&
-    typeof v.modelTarget === "string"
+    typeof v.modelTarget === "string" &&
+    (!("owner" in v) || typeof v.owner === "string")
   );
 }
 

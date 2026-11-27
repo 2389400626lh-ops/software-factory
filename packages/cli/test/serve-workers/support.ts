@@ -141,16 +141,14 @@ function spawnBinary(command: string, args: string[]): Proc {
   child.stderr?.on("data", (chunk: Buffer) => {
     text += chunk.toString();
   });
+  let gone = false;
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
     child.once("exit", (code, signal) => {
+      gone = true;
       resolve({ code, signal });
       for (const wake of [...waiters]) wake();
     }),
   );
-  let gone = false;
-  void exited.then(() => {
-    gone = true;
-  });
   return {
     child,
     lines,
@@ -365,6 +363,8 @@ const closeServer = (server: Server) =>
 export type CoordinatorOptions = {
   ttlMs: number;
   heartbeatMs: number;
+  stateDir?: string;
+  modelUpstream?: string;
   /** How much faster the engine's monotonic clock runs: a lookup's redelivery waits 2 min on it. */
   monotonicScale?: number;
   /** More of `factory up`'s options. */
@@ -421,6 +421,7 @@ export async function crossProcessHarness(options: { shortPaths?: boolean } = {}
   const gitSocket = join(dir, "git.sock");
   const rpc = await serveGitRpc(proxy, gitSocket);
   const model = await modelUpstream();
+  const models = [model];
   const checkout = join(dir, "checkout");
   for (const [path, text] of Object.entries({
     "factory.yaml": FACTORY_YAML,
@@ -495,6 +496,11 @@ export async function crossProcessHarness(options: { shortPaths?: boolean } = {}
     forgeHttp: http.url,
     proxy,
     model,
+    async startModelProvider() {
+      const provider = await modelUpstream();
+      models.push(provider);
+      return provider;
+    },
     stateDir,
     socket,
     procs,
@@ -521,8 +527,8 @@ export async function crossProcessHarness(options: { shortPaths?: boolean } = {}
                 extra: {
                   ...options.extra,
                   tailnetSocket: tailnetOf().socket,
-                  syncPort: TAILNET.syncPort,
                   dataPlanePort: TAILNET.dataPlanePort,
+                  syncPort: options.extra?.syncPort ?? TAILNET.syncPort,
                 },
               }
             : {}),
@@ -683,7 +689,7 @@ export async function crossProcessHarness(options: { shortPaths?: boolean } = {}
       await fake.stop();
       await closeServer(github.server);
       await closeServer(http.server);
-      await closeServer(model.server);
+      await Promise.all(models.map(({ server }) => closeServer(server)));
       await rm(dir, { recursive: true, force: true });
     },
   };
