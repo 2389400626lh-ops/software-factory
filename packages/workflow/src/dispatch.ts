@@ -175,6 +175,7 @@ import {
   accessIn,
   type GrantKind,
   grantedIn,
+  handedBackIn,
   type LeaseUpload,
   leaseRecords,
   leaseState,
@@ -1558,15 +1559,17 @@ export function createDispatcher(options: DispatcherOptions) {
    * (core's `confirm`, within the hard cap) and the close's own step marked done (`headAt`), so a
    * close resumed after it never takes it again: a slow freeze can outlast the lease, and a lease
    * granted after it may have accepted a head of its own meanwhile. And only for a hand-back: the
-   * log took the lease's release (`release:<leaseId>`, read in that transaction), so the attempt
-   * is offered again and resumes on the head (a release, or a sweep that resumes one a restart
-   * interrupted). A lease whose attempt ended without one (a cancel) makes no head (R3f M1): its
-   * report would have been refused, so its pushes are only the evidence its record keeps (the
-   * frozen snapshot, which a close resumed after a restart reads), never the run's or a branch's
-   * accepted head. `retry`: the evidence couldn't be read now (the proxy didn't answer, or this
-   * process has no git adapter), so the step stays owed while the fence is live (P2-20 blocker
-   * 3); `done`: the head was taken, there is none to take, or the fence is gone and none may be;
-   * `not-authority`: this node may not write the store.
+   * log committed the lease's `lease.released` with its release (`release:<leaseId>`, read in
+   * that transaction), so the attempt is offered again and resumes on the head (a release, or a
+   * sweep that resumes one a restart interrupted). A lease whose attempt ended without one (a
+   * cancel) makes no head (R3f M1), even when its worker hands it back at shutdown afterwards: that
+   * release's receipt commits no transition (R3h M1). Its report would have been refused, so its
+   * pushes are only the evidence its record keeps (the frozen snapshot, which a close resumed
+   * after a restart reads), never the run's or a branch's accepted head. `retry`: the evidence
+   * couldn't be read now (the proxy didn't answer, or this process has no git adapter), so the
+   * step stays owed while the fence is live (P2-20 blocker 3); `done`: the head was taken, there
+   * is none to take, or the fence is gone and none may be; `not-authority`: this node may not
+   * write the store.
    */
   async function takeHead(record: AccessRecord): Promise<"done" | "retry" | "not-authority"> {
     const ref = record.request.pushRef;
@@ -1588,7 +1591,7 @@ export function createDispatcher(options: DispatcherOptions) {
       const r = await accessIn(tx, record.leaseId);
       // Finished meanwhile (another process resumed it): its head is taken or dropped already.
       if (!r?.closing || r.closing.headAt !== undefined) return "finished";
-      if (push && (await releasedIn(tx, record.leaseId)))
+      if (push && (await handedBackIn(tx, record.leaseId)))
         await acceptHeadIn(tx, {
           runId: record.runId,
           ref: push.ref,

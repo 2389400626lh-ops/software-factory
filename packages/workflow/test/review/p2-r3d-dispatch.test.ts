@@ -16,6 +16,8 @@
  * - R3f M1 (Wave 3d, P2-F67): the sweep that closes a canceled branch's live lease keeps its push
  *   as the lease's evidence and makes it no accepted head, through a restart too; a hand-back's
  *   close still makes its push the branch's head, which a resumed lease is checked against.
+ * - R3h M1 (P2-F72): so does a canceled branch's worker handing its lease back at shutdown before
+ *   the sweep: the release's receipt commits no `lease.released`, so it is no hand-back.
  * - R3f M2: a cold coordinator that can't load the run's pinned config refuses a branch's report
  *   as retryable, with no receipt and no head; once the config loads, the retry is recorded once.
  */
@@ -209,6 +211,57 @@ describe("R3d H3: a branch's report is admitted against its lease in the transac
     expect(c.git.session(session)?.closed).toBe(true);
     expect(await c.t.engine.core.receipt(`outcome:${a.lease.leaseId}`)).toBeUndefined();
     // A new process on the same store sweeps before it serves: still no head, no receipt.
+    await c.restart();
+    expect(await c.dispatcher.acceptedHead(runId, ref)).toBeUndefined();
+    expect(await c.t.engine.core.receipt(`outcome:${a.lease.leaseId}`)).toBeUndefined();
+    expect((await c.dispatcher.lease(a.lease.leaseId))?.snapshot?.sessionId).toBe(session);
+    expect((await c.t.view(runId)).status).toBe("canceled");
+    expect((await c.t.checkLog()).matches).toBe(true);
+  });
+
+  it("makes no head of a canceled branch's push when its worker hands the lease back at shutdown, before the sweep and after a restart (R3h M1)", async () => {
+    const { c, alice, bob, runId, a, b } = await twoBranches();
+    onRead(c, "b2", 2, async () => {
+      expect((await cancel(c, runId)).ok).toBe(true);
+    });
+    c.git.push(b.access.git?.id ?? "", b.request.pushRef ?? "", sha(2));
+    expect((await bob.report(b.lease.fence, bob.change(b.request, sha(2)))).ok).toBe(true);
+    const ref = a.request.pushRef ?? "";
+    const session = a.access.git?.id ?? "";
+    c.git.push(session, ref, sha(1));
+    expect(await alice.report(a.lease.fence, alice.change(a.request, sha(1)))).toMatchObject({
+      ok: false,
+      error: { code: "stale_fence" },
+    });
+    // b1's worker shuts down while its lease is still live, before any sweep. The log takes the
+    // hand-back (its receipt), but the cancel had released the branch already: the hand-back
+    // commits no `lease.released` of its own, so the branch was never handed back, and its push is
+    // only the lease's evidence.
+    expect(await alice.release(a.lease.fence)).toEqual({
+      ok: true,
+      value: { leaseId: a.lease.leaseId },
+    });
+    expect((await c.t.engine.core.receipt(`release:${a.lease.leaseId}`))?.events).toEqual([]);
+    expect(
+      (await c.t.events(runId))
+        .filter(
+          (e) =>
+            e.type === "lease.released" &&
+            (e.payload as { leaseId?: string }).leaseId === a.lease.leaseId,
+        )
+        .map((e) => (e.payload as { reason?: string }).reason),
+    ).toEqual(["canceled"]);
+    const handed = await c.dispatcher.lease(a.lease.leaseId);
+    expect(handed?.closed?.why).toBe("released");
+    expect(handed?.snapshot?.pushes.filter((p) => p.accepted)).toMatchObject([
+      { ref, newSha: sha(1) },
+    ]);
+    expect(await c.dispatcher.acceptedHead(runId, ref)).toBeUndefined();
+    // Neither the sweep nor a new process on the same store makes it a head.
+    await c.sweep();
+    expect(await c.dispatcher.acceptedHead(runId, ref)).toBeUndefined();
+    expect((await c.dispatcher.lease(a.lease.leaseId))?.closing).toBeUndefined();
+    expect(c.git.session(session)?.closed).toBe(true);
     await c.restart();
     expect(await c.dispatcher.acceptedHead(runId, ref)).toBeUndefined();
     expect(await c.t.engine.core.receipt(`outcome:${a.lease.leaseId}`)).toBeUndefined();
