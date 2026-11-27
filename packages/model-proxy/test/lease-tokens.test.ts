@@ -176,6 +176,28 @@ describe("lease tokens", () => {
     await expect(h.registry.issueLease(lease())).rejects.toThrow(/run token/);
   });
 
+  it("are recognized again by a restarted proxy from their record, which holds no secret", async () => {
+    const before = harness();
+    const token = await before.registry.issueLease(lease({ expiresAt: 10_000, cap: 20_000 }));
+    const record = before.registry.leaseRecord("mt:r_1:implement:1:g1e1");
+    expect(record).toMatchObject({ id: "mt:r_1:implement:1:g1e1", runId: "r_1", cap: 20_000 });
+    expect(JSON.stringify(record)).not.toContain(token);
+    const after = harness();
+    expect(after.registry.restoreLease(record as NonNullable<typeof record>)).toBe(true);
+    expect(await after.registry.lookup(token)).toMatchObject({ ok: true, runId: "r_1" });
+    expect((await after.handler(chat(token))).status).toBe(200);
+    expect(after.registry.renewLease("mt:r_1:implement:1:g1e1", 15_000)).toBe(true);
+    // Held once: a second restore of the same id, or one of a revoked id, is refused.
+    expect(after.registry.restoreLease(record as NonNullable<typeof record>)).toBe(false);
+    after.registry.revokeLease("mt:r_1:implement:1:g1e1");
+    expect(after.registry.restoreLease(record as NonNullable<typeof record>)).toBe(false);
+    expect((await after.handler(chat(token))).status).toBe(401);
+    // A record whose lease lapsed while the proxy was down is not restored.
+    const late = harness();
+    late.clock.now = 10_000;
+    expect(late.registry.restoreLease(record as NonNullable<typeof record>)).toBe(false);
+  });
+
   it("refuse a grant that expires past its cap", async () => {
     const h = harness();
     await expect(h.registry.issueLease(lease({ expiresAt: 60_000, cap: 50_000 }))).rejects.toThrow(

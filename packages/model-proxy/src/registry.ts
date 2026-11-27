@@ -79,6 +79,24 @@ export interface LeaseTokenGrant {
   cap: number;
 }
 
+/**
+ * A lease token as it can be kept across a restart of the proxy's process (ADR-0018: the access
+ * records survive a coordinator restart, never the secrets). It holds the token's SHA-256, which
+ * is what the registry keeps anyway: enough to recognize the token again, useless to present.
+ */
+export interface LeaseTokenRecord {
+  id: string;
+  leaseId: string;
+  runId: string;
+  providers: Provider[];
+  models: string[];
+  budget: RunGrant["budget"];
+  expiresAt: number;
+  cap: number;
+  /** Hex SHA-256 of the token. */
+  hash: string;
+}
+
 /** How long a revoked lease token's id is remembered, so a mint that arrives late mints nothing. */
 const TOMBSTONE_MS = 24 * 3_600_000;
 
@@ -291,6 +309,63 @@ export class RunRegistry {
     this.#leases.delete(id);
     if (lease.hash) this.#byHash.delete(lease.hash);
     return live;
+  }
+
+  /** What a live lease token can be kept as across a restart (`restoreLease`). */
+  leaseRecord(id: string): LeaseTokenRecord | undefined {
+    const lease = this.#leases.get(id);
+    const state = lease && this.#byRun.get(lease.runId)?.state;
+    if (!lease?.hash || lease.revoked || !state) return undefined;
+    const { providers, models, budget } = state.grant;
+    return {
+      id: lease.id,
+      leaseId: lease.leaseId,
+      runId: lease.runId,
+      providers,
+      models,
+      budget,
+      expiresAt: lease.expiresAt,
+      cap: lease.cap,
+      hash: lease.hash,
+    };
+  }
+
+  /**
+   * Recognizes a lease token this registry's process minted before it restarted. Refused (false)
+   * for an id revoked or already held, a record past its expiry, or a run holding a run token.
+   * The run's counters start from `budget`: what the run had left when the caller asked.
+   */
+  restoreLease(record: LeaseTokenRecord): boolean {
+    this.#prune();
+    if (this.#tombstones.has(record.id) || this.#leases.has(record.id)) return false;
+    if (this.#now() >= record.expiresAt || !/^[a-f0-9]{64}$/.test(record.hash)) return false;
+    const existing = this.#byRun.get(record.runId)?.state;
+    if (existing && (!existing.leases || existing.revoked)) return false;
+    const state =
+      existing ??
+      runState(
+        {
+          runId: record.runId,
+          providers: record.providers,
+          models: record.models,
+          budget: record.budget,
+          expiresAt: Number.MAX_SAFE_INTEGER,
+        },
+        true,
+      );
+    if (!existing) this.#byRun.set(record.runId, { state });
+    const lease: LeaseState = {
+      id: record.id,
+      leaseId: record.leaseId,
+      runId: record.runId,
+      expiresAt: Math.min(record.expiresAt, record.cap),
+      cap: record.cap,
+      revoked: false,
+      hash: record.hash,
+    };
+    this.#leases.set(record.id, lease);
+    this.#byHash.set(record.hash, { state, lease });
+    return true;
   }
 
   /** The lease tokens that are neither revoked nor lapsed, by id. */

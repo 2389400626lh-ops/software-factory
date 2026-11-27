@@ -450,7 +450,12 @@ export async function prepareAgents(input: {
     },
     ...(rt.modelFetch ? { fetch: rt.modelFetch } : {}),
     // A lease's token works only while its lease is live in this store (ADR-0018).
-    ...(plan ? { live: ({ leaseId }) => liveLease(input.store, leaseId, now()) } : {}),
+    ...(plan
+      ? {
+          live: ({ leaseId }) => liveLease(input.store, leaseId, now()),
+          leaseFile: join(input.stateDir, "model-leases.json"),
+        }
+      : {}),
     now,
   });
   const stopProxies = async () => {

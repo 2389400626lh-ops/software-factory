@@ -16,6 +16,7 @@ export {
 export { createModelProxy, type ProxyOptions, type Upstream } from "./proxy.ts";
 export {
   type LeaseTokenGrant,
+  type LeaseTokenRecord,
   modelMatches,
   type RegistryOptions,
   RunRegistry,

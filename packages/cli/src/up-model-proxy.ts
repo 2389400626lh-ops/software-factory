@@ -19,6 +19,7 @@
  * lane (up-sandboxes.ts) swaps the placeholder key the harness sends for the run's token.
  */
 
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createSecretGuard, defaultHarnessModel } from "@agentrail/agent-stage";
 import type { Limits, Usage } from "@agentrail/contracts";
@@ -26,6 +27,7 @@ import { type CatalogEntry, KNOWN_AGENT_LOGINS, selectModel } from "@agentrail/j
 import {
   type Budget,
   createModelProxy,
+  type LeaseTokenRecord,
   loadPriceTableFile,
   normalizePriceTable,
   type PriceInput,
@@ -70,6 +72,13 @@ export type ModelProxyOptions = {
    * asked on every request a lease token makes (ADR-0018).
    */
   live?: (lease: { runId: string; leaseId: string }) => Promise<boolean>;
+  /**
+   * Where lease tokens are kept across a restart (`factory up --serve-workers`): each token's
+   * record, its SHA-256 and never the token, written before the mint answers, so a worker whose
+   * attempt outlives a coordinator restart keeps using its token once the coordinator is back
+   * (ADR-0014: "leases still within their TTL renew as soon as the coordinator is back").
+   */
+  leaseFile?: string;
 };
 
 /** What a lease token's budget and models come from: the run's pinned workflow and its limits. */
@@ -409,6 +418,33 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
   };
 
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+  // Lease tokens minted before a restart, recognized again until their leases end.
+  const kept = new Map<string, LeaseTokenRecord>();
+  const leaseFile = options.leaseFile;
+  if (leaseFile) {
+    let records: LeaseTokenRecord[] = [];
+    try {
+      records = JSON.parse(readFileSync(leaseFile, "utf8")) as LeaseTokenRecord[];
+    } catch {
+      // None kept yet.
+    }
+    for (const record of Array.isArray(records) ? records : [])
+      if (registry.restoreLease(record)) kept.set(record.id, record);
+  }
+  let saving: Promise<void> = Promise.resolve();
+  function persist(): Promise<void> {
+    if (!leaseFile) return Promise.resolve();
+    const text = `${JSON.stringify([...kept.values()])}\n`;
+    const next = saving.then(() => {
+      const temp = `${leaseFile}.${process.pid}.tmp`;
+      writeFileSync(temp, text, { mode: 0o600 });
+      renameSync(temp, leaseFile);
+    });
+    saving = next.catch((error: unknown) =>
+      options.log?.(`model proxy: can't keep the lease tokens: ${message(error)}`),
+    );
+    return next;
+  }
   function leaseTokens(source: LeaseTokenSource): LeaseTokens {
     return {
       async mint(lease) {
@@ -424,13 +460,24 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
             expiresAt: lease.expiresAt,
             cap: lease.cap,
           });
+          const record = registry.leaseRecord(lease.id);
+          if (record && leaseFile) {
+            kept.set(lease.id, record);
+            await persist();
+          }
           return { ok: true, value: { token, expiresAt: lease.expiresAt } };
         } catch (error) {
           return { ok: false, error: { code: "model_token", message: message(error) } };
         }
       },
       async renew(id, expiresAt) {
-        return registry.renewLease(id, expiresAt)
+        const renewed = registry.renewLease(id, expiresAt);
+        const record = registry.leaseRecord(id);
+        if (renewed && record && kept.has(id)) {
+          kept.set(id, record);
+          void persist().catch(() => undefined);
+        }
+        return renewed
           ? { ok: true, value: undefined }
           : {
               ok: false,
@@ -439,6 +486,7 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
       },
       async revoke(id) {
         registry.revokeLease(id);
+        if (kept.delete(id)) await persist().catch(() => undefined);
       },
     };
   }

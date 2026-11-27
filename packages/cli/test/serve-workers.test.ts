@@ -94,6 +94,12 @@ describe("factory up --serve-workers with workers in other processes", () => {
     await c.kill();
     h.dropHeld();
     c = await h.coordinator(timing);
+    const back = Date.now();
+    // The running attempt's model token works again: its record outlived the coordinator.
+    await w.waitFor(
+      probeOf(second, back, (l) => l.model === 200),
+      "the lease's model token working after the restart",
+    );
     await h.release(second);
     const [d1, d2] = [await runFinished(h, first), await runFinished(h, second)];
     // The comment was delivered again after the restart, looked for its marker first, and
