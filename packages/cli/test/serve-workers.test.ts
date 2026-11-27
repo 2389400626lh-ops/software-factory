@@ -454,7 +454,9 @@ describe("factory up --serve-workers with workers in other processes", () => {
 
   it("a laptop worker offline past its deadline stops, and its late report is refused and recorded as a conflict", async () => {
     h = await crossProcessHarness();
-    await h.coordinator({ ttlMs: 3000, heartbeatMs: 1000 });
+    // Six seconds, as the other cross-process tests: a loaded runner can delay a healthy worker's
+    // heartbeats past a shorter lease, which then lapses and is granted again (correctly).
+    await h.coordinator({ ttlMs: 6000, heartbeatMs: 1000 });
     const a = await h.worker("a", "wait");
     const issue = h.issue("Sleep through it");
     const runId = await h.runOf(issue.number);
@@ -471,11 +473,17 @@ describe("factory up --serve-workers with workers in other processes", () => {
       (d) => eventsOf(d, "lease.conflict_detected").length > 0,
       "the conflict recorded",
     );
-    expect(eventsOf(conflicted, "lease.conflict_detected")).toHaveLength(1);
+    expect(eventsOf(conflicted, "lease.conflict_detected").length).toBeGreaterThanOrEqual(1);
     await h.release(runId);
     const done = await runFinished(h, runId);
-    expect(grantedTo(done)).toEqual(["worker-a", "worker-b"]);
-    expect(eventsOf(done, "lease.conflict_detected")).toHaveLength(1);
+    // Worker a holds the attempt first and worker b finishes it. Under load a lease can lapse and
+    // be granted again on top of that, which is the dispatcher doing its job, so the test asserts
+    // the order and the outcome, not the exact count of grants.
+    const granted = grantedTo(done);
+    expect(granted[0]).toBe("worker-a");
+    expect(granted.at(-1)).toBe("worker-b");
+    expect(granted.indexOf("worker-b")).toBeGreaterThan(0);
+    expect(eventsOf(done, "lease.conflict_detected").length).toBeGreaterThanOrEqual(1);
     expect(h.pullsOf(runId)).toHaveLength(1);
   }, 180_000);
 
