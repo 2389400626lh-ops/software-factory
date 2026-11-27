@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   type BranchIntegrator,
@@ -17,13 +17,17 @@ export type GitBranchIntegratorOptions = {
   proxy: GitProxy;
   cloneUrl(repo: string): string;
   gitCredential(repo: string, signal: AbortSignal): ReturnType<GitSessionRequest["credential"]>;
-  scratchDir?: string;
+  /** Private coordinator state. Omit for an ephemeral integration without cache or receipt reuse. */
+  cacheDir?: string;
 };
 
 const run = promisify(execFile);
 const component = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
 const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
-const sessionMs = 3 * 60_000;
+const branchId = /^b[1-9][0-9]*$/;
+const sessionMs = 10 * 60_000;
+const integrationMs = 12 * 60_000;
+const scratchPrefix = "factory-integrate-";
 const author = { name: "Factory", email: "factory@localhost" };
 
 const fail = (code: string, message: string, retryable = false) => ({
@@ -37,6 +41,7 @@ function validRequest(request: IntegrationRequest): boolean {
   return (
     component.test(runId) &&
     component.test(stage.id) &&
+    !branchId.test(stage.id) &&
     stage.branch === undefined &&
     targetRef === `${prefix}${stage.id}` &&
     oid.test(baseSha) &&
@@ -44,7 +49,7 @@ function validRequest(request: IntegrationRequest): boolean {
     branches.every(({ branch, change }) => {
       const g = change.git;
       return (
-        /^b[1-9][0-9]*$/.test(branch) &&
+        branchId.test(branch) &&
         change.type === "git/change" &&
         g.ref === `${prefix}${branch}` &&
         g.repo === request.repo &&
@@ -57,7 +62,7 @@ function validRequest(request: IntegrationRequest): boolean {
   );
 }
 
-function gitIn(cwd: string, signal: AbortSignal, remoteUrl?: string) {
+function gitIn(cwd: string, signal: AbortSignal, gitDir?: string, remoteUrl?: string) {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
     HOME: cwd,
@@ -68,6 +73,7 @@ function gitIn(cwd: string, signal: AbortSignal, remoteUrl?: string) {
     GIT_TERMINAL_PROMPT: "0",
     GIT_PROTOCOL_FROM_USER: "0",
     GIT_NO_REPLACE_OBJECTS: "1",
+    ...(gitDir === undefined ? {} : { GIT_DIR: gitDir }),
     GIT_AUTHOR_NAME: author.name,
     GIT_COMMITTER_NAME: author.name,
     GIT_AUTHOR_EMAIL: author.email,
@@ -129,25 +135,140 @@ async function remoteRefs(git: Git, refs: string[]): Promise<Map<string, string>
   return heads;
 }
 
-function fetch(git: Git, refs: string[]) {
-  return git("fetch", "--no-tags", "--no-recurse-submodules", "--", "integration", ...refs);
+const absent = (error: unknown) =>
+  error instanceof Error && "code" in error && error.code === "ENOENT";
+
+const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+/** Call before the coordinator starts integrations. The persistent bare caches are kept. */
+export async function sweepGitIntegrationScratch(cacheDir: string): Promise<void> {
+  const entries = await readdir(cacheDir, { withFileTypes: true }).catch((error: unknown) => {
+    if (absent(error)) return [];
+    throw error;
+  });
+  await Promise.all(
+    entries
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith(scratchPrefix))
+      .map((entry) => rm(join(cacheDir, entry.name), { recursive: true, force: true })),
+  );
 }
 
-async function acquireCommits(git: Git, request: IntegrationRequest, refs: Map<string, string>) {
-  if (refs.size > 0) await fetch(git, [...refs.keys()]);
-  const ids = new Set([
-    request.baseSha,
-    ...request.branches.map((branch) => branch.change.git.headSha),
-  ]);
-  const missing = [];
-  for (const sha of ids) {
-    if ((await git("cat-file", "-t", sha).catch(() => "")).trim() !== "commit") missing.push(sha);
+// One coordinator owns the state directory. Serialize a repository's operations within it so
+// fetches and publication receipts can share the bare cache across integrator instances.
+const cacheUsers = new Map<string, Promise<void>>();
+
+async function reserveCache(path: string): Promise<() => void> {
+  const previous = cacheUsers.get(path);
+  const { promise, resolve: release } = Promise.withResolvers<void>();
+  cacheUsers.set(path, promise);
+  await previous;
+  return () => {
+    if (cacheUsers.get(path) === promise) cacheUsers.delete(path);
+    release();
+  };
+}
+
+async function prepareCache(root: string, gitDir: string, format: string, signal: AbortSignal) {
+  try {
+    await readdir(gitDir);
+  } catch (error) {
+    if (!absent(error)) throw error;
+    const staging = join(root, "repository.git");
+    await mkdir(staging, { mode: 0o700 });
+    await gitIn(root, signal)(
+      "init",
+      "--bare",
+      "--template=",
+      `--object-format=${format}`,
+      staging,
+    );
+    if (gitDir !== staging) await rename(staging, gitDir);
   }
-  if (missing.length > 0) await fetch(git, missing);
+}
+
+async function acquireCommits(git: Git, ids: Set<string>, refs: Map<string, string>) {
+  const missing = new Set<string>();
+  for (const sha of ids) {
+    if ((await git("cat-file", "-t", sha).catch(() => "")).trim() !== "commit") missing.add(sha);
+  }
+  if (missing.size === 0) return true;
+
+  // Keep fetched commits reachable for Git's next fetch negotiation and for retries after a
+  // branch ref moves. Fetch advertised tips by name, then ask for any exact SHA still missing.
+  const pin = (sha: string) => `refs/factory-cache/commits/${sha}`;
+  const advertised = [...refs].filter(([, sha]) => missing.has(sha));
+  const fetch = (specs: string[]) =>
+    git(
+      "fetch",
+      "--no-tags",
+      "--no-recurse-submodules",
+      "--no-write-fetch-head",
+      "--",
+      "integration",
+      ...specs,
+    );
+  if (advertised.length > 0) {
+    await fetch([
+      ...new Map(
+        advertised.map(([ref, sha]) => [sha, `+${ref}:refs/factory-cache/remote/${ref}`]),
+      ).values(),
+    ]);
+  }
+  const exact = [];
+  for (const sha of missing) {
+    if ((await git("cat-file", "-t", sha).catch(() => "")).trim() !== "commit") exact.push(sha);
+  }
+  if (exact.length > 0) await fetch(exact.map((sha) => `${sha}:${pin(sha)}`));
   for (const sha of missing) {
     if ((await git("cat-file", "-t", sha)).trim() !== "commit") return false;
+    await git("update-ref", pin(sha), sha);
   }
   return true;
+}
+
+type Receipt = { inputs: string; head: string; status: "pending" | "published" | "superseded" };
+type Publications = { pending?: string; byId: Record<string, Receipt> };
+
+async function readPublications(path: string): Promise<Publications> {
+  try {
+    return JSON.parse(await readFile(path, "utf8")) as Publications;
+  } catch (error) {
+    if (absent(error)) return { byId: {} };
+    throw error;
+  }
+}
+
+async function writePublications(path: string, root: string, publications: Publications) {
+  // Stage the replacement on the same filesystem. After a crash we see the old or new journal.
+  const staged = join(root, "publications.json");
+  await writeFile(staged, JSON.stringify(publications), { mode: 0o600 });
+  await rename(staged, path);
+}
+
+function recordPublication(publications: Publications, id: string, receipt: Receipt) {
+  const previous = publications.pending;
+  const pending = previous === undefined ? undefined : publications.byId[previous];
+  if (pending && previous !== id) pending.status = "superseded";
+  publications.byId[id] = receipt;
+  if (receipt.status === "pending") publications.pending = id;
+  else delete publications.pending;
+}
+
+function integrationResult(request: IntegrationRequest, head: string) {
+  const git = {
+    repo: request.repo,
+    ref: request.targetRef,
+    baseRef: request.baseRef,
+    baseSha: request.baseSha,
+    headSha: head,
+  };
+  return {
+    ok: true as const,
+    value: {
+      outcome: "merged" as const,
+      change: { name: request.output, type: "git/change" as const, hash: gitChangeHash(git), git },
+    },
+  };
 }
 
 /** merge-tree -z emits the tree, names of unmerged paths, and structured conflict messages. */
@@ -190,19 +311,35 @@ async function mergeTree(git: Git, current: string, next: string) {
   }
 }
 
-/** The coordinator merges accepted partition commits without creating a working tree. */
+/**
+ * Merge accepted partitions in a bare repository. With a cache directory, an integration id
+ * that already published returns its recorded result without another push. A new id can replace
+ * a recorded publication under a lease on its exact remote head. A divergent pre-cache ref stays
+ * protected until a replay of its original inputs reproduces and records the existing head.
+ */
 export function createGitBranchIntegrator(options: GitBranchIntegratorOptions): BranchIntegrator {
   return {
     async integrate(request, stop) {
-      const signal = AbortSignal.any([stop, AbortSignal.timeout(sessionMs)]);
+      let signal = stop;
       let root: string | undefined;
       let sessionId: string | undefined;
+      let releaseCache: (() => void) | undefined;
       let failure = fail("clone_failed", "Could not prepare the scratch Git repository", true);
       try {
         if (!validRequest(request))
           return fail("invalid_integration", "Partition commits or integration refs are invalid");
         signal.throwIfAborted();
-        root = await mkdtemp(join(options.scratchDir ?? tmpdir(), "factory-integrate-"));
+        const upstream = options.cloneUrl(request.repo);
+        const format = request.baseSha.length === 64 ? "sha256" : "sha1";
+        const stateDir = options.cacheDir ? resolve(options.cacheDir) : undefined;
+        const cache = stateDir
+          ? join(stateDir, `repo-${digest([request.repo, upstream, format])}.git`)
+          : undefined;
+        if (cache) releaseCache = await reserveCache(cache);
+        signal = AbortSignal.any([stop, AbortSignal.timeout(integrationMs)]);
+        signal.throwIfAborted();
+        if (stateDir) await mkdir(stateDir, { recursive: true, mode: 0o700 });
+        root = await mkdtemp(join(stateDir ?? tmpdir(), scratchPrefix));
         const local = gitIn(root, signal);
         try {
           await local("check-ref-format", request.targetRef);
@@ -211,8 +348,22 @@ export function createGitBranchIntegrator(options: GitBranchIntegratorOptions): 
             return fail("invalid_integration", "The integration target is not a valid Git ref");
           throw error;
         }
-        const format = request.baseSha.length === 64 ? "sha256" : "sha1";
-        await local("init", "--bare", "--template=", `--object-format=${format}`, ".");
+        const gitDir = cache ?? join(root, "repository.git");
+        await prepareCache(root, gitDir, format, signal);
+        const journal = join(gitDir, `integration-${digest(request.targetRef)}.json`);
+        const publications = await readPublications(journal);
+        const id = digest(request.integrationId);
+        const inputs = digest([
+          request.stage.attempt,
+          request.stage.iteration,
+          request.baseRef,
+          request.baseSha,
+          request.output,
+          request.branches.map(({ branch, partition, change }) => [branch, partition, change.hash]),
+        ]);
+        const receipt = publications.byId[id];
+        if (receipt && receipt.inputs !== inputs)
+          return fail("invalid_integration", "The integration id was reused with different inputs");
 
         failure = fail(
           "proxy_unavailable",
@@ -225,7 +376,7 @@ export function createGitBranchIntegrator(options: GitBranchIntegratorOptions): 
           runId: request.runId,
           stage: request.stage,
           repo: request.repo,
-          upstream: options.cloneUrl(request.repo),
+          upstream,
           pushRefs: [request.targetRef],
           credential: (refresh) =>
             options.gitCredential(request.repo, AbortSignal.any([refresh, signal])),
@@ -244,7 +395,7 @@ export function createGitBranchIntegrator(options: GitBranchIntegratorOptions): 
           url.hash
         )
           return fail("invalid_proxy_url", "The Git proxy did not return a loopback session URL");
-        const git = gitIn(root, signal, url.href);
+        const git = gitIn(root, signal, gitDir, url.href);
 
         failure = fail(
           "fetch_failed",
@@ -256,23 +407,44 @@ export function createGitBranchIntegrator(options: GitBranchIntegratorOptions): 
           ...request.branches.map((branch) => branch.change.git.ref),
         ]);
         const oldHead = refs.get(request.targetRef);
-        if (!(await acquireCommits(git, request, refs)))
+        failure = fail("state_failed", "Could not save the integration state", true);
+        // Write the intended head before pushing. A restart can confirm a lost push response
+        // against the remote ref, including when a different integration id arrives next.
+        let ownedHead = false;
+        let reconciled = false;
+        for (const [receiptId, receipt] of Object.entries(publications.byId)) {
+          if (receipt.head !== oldHead) continue;
+          ownedHead = true;
+          if (receipt.status !== "published") {
+            receipt.status = "published";
+            if (publications.pending === receiptId) delete publications.pending;
+            reconciled = true;
+          }
+        }
+        if (reconciled) await writePublications(journal, root, publications);
+        const recorded = publications.byId[id];
+        if (recorded?.status === "published") return integrationResult(request, recorded.head);
+        if (recorded?.status === "superseded")
+          return fail("integration_superseded", "A newer integration replaced this request");
+
+        failure = fail(
+          "fetch_failed",
+          "Could not fetch the partition commits through the Git proxy",
+          true,
+        );
+        const heads = new Set(request.branches.map((branch) => branch.change.git.headSha));
+        const base = request.baseSha;
+        const ids = new Set([base, ...heads]);
+        if (oldHead) ids.add(oldHead);
+        if (!(await acquireCommits(git, ids, refs)))
           return fail("invalid_integration", "The recorded revisions must name commits");
 
         failure = fail("merge_failed", "Could not merge the partition commits");
-        const base = request.baseSha;
-        for (const sha of new Set([
-          base,
-          ...request.branches.map((branch) => branch.change.git.headSha),
-        ])) {
+        // Git merges blobs and gitlinks directly in the bare repository. The verification
+        // gates own checkout of the resulting tree.
+        for (const sha of heads) {
           if (!(await isAncestor(git, base, sha)))
             return fail("wrong_base", "A partition commit does not descend from the recorded base");
-          const tree = await git("ls-tree", "-r", "-z", sha);
-          if (tree.split("\0").some((entry) => /^(120000|160000) /.test(entry)))
-            return fail(
-              "unsupported_git_entry",
-              "Integration trees cannot contain symlinks or submodules",
-            );
         }
 
         let head = base;
@@ -296,28 +468,19 @@ export function createGitBranchIntegrator(options: GitBranchIntegratorOptions): 
             )
           ).trim();
         }
-        const change = {
-          repo: request.repo,
-          ref: request.targetRef,
-          baseRef: request.baseRef,
-          baseSha: base,
-          headSha: head,
-        };
-        const merged = {
-          ok: true as const,
-          value: {
-            outcome: "merged" as const,
-            change: {
-              name: request.output,
-              type: "git/change",
-              hash: gitChangeHash(change),
-              git: change,
-            },
-          },
-        };
-        if (oldHead === head) return merged;
-        if (oldHead && !(await isAncestor(git, oldHead, head)))
+        // Only a previous publication recorded by this coordinator may be replaced with
+        // unrelated history. The push also leases the exact current remote head observed above.
+        if (oldHead && oldHead !== head && !ownedHead && !(await isAncestor(git, oldHead, head)))
           return fail("target_changed", "The integration target contains a different change");
+
+        failure = fail("state_failed", "Could not save the integration state", true);
+        recordPublication(publications, id, {
+          inputs,
+          head,
+          status: oldHead === head ? "published" : "pending",
+        });
+        await writePublications(journal, root, publications);
+        if (oldHead === head) return integrationResult(request, head);
 
         failure = fail(
           "push_failed",
@@ -339,7 +502,10 @@ export function createGitBranchIntegrator(options: GitBranchIntegratorOptions): 
           const after = (await remoteRefs(git, [request.targetRef])).get(request.targetRef);
           if (after !== head) return failure;
         }
-        return merged;
+        failure = fail("state_failed", "Could not save the integration state", true);
+        recordPublication(publications, id, { inputs, head, status: "published" });
+        await writePublications(journal, root, publications);
+        return integrationResult(request, head);
       } catch {
         // Git and proxy errors can contain the session URL or other credentials.
         return signal.aborted
@@ -353,6 +519,7 @@ export function createGitBranchIntegrator(options: GitBranchIntegratorOptions): 
           ...(root ? [rm(root, { recursive: true, force: true })] : []),
           ...(id ? [Promise.resolve().then(() => options.proxy.close(id))] : []),
         ]);
+        releaseCache?.();
       }
     },
   };
