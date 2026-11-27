@@ -64,6 +64,7 @@ import type {
   WorkflowsResponse,
 } from "@agentrail/contracts";
 import { createEffectors } from "@agentrail/effectors";
+import { factorySessions, sessionMismatch } from "@agentrail/factory-mcp";
 import { createGitHubClient, type GitHubClient } from "@agentrail/github";
 import type { CredentialStore } from "@agentrail/github-app";
 import {
@@ -957,6 +958,13 @@ export async function prepareAgents(input: {
   });
   // The integrator's bare caches and scratch clones live under the state directory; a crash's
   // leftover scratch goes before anything integrates (P2-R3b L14).
+  // Factory MCP holds (P2-F58, F60, F69; R3e N1), read from the engine's store, so they apply from
+  // the first claim on: a team's worker listener opens before `start`, and a restarted
+  // coordinator's persisted hold must already count then (P2-R3h M2). A hold its session's worker
+  // can no longer claim holds nothing (P2-F69). `scheduler` is read when a claim asks.
+  const holds = factorySessions(engine.options.store, engine.clock, (view) =>
+    sessionMismatch(scheduler.workers, view),
+  );
   const integrateDir = join(input.stateDir, "integrate");
   // Stale git locks go, and the cached refs of runs that have finished (P2-F63, R3e N4).
   await sweepGitIntegrationScratch(integrateDir, async (runId) => {
@@ -1004,10 +1012,9 @@ export async function prepareAgents(input: {
     ...(rt.heartbeatMs === undefined ? {} : { heartbeatMs: Math.max(1000, rt.heartbeatMs) }),
     maxConcurrent: args.maxAgents ?? rt.maxConcurrent ?? 2,
     pollMs: rt.pollMs ?? 1000,
-    // A run a Factory MCP session holds is that session's to claim, while its worker can claim it
-    // (P2-F58, F60, F69; R3e N1). The sessions live in the engine's store, so the dispatcher reads
-    // the hold in its own admission transaction. From `start` on, when the scheduler first claims.
-    heldFor: (runId, tx) => factoryMcp?.heldFor(runId, tx),
+    // A held run is its session's to claim; the dispatcher reads the hold in its own admission
+    // transaction.
+    heldFor: (runId, tx) => holds.heldFor(runId, tx),
     // A partitioned fanout's branches merge on the coordinator, through a loopback git session
     // that may push only the stage's integration ref (P2-37b).
     integrator: createGitBranchIntegrator({
