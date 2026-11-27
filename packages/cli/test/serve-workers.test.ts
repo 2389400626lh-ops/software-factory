@@ -3,8 +3,10 @@
  * P2-20 conditions), on recorded data: the coordinator and its workers are real processes on one
  * machine, over the coordinator's Unix socket, with the stand-ins in serve-workers/support.ts.
  */
+import { join } from "node:path";
 import type { RunDetailResponse } from "@agentrail/contracts";
 import { afterEach, describe, expect, it } from "vitest";
+import { type ReplicaStarted, startReplica } from "../src/replica.ts";
 import {
   crossProcessHarness,
   DONE,
@@ -13,12 +15,52 @@ import {
   type Line,
 } from "./serve-workers/support.ts";
 
+const sqliteOpen = (
+  process.versions.bun
+    ? await import("@agentrail/store/sqlite-bun")
+    : await import("@agentrail/store/sqlite-node")
+).open;
+
 let h: Harness | undefined;
+let replicas: ReplicaStarted[] = [];
 
 afterEach(async () => {
+  for (const r of replicas) await r.close();
+  replicas = [];
   await h?.close();
   h = undefined;
 });
+
+async function replicaOf(harness: Harness, rebuild = false) {
+  const started = await startReplica(
+    {
+      coordinator: { transport: "unix", socketPath: harness.socket },
+      stateDir: join(harness.dir, "replica"),
+      node: "laptop-replica",
+      rebuild,
+    },
+    {
+      cwd: harness.dir,
+      out: () => {},
+      err: () => {},
+      stop: new Promise(() => {}),
+      sqlite: sqliteOpen,
+      waitMs: 500,
+      backoffMs: { first: 50, most: 500 },
+    },
+  );
+  if (!started.ok) throw new Error(started.message);
+  replicas.push(started.started);
+  return started.started;
+}
+
+/** A replica's view of a run, folded by its own engine from the commits it ingested. */
+async function replicaRun(r: ReplicaStarted, runId: string) {
+  const core = r.log.core() as unknown as {
+    projections(stream: string): Promise<{ run: { status: string } | null }>;
+  };
+  return (await core.projections(`run:${runId}`)).run;
+}
 
 const finished = (status: string) => status === "succeeded";
 
@@ -160,5 +202,73 @@ describe("factory up --serve-workers with workers in other processes", () => {
     expect(statuses(done)).toContain("stalled");
     expect(grantedTo(done)).toEqual(["worker-a", "worker-b"]);
     expect(h.pullsOf(runId)).toHaveLength(1);
+  }, 180_000);
+
+  it("a laptop worker offline past its deadline stops, and its late report is refused and recorded as a conflict", async () => {
+    h = await crossProcessHarness();
+    await h.coordinator({ ttlMs: 3000, heartbeatMs: 1000 });
+    const a = await h.worker("a", "wait");
+    const issue = h.issue("Sleep through it");
+    const runId = await h.runOf(issue.number);
+    await a.waitFor((l) => l.event === "session" && l.runId === runId, "worker a's session");
+    // The laptop goes to sleep holding the lease; another worker is granted the attempt.
+    a.child.kill("SIGSTOP");
+    const b = await h.worker("b", "wait");
+    await b.waitFor((l) => l.event === "session" && l.runId === runId, "worker b's session");
+    // Back online: past its own deadline, it stops at once and reports what it has, which the
+    // coordinator refuses and records as the attempt having run twice.
+    a.child.kill("SIGCONT");
+    const conflicted = await h.until(
+      () => h?.detail(runId) as Promise<RunDetailResponse>,
+      (d) => eventsOf(d, "lease.conflict_detected").length > 0,
+      "the conflict recorded",
+    );
+    expect(eventsOf(conflicted, "lease.conflict_detected")).toHaveLength(1);
+    await h.release(runId);
+    const done = await runFinished(h, runId);
+    expect(grantedTo(done)).toEqual(["worker-a", "worker-b"]);
+    expect(eventsOf(done, "lease.conflict_detected")).toHaveLength(1);
+    expect(h.pullsOf(runId)).toHaveLength(1);
+  }, 180_000);
+
+  it("a replica copies the coordinator's log commit by commit, follows it live, and --rebuild starts it over", async () => {
+    h = await crossProcessHarness();
+    await h.coordinator({ ttlMs: 6000, heartbeatMs: 1000 });
+    await h.worker("a");
+    const one = h.issue("Copied later");
+    const first = await h.runOf(one.number);
+    await runFinished(h, first);
+    // A new replica copies the history, binding the coordinator it found there.
+    const r = await replicaOf(h);
+    await h.until(
+      async () => r.replicator.status(),
+      (s) => s.state === "tailing",
+      "the replica tailing",
+    );
+    expect((await replicaRun(r, first))?.status).toBe("succeeded");
+    const authority = await r.log.authority();
+    expect(authority).toMatchObject({
+      state: "replica",
+      following: { key: "machine:test-coordinator", writer: "workflow" },
+    });
+    // A later run arrives commit by commit while it tails.
+    const two = h.issue("Copied live");
+    const second = await h.runOf(two.number);
+    await runFinished(h, second);
+    await h.until(
+      () => replicaRun(r, second),
+      (run) => run?.status === "succeeded",
+      "the replica holding the second run",
+    );
+    // `--rebuild` exports the old copy, then copies the coordinator's log from the start.
+    await r.close();
+    replicas = [];
+    const again = await replicaOf(h, true);
+    expect(again.rebuilt?.exported).toBeGreaterThan(0);
+    await h.until(
+      () => replicaRun(again, second),
+      (run) => run?.status === "succeeded",
+      "the rebuilt replica holding the runs",
+    );
   }, 180_000);
 });
