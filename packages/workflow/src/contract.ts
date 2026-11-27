@@ -341,7 +341,10 @@ export type GitPushRecord = {
 
 export interface GitProxy {
   open(request: GitSessionRequest): Promise<Result<GitSession>>;
-  /** Every ref update in the session so far, in order. */
+  /**
+   * Every ref update in the session so far, in order. factory-net keeps at most 256 records and
+   * refuses later pushes (P2-F28; `PushEvidence.pushes`).
+   */
   pushes(sessionId: string): Promise<Result<GitPushRecord[]>>;
   /**
    * Revokes the session at once. Safe to call twice, and for an id the proxy doesn't know (it
@@ -965,7 +968,16 @@ export type AttemptAssignment = {
   access: AttemptAccess;
 };
 
-export type LeaseRenewal = { leaseId: LeaseId; expiresAt: number; ttlMs: number };
+export type LeaseRenewal = {
+  leaseId: LeaseId;
+  expiresAt: number;
+  /**
+   * The time this renewal gave: the lease's TTL, or less near the attempt's hard cap (P2-F28).
+   * At the cap a renewal only confirms the fence and gives nothing more. The worker's own
+   * deadline uses the smaller of this and its TTL.
+   */
+  ttlMs: number;
+};
 
 /**
  * An attempt's result as a worker reports it. Every blob the outcome names (transcript, resume
@@ -1013,6 +1025,12 @@ export type AcceptedHead = {
 export type PushEvidence = {
   leaseId: LeaseId;
   sessionId: string;
+  /**
+   * At most 256 records (P2-F28): factory-net refuses every push past 256 and only counts them.
+   * A longer list is cut, and ends with the coordinator's own marker, a refused record with reason
+   * `record_limit`. A `git/change` checked against such evidence is `invalid_report`, and no head
+   * is taken from it on close.
+   */
   pushes: GitPushRecord[];
   /** The session no longer accepts pushes. */
   frozen: boolean;

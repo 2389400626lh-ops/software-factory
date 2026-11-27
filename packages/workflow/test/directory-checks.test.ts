@@ -188,6 +188,25 @@ describe("team mode: every action's proof and role, read in the action's transac
     expect(await preview(runId, CANCEL, PRIYA, PROOF.priya)).toBe("ok");
   });
 
+  it("passes Coordinator.act's via.authenticatedBy to the decider", async () => {
+    const { t, submit } = await team();
+    const runId = await submit();
+    const without = await t.coordinator.act(runId, CANCEL, PRIYA, "no-proof", { channel: "web" });
+    expect(without.ok).toBe(false);
+    const other = await t.coordinator.act(runId, CANCEL, PRIYA, "other-proof", {
+      channel: "web",
+      authenticatedBy: PROOF.rhea,
+    });
+    expect(other.ok).toBe(false);
+    expect((await t.view(runId)).status).not.toBe("canceled");
+    const done = await t.coordinator.act(runId, CANCEL, PRIYA, "proof", {
+      channel: "web",
+      authenticatedBy: PROOF.priya,
+    });
+    expect(done.ok).toBe(true);
+    expect((await t.view(runId)).status).toBe("canceled");
+  });
+
   it("lets the requester steer their own run, a maintainer any run, and nobody else", async () => {
     const { t, preview, act, why, submit } = await team();
     const runId = await submit();

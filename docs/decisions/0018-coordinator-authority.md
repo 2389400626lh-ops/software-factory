@@ -165,14 +165,16 @@ ADR-0014 has the worker side. The coordinator's side:
 | A broker run token (2c) | the broker (P2-07, built: `renewLease`, `leaseDeadline`) | at the lease deadline the broker holds, moved later on every renewal, within the cap |
 | The model-proxy token | the model proxy, in the coordinator's process (P2-20) | checked against the live lease table on every request; a stopped coordinator serves nothing |
 
-- **The hard cap** is the attempt's time limit plus ten minutes, or six hours when it has none. No renewal moves a grant past it.
+- **The hard cap** is the attempt's time limit plus ten minutes, or six hours when it has none. No renewal moves a grant, or the lease itself, past it: near the cap a renewal gives less than the TTL, and at the cap the lease runs out (P2-F28).
 - **The coordinator also revokes all four:**
   - on release, reclaim and cancel;
   - within one heartbeat of the lease's expiry;
   - at startup, before the data plane opens.
+
+  A revocation the adapter doesn't confirm stays owed, and the sweep retries it. That includes a `GitProxy.close` that rejects because the proxy can't confirm (P2-20 blocker 4). factory-net keeps a revoked data-plane id until its cap, so a delayed install with it is refused (blocker 6).
 - **The coordinator keeps what it needs to check a report** in its store, keyed by lease id:
   - the request it built;
-  - the session, grant and token ids (never the secrets);
+  - the session, grant and token ids (never the secrets), every one of them the coordinator's own and recorded before its grant is asked for (`gs:`, `mt:` and `dp:` with the lease id);
   - the frozen snapshot of the session's push records (ADR-0014);
   - the run's `AcceptedHead` per push ref, with its provenance.
 

@@ -13,6 +13,7 @@
  */
 import {
   type ApprovalChannel,
+  type DirectoryAuthentication,
   type IntakeEventReceivedPayload,
   type LedgerEntry,
   type Principal,
@@ -75,7 +76,15 @@ function jsonType(v: unknown) {
   return Array.isArray(v) ? "array" : v === null ? "null" : typeof v;
 }
 
-export type ReviewDelivery = { channel: ApprovalChannel; reviewApprovalId?: string };
+export type ReviewDelivery = {
+  channel: ApprovalChannel;
+  reviewApprovalId?: string;
+  /**
+   * What the server proved about the caller (ADR-0015), attached by trusted code only. In team
+   * mode the decider refuses an action without it, or with one that no longer names the actor.
+   */
+  authenticatedBy?: DirectoryAuthentication;
+};
 export type WorkflowCoordinator = Coordinator & {
   finishReviews(runId: string, approvalId: string): Promise<void>;
 };
@@ -210,6 +219,7 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
             ? {
                 channel: via.channel,
                 ...(via.reviewApprovalId ? { reviewApprovalId: via.reviewApprovalId } : {}),
+                ...(via.authenticatedBy ? { authenticatedBy: via.authenticatedBy } : {}),
               }
             : {}),
         };
