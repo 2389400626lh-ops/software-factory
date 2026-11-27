@@ -16,6 +16,10 @@
  *   the coordinator's own.
  * - **The agent** is a script (worker-proc.ts) that works as the agent stage does with git: it
  *   opens the lease's session, clones through it, commits, pushes and reports the pushed head.
+ * - **The tailnet** (`tailnet()`), when a test wants one: factory-net's node API, data plane,
+ *   exposures and git proxy, all real, with only the tailnet faked on loopback
+ *   (go/factory-net/internal/api/testdata/fakenode), and `factory-net relay` in front of it for
+ *   the worker. Both outlive any coordinator, as factory-net does.
  *
  * Processes run on this test's runtime (`process.execPath`), Node with type stripping or Bun.
  */
@@ -106,9 +110,11 @@ export type Proc = {
 };
 
 function spawnProc(script: string, config: string): Proc {
-  const child = spawn(process.execPath, [fileURLToPath(new URL(script, import.meta.url)), config], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  return spawnBinary(process.execPath, [fileURLToPath(new URL(script, import.meta.url)), config]);
+}
+
+function spawnBinary(command: string, args: string[]): Proc {
+  const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
   const lines: Line[] = [];
   let text = "";
   let pending = "";
@@ -368,6 +374,11 @@ export type CoordinatorOptions = {
    * supervised by the coordinator and kept for its state directory.
    */
   gitProxy?: "fake" | "kept";
+  /**
+   * On the tailnet (`tailnet()` first): factory-net's clients on the fake node, whose own git proxy
+   * holds the sessions, with the sync listener and the data plane on their tailnet ports.
+   */
+  tailnet?: boolean;
 };
 
 export type WorkerOptions = {
@@ -377,7 +388,12 @@ export type WorkerOptions = {
    * the attempt, holds the lease's token and the model proxy's address.
    */
   lane?: boolean;
+  /** Over the tailnet (`tailnet()` first): factory-net's transport, and the relay for its sandboxes. */
+  tailnet?: boolean;
 };
+
+/** The tailnet ports the coordinator uses in these tests: any number does on the fake tailnet. */
+export const TAILNET = { coordinator: "coord", syncPort: 7101, dataPlanePort: 7102 } as const;
 
 export type WorkerScript =
   /** Push at once and report. */
@@ -387,8 +403,10 @@ export type WorkerScript =
   /** Open the session, then never push (until killed). */
   | "hang";
 
-export async function crossProcessHarness() {
-  const dir = await mkdtemp(join(tmpdir(), "sf-p2-20-"));
+export async function crossProcessHarness(options: { shortPaths?: boolean } = {}) {
+  // The tailnet's private sync socket is made under the state directory (packages/sync), and a
+  // Unix socket's path is short (104 bytes on macOS): `shortPaths` keeps it under /tmp.
+  const dir = await mkdtemp(join(options.shortPaths ? "/tmp" : tmpdir(), "sf-p2-20-"));
   const forge = await agentForge({
     dir,
     slug: SLUG,
@@ -417,6 +435,24 @@ export async function crossProcessHarness() {
   const control = join(dir, "control");
   await mkdir(control, { recursive: true });
   const procs: Proc[] = [];
+  let net:
+    | { socket: string; relay: string; node: Proc; relayProc: Proc; binary: string }
+    | undefined;
+  async function startNode(binary: string, socket: string) {
+    const node = spawnBinary(binary, [
+      "--socket",
+      socket,
+      "--state-dir",
+      join(dir, "fn-state"),
+      "--worker",
+      "worker-a",
+      "--coordinator",
+      TAILNET.coordinator,
+    ]);
+    procs.push(node);
+    await node.waitFor((l) => l.event === "ready", "the fake tailnet node");
+    return node;
+  }
   let configs = 0;
   let coordinatorUrl = "";
 
@@ -425,6 +461,11 @@ export async function crossProcessHarness() {
     await writeFile(file, JSON.stringify(value));
     return file;
   }
+
+  const tailnetOf = () => {
+    if (!net) throw new Error("start the tailnet first: h.tailnet()");
+    return net;
+  };
 
   /** In team mode loopback proves nothing (ADR-0015): reads go over the owner socket. */
   let ownerReads = false;
@@ -473,6 +514,18 @@ export async function crossProcessHarness() {
           ...(options.gitProxy === "kept"
             ? { factoryNet: await factoryNetBinary(dir), forgeHttp: http.url }
             : {}),
+          ...(options.tailnet
+            ? {
+                gitProxy: "node",
+                forgeHttp: http.url,
+                extra: {
+                  ...options.extra,
+                  tailnetSocket: tailnetOf().socket,
+                  syncPort: TAILNET.syncPort,
+                  dataPlanePort: TAILNET.dataPlanePort,
+                },
+              }
+            : {}),
         }),
       );
       procs.push(proc);
@@ -490,11 +543,70 @@ export async function crossProcessHarness() {
           script,
           control,
           ...options,
+          ...(options.tailnet
+            ? {
+                tailnet: {
+                  socket: tailnetOf().socket,
+                  host: TAILNET.coordinator,
+                  port: TAILNET.syncPort,
+                  relay: tailnetOf().relay,
+                },
+              }
+            : {}),
         }),
       );
       procs.push(proc);
       await proc.waitFor((l) => l.event === "ready", `worker ${name}'s welcome`);
       return proc;
+    },
+    /**
+     * The fake tailnet's factory-net node and a relay to the coordinator's data plane, started once,
+     * in this process, so they outlive every coordinator. Undefined: no Go to build the node with.
+     */
+    async tailnet() {
+      if (net) return net;
+      const binary = await factoryNetBinary(dir);
+      if (!binary) return undefined;
+      const fake = join(dir, "fakenode");
+      await promisify(execFile)(
+        "go",
+        ["build", "-p", "2", "-o", fake, "./internal/api/testdata/fakenode"],
+        {
+          cwd: resolve(fileURLToPath(new URL(".", import.meta.url)), "../../../../go/factory-net"),
+        },
+      );
+      const socket = join(dir, "fn.sock");
+      const node = await startNode(fake, socket);
+      const relayProc = spawnBinary(binary, [
+        "relay",
+        "--socket",
+        socket,
+        "--coordinator",
+        `http://${TAILNET.coordinator}:${TAILNET.dataPlanePort}`,
+        "--port",
+        "0",
+      ]);
+      procs.push(relayProc);
+      const ready = await relayProc.waitFor((l) => typeof l.loopback === "string", "the relay");
+      net = { socket, relay: String(ready.loopback), node, relayProc, binary: fake };
+      return net;
+    },
+    /** factory-net restarts: its data plane, grants and git sessions are gone; the relay stays. */
+    async restartTailnetNode() {
+      const current = tailnetOf();
+      await current.node.kill();
+      current.node = await startNode(current.binary, current.socket);
+    },
+    /** The fake tailnet's listeners now: tailnet port, and the loopback address serving it. */
+    async tailnetListeners(): Promise<Record<string, string>> {
+      const r = await send({
+        socketPath: tailnetOf().socket,
+        method: "GET",
+        path: "/fake/listeners",
+        timeoutMs: 5000,
+      });
+      if (!r.ok) throw new Error(r.error.message);
+      return JSON.parse(new TextDecoder().decode(r.value.body)) as Record<string, string>;
     },
     /** Reads the coordinator's API over its owner socket from now on (team mode). */
     readAsOwner() {

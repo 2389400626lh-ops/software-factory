@@ -27,6 +27,7 @@ import {
   eventsOf,
   type Harness,
   type Line,
+  TAILNET,
 } from "./serve-workers/support.ts";
 
 const sqliteOpen = (
@@ -282,6 +283,127 @@ describe("factory up --serve-workers with workers in other processes", () => {
         .trim();
       expect(head).toBe(pushed.head);
       expect(session).toMatch(/^gs:/);
+    },
+    240_000,
+  );
+
+  // P2-R2a H3: on the tailnet, factory-net outlives the coordinator. A restarted coordinator was
+  // refused its own data plane and sync port (409), and an orderly stop removed the grants a
+  // running lease needed.
+  for (const how of ["killed", "stopped"] as const)
+    (hasFactoryNet ? it : it.skip)(
+      `a coordinator ${how} on the tailnet reclaims its data plane and listener, and the running lease keeps its access`,
+      async () => {
+        h = await crossProcessHarness({ shortPaths: true });
+        if (!(await h.tailnet())) throw new Error("no factory-net");
+        const timing = { ttlMs: 12_000, heartbeatMs: 2000, tailnet: true };
+        let c = await h.coordinator(timing);
+        const w = await h.worker("a", "wait", { tailnet: true });
+        const issue = h.issue(`Restart ${how}`);
+        const runId = await h.runOf(issue.number);
+        // The lease's git session and model token, through the relay and the data plane.
+        await w.waitFor(
+          probeOf(runId, 0, (l) => l.git === true && l.model === 200),
+          "the lease's access through the data plane",
+        );
+        const before = await h.tailnetListeners();
+        expect(Object.keys(before).sort()).toEqual([
+          String(TAILNET.syncPort),
+          String(TAILNET.dataPlanePort),
+        ]);
+        if (how === "killed") await c.kill();
+        else await c.stop();
+        c = await h.coordinator(timing);
+        const back = Date.now();
+        // The data plane is the one factory-net kept (its listener, its grants); a killed
+        // coordinator's sync port is taken over on its listener too.
+        const after = await h.tailnetListeners();
+        expect(after[TAILNET.dataPlanePort]).toBe(before[TAILNET.dataPlanePort]);
+        if (how === "killed") expect(after[TAILNET.syncPort]).toBe(before[TAILNET.syncPort]);
+        else expect(after[TAILNET.syncPort]).toBeDefined();
+        // The original lease renews, and its original model token and git session still work.
+        await w.waitFor(
+          probeOf(runId, back, (l) => l.git === true && l.model === 200),
+          "the same lease's access after the restart",
+        );
+        await h.release(runId);
+        const done = await runFinished(h, runId);
+        expect(grantedTo(done)).toEqual(["worker-a"]);
+        expect(eventsOf(done, "lease.expired")).toHaveLength(0);
+        expect(h.pullsOf(runId)).toHaveLength(1);
+      },
+      240_000,
+    );
+
+  (hasFactoryNet ? it : it.skip)(
+    "factory-net restarted with the coordinator on the tailnet: the renewing worker hears its access is gone, and the attempt runs again at once",
+    async () => {
+      h = await crossProcessHarness({ shortPaths: true });
+      if (!(await h.tailnet())) throw new Error("no factory-net");
+      // A TTL far longer than the test: the attempt can only come back by being handed back.
+      const timing = { ttlMs: 60_000, heartbeatMs: 1000, tailnet: true };
+      let c = await h.coordinator(timing);
+      const w = await h.worker("a", "wait", { tailnet: true });
+      const issue = h.issue("Lose the data plane");
+      const runId = await h.runOf(issue.number);
+      await w.waitFor(
+        probeOf(runId, 0, (l) => l.git === true && l.model === 200),
+        "the lease's access through the data plane",
+      );
+      await c.kill();
+      await h.restartTailnetNode();
+      c = await h.coordinator(timing);
+      // The lease's grant and session went with factory-net, and nothing can put them back: its
+      // renewal hands it back, and the worker is offered the attempt again with new access.
+      const again = await h.until(
+        () => h?.detail(runId) as Promise<RunDetailResponse>,
+        (d) => grantedTo(d).length === 2,
+        "the attempt granted again",
+        30_000,
+      );
+      expect(eventsOf(again, "lease.released")).toHaveLength(1);
+      expect(eventsOf(again, "lease.expired")).toHaveLength(0);
+      await h.release(runId);
+      const done = await runFinished(h, runId);
+      expect(grantedTo(done)).toEqual(["worker-a", "worker-a"]);
+      expect(h.pullsOf(runId)).toHaveLength(1);
+    },
+    240_000,
+  );
+
+  (hasFactoryNet ? it : it.skip)(
+    "a coordinator down longer than a lease on the tailnet: the data-plane grant lapses on factory-net's clock, and the attempt runs again",
+    async () => {
+      h = await crossProcessHarness({ shortPaths: true });
+      if (!(await h.tailnet())) throw new Error("no factory-net");
+      const timing = { ttlMs: 3000, heartbeatMs: 1000, tailnet: true };
+      const c = await h.coordinator(timing);
+      const a = await h.worker("a", "hang", { tailnet: true });
+      const issue = h.issue("Outlast the coordinator on the tailnet");
+      const runId = await h.runOf(issue.number);
+      await a.waitFor(
+        probeOf(runId, 0, (l) => l.git === true && l.model === 200),
+        "the lease's access through the data plane",
+      );
+      const killed = Date.now();
+      await c.kill();
+      // No coordinator renews it: the grant lapses at the lease's expiry, on factory-net's clock.
+      const lapsed = await a.waitFor(
+        probeOf(runId, killed, (l) => l.git === false && l.model !== 200),
+        "the data-plane grant lapsed",
+        30_000,
+      );
+      expect((lapsed.at as number) - killed).toBeLessThan(2 * timing.ttlMs + 3000);
+      // Back again: the sweep records the stall, and the attempt runs again.
+      await a.kill();
+      await h.coordinator(timing);
+      await h.worker("b", "push", { tailnet: true });
+      const done = await runFinished(h, runId);
+      expect(statuses(done)).toContain("stalled");
+      expect(eventsOf(done, "lease.expired")).toHaveLength(1);
+      // The fake tailnet has one worker identity: both attempts were worker-a's.
+      expect(grantedTo(done)).toEqual(["worker-a", "worker-a"]);
+      expect(h.pullsOf(runId)).toHaveLength(1);
     },
     240_000,
   );

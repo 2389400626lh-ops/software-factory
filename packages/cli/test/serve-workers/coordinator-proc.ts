@@ -26,8 +26,11 @@ const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
   monotonicScale?: number;
   /** More of `factory up`'s options (the HTTPS listener's). */
   extra?: Record<string, unknown>;
-  /** `kept`: factory-net's git proxy, kept for the state directory, before the forge over HTTP. */
-  gitProxy?: "fake" | "kept";
+  /**
+   * `kept`: factory-net's git proxy, kept for the state directory, before the forge over HTTP.
+   * `node`: the one in factory-net's node (on the tailnet, `--tailnet-socket`), before it too.
+   */
+  gitProxy?: "fake" | "kept" | "node";
   factoryNet?: string;
   forgeHttp?: string;
 };
@@ -98,15 +101,17 @@ process.exitCode = await up(
         ANTHROPIC_API_KEY: "test-token-anthropic",
         ANTHROPIC_UPSTREAM_URL: config.modelUpstream,
       },
-      gitProxy: kept?.ok ? kept.value.proxy : gitRpcClient(config.gitSocket),
+      ...(config.gitProxy === "node"
+        ? {}
+        : { gitProxy: kept?.ok ? kept.value.proxy : gitRpcClient(config.gitSocket) }),
       gitCredential: async () => ({
         ok: true,
         value: { token: "test-token-upstream", expiresAt: Date.now() + 3_600_000 },
       }),
-      cloneUrl: () => (kept ? (config.forgeHttp as string) : config.bare),
+      cloneUrl: () => config.forgeHttp ?? config.bare,
       // factory-net's git proxy reaches the repository where the forge serves it over HTTP (the
       // fake proxy serves the bare repository whatever the upstream says).
-      ...(kept
+      ...(config.forgeHttp
         ? {
             resolveRepo: async () => ({
               ok: true as const,

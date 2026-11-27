@@ -40,6 +40,8 @@ const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
   script: "push" | "wait" | "hang";
   control: string;
   lane?: boolean;
+  /** Over the tailnet: factory-net's socket, the coordinator's host and port, and the relay. */
+  tailnet?: { socket: string; host: string; port: number; relay: string };
 };
 
 const parent = process.ppid;
@@ -226,7 +228,17 @@ function scripted(ctx: WorkerExecutorContext): AgentStageExecutor {
 const stop = new Promise<string>((resolve) => process.once("SIGTERM", () => resolve("SIGTERM")));
 process.exitCode = await worker(
   {
-    coordinator: { transport: "unix", socketPath: config.socket },
+    ...(config.tailnet
+      ? {
+          coordinator: {
+            transport: "tailnet" as const,
+            host: config.tailnet.host,
+            port: config.tailnet.port,
+          },
+          tailnetSocket: config.tailnet.socket,
+          relay: config.tailnet.relay,
+        }
+      : { coordinator: { transport: "unix" as const, socketPath: config.socket } }),
     pools: ["workers"],
     capacity: 2,
     stateDir: config.stateDir,

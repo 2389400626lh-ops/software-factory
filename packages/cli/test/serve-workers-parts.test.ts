@@ -8,7 +8,14 @@ import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { engine } from "@agentrail/core";
-import { memoryStore, type WorkerGrant } from "@agentrail/workflow";
+import {
+  type AccessRecord,
+  type GitProxy,
+  type LeaseAccess,
+  leaseRecords,
+  memoryStore,
+  type WorkerGrant,
+} from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseArgs } from "../src/args.ts";
 import { coordinatorIdentity, nodeIdFromHost } from "../src/coordinator-identity.ts";
@@ -17,7 +24,15 @@ import { replicaDomain, statusLine } from "../src/replica.ts";
 import { parseReplicaArgs } from "../src/replica-args.ts";
 import { parseUpArgs } from "../src/up-args.ts";
 import { startModelProxy } from "../src/up-model-proxy.ts";
-import { checkAuthority, gitReach, nodeList, showAddress } from "../src/up-serve-workers.ts";
+import {
+  checkAuthority,
+  gitReach,
+  nodeList,
+  type ServeWorkersPlan,
+  serveWorkersAccess,
+  showAddress,
+  surfaceLostAccess,
+} from "../src/up-serve-workers.ts";
 import { parseCoordinator, parseWorkerArgs } from "../src/worker-args.ts";
 
 let dir = "";
@@ -430,5 +445,106 @@ describe("lease tokens across a coordinator restart", () => {
     expect(await ask(after.url, two.value.token, left + 1)).toBe(402);
     expect(await ask(after.url, two.value.token, left)).toBe(200);
     await after.close();
+  });
+});
+
+// P2-R2a H3: renewing a missing grant never put it back, and the worker wasn't told.
+describe("a renewal whose access is gone", () => {
+  const notFound = { ok: false as const, error: { code: "not_found", message: "gone" } };
+  const unreachable = { ok: false as const, error: { code: "unreachable", message: "down" } };
+  function access(answers: { git?: object; plane?: object; model?: object }) {
+    const plan = {
+      identity: { coordinator: "coord", key: "k" },
+      socketPath: "/tmp/none.sock",
+      tailnet: {
+        dataPlane: {
+          start: async () => ({ ok: true }),
+          stop: async () => ({ ok: true }),
+          installGrant: async () => ({ ok: true, value: undefined }),
+          renewGrant: async () => answers.plane ?? { ok: true, value: undefined },
+          revokeGrant: async () => ({ ok: true, value: undefined }),
+        },
+      },
+    } as unknown as ServeWorkersPlan;
+    const git = {
+      open: async () => ({ ok: true }),
+      pushes: async () => ({ ok: true, value: [] }),
+      close: async () => {},
+      extend: async () => answers.git ?? { ok: true, value: { expiresAt: 1 } },
+      freeze: async () => ({ ok: true, value: { frozen: true } }),
+    } as unknown as GitProxy;
+    const model = {
+      mint: async () => ({ ok: true, value: { token: "test-token-model", expiresAt: 1 } }),
+      renew: async () => answers.model ?? { ok: true, value: undefined },
+      revoke: async () => {},
+    } as unknown as NonNullable<LeaseAccess["model"]>;
+    const leased = serveWorkersAccess({
+      plan,
+      gitProxy: git,
+      gitCredential: async () => ({ ok: true, value: { token: "test-token-forge", expiresAt: 1 } }),
+      model,
+    });
+    return { plan, leased };
+  }
+
+  it("is noted when its enforcer says it's gone, and not for a transport error", async () => {
+    const gone = access({ git: notFound, plane: notFound, model: notFound });
+    await gone.leased.git?.proxy.extend?.("gs:l1", 5);
+    await gone.leased.dataPlane?.renewGrant("dp:l1", 5);
+    expect([...(gone.plan.lost ?? [])]).toEqual(["gs:l1", "dp:l1"]);
+    const token = access({
+      model: { ok: false, error: { code: "model_token", message: "lapsed" } },
+    });
+    await token.leased.model?.renew?.("mt:l1", 5);
+    expect([...(token.plan.lost ?? [])]).toEqual(["mt:l1"]);
+    // A revocation ends the note: the access is gone on purpose.
+    await gone.leased.git?.proxy.close("gs:l1");
+    await gone.leased.dataPlane?.revokeGrant("dp:l1");
+    expect([...(gone.plan.lost ?? [])]).toEqual([]);
+    const down = access({ git: unreachable, plane: unreachable });
+    await down.leased.git?.proxy.extend?.("gs:l1", 5);
+    await down.leased.dataPlane?.renewGrant("dp:l1", 5);
+    expect([...(down.plan.lost ?? [])]).toEqual([]);
+  });
+
+  it("hands the lease back and tells the worker plainly, once", async () => {
+    const store = memoryStore();
+    const leaseId = "r_1:implement:1:g1e1";
+    await leaseRecords(store).granted({
+      leaseId,
+      fence: { stream: "r_1", holder: "worker-a", epoch: 1, generation: 1 },
+      worker: "worker-a",
+      claimId: "c1",
+      runId: "r_1",
+      stage: { id: "implement", attempt: 1, iteration: 0 },
+      pool: "workers",
+      git: { sessionId: `gs:${leaseId}`, frozen: false },
+      dataPlane: { grantId: `dp:${leaseId}` },
+      model: { id: `mt:${leaseId}` },
+    } as unknown as AccessRecord);
+    const released: string[] = [];
+    const service = {
+      renew: async () => ({ ok: true, value: { leaseId, expiresAt: 1, ttlMs: 1000 } }),
+      release: async (_w: string, fence: { stream: string }) => {
+        released.push(fence.stream);
+        return { ok: true, value: { leaseId } };
+      },
+    } as unknown as Parameters<typeof surfaceLostAccess>[0];
+    const lost = new Set<string>();
+    const fence = { stream: "r_1", holder: "worker-a", epoch: 1, generation: 1 };
+    const surfaced = surfaceLostAccess(service, store, lost);
+    // Nothing gone: the renewal as the dispatcher answered it.
+    expect(await surfaced.renew("worker-a", fence)).toMatchObject({ ok: true });
+    lost.add(`dp:${leaseId}`);
+    expect(await surfaced.renew("worker-a", fence)).toMatchObject({
+      ok: false,
+      error: {
+        code: "stale_fence",
+        reason: "released",
+        message: expect.stringContaining("its data-plane grant is gone"),
+      },
+    });
+    expect(released).toEqual(["r_1"]);
+    expect(lost.size).toBe(0);
   });
 });
