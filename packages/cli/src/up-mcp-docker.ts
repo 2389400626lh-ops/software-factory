@@ -33,9 +33,16 @@ async function docker(args: string[], options: { signal?: AbortSignal; sessionKe
   }
 }
 
+/** What the gateway's container and network are named after (tests pass their own, P2-35). */
+export const MCP_GATEWAY_PREFIX = "agentrail-mcp";
+
 /** The broker is reachable only via a host interface on the gateway's path. */
-export async function openMcpDockerRuntime(directory: string): Promise<McpGatewayRuntime> {
-  const name = `sf-p2-30-${randomUUID()}`;
+export async function openMcpDockerRuntime(
+  directory: string,
+  prefix: string = MCP_GATEWAY_PREFIX,
+): Promise<McpGatewayRuntime> {
+  if (!/^[a-z0-9][a-z0-9_.-]{0,40}$/.test(prefix)) throw new Error("Invalid MCP gateway prefix");
+  const name = `${prefix}-${randomUUID()}`;
   const network = `${name}-net`;
   const networkId = await docker(["network", "create", "--driver", "bridge", network]);
   const close = async () => {

@@ -71,6 +71,8 @@ export type McpWireOptions = {
   /** The factory's Client ID Metadata Document, for `connectionHost` (default `connections`'). */
   clientUrl?: string;
   gateway?: McpGatewayRuntime;
+  /** Names the Docker gateway and its network, without `gateway`. Default `agentrail-mcp`. */
+  gatewayPrefix?: string;
   gatewayKey?: SigningKey;
   transport?: OutboundTransport;
   /** Epoch milliseconds, as in the dispatcher. */
@@ -219,7 +221,7 @@ export async function wireMcp(options: McpWireOptions) {
       mode: 0o600,
       flag: "wx",
     });
-    runtime = options.gateway ?? (await openMcpDockerRuntime(temporary));
+    runtime = options.gateway ?? (await openMcpDockerRuntime(temporary, options.gatewayPrefix));
     internal = await serve(
       (request) => {
         const url = new URL(request.url);

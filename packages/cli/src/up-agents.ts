@@ -24,7 +24,7 @@
  * | MCP | up-mcp.ts: the broker, the supervised gateway, preflight, each local attempt's binding, the connection routes |
  * | push intake | up-intake.ts: webhooks (`--hooks-port`), the relay, Linear (its effectors too) |
  * | people | up-people.ts: the Slack app, the link page, web push, the notification outbox |
- * | factory MCP | up-factory-mcp.ts at `/mcp`, answering 503 until `Dispatcher.claimRun` exists |
+ * | factory MCP | up-factory-mcp.ts at `/mcp`: a session claims its own run's attempt (`Dispatcher.claimRun`) |
  *
  * `prepareAgents` builds everything and checks what can be checked before anything starts (the
  * configuration compiles, every secret it names is stored, a pool can run agents, a GitHub
@@ -61,7 +61,6 @@ import type {
   WorkflowsResponse,
 } from "@agentrail/contracts";
 import { createEffectors } from "@agentrail/effectors";
-import type { ClaimRun } from "@agentrail/factory-mcp";
 import { createGitHubClient, type GitHubClient } from "@agentrail/github";
 import type { CredentialStore } from "@agentrail/github-app";
 import {
@@ -121,7 +120,7 @@ import { gitAuthFor, judgeFrom } from "./gate.ts";
 import type { UpArgs } from "./up-args.ts";
 import { wireContext } from "./up-context.ts";
 import { laneExecutor } from "./up-executor.ts";
-import { factoryMcpUnavailable, wireFactoryMcp } from "./up-factory-mcp.ts";
+import { wireFactoryMcp } from "./up-factory-mcp.ts";
 import { FACTORY_NET_MISSING, findFactoryNet, superviseGitProxy } from "./up-git-proxy.ts";
 import {
   type BotIdentity,
@@ -259,6 +258,11 @@ export type AgentsStarted = {
   integrations: IntegrationSettings;
   /** The webhook listener (`--hooks-port`), once started. */
   hooks: { port: number } | undefined;
+  /**
+   * The factory MCP at `/mcp`, once `start` gave it the server's origin: its session issuer is
+   * the coordinator's (`sessions.issue`), for the gateway's upstream credential path.
+   */
+  factoryMcp(): ReturnType<typeof wireFactoryMcp> | undefined;
   /** Starts the loops. `url` is the web app's base URL, for pull request bodies and check runs. */
   start(url: string): void;
   close(): Promise<void>;
@@ -268,23 +272,6 @@ export { agentLoader };
 
 /** The workflow engine's node id: every Phase 1 store's writer (ADR-0018), and a team's. */
 export const WORKFLOW_NODE = "workflow";
-
-/**
- * TODO(P2-37, lead): `Dispatcher.claimRun(runId, worker, claim, signal)` lands in
- * packages/workflow/src/dispatch.ts after P2-37 (fanout) merges. Until then the factory MCP is
- * wired but not served: `/mcp` answers 503 (`factoryMcpUnavailable`). Then set this to
- * `(runId, worker, claim, signal) => scheduler.workers.claimRun(runId, worker, claim, signal)`
- * inside `prepareAgents`, and drop `refuseClaim`.
- */
-const claimRun: ClaimRun | undefined = undefined;
-/** What the factory MCP claims with until then: a refusal, never a lease. */
-const refuseClaim: ClaimRun = async () => ({
-  ok: false,
-  error: {
-    code: "unavailable",
-    message: "claiming one run's attempt isn't available on this coordinator yet",
-  },
-});
 
 const fail = (message: string): never => {
   throw new Error(message);
@@ -1247,19 +1234,24 @@ export async function prepareAgents(input: {
         ? { push: { publicKey: people.push.publicKey, subscriptions: people.push.subscriptions } }
         : {}),
       ...(people?.link ? { link: people.link } : {}),
-      mcp: (request) =>
-        factoryMcp && claimRun ? factoryMcp.handle(request) : factoryMcpUnavailable(request),
+      // The factory MCP (P2-32), from `start` on, when the server's origin is known.
+      mcp: async (request) => {
+        if (factoryMcp) return factoryMcp.handle(request);
+        await request.body?.cancel().catch(() => undefined);
+        return new Response(null, { status: 503, headers: { "retry-after": "1" } });
+      },
     },
     integrations,
     hooks: pushIntake?.hooks ? { port: pushIntake.hooks.port } : undefined,
+    factoryMcp: () => factoryMcp,
     start(url) {
       baseUrl = url;
+      // A session claims its own run's attempt through the dispatcher (`claimRun`, P2-32b).
       factoryMcp = wireFactoryMcp({
         origin: url,
         engine,
         context: contextService,
         dispatcher: scheduler.workers,
-        claimRun: claimRun ?? refuseClaim,
       });
       schedulerRun = scheduler.run(stop.signal);
       every(rt.intervalMs ?? 30_000, pollAll);

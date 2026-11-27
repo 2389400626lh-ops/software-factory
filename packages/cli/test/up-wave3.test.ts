@@ -22,6 +22,7 @@ import { send } from "@agentrail/net";
 import { noCapabilities, SandboxError, type SandboxSpec } from "@agentrail/sandbox";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
+import { unixTransport, workerClient } from "@agentrail/sync";
 import { afterEach, describe, expect, it } from "vitest";
 import { type FakeGitProxy, startFakeGitProxy } from "../../agent-stage/test/fake-git-proxy.ts";
 import { openEncryptedVault, secret } from "../../broker/src/index.ts";
@@ -279,7 +280,7 @@ async function poll<T>(read: () => Promise<T>, ready: (v: T) => boolean, what: s
 }
 
 describe("solo factory up with nothing configured", () => {
-  it("reads no secret, composes the context service, and answers 503 at /mcp", async () => {
+  it("reads no secret, composes the context service, and serves the factory MCP at /mcp", async () => {
     const secrets = memorySecretStore();
     let reads = 0;
     const s = await setup({
@@ -313,13 +314,14 @@ describe("solo factory up with nothing configured", () => {
     );
     expect(created).toMatchObject({ ok: true });
     expect((await events(s)).map((e) => e.type)).toContain("context.record_created");
-    // The factory MCP is wired, and refuses until the dispatcher can claim one run's attempt.
+    // The factory MCP answers only a session's bearer.
     const mcp = await fetch(`${s.started.url}/mcp`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
-    expect(mcp.status).toBe(503);
+    expect(mcp.status).toBe(401);
+    expect(mcp.headers.get("www-authenticate")).toBe("Bearer");
   }, 60_000);
 
   it("names every missing secret, and how to store it, before anything starts", async () => {
@@ -545,6 +547,87 @@ describe("a team's coordinator with Wave 3 configured", () => {
     await poll(detail, (d) => d.run.status !== "blocked", "the run unblocked");
     await s.started.close();
     expect(gateway.removed()).toBe(1);
+  }, 90_000);
+});
+
+/** One JSON-RPC call to the factory MCP, as a session's agent makes it (Streamable HTTP). */
+async function mcpCall(s: Setup, token: string, name: string, args: Record<string, unknown>) {
+  const response = await fetch(`${s.started.url}/mcp`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      "mcp-protocol-version": "2025-06-18",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    }),
+  });
+  const body = (await response.json()) as {
+    result?: { isError?: boolean; content: { text: string }[] };
+    error?: unknown;
+  };
+  if (!body.result) throw new Error(`${name}: ${response.status} ${JSON.stringify(body)}`);
+  return (JSON.parse(body.result.content[0]?.text ?? "{}") as { data: unknown }).data;
+}
+
+describe("a team's coordinator with the factory MCP", () => {
+  it("lets a session claim its own run's attempt, and serves workers the blackboard", async () => {
+    const s = await setup({
+      team: true,
+      // A factory MCP session takes attempts on Docker and SSH pools (its hello says so).
+      pool: "{ providers: [{ type: docker, isolation: container }] }",
+      sources: SENTRY_SOURCE,
+      args: { hooksPort: 0 },
+      rt: { secrets: memorySecretStore({ "intake.alerts.signing_secret": SENTRY_SECRET }) },
+    });
+    const port = s.started.agents?.hooks?.port;
+    const delivery = sentryDelivery(SENTRY_SECRET);
+    expect(
+      (await fetch(`http://127.0.0.1:${port}/hooks/v1/alerts`, { method: "POST", ...delivery }))
+        .status,
+    ).toBe(200);
+    await teamInit(s);
+    const runs = await poll(
+      async () => (await owner<RunsResponse>(s, "GET", API_ROUTES.runs)).json(),
+      (list) => list[0]?.reason === "waiting_for_agent_slot",
+      "a run waiting for a worker",
+    );
+    const runId = runs[0]?.id as string;
+    // The coordinator issues the run's session (what the gateway's upstream credential carries).
+    const mcp = s.started.agents?.factoryMcp();
+    if (!mcp) throw new Error("no factory MCP");
+    const token = await mcp.sessions.issue({
+      runId,
+      scopes: ["work.get", "work.claim"],
+      expiresAt: Date.now() + 600_000,
+    });
+    expect(await mcpCall(s, token, "work.get", {})).toMatchObject({ title: "Checkout failed" });
+    // The session claims the run's attempt through the dispatcher (`claimRun`).
+    const claimed = (await mcpCall(s, token, "work.claim", { key: "claim-1" })) as {
+      ok: boolean;
+      claim: { leaseId: string; stage: { id: string } } | null;
+    };
+    expect(claimed).toMatchObject({ ok: true, claim: { stage: { id: "implement" } } });
+    const detail = await owner<RunDetailResponse>(s, "GET", API_ROUTES.run.replace(":id", runId));
+    expect(detail.json().events.some((e) => e.type === "lease.granted")).toBe(true);
+    // The worker routes carry the dispatcher's blackboard (P2-32b): a lease that isn't this
+    // worker's is refused by the dispatcher, not missing from the routes (404).
+    const client = workerClient({
+      transport: unixTransport({ node: "worker-probe" }),
+      coordinator: { transport: "unix", socketPath: join(s.stateDir, "sync.sock") },
+    });
+    const read = await client.blackboard.read("worker-probe", {
+      stream: `run:${runId}`,
+      holder: "worker-probe",
+      epoch: 1,
+      generation: 1,
+    });
+    expect(read).toMatchObject({ ok: false, error: { code: "stale_fence" } });
   }, 90_000);
 });
 
