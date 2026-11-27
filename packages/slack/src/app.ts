@@ -296,7 +296,12 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
         envelope,
         `This Slack account is already linked to ${bound.id}. To move it, an admin unbinds it first.`,
       );
-    const { code } = options.links.issue(identity, clock.now());
+    const user = text(envelope.payload.user_name);
+    const workspace = text(envelope.payload.team_domain);
+    const { code } = options.links.issue(identity, clock.now(), {
+      ...(user && { user }),
+      ...(workspace && { workspace }),
+    });
     const minutes = Math.round(LINK_CODE_TTL_MS / 60_000);
     return reply(
       envelope,

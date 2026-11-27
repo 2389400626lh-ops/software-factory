@@ -54,7 +54,10 @@ export type PeopleOptions = {
   };
   push?: Parameters<typeof createVapidSigner>[0];
   routes?: readonly NotificationRoute[];
-  webhooks?: readonly { id: string; endpoint: string; secret: Uint8Array }[];
+  webhooks?: readonly ({ id: string; secret: Uint8Array } & (
+    | { url: string }
+    | { endpoint: string }
+  ))[];
   now?: () => number;
   onWarning: (message: string) => void;
 };
@@ -73,7 +76,14 @@ export async function wirePeople(options: PeopleOptions) {
   const webhooks = new Map<string, WebhookSender>();
   for (const hook of options.webhooks ?? []) {
     if (webhooks.has(hook.id)) throw Error("Duplicate webhook destination");
-    webhooks.set(hook.id, await createWebhookSender({ ...hook, transport }));
+    webhooks.set(
+      hook.id,
+      await createWebhookSender({
+        endpoint: "url" in hook ? hook.url : hook.endpoint,
+        secret: hook.secret,
+        transport,
+      }),
+    );
   }
   function slackApp(config: NonNullable<PeopleOptions["slack"]>) {
     const sources = config.intake.sources.filter(
@@ -202,7 +212,7 @@ export async function wirePeople(options: PeopleOptions) {
   let timer: ReturnType<typeof setInterval> | undefined;
   let unsubscribe: (() => void) | undefined;
   const wake = () =>
-    void outbox.poll().catch(() => options.onWarning("Could not process notification outbox"));
+    void outbox.wake().catch(() => options.onWarning("Could not process notification outbox"));
   let starting: Promise<void> | undefined;
   let stopped = false;
   async function start() {
@@ -232,7 +242,7 @@ export async function wirePeople(options: PeopleOptions) {
       await starting?.catch(() => {});
       await channel?.socket.stop();
       await channel?.app.idle();
-      await outbox.idle();
+      await outbox.stop();
     },
   };
 }

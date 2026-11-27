@@ -30,6 +30,7 @@ export {
   linkCodeDigest,
   memoryLinkCodes,
   normalizeLinkCode,
+  type SlackLinkLabels,
 } from "./link.ts";
 export {
   type AckDecision,
