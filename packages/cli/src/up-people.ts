@@ -193,6 +193,12 @@ export async function wirePeople(options: PeopleOptions) {
     },
   });
   if (channel) source.enableSlack?.();
+  // Without the run configurations' approval policies the Inbox has no approval items to post
+  // or push (P2-35): said once, at startup.
+  if (!options.policies && routes.length)
+    options.onWarning(
+      "no approval policies were given, so approvals are neither posted to Slack nor pushed",
+    );
   let timer: ReturnType<typeof setInterval> | undefined;
   let unsubscribe: (() => void) | undefined;
   const wake = () =>

@@ -20,7 +20,7 @@ import { modelBindingName } from "@agentrail/agent-stage";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import { createDockerProvider } from "@agentrail/sandbox/docker";
 import { checkoutRoot, type InstallPathOptions, installPrefix } from "./install-paths.ts";
-import type { AgentSandboxes } from "./up-sandboxes.ts";
+import type { AgentSandboxes, SandboxMcp } from "./up-sandboxes.ts";
 
 export const GATEWAY_IMAGE = "agentrail-egress-gateway:local";
 function shellArgument(value: string): string {
@@ -50,8 +50,8 @@ export type DockerGatewayOptions = InstallPathOptions & {
   hasImage?: (image: string) => boolean;
   /** Whether the Docker daemon answers (tests inject). */
   dockerUp?: () => boolean;
-  /** Builds the provider with the resolver (tests inject). */
-  provider?: (resolveSecret: Resolve) => SandboxProvider;
+  /** Builds the provider with the resolver and the MCP gateway, when there is one (tests inject). */
+  provider?: (resolveSecret: Resolve, mcpGateway?: SandboxMcp["gateway"]) => SandboxProvider;
 };
 
 /**
@@ -97,8 +97,11 @@ export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): Agen
     const binding = bindings.get(name);
     return binding?.authority === host ? binding : undefined;
   };
+  // The coordinator's MCP gateway (P2-39): its own per-lease bindings first, then the model's.
+  let mcp: SandboxMcp | undefined;
   const resolveSecret: Resolve = Object.assign(
-    async (binding: Parameters<Resolve>[0]) => bindingFor(binding)?.token,
+    async (binding: Parameters<Resolve>[0]) =>
+      (await mcp?.resolveSecret(binding)) ?? bindingFor(binding)?.token,
     { relayModel: (binding: Parameters<Resolve>[0]) => bindingFor(binding)?.relay === true },
   );
   let provider: SandboxProvider | undefined;
@@ -122,14 +125,15 @@ export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): Agen
         };
       provider ??= (
         options.provider ??
-        ((resolve) =>
+        ((resolve, mcpGateway) =>
           createDockerProvider({
             image: DEFAULT_AGENT_IMAGE,
             containerNamePrefix: "agentrail-agent",
             gatewayImage,
             resolveSecret: resolve,
+            ...(mcpGateway ? { mcpGateway } : {}),
           }))
-      )(resolveSecret);
+      )(resolveSecret, mcp?.gateway);
       const { port, pathname } = new URL(context.modelProxyUrl);
       if (!port)
         return {
@@ -174,6 +178,11 @@ export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): Agen
     },
     async close() {
       bindings.clear();
+    },
+    useMcp(next) {
+      mcp = next;
+      // A provider made before it (none is: it is called before any lane) would lack the gateway.
+      provider = undefined;
     },
   };
 }

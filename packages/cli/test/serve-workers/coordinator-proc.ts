@@ -8,8 +8,11 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { openSqlite } from "@agentrail/store";
+import { importSigningKey } from "../../../broker/src/index.ts";
 import { up } from "../../src/up.ts";
 import { superviseGitProxy } from "../../src/up-git-proxy.ts";
+import { memorySecretStore } from "../../src/up-secrets.ts";
+import { fakeMcpAuthorization, fakeMcpGateway } from "../wave3/support.ts";
 import { gitRpcClient } from "./git-rpc.ts";
 
 const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
@@ -33,6 +36,8 @@ const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
   gitProxy?: "fake" | "kept" | "node";
   factoryNet?: string;
   forgeHttp?: string;
+  /** Wave 3's integrations, faked here (support.ts's `CoordinatorOptions.wave3`). */
+  wave3?: { secrets: Record<string, string>; slackApi: string };
 };
 
 // Gone with the test that started it.
@@ -64,6 +69,37 @@ const kept =
 if (kept && !kept.ok) throw new Error(kept.error.message);
 const scale = config.monotonicScale ?? 1;
 const startedAt = performance.now();
+
+/**
+ * Wave 3 (P2-39): the credential store in memory, Slack's Web API in the test process, the MCP
+ * gateway and its authorization server here. The MCP client key is the test's, so the fake
+ * authorization server knows it.
+ */
+async function wave3(w: NonNullable<typeof config.wave3>) {
+  const secrets = memorySecretStore(w.secrets);
+  const stored = w.secrets["mcp.client_key"];
+  const authorization = stored
+    ? await fakeMcpAuthorization({
+        clientKey: await importSigningKey(
+          JSON.parse(Buffer.from(stored, "base64url").toString("utf8")),
+        ),
+        actor: "bot:acme",
+      })
+    : undefined;
+  return {
+    secrets,
+    mcpGateway: fakeMcpGateway().runtime,
+    slackWebSocket: (url: string) => new WebSocket(url) as never,
+    async transport(url: URL, init: RequestInit) {
+      if (url.hostname === "slack.com")
+        return fetch(`${w.slackApi}${url.pathname}${url.search}`, init);
+      const answer = await authorization?.transport(url, init);
+      if (answer) return answer;
+      throw new Error(`unexpected outbound call to ${url.origin}`);
+    },
+  };
+}
+const integrations = config.wave3 ? await wave3(config.wave3) : {};
 
 process.exitCode = await up(
   {
@@ -134,6 +170,7 @@ process.exitCode = await up(
       // A delivery the coordinator lost track of is taken again after this (default 5 min).
       effectVisibilityMs: 3000,
       serveWorkers: { machineKey: () => "machine:test-coordinator" },
+      ...integrations,
     },
   },
 );

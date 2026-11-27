@@ -68,7 +68,11 @@ export type McpWireOptions = {
     clientUrl?: string;
     authorize: ConnectionHost["authorize"];
   };
+  /** The factory's Client ID Metadata Document, for `connectionHost` (default `connections`'). */
+  clientUrl?: string;
   gateway?: McpGatewayRuntime;
+  /** Names the Docker gateway and its network, without `gateway`. Default `agentrail-mcp`. */
+  gatewayPrefix?: string;
   gatewayKey?: SigningKey;
   transport?: OutboundTransport;
   /** Epoch milliseconds, as in the dispatcher. */
@@ -217,7 +221,7 @@ export async function wireMcp(options: McpWireOptions) {
       mode: 0o600,
       flag: "wx",
     });
-    runtime = options.gateway ?? (await openMcpDockerRuntime(temporary));
+    runtime = options.gateway ?? (await openMcpDockerRuntime(temporary, options.gatewayPrefix));
     internal = await serve(
       (request) => {
         const url = new URL(request.url);
@@ -329,17 +333,21 @@ export async function wireMcp(options: McpWireOptions) {
       return runs.leaseDeadline(entry.runId, entry.leaseId) > now() ? entry.token : undefined;
     };
 
+    // What the server's `connections` option mounts (P2-38's routes supply `authorize`), so the
+    // connection routes are served once, behind the server's authentication (P2-39).
+    const clientUrl = options.connections?.clientUrl ?? options.clientUrl;
+    const connectionHost = withoutAuthorize({
+      ...(clientUrl === undefined ? {} : { clientUrl }),
+      upstreams,
+      clientKey: options.clientKey,
+      transport,
+      state,
+      connect,
+      clock,
+    });
     const connections =
       options.connections &&
-      withConnections({
-        options: options.connections,
-        upstreams,
-        clientKey: options.clientKey,
-        transport,
-        state,
-        connect,
-        clock,
-      });
+      connectionHandler({ ...connectionHost, authorize: options.connections.authorize });
 
     async function openAttempt(
       request: Pick<AgentStageRequest, "runId" | "profile">,
@@ -442,6 +450,10 @@ export async function wireMcp(options: McpWireOptions) {
       brokerIssuer: BROKER_ISSUER,
       connect,
       connections,
+      /** The server's `connections` option: `{ host, broker, teamSubject }`. */
+      connectionHost,
+      broker: { preflight: broker.preflight },
+      teamSubject: `bot:${options.team}` as const,
       preflight,
       gateway,
       gatewayExit: supervised,
@@ -456,17 +468,17 @@ export async function wireMcp(options: McpWireOptions) {
   }
 }
 
-function withConnections(input: {
-  options: NonNullable<McpWireOptions["connections"]>;
+function withoutAuthorize(input: {
+  clientUrl?: string;
   upstreams: ReadonlyMap<string, McpUpstream>;
   clientKey: SigningKey;
   transport: OutboundTransport;
   state: string;
   connect: Broker["connect"];
   clock: () => number;
-}) {
-  const host: ConnectionHost = {
-    ...input.options,
+}): Omit<ConnectionHost, "authorize"> {
+  return {
+    ...(input.clientUrl === undefined ? {} : { clientUrl: input.clientUrl }),
     transport: input.transport,
     key: input.clientKey,
     registrationDirectory: input.state,
@@ -487,6 +499,4 @@ function withConnections(input: {
       return { connect: input.connect };
     },
   };
-  // The handler serves the contract's `/api/v0/connections/:server/:scope/:flow` itself (P2-38).
-  return connectionHandler(host);
 }

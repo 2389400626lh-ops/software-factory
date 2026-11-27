@@ -8,7 +8,8 @@ export function wireFactoryMcp(opts: {
   engine: WorkflowEngine;
   context: ContextService;
   dispatcher: Dispatcher;
-  claimRun: ClaimRun;
+  /** Default: the dispatcher's own `claimRun` (P2-32b). */
+  claimRun?: ClaimRun;
 }) {
   const { engine } = opts;
   const sessions = factorySessions(engine.options.store, engine.clock);
