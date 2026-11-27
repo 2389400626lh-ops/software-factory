@@ -11,13 +11,15 @@ import type {
   NodeView,
   Role,
   RunActionRequest,
+  RunDetailResponse,
 } from "@agentrail/contracts";
 import { TEAM_API_ROUTES, validateRef } from "@agentrail/contracts";
 import fc from "fast-check";
-import { createElement } from "react";
+import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it } from "vitest";
 import { BlockedActions } from "../src/components/agent/BlockedActions.tsx";
+import { RetryEffectBody, RetryEffectFooter } from "../src/components/agent/RetryEffect.tsx";
 import { AccessRefused, refusedText } from "../src/components/team/AccessRefused.tsx";
 import { NodesTable, sortNodes } from "../src/components/team/NodesTable.tsx";
 import { ReplicaBannerView } from "../src/components/team/ReplicaBanner.tsx";
@@ -58,7 +60,14 @@ import {
   viewerOf,
 } from "../src/model/access.ts";
 import { approvalAvailability, rowDecision } from "../src/model/decisions.ts";
-import { blockedActions, retryActionOf } from "../src/model/phase.ts";
+import {
+  blockedActions,
+  type EffectKey,
+  effectKeyOf,
+  noRetryReason,
+  retryActionOf,
+  retryable,
+} from "../src/model/phase.ts";
 import { navItems } from "../src/shell/nav.ts";
 import { exampleEvents, exampleInbox, exampleLedger, exampleRuns } from "./contract-fixtures.ts";
 import { FakeEventSource, type FakeState, fakeFetch } from "./fake-server.ts";
@@ -482,13 +491,13 @@ describe("a run blocked as outcome_unknown, and its retry (ADR-0018)", () => {
     const run = toRunDetail(d);
     expect(run.blocked).toMatchObject({ reason: "outcome_unknown", effect: UNKNOWN_EFFECT_KEY });
     expect(retryActionOf(run)).toEqual({ kind: "retry", effect: UNKNOWN_EFFECT_KEY });
-    const retry = toActionRequest(retryActionOf(run));
+    const retry = toActionRequest(retryActionOf(run) ?? { kind: "retry" });
     expect(retry).toEqual({ ok: true, request: { kind: "retry", effect: UNKNOWN_EFFECT_KEY } });
     // A plain retry stays plain
     expect(toActionRequest({ kind: "retry" })).toEqual({ ok: true, request: { kind: "retry" } });
   });
 
-  it("offers Check, then retry in the run, explaining it can't happen twice", () => {
+  it("offers Check, then retry in the run, saying what the lookup does and the duplicate it can miss", () => {
     const run = toRunDetail(phase2().detail("r_a18", OWNER) as never);
     const actions = blockedActions(run, ALL_ACTIONS);
     expect(actions[0]).toMatchObject({ id: "retry", label: "Check, then retry" });
@@ -504,7 +513,10 @@ describe("a run blocked as outcome_unknown, and its retry (ADR-0018)", () => {
     );
     expect(markup).toContain('data-blocked-reason="outcome_unknown"');
     expect(markup).toContain(">Check, then retry<");
-    expect(markup).toContain("it can&#x27;t happen twice");
+    // ADR-0018: a provider that commits after the ambiguity wait is missed, so no promise
+    expect(markup).not.toContain("can&#x27;t happen twice");
+    expect(actions[0]?.hint).toContain("same idempotency key");
+    expect(actions[0]?.hint).toContain("the effect happens twice");
   });
 
   it("is an Inbox item for the owner, and retrying with the key unblocks it", () => {
@@ -538,10 +550,162 @@ describe("a run blocked as outcome_unknown, and its retry (ADR-0018)", () => {
     });
     const run = await c.getRun("r_a18");
     if (!run) throw new Error("no r_a18");
-    expect(await c.act("r_a18", retryActionOf(run))).toEqual({ ok: true, value: undefined });
+    const retry = retryActionOf(run);
+    if (!retry) throw new Error("no key on r_a18");
+    expect(await c.act("r_a18", retry)).toEqual({ ok: true, value: undefined });
     expect(server.actions).toEqual([
       { runId: "r_a18", body: { kind: "retry", effect: UNKNOWN_EFFECT_KEY } },
     ]);
+  });
+});
+
+/* ------------------------------------------------------------------ outcome_unknown: the retry dialog */
+
+describe("retrying an effect whose outcome is unknown sends only the key the person reviewed (P2-R2a M4)", () => {
+  const phase2 = () => {
+    const log: Log = { next: 1 };
+    return createDemoBackend({
+      now: () => NOW,
+      log,
+      runs: [...demoRuns(NOW, log), outcomeUnknownRun(NOW, log)],
+    });
+  };
+  const detail = () => {
+    const d = phase2().detail("r_a18", OWNER);
+    if (!d) throw new Error("no r_a18");
+    return d;
+  };
+  /** The same block, with no effect key recorded (`blockedEffectOf` found none). */
+  const withoutKey = <T extends { blocked?: { effect?: string } | undefined }>(run: T): T => {
+    if (!run.blocked) return run;
+    const { effect: _key, ...rest } = run.blocked;
+    return { ...run, blocked: rest };
+  };
+  /** The run moved on while the dialog was open: now blocked on its budget instead. */
+  const moved = (): RunDetailResponse => {
+    const d = detail();
+    return {
+      ...d,
+      run: {
+        ...d.run,
+        status: "blocked",
+        blocked: { reason: "budget_exceeded" },
+      },
+      events: d.events.filter((e) => e.type !== "run.status_changed"),
+    };
+  };
+  /** The Inbox dialog, as InboxScreen drives it: the key from the run fetched on opening. */
+  async function dialogKey(c: ReturnType<typeof createHttpClient>): Promise<EffectKey> {
+    return c.getRun("r_a18").then(
+      (run) => effectKeyOf(run),
+      () => effectKeyOf(undefined, true),
+    );
+  }
+  /** "Check, then retry" pressed: the footer's button, as the dialog renders it. */
+  function press(effect: EffectKey, onSend: (key: string) => void) {
+    const footer = RetryEffectFooter({ effect, onClose: () => {}, onSend }) as ReactElement<{
+      children: ReactElement<{ onClick: () => void; disabled?: boolean }>[];
+    }>;
+    const button = footer.props.children[1];
+    if (!button) throw new Error("no button");
+    button.props.onClick();
+    return button.props.disabled === true;
+  }
+  const httpClient = (s: FakeState, opts: { fail?: number } = {}) => {
+    const server = fakeFetch(s, opts);
+    const c = createHttpClient({
+      fetch: server.fetch,
+      EventSource: FakeEventSource,
+      me: s.me,
+      capabilities: AGENT_CAPABILITIES,
+    });
+    return { server, c };
+  };
+
+  it("Inbox: the key fetched with the run is the one sent", async () => {
+    const s = {
+      ...teamState(),
+      me: { kind: "user", id: "u_avery" } as MeResponse,
+      agent: phase2(),
+    };
+    const { server, c } = httpClient(s);
+    const effect = await dialogKey(c);
+    expect(effect).toEqual({ state: "ready", key: UNKNOWN_EFFECT_KEY });
+    const sent: string[] = [];
+    expect(press(effect, (k) => sent.push(k))).toBe(false);
+    expect(sent).toEqual([UNKNOWN_EFFECT_KEY]);
+    expect(await c.act("r_a18", { kind: "retry", effect: sent[0] as string })).toEqual({
+      ok: true,
+      value: undefined,
+    });
+    expect(server.actions).toEqual([
+      { runId: "r_a18", body: { kind: "retry", effect: UNKNOWN_EFFECT_KEY } },
+    ]);
+  });
+
+  it("Inbox: the run fetch failed: the button stays disabled and nothing is sent", async () => {
+    const { server, c } = httpClient(teamState(), { fail: 500 });
+    const effect = await dialogKey(c);
+    expect(effect.state).toBe("unavailable");
+    const sent: string[] = [];
+    expect(press(effect, (k) => sent.push(k))).toBe(true);
+    expect(sent).toEqual([]);
+    expect(server.actions).toEqual([]);
+    const markup = html(createElement(RetryEffectBody, { effect }));
+    expect(markup).toContain("data-retry-unavailable");
+    expect(markup).toContain("couldn&#x27;t be loaded");
+  });
+
+  it("Inbox: the run moved to another retryable block: the button stays disabled", async () => {
+    const s = teamState({ details: new Map([["r_a18", moved()]]) });
+    const { server, c } = httpClient(s);
+    const effect = await dialogKey(c);
+    expect(effect).toMatchObject({ state: "unavailable" });
+    const sent: string[] = [];
+    expect(press(effect, (k) => sent.push(k))).toBe(true);
+    expect(sent).toEqual([]);
+    expect(server.actions).toEqual([]);
+    expect(html(createElement(RetryEffectBody, { effect }))).toContain("The run has moved on");
+  });
+
+  it("Inbox: still loading, or a block that names no key: nothing to press", () => {
+    expect(
+      press({ state: "loading" }, () => {
+        throw new Error("sent while loading");
+      }),
+    ).toBe(true);
+    const run = toRunDetail(detail());
+    const noKey = withoutKey(run);
+    expect(effectKeyOf(noKey)).toMatchObject({ state: "unavailable" });
+    expect(effectKeyOf(null)).toMatchObject({ state: "unavailable" });
+  });
+
+  it("Inbox: the dialog says what the lookup does and the late commit it can miss", () => {
+    const markup = html(
+      createElement(RetryEffectBody, { effect: { state: "ready", key: UNKNOWN_EFFECT_KEY } }),
+    );
+    expect(markup).not.toContain("can&#x27;t happen twice");
+    expect(markup).toContain("same idempotency key");
+    expect(markup).toContain("data-retry-gap");
+    expect(markup).toContain("the effect happens twice");
+    expect(markup).toContain(UNKNOWN_EFFECT_KEY);
+  });
+
+  it("run view: a block without a key offers no retry, and says why", () => {
+    const run = toRunDetail(detail());
+    const noKey = withoutKey(run);
+    expect(retryActionOf(noKey)).toBeUndefined();
+    expect(blockedActions(noKey, ALL_ACTIONS).map((a) => a.id)).not.toContain("retry");
+    expect(noRetryReason(noKey)).toContain("can't be retried from here");
+    // The keyed block retries by its key, and the hint is honest about the late commit
+    expect(retryActionOf(run)).toEqual({ kind: "retry", effect: UNKNOWN_EFFECT_KEY });
+    expect(noRetryReason(run)).toBeUndefined();
+    expect(blockedActions(run, ALL_ACTIONS)[0]?.hint).toContain("the effect happens twice");
+  });
+
+  it("Runs list: an outcome_unknown run is never retried in bulk", () => {
+    const run = toRunDetail(detail());
+    expect(retryable([run])).toEqual([]);
   });
 });
 

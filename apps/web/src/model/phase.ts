@@ -171,16 +171,67 @@ export type BlockedAction = { id: BlockedActionId; label: string; hint: string }
 type BlockedInput = Pick<RunSummary, "state" | "blocked" | "stages">;
 
 /**
- * The retry a blocked run takes: for `outcome_unknown`, the effect's own key (ADR-0018), so the
- * factory looks it up first and never carries it out twice.
+ * The retry a blocked run takes. For `outcome_unknown` (ADR-0018) it is always the effect's own
+ * key, the one the person sees, so the factory looks that effect up first and the server refuses
+ * the retry if the run has since moved to another block. Undefined when the block names no key:
+ * a plain retry would be resolved against whatever the run is blocked on when it arrives, which
+ * isn't what the person reviewed.
  */
-export function retryActionOf(run: Pick<RunSummary, "blocked">): {
-  kind: "retry";
-  effect?: string;
-} {
-  return run.blocked?.reason === "outcome_unknown" && run.blocked.effect
-    ? { kind: "retry", effect: run.blocked.effect }
-    : { kind: "retry" };
+export function retryActionOf(
+  run: Pick<RunSummary, "blocked">,
+): { kind: "retry"; effect?: string } | undefined {
+  if (run.blocked?.reason !== "outcome_unknown") return { kind: "retry" };
+  return run.blocked.effect ? { kind: "retry", effect: run.blocked.effect } : undefined;
+}
+
+/**
+ * What a retry of an effect whose outcome is unknown does, in plain words (ADR-0018 rule 5), and
+ * what it can't promise: a provider that records the first call only after the factory stopped
+ * waiting for it is missed by the lookup, so the effect can happen twice.
+ */
+export function effectRetryText(key: string | undefined): { does: string; gap: string } {
+  return {
+    does: `Looks up whether ${key ?? "the effect"} already happened, under the same idempotency key, and asks for it again only if the lookup finds nothing.`,
+    gap: "The lookup can miss a first request the provider records late, after the factory stopped waiting for its answer: then the effect happens twice. If a duplicate would matter, check the provider first.",
+  };
+}
+
+/** Why an `outcome_unknown` retry can't be sent from here, or the key it is sent under. */
+export type EffectKey =
+  | { state: "loading" }
+  | { state: "ready"; key: string }
+  | { state: "unavailable"; why: string };
+
+/**
+ * The effect key a retry dialog may send, from the run as it was fetched when the dialog opened
+ * (`failed`: the fetch failed). Never a retry without a key: a fetch that failed, a run that
+ * moved off this block, or a block that names no key leave nothing to send.
+ */
+export function effectKeyOf(
+  run: Pick<RunSummary, "state" | "blocked"> | null | undefined,
+  failed = false,
+): EffectKey {
+  if (failed || run === undefined)
+    return {
+      state: "unavailable",
+      why: "The run couldn't be loaded, so the effect's key isn't known and nothing is sent. Close this and try again.",
+    };
+  if (run === null)
+    return {
+      state: "unavailable",
+      why: "This run isn't stored any more, so there is nothing to retry.",
+    };
+  if (run.state !== "blocked" || run.blocked?.reason !== "outcome_unknown")
+    return {
+      state: "unavailable",
+      why: "The run has moved on: it is no longer blocked on an effect whose outcome is unknown. Open it to see where it is.",
+    };
+  if (!run.blocked.effect)
+    return {
+      state: "unavailable",
+      why: "The run's history doesn't name the effect's key, so it can't be retried from here.",
+    };
+  return { state: "ready", key: run.blocked.effect };
 }
 
 /**
@@ -190,6 +241,8 @@ export function retryActionOf(run: Pick<RunSummary, "blocked">): {
  */
 export function retryApplies(run: BlockedInput): boolean {
   if (run.state !== "blocked" || !run.blocked) return false;
+  // Only by the effect's key (ADR-0018): without one there is nothing to retry from here
+  if (run.blocked.reason === "outcome_unknown") return run.blocked.effect !== undefined;
   if (run.blocked.reason !== "gate_failed") return true;
   return run.stages.some((s) => s.kind === "verify_live" && s.state === "failed");
 }
@@ -224,7 +277,7 @@ export function blockedActions(
           ? {
               id: "retry",
               label: "Check, then retry",
-              hint: `Looks up whether ${run.blocked.effect ? `${run.blocked.effect} ` : "the effect "}already happened, then tries it again under the same key only if it didn't: it can't happen twice.`,
+              hint: Object.values(effectRetryText(run.blocked.effect)).join(" "),
             }
           : {
               id: "retry",
@@ -262,11 +315,17 @@ export function blockedActions(
 
 /** Why a blocked run offers no retry, when it doesn't: in the engine's terms. */
 export function noRetryReason(run: BlockedInput): string | undefined {
-  if (run.state !== "blocked" || !run.blocked || retryApplies(run)) return undefined;
+  if (run.state !== "blocked" || !run.blocked) return undefined;
+  if (run.blocked.reason === "outcome_unknown" && !run.blocked.effect)
+    return "The run's history doesn't name the effect whose outcome is unknown, so it can't be retried from here: a retry without its key could land on another block.";
+  if (retryApplies(run)) return undefined;
   return "Trying again would fail the same way: a gate failure needs guidance for the agent, a waiver, or ending the run.";
 }
 
-/** Runs a bulk retry may include: the others would only be refused. */
+/**
+ * Runs a bulk retry may include: the others would only be refused. A run blocked as
+ * `outcome_unknown` is retried on its own, by the key the person reviewed, never in bulk.
+ */
 export function retryable<T extends BlockedInput>(runs: readonly T[]): T[] {
-  return runs.filter(retryApplies);
+  return runs.filter((r) => r.blocked?.reason !== "outcome_unknown" && retryApplies(r));
 }
