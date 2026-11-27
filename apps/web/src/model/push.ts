@@ -9,7 +9,7 @@
  * plainly. The browser's objects are injected (`PushEnv`), so this runs under test with fakes.
  */
 import type { PushSubscriptionRequest } from "@agentrail/contracts";
-import type { FactoryClient, Result } from "../data/client.ts";
+import { type FactoryClient, PUSH_OFF, type Result } from "../data/client.ts";
 
 /** The part of a browser `PushSubscription` this uses. */
 export type PushSub = {
@@ -152,9 +152,13 @@ export function requestOf(sub: PushSub): PushSubscriptionRequest | undefined {
 }
 
 export type PushState =
-  | { on: false }
-  /** `registrationId` is undefined when this browser lost it (cleared storage) */
-  | { on: true; endpoint: string; registrationId?: string };
+  /** `note`: why it is off though this browser had subscribed (the factory's key changed) */
+  | { on: false; note?: string }
+  /**
+   * `registrationId` is undefined when this browser lost it (cleared storage); `note` says when
+   * the factory couldn't confirm the registration (`reconcilePush`)
+   */
+  | { on: true; endpoint: string; registrationId?: string; note?: string };
 
 /** Is this browser subscribed, and under which registration? Never asks for permission. */
 export async function pushState(env: PushEnv): Promise<PushState> {
@@ -233,22 +237,111 @@ export async function turnOnPush(env: PushEnv, client: PushClient): Promise<Resu
   };
 }
 
+/** This browser's subscription, if any; `undefined` when the browser couldn't say. */
+async function currentSub(env: PushEnv): Promise<PushSub | null | undefined> {
+  try {
+    const reg = await env.serviceWorker?.getRegistration("/");
+    return (await reg?.pushManager.getSubscription()) ?? null;
+  } catch {
+    return undefined;
+  }
+}
+
+export const STILL_SUBSCRIBED =
+  "This browser is still subscribed, so the factory may still send here. Try again; if it keeps failing, block notifications for this site in the browser's settings.";
+
 /**
- * Turns notifications off in this browser: unregisters it from the factory (by the id kept when
- * it registered), then unsubscribes. Without a kept id the browser still unsubscribes, and the
- * factory drops the registration the first time the push service answers that it is gone.
+ * Turns notifications off in this browser, and says "off" only once that is true (P2-R3c M3):
+ *
+ * 1. The factory: the kept registration is removed. Without one (cleared storage, or kept for an
+ *    older subscription), the subscription is registered again to learn its id, since the factory
+ *    keeps one registration per endpoint, and that one is removed.
+ * 2. The browser: it unsubscribes, and the subscription is read back. An unsubscribe that throws or
+ *    answers false, or a subscription still there, is a failure: the kept id stays, so turning off
+ *    again retries both steps (a registration already gone counts as removed).
  */
 export async function turnOffPush(env: PushEnv, client: PushClient): Promise<Result<PushState>> {
   const stored = readStored(env.storage);
-  if (stored) {
-    const r = await client.unregisterPush(stored.id);
+  const sub = await currentSub(env);
+  const ids = new Set<string>();
+  if (stored) ids.add(stored.id);
+  if (sub && stored?.endpoint !== sub.endpoint) {
+    const request = requestOf(sub);
+    const again = request ? await client.registerPush(request) : undefined;
+    // Push off at the factory, or a replica: nothing more to remove there than what is kept
+    if (again?.ok) ids.add(again.value.registrationId);
+  }
+  for (const id of ids) {
+    const r = await client.unregisterPush(id);
     if (!r.ok) return r;
   }
-  const reg = await env.serviceWorker?.getRegistration("/").catch(() => undefined);
-  const sub = await reg?.pushManager.getSubscription().catch(() => null);
-  if (sub) await sub.unsubscribe().catch(() => false);
+  if (sub) {
+    let answered: boolean;
+    try {
+      answered = await sub.unsubscribe();
+    } catch (e) {
+      return {
+        ok: false,
+        error: `The browser didn't unsubscribe: ${e instanceof Error ? e.message : String(e)}. ${STILL_SUBSCRIBED}`,
+      };
+    }
+    const after = await currentSub(env);
+    if (!answered || after === undefined || after?.endpoint === sub.endpoint)
+      return { ok: false, error: STILL_SUBSCRIBED };
+  } else if (sub === undefined) {
+    return { ok: false, error: "The browser couldn't say whether it is subscribed. Try again." };
+  }
   writeStored(env.storage, undefined);
   return { ok: true, value: { on: false } };
+}
+
+export const KEY_CHANGED =
+  "The factory's push key changed since this browser subscribed, so its pushes no longer reach here. Turn notifications on again.";
+
+/**
+ * This browser's push state, checked with the factory (P2-R3c M3), for the settings screen on load.
+ * `pushState` reads only the browser, which can outlive the factory's side:
+ * - no subscription: off, and a registration still kept for it is removed;
+ * - a subscription made with another key than the factory's now: off, with `KEY_CHANGED`;
+ * - otherwise the subscription is registered again (the factory keeps one per endpoint, so this
+ *   restores one it removed and changes nothing else), and the new id is kept. When the factory
+ *   can't be asked, the browser's state stands, with a note.
+ */
+export async function reconcilePush(env: PushEnv, client: PushClient): Promise<PushState> {
+  const state = await pushState(env);
+  const stored = readStored(env.storage);
+  if (!state.on) {
+    if (stored) {
+      const r = await client.unregisterPush(stored.id);
+      if (r.ok) writeStored(env.storage, undefined);
+    }
+    return state;
+  }
+  const sub = await currentSub(env);
+  if (!sub) return { on: false };
+  const key = await client.pushKey();
+  if (!key.ok)
+    return key.error === PUSH_OFF
+      ? { on: false }
+      : { ...state, note: `Couldn't check with the factory: ${key.error}` };
+  let bytes: Uint8Array;
+  try {
+    bytes = base64UrlBytes(key.value.publicKey);
+  } catch {
+    return { ...state, note: "The factory's push key isn't valid base64url" };
+  }
+  if (sub.options?.applicationServerKey && !sameBytes(sub.options.applicationServerKey, bytes))
+    return { on: false, note: KEY_CHANGED };
+  const request = requestOf(sub);
+  if (!request) return { on: false, note: "The browser's subscription has no keys" };
+  const registered = await client.registerPush(request);
+  if (!registered.ok)
+    return { ...state, note: `The factory didn't confirm this browser: ${registered.error}` };
+  // A registration kept for an older subscription of this browser goes too
+  if (stored && stored.endpoint !== sub.endpoint && stored.id !== registered.value.registrationId)
+    await client.unregisterPush(stored.id);
+  writeStored(env.storage, { endpoint: sub.endpoint, id: registered.value.registrationId });
+  return { on: true, endpoint: sub.endpoint, registrationId: registered.value.registrationId };
 }
 
 /** The browser's own objects as a `PushEnv`. */

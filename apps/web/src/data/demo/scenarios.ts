@@ -1827,12 +1827,16 @@ export function needsConnectionRun(now: number, log: Log): AgentRun {
     detail,
     stage,
     waiting: { owner: OWNER, deadline: iso(d.t0 + (2 + 7 * 24 * 60) * MIN) },
-    blocked: { connection: MISSING_CONNECTION },
+    blocked: { connection: MISSING_CONNECTION, connectionScope: "team" },
   });
   d.run.status = "blocked";
   d.run.reason = "needs_connection";
   d.run.detail = detail;
-  d.run.blocked = { reason: "needs_connection", connection: MISSING_CONNECTION };
+  d.run.blocked = {
+    reason: "needs_connection",
+    connection: MISSING_CONNECTION,
+    connectionScope: "team",
+  };
   d.run.waiting = waiting(OWNER, d.t0 + 2 * MIN);
   d.run.stages = rail("implement", "pending", { skipPlan: true });
   d.run.currentStage = "implement";

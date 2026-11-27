@@ -295,6 +295,14 @@ export type ContextWrite =
   | { ok: true; value: ContextWriteResponse }
   | { ok: false; error: string; stale?: { current: Sha256 } };
 
+/**
+ * Why a browser sign-in was refused (403 on `connect`'s `browser` flow, Wave 3b): the sign-in
+ * returns to the coordinator's own loopback, so only a caller on the factory's machine may use it.
+ * Everyone else uses the device flow.
+ */
+export const BROWSER_FLOW_REFUSED =
+  "Signing in in this browser works only on the factory's own machine: the sign-in returns to an address only that machine can reach. Use a code instead: open the link on any device and enter the code.";
+
 /** Why there is no web push here: the server has it off (404 on `pushKey`). */
 export const PUSH_OFF = "Web push is off on this factory: its operator hasn't given it a VAPID key";
 

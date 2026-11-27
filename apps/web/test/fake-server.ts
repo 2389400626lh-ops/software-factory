@@ -198,6 +198,12 @@ export function fakeFetch(
           scope: scope as "own" | "team",
           flow: flow as "browser" | "device",
         };
+        // Wave 3b: the browser flow only on the coordinator host (P2-F47's refusal)
+        if (!connections.allows(request.flow))
+          return json(403, {
+            ok: false,
+            error: "the browser sign-in works only on the factory's own machine; use device",
+          });
         const lines =
           state.team?.connectLines ?? connections.script(request).map((e) => JSON.stringify(e));
         const encoder = new TextEncoder();
@@ -236,6 +242,8 @@ export function fakeFetch(
           typeof req.keys?.auth !== "string"
         )
           return json(400, { ok: false, error: "not a push subscription" });
+        // As P2-38's store: one registration per endpoint; a new one replaces it
+        for (const [id, p] of pushes) if (p.endpoint === req.endpoint) pushes.delete(id);
         const registrationId = `reg_${nextPush++}`;
         pushes.set(registrationId, { user: state.me.id, endpoint: req.endpoint });
         return json(201, { registrationId });

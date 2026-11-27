@@ -93,6 +93,8 @@ export type FixtureClientOptions = FixtureOptions & {
    */
   team?: boolean;
   node?: "replica" | "copying";
+  /** The connect flows the viewer may use (default both); `["device"]`: a browser elsewhere */
+  connectFlows?: ("browser" | "device")[];
 };
 
 const SUMMARY_KEYS = [
@@ -287,6 +289,7 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     viewer: () => currentViewer(),
     node: nodeView,
     wait,
+    ...(opts.connectFlows ? { connectFlows: opts.connectFlows } : {}),
   });
   const clone = <T>(v: T): T => structuredClone(v);
 

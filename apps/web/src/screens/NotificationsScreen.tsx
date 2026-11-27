@@ -22,6 +22,7 @@ import {
   type PushState,
   pushAvailability,
   pushState,
+  reconcilePush,
   turnOffPush,
   turnOnPush,
 } from "../model/push.ts";
@@ -58,11 +59,17 @@ function PushCard({ env: given }: { env?: PushEnv }) {
   const [state, setState] = useState<PushState | undefined>(undefined);
   const [off, setOff] = useState<string | undefined>(undefined);
   const [working, setWorking] = useState(false);
+  /** Why the last turn-off failed: still on, until a retry works */
+  const [offError, setOffError] = useState<string | undefined>(undefined);
 
+  // On load, the browser's subscription checked with the factory: one it removed is registered
+  // again, one made with an older key shows as off (P2-R3c M3)
   const refresh = useCallback(() => {
     if (!env) return;
-    void pushState(env).then(setState, () => setState({ on: false }));
-  }, [env]);
+    void reconcilePush(env, client).then(setState, () =>
+      pushState(env).then(setState, () => setState({ on: false })),
+    );
+  }, [env, client]);
   useEffect(refresh, [refresh]);
   // Say plainly when the factory has push off, before anyone presses the switch
   useEffect(() => {
@@ -87,6 +94,7 @@ function PushCard({ env: given }: { env?: PushEnv }) {
     setWorking(true);
     const r = await turnOnPush(env, client);
     setWorking(false);
+    setOffError(undefined);
     if (r.ok) {
       setState(r.value);
       toast.success("Notifications are on in this browser");
@@ -98,9 +106,15 @@ function PushCard({ env: given }: { env?: PushEnv }) {
     const r = await turnOffPush(env, client);
     setWorking(false);
     if (r.ok) {
+      setOffError(undefined);
       setState(r.value);
       toast.success("Notifications are off in this browser");
-    } else toast.error("Notifications not turned off", { description: r.error });
+    } else {
+      // Show what the browser says now, not what was hoped for; turning off again retries
+      toast.error("Notifications not turned off", { description: r.error });
+      setOffError(r.error);
+      if (env) void pushState(env).then(setState, () => {});
+    }
   };
 
   return (
@@ -127,18 +141,28 @@ function PushCard({ env: given }: { env?: PushEnv }) {
             {reason}
           </p>
         ) : null}
+        {state?.note ? (
+          <p className="sf-notify__why" data-push-note>
+            {state.note}
+          </p>
+        ) : null}
         {state?.on ? (
           <div className="sf-stack">
+            {offError ? (
+              <p className="sf-notify__why" role="alert" data-push-off-failed>
+                Still on: {offError}
+              </p>
+            ) : null}
             {state.registrationId === undefined ? (
               <p className="sf-muted">
                 This browser is subscribed, but doesn't remember its registration with the factory
-                (its storage was cleared). Turning off stops the pushes here; the factory drops the
-                registration the next time it tries to send.
+                (its storage was cleared). Turning off finds the registration again and removes it,
+                then unsubscribes.
               </p>
             ) : null}
             <div>
               <Button variant="secondary" loading={working} onClick={turnOff} data-push-off>
-                Turn off in this browser
+                {offError ? "Try turning off again" : "Turn off in this browser"}
               </Button>
             </div>
           </div>

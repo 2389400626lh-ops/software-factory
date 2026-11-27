@@ -31,7 +31,7 @@ import {
 import { minutes, money, plural, relative } from "@/lib/format";
 import { frictionFor } from "@/model/approval";
 import { checkBulkApprove } from "@/model/bulk";
-import { scopeHint } from "@/model/connections";
+import { neededScope } from "@/model/connections";
 import {
   type Availability,
   MIN_REASON,
@@ -879,7 +879,8 @@ function ConnectDialog({
   const viewer = useViewer();
   const [busy, setBusy] = useState(false);
   const flow = viewer.mode === "team" && help?.server !== undefined;
-  const need = scopeHint(item.blocked?.detail);
+  // Whose grant the run needs, as the block says (Wave 3b), never read from its sentence
+  const need = neededScope(item.blocked);
   if (flow && help?.server)
     return (
       <Dialog

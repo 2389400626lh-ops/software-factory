@@ -4,6 +4,10 @@
  * may write its kind. A write names the digest the person read: if someone changed the record
  * meanwhile, nothing is saved and the screen says so, shows the current revision, and keeps the
  * person's text until they save again or cancel.
+ *
+ * After such a refusal (P2-R3c H3), a new write waits until the current revision has loaded and
+ * shows, with every field the write would replace, and then names exactly that revision's digest
+ * (`writeGate`): a reload still in flight, or one that failed, holds the save.
  */
 import type { ContextRecordResponse, ContextRecordView } from "@agentrail/contracts";
 import { Link, useParams } from "@tanstack/react-router";
@@ -15,18 +19,29 @@ import {
   ScopeLine,
   WriteLine,
 } from "@/components/context/ContextBits";
+import { CurrentRevision } from "@/components/context/CurrentRevision";
 import { RecordForm } from "@/components/context/RecordForm";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Spinner } from "@/components/ui/spinner";
 import { TextArea } from "@/components/ui/text-area";
 import { toast } from "@/components/ui/toaster";
 import { type ContextWrite, NOT_FOUND } from "@/data/client";
 import { useContextRecord, useFactory, useNode, usePeople, useViewer } from "@/data/react";
 import { replicaText } from "@/model/access";
-import { draftOf, mayWriteKind, staleText, whyNotWrite, writtenByAgent } from "@/model/context";
+import {
+  draftOf,
+  mayWriteKind,
+  type StaleWrite,
+  staleText,
+  type WriteGate,
+  whyNotWrite,
+  writeGate,
+  writtenByAgent,
+} from "@/model/context";
 
 export function ContextRecordScreen() {
   const { recordId } = useParams({ strict: false }) as { recordId: string };
@@ -44,9 +59,11 @@ export function ContextRecordScreen() {
   return <RecordView id={recordId} />;
 }
 
-type Editing =
-  | { kind: "revise"; expect: string; stale?: string }
-  | { kind: "retire"; expect: string; stale?: string };
+/**
+ * A revise or retire in progress: `expect` is the digest the person opened it on; `stale` the
+ * write the factory refused, once it has.
+ */
+type Editing = { kind: "revise" | "retire"; expect: string; stale?: StaleWrite };
 
 function RecordView({ id }: { id: string }) {
   const { client } = useFactory();
@@ -84,34 +101,61 @@ function RecordView({ id }: { id: string }) {
   const may = mayWriteKind(viewer, node, r.kind);
   const active = r.status === "active";
 
+  /** What a write may name now: the opened digest, or after a refusal the shown one, or nothing */
+  const gate: WriteGate | undefined = editing
+    ? writeGate(editing.expect, editing.stale, r, live.error)
+    : undefined;
+
   /**
-   * After a write: success closes the form and reloads; a stale write reloads too, so the person
-   * reads the current revision, and the form keeps their text and now names the new digest only
-   * once the reload lands (`expect` follows `r.digest` below).
+   * Sends a write over the digest `gate` allows, never another. Success closes the form and
+   * reloads; a stale write reloads too and keeps the form and its text: the next write waits for
+   * the reload to show the current revision, then names that one.
    */
-  const settle = (r2: ContextWrite, what: string): ContextWrite => {
+  const write = async (
+    send: (expect: string) => Promise<ContextWrite>,
+    what: string,
+  ): Promise<ContextWrite> => {
+    if (!gate?.ok)
+      return { ok: false, error: "Wait for the current revision to load, then save again." };
+    const sent = gate.expect;
+    const r2 = await send(sent);
     if (r2.ok) {
       setEditing(undefined);
       toast.success(what);
     } else if (r2.stale) {
-      // The next save names the revision the factory says is current (or, if it didn't say,
-      // the one the reload shows): only after the person has read it and pressed save again
       const current = r2.stale.current;
-      setEditing((e) => (e ? { ...e, stale: staleText(), expect: current || "" } : e));
+      setEditing((e) => (e ? { ...e, stale: { sent, current } } : e));
     }
     live.reload();
     return r2;
   };
 
-  /** The revision that is current now, shown in the form after a stale write */
-  const current = (
-    <details className="sf-ctx__current" open data-current-revision={r.revision}>
-      <summary>
-        Revision {r.revision} now: <WriteLine info={r.written} verb="written" names={names} />
-      </summary>
-      <RecordBody text={r.content.body} />
-    </details>
-  );
+  /** After a stale write: the revision now current, every field the write replaces, or why not yet */
+  const current: ReactNode =
+    editing?.stale && gate ? (
+      gate.ok ? (
+        <CurrentRevision record={r} kind={editing.kind} names={names} />
+      ) : gate.why === "loading" ? (
+        <p className="sf-ctx__current" data-current-revision="loading">
+          <Spinner size={14} /> Loading the revision that is current now. You can save once it
+          shows.
+        </p>
+      ) : (
+        <div className="sf-ctx__current sf-stack" data-current-revision="failed">
+          <p role="alert">
+            Couldn't load the revision that is current now: {gate.error}. Nothing can be saved over
+            a revision you haven't seen; your text is kept.
+          </p>
+          <div>
+            <Button variant="secondary" size="sm" onClick={() => live.reload()} data-load-current>
+              Load it again
+            </Button>
+          </div>
+        </div>
+      )
+    ) : null;
+  const staleNote = editing?.stale ? staleText() : undefined;
+  const held = gate !== undefined && !gate.ok;
 
   return (
     <div className="sf-page sf-ctx" data-record={r.id} data-revision={r.revision}>
@@ -244,17 +288,20 @@ function RecordView({ id }: { id: string }) {
             ...(r.content.relations ? { relations: r.content.relations } : {}),
             ...(r.content.runId ? { runId: r.content.runId } : {}),
           }}
-          stale={editing.stale}
+          stale={staleNote}
           current={current}
-          submitLabel={editing.stale ? `Save over revision ${r.revision}` : "Save the revision"}
+          submitDisabled={held}
+          submitLabel={
+            held
+              ? "Waiting for the current revision"
+              : editing.stale
+                ? `Save over revision ${r.revision}`
+                : "Save the revision"
+          }
           onClose={() => setEditing(undefined)}
-          onSubmit={async (_kind, content) =>
-            settle(
-              await client.changeContextRecord(r.id, {
-                kind: "revise",
-                expect: editing.expect || r.digest,
-                content,
-              }),
+          onSubmit={(_kind, content) =>
+            write(
+              (expect) => client.changeContextRecord(r.id, { kind: "revise", expect, content }),
               "Revision saved",
             )
           }
@@ -263,16 +310,18 @@ function RecordView({ id }: { id: string }) {
       {editing?.kind === "retire" ? (
         <RetireDialog
           record={r}
-          stale={editing.stale}
+          stale={staleNote}
           current={current}
+          held={held}
           onClose={() => setEditing(undefined)}
-          onRetire={async (reason) =>
-            settle(
-              await client.changeContextRecord(r.id, {
-                kind: "retire",
-                expect: editing.expect || r.digest,
-                ...(reason ? { reason } : {}),
-              }),
+          onRetire={(reason) =>
+            write(
+              (expect) =>
+                client.changeContextRecord(r.id, {
+                  kind: "retire",
+                  expect,
+                  ...(reason ? { reason } : {}),
+                }),
               "Record retired",
             )
           }
@@ -315,12 +364,15 @@ function RetireDialog({
   record,
   stale,
   current,
+  held,
   onClose,
   onRetire,
 }: {
   record: ContextRecordView;
   stale: string | undefined;
   current: ReactNode;
+  /** Nothing may be sent yet: the current revision hasn't loaded */
+  held: boolean;
   onClose: () => void;
   onRetire: (reason: string) => Promise<ContextWrite>;
 }) {
@@ -341,7 +393,9 @@ function RetireDialog({
           <Button
             variant="destructive"
             loading={busy}
+            disabled={held}
             onClick={async () => {
+              if (held) return;
               setBusy(true);
               const r = await onRetire(reason.trim());
               setBusy(false);
@@ -349,7 +403,11 @@ function RetireDialog({
             }}
             data-record-retire-confirm
           >
-            {stale ? `Retire revision ${record.revision}` : "Retire the record"}
+            {held
+              ? "Waiting for the current revision"
+              : stale
+                ? `Retire revision ${record.revision}`
+                : "Retire the record"}
           </Button>
         </>
       }

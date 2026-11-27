@@ -14,6 +14,7 @@ import { EstimateView } from "@/components/agent/EstimateView";
 import { ReadinessHeadline } from "@/components/agent/Readiness";
 import { ReasonInput } from "@/components/agent/ReasonInput";
 import { Hash, Section } from "@/components/bits";
+import { ConnectHere } from "@/components/team/ConnectHere";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { TextArea } from "@/components/ui/text-area";
@@ -31,7 +32,7 @@ import {
 } from "@/data/react";
 import { relative } from "@/lib/format";
 import { currentEvidence } from "@/model/approval";
-import { mayConnect } from "@/model/connections";
+import { mayConnect, neededScope } from "@/model/connections";
 import {
   approvalAvailability,
   type DecisionDraft,
@@ -107,6 +108,8 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
     connectServer && (mayConnect(viewer, node, "own") || mayConnect(viewer, node, "team"))
       ? connectServer
       : undefined;
+  // Whose grant the run needs (Wave 3b's `blocked.connectionScope`), carried by the link
+  const connectScope = neededScope(run.blocked);
   const approval = openApprovalOf(run);
   const plan = approval ? isPlanApproval(approval, run.artifactViews) : false;
   const artifact = run.artifact;
@@ -270,14 +273,7 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
               return setAsk(ASK.cancel);
             }}
           />
-          {connectHere ? (
-            <p className="sf-blocked__line">
-              <Link to="/connections" search={{ connect: connectHere }} data-connect-here>
-                Connect {connectHere} here
-              </Link>
-              , in this browser.
-            </p>
-          ) : null}
+          {connectHere ? <ConnectHere server={connectHere} scope={connectScope} /> : null}
         </Section>
       )}
 

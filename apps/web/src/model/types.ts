@@ -353,6 +353,12 @@ export type BlockedInfo = {
    * It is connected with `factory connect <server>`; the engine then checks again.
    */
   connection?: string;
+  /**
+   * With `connection` (Wave 3b): whose grant it needs, the requester's own (`own`) or the team's
+   * (`team`), as the server says (`blocked.connectionScope`). Absent: the server didn't say, which
+   * the contract reads as the team's.
+   */
+  connectionScope?: "own" | "team";
 };
 
 /**

@@ -14,13 +14,16 @@ import type {
   ConnectionView,
   NodeView,
 } from "@agentrail/contracts";
-import type { ConnectPrompt, ConnectRequest } from "../data/client.ts";
+import { BROWSER_FLOW_REFUSED, type ConnectPrompt, type ConnectRequest } from "../data/client.ts";
 import { isReplica, may, type Viewer } from "./access.ts";
+import type { BlockedInfo } from "./types.ts";
 
 export type ServerRow = {
   name: string;
   resource: string;
   scopes: string[];
+  /** Whose grant runs use there (`servers[].grant`; absent: the team's). None if unconfigured */
+  grant?: Grant;
   /** The viewer's own grant, if any */
   own?: ConnectionView;
   /** The team's grant, if any */
@@ -31,7 +34,12 @@ export type ServerRow = {
 export function serverRows(r: ConnectionsResponse): ServerRow[] {
   const rows = new Map<string, ServerRow>();
   for (const s of r.servers)
-    rows.set(s.name, { name: s.name, resource: s.resource, scopes: [...s.scopes] });
+    rows.set(s.name, {
+      name: s.name,
+      resource: s.resource,
+      scopes: [...s.scopes],
+      grant: s.grant ?? "team",
+    });
   for (const c of r.connections) {
     // A grant for a server no longer configured still shows, so nobody thinks it gone
     const row = rows.get(c.server) ?? { name: c.server, resource: c.resource, scopes: [] };
@@ -58,17 +66,104 @@ export const whyNotConnect = (scope: ConnectRequest["scope"]): string =>
     ? "Connecting a server for the whole team needs the admin role"
     : "Connecting a server needs the requester role";
 
+export type Scope = ConnectRequest["scope"];
+export type Flow = ConnectRequest["flow"];
+/** Whose grant a run uses on a server (`McpServer.grant`): the team's, or its requester's own. */
+export type Grant = "team" | "requester";
+
 /**
- * Whose connection a `needs_connection` block asks for, from its sentence (the engine writes
- * "… needs a connection to sentry for bot:acme" for the team's grant, "for user:…" for a
- * person's). Only a starting point for the Connect flow: the person can switch. Undefined when
- * the sentence doesn't say.
+ * Whose connection a `needs_connection` block asks for, from the block's structured
+ * `connectionScope` (Wave 3b), never from its sentence. The contract reads an absent scope as the
+ * team's: before Wave 3b every run used the team's grant. Undefined for any other block.
  */
-export function scopeHint(detail: string | undefined): ConnectRequest["scope"] | undefined {
-  if (!detail) return undefined;
-  if (/\bfor bot:/.test(detail)) return "team";
-  if (/\bfor user:/.test(detail)) return "own";
-  return undefined;
+export function neededScope(
+  blocked: Pick<BlockedInfo, "reason" | "connection" | "connectionScope"> | undefined,
+): Scope | undefined {
+  if (blocked?.reason !== "needs_connection" || !blocked.connection) return undefined;
+  return blocked.connectionScope ?? "team";
+}
+
+/**
+ * The connect flows this viewer may use (`ConnectionsResponse.flows`, Wave 3b): `browser` only on
+ * the factory's own machine. An answer without the list is from before Wave 3b: both. Before the
+ * answer arrives, only the device flow, which works from anywhere.
+ */
+export function connectFlows(r: ConnectionsResponse | undefined): Flow[] {
+  if (!r) return ["device"];
+  const listed = r.flows ?? ["browser", "device"];
+  return (["browser", "device"] as const).filter((f) => listed.includes(f));
+}
+
+/** Whose grant runs use on `server` (`servers[].grant`, absent: the team's); undefined if unknown. */
+export function serverGrant(r: ConnectionsResponse | undefined, server: string): Grant | undefined {
+  const s = r?.servers.find((x) => x.name === server);
+  return s ? (s.grant ?? "team") : undefined;
+}
+
+export type ConnectContext = {
+  server: string;
+  /** The scope the person is about to connect */
+  scope: Scope;
+  /** Whose grant the blocked run needs, when the flow opened for one */
+  need?: Scope | undefined;
+  /** Whose grant runs use on this server, when the list has loaded */
+  grant?: Grant | undefined;
+  /** False when the run needs its requester's own grant and the viewer isn't that requester */
+  isRequester?: boolean | undefined;
+};
+
+/**
+ * What connecting with `scope` does for runs, honestly (P2-R3c H2): an own grant never unblocks a
+ * run that uses the team's, and the team's never one that uses its requester's own.
+ */
+export function connectNote(c: ConnectContext): string {
+  const { server, scope, need, grant } = c;
+  if (need === "team" && scope === "own")
+    return `This run needs the team's ${server} connection. Connecting it for yourself won't unblock it.`;
+  if (need === "own" && scope === "team")
+    return `This run uses its requester's own ${server} connection, not the team's. Connecting it for the team won't unblock it.`;
+  if (need === "own" && c.isRequester === false)
+    return `This run uses its requester's own ${server} connection. Only they can make it: connecting it for yourself won't unblock this run.`;
+  if (need === "own" && c.isRequester === undefined)
+    return `This run uses its requester's own ${server} connection: connecting it for yourself unblocks it if the run is yours.`;
+  if (scope === "own") {
+    if (grant === "team")
+      return `Runs on this factory use the team's ${server} connection. Connecting it for yourself doesn't unblock a run; an admin connects it for the team.`;
+    if (grant === "requester")
+      return `This connects ${server} for you. Runs you ask for use your own grant.`;
+    return `This connects ${server} for you.`;
+  }
+  if (grant === "requester")
+    return `Runs on this factory use their requester's own ${server} connection. The team's is used only for runs whose requester isn't a person in the directory.`;
+  if (grant === "team")
+    return `This connects ${server} for the whole team: every run uses the team's grant.`;
+  return `This connects ${server} for the whole team.`;
+}
+
+/** What a finished connection means for the run it was made for. */
+export function connectedText(c: ConnectContext): string {
+  const made = `${c.server} is connected ${c.scope === "team" ? "for the team" : "for you"}.`;
+  if (c.need === undefined) return made;
+  if (c.need !== c.scope || (c.need === "own" && c.isRequester === false))
+    return `${made} This run needs ${c.need === "team" ? "the team's" : "its requester's own"} connection, so it stays blocked.`;
+  if (c.need === "own" && c.isRequester === undefined)
+    return `${made} If the run is yours, it continues once the factory checks again.`;
+  return `${made} The run continues once the factory checks again.`;
+}
+
+/**
+ * What follows a finished connect attempt: connected; a browser sign-in the factory refused here
+ * (`BROWSER_FLOW_REFUSED`, 403 off the coordinator host) goes on with the device flow; anything
+ * else failed, with its sentence.
+ */
+export function afterAttempt(
+  flow: Flow,
+  r: { ok: true } | { ok: false; error: string },
+): { at: "connected" } | { at: "fallback"; flow: "device" } | { at: "failed"; error: string } {
+  if (r.ok) return { at: "connected" };
+  if (flow === "browser" && r.error === BROWSER_FLOW_REFUSED)
+    return { at: "fallback", flow: "device" };
+  return { at: "failed", error: r.error };
 }
 
 /** A server name `connect` accepts (P2-29's route): lower-case, starting with a letter. */
