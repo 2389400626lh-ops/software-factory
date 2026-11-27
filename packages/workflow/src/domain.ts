@@ -28,6 +28,9 @@
  * - The decider is given the directory as the command's transaction read it (`deps.directory`),
  *   when the directory's domain is composed into the same engine (ADR-0015).
  * - Workers may send only `agent_outcome`, with their lease's fence.
+ * - A fanout branch's outcome or note whose lease ran out by the time its transaction decides it
+ *   throws `LeaseLapsed` (P2-R3a H9), which undoes that transaction: nothing is recorded, no
+ *   receipt either. The workflow engine answers it `stale-fence`.
  */
 import { type Actor, validate } from "@agentrail/contracts";
 import type { Domain, Json } from "@agentrail/core";
@@ -36,6 +39,8 @@ import {
   decideRun,
   EFFECT_AMBIGUITY_MS,
   guaranteeOf,
+  LEASE_LAPSED,
+  LeaseLapsed,
   type RunCommand,
 } from "./decide.ts";
 import { type IntegrateJob, isIntegrateJob, parseIntegrateTimer } from "./fanout.ts";
@@ -106,6 +111,10 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         deps,
         deps.directory?.view(views as Readonly<Record<string, unknown>>),
       );
+      // A branch's command whose lease ran out undoes its whole transaction (P2-R3a H9): no
+      // receipt is written, so nothing says it was decided. The engine answers `stale-fence`.
+      if ("refusal" in decision && decision.refusal.code === LEASE_LAPSED)
+        throw new LeaseLapsed(decision.refusal.message);
       return "facts" in decision ? decision.facts : [];
     },
     intents(e) {

@@ -43,6 +43,7 @@ import {
   type DomainDeps,
   decideRun,
   type EngineApprovalPolicies,
+  LeaseLapsed,
   type RunCommand,
 } from "./decide.ts";
 import { type RunViews, runDomain, SYSTEM } from "./domain.ts";
@@ -380,16 +381,33 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       return { ok: false, error: "stale-fence" } as const;
     const runId = runIdOfStream(command.stream);
     if (runId !== undefined) await prepare(runId);
-    return fence ? core.handleWorker(command, fence, request) : core.handle(command);
+    return lapsed(() =>
+      fence ? core.handleWorker(command, fence, request) : core.handle(command, undefined, request),
+    );
+  }
+
+  /**
+   * A fanout branch's command decided after its lease ran out (P2-R3a H9): the run domain undid
+   * its transaction (`LeaseLapsed`), and it is answered as a stale fence, as core answers one.
+   */
+  async function lapsed<T>(work: () => Promise<T>) {
+    try {
+      return await work();
+    } catch (error) {
+      if (error instanceof LeaseLapsed) return { ok: false, error: "stale-fence" } as const;
+      throw error;
+    }
   }
 
   /**
    * A fanout branch's outcome (P2-37), under the branch's own lease. Core admits a fenced command
    * only on its fence's stream, and a branch's lease has a key of its own while its events are
    * the run's, so the dispatcher checks the fence live before calling this, and the decider
-   * records the outcome only while the run's branch still names that lease, in this command's
-   * own transaction. Refused unless the fence is a branch lease of the command's run and names
-   * the command's branch. `request`: as for `handle`.
+   * records the outcome only while the run's branch still names that lease and the command's
+   * `leaseDeadline` is still ahead, in this command's own transaction (P2-R3a H9): a lease that
+   * ran out while this prepared is `stale-fence`, with nothing recorded. Refused unless the fence
+   * is a branch lease of the command's run and names the command's branch. `request`: as for
+   * `handle`.
    */
   async function handleBranchOutcome(
     command: Command<Json>,
@@ -406,7 +424,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       return { ok: false, error: "stale-fence" } as const;
     const runId = runIdOfStream(command.stream);
     if (runId !== undefined) await prepare(runId);
-    return core.handle(command, undefined, request);
+    return lapsed(() => core.handle(command, undefined, request));
   }
 
   return {

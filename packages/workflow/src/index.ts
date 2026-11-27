@@ -15,6 +15,7 @@ export * from "./fanout.ts";
 export * from "./memory-store.ts";
 export * from "./observe.ts";
 export * from "./overlay.ts";
+export * from "./partition-overlap.ts";
 export * from "./replay.ts";
 export * from "./scheduler.ts";
 export * from "./scripted.ts";

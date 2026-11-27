@@ -82,7 +82,11 @@ export function agentPool(engine: WorkflowEngine, v: RunView, cur: AgentCurrent)
   const r = resolveAgent(v, config, engine.deps, stage);
   const name = cur.pool ?? r.pool;
   const spec = config.pools[name];
-  return { name, limit: spec?.max_concurrent_runs, spec, harness: r.harness };
+  // Wave 3b (`WorkerHello.mcp`): an attempt whose profile names MCP servers needs a worker whose
+  // sandboxes reach the coordinator's MCP gateway.
+  const profile = r.profile === undefined ? undefined : config.profiles[r.profile];
+  const mcp = (profile?.mcp?.length ?? 0) > 0;
+  return { name, limit: spec?.max_concurrent_runs, spec, harness: r.harness, mcp };
 }
 
 async function text(

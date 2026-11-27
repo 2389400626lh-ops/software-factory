@@ -115,9 +115,9 @@ import {
   metricsOf,
   noteDigest,
   noteIdOf,
-  outsidePartition,
   parseIntegrateTimer,
   parseSelection,
+  partitionViolation,
   passGatesOf,
   type Ranking,
   rankCandidates,
@@ -203,7 +203,16 @@ export type OutcomeBody =
 
 /** A merge's answer as the `integrate_result` command carries it. */
 export type IntegrateResultBody =
-  | { ok: true; value: IntegrationResult }
+  | {
+      ok: true;
+      value: IntegrationResult;
+      /**
+       * The merged change's paths and size, read by the scheduler before this answer is decided
+       * (P2-R3a H8), or `unknown` when they couldn't be read. Absent from a row delivered before
+       * Wave 3b: read from the cache, and unknown when it has none.
+       */
+      stats?: ChangeStats | typeof UNKNOWN_CHANGE;
+    }
   | { ok: false; error: ErrorInfo & { retryable?: boolean } }
   /** The run had moved past it when the row was delivered: nothing was merged. */
   | { skipped: true };
@@ -253,6 +262,14 @@ export type RunCommand =
       outcome: OutcomeBody;
       /** What the submitted change touches, for the risk rules. */
       change?: ChangeStats;
+      /**
+       * P2-R3a H9, a fanout branch's outcome only: the latest expiry the dispatcher's renewals
+       * gave the branch's lease, in ms. Core can't fence a command on the run's stream with a
+       * branch's lease, so the decider checks it against the time of the transaction that
+       * records the outcome: at or past it, nothing is recorded (`lease_lapsed`). Required for a
+       * branch; renewals only ever move a lease later, so the lease is live at least until then.
+       */
+      leaseDeadline?: number;
     }
   | { type: "gate_events"; passId: string; events: { type: string; payload: Json }[] }
   | {
@@ -314,6 +331,8 @@ export type RunCommand =
       leaseId: string;
       text: string;
       previousDigest?: string;
+      /** The branch's lease's expiry when the note was admitted, as for `agent_outcome` (H9). */
+      leaseDeadline?: number;
     }
   /** Phase 2 (P2-37): the merge of a partitioned fanout's branches, through the outbox. */
   | { type: "integrate_result"; timerId: string; result: IntegrateResultBody | null }
@@ -397,6 +416,27 @@ export type EngineApprovalPolicies = ApprovalPolicies;
 export type Refusal = { code: string; message: string };
 export type Decision = { facts: Fact[] } | { refusal: Refusal };
 
+/**
+ * A fanout branch's command whose lease had run out by the time of the transaction deciding it
+ * (P2-R3a H9). Not an `ActionRefusal`: the run domain aborts that transaction instead of
+ * recording a refusal (`LeaseLapsed`), so no receipt says it was decided, and the dispatcher
+ * answers `stale_fence`.
+ */
+export const LEASE_LAPSED = "lease_lapsed";
+
+/** Thrown by the run domain's `decide` for a `LEASE_LAPSED` refusal: its transaction is undone. */
+export class LeaseLapsed extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LeaseLapsed";
+  }
+}
+
+/** Whether a branch's command came while its lease was live: before its deadline, by `now`. */
+function leaseHolds(m: M, deadline: unknown): boolean {
+  return typeof deadline === "number" && Number.isFinite(deadline) && m.now < deadline;
+}
+
 // ─── The working copy ─────────────────────────────────────────────────────────────────────────
 
 type M = {
@@ -411,6 +451,11 @@ type M = {
   directory?: DirectoryView;
   /** The approval policies for this command: over `directory` in team mode. */
   approvals: ApprovalPolicies;
+  /**
+   * A change's paths and size this command carries itself (a merge's, P2-R3a H8): what the CEL
+   * scope sees of that change for the rest of the decision, whatever the cache holds.
+   */
+  known?: { hash: string; stats: ChangeStats | typeof UNKNOWN_CHANGE };
   facts: Fact[];
 };
 
@@ -604,18 +649,35 @@ export function runScope(
     const content = deps.contents.get(a.hash);
     artifacts[name] = { schema, ...(content === undefined ? {} : { content }) };
   }
-  const head = currentChange(view);
   return scopeOf({
     workItem: view.workItem,
     params: { ...(config.definition.spec.params ?? {}), ...view.params },
     ...(view.risk ? { risk: view.risk.tier } : {}),
     run: { id: view.runId, status: view.status, ...(view.reason ? { reason: view.reason } : {}) },
-    change: change ?? (head ? deps.contents.stats(head.hash) : undefined) ?? NO_CHANGE,
+    change: change ?? changeStatsOf(view, deps),
     artifacts,
   });
 }
+
+/**
+ * What CEL sees of the run's change (P2-R3a H8): its paths and size, an empty change when the run
+ * has none yet, and `unknown` when it has one whose statistics aren't known, which is never an
+ * empty change: an expression that reads it fails, and the risk rules fail closed.
+ */
+function changeStatsOf(view: RunView, deps: DomainDeps): ChangeStats | typeof UNKNOWN_CHANGE {
+  const head = currentChange(view);
+  if (!head) return NO_CHANGE;
+  return deps.contents.stats(head.hash) ?? UNKNOWN_CHANGE;
+}
+
+/** The run's change as this decision sees it: what the command carried, else the cache's. */
+function headChange(m: M): ChangeStats | typeof UNKNOWN_CHANGE | undefined {
+  const head = currentChange(m.s);
+  if (head && m.known?.hash === head.hash) return m.known.stats;
+  return undefined;
+}
 const scope = (m: M, change?: ChangeStats | typeof UNKNOWN_CHANGE) =>
-  runScope(m.s, m.config, m.deps, change);
+  runScope(m.s, m.config, m.deps, change ?? headChange(m));
 
 // ─── Status, waits and blocks ─────────────────────────────────────────────────────────────────
 
@@ -785,9 +847,13 @@ function enter(
   if (stage.when !== undefined && !m.s.skipped.includes(stage.id)) {
     const holds = evalCondition(stage.when, scope(m));
     if (!holds.ok) {
-      block(m, "policy_denied", `Stage ${stage.id}'s when could not be evaluated: ${holds.error}`, {
-        stage: instance,
-      });
+      // A change whose statistics couldn't be read is no empty change (P2-R3a H8): a guard that
+      // reads it waits for a person's retry, which reads them again.
+      const unread = (headChange(m) ?? changeStatsOf(m.s, m.deps)) === UNKNOWN_CHANGE;
+      const detail = unread
+        ? `Stage ${stage.id}'s when reads the run's change, whose paths and size couldn't be read (${holds.error}). Retry once they can be.`
+        : `Stage ${stage.id}'s when could not be evaluated: ${holds.error}`;
+      block(m, "policy_denied", detail.slice(0, 500), { stage: instance });
       return "blocked";
     }
     if (!holds.value) {
@@ -1032,11 +1098,12 @@ function onPreflight(m: M, cmd: Extract<RunCommand, { type: "preflight_result" }
   const name =
     needs.find((n) => n.resource === first.resource)?.server ?? connectionName(first.resource);
   // Blocked once per missing server: a recheck that finds the same one leaves the block, its
-  // owner and its deadline as they are.
+  // owner and its deadline as they are. The block says whose grant the server needs (Wave 3b):
+  // the first missing connection's scope, the team's when it names none.
   if (at.blockedOn !== name)
     block(m, "needs_connection", missingDetail(stage.id, name, first, missing.length - 1), {
       stage: at.stage,
-      blocked: { connection: name },
+      blocked: { connection: name, connectionScope: first.scope ?? "team" },
     });
   scheduleCheck(m, at.stage, rules?.recheckMs ?? PREFLIGHT_RECHECK_MS);
 }
@@ -2833,6 +2900,10 @@ function recordBranchArtifact(
 function onBranchOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
   const at = branchIn(m, cmd.stage);
   if (at?.b.phase !== "leased" || at.b.lease?.leaseId !== cmd.leaseId) return;
+  // The branch's lease, checked in this transaction (H9): the run's row still names it after its
+  // deadline passed, until a sweep records the expiry, so the deadline decides.
+  if (!leaseHolds(m, cmd.leaseDeadline))
+    refuse(LEASE_LAPSED, `The lease ${cmd.leaseId} ran out before its report was recorded.`);
   const { def, b } = at;
   const body = branchAgent(def);
   const o = cmd.outcome;
@@ -2874,18 +2945,20 @@ function onBranchOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" 
       const primary = (change ?? o.artifacts[0]) as ProducedArtifact;
       const stats = change ? (cmd.change ?? m.deps.contents.stats(change.hash)) : undefined;
       const summary = oneLine(o.summary);
-      // A partition's branch changes only its own paths (its reservation, §5.8).
+      // A partition's branch changes only its own paths (its reservation, §5.8): none outside
+      // its partition, and none another partition's globs match too (P2-R3a H7). A configuration
+      // compiled before the compiler refused overlapping partitions can still have them; a path
+      // two partitions match is neither's, so the branch that changed it is disqualified.
       const partition = def.partitions?.find((p) => p.id === b.partition);
       if (partition && change) {
-        const outside = stats ? outsidePartition(partition, stats.paths) : undefined;
-        if (outside === undefined || outside.length > 0)
+        const violation = stats
+          ? partitionViolation(def, partition, stats.paths)
+          : `Its changed paths couldn't be read, so its partition ${partition.id} can't be checked.`;
+        if (violation !== undefined)
           return completeBranch(m, cmd.stage, "disqualified", {
             artifactHash: change.hash,
             disqualifiedBy: "partition_paths",
-            summary:
-              outside === undefined
-                ? `Its changed paths couldn't be read, so its partition ${partition.id} can't be checked.`
-                : `Changed ${outside.slice(0, 3).join(", ")}${outside.length > 3 ? ` and ${outside.length - 3} more` : ""}, outside partition ${partition.id}.`,
+            summary: violation.slice(0, 200),
           });
       }
       const now = branchIn(m, cmd.stage)?.b;
@@ -3146,10 +3219,27 @@ function producedOf(a: ArtifactRecord): ProducedArtifact {
   };
 }
 
-/** The risk rules over a change that became the run's: they can raise the tier, never lower it. */
-function classifyChange(m: M, hash: string) {
+/** Change statistics a command carried, when they are well formed. */
+function statsOf(value: unknown): ChangeStats | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const v = value as Record<string, unknown>;
+  const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  if (!Array.isArray(v.paths) || !v.paths.every((p) => typeof p === "string")) return undefined;
+  if (!count(v.linesChanged) || !count(v.filesChanged)) return undefined;
+  return {
+    paths: [...(v.paths as string[])],
+    linesChanged: v.linesChanged as number,
+    filesChanged: v.filesChanged as number,
+  };
+}
+
+/**
+ * The risk rules over a change that became the run's: they can raise the tier, never lower it.
+ * `known`: its paths and size as the command carried them (a merge's), else the cache's.
+ */
+function classifyChange(m: M, hash: string, known?: ChangeStats | typeof UNKNOWN_CHANGE) {
   const floor = m.s.risk?.tier;
-  const stats = m.deps.contents.stats(hash);
+  const stats = known ?? m.deps.contents.stats(hash);
   const c = classify(
     m.config.definition.spec.risk,
     scope(m, stats ?? UNKNOWN_CHANGE),
@@ -3297,7 +3387,12 @@ function onIntegrated(m: M, cmd: Extract<RunCommand, { type: "integrate_result" 
     f.stage,
     changes.flatMap((c) => (c ? [c.hash] : [])),
   );
-  classifyChange(m, change.hash);
+  // The merge's paths and size as the scheduler read them before this decision (P2-R3a H8): the
+  // risk rules and any `when` decided below see them, and a merge whose statistics couldn't be
+  // read is unknown, never an empty change.
+  const stats = statsOf(r.stats) ?? m.deps.contents.stats(change.hash) ?? UNKNOWN_CHANGE;
+  m.known = { hash: change.hash, stats };
+  classifyChange(m, change.hash, stats);
   if (mergedGates(def).length > 0)
     return status(m, "verifying", { reason: "submitted", stage: f.stage });
   stageCompleted(m, f.stage, "succeeded");
@@ -3342,6 +3437,8 @@ function appendNote(m: M, cmd: Extract<RunCommand, { type: "blackboard_append" }
   const { b } = at as NonNullable<typeof at>;
   if (b.phase !== "leased" || b.lease?.leaseId !== cmd.leaseId)
     refuse("not_applicable", "Only the branch's current lease writes to the blackboard.");
+  if (!leaseHolds(m, cmd.leaseDeadline))
+    refuse(LEASE_LAPSED, `The lease ${cmd.leaseId} ran out before its note was recorded.`);
   const text = typeof cmd.text === "string" ? cmd.text.trim() : "";
   if (text === "") refuse("reason_required", "A note needs text.");
   if (text.length > 2000) refuse("invalid_decision", "A note is at most 2000 characters.");
