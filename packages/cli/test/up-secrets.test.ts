@@ -108,11 +108,56 @@ describe("the file store's writes and directory (P2-R3a L2)", () => {
       },
     });
     await store.create("mcp.vault_key", FIRST);
-    expect(synced).toEqual(["file", "directory"]);
+    // The new directory's name in its parent first (P2-R3d L2), then the file, then the directory.
+    expect(synced).toEqual(["directory", "file", "directory"]);
     synced.length = 0;
     await store.set("push.vapid_key", SECOND);
     expect(synced).toEqual(["file", "directory"]);
   });
+
+  it.skipIf(!posix)(
+    "makes each directory it creates durable in its parent (P2-R3d L2)",
+    async () => {
+      const secrets = join(dir, "a", "b", "secrets");
+      const synced: string[] = [];
+      const paths = new Map<number, string>();
+      const store = fileSecretStore(secrets, {
+        openSync(path, flags, mode) {
+          const fd = fs.openSync(path, flags, mode);
+          paths.set(fd, String(path));
+          return fd;
+        },
+        fsyncSync(fd) {
+          if (isDir(fd)) synced.push(paths.get(fd) ?? "?");
+          fs.fsyncSync(fd);
+        },
+      });
+      await store.create("mcp.vault_key", FIRST);
+      // Outermost first: dir (for a), a (for b), b (for secrets), then secrets itself.
+      expect(synced).toEqual([dir, join(dir, "a"), join(dir, "a", "b"), secrets]);
+    },
+  );
+
+  it.skipIf(!posix)(
+    "syncs the directory before it hands back a key it read (P2-R3d L2)",
+    async () => {
+      const secrets = join(dir, "secrets");
+      await fileSecretStore(secrets).create("mcp.vault_key", FIRST);
+      const synced: string[] = [];
+      const reader = fileSecretStore(secrets, {
+        fsyncSync(fd) {
+          synced.push(isDir(fd) ? "directory" : "file");
+          fs.fsyncSync(fd);
+        },
+      });
+      expect(await reader.get("mcp.vault_key")).toBe(FIRST);
+      expect(synced).toEqual(["directory"]);
+      // Nothing to hand back, nothing synced.
+      synced.length = 0;
+      expect(await reader.get("push.vapid_key")).toBeUndefined();
+      expect(synced).toEqual([]);
+    },
+  );
 
   it("publishes nothing, and leaves no temporary file, when the file can't be synced", async () => {
     const secrets = join(dir, "secrets");

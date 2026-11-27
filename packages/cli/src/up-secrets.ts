@@ -204,6 +204,23 @@ export function fileSecretStore(
     }
   }
 
+  /** Syncs the parent of each directory from `first` (the outermost made) down to `dir`. */
+  function syncCreated(first: string) {
+    const made: string[] = [];
+    for (let at = dir; ; at = dirname(at)) {
+      made.push(at);
+      if (at === first || dirname(at) === at) break;
+    }
+    for (const created of made.reverse()) {
+      const fd = fs.openSync(dirname(created), constants.O_RDONLY);
+      try {
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  }
+
   async function get(name: string) {
     checkName(name);
     const opened = openDir();
@@ -226,7 +243,11 @@ export function fileSecretStore(
         if (posix && ((info.mode & 0o077) !== 0 || !mine(info.uid)))
           throw new Error(`${path} is readable by other users; run: chmod 600 ${path}`);
         const value = fs.readFileSync(fd, "utf8").replace(/\r?\n$/, "");
-        return value === "" ? undefined : value;
+        if (value === "") return undefined;
+        // A competing start may have published this a moment ago and not yet synced its name: sync
+        // the directory before anything (a vault, say) is written under it (P2-R3d L2).
+        if (opened.fd !== undefined) fs.fsyncSync(opened.fd);
+        return value;
       } finally {
         fs.closeSync(fd);
       }
@@ -243,7 +264,10 @@ export function fileSecretStore(
   function write(name: string, value: string, exclusive: boolean): boolean {
     checkName(name);
     checkGenerated(name, value);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // A directory this creates is made durable in its parent, each level of it (P2-R3d L2): the
+    // key below would otherwise outlive, on disk, the name of the directory holding it.
+    const first = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (posix && first !== undefined) syncCreated(first);
     const opened = openDir();
     if (!opened) throw new Error(`${dir} is gone`);
     const path = join(dir, name);
