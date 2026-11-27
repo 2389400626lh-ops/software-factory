@@ -106,9 +106,11 @@ function tools(opts: Options, s: Session) {
     ),
     tool(
       "progress",
-      "Renew this session's claim and optionally record a progress note.",
+      "Renew this session's claim. Including a repository note also requires context.record.",
       z.strictObject({ leaseId, key, message: z.string().min(1).max(2048).optional() }),
       async ({ leaseId, key, message }) => {
+        if (message !== undefined && !s.scopes.includes("context.record"))
+          return { ok: false, error: "scope_required", scope: "context.record" };
         const renewed = await work.heartbeat(leaseId);
         if (!renewed.ok || message === undefined) return renewed;
         const recorded = await note("progress", key, "Progress", message);
@@ -269,7 +271,12 @@ export function factoryMcpHandler(opts: Options) {
         throw new McpError(ErrorCode.InvalidParams, "Tool unavailable");
       return t.call(params.arguments ?? {}, extra.signal);
     });
-    const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      enableJsonResponse: true,
+      // 64 half-MiB outputs and room for their JSON-RPC envelope. The SDK checks both the
+      // declared length and bytes actually read before parsing a POST.
+      maxRequestBodySize: 33 * 1024 * 1024,
+    });
     await server.connect(transport);
     try {
       return await transport.handleRequest(request);

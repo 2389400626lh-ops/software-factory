@@ -6,6 +6,7 @@ import { formatHuman, formatJson } from "./format.ts";
 import { init, initAsync } from "./init.ts";
 import type { StoreRuntime } from "./ledger.ts";
 import { loginCommand } from "./login.ts";
+import { mcpSessionCommand } from "./mcp-session.ts";
 import { nodeCommand } from "./node.ts";
 import { replayCommand } from "./replay.ts";
 import { schemas } from "./schemas-cmd.ts";
@@ -72,6 +73,7 @@ export function run(argv: readonly string[], io: Io): Outcome {
       const code = parsed.command === "init" ? init(parsed.args, rt) : schemas(parsed.args, rt);
       return { code, stdout, stderr };
     }
+    case "mcp-session":
     case "connect":
     case "node":
     case "gate":
@@ -136,6 +138,8 @@ export async function runAsync(argv: readonly string[], io: AsyncIo): Promise<Ou
     ...(io.remoteUrl ? { remoteUrl: io.remoteUrl } : {}),
   };
   switch (parsed.command) {
+    case "mcp-session":
+      return mcpSessionCommand(parsed.args, io.cwd);
     case "node":
       return nodeCommand(parsed.args, io);
     case "validate": {

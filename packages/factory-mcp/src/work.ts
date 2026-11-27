@@ -68,7 +68,7 @@ export function sessionWork(d: Dispatcher, claimRun: ClaimRun, s: Session, engin
       const r = await claimRun(s.runId, s.worker, { claimId: key, free: 1, waitMs: 0 }, signal);
       if (!r.ok) return { ok: false, error: r.error.code };
       if (!r.value) return { ok: true, claim: null };
-      const { lease, request } = r.value;
+      const { lease, request, access } = r.value;
       if (
         request.runId !== s.runId ||
         lease.fence.holder !== s.worker ||
@@ -84,6 +84,9 @@ export function sessionWork(d: Dispatcher, claimRun: ClaimRun, s: Session, engin
           stage: request.stage,
           outputs: request.outputs,
           pushRef: request.pushRef,
+          // Only the checkout's lease-scoped capability belongs in the reply. Assignment
+          // access can also contain a model-proxy token.
+          ...(access.git ? { remoteUrl: access.git.remoteUrl } : {}),
           inputs: request.inputs,
         },
       };
