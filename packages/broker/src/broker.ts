@@ -36,7 +36,7 @@ export interface BrokerConfig {
   readonly clientKey: SigningKey;
   readonly vault?: GrantVault;
   readonly runs?: RunRegistry;
-  readonly fetch?: typeof fetch;
+  readonly fetch?: UpstreamTokenSourceOptions["fetch"];
   /** Epoch seconds. Defaults to the wall clock. */
   readonly now?: () => number;
   /** Cap on the `expires_in` reported to the gateway. Defaults to 300 s. */
@@ -151,6 +151,10 @@ function buildBroker(config: BrokerConfig, adminKeys?: KeyResolver): Broker {
     vault,
     clientKey: config.clientKey,
     fetch: config.fetch ?? fetch,
+    skipAccessRevocation: ({ resource, issuer }) => {
+      const configured = resources.get(resource);
+      return configured?.issuer === issuer && configured.revocationCascadesToRefreshToken === true;
+    },
     now,
     ...config.upstream,
   });
