@@ -71,7 +71,8 @@ export type RunAction =
   | { kind: "cancel"; reason?: string }
   /**
    * Try again. With `effect` (a run blocked as `outcome_unknown`, ADR-0018): re-request that
-   * effect under its own idempotency key, after a lookup, so it can't happen twice.
+   * effect under its own idempotency key, after a lookup. A provider that records the first call
+   * only after the factory stopped waiting is missed, so a duplicate stays possible.
    */
   | { kind: "retry"; effect?: string };
 

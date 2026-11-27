@@ -86,6 +86,7 @@ func TestNamedSessionRetention(t *testing.T) {
 			t.Fatalf("session ID reused before cap: %v", err)
 		}
 		time.Sleep(time.Until(time.UnixMilli(r.MaxExpiresAt)))
+		synctest.Wait()
 		r.ExpiresAt = time.Now().Add(time.Minute).UnixMilli()
 		r.MaxExpiresAt = 0
 		r.Credential.ExpiresAt = r.ExpiresAt
@@ -97,6 +98,78 @@ func TestNamedSessionRetention(t *testing.T) {
 		if again := open(t, p, r); again != second {
 			t.Fatal("expiry cleanup removed the replacement session")
 		}
+	})
+}
+
+func TestNamedSessionPreservesEvidencePastCap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p := &Proxy{
+			ctx: ctx, loopAddr: "127.0.0.1:9",
+			registry: registry{sessions: map[string]*session{}, attempts: map[attempt]*session{}},
+		}
+		id := "gs:evidence"
+		r := request("http://127.0.0.1")
+		r.ID = &id
+		r.ExpiresAt = time.Now().Add(time.Second).UnixMilli()
+		open(t, p, r)
+		push := Push{Ref: branch, At: time.Now().UnixMilli(), Accepted: true}
+		p.mu.Lock()
+		p.sessions[id].record([]Push{push})
+		p.mu.Unlock()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		r.ExpiresAt = time.Now().Add(time.Minute).UnixMilli()
+		r.Credential.ExpiresAt = r.ExpiresAt
+		_, openErr := p.Open(r)
+		records, err := p.Pushes(id)
+		if openErr != ErrConflict || err != nil || len(records) != 1 || records[0] != push {
+			t.Fatalf("reopen error = %v, retained pushes = %v, pushes error = %v", openErr, records, err)
+		}
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if _, err := p.Pushes(id); err != ErrMissing {
+			t.Fatalf("push evidence remained past its retention window: %v", err)
+		}
+		r.ExpiresAt = time.Now().Add(time.Minute).UnixMilli()
+		r.Credential.ExpiresAt = r.ExpiresAt
+		open(t, p, r)
+	})
+}
+
+func TestUnknownSessionRevocationsAreBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &Proxy{
+			ctx: t.Context(), loopAddr: "127.0.0.1:9",
+			registry: registry{sessions: map[string]*session{}, attempts: map[attempt]*session{}},
+		}
+		for i := range maxSessionRevocations {
+			if err := p.Revoke(fmt.Sprintf("gs:%d", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.Revoke("gs:overflow"); err != ErrRevocationCapacity {
+			t.Fatalf("revoke at capacity: %v", err)
+		}
+		id := "gs:0"
+		if err := p.Revoke(id); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(6*time.Hour + 9*time.Minute)
+		r := request("http://127.0.0.1")
+		r.ID = &id
+		if _, err := p.Open(r); err != ErrConflict {
+			t.Fatalf("replay before TTL: %v", err)
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if len(p.revoked) != 0 {
+			t.Fatal("revoked IDs retained after their TTL")
+		}
+		r.ExpiresAt = time.Now().Add(time.Minute).UnixMilli()
+		r.Credential.ExpiresAt = r.ExpiresAt
+		open(t, p, r)
 	})
 }
 

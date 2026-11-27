@@ -1,9 +1,10 @@
 import type { InboxItemKind } from "@agentrail/contracts";
 import type { EffectGuarantee } from "@agentrail/workflow";
 
-export type NotificationChannel = "web_push" | "slack" | "teams";
+export const notificationChannels = ["web_push", "slack"] as const;
+export type NotificationChannel = (typeof notificationChannels)[number];
 
-/** Selects which channels to notify the owner on. Omit kinds to match every Inbox item. */
+/** Selects which channels to notify the recipients on. Omit kinds to match every Inbox item. */
 export interface NotificationRoute {
   readonly kinds?: readonly InboxItemKind[];
   readonly channels: readonly NotificationChannel[];
@@ -26,5 +27,6 @@ export interface Notifier {
   deliver(notification: Notification, signal?: AbortSignal): Promise<DeliveryResult>;
 }
 
-/** The composition root supplies an HTTP transport with its egress policy. */
+/** Wave 3 must supply a transport that refuses private and reserved addresses after DNS
+ * resolution and dials only the validated address, e.g. through factory-net. */
 export type NotificationTransport = (url: URL, request: RequestInit) => Promise<Response>;

@@ -249,7 +249,10 @@ func runNode(args []string) int {
 		Tailnet:     n,
 		ControlURL:  *controlURL,
 		Build:       build,
-		Logf:        func(f string, a ...any) { log.Info(fmt.Sprintf(f, a...)) },
+		// Data-plane revocations survive a restart of this node (P2-F34). A socket-only node
+		// without a state directory keeps them in memory only.
+		StateDir: *stateDir,
+		Logf:     func(f string, a ...any) { log.Info(fmt.Sprintf(f, a...)) },
 	})
 	httpSrv := &http.Server{Handler: apiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {

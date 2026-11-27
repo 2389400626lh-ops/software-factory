@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -121,19 +123,117 @@ func TestDataGrantTombstonesExpireAtCap(t *testing.T) {
 			call("POST", base, body, want)
 		}
 		cap := time.Now().Add(2 * time.Second)
-		call("DELETE", base+"/unknown", "", 204)
-		install("unknown", cap, 409)
 		install("known", cap, 204)
 		call("DELETE", base+"/known", "", 204)
 		install("known", cap, 409)
-		install("unknown", cap, 409)
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
-		if len(s.revokedGrants) != 0 {
+		s.mu.Lock()
+		count := len(s.revokedGrants)
+		s.mu.Unlock()
+		if count != 0 {
 			t.Fatal("revoked IDs retained after their cap")
 		}
-		install("unknown", cap.Add(time.Second), 204)
-		call("DELETE", base+"/unknown", "", 204)
 		install("known", cap.Add(time.Second), 204)
 	})
+}
+
+func TestUnknownDataGrantTombstoneExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := New(Config{})
+		s.dataPlane = &exposure{}
+		h := s.Handler()
+		callAPI(t, h, "DELETE", "/data-plane/grants/unknown", "", 204)
+		body := fmt.Sprintf(`{"id":"unknown","peerId":"worker","gitSessionId":"gs:run.1","expiresAt":%d}`,
+			time.Now().Add(time.Minute).UnixMilli())
+		callAPI(t, h, "POST", "/data-plane/grants", body, 409)
+		time.Sleep(6*time.Hour + 9*time.Minute)
+		synctest.Wait()
+		s.mu.Lock()
+		count := len(s.revokedGrants)
+		s.mu.Unlock()
+		if count != 1 {
+			t.Fatal("unknown tombstone expired before the longest lease cap")
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		s.mu.Lock()
+		count = len(s.revokedGrants)
+		s.mu.Unlock()
+		if count != 0 {
+			t.Fatal("unknown tombstone was not cleaned up")
+		}
+	})
+}
+
+func TestDataGrantRevocationCapacityReservesLiveGrants(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := New(Config{})
+		s.dataPlane = &exposure{}
+		h := s.Handler()
+		const base = "/data-plane/grants"
+		body := fmt.Sprintf(`{"id":"live","peerId":"worker","gitSessionId":"gs:run.1","expiresAt":%d}`,
+			time.Now().Add(time.Minute).UnixMilli())
+		callAPI(t, h, "POST", base, body, 204)
+		for i := range maxGrantRevocations - 1 {
+			callAPI(t, h, "DELETE", fmt.Sprintf("%s/unknown-%d", base, i), "", 204)
+		}
+		callAPI(t, h, "DELETE", base+"/overflow", "", 503)
+		callAPI(t, h, "DELETE", base+"/unknown-0", "", 204)
+		callAPI(t, h, "DELETE", base+"/live", "", 204)
+		callAPI(t, h, "POST", base, body, 409)
+	})
+}
+
+func TestDataGrantTombstonesSurviveRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := Config{StateDir: t.TempDir()}
+		s := New(config)
+		s.dataPlane = &exposure{}
+		h := s.Handler()
+		const base = "/data-plane/grants"
+		grant := func(id string) string {
+			expiry := time.Now().Add(time.Minute).UnixMilli()
+			return fmt.Sprintf(`{"id":%q,"peerId":"worker","gitSessionId":"gs:run.1","expiresAt":%d}`, id, expiry)
+		}
+		callAPI(t, h, "POST", base, grant("known"), 204)
+		callAPI(t, h, "DELETE", base+"/known", "", 204)
+		callAPI(t, h, "DELETE", base+"/unknown", "", 204)
+		s.dataPlane = nil
+		s.Close(t.Context())
+
+		s = New(config)
+		s.dataPlane = &exposure{}
+		h = s.Handler()
+		callAPI(t, h, "POST", base, grant("known"), 409)
+		callAPI(t, h, "POST", base, grant("unknown"), 409)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		callAPI(t, h, "POST", base, grant("known"), 204)
+		callAPI(t, h, "DELETE", base+"/known", "", 204)
+		callAPI(t, h, "POST", base, grant("unknown"), 409)
+	})
+}
+
+func TestDataGrantRevocationWriteFailureCanBeRetried(t *testing.T) {
+	dir := t.TempDir()
+	s := New(Config{StateDir: dir})
+	t.Cleanup(func() { s.Close(context.Background()) })
+	h := s.Handler()
+	path := filepath.Join(dir, "data-grant-revocations.json")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	callAPI(t, h, "DELETE", "/data-plane/grants/unknown", "", 503)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	callAPI(t, h, "DELETE", "/data-plane/grants/unknown", "", 204)
+	restarted := New(Config{StateDir: dir})
+	t.Cleanup(func() { restarted.Close(context.Background()) })
+	restarted.dataPlane = &exposure{}
+	expiry := time.Now().Add(time.Minute).UnixMilli()
+	body := fmt.Sprintf(`{"id":"unknown","peerId":"worker","gitSessionId":"gs:run.1","expiresAt":%d}`, expiry)
+	callAPI(t, restarted.Handler(), "POST", "/data-plane/grants", body, 409)
+	restarted.dataPlane = nil
 }

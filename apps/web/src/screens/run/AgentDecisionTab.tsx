@@ -233,15 +233,19 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
             {...(connectionHelp(run) ? { connect: connectionHelp(run) } : {})}
             busy={busy}
             onAction={(id) => {
-              if (id === "retry")
+              if (id === "retry") {
+                // outcome_unknown: the key shown on this block, or nothing (ADR-0018)
+                const retry = retryActionOf(run);
+                if (!retry) return;
                 return act(
-                  retryActionOf(run),
+                  retry,
                   run.blocked?.reason === "outcome_unknown"
                     ? "Checking first, then retrying under the same key"
                     : run.blocked?.reason === "needs_connection"
                       ? "Checking the connections again"
                       : "Queued to try again",
                 );
+              }
               if (id === "guide") return setAsk(ASK.guide);
               if (id === "waive") return onTab("gates");
               return setAsk(ASK.cancel);

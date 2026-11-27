@@ -5,6 +5,7 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ReasonInput } from "@/components/agent/ReasonInput";
+import { RetryEffectBody, RetryEffectFooter } from "@/components/agent/RetryEffect";
 import { GateSummary, RiskBadge, RunStateBadge, StageRail } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -46,7 +47,7 @@ import {
   toggleSelected,
   triageOrder,
 } from "@/model/inbox";
-import { connectionHelp, phaseOf, retryActionOf } from "@/model/phase";
+import { connectionHelp, type EffectKey, effectKeyOf, phaseOf } from "@/model/phase";
 import { BLOCKED } from "@/model/states";
 import type { InboxItem, Principal, RunSummary, SemanticState } from "@/model/types";
 import { usePrefs } from "@/theme/prefs";
@@ -233,7 +234,7 @@ export function InboxScreen() {
       if (item.section !== "blocked" || !item.blocked) return open(item);
       const action = BLOCKED[item.blocked.reason].action.id;
       if (action === "guide") return setPrompt({ kind: "guide", item });
-      // ADR-0018: the effect's own key, looked up first, so it can't happen twice
+      // ADR-0018: the effect's own key, looked up first; the dialog sends only the key it showed
       if (action === "retry" && item.blocked.reason === "outcome_unknown")
         return setPrompt({ kind: "retry_effect", item });
       // P2-24: say how to connect the server the run names, then offer a check now (retry)
@@ -452,13 +453,10 @@ export function InboxScreen() {
           item={prompt.item}
           onClose={() => setPrompt(null)}
           onSend={async (effect) => {
-            const r = await client.act(
-              prompt.item.runId,
-              effect ? { kind: "retry", effect } : { kind: "retry" },
-            );
+            const r = await client.act(prompt.item.runId, { kind: "retry", effect });
             if (r.ok) {
               toast.success("Checking first, then retrying", {
-                description: effect ? `Under the same key: ${effect}` : undefined,
+                description: `Under the same key: ${effect}`,
               });
               setPrompt(null);
             } else toast.error("Not retried", { description: r.error });
@@ -814,8 +812,10 @@ function InboxRow({
 }
 
 /**
- * Retry an effect whose outcome is unknown (ADR-0018): what happened, the effect's key, and why
- * retrying can't carry it out twice. The key isn't on the Inbox row; it comes from the run.
+ * Retry an effect whose outcome is unknown (ADR-0018): what happened, the effect's key, what the
+ * retry does and the duplicate it can't rule out. The key isn't on the Inbox row; it comes from
+ * the run, fetched when the dialog opens, and the dialog sends exactly that key. If the run can't
+ * be fetched, or has moved off this block, there is no key and the button stays disabled.
  */
 function RetryEffectDialog({
   item,
@@ -824,19 +824,15 @@ function RetryEffectDialog({
 }: {
   item: InboxItem;
   onClose: () => void;
-  onSend: (effect: string | undefined) => void;
+  onSend: (effect: string) => void;
 }) {
   const { client } = useFactory();
-  const [effect, setEffect] = useState<{ loaded: boolean; key?: string }>({ loaded: false });
+  const [effect, setEffect] = useState<EffectKey>({ state: "loading" });
   useEffect(() => {
     let alive = true;
     client.getRun(item.runId).then(
-      (run) => {
-        if (!alive) return;
-        const key = run ? retryActionOf(run).effect : undefined;
-        setEffect(key ? { loaded: true, key } : { loaded: true });
-      },
-      () => alive && setEffect({ loaded: true }),
+      (run) => alive && setEffect(effectKeyOf(run)),
+      () => alive && setEffect(effectKeyOf(undefined, true)),
     );
     return () => {
       alive = false;
@@ -848,46 +844,9 @@ function RetryEffectDialog({
       onOpenChange={(o) => !o && onClose()}
       title="Check, then retry"
       description={`${item.title}: ${item.blocked?.detail ?? ""}`}
-      footer={
-        <>
-          <Button variant="secondary" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            disabled={!effect.loaded}
-            data-retry-effect={effect.key ?? ""}
-            onClick={() => onSend(effect.key)}
-          >
-            Check, then retry
-          </Button>
-        </>
-      }
+      footer={<RetryEffectFooter effect={effect} onClose={onClose} onSend={onSend} />}
     >
-      <div className="sf-stack" data-outcome-unknown>
-        <p>
-          The factory asked for this and couldn't tell whether it happened: the connection failed
-          before an answer, and looking it up didn't settle it.
-        </p>
-        <p>
-          Retrying looks it up again first, and asks for it again only if it didn't happen, under
-          the same idempotency key. It can't happen twice.
-        </p>
-        {effect.loaded ? (
-          effect.key ? (
-            <p className="sf-muted">
-              Effect <code className="sf-mono">{effect.key}</code>
-            </p>
-          ) : (
-            <p className="sf-muted">
-              The effect's key isn't in this run's history; the factory retries the effect the run
-              is blocked on.
-            </p>
-          )
-        ) : (
-          <Skeleton height={18} width="60%" />
-        )}
-      </div>
+      <RetryEffectBody effect={effect} />
     </Dialog>
   );
 }

@@ -35,11 +35,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, bridge bool) {
 		http.NotFound(w, r)
 		return
 	}
-	id := parts[1]
-	if id == "~." || id == "~.." {
-		id = id[1:]
-	}
-	s := p.authenticate(id, parts[2], bridge)
+	s := p.authenticate(parts[1], parts[2], bridge)
 	service, ok := route(r, parts[3])
 	if s == nil || !ok {
 		http.NotFound(w, r)

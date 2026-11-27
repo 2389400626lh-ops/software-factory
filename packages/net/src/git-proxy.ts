@@ -26,6 +26,10 @@ type Watch = {
 const sessionID = /^[A-Za-z0-9._:-]{1,128}$/;
 const maxDelay = 2_147_483_647;
 
+function validSessionID(id: string): boolean {
+  return id !== "." && id !== ".." && sessionID.test(id);
+}
+
 function isExpiry(v: unknown): v is { expiresAt: number } {
   return (
     typeof v === "object" &&
@@ -42,7 +46,7 @@ function isSession(v: unknown): v is GitSession {
     v !== null &&
     "id" in v &&
     typeof v.id === "string" &&
-    sessionID.test(v.id) &&
+    validSessionID(v.id) &&
     "remoteUrl" in v &&
     typeof v.remoteUrl === "string" &&
     URL.canParse(v.remoteUrl) &&
@@ -116,11 +120,7 @@ function stop(watch: Watch) {
 export function createGitProxyClient(options: NetClientOptions): GitProxyClient {
   const { call, json } = socketAPI(options.socketPath, options.timeoutMs ?? 10_000);
   const watches = new Map<string, Watch>();
-  const sessionPath = (id: string) => {
-    // ServeMux interprets a literal dot segment as a path to clean.
-    const segment = id === "." || id === ".." ? id.replaceAll(".", "%2E") : encodeURIComponent(id);
-    return `/git/sessions/${segment}`;
-  };
+  const sessionPath = (id: string) => `/git/sessions/${id}`;
 
   function forget(watch: Watch) {
     stop(watch);
@@ -187,7 +187,7 @@ export function createGitProxyClient(options: NetClientOptions): GitProxyClient 
   return {
     async open(request) {
       const { id: requestedId, expiresAt, maxExpiresAt } = request;
-      if (requestedId !== undefined && !sessionID.test(requestedId))
+      if (requestedId !== undefined && !validSessionID(requestedId))
         return badRequest("Invalid git session ID");
       if (!Number.isSafeInteger(expiresAt)) return expired();
       if (
@@ -265,7 +265,7 @@ export function createGitProxyClient(options: NetClientOptions): GitProxyClient 
       return session;
     },
     async extend(id, expiresAt) {
-      if (!sessionID.test(id)) return badRequest("Invalid git session ID");
+      if (!validSessionID(id)) return badRequest("Invalid git session ID");
       if (!Number.isSafeInteger(expiresAt)) return badRequest("Invalid git session expiry");
       const watch = watches.get(id);
       if (watch) watch.extensions++;
@@ -286,7 +286,7 @@ export function createGitProxyClient(options: NetClientOptions): GitProxyClient 
       return result;
     },
     async freeze(id) {
-      if (!sessionID.test(id)) return badRequest("Invalid git session ID");
+      if (!validSessionID(id)) return badRequest("Invalid git session ID");
       return json(
         "POST",
         `${sessionPath(id)}/freeze`,
@@ -295,7 +295,7 @@ export function createGitProxyClient(options: NetClientOptions): GitProxyClient 
       );
     },
     async pushes(id) {
-      if (!sessionID.test(id)) return badRequest("Invalid git session ID");
+      if (!validSessionID(id)) return badRequest("Invalid git session ID");
       return json(
         "GET",
         `${sessionPath(id)}/pushes`,
@@ -303,7 +303,7 @@ export function createGitProxyClient(options: NetClientOptions): GitProxyClient 
       );
     },
     async close(id) {
-      if (!sessionID.test(id)) throw new TypeError("Invalid git session ID");
+      if (!validSessionID(id)) throw new TypeError("Invalid git session ID");
       const watch = watches.get(id);
       if (watch) forget(watch);
       const result = await call("DELETE", sessionPath(id));

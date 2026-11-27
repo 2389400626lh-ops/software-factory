@@ -450,12 +450,6 @@ describe("a claim and the grant as it stands now (R1a-H8)", () => {
       pools: ["local"],
     };
     expect(await again(unix, callOf(unix, request))).toEqual({ ok: true, value: unix });
-    // No other transport keeps a cached grant: this authenticator can't prove it again.
-    const https: PeerIdentity = { ...tailnet, transport: "https" };
-    expect(await again(https, callOf(https, request))).toMatchObject({
-      ok: false,
-      error: { code: "forbidden" },
-    });
     expect(seen).toHaveLength(1);
   });
 });

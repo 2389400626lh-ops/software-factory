@@ -72,7 +72,10 @@ func GitHandler(proxy *gitproxy.Proxy) http.Handler {
 		writeJSON(w, 200, records)
 	})
 	mux.HandleFunc("DELETE /git/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
-		proxy.Revoke(r.PathValue("id"))
+		if err := proxy.Revoke(r.PathValue("id")); err != nil {
+			gitError(w, err)
+			return
+		}
 		w.WriteHeader(204)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -105,7 +108,7 @@ func gitError(w http.ResponseWriter, err error) {
 		writeError(w, 404, CodeNotFound, err.Error())
 	case errors.Is(err, gitproxy.ErrConflict):
 		writeError(w, 409, CodeConflict, err.Error())
-	case errors.Is(err, gitproxy.ErrDocker):
+	case errors.Is(err, gitproxy.ErrDocker), errors.Is(err, gitproxy.ErrRevocationCapacity):
 		writeError(w, 503, CodeUnavailable, err.Error())
 	case errors.Is(err, gitproxy.ErrExpiry):
 		writeError(w, 400, CodeBadRequest, err.Error())

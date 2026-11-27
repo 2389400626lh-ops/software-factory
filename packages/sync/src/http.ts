@@ -99,62 +99,93 @@ function write(res: ServerResponse, response: PeerResponse) {
   res.end(response.body);
 }
 
-/**
- * Serves `handle` as a `node:http` listener: reads the body within the sync limits, gives the
- * handler a signal that aborts when the caller goes away, and writes its answer. `callerOf` says
- * what the transport knows about whoever sent the request.
- */
+type RequestHead = Omit<InboundPeerRequest, "body">;
+type Admission =
+  | PeerResponse
+  | { limit: number; receive: (request: InboundPeerRequest) => Promise<PeerResponse> };
+
+const unavailable = () =>
+  errorResponse(syncError("unavailable", "this node couldn't answer", { retryAfterMs: 1000 }));
+
+/** Serves Unix and tailnet HTTP within the shared sync limits. */
 export function serveHttp(
   handle: (caller: TransportCaller, request: InboundPeerRequest) => Promise<PeerResponse>,
   callerOf: (headers: Record<string, string>) => TransportCaller,
 ): RequestListener {
+  return serve((head, ready) =>
+    ready({
+      limit: head.method === "PUT" ? SYNC_LIMITS.blobBytes : SYNC_LIMITS.requestBytes,
+      receive: (request) => handle(callerOf(head.headers), request),
+    }),
+  );
+}
+
+/** For network-facing listeners: authorize the request head before reading any body. */
+export function serveAdmittedHttp(
+  admit: (head: RequestHead) => Promise<Admission>,
+): RequestListener {
+  return serve((head, ready) => void admit(head).then(ready, () => ready(unavailable())), true);
+}
+
+function serve(
+  prepare: (head: RequestHead, ready: (admission: Admission) => void) => void,
+  closeOnRefusal = false,
+): RequestListener {
   return (req, res) => {
-    const headers = flatten(req.headers);
     const gone = new AbortController();
     res.on("close", () => {
       if (!res.writableFinished) gone.abort();
     });
-    // Blobs are the one large upload (`WORKER_ROUTES.blob`); every other body is JSON.
-    const limit = req.method === "PUT" ? SYNC_LIMITS.blobBytes : SYNC_LIMITS.requestBytes;
-    const chunks: Buffer[] = [];
-    let bytes = 0;
-    let refused = false;
-    // Answers 413 at once and keeps the connection open while the caller finishes sending (the
-    // rest is discarded), so the answer is read rather than lost to a reset. A caller that sends
-    // on regardless is cut off.
-    const tooLarge = () => {
-      refused = true;
-      chunks.length = 0;
-      write(res, errorResponse(syncError("too_large", `the body is over ${limit} bytes`)));
-    };
-    if (Number(headers["content-length"] ?? 0) > limit) tooLarge();
-    req.on("data", (chunk: Buffer) => {
-      bytes += chunk.byteLength;
-      if (refused) {
-        if (bytes > 2 * limit) req.destroy();
-      } else if (bytes > limit) tooLarge();
-      else chunks.push(chunk);
-    });
     req.on("error", () => gone.abort());
-    req.on("end", () => {
-      if (refused) return;
-      const request: InboundPeerRequest = {
-        method: req.method ?? "GET",
-        path: req.url ?? "/",
-        headers,
-        body: Buffer.concat(chunks),
-        signal: gone.signal,
+    const head: RequestHead = {
+      method: req.method ?? "GET",
+      path: req.url ?? "/",
+      headers: flatten(req.headers),
+      signal: gone.signal,
+    };
+    const refuse = (response: PeerResponse) =>
+      write(res, { ...response, headers: { ...response.headers, connection: "close" } });
+
+    prepare(head, (admission) => {
+      if (gone.signal.aborted) return;
+      if ("status" in admission) {
+        refuse(admission);
+        return;
+      }
+      const { limit, receive } = admission;
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      let refused = false;
+      const tooLarge = () => {
+        refused = true;
+        chunks.length = 0;
+        const response = errorResponse(syncError("too_large", `the body is over ${limit} bytes`));
+        if (closeOnRefusal) refuse(response);
+        else write(res, response);
       };
-      handle(callerOf(headers), request).then(
-        (response) => write(res, response),
-        () =>
-          write(
-            res,
-            errorResponse(
-              syncError("unavailable", "this node couldn't answer", { retryAfterMs: 1000 }),
-            ),
-          ),
-      );
+      if (Number(head.headers["content-length"] ?? 0) > limit) {
+        tooLarge();
+        if (closeOnRefusal) return;
+      }
+      if (closeOnRefusal && head.headers.expect?.toLowerCase() === "100-continue")
+        res.writeContinue();
+
+      req.on("data", (chunk: Buffer) => {
+        bytes += chunk.byteLength;
+        if (refused) {
+          if (!closeOnRefusal && bytes > 2 * limit) req.destroy();
+        } else if (bytes > limit) {
+          tooLarge();
+          if (closeOnRefusal) req.pause();
+        } else chunks.push(chunk);
+      });
+      req.on("end", () => {
+        if (refused) return;
+        receive({ ...head, body: Buffer.concat(chunks) }).then(
+          (response) => write(res, response),
+          () => write(res, unavailable()),
+        );
+      });
     });
   };
 }

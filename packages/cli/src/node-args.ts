@@ -2,10 +2,10 @@ export type NodeArgs = { stateDir?: string } & (
   | { kind: "join"; origin: string; token: string }
   | { kind: "forget"; node: string }
   | { kind: "retire" }
-  | { kind: "token"; role: "worker" | "replica"; pools: string[] }
+  | { kind: "token"; role: "worker" | "replica"; pools: string[]; tags?: string[] }
 );
 export const NODE_USAGE =
-  "factory node join <https-origin> <token> | forget <node> | retire | token <worker|replica> [pool ...] [--state-dir <dir>]";
+  "factory node join <https-origin> <token> | forget <node> | retire | token <worker|replica> [pool ...] [--tag <tag>]... [--state-dir <dir>]";
 export function parseNodeArgs(
   argv: string[],
 ):
@@ -28,7 +28,18 @@ export function parseNodeArgs(
   if (kind === "forget" && first && args.length === 2)
     return { command: "node", args: { ...flags, kind, node: first } };
   if (kind === "retire" && args.length === 1) return { command: "node", args: { ...flags, kind } };
-  if (kind === "token" && (first === "worker" || first === "replica"))
-    return { command: "node", args: { ...flags, kind, role: first, pools: args.slice(2) } };
+  if (kind === "token" && (first === "worker" || first === "replica")) {
+    const pools: string[] = [];
+    const tags: string[] = [];
+    for (let i = 2; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--tag") {
+        const tag = args[++i];
+        if (!tag || tag.startsWith("--")) return { command: "error", message: NODE_USAGE };
+        tags.push(tag);
+      } else if (arg) pools.push(arg);
+    }
+    return { command: "node", args: { ...flags, kind, role: first, pools, tags } };
+  }
   return { command: "error", message: NODE_USAGE };
 }
