@@ -1,3 +1,4 @@
+import { CONNECT_USAGE, type ConnectArgs, parseConnect } from "./connect.ts";
 import {
   EXPLAIN_USAGE,
   EXPLAIN_USAGE_LINE,
@@ -28,6 +29,8 @@ import {
   type LedgerImportArgs,
   parseLedgerArgs,
 } from "./ledger-args.ts";
+import { LOGIN_USAGE, LOGIN_USAGE_LINE, type LoginArgs, parseLoginArgs } from "./login-args.ts";
+import { NODE_USAGE, type NodeArgs, parseNodeArgs } from "./node-args.ts";
 import { PLAN_USAGE, PLAN_USAGE_LINE, type PlanArgs, parsePlanArgs } from "./plan-args.ts";
 import {
   parseReplicaArgs,
@@ -46,6 +49,7 @@ import {
   SIMULATE_USAGE_LINE,
   type SimulateArgs,
 } from "./simulate-args.ts";
+import { parseTeamArgs, TEAM_USAGE, TEAM_USAGE_LINE, type TeamArgs } from "./team-args.ts";
 import { parseUpArgs, UP_USAGE, UP_USAGE_LINE, type UpArgs } from "./up-args.ts";
 import {
   parseWorkerArgs,
@@ -55,6 +59,8 @@ import {
 } from "./worker-args.ts";
 
 export type Parsed =
+  | { command: "connect"; args: ConnectArgs }
+  | { command: "node"; args: NodeArgs }
   | { command: "github-app"; argv: string[] }
   | { command: "validate"; dir: string | undefined; json: boolean; kind: Kind | undefined }
   | { command: "init"; args: InitArgs }
@@ -69,6 +75,8 @@ export type Parsed =
   | { command: "gate"; args: GateRunArgs }
   | { command: "ledger"; args: LedgerImportArgs }
   | { command: "findings"; args: FindingsArgs }
+  | { command: "team"; args: TeamArgs }
+  | { command: "login"; args: LoginArgs }
   | { command: "help" }
   | { command: "version" }
   | { command: "error"; message: string };
@@ -84,6 +92,8 @@ export function parseArgs(argv: readonly string[]): Parsed {
     return { command: "version" };
   }
   const command = args.shift();
+  if (command === "connect") return parseConnect(args);
+  if (command === "node") return parseNodeArgs(args);
   if (command === "github-app")
     return args.includes("--help") ? { command: "help" } : { command, argv: args };
   if (command === "up") {
@@ -125,6 +135,20 @@ export function parseArgs(argv: readonly string[]): Parsed {
     return findings.ok
       ? { command: "findings", args: findings.args }
       : { command: "error", message: findings.message };
+  }
+  if (command === "team") {
+    const team = parseTeamArgs(args);
+    if (team === "help") return { command: "help" };
+    return team.ok
+      ? { command: "team", args: team.args }
+      : { command: "error", message: team.message };
+  }
+  if (command === "login") {
+    const login = parseLoginArgs(args);
+    if (login === "help") return { command: "help" };
+    return login.ok
+      ? { command: "login", args: login.args }
+      : { command: "error", message: login.message };
   }
   if (command === "init") {
     const init = parseInitArgs(args);
@@ -199,6 +223,7 @@ export const USAGE = `factory: the software factory CLI
 Usage:
   factory validate [dir] [--json]
   factory validate <file.yaml> [--kind <Kind>] [--json]
+  ${NODE_USAGE}
   ${INIT_USAGE_LINE}
   ${PLAN_USAGE_LINE}
   ${EXPLAIN_USAGE_LINE}
@@ -208,10 +233,13 @@ Usage:
   ${UP_USAGE_LINE}
   ${WORKER_USAGE_LINE}
   ${REPLICA_USAGE_LINE}
+  ${CONNECT_USAGE}
   ${APP_USAGE}
   ${GATE_USAGE_LINE}
   ${LEDGER_USAGE_LINE}
   ${FINDINGS_USAGE_LINE}
+  ${TEAM_USAGE_LINE}
+  ${LOGIN_USAGE_LINE}
 
 validate  Check .factory/ offline: schemas, references, extends chains and CEL expressions.
           For a factory that runs agents (one with .factory/agents/, or a workflow that extends
@@ -245,4 +273,6 @@ ${WORKER_USAGE}
 ${REPLICA_USAGE}
 ${GATE_USAGE}
 ${LEDGER_USAGE}
-${FINDINGS_USAGE}`;
+${FINDINGS_USAGE}
+${TEAM_USAGE}
+${LOGIN_USAGE}`;

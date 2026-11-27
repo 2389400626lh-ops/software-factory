@@ -5,10 +5,13 @@ import { findingsCommand } from "./findings.ts";
 import { formatHuman, formatJson } from "./format.ts";
 import { init, initAsync } from "./init.ts";
 import type { StoreRuntime } from "./ledger.ts";
+import { loginCommand } from "./login.ts";
+import { nodeCommand } from "./node.ts";
 import { replayCommand } from "./replay.ts";
 import { schemas } from "./schemas-cmd.ts";
 import type { Seams } from "./seams.ts";
 import { simulateCommand } from "./simulate.ts";
+import { teamCommand } from "./team.ts";
 import { validateAndCompile, validateFactory } from "./validate.ts";
 
 export const VERSION = cliPackage.version;
@@ -69,6 +72,8 @@ export function run(argv: readonly string[], io: Io): Outcome {
       const code = parsed.command === "init" ? init(parsed.args, rt) : schemas(parsed.args, rt);
       return { code, stdout, stderr };
     }
+    case "connect":
+    case "node":
     case "gate":
     case "ledger":
     case "plan":
@@ -76,8 +81,10 @@ export function run(argv: readonly string[], io: Io): Outcome {
     case "simulate":
     case "replay":
     case "findings":
+    case "team":
+    case "login":
       // Asynchronous: bin.ts runs them with gateRun(), ledgerImport(), plan() and explain(), and
-      // runAsync() runs simulate, replay and findings.
+      // runAsync() runs simulate, replay, findings, team and login.
       return {
         code: 2,
         stdout: "",
@@ -102,8 +109,10 @@ export function run(argv: readonly string[], io: Io): Outcome {
 export interface AsyncIo extends Io {
   /** For `replay`: opens a SQLite event store (bin.ts picks the runtime's driver). */
   openStore?: StoreRuntime["openStore"];
-  /** For `findings`: the clock behind the default `--until`. Default: Date.now. */
+  /** For `findings`: the clock behind the default `--until`; for `login`, "expires in". Default: Date.now. */
   now?: () => number;
+  /** For `team` and `login`: how long to wait for `factory up` on the owner socket. */
+  ownerTimeoutMs?: number;
 }
 
 /**
@@ -127,6 +136,8 @@ export async function runAsync(argv: readonly string[], io: AsyncIo): Promise<Ou
     ...(io.remoteUrl ? { remoteUrl: io.remoteUrl } : {}),
   };
   switch (parsed.command) {
+    case "node":
+      return nodeCommand(parsed.args, io);
     case "validate": {
       const report = await validateAndCompile({
         dir: parsed.dir,
@@ -164,6 +175,25 @@ export async function runAsync(argv: readonly string[], io: AsyncIo): Promise<Ou
         stderr,
       };
     }
+    case "team":
+      return {
+        code: await teamCommand(parsed.args, {
+          ...rt,
+          ...(io.ownerTimeoutMs !== undefined && { timeoutMs: io.ownerTimeoutMs }),
+        }),
+        stdout,
+        stderr,
+      };
+    case "login":
+      return {
+        code: await loginCommand(parsed.args, {
+          ...rt,
+          ...(io.now ? { now: io.now } : {}),
+          ...(io.ownerTimeoutMs !== undefined && { timeoutMs: io.ownerTimeoutMs }),
+        }),
+        stdout,
+        stderr,
+      };
     default:
       return run(argv, io);
   }

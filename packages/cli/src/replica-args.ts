@@ -66,6 +66,11 @@ export function parseReplicaArgs(argv: readonly string[]): ReplicaParsed {
     };
   if (!tailnet && args.tailnetSocket)
     return { ok: false, message: "--tailnet-socket is for a tailnet coordinator" };
+  if (args.coordinator.transport === "https" && args.node)
+    return {
+      ok: false,
+      message: "an https:// coordinator knows this device by the node id it joined with",
+    };
   if (tailnet && args.node)
     return {
       ok: false,
@@ -75,7 +80,7 @@ export function parseReplicaArgs(argv: readonly string[]): ReplicaParsed {
 }
 
 export const REPLICA_USAGE_LINE =
-  "factory replica --coordinator <unix:<socket> | host[:port]> [--rebuild] [--state-dir <dir>] [--node <id>] [--tailnet-socket <path>] [--ready-json]";
+  "factory replica --coordinator <unix:<socket> | host[:port] | https://origin> [--rebuild] [--state-dir <dir>] [--node <id>] [--tailnet-socket <path>] [--ready-json]";
 
 export const REPLICA_USAGE = `replica   Keep a read-only copy of a team coordinator's log on this machine, to browse it
           offline. Only a maintainer's or an admin's machine, or a tagged replica node, is
@@ -84,8 +89,9 @@ export const REPLICA_USAGE = `replica   Keep a read-only copy of a team coordina
           state directory, and factory login sessions). Stop it with Ctrl+C.
 
 replica options:
-  --coordinator <addr>  The coordinator: unix:<state dir>/sync.sock on the same machine, or
-                     its tailnet host name (with --tailnet-socket).
+  --coordinator <addr>  The coordinator: unix:<state dir>/sync.sock on the same machine, its
+                     tailnet host name (with --tailnet-socket), or its https:// origin for a
+                     device joined with factory node join (with the same --state-dir).
   --rebuild          After the replica stopped on a fork (a coordinator restored from a copy):
                      export the local log for inspection, then copy the coordinator's log from
                      the start. Cached blobs are kept.

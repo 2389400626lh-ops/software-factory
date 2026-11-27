@@ -26,6 +26,8 @@ import { directoryDomain } from "@agentrail/directory";
 import { createNetClient, type NetClient } from "@agentrail/net";
 import type { SqliteOpen } from "@agentrail/store";
 import {
+  deviceKey,
+  httpsTransport,
   type LocalReplicaBlobs,
   type LocalReplicaLog,
   type LocalReplicator,
@@ -44,6 +46,7 @@ import { directoryBlobStore } from "@agentrail/verify";
 import { runBlobReferences, runDomain } from "@agentrail/workflow";
 import { nodeIdFromHost, OWNER_SOCKET } from "./coordinator-identity.ts";
 import { VERSION } from "./main.ts";
+import { readDeviceProfile } from "./node.ts";
 import type { ReplicaArgs } from "./replica-args.ts";
 import { defaultStateDir } from "./up.ts";
 import { showAddress } from "./up-serve-workers.ts";
@@ -189,6 +192,25 @@ export async function startReplica(
   if (coordinator.transport === "unix") {
     node = unixNode(stateDir, args.node, host);
     transport = rt.transport ?? unixTransport({ node });
+  } else if (coordinator.transport === "https") {
+    // A device joined to this coordinator (`factory node join … --state-dir <this dir>`): its
+    // node id and key are the ones the coordinator's directory binds.
+    let profile: { node: string; origin: string };
+    try {
+      profile = await readDeviceProfile(stateDir);
+    } catch {
+      return {
+        ok: false,
+        message: `this state directory hasn't joined ${coordinator.origin}: run factory node join ${coordinator.origin} <token> --state-dir ${stateDir} first`,
+      };
+    }
+    if (profile.origin !== coordinator.origin)
+      return {
+        ok: false,
+        message: `this state directory joined ${profile.origin}, not ${coordinator.origin}`,
+      };
+    node = profile.node;
+    transport = rt.transport ?? httpsTransport({ node, key: await deviceKey(stateDir) });
   } else {
     const net =
       rt.net ?? createNetClient({ socketPath: resolve(rt.cwd, args.tailnetSocket as string) });

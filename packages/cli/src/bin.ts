@@ -1,9 +1,11 @@
 #!/usr/bin/env bun
+import { join } from "node:path";
 import { platformCredentialStore } from "@agentrail/github-app";
 import { serveBun } from "@agentrail/server/serve-bun";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
 import { parseArgs } from "./args.ts";
+import { connectCommand } from "./connect.ts";
 import { explain } from "./explain.ts";
 import { gateRun } from "./gate.ts";
 import { githubApp } from "./github-app.ts";
@@ -11,7 +13,7 @@ import { ledgerImport } from "./ledger.ts";
 import { run, runAsync } from "./main.ts";
 import { plan } from "./plan.ts";
 import { replica } from "./replica.ts";
-import { checkoutWebDir, up } from "./up.ts";
+import { checkoutWebDir, defaultStateDir, up } from "./up.ts";
 import { dockerGatewaySandboxes } from "./up-docker-gateway.ts";
 import { worker } from "./worker.ts";
 
@@ -38,7 +40,14 @@ const sqlite = async () =>
     ? await import("@agentrail/store/sqlite-bun")
     : await import("@agentrail/store/sqlite-node")
   ).open;
-if (parsed.command === "gate" || parsed.command === "ledger") {
+if (parsed.command === "connect") {
+  process.exitCode = await connectCommand(
+    parsed.args,
+    join(defaultStateDir(process.cwd()), "owner.sock"),
+    console.log,
+    console.error,
+  );
+} else if (parsed.command === "gate" || parsed.command === "ledger") {
   const sqliteDriver = await sqlite();
   const io = {
     openStore: (path: string) => openSqlite(sqliteDriver, path),
@@ -112,11 +121,14 @@ if (parsed.command === "gate" || parsed.command === "ledger") {
     agents: { gateway: dockerGatewaySandboxes() },
   });
 } else if (
+  parsed.command === "node" ||
   parsed.command === "validate" ||
   parsed.command === "init" ||
   parsed.command === "simulate" ||
   parsed.command === "replay" ||
-  parsed.command === "findings"
+  parsed.command === "findings" ||
+  parsed.command === "team" ||
+  parsed.command === "login"
 ) {
   const outcome = await runAsync(argv, {
     cwd: process.cwd(),

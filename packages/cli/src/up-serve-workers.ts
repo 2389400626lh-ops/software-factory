@@ -373,9 +373,9 @@ export async function startServeWorkers(input: {
   }
 }
 
-/** A peer address as a person writes it: `unix:<path>`, or a tailnet `host[:port]`. */
+/** A peer address as a person writes it: `unix:<path>`, a tailnet `host[:port]`, an HTTPS origin. */
 export function showAddress(address: PeerAddress): string {
-  return address.transport === "unix"
-    ? `unix:${address.socketPath}`
-    : `${address.host}${address.port === undefined ? "" : `:${address.port}`}`;
+  if (address.transport === "unix") return `unix:${address.socketPath}`;
+  if (address.transport === "https") return address.origin;
+  return `${address.host}${address.port === undefined ? "" : `:${address.port}`}`;
 }

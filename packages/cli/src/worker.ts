@@ -179,7 +179,7 @@ export async function startWorker(
   if (coordinator.transport === "unix") {
     node = unixNode(stateDir, args.node, host);
     transport = rt.transport ?? unixTransport({ node });
-  } else {
+  } else if (coordinator.transport === "tailnet") {
     const net =
       rt.net ?? createNetClient({ socketPath: resolve(rt.cwd, args.tailnetSocket as string) });
     const status = await net.status();
@@ -193,7 +193,11 @@ export async function startWorker(
     transport =
       rt.transport ??
       tailnetTransport({ net, node, ...(coordinator.port ? { port: coordinator.port } : {}) });
-  }
+  } else
+    return {
+      ok: false,
+      message: "a worker reaches its coordinator over a Unix socket or the tailnet",
+    };
 
   // The worker protocol, with the lease's model token kept for its attempt.
   const client = workerClient({ transport, coordinator });

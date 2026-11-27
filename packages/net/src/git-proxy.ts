@@ -9,12 +9,7 @@ import type { NetClientOptions } from "./client.ts";
 import { socketAPI } from "./socket-api.ts";
 
 type Credential = { token: string; expiresAt: number };
-type OpenRequest = GitSessionRequest & {
-  /** The immutable renewal cap. Defaults to the initial expiry. */
-  maxExpiresAt?: number;
-};
 type GitProxyClient = GitProxy & {
-  open(request: OpenRequest): Promise<Result<GitSession>>;
   extend: NonNullable<GitProxy["extend"]>;
   freeze: NonNullable<GitProxy["freeze"]>;
 };
@@ -28,7 +23,7 @@ type Watch = {
   refresh?: NodeJS.Timeout;
   expiry?: NodeJS.Timeout;
 };
-const sessionID = /^[A-Za-z0-9_-]+$/;
+const sessionID = /^[A-Za-z0-9._:-]{1,128}$/;
 const maxDelay = 2_147_483_647;
 
 function isExpiry(v: unknown): v is { expiresAt: number } {
@@ -121,7 +116,11 @@ function stop(watch: Watch) {
 export function createGitProxyClient(options: NetClientOptions): GitProxyClient {
   const { call, json } = socketAPI(options.socketPath, options.timeoutMs ?? 10_000);
   const watches = new Map<string, Watch>();
-  const sessionPath = (id: string) => `/git/sessions/${encodeURIComponent(id)}`;
+  const sessionPath = (id: string) => {
+    // ServeMux interprets a literal dot segment as a path to clean.
+    const segment = id === "." || id === ".." ? id.replaceAll(".", "%2E") : encodeURIComponent(id);
+    return `/git/sessions/${segment}`;
+  };
 
   function forget(watch: Watch) {
     stop(watch);
@@ -186,16 +185,21 @@ export function createGitProxyClient(options: NetClientOptions): GitProxyClient 
   }
 
   return {
-    async open(request: OpenRequest) {
-      if (!Number.isSafeInteger(request.expiresAt) || request.expiresAt <= Date.now())
-        return expired();
+    async open(request) {
+      const { id: requestedId, expiresAt, maxExpiresAt } = request;
+      if (requestedId !== undefined && !sessionID.test(requestedId))
+        return badRequest("Invalid git session ID");
+      if (!Number.isSafeInteger(expiresAt)) return expired();
       if (
         request.maxExpiresAt !== undefined &&
         (!Number.isSafeInteger(request.maxExpiresAt) || request.maxExpiresAt < request.expiresAt)
       )
         return badRequest("Invalid git session expiry cap");
+      // A named session may already have been extended beyond the original expiry.
+      const openDeadline = requestedId === undefined ? expiresAt : (maxExpiresAt ?? expiresAt);
+      if (openDeadline <= Date.now()) return expired();
       const watch: Watch = {
-        expiresAt: request.expiresAt,
+        expiresAt: openDeadline,
         credential: request.credential,
         credentialExpiresAt: 0,
         extensions: 0,
@@ -207,12 +211,14 @@ export function createGitProxyClient(options: NetClientOptions): GitProxyClient 
         stop(watch);
         return credential;
       }
-      const { runId, stage, repo, upstream, pushRefs, expiresAt, maxExpiresAt, reach } = request;
+      const { runId, stage, repo, upstream, pushRefs, reach } = request;
       const session = await json(
         "POST",
         "/git/sessions",
-        isSession,
+        (value): value is GitSession =>
+          isSession(value) && (requestedId === undefined || value.id === requestedId),
         JSON.stringify({
+          id: requestedId,
           runId,
           stage,
           repo,
@@ -297,23 +303,12 @@ export function createGitProxyClient(options: NetClientOptions): GitProxyClient 
       );
     },
     async close(id) {
-      if (!sessionID.test(id)) return;
+      if (!sessionID.test(id)) throw new TypeError("Invalid git session ID");
       const watch = watches.get(id);
-      if (watch) stop(watch);
-      // close() has no error result. A lost socket reply must not turn into
-      // a false acknowledgment of revocation. DELETE is safe to repeat.
-      while (true) {
-        const result = await call("DELETE", sessionPath(id));
-        if (result.ok || result.error.code === "not_found") break;
-        // Without a local watch there is no known expiry. Make one bounded DELETE.
-        if (!watch) break;
-        const remaining = watch.expiresAt - Date.now();
-        if (remaining <= 0 && watch.extensions === 0) break;
-        await new Promise((resolve) =>
-          setTimeout(resolve, remaining > 0 ? Math.min(remaining, 1000) : 1000).unref(),
-        );
-      }
-      if (watches.get(id) === watch) watches.delete(id);
+      if (watch) forget(watch);
+      const result = await call("DELETE", sessionPath(id));
+      if (!result.ok && !(result.error.status === 404 && result.error.code === "not_found"))
+        throw Object.assign(new Error(result.error.message), result.error);
     },
   };
 }

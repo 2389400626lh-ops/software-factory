@@ -1,0 +1,200 @@
+// Synthetic MCP 2026-07-28 authorization server, following RFCs 7636, 8252, 8414, 8628, 9207 and 9728.
+import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect } from "vitest";
+import {
+  authenticateClient,
+  createBroker,
+  createReplayCache,
+  generateSigningKey,
+  keyResolver,
+  openEncryptedVault,
+  publicJwks,
+  serve,
+  type UpstreamResource,
+} from "../src/index.ts";
+import { type clientMetadataDocument, DEVICE_GRANT } from "../src/oauth-discovery.ts";
+import type { ConnectRuntime } from "../src/oauth-onboarding.ts";
+import { createSimulatedAuthorizationServer } from "../src/testing/index.ts";
+
+export const clientUrl = "https://factory.example.test/oauth/client.json";
+export const subject = "user:alice.chen";
+
+export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "") {
+  const dir = await mkdtemp(join(tmpdir(), "sf-p2-29-"));
+  cleanup.push(() => rm(dir, { recursive: true, force: true }));
+  const key = await generateSigningKey();
+  const keys = keyResolver({ jwks: publicJwks(key) });
+  const vault = await openEncryptedVault(join(dir, "vault"), { keyFile: join(dir, "key") });
+  let issuer = "",
+    resource = "",
+    challenge = "",
+    redirect = "",
+    polls = 0,
+    registrations = 0,
+    exchanges = 0;
+  const replay = createReplayCache();
+  const clientId = fault === "dcr" ? "registered-factory" : clientUrl;
+  const server = await serve(
+    async (req) => {
+      const url = new URL(req.url);
+      const reply = (body: unknown, status = 200) => Response.json(body, { status });
+      switch (url.pathname) {
+        case "/mcp":
+          return new Response(null, {
+            status: 401,
+            headers: {
+              "www-authenticate": `Basic realm="test,only", Bearer scope="read", resource_metadata="${issuer}/metadata"`,
+            },
+          });
+        case "/tenant/metadata":
+          return reply({ resource, authorization_servers: [issuer] });
+        case "/.well-known/oauth-authorization-server/tenant":
+          return reply({
+            issuer: fault === "metadata" ? `${issuer}/other` : issuer,
+            client_id_metadata_document_supported: fault !== "dcr",
+            authorization_response_iss_parameter_supported: true,
+            code_challenge_methods_supported: ["S256"],
+            authorization_endpoint: `${issuer}/authorize`,
+            token_endpoint: `${issuer}/token`,
+            device_authorization_endpoint: `${issuer}/device`,
+            registration_endpoint: `${issuer}/register`,
+          });
+        case "/tenant/register": {
+          registrations++;
+          const metadata = (await req.json()) as ReturnType<typeof clientMetadataDocument>;
+          if (metadata.jwks?.keys?.[0]?.kid !== key.kid || metadata.client_id !== undefined)
+            return reply({}, 400);
+          return reply({ client_id: clientId, token_endpoint_auth_method: "private_key_jwt" }, 201);
+        }
+        case "/tenant/authorize": {
+          const q = url.searchParams;
+          if (
+            q.get("client_id") !== clientId ||
+            q.get("resource") !== resource ||
+            q.get("code_challenge_method") !== "S256"
+          )
+            return reply({}, 400);
+          challenge = q.get("code_challenge") ?? "";
+          redirect = q.get("redirect_uri") ?? "";
+          const target = new URL(redirect);
+          target.searchParams.set(
+            "state",
+            fault === "state" ? "incorrect" : (q.get("state") ?? ""),
+          );
+          target.searchParams.set("iss", fault === "issuer" ? `${issuer}/` : issuer);
+          target.searchParams.set("code", "test-code");
+          return Response.redirect(target.href);
+        }
+        case "/tenant/device":
+          return reply({
+            device_code: "test-device",
+            user_code: "TEST-CODE",
+            verification_uri: `${issuer}/verify`,
+            expires_in: 120,
+          });
+        case "/tenant/token": {
+          const form = new URLSearchParams(await req.clone().text());
+          const type = form.get("grant_type");
+          if (type === "refresh_token")
+            return as.fetch(
+              new Request(new URL("/token", issuer).href, { method: "POST", body: form }),
+            );
+          exchanges++;
+          const signed = await authenticateClient(form, {
+            clients: new Map([[clientId, { clientId, keys }]]),
+            audiences: [req.url],
+            replay,
+            now: Math.floor(clock / 1000),
+          });
+
+          if (form.get("resource") !== resource || form.get("client_id") !== clientId || !signed.ok)
+            return reply({}, 400);
+          if (type === DEVICE_GRANT) {
+            if (form.get("device_code") !== "test-device") return reply({}, 400);
+            if (++polls <= 2)
+              return reply({ error: polls === 1 ? "slow_down" : "authorization_pending" }, 400);
+          } else {
+            const verifier =
+              fault === "verifier" ? "w".repeat(43) : (form.get("code_verifier") ?? "");
+            if (
+              !/^[\w-]{43,128}$/.test(verifier) ||
+              createHash("sha256").update(verifier).digest("base64url") !== challenge ||
+              form.get("redirect_uri") !== redirect ||
+              form.get("code") !== "test-code"
+            )
+              return reply({ error: "invalid_grant" }, 400);
+          }
+          const scopes = fault === "scope" ? ["read"] : ["read", "write"];
+          return reply({
+            token_type: "Bearer",
+            access_token: "test-token-access",
+            refresh_token: as.issueGrant({ subject, resource, clientId, scopes }),
+            scope: scopes.join(" "),
+          });
+        }
+        default:
+          return reply({}, 404);
+      }
+    },
+    { port: 0 },
+  );
+  cleanup.push(() => server.close());
+  issuer = `http://127.0.0.1:${server.port}/tenant`;
+  resource = `http://127.0.0.1:${server.port}/mcp`;
+  const as = await createSimulatedAuthorizationServer({ issuer, clients: [{ clientId, keys }] });
+  const upstream: UpstreamResource = {
+    issuer,
+    resource,
+    clientId,
+    tokenEndpoint: `${issuer}/token`,
+  };
+  const broker = createBroker({
+    issuer: "https://broker.test",
+    runIssuer: "https://coord.test",
+    runKeys: keys,
+    clientKey: key,
+    gateways: [],
+    resources: [upstream],
+    vault,
+  });
+  let clock = Date.now();
+  const sleeps: number[] = [];
+  const config = { resource, issuer, scopes: ["read", "write"], loopbackTest: true };
+  const rt: ConnectRuntime = {
+    clientUrl,
+    registrationDirectory: dir,
+    key,
+    now: () => clock,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      clock += ms;
+    },
+    async brokerFor(candidate) {
+      expect(candidate).toEqual(upstream);
+      return broker;
+    },
+    async prompt(prompt) {
+      if (prompt.userCode) {
+        expect(prompt.userCode).toBe("TEST-CODE");
+        return;
+      }
+      const res = await fetch(prompt.url);
+      expect(res.status).toBe(200);
+      await res.text();
+    },
+  };
+  return {
+    config,
+    rt,
+    vault,
+    broker,
+    upstream,
+    as,
+    sleeps,
+    exchanges: () => exchanges,
+    registrations: () => registrations,
+  };
+}

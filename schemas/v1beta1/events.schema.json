@@ -892,6 +892,34 @@
       "then": {
         "$ref": "#/$defs/DirectoryDefaultRoleSetEvent"
       }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "node.joined"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/NodeJoinedEvent"
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "node.retired"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "$ref": "#/$defs/NodeRetiredEvent"
+      }
     }
   ],
   "$defs": {
@@ -960,7 +988,9 @@
         "user.reactivated",
         "group.put",
         "group.removed",
-        "directory.default_role_set"
+        "directory.default_role_set",
+        "node.joined",
+        "node.retired"
       ]
     },
     "TemplatePin": {
@@ -4952,6 +4982,116 @@
           "properties": {
             "kind": {
               "const": "user"
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "NodeJoinedPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node", "key", "role", "pools", "tags"],
+      "properties": {
+        "node": {
+          "$ref": "event-envelope.schema.json#/$defs/NodeId"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "role": {
+          "enum": ["worker", "replica"]
+        },
+        "pools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "NodeJoinedEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "node.joined"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/NodeJoinedPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "user"
+            }
+          }
+        },
+        "stream": {
+          "const": "directory"
+        }
+      }
+    },
+    "NodeRetiredPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node", "key", "reason"],
+      "properties": {
+        "node": {
+          "$ref": "event-envelope.schema.json#/$defs/NodeId"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "reason": {
+          "enum": ["forgotten", "retired"]
+        }
+      }
+    },
+    "NodeRetiredEvent": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "event-envelope.schema.json"
+        }
+      ],
+      "required": ["type", "typeVersion", "payload", "actor", "stream"],
+      "properties": {
+        "type": {
+          "const": "node.retired"
+        },
+        "typeVersion": {
+          "const": 1
+        },
+        "payload": {
+          "$ref": "#/$defs/NodeRetiredPayload"
+        },
+        "actor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "enum": ["user", "system"]
             }
           }
         },

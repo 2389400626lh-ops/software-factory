@@ -39,6 +39,7 @@ import type {
   Directory,
   EvidenceCard,
   FactoryEvent,
+  GithubIdentity,
   Group,
   Identity,
   InboxItem,
@@ -337,7 +338,8 @@ export const TEAM_API_ROUTES = {
   /**
    * GET: the directory (`DirectoryResponse`): `view: "full"`, with identities, for callers who
    * may `read_restricted`; `view: "public"` for everyone else. POST: one change
-   * (`DirectoryCommand`), admins only, 202 when accepted. Solo mode answers 404: it has none.
+   * (`DirectoryCommand`), admins only, 202 when accepted. Solo mode answers 404: it has none,
+   * except to `TeamInitCommand` on the owner socket, which is how a solo factory gets one.
    */
   users: `${API_PREFIX}/users`,
   /** GET: the workers and replicas the coordinator knows, live (`NodesResponse`). Maintainers. */
@@ -521,6 +523,23 @@ export type DirectoryCommand =
   | { kind: "put_group"; group: Group }
   | { kind: "remove_group"; id: string }
   | { kind: "set_default_role"; role: "viewer" | null };
+
+/**
+ * POST `TEAM_API_ROUTES.users` from `factory team init` (ADR-0015): creates the directory, so a
+ * solo factory becomes a team, with the caller as its first admin and owner. Accepted only on the
+ * owner's 0600 socket (any other channel: 403 `AccessError`), and only while there is no
+ * directory: solo mode accepts it (202) although it answers every other `users` request with 404.
+ * Once a directory exists, it is refused as the directory refuses it (409, `duplicate`). The
+ * directory domain decides it as its `initialize` command (`TeamCommand` in `@agentrail/directory`).
+ */
+export type TeamInitCommand = {
+  kind: "initialize";
+  /** The new admin's directory user id. */
+  id: string;
+  /** Their GitHub login and numeric user id (a stable subject, ADR-0015). */
+  github: GithubIdentity & { id: number };
+  displayName?: string;
+};
 
 /**
  * What the server proved about a caller, in the form the directory checks (ADR-0015): an identity

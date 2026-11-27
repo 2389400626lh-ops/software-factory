@@ -60,6 +60,46 @@ func TestSessionScope(t *testing.T) {
 	}
 }
 
+func TestNamedSessionRetention(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p := &Proxy{
+			ctx: ctx, loopAddr: "127.0.0.1:9",
+			registry: registry{sessions: map[string]*session{}, attempts: map[attempt]*session{}},
+		}
+		id := "gs:run-1"
+		r := request("http://127.0.0.1")
+		r.ID = &id
+		r.ExpiresAt = time.Now().Add(time.Second).UnixMilli()
+		r.MaxExpiresAt = time.Now().Add(2 * time.Hour).UnixMilli()
+		first := open(t, p, r)
+		time.Sleep(time.Second)
+		if _, err := p.Open(r); err != ErrConflict {
+			t.Fatalf("expired session replay: %v", err)
+		}
+		// Retain the ID beyond the evidence window when the cap requires it.
+		time.Sleep(time.Hour)
+		r.ExpiresAt = time.Now().Add(time.Minute).UnixMilli()
+		r.Credential.ExpiresAt = r.ExpiresAt
+		if _, err := p.Open(r); err != ErrConflict {
+			t.Fatalf("session ID reused before cap: %v", err)
+		}
+		time.Sleep(time.Until(time.UnixMilli(r.MaxExpiresAt)))
+		r.ExpiresAt = time.Now().Add(time.Minute).UnixMilli()
+		r.MaxExpiresAt = 0
+		r.Credential.ExpiresAt = r.ExpiresAt
+		second := open(t, p, r)
+		synctest.Wait()
+		if second.RemoteURL == first.RemoteURL {
+			t.Fatal("reused the expired remote")
+		}
+		if again := open(t, p, r); again != second {
+			t.Fatal("expiry cleanup removed the replacement session")
+		}
+	})
+}
+
 func TestRefreshExpiryAndRevocation(t *testing.T) {
 	var value atomic.Value
 	var calls atomic.Int32

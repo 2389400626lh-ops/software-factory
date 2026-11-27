@@ -252,6 +252,14 @@
         "yaml": "2.9.1",
       },
     },
+    "packages/linear": {
+      "name": "@agentrail/linear",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/intake": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+    },
     "packages/mcp-gateway": {
       "name": "@agentrail/mcp-gateway",
       "version": "0.0.0",
@@ -267,6 +275,17 @@
     "packages/net": {
       "name": "@agentrail/net",
       "version": "0.0.0",
+    },
+    "packages/notify": {
+      "name": "@agentrail/notify",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+      "devDependencies": {
+        "@agentrail/directory": "workspace:*",
+      },
     },
     "packages/redteam": {
       "name": "@agentrail/redteam",
@@ -309,6 +328,19 @@
       },
       "devDependencies": {
         "fast-check": "^4.11.0",
+      },
+    },
+    "packages/slack": {
+      "name": "@agentrail/slack",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/contracts": "workspace:*",
+        "@agentrail/intake": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+      "devDependencies": {
+        "@agentrail/approvals": "workspace:*",
+        "@agentrail/directory": "workspace:*",
       },
     },
     "packages/store": {
@@ -468,6 +500,8 @@
 
     "@agentrail/ledger": ["@agentrail/ledger@workspace:packages/ledger"],
 
+    "@agentrail/linear": ["@agentrail/linear@workspace:packages/linear"],
+
     "@agentrail/mac": ["@agentrail/mac@workspace:apps/mac"],
 
     "@agentrail/mcp-gateway": ["@agentrail/mcp-gateway@workspace:packages/mcp-gateway"],
@@ -476,6 +510,8 @@
 
     "@agentrail/net": ["@agentrail/net@workspace:packages/net"],
 
+    "@agentrail/notify": ["@agentrail/notify@workspace:packages/notify"],
+
     "@agentrail/redteam": ["@agentrail/redteam@workspace:packages/redteam"],
 
     "@agentrail/relay": ["@agentrail/relay@workspace:packages/relay"],
@@ -483,6 +519,8 @@
     "@agentrail/sandbox": ["@agentrail/sandbox@workspace:packages/sandbox"],
 
     "@agentrail/server": ["@agentrail/server@workspace:packages/server"],
+
+    "@agentrail/slack": ["@agentrail/slack@workspace:packages/slack"],
 
     "@agentrail/spike-gateway": ["@agentrail/spike-gateway@workspace:spikes/gateway"],
 

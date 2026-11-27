@@ -1,5 +1,5 @@
 /** Command-line options of `factory worker` (ADR-0014). */
-import type { PeerAddress } from "@agentrail/sync";
+import { httpsOrigin, type PeerAddress } from "@agentrail/sync";
 import { DEFAULT_SYNC_PORT } from "./up-args.ts";
 
 export interface WorkerArgs {
@@ -31,8 +31,15 @@ const NODE_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 const HOST =
   /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,62})(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}))*|\[[0-9A-Fa-f:.]+\]|\d{1,3}(?:\.\d{1,3}){3})$/;
 
-/** `unix:<path>`, or a tailnet `host[:port]` (default port 7350). */
+/** `unix:<path>`, an HTTPS origin, or a tailnet `host[:port]` (default port 7350). */
 export function parseCoordinator(text: string): PeerAddress | undefined {
+  if (text.startsWith("https://")) {
+    try {
+      return { transport: "https", origin: httpsOrigin(text.endsWith("/") ? text : `${text}/`) };
+    } catch {
+      return undefined;
+    }
+  }
   if (text.startsWith("unix:")) {
     const socketPath = text.slice("unix:".length);
     return socketPath ? { transport: "unix", socketPath } : undefined;
@@ -61,7 +68,7 @@ export function commonFlag(
       const v = value();
       const address = v ? parseCoordinator(v) : undefined;
       if (!address)
-        return "--coordinator needs unix:<socket> or a tailnet host name, with an optional :port";
+        return "--coordinator needs unix:<socket>, a tailnet host name with an optional :port, or an https:// origin";
       into.coordinator = address;
       return undefined;
     }
@@ -151,13 +158,19 @@ export function parseWorkerArgs(argv: readonly string[]): WorkerParsed {
   }
   if (!args.coordinator)
     return { ok: false, message: "name the coordinator: --coordinator unix:<socket> or <host>" };
+  if (args.coordinator.transport === "https")
+    return {
+      ok: false,
+      message:
+        "a worker needs the coordinator's data plane for its sandboxes' git and model traffic, and that is factory-net's, on the tailnet: use the coordinator's tailnet host name (an https:// coordinator serves replicas)",
+    };
   if (args.pools.length === 0)
     return { ok: false, message: "name the pools this worker serves: --pool <name>" };
   const tailnet = args.coordinator.transport === "tailnet";
-  if (tailnet && !args.tailnetSocket)
+  if (args.coordinator.transport === "tailnet" && !args.tailnetSocket)
     return {
       ok: false,
-      message: `--coordinator ${args.coordinator.transport === "tailnet" ? args.coordinator.host : ""} is a tailnet host: pass --tailnet-socket <factory-net's API socket>`,
+      message: `--coordinator ${args.coordinator.host} is a tailnet host: pass --tailnet-socket <factory-net's API socket>`,
     };
   if (tailnet && !args.relay)
     return {

@@ -391,12 +391,12 @@ describe("git sessions over the Unix socket", () => {
     await client.close(remote.id);
   });
 
-  it("finishes closing an unknown session when its socket is gone", async () => {
+  it("rejects closing an unknown session when its socket is gone", async () => {
     const client = createGitProxyClient({ socketPath: `${socketPath}.missing`, timeoutMs: 100 });
-    await client.close("unknown-session");
+    await expect(client.close("unknown-session")).rejects.toMatchObject({ code: "unreachable" });
   });
 
-  it("retries a failed revocation before acknowledging close", async () => {
+  it("rejects a failed revocation so the caller can retry", async () => {
     const expiresAt = Date.now() + 10_000;
     let deletes = 0;
     handler = (req, body, res) => {
@@ -421,6 +421,11 @@ describe("git sessions over the Unix socket", () => {
         })
       ).ok,
     ).toBe(true);
+    await expect(client.close(remote.id)).rejects.toMatchObject({
+      code: "unavailable",
+      status: 503,
+    });
+    expect(deletes).toBe(1);
     await client.close(remote.id);
     expect(deletes).toBe(2);
   });

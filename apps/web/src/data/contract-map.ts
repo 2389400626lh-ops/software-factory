@@ -558,6 +558,8 @@ export const NARRATED_EVENT_TYPES = [
   "blackboard.note_appended",
   "change.resolved",
   "change.reverted",
+  "node.joined",
+  "node.retired",
   "directory.initialized",
   "user.added",
   "user.updated",
@@ -775,6 +777,10 @@ export function narrate(e: FactoryEvent): Narrative {
         text: `Change reverted${e.payload.revertSha ? ` in ${e.payload.revertSha.slice(0, 7)}` : ""}`,
         detail: `Detected by ${e.payload.detectedBy.replace("_", " ")}${e.payload.reason ? `: ${e.payload.reason}` : ""}`,
       };
+    case "node.joined":
+      return { kind: "system", text: `Node ${e.payload.node} joined as a ${e.payload.role}` };
+    case "node.retired":
+      return { kind: "system", text: `Node ${e.payload.node} was ${e.payload.reason}` };
     case "directory.initialized":
       return { kind: "human", text: `Initialized the directory with owner ${e.payload.owner}` };
     case "user.added":

@@ -2,6 +2,10 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (P2-23, device-key nodes)
+
+The directory stream records `node.joined` with the node id, key fingerprint, role, pools and tags. `node.retired` identifies the binding revoked by the device or forgotten by an administrator. Both events use version 1.
+
 ## Unreleased (lead, for P2-02: an effect whose outcome is unknown)
 
 Additive (ADR-0018 rule 5):

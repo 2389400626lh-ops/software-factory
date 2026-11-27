@@ -96,7 +96,9 @@ export type FactoryEvent =
   | UserReactivatedEvent
   | GroupPutEvent
   | GroupRemovedEvent
-  | DirectoryDefaultRoleSetEvent;
+  | DirectoryDefaultRoleSetEvent
+  | NodeJoinedEvent
+  | NodeRetiredEvent;
 
 export type EventType =
   | "intake.event_received"
@@ -161,7 +163,9 @@ export type EventType =
   | "user.reactivated"
   | "group.put"
   | "group.removed"
-  | "directory.default_role_set";
+  | "directory.default_role_set"
+  | "node.joined"
+  | "node.retired";
 
 /**
  * The exact template a run executes: its name, version and the digest of its effective, merged
@@ -1422,6 +1426,40 @@ export type DirectoryDefaultRoleSetEvent = EventEnvelope & {
   payload: DirectoryDefaultRoleSetPayload;
   actor: {
     kind: "user";
+  };
+  stream: "directory";
+};
+
+export type NodeJoinedPayload = {
+  node: NodeId;
+  key: string;
+  role: "worker" | "replica";
+  pools: string[];
+  tags: string[];
+};
+
+export type NodeJoinedEvent = EventEnvelope & {
+  type: "node.joined";
+  typeVersion: 1;
+  payload: NodeJoinedPayload;
+  actor: {
+    kind: "user";
+  };
+  stream: "directory";
+};
+
+export type NodeRetiredPayload = {
+  node: NodeId;
+  key: string;
+  reason: "forgotten" | "retired";
+};
+
+export type NodeRetiredEvent = EventEnvelope & {
+  type: "node.retired";
+  typeVersion: 1;
+  payload: NodeRetiredPayload;
+  actor: {
+    kind: "user" | "system";
   };
   stream: "directory";
 };
