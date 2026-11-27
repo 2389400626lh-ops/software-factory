@@ -84,6 +84,11 @@ async function startCoordinator() {
   let live = 0;
   return {
     socketPath,
+    /** Every run in the coordinator's history. */
+    runs: data.seed
+      .filter((fact) => fact.type === "run.created")
+      .map((fact) => fact.stream.slice("run:".length))
+      .sort(),
     head: () => core.head(),
     /** One more commit in the coordinator's log. */
     async append() {
@@ -217,6 +222,19 @@ async function ownerGet<T>(stateDir: string, path: string): Promise<{ status: nu
   };
 }
 
+/**
+ * The runs the replica's owner is served, once its server has read the whole copy (it reads the
+ * store in the background, so the first answers can be short).
+ */
+async function servedRuns(stateDir: string): Promise<string[]> {
+  const served = await until(
+    () => ownerGet<{ id: string }[]>(stateDir, API_ROUTES.runs),
+    (answer) => answer.status === 200 && answer.body.length >= coordinator.runs.length,
+    "the replica serving every run",
+  );
+  return served.body.map((run) => run.id).sort();
+}
+
 const tailing = (replica: ReplicaStarted) =>
   until(
     () => replica.replicator.status(),
@@ -243,8 +261,8 @@ describe("a tailnet replica started without factory-net (P2-R2a M9)", () => {
       node: "laptop",
       transport: "tailnet",
     });
-    const online = await ownerGet<{ id: string }[]>(stateDir, API_ROUTES.runs);
-    expect(online.body.length).toBeGreaterThan(0);
+    expect(coordinator.runs.length).toBeGreaterThan(0);
+    expect(await servedRuns(stateDir)).toEqual(coordinator.runs);
     await stopReplica(first.replica);
 
     for (const state of ["down", "starting"] as const) {
@@ -256,9 +274,7 @@ describe("a tailnet replica started without factory-net (P2-R2a M9)", () => {
       expect(cold.replica.node).toBe("laptop");
       expect(cold.output.err.join("")).toContain("Serving laptop's copy from disk");
       // Its owner reads the copy on the owner socket.
-      const runs = await ownerGet<{ id: string }[]>(stateDir, API_ROUTES.runs);
-      expect(runs.status).toBe(200);
-      expect(runs.body.map((run) => run.id).sort()).toEqual(online.body.map((r) => r.id).sort());
+      expect(await servedRuns(stateDir)).toEqual(coordinator.runs);
       // The banner's data: a replica of mini, whole, with no sync in this process ("stale").
       const health = await ownerGet<HealthResponse>(stateDir, API_ROUTES.health);
       expect(health.body.node).toMatchObject({

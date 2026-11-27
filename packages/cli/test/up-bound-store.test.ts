@@ -186,9 +186,15 @@ describe("factory up on a store that is bound already (P2-R2a H2)", () => {
       if (!result.ok) throw new Error(result.message);
       try {
         expect(start.serves).toBe(1);
-        const runs = await fetch(`${result.started.url}${API_ROUTES.runs}`);
-        expect(runs.status).toBe(200);
-        expect(((await runs.json()) as unknown[]).length).toBeGreaterThan(0);
+        // Its history is served, as before (the server may still be reading it at first).
+        let served = 0;
+        for (const deadline = Date.now() + 30_000; served === 0 && Date.now() < deadline; ) {
+          const runs = await fetch(`${result.started.url}${API_ROUTES.runs}`);
+          expect(runs.status).toBe(200);
+          served = ((await runs.json()) as unknown[]).length;
+          if (served === 0) await new Promise((r) => setTimeout(r, 25));
+        }
+        expect(served).toBeGreaterThan(0);
       } finally {
         await result.started.close();
       }
