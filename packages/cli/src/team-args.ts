@@ -1,17 +1,14 @@
 /** Command-line options of `factory team` (ADR-0015's command table). */
-import type { DirectoryCommand, Group, Identity, Role } from "@agentrail/contracts";
+import type {
+  DirectoryCommand,
+  Group,
+  Identity,
+  Role,
+  TeamInitCommand,
+} from "@agentrail/contracts";
 
-/**
- * `factory team init`'s body: the directory's `initialize` command (`TeamCommand` in
- * @agentrail/directory), sent on the owner socket. It makes the caller the first admin and binds
- * their GitHub account by its numeric id.
- */
-export type TeamInitCommand = {
-  kind: "initialize";
-  id: string;
-  github: { kind: "github"; login: string; id: number };
-  displayName?: string;
-};
+/** `factory team init` sends `TeamInitCommand` (the API contract); every other subcommand a `DirectoryCommand`. */
+export type { TeamInitCommand };
 
 export type TeamCommandBody = DirectoryCommand | TeamInitCommand;
 
