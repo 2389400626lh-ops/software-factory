@@ -223,9 +223,12 @@ export async function startUp(
   const cleanup = async () => {
     stopped = true;
     if (liveTimer) clearTimeout(liveTimer);
+    // Input first (P2-R3a M7): nothing more is admitted, what was admitted finishes, and the
+    // server stops listening, before anything those requests use is closed.
+    await agents?.stopInput();
+    await server?.close();
     await agents?.close();
     await verification?.close();
-    await server?.close();
     await source?.close();
     await store.close();
   };
