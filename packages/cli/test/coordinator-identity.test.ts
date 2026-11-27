@@ -28,8 +28,6 @@ import {
   installationDir,
   installationKey,
   isInstallationKey,
-  isLegacyKey,
-  legacyMachineKey,
   storeBinding,
 } from "../src/coordinator-identity.ts";
 import { replicaDomain } from "../src/replica.ts";
@@ -90,7 +88,6 @@ describe("the installation id", () => {
     expect(readdirSync(config)).toEqual([INSTALLATION_FILE]);
     const key = keyOf(config);
     expect(isInstallationKey(key)).toBe(true);
-    expect(isLegacyKey(key)).toBe(false);
     // What a store records is the digest: the id itself is not in the key.
     expect(key).not.toContain(id);
     // A restart on the same machine: the same key, and nothing made.
@@ -166,9 +163,6 @@ describe("the coordinator's identity and its key", () => {
   });
 
   it("no longer derives the key from the machine's name, id or account", () => {
-    // The first version's derivation still computes, for the one-time move only.
-    expect(legacyMachineKey()).toMatch(/^machine:[0-9a-f]{32}$/);
-    expect(legacyMachineKey()).toBe(legacyMachineKey());
     const state = join(dir, "state");
     mkdirSync(state);
     const config = machine("a");
@@ -248,7 +242,7 @@ describe("admitting a coordinator to a store", () => {
     await bind(store, mini(A()));
     const before = await record(store);
     // Host b is provisioned exactly like a: the same node id, and the same derived key.
-    const refused = await admitCoordinator(store, mini(B()), { legacyKey: () => "machine:same" });
+    const refused = await admitCoordinator(store, mini(B()));
     expect(refused).toMatchObject({ ok: false });
     const error = (refused as { error: string }).error;
     expect(error).toContain(`coordinator mini, installation ${A()}`);
@@ -287,50 +281,22 @@ describe("admitting a coordinator to a store", () => {
     });
   });
 
-  it("moves a store bound by the first version's key to the installation's id, once", async () => {
+  it("refuses a store bound by any other kind of key, and never moves it", async () => {
+    // A key that was derived from the machine (P2-20's, never released) is another identity.
     for (const startedSolo of [false, true]) {
       const store = memoryStore();
       if (startedSolo) await coreOn(store).authority();
-      await bind(store, mini("machine:old"));
-      const legacyKey = () => "machine:old";
-      const moved = await admitCoordinator(store, mini(A()), { legacyKey });
-      expect(moved).toEqual({ ok: true, migratedFrom: "machine:old" });
-      expect(await storeBinding(store)).toEqual({ kind: "coordinator", identity: mini(A()) });
-      // Core takes the new identity as the store's, and advertises it.
-      expect(await coreOn(store, mini(A())).authority()).toMatchObject({
-        state: "coordinator",
-        authority: { coordinator: "mini", key: A(), writer: "workflow", epoch: 1 },
+      await bind(store, mini("machine:derived"));
+      const before = await record(store);
+      const refused = await admitCoordinator(store, mini(A()));
+      expect(refused).toMatchObject({ ok: false });
+      expect((refused as { error: string }).error).toContain("installation machine:derived");
+      expect((refused as { error: string }).error).toContain(`installation ${A()}`);
+      expect(await record(store)).toBe(before);
+      expect(await storeBinding(store)).toEqual({
+        kind: "coordinator",
+        identity: mini("machine:derived"),
       });
-      // Once: the derived key opens nothing now, here or on a machine that derives the same.
-      expect(await coreOn(store, mini("machine:old")).authority()).toEqual({ state: "replica" });
-      expect(await admitCoordinator(store, mini(B()), { legacyKey })).toMatchObject({ ok: false });
-      expect(await admitCoordinator(store, mini(A()), { legacyKey })).toEqual({ ok: true });
     }
-  });
-
-  it("doesn't move a first-version store on another machine, or under another node id", async () => {
-    const store = memoryStore();
-    await bind(store, mini("machine:old"));
-    const before = await record(store);
-    const elsewhere = await admitCoordinator(store, mini(A()), {
-      legacyKey: () => "machine:other",
-    });
-    expect(elsewhere).toMatchObject({ ok: false });
-    expect((elsewhere as { error: string }).error).toContain("machine:old");
-    expect((elsewhere as { error: string }).error).toContain("machine:other");
-    const renamed = await admitCoordinator(
-      store,
-      { coordinator: "other", key: A() },
-      { legacyKey: () => "machine:old" },
-    );
-    expect(renamed).toMatchObject({ ok: false });
-    // A derivation that fails now (the lookup is down) is a refusal to retry, not a rebinding.
-    const failing = await admitCoordinator(store, mini(A()), {
-      legacyKey: () => {
-        throw new Error("ioreg timed out");
-      },
-    });
-    expect(failing).toMatchObject({ ok: false, error: expect.stringContaining("ioreg timed out") });
-    expect(await record(store)).toBe(before);
   });
 });

@@ -131,7 +131,7 @@ const args = (extra: Partial<UpArgs> = {}): UpArgs => ({
 const TEAM = { agents: true, serveWorkers: true } as const;
 /** The same host name on every machine, as identically provisioned hosts have. */
 const named = (name: string): Partial<UpRuntime> => ({
-  installation: { dir: machine(name), legacyKey: () => "machine:same-on-every-host" },
+  installation: { dir: machine(name) },
   agents: { serveWorkers: { host: () => "mini" } },
 });
 
@@ -290,36 +290,21 @@ describe("factory up --serve-workers and the installation id (P2-R2a M10)", () =
     }
   }, 60_000);
 
-  it("a store bound by the first version's key moves to the installation's id on its own host, once", async () => {
-    await coordinatorStore({ coordinator: "mini", key: "machine:same-on-every-host" });
-    // Another machine's derivation doesn't move it.
-    const elsewhere = runtime({
-      ...named("b"),
-      installation: { dir: machine("b"), legacyKey: () => "machine:another-host" },
-    });
-    expect(await refused(elsewhere, TEAM)).toContain("machine:another-host");
-    // Its own host's does: the start goes on, and says what replicas must do.
-    const before = await record();
+  it("a store bound by any other kind of key is another identity: refused, and never moved", async () => {
+    // A key derived from the machine (P2-20's, never released) gets no special treatment.
+    await coordinatorStore({ coordinator: "mini", key: "machine:derived" });
     const start = runtime(named("a"));
-    const result = await startUp(args(TEAM), start.rt);
-    expect(result).toMatchObject({ ok: false });
-    expect((result as { message: string }).message).toMatch(ADMITTED);
-    expect(start.serves).toBe(0);
-    expect(await record()).not.toBe(before);
+    // With no id on this machine none is made for it; with one, both are named.
+    expect(await refused(start, TEAM)).toContain("installation machine:derived");
+    expect(existsSync(join(machine("a"), INSTALLATION_FILE))).toBe(false);
+    const key = keyOf("a");
+    const message = await refused(runtime(named("a")), TEAM);
+    expect(message).toContain("coordinator mini, installation machine:derived");
+    expect(message).toContain(`coordinator mini, installation ${key}`);
     expect(await binding()).toEqual({
       kind: "coordinator",
-      identity: { coordinator: "mini", key: keyOf("a") },
+      identity: { coordinator: "mini", key: "machine:derived" },
     });
-    expect(start.errors.join("")).toContain("factory replica --rebuild");
-    expect(start.errors.join("")).toContain("machine:same-on-every-host");
-    // Once: a host that derives the same key, with its own installation id, is refused now.
-    keyOf("b");
-    const copy = await refused(runtime(named("b")), TEAM);
-    expect(copy).toContain(`installation ${keyOf("a")}`);
-    expect(copy).toContain(`installation ${keyOf("b")}`);
-    // And the store's own host starts it again without moving anything.
-    const again = runtime(named("a"));
-    expect(await refused(again, TEAM)).toMatch(ADMITTED);
-    expect(again.errors.join("")).not.toContain("--rebuild");
+    expect(start.errors.join("")).not.toContain("--rebuild");
   }, 60_000);
 });
