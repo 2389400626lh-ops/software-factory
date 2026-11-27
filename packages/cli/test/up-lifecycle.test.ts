@@ -387,12 +387,13 @@ describe("solo mode with MCP (P2-R3a H1, the factory up side)", () => {
     const gateway = fakeMcpGateway();
     const s = await start(w, {}, { mcpGateway: gateway.runtime });
     const connections = s.agents?.server.connections;
+    if (!connections) throw new Error("no connection routes in solo mode");
     // The routes P2-F47 answers on solo loopback: the team bot's subject, the preflight's.
-    expect(connections?.teamSubject).toBe("bot:acme");
-    expect([...(connections?.host.servers.keys() ?? [])]).toEqual(["tracker"]);
+    expect(connections.teamSubject).toBe("bot:acme");
+    expect([...connections.host.servers.keys()]).toEqual(["tracker"]);
     await s.agents?.stopInput();
     expect(() =>
-      (connections?.broker.preflight as (...a: unknown[]) => unknown)("bot:acme", "tracker"),
+      (connections.broker.preflight as (...a: unknown[]) => unknown)("bot:acme", "tracker"),
     ).toThrow(/starting or stopping/);
   }, 90_000);
 });
