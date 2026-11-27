@@ -30,6 +30,7 @@ import {
   parseLedgerArgs,
 } from "./ledger-args.ts";
 import { LOGIN_USAGE, LOGIN_USAGE_LINE, type LoginArgs, parseLoginArgs } from "./login-args.ts";
+import { NODE_USAGE, type NodeArgs, parseNodeArgs } from "./node-args.ts";
 import { PLAN_USAGE, PLAN_USAGE_LINE, type PlanArgs, parsePlanArgs } from "./plan-args.ts";
 import { isRecordKind, KINDS, type Kind, RECORD_KINDS } from "./seams.ts";
 import {
@@ -47,6 +48,7 @@ import { parseUpArgs, UP_USAGE, UP_USAGE_LINE, type UpArgs } from "./up-args.ts"
 
 export type Parsed =
   | { command: "connect"; args: ConnectArgs }
+  | { command: "node"; args: NodeArgs }
   | { command: "github-app"; argv: string[] }
   | { command: "validate"; dir: string | undefined; json: boolean; kind: Kind | undefined }
   | { command: "init"; args: InitArgs }
@@ -77,6 +79,7 @@ export function parseArgs(argv: readonly string[]): Parsed {
   }
   const command = args.shift();
   if (command === "connect") return parseConnect(args);
+  if (command === "node") return parseNodeArgs(args);
   if (command === "github-app")
     return args.includes("--help") ? { command: "help" } : { command, argv: args };
   if (command === "up") {
@@ -192,6 +195,7 @@ export const USAGE = `factory: the software factory CLI
 Usage:
   factory validate [dir] [--json]
   factory validate <file.yaml> [--kind <Kind>] [--json]
+  ${NODE_USAGE}
   ${INIT_USAGE_LINE}
   ${PLAN_USAGE_LINE}
   ${EXPLAIN_USAGE_LINE}

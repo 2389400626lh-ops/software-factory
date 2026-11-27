@@ -96,6 +96,7 @@ if (parsed.command === "connect") {
     agents: { gateway: dockerGatewaySandboxes() },
   });
 } else if (
+  parsed.command === "node" ||
   parsed.command === "validate" ||
   parsed.command === "init" ||
   parsed.command === "simulate" ||

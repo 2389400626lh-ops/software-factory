@@ -228,7 +228,9 @@ export type TransportCaller =
    * is a 0600 Unix socket only factory-net connects to, so the header can't come from anyone else
    * (ADR-0015, "isolated backends").
    */
-  | { transport: "tailnet"; declaredNode: string; remoteAddr: string };
+  | { transport: "tailnet"; declaredNode: string; remoteAddr: string }
+  /** A TLS request whose Ed25519 signature the listener verified; key is its SPKI fingerprint. */
+  | { transport: "https"; declaredNode: string; key: string };
 
 export interface PeerAuthenticator {
   /**
@@ -581,7 +583,9 @@ export type PeerAddress =
   /** A Unix socket (0600) on this machine: a worker or replica process beside the coordinator. */
   | { transport: "unix"; socketPath: string }
   /** A tailnet peer, reached through this node's factory-net (`NetClient.fetch`). */
-  | { transport: "tailnet"; host: string; port?: number };
+  | { transport: "tailnet"; host: string; port?: number }
+  /** A device-key peer reached at a certificate-verified HTTPS origin. */
+  | { transport: "https"; origin: string };
 
 export type PeerRequest = {
   method: "GET" | "POST" | "PUT";

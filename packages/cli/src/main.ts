@@ -6,6 +6,7 @@ import { formatHuman, formatJson } from "./format.ts";
 import { init, initAsync } from "./init.ts";
 import type { StoreRuntime } from "./ledger.ts";
 import { loginCommand } from "./login.ts";
+import { nodeCommand } from "./node.ts";
 import { replayCommand } from "./replay.ts";
 import { schemas } from "./schemas-cmd.ts";
 import type { Seams } from "./seams.ts";
@@ -66,6 +67,7 @@ export function run(argv: readonly string[], io: Io): Outcome {
       return { code, stdout, stderr };
     }
     case "connect":
+    case "node":
     case "gate":
     case "ledger":
     case "plan":
@@ -128,6 +130,8 @@ export async function runAsync(argv: readonly string[], io: AsyncIo): Promise<Ou
     ...(io.remoteUrl ? { remoteUrl: io.remoteUrl } : {}),
   };
   switch (parsed.command) {
+    case "node":
+      return nodeCommand(parsed.args, io);
     case "validate": {
       const report = await validateAndCompile({
         dir: parsed.dir,

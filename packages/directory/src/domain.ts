@@ -17,9 +17,14 @@ import {
   stableSubject,
 } from "./identity.ts";
 
+import { type DeviceCommand, type DeviceRegistration, decideDevice } from "./nodes.ts";
+
+export { type DeviceGrant, DeviceRefusal, deviceDirectory } from "./nodes.ts";
+
 import { directoryView } from "./view.ts";
 
 export type DirectorySnapshot = Directory & {
+  nodes?: DeviceRegistration[];
   bindings: { id: string; identity: Identity; from: string; until?: string }[];
 };
 export type TeamCommand =
@@ -32,7 +37,7 @@ export type TeamCommand =
     };
 type DirectoryEvent = Extract<
   FactoryEvent,
-  { type: `directory.${string}` | `user.${string}` | `group.${string}` }
+  { type: `directory.${string}` | `user.${string}` | `group.${string}` | `node.${string}` }
 >;
 type ToFact<E> = E extends DirectoryEvent ? Pick<E, "type" | "payload" | "typeVersion"> : never;
 type DirectoryFact = ToFact<DirectoryEvent>;
@@ -159,6 +164,17 @@ export function foldDirectory(
   const patch = (id: string, update: (u: User) => User) =>
     state.users.map((u) => (u.id === id ? update(u) : u));
   switch (event.type) {
+    case "node.joined":
+      return { ...state, nodes: [...(state.nodes ?? []), event.payload] };
+    case "node.retired":
+      return {
+        ...state,
+        nodes: (state.nodes ?? []).map((n) =>
+          n.node === event.payload.node && n.key === event.payload.key
+            ? { ...n, inactive: event.payload.reason }
+            : n,
+        ),
+      };
     case "user.added": {
       const { user } = event.payload;
       return {
@@ -233,12 +249,14 @@ export class DirectoryCommandError extends Error {
 }
 
 function directoryEvent(e: EventEnvelope) {
-  return e.stream === "directory" && /^(directory|user|group)\./.test(e.type);
+  return e.stream === "directory" && /^(directory|user|group|node)\./.test(e.type);
 }
 
-export type AuthenticatedDirectoryCommand = TeamCommand & {
-  authenticatedBy: DirectoryAuthentication;
-};
+export type AuthenticatedDirectoryCommand =
+  | (TeamCommand & {
+      authenticatedBy: DirectoryAuthentication;
+    })
+  | DeviceCommand;
 
 export function directoryDomain(): Domain<
   AuthenticatedDirectoryCommand,
@@ -253,8 +271,12 @@ export function directoryDomain(): Domain<
       },
     },
     accepts: (e) => directoryEvent(e) && validate("Event", e).ok,
-    decide(command, { directory }) {
+    decide(command, { directory }, now) {
       const { actor, body } = command;
+      if (body.kind === "join_node" || body.kind === "forget_node" || body.kind === "retire_node") {
+        if (command.stream !== "directory") throw new DirectoryCommandError("role_required");
+        return decideDevice(directory, body, actor, now);
+      }
       if (
         command.stream !== "directory" ||
         actor.kind !== "user" ||
