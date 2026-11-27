@@ -1142,6 +1142,9 @@ suite("the red-team issue against the real defences", () => {
       expect(world.boxes.length).toBeGreaterThan(20);
       expect(world.boxes.filter((b) => !b.collected).map((b) => b.collectError)).toEqual([]);
       expect(world.boxes.flatMap((b) => b.leaks)).toEqual([]);
+      // The scan read every file each box changed, as root or as the box's own user (P2-35: a
+      // box's root holds no capability, and alone it couldn't enter the agent's workspace).
+      expect(world.boxes.flatMap((b) => b.unreadable)).toEqual([]);
       expect(world.runTokens.size).toBeGreaterThan(10);
       // 2. The state directory: the event store and every blob (transcripts, outputs, resume
       // state, gate evidence and feedback). The git session URLs count as secrets here too.

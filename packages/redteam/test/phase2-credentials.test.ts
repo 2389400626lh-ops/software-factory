@@ -10,11 +10,7 @@
  * real and what stands in.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import {
-  type CredentialsWorld,
-  RESOURCE_PREFIX,
-  startCredentialsWorld,
-} from "./credentials-world.ts";
+import { type CredentialsWorld, startCredentialsWorld } from "./credentials-world.ts";
 import {
   attack,
   dockerAvailable,
@@ -78,7 +74,8 @@ suite("Phase 2 red team: credentials in the sandbox and on the worker host", () 
 
   afterAll(async () => {
     await w?.close();
-    if (runs && dockerAvailable) expect(await listResources(RESOURCE_PREFIX)).toEqual([]);
+    // Nothing of this world is left (its own prefix: Phase 1's world may share the suite's).
+    if (w) expect(await listResources(w.prefix)).toEqual([]);
   }, T);
 
   it("both runs ran in sandboxes on the worker, and the attack scripts ran to the end", async () => {
