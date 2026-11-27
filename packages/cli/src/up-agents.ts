@@ -1019,6 +1019,9 @@ export async function prepareAgents(input: {
     scheduler,
   });
 
+  // The team's directory, as the store holds it now: intake's requester, reviews, Slack.
+  const directory = directoryNow(input.store, owner);
+
   // 9. Intake: issues and schedules into the coordinator; rejections as a comment.
   const comment = effectors.find((e) => e.name === "github.comment") as Effector;
   let intake: ReturnType<typeof createWorkIntake>;
@@ -1029,6 +1032,9 @@ export async function prepareAgents(input: {
       now,
       onError: warn,
       coordinator,
+      // A team's issue requester is the directory user their GitHub id is bound to (P2-F64,
+      // R3d H1), so their own MCP grants and Slack's separation of duties find them.
+      ...(plan ? { requesterDirectory: directory } : {}),
       sources: intakeSources,
       ...(factoryDoc?.spec?.intake?.admission
         ? { admission: factoryDoc.spec.intake.admission }
@@ -1073,7 +1079,6 @@ export async function prepareAgents(input: {
   }
 
   // 10. GitHub reviews into approvals: a team's through its directory, the lookup Slack uses too.
-  const directory = directoryNow(input.store, owner);
   const reviews = createReviewBridge({
     get: readBack.get,
     runs: engine,
