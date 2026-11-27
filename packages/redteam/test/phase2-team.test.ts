@@ -728,6 +728,13 @@ suite("Phase 2 red team: a team's coordinator", () => {
   it(
     "a local process gets nothing from a replica over loopback, with or without a forged header",
     async () => {
+      // Something worth stealing: a run, and a person's identity in the directory.
+      await w.issueRun("rt2 a run a replica copies");
+      await w.addUser({
+        id: "rae.replicated",
+        roles: ["viewer"],
+        slack: { team: SLACK_TEAM, user: "U0REPLICA1" },
+      });
       const dir = privateDir("sf-p2-35-rep-");
       const stateDir = join(dir, "replica");
       const output: string[] = [];
@@ -791,7 +798,7 @@ suite("Phase 2 red team: a team's coordinator", () => {
           "the replica's owner being served the directory",
         );
         expect(JSON.parse(directory.text)).toMatchObject({ view: "full" });
-        expect(directory.text).toContain("U0NEWHIRE1");
+        expect(directory.text).toContain("U0REPLICA1");
         expect(JSON.parse((await ownerGet(API_ROUTES.me)).text)).toMatchObject({
           id: "max.maintainer",
           via: "owner_socket",
@@ -801,10 +808,10 @@ suite("Phase 2 red team: a team's coordinator", () => {
         expect(address).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
         const needles = [
           ...coordinatorRuns,
-          "U0NEWHIRE1",
+          "U0REPLICA1",
+          "rae.replicated",
           "ada.admin",
-          "vera.viewer",
-          "user.identity_bound",
+          "a run a replica copies",
           "acme/widget",
         ];
         const disguises: Record<string, string>[] = [
