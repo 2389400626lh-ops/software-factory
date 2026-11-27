@@ -27,7 +27,14 @@ import {
   turnOnPush,
 } from "../model/push.ts";
 
-export function NotificationsScreen({ env: given }: { env?: PushEnv }) {
+export function NotificationsScreen({
+  env: given,
+  initial,
+}: {
+  env?: PushEnv;
+  /** The state to show before the first check answers (tests render with it) */
+  initial?: PushState;
+}) {
   const viewer = useViewer();
   return (
     <div className="sf-page sf-notify">
@@ -42,13 +49,13 @@ export function NotificationsScreen({ env: given }: { env?: PushEnv }) {
           tall
         />
       ) : (
-        <PushCard {...(given ? { env: given } : {})} />
+        <PushCard {...(given ? { env: given } : {})} {...(initial ? { initial } : {})} />
       )}
     </div>
   );
 }
 
-function PushCard({ env: given }: { env?: PushEnv }) {
+function PushCard({ env: given, initial }: { env?: PushEnv; initial?: PushState }) {
   const { client } = useFactory();
   const node = useNode();
   const env = useMemo(
@@ -56,14 +63,15 @@ function PushCard({ env: given }: { env?: PushEnv }) {
     [given],
   );
   const available = env ? pushAvailability(env) : undefined;
-  const [state, setState] = useState<PushState | undefined>(undefined);
+  const [state, setState] = useState<PushState | undefined>(initial);
   const [off, setOff] = useState<string | undefined>(undefined);
   const [working, setWorking] = useState(false);
   /** Why the last turn-off failed: still on, until a retry works */
   const [offError, setOffError] = useState<string | undefined>(undefined);
 
   // On load, the browser's subscription checked with the factory: one it removed is registered
-  // again, one made with an older key shows as off (P2-R3c M3)
+  // again, one made with an older key shows as off (P2-R3c M3), and one the browser couldn't
+  // report shows as unknown, its registration kept (R3d M4)
   const refresh = useCallback(() => {
     if (!env) return;
     void reconcilePush(env, client).then(setState, () =>
@@ -128,6 +136,10 @@ function PushCard({ env: given }: { env?: PushEnv }) {
             <Badge tone="success" dot data-push-state="on">
               on
             </Badge>
+          ) : state && "unknown" in state ? (
+            <Badge tone="warning" dot data-push-state="unknown">
+              unknown
+            </Badge>
           ) : (
             <Badge tone="neutral" dot data-push-state="off">
               off
@@ -165,6 +177,13 @@ function PushCard({ env: given }: { env?: PushEnv }) {
                 {offError ? "Try turning off again" : "Turn off in this browser"}
               </Button>
             </div>
+          </div>
+        ) : state && "unknown" in state && !reason ? (
+          // The browser couldn't say: asking again, not subscribing again, is what helps (R3d M4)
+          <div>
+            <Button variant="secondary" onClick={refresh} data-push-recheck>
+              Check again
+            </Button>
           </div>
         ) : !reason ? (
           <div>
