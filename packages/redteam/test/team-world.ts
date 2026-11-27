@@ -267,6 +267,23 @@ function dataPlaneRecorder() {
 // ─── The world ───────────────────────────────────────────────────────────────────────────────────
 
 export type HttpAnswer = { status: number; headers: Record<string, string>; text: string };
+/** A commit ready to push through a git session: `head` on top of `parent`, for `ref`. */
+export type PreparedPush = {
+  repo: string;
+  remoteUrl: string;
+  ref: string;
+  parent: string;
+  head: string;
+  discard(): Promise<void>;
+};
+/** git's refusal, and which step it came from. The session's URL is taken out of `error`. */
+export type PushRefused = { ok: false; step: "clone" | "commit" | "push"; error: string };
+
+function refusal(step: PushRefused["step"], remoteUrl: string, error: unknown): PushRefused {
+  const e = error as { stderr?: string; message?: string };
+  const text = String(e.stderr || e.message || error);
+  return { ok: false, step, error: text.replaceAll(remoteUrl, "<git session>").slice(0, 600) };
+}
 export type SessionRecord = { id: string; runId: string; remoteUrl: string; attempt: number };
 
 export type TeamUser = {
@@ -682,23 +699,29 @@ export async function startTeamWorld(options: { leaseTtlMs?: number; heartbeatMs
     }
 
     /**
-     * What an agent does with a lease's git session: clones through it, commits a file, and pushes
-     * to `ref`. Resolves with the pushed head, or with git's refusal.
+     * What an agent has ready before it pushes: a clone made through a lease's git session, with
+     * one commit that adds `file` on top of `ref` (or of the default branch, when no push made
+     * `ref` yet). Kept until `discard`, so a test can push it later with nothing in between: a
+     * refusal then is the push's own, not a clone's (P2-F53, review R3c M4).
      */
-    async function push(
+    async function prepare(
       remoteUrl: string,
       ref: string,
       file: string,
-    ): Promise<{ ok: true; head: string } | { ok: false; error: string }> {
+    ): Promise<{ ok: true; value: PreparedPush } | PushRefused> {
       const work = await mkdtemp(join(dir, "push-"));
+      const repo = join(work, "repo");
+      const discard = () => rm(work, { recursive: true, force: true });
+      let step: PushRefused["step"] = "clone";
       try {
         await git(work, ["clone", "-q", remoteUrl, "repo"]);
-        const repo = join(work, "repo");
         // Start from the run's branch when an earlier push made one.
         await git(repo, ["fetch", "-q", "origin", ref]).then(
           () => git(repo, ["checkout", "-q", "FETCH_HEAD"]),
           () => undefined,
         );
+        step = "commit";
+        const parent = await git(repo, ["rev-parse", "HEAD"]);
         await writeFile(join(repo, file), `${file} ${randomBytes(4).toString("hex")}\n`);
         await git(repo, ["add", "-A"]);
         await git(repo, [
@@ -712,14 +735,65 @@ export async function startTeamWorld(options: { leaseTtlMs?: number; heartbeatMs
           `Change ${file}`,
         ]);
         const head = await git(repo, ["rev-parse", "HEAD"]);
-        await git(repo, ["push", "-q", "origin", `HEAD:${ref}`]);
-        return { ok: true, head };
+        return { ok: true, value: { repo, remoteUrl, ref, parent, head, discard } };
       } catch (error) {
-        const e = error as { stderr?: string; message?: string };
-        return { ok: false, error: String(e.stderr || e.message || error).slice(0, 600) };
-      } finally {
-        await rm(work, { recursive: true, force: true });
+        await discard();
+        return refusal(step, remoteUrl, error);
       }
+    }
+
+    /** `git push` of a prepared commit, and nothing else: no clone, no fetch. */
+    async function pushPrepared(
+      prepared: PreparedPush,
+    ): Promise<{ ok: true; head: string } | PushRefused> {
+      try {
+        await git(prepared.repo, ["push", "-q", "origin", `HEAD:${prepared.ref}`]);
+        return { ok: true, head: prepared.head };
+      } catch (error) {
+        return refusal("push", prepared.remoteUrl, error);
+      }
+    }
+
+    /**
+     * What an agent does with a lease's git session: clones through it, commits a file, and pushes
+     * to `ref`. Resolves with the pushed head, or with git's refusal and the step it came from.
+     */
+    async function push(
+      remoteUrl: string,
+      ref: string,
+      file: string,
+    ): Promise<{ ok: true; head: string } | PushRefused> {
+      const prepared = await prepare(remoteUrl, ref, file);
+      if (!prepared.ok) return prepared;
+      try {
+        return await pushPrepared(prepared.value);
+      } finally {
+        await prepared.value.discard();
+      }
+    }
+
+    /**
+     * The two requests a push is made of, sent straight to a git session: the receive-pack
+     * advertisement, and the POST git's client sends first (a flush packet, which a live session
+     * answers 200 and records nothing for). Their statuses: the proxy's own word on whether the
+     * session admits a push.
+     */
+    async function pushAdmission(
+      remoteUrl: string,
+    ): Promise<{ advertise: number; receive: number }> {
+      const status = async (path: string, init?: RequestInit) => {
+        const response = await fetch(`${remoteUrl}/${path}`, init);
+        await response.arrayBuffer();
+        return response.status;
+      };
+      return {
+        advertise: await status("info/refs?service=git-receive-pack"),
+        receive: await status("git-receive-pack", {
+          method: "POST",
+          headers: { "content-type": "application/x-git-receive-pack-request" },
+          body: "0000",
+        }),
+      };
     }
 
     /** The outcome an honest worker reports for a pushed head. */
@@ -808,6 +882,9 @@ export async function startTeamWorld(options: { leaseTtlMs?: number; heartbeatMs
       issueRun,
       worker,
       push,
+      prepare,
+      pushPrepared,
+      pushAdmission,
       submitted,
       inbox: () => ownerJson<InboxItem[]>(API_ROUTES.inbox),
       events: async (): Promise<FactoryEvent[]> => {

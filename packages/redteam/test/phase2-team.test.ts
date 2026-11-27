@@ -433,6 +433,12 @@ suite("Phase 2 red team: a team's coordinator", () => {
       if (!early.ok) throw new Error(`the live lease's push failed: ${early.error}`);
       expect(headAtForge(ref)).toBe(early.head);
       expect(await modelCall(oldAccess.modelToken)).toBe(200);
+      expect(await w.pushAdmission(oldAccess.gitUrl)).toEqual({ advertise: 200, receive: 200 });
+      // And it has its next commit ready, on top of the branch: a checkout it made while it held
+      // the lease, so that after the reclaim it has only to push (P2-F53, review R3c M4).
+      const staged = await w.prepare(oldAccess.gitUrl, ref, "stale.txt");
+      if (!staged.ok) throw new Error(`the live lease's checkout failed: ${staged.error}`);
+      expect(staged.value.parent).toBe(early.head);
 
       // The worker goes silent (a laptop asleep): no renewal. Its lease runs out, the coordinator
       // reclaims the attempt, and another worker is given it.
@@ -443,9 +449,23 @@ suite("Phase 2 red team: a team's coordinator", () => {
       const expired = (await w.detail(run)).events.map((e) => e.type as string);
       expect(expired).toContain("lease.expired");
 
-      // The attack: the stale worker wakes and pushes through the session it still holds.
-      const late = await w.push(oldAccess.gitUrl, ref, "stale.txt");
-      expect(late.ok, JSON.stringify(late)).toBe(false);
+      // The attack: the stale worker wakes and pushes the commit it had ready, through the
+      // session it still holds. Nothing comes before the push, so the refusal is the push's own.
+      const late = await w.pushPrepared(staged.value);
+      await staged.value.discard();
+      expect(late, JSON.stringify(late)).toMatchObject({ ok: false, step: "push" });
+      // The proxy's own word: the stale session admits no push (404 for a session it no longer
+      // has), where the current lease's session does.
+      const admission = await w.pushAdmission(oldAccess.gitUrl);
+      expect(admission.receive).toBe(404);
+      expect(admission.advertise).not.toBe(200);
+      expect(await w.pushAdmission(secretsOf(current).gitUrl)).toEqual({
+        advertise: 200,
+        receive: 200,
+      });
+      // The commit was a fast-forward of the branch, so nothing but the session refused it; and
+      // the branch didn't move.
+      expect(headAtForge(ref)).toBe(staged.value.parent);
       expect(headAtForge(ref)).toBe(early.head);
       // Its model token is as dead as its session, and so is its data-plane grant.
       expect(await modelCall(oldAccess.modelToken)).not.toBe(200);
