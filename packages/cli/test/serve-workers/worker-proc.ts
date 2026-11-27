@@ -253,7 +253,8 @@ process.exitCode = await worker(
     err: (text) => process.stderr.write(text),
     stop,
     executor: scripted,
-    providers: ["local"],
+    // MCP runs only in a Docker sandbox behind the egress gateway (P2-R3d M6).
+    providers: config.mcp ? ["docker"] : ["local"],
     ...(config.mcp ? { mcp: true } : {}),
     claimWaitMs: 2000,
     retryMs: 200,

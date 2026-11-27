@@ -464,6 +464,8 @@ describe("a team's coordinator with Wave 3 configured", () => {
     const s = await setup({
       team: true,
       profile: true,
+      // MCP runs only in a Docker sandbox behind the egress gateway (P2-R3d M6).
+      pool: "{ providers: [{ type: docker, isolation: container }] }",
       sources: SENTRY_SOURCE,
       integrations: MCP_INTEGRATION,
       args: { hooksPort: 0 },

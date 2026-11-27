@@ -186,7 +186,7 @@ process.exitCode = await worker(
     err: (text) => process.stderr.write(text),
     stop,
     executor: scripted,
-    providers: ["local"],
+    providers: ["docker"],
     mcp: true,
     claimWaitMs: 2000,
     retryMs: 200,

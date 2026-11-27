@@ -39,7 +39,7 @@ spec:
         filter: { repo: ${SLUG} }
         workflow: acme.alert
   pools:
-    workers: { providers: [{ type: local, isolation: direct }] }
+    workers: { providers: [{ type: docker, isolation: container }] }
   routing: [{ default: workers }]
   defaults: { runner: default, harness: claude-code }
   integrations:

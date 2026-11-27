@@ -91,7 +91,7 @@ const profile: FactoryDocument = {
 const compiled = await compileFactory(
   [
     factoryYaml({
-      pools: { workers: { providers: [{ type: "local", isolation: "direct" }] } },
+      pools: { workers: { providers: [{ type: "docker", isolation: "container" }] } },
       routing: [{ default: "workers" }],
     }),
     runnerYaml,
