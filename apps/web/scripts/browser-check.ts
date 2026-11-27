@@ -552,6 +552,8 @@ await step("needs_connection: the Inbox item starts the Connect flow for its ser
     "the flow for sentry",
     `!!${dialog}?.querySelector('[data-needs-connection=sentry] [data-connect-server=sentry][data-connect-state=idle]')`,
   );
+  // The browser sign-in shows once the connections list says it works here (Wave 3b)
+  await until("the browser sign-in", `!!${dialog}?.querySelector('[data-connect-start=browser]')`);
   await js(`${dialog}.querySelector('[data-connect-start=browser]').click(); true`);
   await until("connected", `!!${dialog}?.querySelector('[data-connect-state=connected]')`);
   await js(`${dialog}.querySelector('[data-check-connections]').click(); true`);

@@ -53,9 +53,10 @@ const planRoute = createRoute({
 });
 
 /**
- * Connections: Phase 1's screen in solo mode; in team mode the servers, your grants and the
- * team's, and the Connect flow (`?connect=<server>` opens it for that server; `&scope=own|team`,
- * from a blocked run, is whose grant that run needs).
+ * Connections: the servers, the grants and the Connect flow (`?connect=<server>` opens it for
+ * that server; `&scope=own|team`, from a blocked run, is whose grant that run needs). In team mode
+ * your grants and the team's; in solo mode over the API (P2-F57) the one grant this machine's runs
+ * use, connected with no choice of scope. The solo fixture demo keeps Phase 1's placeholder.
  */
 const connectionsRoute = createRoute({
   getParentRoute: () => rootRoute,

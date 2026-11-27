@@ -4,6 +4,10 @@
  * `connect` route: your own needs `work_items.create`, the team's `connections.manage`. A replica
  * connects nothing: the broker is on the coordinator.
  *
+ * Solo mode (P2-F57, over P2-F47's routes): the caller on loopback is the owner, and `own` and
+ * `team` are one grant, the team bot's, which every run on this machine uses. So solo connects
+ * with `team` only, and offers no choice.
+ *
  * `connect`'s answer is NDJSON: one `ConnectEvent` per line, the last `connected` or `error`.
  * `readConnectStream` reads it; the link it hands on is checked first, because the person opens
  * it. Pure but for the stream it is handed.
@@ -50,13 +54,17 @@ export function serverRows(r: ConnectionsResponse): ServerRow[] {
   return [...rows.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** May the viewer connect a server with this scope, on this node? */
+/**
+ * May the viewer connect a server with this scope, on this node? In solo mode the owner connects
+ * with `team` only: the grant this machine's runs use.
+ */
 export function mayConnect(
   viewer: Viewer,
   node: NodeView | undefined,
   scope: ConnectRequest["scope"],
 ): boolean {
-  if (viewer.mode !== "team" || isReplica(node)) return false;
+  if (viewer.mode === "solo") return scope === "team";
+  if (isReplica(node)) return false;
   return may(viewer, scope === "team" ? "connections.manage" : "work_items.create");
 }
 
@@ -110,6 +118,8 @@ export type ConnectContext = {
   grant?: Grant | undefined;
   /** False when the run needs its requester's own grant and the viewer isn't that requester */
   isRequester?: boolean | undefined;
+  /** Solo mode: one grant, which every run on this machine uses; whose it is doesn't matter */
+  solo?: boolean | undefined;
 };
 
 /**
@@ -118,6 +128,10 @@ export type ConnectContext = {
  */
 export function connectNote(c: ConnectContext): string {
   const { server, scope, need, grant } = c;
+  if (c.solo)
+    return need === undefined
+      ? `This connects ${server} on this machine: its runs use this connection.`
+      : `This run is waiting for ${server}. Connect it here: this machine's runs use this connection.`;
   if (need === "team" && scope === "own")
     return `This run needs the team's ${server} connection. Connecting it for yourself won't unblock it.`;
   if (need === "own" && scope === "team")
@@ -142,6 +156,10 @@ export function connectNote(c: ConnectContext): string {
 
 /** What a finished connection means for the run it was made for. */
 export function connectedText(c: ConnectContext): string {
+  if (c.solo) {
+    const made = `${c.server} is connected. This machine's runs use it.`;
+    return c.need === undefined ? made : `${made} The run continues once the factory checks again.`;
+  }
   const made = `${c.server} is connected ${c.scope === "team" ? "for the team" : "for you"}.`;
   if (c.need === undefined) return made;
   if (c.need !== c.scope || (c.need === "own" && c.isRequester === false))

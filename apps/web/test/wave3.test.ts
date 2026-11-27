@@ -14,7 +14,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentBadge, RecordBody } from "../src/components/context/ContextBits.tsx";
 import { ConnectFlow } from "../src/components/team/ConnectFlow.tsx";
 import type { ConnectPrompt, FactoryClient } from "../src/data/client.ts";
-import { NO_TEAM, NOT_FOUND, PUSH_OFF } from "../src/data/client.ts";
+import { NO_MCP, NO_TEAM, NOT_FOUND, PUSH_OFF } from "../src/data/client.ts";
 import { createDemoConnections } from "../src/data/demo/connections.ts";
 import { createDemoContext } from "../src/data/demo/context.ts";
 import { createFixtureClient } from "../src/data/fixture-client.ts";
@@ -132,13 +132,11 @@ beforeEach(() => FakeEventSource.reset());
 
 /* ------------------------------------------------------------------ solo mode */
 
-describe("solo mode is unchanged", () => {
+describe("solo mode is unchanged, but for connections (P2-F57)", () => {
   it("the HTTP client asks nothing new and answers NO_TEAM", async () => {
     const solo: FakeState = { ...state({ kind: "user", id: "alice" }), team: undefined };
     const { c, server } = client(solo);
     const answers = await Promise.all([
-      c.listConnections(),
-      c.connect({ server: "sentry", scope: "own", flow: "browser" }, () => {}),
       c.pushKey(),
       c.registerPush({ endpoint: "https://push.example.test/x", keys: { p256dh: "a", auth: "b" } }),
       c.unregisterPush("reg_1"),
@@ -152,6 +150,9 @@ describe("solo mode is unchanged", () => {
     ]);
     for (const a of answers) expect(a).toEqual({ ok: false, error: NO_TEAM });
     expect(server.hits).toEqual([]);
+    // Connections are served in solo mode too (P2-F47); with no MCP configured, 404 says so
+    expect(await c.listConnections()).toEqual({ ok: false, error: NO_MCP });
+    expect(server.hits.map((h) => h.route)).toEqual(["connections"]);
   });
 
   it("the fixture client answers NO_TEAM too", async () => {
@@ -161,12 +162,12 @@ describe("solo mode is unchanged", () => {
     expect(await f.pushKey()).toEqual({ ok: false, error: NO_TEAM });
   });
 
-  it("the nav shows no Context or Notifications, and Connections only where it did", () => {
+  it("the nav shows no Context or Notifications, and Connections wherever agents run", () => {
     const paths = (caps = AGENT_CAPABILITIES, v?: Viewer) => navItems(caps, v).map((n) => n.to);
     expect(paths()).not.toContain("/context");
     expect(paths()).not.toContain("/notifications");
-    expect(paths()).not.toContain("/connections");
-    expect(paths({ ...AGENT_CAPABILITIES, catalog: true })).toContain("/connections");
+    expect(paths()).toContain("/connections");
+    expect(paths({ ...AGENT_CAPABILITIES, agents: false })).not.toContain("/connections");
     const team = paths(AGENT_CAPABILITIES, viewerOf("u_sam", ["viewer"]));
     expect(team).toEqual(expect.arrayContaining(["/context", "/notifications", "/connections"]));
   });

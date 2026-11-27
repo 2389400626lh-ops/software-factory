@@ -13,6 +13,9 @@
  *   runs use on the server from `servers[].grant`. The copy says plainly when a connection won't
  *   unblock the run. With no run to go by and both scopes possible, the person picks.
  *
+ * Solo mode (P2-F57): the owner on loopback connects with `team`, the one grant this machine's
+ * runs use, so there is no choice to make, and the copy says this machine's runs use it.
+ *
  * Closing or cancelling aborts the request, which ends the attempt on the coordinator.
  */
 import type { ConnectionsResponse } from "@agentrail/contracts";
@@ -115,6 +118,7 @@ export function ConnectFlowWith({
     need,
     grant: serverGrant(connections, server),
     isRequester: requesterId === undefined ? undefined : requesterId === viewer.id,
+    solo: viewer.mode === "solo",
   });
 
   const start = async (flow: Flow) => {

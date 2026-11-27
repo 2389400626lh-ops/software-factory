@@ -16,6 +16,10 @@
  * `connect` (an NDJSON stream; refusals as P2-38 sends them), with `team.pushKey` the
  * push routes, and with `team.context` the context routes (`stale_revision` with the current
  * digest). Writes are checked against `me.can` as the coordinator would.
+ *
+ * Solo mode with `soloConnections` (Wave 3b, P2-F47's routes): the owner on loopback, whose
+ * `connections` lists the one grant (the team bot's) as both `own` and `team`, and whose `connect`
+ * stores it whichever scope it names. Without it, solo answers both routes 404 (no MCP configured).
  */
 import type {
   AccessError,
@@ -64,6 +68,8 @@ export type FakeState = {
     /** Wave 3: the context routes */
     context?: DemoContext;
   };
+  /** Solo mode with MCP configured: the connections routes, one grant for both scopes */
+  soloConnections?: DemoConnections;
   /** Phase 2: routes (by name) that answer this refusal, with its status */
   refuse?: { routes: string[]; status: 401 | 403 | 503; error: AccessError };
 };
@@ -181,13 +187,23 @@ export function fakeFetch(
         return state.team
           ? json(200, { nodes: state.team.nodes })
           : json(404, { ok: false, error: "no nodes: solo mode" });
-      case "connections":
-        return state.team?.connections
-          ? json(200, state.team.connections.list(state.me.id))
-          : json(404, { ok: false, error: "no such route" });
+      case "connections": {
+        if (state.team?.connections) return json(200, state.team.connections.list(state.me.id));
+        if (!state.soloConnections)
+          return json(404, { ok: false, error: "no connections in this mode" });
+        // As P2-F47's solo route: the bot's grant, reported as both scopes
+        const list = state.soloConnections.list("solo");
+        const bot = list.connections.filter((c) => c.scope === "team");
+        return json(200, {
+          ...list,
+          connections: [...bot.map((c) => ({ ...c, scope: "own" })), ...bot],
+        });
+      }
       case "connect": {
-        const connections = state.team?.connections;
-        if (!connections || method !== "POST") return json(404, { error: "not_found" });
+        const solo = !state.team && state.soloConnections !== undefined;
+        const connections = state.team?.connections ?? (solo ? state.soloConnections : undefined);
+        if (!connections || method !== "POST")
+          return json(404, { ok: false, error: "no connections in this mode" });
         const [, , , , server = "", scope = "", flow = ""] = url.pathname.split("/");
         // As P2-38 answers: the role as an AccessError, an unknown server as an ApiError
         if (!can(scope === "team" ? "connections.manage" : "work_items.create"))
@@ -218,7 +234,9 @@ export function fakeFetch(
               return;
             }
             for (const line of lines) controller.enqueue(encoder.encode(`${line}\n`));
-            if (!state.team?.connectLines) connections.grant(request, state.me.id);
+            // Solo: one grant, the bot's, whichever scope was named
+            if (!state.team?.connectLines)
+              connections.grant(solo ? { ...request, scope: "team" } : request, state.me.id);
             controller.close();
           },
         });

@@ -1,18 +1,23 @@
 /**
- * Connections (team mode): the MCP servers this factory can connect, whether you and the team
- * hold a grant for each, and the Connect flow. Solo mode keeps Phase 1's screen exactly as it was
- * (the fixture placeholder, or "not available yet" over the API).
+ * Connections: the MCP servers this factory can connect, whether you and the team hold a grant
+ * for each, and the Connect flow.
+ *
+ * Solo mode over the API (P2-F57, on P2-F47's routes): the owner on loopback sees the servers and
+ * connects each with one Connect, using `team`, the one grant this machine's runs use; there is no
+ * "for me or for the team" choice. A factory with no MCP configured (404) says so, and how to add
+ * it. The fixture demo keeps Phase 1's placeholder in solo mode.
  */
 import { useState } from "react";
-import { ConnectFlowWith } from "@/components/team/ConnectFlow";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader } from "@/components/ui/card";
-import { Dialog } from "@/components/ui/dialog";
-import { EmptyState } from "@/components/ui/empty-state";
-import { Skeleton } from "@/components/ui/skeleton";
-import { useConnections, useNode, useViewer } from "@/data/react";
-import { replicaText } from "@/model/access";
+import { ConnectFlowWith } from "../components/team/ConnectFlow.tsx";
+import { Badge } from "../components/ui/badge.tsx";
+import { Button } from "../components/ui/button.tsx";
+import { Card, CardContent, CardHeader } from "../components/ui/card.tsx";
+import { Dialog } from "../components/ui/dialog.tsx";
+import { EmptyState } from "../components/ui/empty-state.tsx";
+import { Skeleton } from "../components/ui/skeleton.tsx";
+import { NO_MCP } from "../data/client.ts";
+import { useConnections, useFactory, useNode, useViewer } from "../data/react.tsx";
+import { replicaText } from "../model/access.ts";
 import {
   type Grant,
   mayConnect,
@@ -20,13 +25,14 @@ import {
   type ServerRow,
   serverRows,
   whyNotConnect,
-} from "@/model/connections";
-import { gated } from "./Gated.tsx";
-import { ConnectionsScreen as SoloConnectionsScreen } from "./SettingsScreens.tsx";
+} from "../model/connections.ts";
+import { DemoConnectionsScreen } from "./SettingsScreens.tsx";
 
-const SoloConnections = gated(SoloConnectionsScreen, "catalog", "Connections");
-
-/** `/connections`: the team's screen in team mode, Phase 1's otherwise. */
+/**
+ * `/connections`: the factory's servers and the Connect flow, in team mode and in solo mode over
+ * the API; the solo fixture demo keeps Phase 1's placeholder. `connect` (and `scope`, from a
+ * blocked run's link) opens the flow for that server.
+ */
 export function ConnectionsRoute({
   connect,
   scope,
@@ -35,9 +41,10 @@ export function ConnectionsRoute({
   scope?: Scope | undefined;
 }) {
   const viewer = useViewer();
-  if (viewer.mode !== "team") return <SoloConnections />;
+  const { client } = useFactory();
+  if (viewer.mode !== "team" && client.source === "fixtures") return <DemoConnectionsScreen />;
   return (
-    <TeamConnectionsScreen
+    <ConnectionsScreen
       {...(connect ? { initial: connect } : {})}
       {...(connect && scope ? { need: scope } : {})}
     />
@@ -57,7 +64,27 @@ const RUNS_USE: Record<Grant, string> = {
     "Runs use their requester's own connection; the team's only for a requester who isn't in the directory.",
 };
 
-function Grants({ row }: { row: ServerRow }) {
+/** Solo mode: one grant, which every run on this machine uses. */
+const SOLO_RUNS_USE = "This machine's runs use this connection.";
+
+function Grants({ row, solo }: { row: ServerRow; solo: boolean }) {
+  if (solo) {
+    // One grant: the server sends it as both scopes
+    const grant = row.team ?? row.own;
+    return (
+      <span className="sf-conn__grants">
+        {grant ? (
+          <Badge tone="success" dot data-grant="solo">
+            connected{when(grant.connectedAt)}
+          </Badge>
+        ) : (
+          <Badge tone="warning" dot data-grant="none">
+            not connected
+          </Badge>
+        )}
+      </span>
+    );
+  }
   return (
     <span className="sf-conn__grants">
       {row.own ? (
@@ -79,17 +106,47 @@ function Grants({ row }: { row: ServerRow }) {
   );
 }
 
-export function TeamConnectionsScreen({
+/** The factory has no MCP servers: what to do about it, for the owner or a teammate. */
+function NoServers({ solo }: { solo: boolean }) {
+  return (
+    <EmptyState
+      title="No MCP servers configured"
+      text={
+        solo ? (
+          <span data-no-mcp>
+            This factory has no MCP servers, so agents can't use any. Add them under{" "}
+            <code>integrations.mcp</code> in <code>factory.yaml</code> and restart{" "}
+            <code>factory up</code>. Then connect each one here, or with{" "}
+            <code>factory connect &lt;server&gt;</code>.
+          </span>
+        ) : (
+          <span data-no-mcp>
+            This factory has no MCP servers configured. Its operator adds them under{" "}
+            <code>integrations.mcp</code> in <code>factory.yaml</code>.
+          </span>
+        )
+      }
+      tall
+    />
+  );
+}
+
+/** The screen; `live` stands in for the connections list in tests (no effects on the server). */
+export function ConnectionsScreen({
   initial,
   need,
+  live,
 }: {
   initial?: string;
   /** With `initial`, from a blocked run's link: whose grant that run needs */
   need?: Scope;
+  live?: Pick<ReturnType<typeof useConnections>, "data" | "error" | "reload">;
 }) {
   const viewer = useViewer();
   const node = useNode();
-  const list = useConnections();
+  const loaded = useConnections();
+  const list = live ?? loaded;
+  const solo = viewer.mode !== "team";
   const [open, setOpen] = useState<string | undefined>(initial);
   /** The run's need holds only for the server its link opened; any other is the person's pick */
   const [needFor, setNeedFor] = useState<{ server: string; scope: Scope } | undefined>(
@@ -104,23 +161,23 @@ export function TeamConnectionsScreen({
       <header className="sf-page__head">
         <h1>Connections</h1>
         <span className="sf-muted">
-          MCP servers agents may use. The factory holds the grants; agents never see a token.
+          {solo
+            ? "MCP servers this machine's runs may use. The factory holds the grants; agents never see a token."
+            : "MCP servers agents may use. The factory holds the grants; agents never see a token."}
         </span>
       </header>
       {node?.role === "replica" ? <p className="sf-muted">{replicaText(node)}</p> : null}
       {!canAny && node?.role !== "replica" ? (
         <p className="sf-muted">{whyNotConnect("own")}: you can see what is connected.</p>
       ) : null}
-      {list.error && !list.data ? (
+      {list.error === NO_MCP && !list.data ? (
+        <NoServers solo={solo} />
+      ) : list.error && !list.data ? (
         <EmptyState title="Couldn't load the connections" text={list.error} tall />
       ) : !rows ? (
         <Skeleton height={180} />
       ) : rows.length === 0 ? (
-        <EmptyState
-          title="No servers to connect"
-          text="This factory has no MCP servers configured. Its operator adds them to the factory's configuration."
-          tall
-        />
+        <NoServers solo={solo} />
       ) : (
         <ul className="sf-cards">
           {rows.map((row) => (
@@ -130,13 +187,17 @@ export function TeamConnectionsScreen({
                   title={<code>{row.name}</code>}
                   description={row.resource}
                   titleAs="h2"
-                  action={<Grants row={row} />}
+                  action={<Grants row={row} solo={solo} />}
                 />
                 <CardContent>
                   {row.scopes.length > 0 ? (
                     <p className="sf-muted">Asks for: {row.scopes.join(", ")}</p>
                   ) : null}
-                  {row.grant ? (
+                  {solo ? (
+                    <p className="sf-muted" data-runs-use="solo">
+                      {SOLO_RUNS_USE}
+                    </p>
+                  ) : row.grant ? (
                     <p className="sf-muted" data-runs-use={row.grant}>
                       {RUNS_USE[row.grant]}
                     </p>
@@ -159,7 +220,7 @@ export function TeamConnectionsScreen({
           ))}
         </ul>
       )}
-      {open !== undefined && (
+      {open !== undefined && list.error !== NO_MCP && (
         <Dialog
           open
           onOpenChange={(o) => {
