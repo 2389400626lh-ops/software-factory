@@ -40,7 +40,7 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createSecretGuard, defaultHarnessModel } from "@agentrail/agent-stage";
-import type { Limits, Usage } from "@agentrail/contracts";
+import type { AgentStage, Limits, Usage } from "@agentrail/contracts";
 import { type CatalogEntry, KNOWN_AGENT_LOGINS, selectModel } from "@agentrail/judge";
 import {
   type Budget,
@@ -60,7 +60,7 @@ import {
   type UsageRecord,
   upstreamsFromEnv,
 } from "@agentrail/model-proxy";
-import type { CompiledFactory, CompiledWorkflow } from "@agentrail/workflow";
+import { branchAgent, type CompiledFactory, type CompiledWorkflow } from "@agentrail/workflow";
 
 /** A run's token cap when nothing else is configured: generous, but a hard stop. */
 export const DEFAULT_RUN_MAX_TOKENS = 50_000_000;
@@ -313,12 +313,23 @@ function isTemplateValue(value: string): boolean {
   return value.includes("{{");
 }
 
+/**
+ * The agent stages a workflow's attempts run as: each agent stage, and each fanout's branch (the
+ * fanout's `stage` under the fanout's id, `branchAgent`). A workflow whose agents are all fanout
+ * branches has no top-level agent stage, and still needs models and a pool (P2-R3a H6).
+ */
+export function agentStagesOf(workflow: Pick<CompiledWorkflow, "definition">): AgentStage[] {
+  const out: AgentStage[] = [];
+  for (const stage of workflow.definition.spec.stages)
+    if (stage.kind === "agent") out.push(stage);
+    else if (stage.kind === "fanout") out.push(branchAgent(stage));
+  return out;
+}
+
 function workflowSetsMaxCost(workflow: CompiledWorkflow): boolean {
   if (workflow.definition.spec.defaults?.limits?.max_cost_usd !== undefined) return true;
   if (workflow.factoryDefaults.limits?.max_cost_usd !== undefined) return true;
-  return workflow.definition.spec.stages.some(
-    (s) => s.kind === "agent" && s.limits?.max_cost_usd !== undefined,
-  );
+  return agentStagesOf(workflow).some((s) => s.limits?.max_cost_usd !== undefined);
 }
 
 /**
@@ -340,8 +351,7 @@ export function findUnpricedModels(
     const fd = w.factoryDefaults;
     const wfName = `${w.pin.name}@${w.pin.version}`;
 
-    for (const stage of w.definition.spec.stages) {
-      if (stage.kind !== "agent") continue;
+    for (const stage of agentStagesOf(w)) {
       const agentName = stage.agent ?? stage.id;
       const agent = w.agents[agentName];
       const model = stage.model ?? agent?.meta.model ?? wfDefaults.model ?? fd.model;
@@ -404,8 +414,8 @@ export function workflowModels(
 ): string[] {
   const models = new Set<string>();
   const defaults = workflow.definition.spec.defaults;
-  for (const stage of workflow.definition.spec.stages) {
-    if (stage.kind !== "agent") continue;
+  // Every attempt's agent, a fanout's branches included (P2-R3a H6).
+  for (const stage of agentStagesOf(workflow)) {
     const agent = workflow.agents[stage.agent ?? stage.id]?.meta;
     const harness =
       stage.harness ??

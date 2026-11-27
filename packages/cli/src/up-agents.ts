@@ -135,6 +135,7 @@ import { type IntegrationSettings, loadIntegrations } from "./up-integrations.ts
 import { wireMcp } from "./up-mcp.ts";
 import type { McpGatewayRuntime } from "./up-mcp-docker.ts";
 import {
+  agentStagesOf,
   loadPricesFile,
   type ModelProxy,
   spendOf,
@@ -329,6 +330,20 @@ export function workflowsResponse(factory: CompiledFactory): WorkflowsResponse {
   }));
 }
 
+/**
+ * The pools of every workflow that runs agents: what a pool check refuses here, and what a worker
+ * may serve. A workflow whose agents are all fanout branches runs agents too (P2-R3a H6).
+ */
+export function agentPools(
+  factory: CompiledFactory,
+): Map<string, CompiledWorkflow["pools"][string]> {
+  const pools = new Map<string, CompiledWorkflow["pools"][string]>();
+  for (const w of factory.workflows)
+    if (agentStagesOf(w).length > 0)
+      for (const [name, spec] of Object.entries(w.pools)) pools.set(name, spec);
+  return pools;
+}
+
 /** CEL for intake `when` and dedupe-key templates, declaring each binding by its value. */
 function intakeCel(expression: string, bindings: Record<string, unknown>) {
   const variables = Object.fromEntries(Object.entries(bindings).map(([k, v]) => [k, fromValue(v)]));
@@ -513,10 +528,7 @@ export async function prepareAgents(input: {
     env,
     ...(rt.localProvider ? { localProvider: rt.localProvider } : {}),
   });
-  const pools = new Map<string, CompiledWorkflow["pools"][string]>();
-  for (const w of factory.workflows)
-    if (w.definition.spec.stages.some((s) => s.kind === "agent"))
-      for (const [name, spec] of Object.entries(w.pools)) pools.set(name, spec);
+  const pools = agentPools(factory);
   // A coordinator serving workers runs no agent itself: each worker checks its own sandboxes.
   const refusals = plan
     ? []
