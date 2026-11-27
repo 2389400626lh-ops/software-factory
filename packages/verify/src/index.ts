@@ -1,4 +1,5 @@
 export { blobEvidenceSink, directoryBlobStore, UNKNOWN_MEDIA_TYPE } from "./blobs.ts";
+export { createGitBranchIntegrator, type GitBranchIntegratorOptions } from "./branch-integrator.ts";
 export {
   buildEvidenceCard,
   type CardInput,
