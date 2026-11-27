@@ -35,6 +35,9 @@
 import type {
   ApprovalChannel,
   Binding,
+  ContextRecordContent,
+  ContextRecordKind,
+  ContextScope,
   Decision,
   Directory,
   EvidenceCard,
@@ -357,7 +360,142 @@ export const TEAM_API_ROUTES = {
    * `AccessError` and opens nothing. Not under `API_PREFIX`: the browser opens it as a page.
    */
   login: "/login",
+  /**
+   * POST (Phase 2 Wave 3, P2-38 mounts P2-29's `connectionHandler`): connect the MCP server
+   * `:server` for yourself (`:scope` `own`, needs `work_items.create`) or for the team (`team`,
+   * `connections.manage`), in the browser (`:flow` `browser`) or with the device flow (`device`).
+   * The answer streams `ConnectEvent`s, one JSON object per line, until it ends.
+   */
+  connect: `${API_PREFIX}/connections/:server/:scope/:flow`,
+  /** GET: the MCP servers this factory can connect, and the caller's and the team's connections (`ConnectionsResponse`). */
+  connections: `${API_PREFIX}/connections`,
+  /** GET: the coordinator's VAPID public key for web push (`PushKeyResponse`); 404 when web push is off. */
+  pushKey: `${API_PREFIX}/push/key`,
+  /**
+   * POST a `PushSubscriptionRequest` for the caller (201, `PushRegistrationResponse`). A person
+   * holds at most 16; a 17th replaces the oldest. Only the caller's own.
+   */
+  pushSubscriptions: `${API_PREFIX}/push/subscriptions`,
+  /** DELETE: one of the caller's own push registrations (204; 404 for anyone else's). */
+  pushSubscription: `${API_PREFIX}/push/subscriptions/:id`,
+  /**
+   * GET (`read`): search the team's context records (`ContextSearchResponse`). Query: `kind`, `path`
+   * and `tag` (each repeatable), `repo`, `level`, `run`, `q` (words), `retired` and `superseded`
+   * (`true` to include them), `limit` (at most 100), `cursor`. POST a `ContextRecordCreate`: 201,
+   * `ContextWriteResponse`; the write is checked against the context permission mapping (P2-28's
+   * `accessFor`, until ADR-0015 gains context rows).
+   */
+  context: `${API_PREFIX}/context`,
+  /**
+   * GET (`read`): one record with its revisions (`ContextRecordResponse`). POST a
+   * `ContextRecordChange` (revise or retire) naming the digest the writer read: 200,
+   * `ContextWriteResponse`, or 409 `stale_revision` with the current digest.
+   */
+  contextRecord: `${API_PREFIX}/context/:id`,
 } as const;
+
+/** One line of `TEAM_API_ROUTES.connect`'s answer. The last one is `connected` or `error`. */
+export type ConnectEvent =
+  /** Open `url` (the browser flow) or enter `userCode` at it (the device flow). */
+  { prompt: { url: string; userCode?: string } } | { connected: true } | { error: string };
+
+/** A connection the broker holds: a grant for one upstream, for one person or for the team. */
+export type ConnectionView = {
+  /** The configured server's name: `:server` in `connect`. */
+  server: string;
+  /** The upstream's canonical resource URI. */
+  resource: string;
+  /** The caller's own, or the team's (held by the factory's bot). */
+  scope: "own" | "team";
+  scopes: string[];
+  /** RFC 3339, when the grant was stored. */
+  connectedAt?: string;
+};
+
+/** GET `TEAM_API_ROUTES.connections`. */
+export type ConnectionsResponse = {
+  /** The servers configured for this factory, connected or not. */
+  servers: { name: string; resource: string; scopes: string[] }[];
+  /** The caller's own connections and the team's. Never anyone else's own. */
+  connections: ConnectionView[];
+};
+
+/** GET `TEAM_API_ROUTES.pushKey`: the VAPID public key, base64url, for `PushManager.subscribe`. */
+export type PushKeyResponse = { publicKey: string };
+
+/** POST `TEAM_API_ROUTES.pushSubscriptions`: a browser's `PushSubscription.toJSON()`, trimmed. */
+export type PushSubscriptionRequest = {
+  /** An `https:` push service URL; the server refuses literal private addresses. */
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+};
+
+export type PushRegistrationResponse = { registrationId: string };
+
+/** Who made a context write, and when. */
+export type ContextWriteInfo = {
+  /** RFC 3339. */
+  at: string;
+  /** `user:<id>`, `agent:<id>` or `system:<id>`. */
+  by: string;
+  /** Set when an agent wrote it in a run: shown as such, and never trusted as a person's (P2-28). */
+  runId?: string;
+};
+
+/** A context record as the API serves it (P2-28's `ContextRecord`). */
+export type ContextRecordView = {
+  id: string;
+  kind: ContextRecordKind;
+  revision: number;
+  digest: Sha256;
+  status: "active" | "retired";
+  content: ContextRecordContent;
+  created: ContextWriteInfo;
+  /** The write that made this revision (a retirement, for a retired record). */
+  written: ContextWriteInfo;
+  retiredReason?: string;
+  /** Active records that supersede this one. Empty: it stands. */
+  supersededBy: string[];
+};
+
+/** One hit of a context search: a record without its body. */
+export type ContextSearchHit = Omit<ContextRecordView, "content"> & {
+  title: string;
+  scope: ContextScope;
+  tags: string[];
+  runId?: string;
+  /** A short excerpt around the matched words. */
+  snippet?: string;
+};
+
+/** GET `TEAM_API_ROUTES.context`. */
+export type ContextSearchResponse = {
+  hits: ContextSearchHit[];
+  /** Pass as `cursor` for the next page; absent on the last. */
+  next?: string;
+};
+
+/** GET `TEAM_API_ROUTES.contextRecord`. */
+export type ContextRecordResponse = {
+  record: ContextRecordView;
+  /** Oldest first. */
+  revisions: {
+    revision: number;
+    digest: Sha256;
+    status: "active" | "retired";
+    written: ContextWriteInfo;
+  }[];
+};
+
+/** POST `TEAM_API_ROUTES.context`. */
+export type ContextRecordCreate = { kind: ContextRecordKind; content: ContextRecordContent };
+
+/** POST `TEAM_API_ROUTES.contextRecord`: `expect` is the digest the writer read. */
+export type ContextRecordChange =
+  | { kind: "revise"; expect: Sha256; content: ContextRecordContent }
+  | { kind: "retire"; expect: Sha256; reason?: string };
+
+export type ContextWriteResponse = { recordId: string; revision: number; digest: Sha256 };
 
 /** POST `TEAM_API_ROUTES.loginCode`. */
 export type LoginCodeResponse = {
