@@ -30,7 +30,7 @@ import type {
   FactoryClient,
   Result,
 } from "./client.ts";
-import { NO_TEAM, NOT_FOUND, PUSH_OFF } from "./client.ts";
+import { BROWSER_FLOW_REFUSED, NO_TEAM, NOT_FOUND, PUSH_OFF } from "./client.ts";
 
 /** The routes, as the web app's `TEAM_ROUTES` restates them. */
 type Routes = {
@@ -114,6 +114,39 @@ const isConnections = (v: unknown): v is ConnectionsResponse =>
       (c.scope === "own" || c.scope === "team") &&
       isStrings(c.scopes),
   );
+
+const FLOWS = ["browser", "device"] as const;
+
+/**
+ * The connections answer with Wave 3b's optional fields kept only when they check: `flows` the
+ * known flows (absent stays absent: both, as before Wave 3b), each server's `grant` `team` or
+ * `requester` (anything else dropped: the team's).
+ */
+function connectionsOf(v: ConnectionsResponse): ConnectionsResponse {
+  const raw: unknown = (v as { flows?: unknown }).flows;
+  const flows = Array.isArray(raw) ? FLOWS.filter((f) => raw.includes(f)) : undefined;
+  return {
+    servers: v.servers.map((s) => {
+      const grant: unknown = (s as { grant?: unknown }).grant;
+      return {
+        name: s.name,
+        resource: s.resource,
+        scopes: s.scopes,
+        ...(grant === "team" || grant === "requester" ? { grant } : {}),
+      };
+    }),
+    connections: v.connections,
+    ...(flows ? { flows } : {}),
+  };
+}
+
+/** A 403 about the person (their role, a replica, not a person), not about where they are. */
+const refusesPerson = (body: unknown): boolean =>
+  isAccessError(body) &&
+  (body.code === "role_required" ||
+    body.code === "read_only_replica" ||
+    body.code === "not_a_person" ||
+    body.code === "unauthenticated");
 
 const isWriteInfo = (v: unknown): boolean =>
   isObject(v) && typeof v.at === "string" && typeof v.by === "string";
@@ -211,7 +244,11 @@ export function createTeamHttp(o: TeamHttpOptions): TeamHttp {
   }
 
   return {
-    listConnections: async () => (team ? get(o.routes.connections, isConnections) : noTeam),
+    listConnections: async () => {
+      if (!team) return noTeam;
+      const r = await get(o.routes.connections, isConnections);
+      return r.ok ? { ok: true, value: connectionsOf(r.value) } : r;
+    },
 
     async connect(
       request: ConnectRequest,
@@ -236,7 +273,14 @@ export function createTeamHttp(o: TeamHttpOptions): TeamHttp {
         if (signal?.aborted) return { ok: false, error: "Cancelled" };
         return failed(e);
       }
-      if (!res.ok) return { ok: false, error: errorOf(res.status, await bodyOf(res)) };
+      if (!res.ok) {
+        const body = await bodyOf(res);
+        // Wave 3b: the browser flow only on the coordinator host. A 403 for anything else than
+        // the caller's role or a replica is that refusal, and the device flow still works
+        if (request.flow === "browser" && res.status === 403 && !refusesPerson(body))
+          return { ok: false, error: BROWSER_FLOW_REFUSED };
+        return { ok: false, error: errorOf(res.status, body) };
+      }
       if (!res.body) return { ok: false, error: "The server sent no answer to read" };
       const out = await readConnectStream(res.body, onPrompt);
       if (!out.ok && signal?.aborted) return { ok: false, error: "Cancelled" };

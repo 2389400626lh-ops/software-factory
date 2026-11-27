@@ -1,0 +1,12 @@
+{
+  "name": "Factory",
+  "short_name": "Factory",
+  "description": "The software factory: runs, approvals and the Inbox.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#3b82f6",
+  "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

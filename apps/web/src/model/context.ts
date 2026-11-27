@@ -230,3 +230,34 @@ export function staleText(current?: number): string {
     current !== undefined ? ` (it is now at revision ${current})` : ""
   }. Nothing was saved. Read the current revision below, then save again to replace it, or cancel.`;
 }
+
+/**
+ * A write the factory refused as stale (409 `stale_revision`, P2-R3c H3): the digest it named, and
+ * the one the factory said is current (empty when it didn't say).
+ */
+export type StaleWrite = { sent: string; current: string };
+
+/** Where a write stands: which digest it may name now, or why it may not be sent yet. */
+export type WriteGate =
+  | { ok: true; expect: string }
+  | { ok: false; why: "loading" | "load_failed"; error?: string };
+
+/**
+ * The digest a revise or retire names. Before any conflict, the one the person opened the form
+ * on. After a stale write, a new write waits until the screen shows a revision other than the one
+ * the refused write named, and then names exactly the shown revision's digest: never the digest
+ * from the 409 while the old revision is still on screen, and never one the person hasn't seen.
+ * A reload still in flight is `loading`; one that failed is `load_failed`, with its error.
+ */
+export function writeGate(
+  opened: string,
+  stale: StaleWrite | undefined,
+  shown: { digest: string } | undefined,
+  loadError?: string,
+): WriteGate {
+  if (!stale) return { ok: true, expect: opened };
+  if (shown && shown.digest !== stale.sent) return { ok: true, expect: shown.digest };
+  return loadError
+    ? { ok: false, why: "load_failed", error: loadError }
+    : { ok: false, why: "loading" };
+}

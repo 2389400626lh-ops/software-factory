@@ -54,18 +54,22 @@ const planRoute = createRoute({
 
 /**
  * Connections: Phase 1's screen in solo mode; in team mode the servers, your grants and the
- * team's, and the Connect flow (`?connect=<server>` opens it for that server).
+ * team's, and the Connect flow (`?connect=<server>` opens it for that server; `&scope=own|team`,
+ * from a blocked run, is whose grant that run needs).
  */
 const connectionsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/connections",
-  validateSearch: (s: Record<string, unknown>): { connect?: string } =>
+  validateSearch: (s: Record<string, unknown>): { connect?: string; scope?: "own" | "team" } =>
     typeof s.connect === "string" && /^[a-z][a-z0-9-]{0,62}$/.test(s.connect)
-      ? { connect: s.connect }
+      ? {
+          connect: s.connect,
+          ...(s.scope === "own" || s.scope === "team" ? { scope: s.scope } : {}),
+        }
       : {},
   component: function Connections() {
-    const { connect } = connectionsRoute.useSearch();
-    return <ConnectionsRoute connect={connect} />;
+    const { connect, scope } = connectionsRoute.useSearch();
+    return <ConnectionsRoute connect={connect} scope={scope} />;
   },
 });
 

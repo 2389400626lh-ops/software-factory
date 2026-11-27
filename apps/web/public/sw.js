@@ -53,6 +53,28 @@ function notificationOf(push) {
   };
 }
 
+/**
+ * Where a click may go, checked after parsing (P2-R3c L1): a URL on this app's own origin whose
+ * path is exactly the Inbox (`/`) or one run (`/runs/<run id>`), with no query or fragment.
+ * Anything else, including data on notifications shown by an older worker, opens the Inbox.
+ */
+function targetOf(raw) {
+  const inbox = new URL("/", self.location.origin).href;
+  if (typeof raw !== "string") return inbox;
+  let u;
+  try {
+    u = new URL(raw, self.location.origin);
+  } catch {
+    return inbox;
+  }
+  if (u.origin !== self.location.origin || u.search || u.hash || u.username || u.password)
+    return inbox;
+  if (u.pathname === "/") return inbox;
+  const run = /^\/runs\/([^/]+)$/.exec(u.pathname);
+  // Rebuilt from the checked parts alone: no empty "?" or "#" carried over
+  return run && RUN_ID.test(run[1]) ? new URL(`/runs/${run[1]}`, self.location.origin).href : inbox;
+}
+
 self.addEventListener("install", () => {
   self.skipWaiting();
 });
@@ -68,9 +90,9 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const raw = event.notification.data?.path;
-  const path = typeof raw === "string" && raw.startsWith("/") && !raw.startsWith("//") ? raw : "/";
-  const url = new URL(path, self.location.origin).href;
+  const url = targetOf(event.notification.data?.path);
+  // Checked once more where it is used: never a window on another origin
+  if (new URL(url).origin !== self.location.origin) return;
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((tabs) => {
       for (const tab of tabs) {
