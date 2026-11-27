@@ -1,0 +1,360 @@
+import { createHmac } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createPushIntake, openPushAdmissionStore } from "@agentrail/intake";
+import type { DirectoryView, EffectRequest, WorkItemRequest } from "@agentrail/workflow";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  createLinearClient,
+  createLinearEffectors,
+  createLinearSessionAdapter,
+  pollLinearSessions,
+} from "../src/index.ts";
+import {
+  appUserId,
+  created,
+  graphqlPrompt,
+  graphqlSession,
+  organizationId,
+  page,
+  person,
+  prompted,
+  prompter,
+  rateError,
+  sourceId,
+} from "./fixtures/linear.ts";
+
+const installation = { organizationId, appUserId };
+const appActor = { viewer: { id: appUserId, app: true }, organization: { id: organizationId } };
+const secret = "test-token-linear-webhook";
+const start = Date.parse(created.createdAt);
+const signal = new AbortController().signal;
+const cleanup: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
+  for (const close of cleanup.splice(0).reverse()) await close();
+});
+
+async function fakeGraphql(
+  handle: (
+    operation: string,
+    variables: Record<string, unknown>,
+    response: ServerResponse,
+  ) => unknown,
+) {
+  const operations: string[] = [];
+  const server = createServer(async (message, response) => {
+    try {
+      expect(message.headers.authorization).toBe("Bearer test-token-linear-app");
+      const chunks: Buffer[] = [];
+      for await (const chunk of message) chunks.push(chunk);
+      const { query, variables } = JSON.parse(Buffer.concat(chunks).toString());
+      const operation = /^(?:query|mutation) (\w+)/.exec(query)?.[1];
+      if (!operation) throw Error("Expected a named operation");
+      operations.push(operation);
+      const result = handle(operation, variables, response);
+      if (result !== undefined) response.end(JSON.stringify(result));
+    } catch (error) {
+      response.statusCode = 500;
+      response.end();
+      failures.push(error);
+    }
+  });
+  const failures: unknown[] = [];
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  cleanup.push(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    expect(failures).toEqual([]);
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw Error("Missing GraphQL address");
+  let now = start;
+  const options = {
+    endpoint: `http://127.0.0.1:${address.port}/graphql`,
+    token: async () => "test-token-linear-app",
+    now: () => now,
+  };
+  return {
+    operations,
+    options,
+    client: createLinearClient(options),
+    advance: (ms: number) => {
+      now += ms;
+    },
+  };
+}
+
+function signed(payload: unknown, timestamp = start) {
+  const body = Buffer.from(JSON.stringify(payload));
+  return {
+    sourceId,
+    transport: "webhook" as const,
+    receivedAt: timestamp,
+    body,
+    headers: { "linear-signature": createHmac("sha256", secret).update(body).digest("hex") },
+  };
+}
+
+function observation(delivery: ReturnType<typeof signed>, now = start) {
+  const adapter = createLinearSessionAdapter(installation);
+  const verified = adapter.verify(delivery, { sourceId, secrets: [secret] }, now);
+  if (!verified.ok) throw Error(verified.message);
+  const parsed = adapter.parse(verified.delivery);
+  if (!parsed.ok || !parsed.observations[0]) throw Error("Expected session observation");
+  return parsed.observations[0];
+}
+
+function effect(
+  name = "linear.comment",
+  params: Record<string, unknown> = { body: "Work complete" },
+): EffectRequest {
+  return {
+    effect: name,
+    idempotencyKey: "run-example:progress:1",
+    runId: "run-example",
+    stage: { id: "progress", attempt: 1 },
+    workItem: {
+      id: "work-example",
+      source: { type: "linear.agent_session_created", externalId: graphqlSession.id },
+      title: "Fix the keyboard shortcut",
+      requester: { kind: "user", id: "test.user" },
+      domain: "software",
+      createdAt: created.createdAt,
+    },
+    params,
+  };
+}
+
+describe("Linear app session intake", () => {
+  it("checks the signed installation and uses the prompt author", () => {
+    const adapter = createLinearSessionAdapter(installation);
+    const secrets = { sourceId, secrets: [secret] };
+    expect(
+      adapter.verify(signed({ ...created, appUserId: person.id }), secrets, start),
+    ).toMatchObject({ ok: false });
+    const tampered = signed(created);
+    tampered.body = Buffer.from(JSON.stringify(prompted));
+    expect(adapter.verify(tampered, secrets, start)).toMatchObject({
+      ok: false,
+      code: "bad_signature",
+    });
+    expect(adapter.verify(signed(created), secrets, start + 60_001)).toMatchObject({
+      ok: false,
+      code: "stale",
+    });
+    expect(observation(signed(prompted))).toMatchObject({
+      type: "linear.agent_session_prompted",
+      body: "Please add a regression test.",
+      actor: { identity: { kind: "linear", user: prompter.id, organization: organizationId } },
+    });
+  });
+
+  it("paginates and deduplicates webhook and poll observations through shared admission", async () => {
+    const api = await fakeGraphql((operation, variables) => {
+      if (operation === "PollSessions")
+        return {
+          data: {
+            ...appActor,
+            agentSessions: variables.after ? page([graphqlSession]) : page([], "next"),
+          },
+        };
+      if (operation === "PollPrompts")
+        return { data: { ...appActor, agentActivities: page([graphqlPrompt]) } };
+      throw Error("Unexpected operation");
+    });
+    api.advance(10_000);
+    const webhook = observation(signed(created));
+    const followup = observation(signed(prompted));
+    const polling = pollLinearSessions(
+      api.client,
+      { ...installation, sourceId, since: start, through: api.options.now() },
+      signal,
+    );
+    const compiled = createPushIntake({
+      sources: [{ id: sourceId, type: webhook.type, workflow: "dev.fix" }],
+    });
+    if (!compiled.ok) throw Error(compiled.error.join(", "));
+    const directory: Pick<DirectoryView, "resolve" | "roles"> = {
+      resolve: (identity) => ({
+        kind: "user",
+        id:
+          identity.kind === "linear" && identity.user === person.id ? "test.user" : "unknown.user",
+      }),
+      roles: (principal) => (principal.id === "test.user" ? ["requester"] : []),
+    };
+    const requests: WorkItemRequest[] = [];
+    const coordinator = {
+      recordIntake: async () => ({ ok: true as const, value: undefined }),
+      submitWorkItem: async (request: WorkItemRequest) => {
+        requests.push(request);
+        return { ok: true as const, value: { workItemId: "item", runId: "run", duplicate: false } };
+      },
+    };
+    const root = mkdtempSync(join(tmpdir(), "sf-p2-27-"));
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const path = join(root, "admissions");
+    const store = openPushAdmissionStore(path);
+    expect(
+      await compiled.value.recordAndSubmit(webhook, directory, coordinator, store),
+    ).toMatchObject({ ok: true });
+    const polled = await polling;
+    if (!polled.ok) throw Error(polled.error.message);
+    expect(polled.value.map((event) => event.deliveryId)).toEqual([
+      webhook.deliveryId,
+      followup.deliveryId,
+    ]);
+    expect(polled.value[1]?.actor?.identity).toEqual(followup.actor?.identity);
+    const first = polled.value[0];
+    if (!first) throw Error("Missing session");
+    expect(
+      await compiled.value.recordAndSubmit(
+        first,
+        directory,
+        coordinator,
+        openPushAdmissionStore(path),
+      ),
+    ).toMatchObject({ ok: true });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      body: created.promptContext,
+      requester: { id: "test.user" },
+    });
+  });
+});
+
+describe("Linear app progress effects", () => {
+  for (const delay of [0, 90_000]) {
+    it(`finds a comment after a lost response and a ${delay} ms commit delay`, async () => {
+      let saved: { id: unknown; issue: { id: string }; url: string } | undefined;
+      let visibleAt = Infinity;
+      const api = await fakeGraphql((operation, variables, response) => {
+        if (operation === "ProgressSession")
+          return { data: { ...appActor, agentSession: graphqlSession } };
+        if (operation === "FindComment")
+          return {
+            data: {
+              comments: page(saved && visibleAt <= api.options.now() ? [saved] : []),
+            },
+          };
+        if (operation === "CreateComment") {
+          const input = variables.input as Record<string, unknown>;
+          saved = {
+            id: input.id,
+            issue: graphqlSession.issue,
+            url: "https://linear.app/example/comment",
+          };
+          visibleAt = api.options.now() + delay;
+          response.destroy();
+          return;
+        }
+        throw Error("Unexpected operation");
+      });
+      const comment = createLinearEffectors(api.client, installation).find(
+        (entry) => entry.name === "linear.comment",
+      );
+      if (!comment) throw Error("Missing comment effector");
+      expect(comment.guarantee).toBe("lookup");
+      expect(await comment.apply(effect(), signal)).toMatchObject({
+        ok: false,
+        error: { code: "linear_unavailable" },
+        retryable: true,
+      });
+      api.advance(120_000);
+      const restarted = createLinearEffectors(createLinearClient(api.options), installation).find(
+        (entry) => entry.name === "linear.comment",
+      );
+      expect(await restarted?.apply(effect(), signal)).toMatchObject({
+        ok: true,
+        result: { commentId: saved?.id },
+      });
+      expect(api.operations.filter((name) => name === "CreateComment")).toHaveLength(1);
+    });
+  }
+
+  it("honors Retry-After across attempts without sending a write after a failed lookup", async () => {
+    let limited = true;
+    const api = await fakeGraphql((operation, variables, response) => {
+      if (operation === "FindComment" && limited) {
+        limited = false;
+        response.statusCode = 429;
+        response.setHeader("Retry-After", "20");
+        return rateError;
+      }
+      if (operation === "ProgressSession")
+        return { data: { ...appActor, agentSession: graphqlSession } };
+      if (operation === "FindComment") return { data: { comments: page([]) } };
+      const input = variables.input as Record<string, unknown>;
+      return {
+        data: {
+          commentCreate: {
+            success: true,
+            comment: { id: input.id, url: "https://linear.app/example/comment" },
+          },
+        },
+      };
+    });
+    const comment = createLinearEffectors(api.client, installation)[0];
+    expect(await comment?.apply(effect(), signal)).toMatchObject({
+      ok: false,
+      error: { code: "linear_rate_limited" },
+    });
+    api.advance(19_999);
+    expect(await comment?.apply(effect(), signal)).toMatchObject({
+      ok: false,
+      error: { code: "linear_rate_limited" },
+    });
+    expect(api.operations).toEqual(["ProgressSession", "FindComment"]);
+    api.advance(1);
+    expect(await comment?.apply(effect(), signal)).toMatchObject({ ok: true });
+    expect(api.operations.at(-1)).toBe("CreateComment");
+  });
+
+  it("keeps a partial GraphQL lookup retryable when it cannot prove absence", async () => {
+    const api = await fakeGraphql((operation) => {
+      if (operation === "ProgressSession")
+        return { data: { ...appActor, agentSession: graphqlSession } };
+      if (operation === "FindComment")
+        return { data: { comments: page([]) }, errors: [{ message: "Lookup failed" }] };
+      throw Error("Lookup failure must prevent writes");
+    });
+    const comment = createLinearEffectors(api.client, installation)[0];
+    expect(await comment?.apply(effect(), signal)).toMatchObject({
+      ok: false,
+      error: { code: "linear_bad_response" },
+      retryable: true,
+    });
+    expect(api.operations).toEqual(["ProgressSession", "FindComment"]);
+  });
+
+  it("emits one thought activity and returns the same result on replay", async () => {
+    let activity: { id: unknown; agentSession: { id: string } } | undefined;
+    const api = await fakeGraphql((operation, variables) => {
+      if (operation === "ProgressSession")
+        return { data: { ...appActor, agentSession: graphqlSession } };
+      if (operation === "FindActivity")
+        return { data: { agentActivities: page(activity ? [activity] : []) } };
+      if (operation !== "CreateActivity") throw Error("Unexpected operation");
+      const input = variables.input as Record<string, unknown>;
+      expect(input).toMatchObject({
+        agentSessionId: graphqlSession.id,
+        content: { type: "thought", body: "Factory accepted the request." },
+      });
+      activity = { id: input.id, agentSession: { id: graphqlSession.id } };
+      return { data: { agentActivityCreate: { success: true, agentActivity: activity } } };
+    });
+    const effector = createLinearEffectors(api.client, installation)[1];
+    const request = effect("linear.agent_activity", {
+      type: "thought",
+      body: "Factory accepted the request.",
+    });
+    const first = await effector?.apply(request, signal);
+    expect(first).toMatchObject({ ok: true, result: { activityId: activity?.id } });
+    expect(await effector?.apply(request, signal)).toEqual(first);
+    expect(api.operations.filter((name) => name === "CreateActivity")).toHaveLength(1);
+  });
+});

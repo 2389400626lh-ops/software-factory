@@ -249,6 +249,14 @@
         "yaml": "2.9.1",
       },
     },
+    "packages/linear": {
+      "name": "@agentrail/linear",
+      "version": "0.0.0",
+      "dependencies": {
+        "@agentrail/intake": "workspace:*",
+        "@agentrail/workflow": "workspace:*",
+      },
+    },
     "packages/mcp-gateway": {
       "name": "@agentrail/mcp-gateway",
       "version": "0.0.0",
@@ -464,6 +472,8 @@
     "@agentrail/judge": ["@agentrail/judge@workspace:packages/judge"],
 
     "@agentrail/ledger": ["@agentrail/ledger@workspace:packages/ledger"],
+
+    "@agentrail/linear": ["@agentrail/linear@workspace:packages/linear"],
 
     "@agentrail/mac": ["@agentrail/mac@workspace:apps/mac"],
 
