@@ -3,7 +3,6 @@ package system
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -136,21 +135,8 @@ func (n *Node) Listen(addr string) (net.Listener, error) {
 	return n.listen(ctx, st, addr)
 }
 
-func (n *Node) ListenTLS(addr string) (net.Listener, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	st, err := n.Up(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(st.CertDomains) == 0 {
-		return nil, errors.New("system Tailscale has no certificate domains")
-	}
-	ln, err := n.listen(ctx, st, addr)
-	if err != nil {
-		return nil, err
-	}
-	return tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: n.lc.GetCertificate}), nil
+func (n *Node) CertPair(ctx context.Context, domain string) ([]byte, []byte, error) {
+	return n.lc.CertPair(ctx, domain)
 }
 
 func (n *Node) listen(ctx context.Context, st *ipnstate.Status, addr string) (net.Listener, error) {
