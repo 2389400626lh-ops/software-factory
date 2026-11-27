@@ -262,14 +262,6 @@ export type RunCommand =
       outcome: OutcomeBody;
       /** What the submitted change touches, for the risk rules. */
       change?: ChangeStats;
-      /**
-       * P2-R3a H9, a fanout branch's outcome only: the latest expiry the dispatcher's renewals
-       * gave the branch's lease, in ms. Core can't fence a command on the run's stream with a
-       * branch's lease, so the decider checks it against the time of the transaction that
-       * records the outcome: at or past it, nothing is recorded (`lease_lapsed`). Required for a
-       * branch; renewals only ever move a lease later, so the lease is live at least until then.
-       */
-      leaseDeadline?: number;
     }
   | { type: "gate_events"; passId: string; events: { type: string; payload: Json }[] }
   | {
@@ -323,7 +315,8 @@ export type RunCommand =
   | { type: "preflight_recheck" }
   /**
    * Phase 2 (P2-37): a fanout branch appends a note to the run's blackboard, under the lease it
-   * holds. `previousDigest` is the revision it read; a write over another is refused.
+   * holds (core checks it in this command's transaction, `fencedBy`, P2-R3d H3). `previousDigest`
+   * is the revision it read; a write over another is refused.
    */
   | {
       type: "blackboard_append";
@@ -331,8 +324,6 @@ export type RunCommand =
       leaseId: string;
       text: string;
       previousDigest?: string;
-      /** The branch's lease's expiry when the note was admitted, as for `agent_outcome` (H9). */
-      leaseDeadline?: number;
     }
   /** Phase 2 (P2-37): the merge of a partitioned fanout's branches, through the outbox. */
   | { type: "integrate_result"; timerId: string; result: IntegrateResultBody | null }
@@ -417,10 +408,12 @@ export type Refusal = { code: string; message: string };
 export type Decision = { facts: Fact[] } | { refusal: Refusal };
 
 /**
- * A fanout branch's command whose lease had run out by the time of the transaction deciding it
- * (P2-R3a H9). Not an `ActionRefusal`: the run domain aborts that transaction instead of
- * recording a refusal (`LeaseLapsed`), so no receipt says it was decided, and the dispatcher
- * answers `stale_fence`.
+ * A fanout branch's command whose branch no longer held that lease by the time of the transaction
+ * deciding it (P2-R3a H9, P2-R3d H3): the branch was canceled, reclaimed, or given to another
+ * lease. Core has already checked the lease's own row in that transaction (its exact fence and its
+ * current expiry, `fencedBy`); this is the run's half. Not an `ActionRefusal`: the run domain
+ * aborts that transaction instead of recording a refusal (`LeaseLapsed`), so no receipt says it
+ * was decided, and the dispatcher answers `stale_fence`.
  */
 export const LEASE_LAPSED = "lease_lapsed";
 
@@ -430,11 +423,6 @@ export class LeaseLapsed extends Error {
     super(message);
     this.name = "LeaseLapsed";
   }
-}
-
-/** Whether a branch's command came while its lease was live: before its deadline, by `now`. */
-function leaseHolds(m: M, deadline: unknown): boolean {
-  return typeof deadline === "number" && Number.isFinite(deadline) && m.now < deadline;
 }
 
 // ─── The working copy ─────────────────────────────────────────────────────────────────────────
@@ -2896,14 +2884,19 @@ function recordBranchArtifact(
   });
 }
 
-/** A branch's attempt reported. Its lease goes; what happens next is the branch's alone. */
+/**
+ * A branch's attempt reported. Its lease goes; what happens next is the branch's alone. Core
+ * admitted the report under the branch's lease row in this transaction (its fence and its current
+ * expiry); a branch that no longer holds that lease here (a cancel, a reclaim, a newer lease)
+ * records nothing, and no receipt says it did (P2-R3d H3).
+ */
 function onBranchOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
   const at = branchIn(m, cmd.stage);
-  if (at?.b.phase !== "leased" || at.b.lease?.leaseId !== cmd.leaseId) return;
-  // The branch's lease, checked in this transaction (H9): the run's row still names it after its
-  // deadline passed, until a sweep records the expiry, so the deadline decides.
-  if (!leaseHolds(m, cmd.leaseDeadline))
-    refuse(LEASE_LAPSED, `The lease ${cmd.leaseId} ran out before its report was recorded.`);
+  if (at?.b.phase !== "leased" || at.b.lease?.leaseId !== cmd.leaseId)
+    return refuse(
+      LEASE_LAPSED,
+      `The branch no longer holds the lease ${cmd.leaseId}, so its report isn't recorded.`,
+    );
   const { def, b } = at;
   const body = branchAgent(def);
   const o = cmd.outcome;
@@ -3429,16 +3422,22 @@ function cancelBranches(m: M) {
  */
 function appendNote(m: M, cmd: Extract<RunCommand, { type: "blackboard_append" }>) {
   const at = branchIn(m, cmd.stage);
-  if (at?.def.share !== "blackboard")
-    refuse(
-      "not_applicable",
-      "Only a running branch of a fanout that shares a blackboard writes to it.",
+  // A branch that isn't running any more (its run ended, its fanout moved on) holds no lease.
+  if (at === undefined)
+    return refuse(
+      LEASE_LAPSED,
+      `The branch no longer holds the lease ${cmd.leaseId}, so its note isn't recorded.`,
     );
-  const { b } = at as NonNullable<typeof at>;
+  if (at.def.share !== "blackboard")
+    refuse("not_applicable", "Only a branch of a fanout that shares a blackboard writes to it.");
+  const { b } = at;
+  // Core admitted the note under the branch's lease row in this transaction (P2-R3d H3); the
+  // branch must still hold that lease here, or nothing is recorded and no receipt is written.
   if (b.phase !== "leased" || b.lease?.leaseId !== cmd.leaseId)
-    refuse("not_applicable", "Only the branch's current lease writes to the blackboard.");
-  if (!leaseHolds(m, cmd.leaseDeadline))
-    refuse(LEASE_LAPSED, `The lease ${cmd.leaseId} ran out before its note was recorded.`);
+    refuse(
+      LEASE_LAPSED,
+      `The branch no longer holds the lease ${cmd.leaseId}, so its note isn't recorded.`,
+    );
   const text = typeof cmd.text === "string" ? cmd.text.trim() : "";
   if (text === "") refuse("reason_required", "A note needs text.");
   if (text.length > 2000) refuse("invalid_decision", "A note is at most 2000 characters.");
@@ -4166,10 +4165,19 @@ export function decideRun(
         break;
       }
       case "agent_outcome":
-        if (m.s && !TERMINAL.has(m.s.status)) {
-          if (body.stage.branch !== undefined) onBranchOutcome(m, body);
-          else onOutcome(m, body);
-        }
+        // A branch's report is recorded only while its branch holds the lease, whatever the run
+        // did meanwhile: one for a run that ended (a cancel) is refused, with nothing recorded and
+        // no receipt (P2-R3d H3).
+        if (body.stage.branch !== undefined) {
+          if (!m.s)
+            return {
+              refusal: {
+                code: LEASE_LAPSED,
+                message: "There is no such run: nothing is recorded.",
+              },
+            };
+          onBranchOutcome(m, body);
+        } else if (m.s && !TERMINAL.has(m.s.status)) onOutcome(m, body);
         break;
       case "lease_conflict":
         // Recorded whatever the run's state: both results are kept and shown.

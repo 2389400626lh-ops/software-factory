@@ -1,0 +1,306 @@
+/**
+ * P2-R3d's dispatcher findings (Wave 3c, P2-F58), through the dispatcher's `WorkerService` with
+ * the fake git proxy, data plane, model tokens and broker, and the coordinator's clocks driven by
+ * the test (dispatch-harness.ts):
+ *
+ * - H3: a branch's report and a blackboard note are admitted in the transaction that commits
+ *   them, against the branch lease's exact fence, its current durable expiry and the run's active
+ *   branch. One that no longer holds its lease gets no success receipt and no accepted head; a
+ *   valid renewal made meanwhile counts; an identical retry of what was accepted gets its first
+ *   answer.
+ * - M6: an attempt whose profile names MCP servers goes only where it can run with MCP: a pool
+ *   that offers Docker (the egress gateway's sandboxes), a worker that offers Docker too.
+ * - L1: a branch's request carries the blackboard's newest page, and the cursor of older notes.
+ * - R3e N1 (the dispatcher's half): a run held for a worker (`heldFor`) is claimed only by that
+ *   worker's `claimRun`.
+ */
+import type { FactoryEvent } from "@agentrail/contracts";
+import { describe, expect, it } from "vitest";
+import {
+  type ChangeStats,
+  type CompiledFactory,
+  canonical,
+  compileFactory,
+  type FactoryDocument,
+  type GitChange,
+  sha256Hex,
+} from "../../src/index.ts";
+import { type Coordinator, coordinatorFor, ofType, type Worker } from "../dispatch-harness.ts";
+import { factoryYaml, loadAgent, runnerYaml } from "../fixture.ts";
+
+const sha = (n: number) => n.toString(16).padStart(40, "0");
+const TTL = 6_000;
+
+const agentStage = {
+  kind: "agent",
+  agent: "implementer",
+  permissions: "workspace_write",
+  outputs: ["change"],
+};
+
+const workflow = (name: string, stages: unknown[]): FactoryDocument => ({
+  file: `.factory/workflows/${name}.yaml`,
+  data: {
+    apiVersion: "factory/v1beta1",
+    kind: "WorkflowTemplate",
+    metadata: { name, version: 1 },
+    spec: { artifacts: { change: { type: "git/change" } }, stages },
+  },
+});
+
+const fanout = workflow("acme.fanout", [
+  {
+    id: "generate",
+    kind: "fanout",
+    width: 2,
+    share: "blackboard",
+    stage: agentStage,
+    select: { strategy: "best_by", by: "-diff.lines" },
+  },
+]);
+
+async function factory(docs: FactoryDocument[] = [], pools?: unknown): Promise<CompiledFactory> {
+  const r = await compileFactory(
+    [
+      factoryYaml({
+        pools: pools ?? {
+          local: {
+            providers: [{ type: "docker", isolation: "container" }],
+            max_concurrent_runs: 4,
+          },
+        },
+      }),
+      runnerYaml,
+      fanout,
+      ...docs,
+    ],
+    { loadAgent },
+  );
+  if (!r.ok) throw new Error(JSON.stringify(r.error));
+  return r.value;
+}
+
+async function start(workflowName = "acme.fanout", f?: CompiledFactory) {
+  const c = await coordinatorFor({
+    factory: f ?? (await factory()),
+    workflow: workflowName,
+    ttlMs: TTL,
+  });
+  const alice = c.worker("alice-mbp");
+  const bob = c.worker("bob-mbp");
+  await alice.hello();
+  await bob.hello();
+  return { c, alice, bob };
+}
+
+let runs = 0;
+async function submit(c: Coordinator, workflowName: string) {
+  runs += 1;
+  const runId = await c.t.submit({
+    workflow: workflowName,
+    dedupeKey: `acme/app#${900 + runs}`,
+    source: { type: "github.issue", externalId: `#${900 + runs}`, deliveryId: `r3d-${runs}` },
+  });
+  await c.t.drain();
+  return runId;
+}
+
+const STATS: ChangeStats = { paths: ["src/a.ts"], linesChanged: 3, filesChanged: 1 };
+
+/**
+ * The change statistics read for `branch`'s change: unknown until its `at`-th read, when `then`
+ * runs first. A decision's preparation (`prepare`) reads every branch's change whose statistics
+ * aren't cached yet, so `then` runs while a sibling's command is being prepared, before the
+ * transaction that records it.
+ */
+function onRead(c: Coordinator, branch: string, at: number, then: () => unknown) {
+  let reads = 0;
+  c.t.engine.options.describeChange = async (git: GitChange) => {
+    if (!git.ref.endsWith(`/${branch}`)) return STATS;
+    reads += 1;
+    if (reads < at) return undefined;
+    if (reads === at) await then();
+    return STATS;
+  };
+}
+
+const branchEvents = (all: FactoryEvent[], type: string, branch: string) =>
+  all.filter(
+    (e) =>
+      e.type === type &&
+      ((e.payload as { stage?: { branch?: string } }).stage?.branch === branch ||
+        (e.payload as { branch?: string }).branch === branch),
+  );
+
+/** The command key a note's write is recorded under (dispatch.ts, `blackboard.append`). */
+const noteKey = (leaseId: string, text: string, previous?: string) =>
+  `note:${leaseId}:${sha256Hex(canonical([text, previous ?? null]))}`;
+
+const cancel = (c: Coordinator, runId: string) =>
+  c.t.act(runId, { kind: "cancel" }, { kind: "user", id: "requester" });
+
+/** b2 reported first, so its change is the one b1's report reads again while it is prepared. */
+async function twoBranches() {
+  const { c, alice, bob } = await start();
+  const runId = await submit(c, "acme.fanout");
+  const a = await alice.assigned("a-1");
+  const b = await bob.assigned("b-1");
+  return { c, alice, bob, runId, a, b };
+}
+
+describe("R3d H3: a branch's report is admitted against its lease in the transaction that records it", () => {
+  it("refuses a report whose run was canceled while it was prepared: no receipt, no head", async () => {
+    const { c, alice, bob, runId, a, b } = await twoBranches();
+    onRead(c, "b2", 2, async () => {
+      expect((await cancel(c, runId)).ok).toBe(true);
+    });
+    c.git.push(b.access.git?.id ?? "", b.request.pushRef ?? "", sha(2));
+    expect((await bob.report(b.lease.fence, bob.change(b.request, sha(2)))).ok).toBe(true);
+    c.git.push(a.access.git?.id ?? "", a.request.pushRef ?? "", sha(1));
+    // b1's lease is live throughout: only the run moved on, while the report was prepared.
+    const report = await alice.report(a.lease.fence, alice.change(a.request, sha(1)));
+    expect(report).toMatchObject({ ok: false, error: { code: "stale_fence" } });
+    expect(await c.t.engine.core.receipt(`outcome:${a.lease.leaseId}`)).toBeUndefined();
+    expect(await c.dispatcher.acceptedHead(runId, a.request.pushRef ?? "")).toBeUndefined();
+    const all = await c.t.events(runId);
+    expect(branchEvents(all, "stage.submitted", "b1")).toHaveLength(0);
+    // A retry is refused the same way: nothing says the report was accepted.
+    expect(await alice.report(a.lease.fence, alice.change(a.request, sha(1)))).toMatchObject({
+      ok: false,
+      error: { code: "stale_fence" },
+    });
+    expect((await c.t.checkLog()).matches).toBe(true);
+  });
+
+  it("refuses a report whose branch was handed to another worker while it was prepared", async () => {
+    const { c, alice, bob, runId, a, b } = await twoBranches();
+    const carol = c.worker("carol-mbp");
+    await carol.hello();
+    let reassigned: Awaited<ReturnType<Worker["assigned"]>> | undefined;
+    onRead(c, "b2", 2, async () => {
+      // b1's lease runs out, the sweep reclaims it, and Carol is given the branch again.
+      c.clock.now += TTL + 1_000;
+      await c.sweep();
+      reassigned = await carol.assigned("c-1");
+    });
+    c.git.push(b.access.git?.id ?? "", b.request.pushRef ?? "", sha(2));
+    expect((await bob.report(b.lease.fence, bob.change(b.request, sha(2)))).ok).toBe(true);
+    c.git.push(a.access.git?.id ?? "", a.request.pushRef ?? "", sha(1));
+    const report = await alice.report(a.lease.fence, alice.change(a.request, sha(1)));
+    expect(report).toMatchObject({ ok: false, error: { code: "stale_fence" } });
+    expect(reassigned?.lease.fence.stream).toBe(a.lease.fence.stream);
+    expect(reassigned?.lease.fence.epoch).toBeGreaterThan(a.lease.fence.epoch);
+    expect(await c.t.engine.core.receipt(`outcome:${a.lease.leaseId}`)).toBeUndefined();
+    const all = await c.t.events(runId);
+    expect(branchEvents(all, "stage.submitted", "b1")).toHaveLength(0);
+    // Carol's lease is the branch's, and her report is the one recorded.
+    if (!reassigned) throw new Error("no reassignment");
+    c.git.push(reassigned.access.git?.id ?? "", reassigned.request.pushRef ?? "", sha(3));
+    expect(
+      (await carol.report(reassigned.lease.fence, carol.change(reassigned.request, sha(3)))).ok,
+    ).toBe(true);
+    expect((await c.dispatcher.acceptedHead(runId, a.request.pushRef ?? ""))?.sha).toBe(sha(3));
+    expect((await c.t.checkLog()).matches).toBe(true);
+  });
+
+  it("admits a report whose lease its worker renewed while it was prepared, past the report's own renewal", async () => {
+    const { c, alice, bob, runId, a, b } = await twoBranches();
+    onRead(c, "b2", 2, async () => {
+      // The report's hold renewed the lease once, when it started; its timers don't fire. The
+      // worker's own heartbeat renews it, then the clock passes the hold's renewal.
+      c.clock.now += TTL - 1_000;
+      expect((await alice.renew(a.lease.fence)).ok).toBe(true);
+      c.clock.now += 2_000;
+    });
+    c.git.push(b.access.git?.id ?? "", b.request.pushRef ?? "", sha(2));
+    expect((await bob.report(b.lease.fence, bob.change(b.request, sha(2)))).ok).toBe(true);
+    c.git.push(a.access.git?.id ?? "", a.request.pushRef ?? "", sha(1));
+    const report = await alice.report(a.lease.fence, alice.change(a.request, sha(1)));
+    expect(report).toEqual({ ok: true, value: { leaseId: a.lease.leaseId, duplicate: false } });
+    const all = await c.t.events(runId);
+    expect(branchEvents(all, "stage.submitted", "b1")).toHaveLength(1);
+    expect((await c.dispatcher.acceptedHead(runId, a.request.pushRef ?? ""))?.sha).toBe(sha(1));
+    expect((await c.t.checkLog()).matches).toBe(true);
+  });
+
+  it("answers an identical retry of an accepted report with its first answer, after the lease ended and the run moved on", async () => {
+    const { c, alice, runId, a } = await twoBranches();
+    c.git.push(a.access.git?.id ?? "", a.request.pushRef ?? "", sha(1));
+    const outcome = alice.change(a.request, sha(1));
+    expect((await alice.report(a.lease.fence, outcome)).ok).toBe(true);
+    const receipt = await c.t.engine.core.receipt(`outcome:${a.lease.leaseId}`);
+    // The receipt names the worker that holds the branch's lease.
+    expect(receipt?.worker).toBe("alice-mbp");
+    expect(receipt?.events.length).toBeGreaterThan(0);
+    expect((await cancel(c, runId)).ok).toBe(true);
+    c.clock.now += TTL * 3;
+    expect(await alice.report(a.lease.fence, outcome)).toEqual({
+      ok: true,
+      value: { leaseId: a.lease.leaseId, duplicate: true },
+    });
+    // Other bytes under the same lease are refused, and someone else's worker gets nothing.
+    expect(await alice.report(a.lease.fence, alice.change(a.request, sha(9)))).toMatchObject({
+      ok: false,
+      error: { code: "invalid_report" },
+    });
+    expect(await c.worker("bob-mbp").report(a.lease.fence, outcome)).toMatchObject({
+      ok: false,
+      error: { code: "not_allowed" },
+    });
+  });
+});
+
+describe("R3d H3: a blackboard note is admitted the same way", () => {
+  it("refuses a note whose run was canceled while it was prepared, with no receipt", async () => {
+    const { c, bob, runId, a, b } = await twoBranches();
+    // The note's preview reads b2's change once (read 2), its command's preparation again (3).
+    onRead(c, "b2", 3, async () => {
+      expect((await cancel(c, runId)).ok).toBe(true);
+    });
+    c.git.push(b.access.git?.id ?? "", b.request.pushRef ?? "", sha(2));
+    expect((await bob.report(b.lease.fence, bob.change(b.request, sha(2)))).ok).toBe(true);
+    const text = "The tokenizer is the hot path.";
+    const note = await c.dispatcher.blackboard.append("alice-mbp", a.lease.fence, { text });
+    expect(note).toMatchObject({ ok: false, error: { code: "stale_fence" } });
+    expect(await c.t.engine.core.receipt(noteKey(a.lease.leaseId, text))).toBeUndefined();
+    expect(ofType(await c.t.events(runId), "blackboard.note_appended")).toHaveLength(0);
+    expect((await c.t.checkLog()).matches).toBe(true);
+  });
+
+  it("refuses a note under a lease the coordinator handed back while it was prepared", async () => {
+    const { c, bob, a, b, runId } = await twoBranches();
+    onRead(c, "b2", 3, async () => {
+      // Core's lease row ends (as a release or a close ends it); the run's row still names it.
+      expect((await c.t.engine.core.leases.release(a.lease.fence)).ok).toBe(true);
+    });
+    c.git.push(b.access.git?.id ?? "", b.request.pushRef ?? "", sha(2));
+    expect((await bob.report(b.lease.fence, bob.change(b.request, sha(2)))).ok).toBe(true);
+    const text = "Seen: the cache misses on cold start.";
+    const note = await c.dispatcher.blackboard.append("alice-mbp", a.lease.fence, { text });
+    expect(note).toMatchObject({ ok: false, error: { code: "stale_fence" } });
+    expect(await c.t.engine.core.receipt(noteKey(a.lease.leaseId, text))).toBeUndefined();
+    expect(ofType(await c.t.events(runId), "blackboard.note_appended")).toHaveLength(0);
+  });
+
+  it("records a note whose lease was renewed while it was prepared, and answers its retry the same", async () => {
+    const { c, alice, bob, a, b, runId } = await twoBranches();
+    onRead(c, "b2", 3, async () => {
+      c.clock.now += TTL - 1_000;
+      expect((await alice.renew(a.lease.fence)).ok).toBe(true);
+      c.clock.now += 2_000;
+    });
+    c.git.push(b.access.git?.id ?? "", b.request.pushRef ?? "", sha(2));
+    expect((await bob.report(b.lease.fence, bob.change(b.request, sha(2)))).ok).toBe(true);
+    const text = "Profile: 61% in quote scanning.";
+    const first = await c.dispatcher.blackboard.append("alice-mbp", a.lease.fence, { text });
+    expect(first.ok).toBe(true);
+    expect((await c.t.engine.core.receipt(noteKey(a.lease.leaseId, text)))?.worker).toBe(
+      "alice-mbp",
+    );
+    c.clock.now += TTL * 3;
+    expect(await c.dispatcher.blackboard.append("alice-mbp", a.lease.fence, { text })).toEqual(
+      first,
+    );
+    expect(ofType(await c.t.events(runId), "blackboard.note_appended")).toHaveLength(1);
+  });
+});

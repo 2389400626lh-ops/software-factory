@@ -387,8 +387,9 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   }
 
   /**
-   * A fanout branch's command decided after its lease ran out (P2-R3a H9): the run domain undid
-   * its transaction (`LeaseLapsed`), and it is answered as a stale fence, as core answers one.
+   * A fanout branch's command its branch no longer held the lease for by the time its transaction
+   * decided it (P2-R3a H9, P2-R3d H3): the run domain undid that transaction (`LeaseLapsed`), and
+   * it is answered as a stale fence, as core answers one.
    */
   async function lapsed<T>(work: () => Promise<T>) {
     try {
@@ -400,31 +401,34 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   }
 
   /**
-   * A fanout branch's outcome (P2-37), under the branch's own lease. Core admits a fenced command
-   * only on its fence's stream, and a branch's lease has a key of its own while its events are
-   * the run's, so the dispatcher checks the fence live before calling this, and the decider
-   * records the outcome only while the run's branch still names that lease and the command's
-   * `leaseDeadline` is still ahead, in this command's own transaction (P2-R3a H9): a lease that
-   * ran out while this prepared is `stale-fence`, with nothing recorded. Refused unless the fence
-   * is a branch lease of the command's run and names the command's branch. `request`: as for
+   * A fanout branch's outcome or blackboard note (P2-37), under the branch's own lease (P2-R3d
+   * H3). It is admitted in the transaction that records it, as a run's own lease admits its
+   * outcome: core reads the receipt first (an identical retry gets its first answer, even after
+   * the lease ended), then the branch lease's row (its exact fence, and its current expiry, which
+   * a renewal made meanwhile moved later), and the decider records it only while the run's branch
+   * still names that lease. Anything else is `stale-fence`, with nothing recorded and no receipt.
+   * Refused unless the fence is a branch lease of the command's run that names the command's
+   * branch, and the command's lease id names the fence's generation and epoch. `request`: as for
    * `handle`.
    */
-  async function handleBranchOutcome(
-    command: Command<Json>,
-    fence: Fence,
-    request?: { digest: Sha256 },
-  ) {
-    const body = command.body as { type?: unknown; stage?: { branch?: unknown } };
+  async function handleBranch(command: Command<Json>, fence: Fence, request?: { digest: Sha256 }) {
+    const body = command.body as {
+      type?: unknown;
+      leaseId?: unknown;
+      stage?: { branch?: unknown };
+    };
     if (
-      body.type !== "agent_outcome" ||
+      (body.type !== "agent_outcome" && body.type !== "blackboard_append") ||
       !isBranchLease(fence.stream) ||
       runStreamOfLease(fence.stream) !== command.stream ||
-      fence.stream !== `${command.stream}/${String(body.stage?.branch)}`
+      fence.stream !== `${command.stream}/${String(body.stage?.branch)}` ||
+      typeof body.leaseId !== "string" ||
+      !body.leaseId.endsWith(`:g${fence.generation}e${fence.epoch}`)
     )
       return { ok: false, error: "stale-fence" } as const;
     const runId = runIdOfStream(command.stream);
     if (runId !== undefined) await prepare(runId);
-    return lapsed(() => core.handle(command, undefined, request));
+    return lapsed(() => core.handleWorker(command, fence, request));
   }
 
   return {
@@ -439,7 +443,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     describe,
     prepare,
     handle,
-    handleBranchOutcome,
+    handleBranch,
     config: (digest: string) => configs.get(digest),
     async active(): Promise<string[]> {
       return ((await core.projections("")).active as string[] | null) ?? [];

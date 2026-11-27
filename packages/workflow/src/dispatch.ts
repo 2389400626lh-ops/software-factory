@@ -609,18 +609,16 @@ export function createDispatcher(options: DispatcherOptions) {
   }
 
   /**
-   * Records an attempt's outcome under its lease. The run's own lease admits it in core, in the
-   * recording transaction. A fanout branch's lease has its own key (P2-37), which core's fence
-   * check can't take for a command on the run's stream: the lease is checked live here, under
-   * the report's hold, and the decider records the outcome only while the run's branch names this
-   * lease. While the lease is live no other can be granted for the branch, so an outcome the
-   * decider records nothing for came after the run moved on (a cancel), as it can for the run's
-   * own lease, and is answered the same way.
+   * Records an attempt's outcome under its lease, admitted in the transaction that records it.
+   * The run's own lease admits it in core. A fanout branch's lease has its own key (P2-37), which
+   * core takes for the run's stream through the run domain's `fencedBy` (P2-R3d H3): the branch
+   * lease's exact fence and its current expiry, read in that transaction, and the run's branch
+   * still naming the lease there. A report that no longer holds its lease gets no receipt, so its
+   * pending head is dropped, never accepted.
    */
   async function recordOutcome(command: Command<Json>, fence: Fence, request?: { digest: Sha256 }) {
     if (!isBranchLease(fence.stream)) return engine.handle(command, fence, request);
-    if (!(await live(fence)).live) return { ok: false, error: "stale-fence" } as const;
-    return engine.handleBranchOutcome(command, fence, request);
+    return engine.handleBranch(command, fence, request);
   }
 
   /**
@@ -2657,9 +2655,6 @@ export function createDispatcher(options: DispatcherOptions) {
             leaseId,
             outcome: body,
             ...(change ? { change } : {}),
-            // A branch's lease is checked by the decider, in the recording transaction, against
-            // the latest expiry this hold's renewals gave it (P2-R3a H9).
-            ...(isBranchLease(fence.stream) ? { leaseDeadline: held.expires } : {}),
           } as unknown as Json,
         },
         fence,
@@ -2920,8 +2915,9 @@ export function createDispatcher(options: DispatcherOptions) {
         // The receipt before the fence (ADR-0018): the same bytes get the first answer, even
         // after the lease ended; other bytes under this lease are refused.
         const receipt = await core.receipt(`outcome:${rec.leaseId}`);
-        // A branch's report was recorded on the run's stream, so its receipt names no worker;
-        // its request digest names the worker and the fence (P2-37).
+        // A branch's report is recorded under its lease, so its receipt names the worker (P2-R3d
+        // H3). One recorded before that names none; its request digest names the worker and the
+        // fence (P2-37).
         const by =
           receipt?.worker === worker ||
           (receipt?.worker === undefined && isBranchLease(rec.fence.stream));
@@ -3127,9 +3123,8 @@ export function createDispatcher(options: DispatcherOptions) {
       // even once the lease has ended (receipt first, as a report's).
       const earlier = await recorded();
       if (earlier) return earlier;
-      const state = await live(fence);
-      if (!state.live) return stale(rec, "The lease has ended.");
-      // Not a stale lease: the decider says `not_applicable` for both, and this one is final.
+      if (!(await live(fence)).live) return stale(rec, "The lease has ended.");
+      // Not a stale lease: the decider says `not_applicable` for it, and this one is final.
       if ((await engine.view(runId))?.fanout?.share !== "blackboard")
         return refuse("not_allowed", "This lease's fanout shares no blackboard.");
       const body = {
@@ -3138,8 +3133,6 @@ export function createDispatcher(options: DispatcherOptions) {
         leaseId,
         text,
         ...(previous === undefined ? {} : { previousDigest: previous }),
-        // Checked by the decider in the transaction that records the note (P2-R3a H9).
-        leaseDeadline: state.expires,
       } as const;
       const lapsedOrStale = (code: string) => code === "not_applicable" || code === LEASE_LAPSED;
       const preview = await engine.preview(runId, body, SYSTEM.scheduler);
@@ -3147,11 +3140,12 @@ export function createDispatcher(options: DispatcherOptions) {
         return lapsedOrStale(preview.refusal.code)
           ? stale(rec, preview.refusal.message)
           : refuse("invalid_report", preview.refusal.message);
-      // The receipt keeps what the worker said, not the deadline it was admitted under, so an
-      // identical retry is the same request.
-      const handled = await engine.handle(
+      // Admitted under the branch's lease in the transaction that records it (P2-R3d H3): its
+      // fence and current expiry, and the branch still holding it. The receipt keeps what the
+      // worker said, so an identical retry is the same request.
+      const handled = await engine.handleBranch(
         { key, stream: runStream(runId), actor: SYSTEM.scheduler, body: body as unknown as Json },
-        undefined,
+        fence,
         { digest: requestDigest({ worker, leaseId, note: said }) },
       );
       if (!handled.ok) {

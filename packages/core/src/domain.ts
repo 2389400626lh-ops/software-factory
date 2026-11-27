@@ -66,6 +66,14 @@ export interface Domain<C extends Json, S extends Views> {
   fired?(event: EventEnvelope): Command<C> | undefined;
   /** Explicit allowlists for worker-originated commands and replicated events. */
   workerCommand?(command: Readonly<Command<C>>): boolean;
+  /**
+   * Whether a worker's command may be admitted under the lease keyed `lease`, a key that isn't
+   * the command's own stream: a fanout branch's lease (`run:<id>/b<n>`), whose work is recorded on
+   * the run's stream (P2-R3d H3). The engine then checks that lease's row, receipt first, in the
+   * transaction that decides the command, exactly as it checks a lease on the command's stream.
+   * Absent or false: a command is fenced only by a lease on its own stream.
+   */
+  fencedBy?(command: Readonly<Command<C>>, lease: string): boolean;
   acceptsPeer?(event: EventEnvelope): boolean;
   /** Payload/version check for domain events, including inbound peer events. */
   accepts(event: EventEnvelope): boolean;
