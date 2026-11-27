@@ -302,7 +302,13 @@ export function replicaBanner(node: NodeView | undefined, now: number): ReplicaB
   const age = Number.isFinite(synced) ? now - synced : undefined;
   const stale = age === undefined || age > STALE_AFTER_MS || lag > 0;
   const parts = [
-    age === undefined ? "never synced" : `synced ${ago(age)}`,
+    // A whole copy with no kept time (made before replicas kept one, or its first write failed)
+    // has synced, just not when we can say: never "never synced" for it (P2-R2e E4).
+    age !== undefined
+      ? `synced ${ago(age)}`
+      : node.baseline === "complete"
+        ? "last sync time unknown"
+        : "never synced",
     lag > 0 ? `${lag} ${lag === 1 ? "commit" : "commits"} behind` : undefined,
   ].filter((p): p is string => p !== undefined);
   return {

@@ -310,6 +310,10 @@ describe("the replica banner (ADR-0013)", () => {
     );
     expect(old?.detail).toMatch(/^synced 3 h ago/);
     expect(replicaBanner({ id: "r", role: "replica" }, NOW)?.detail).toMatch(/^never synced/);
+    // A whole copy without a kept time has synced; when is unknown (P2-R2e E4).
+    const unknown = replicaBanner({ id: "r", role: "replica", baseline: "complete" }, NOW);
+    expect(unknown?.detail).toMatch(/^last sync time unknown/);
+    expect(unknown?.state).toBe("stale");
   });
 });
 
