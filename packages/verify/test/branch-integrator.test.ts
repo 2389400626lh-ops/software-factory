@@ -132,6 +132,13 @@ describe("git branch integration", () => {
   const integrate = () =>
     integrator(proxy, upstream, scratch).integrate(fixture.request, AbortSignal.timeout(30_000));
   const target = () => git(bare, "rev-parse", "--verify", targetRef);
+  const cachePath = async () => {
+    const cache = (await readdir(scratch, { withFileTypes: true })).find(
+      (entry) => entry.isDirectory() && /^repo-.+\.git$/.test(entry.name),
+    );
+    if (!cache) throw new Error("missing bare cache");
+    return join(scratch, cache.name);
+  };
 
   it("merges two pinned commits in order and pushes only the fanout ref", async () => {
     const [first, second] = await cleanPartitions(fixture);
@@ -338,7 +345,7 @@ describe("git branch integration", () => {
     expect(await git(bare, "show", "-s", "--format=%P", targetRef)).toContain(next);
   }, 30_000);
 
-  it("gives the integration more time than the proxy session", async () => {
+  it("keeps the proxy session open for the full integration budget", async () => {
     await cleanPartitions(fixture);
     const stop = new AbortController().signal;
     const timeout = vi.spyOn(AbortSignal, "timeout");
@@ -347,10 +354,54 @@ describe("git branch integration", () => {
       merged(await integrator(proxy, upstream, scratch).integrate(fixture.request, stop));
       const session = proxy.opened[0];
       if (!session) throw new Error("missing session");
-      expect(timeout.mock.calls[0]?.[0]).toBeGreaterThan(session.expiresAt - before);
+      const budget = timeout.mock.calls[0]?.[0];
+      if (!budget) throw new Error("missing integration budget");
+      expect(session.expiresAt).toBeGreaterThanOrEqual(before + budget);
     } finally {
       timeout.mockRestore();
     }
+  }, 30_000);
+
+  it("recovers an integration fetch after a stale ref lock is swept at startup", async () => {
+    await fixture.branch(1, (work) => writeFile(join(work, "first.txt"), "initial"));
+    merged(await integrate());
+    const lock = join(await cachePath(), `refs/factory-cache/remote/${ref("b1")}.lock`);
+    await writeFile(lock, "");
+
+    await git(bare, "update-ref", "-d", ref("b1"));
+    fixture.request.branches = [];
+    fixture.request.integrationId = "integration-2";
+    await fixture.branch(1, (work) => writeFile(join(work, "first.txt"), "retried"));
+
+    await sweepGitIntegrationScratch(scratch);
+    merged(await integrate());
+    await expect(readFile(lock)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await git(bare, "show", `${targetRef}:first.txt`)).toBe("retried");
+  }, 30_000);
+
+  it("prunes packed and loose cache refs for confirmed finished runs", async () => {
+    const head = await fixture.branch(1, (work) => writeFile(join(work, "first.txt"), "first"));
+    merged(await integrate());
+    const cache = await cachePath();
+    const retained = [
+      `refs/factory-cache/commits/${head}`,
+      `refs/factory-cache/runs/active/commits/${head}`,
+      "refs/factory-cache/remote/refs/heads/factory/unknown/b1",
+      "refs/heads/unrelated",
+    ].sort();
+    for (const ref of retained) await git(cache, "update-ref", ref, head);
+    await git(cache, "pack-refs", "--all");
+    await git(
+      cache,
+      "update-ref",
+      `refs/factory-cache/remote/${ref("b1")}`,
+      fixture.request.baseSha,
+    );
+    await writeFile(join(cache, "packed-refs.lock"), "");
+
+    await sweepGitIntegrationScratch(scratch, async (id) => id === runId);
+
+    expect((await git(cache, "for-each-ref", "--format=%(refname)")).split("\n")).toEqual(retained);
   }, 30_000);
 
   it("creates the state directory before integrating", async () => {
@@ -369,14 +420,16 @@ describe("git branch integration", () => {
     const kept = join(scratch, "keep");
     const outside = await mkdtemp(join(dir, "outside-"));
     await writeFile(kept, "keep");
+    await writeFile(join(outside, "keep.lock"), "keep");
     await symlink(outside, join(scratch, "factory-integrate-link"));
-    const cache = (await readdir(scratch)).filter((name) => name.endsWith(".git"));
-    expect(cache).toHaveLength(1);
+    const cache = await cachePath();
+    await symlink(outside, join(cache, "outside"));
+    await symlink(outside, join(scratch, "repo-outside.git"));
     await sweepGitIntegrationScratch(scratch);
-    expect((await readdir(scratch)).filter((name) => name.endsWith(".git"))).toEqual(cache);
+    expect(await cachePath()).toBe(cache);
     expect(await readdir(scratch)).not.toContain(stale.slice(scratch.length + 1));
     expect(await readFile(kept, "utf8")).toBe("keep");
-    expect(await readdir(outside)).toEqual([]);
+    expect(await readdir(outside)).toEqual(["keep.lock"]);
   }, 30_000);
 
   it("replaces a previously published merge for a new id and never replays a stale push", async () => {
