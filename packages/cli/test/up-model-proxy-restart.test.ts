@@ -426,6 +426,20 @@ describe("a saved port that is taken at the restart", () => {
     expect((await ask(lane.url, lane.token)).status).toBe(200);
   });
 
+  it("names the port even when a lease's cap is past what a date can show (P2-R2e E5)", async () => {
+    const fake = provider();
+    const before = await start({ fetch: fake.fetch });
+    const huge = { ...lease(1), cap: Number.MAX_SAFE_INTEGER };
+    await mint(before.leaseTokens(source), huge);
+    const port = Number(new URL(before.url).port);
+    await stop(before);
+    await occupy(port);
+    await expect(start({ fetch: fake.fetch })).rejects.toThrow(
+      new RegExp(`port ${port} .*free port ${port} and start again`),
+    );
+    expect(ledger().port).toBe(port);
+  });
+
   it("listens elsewhere when no lease token from before the restart is live", async () => {
     let clock = Date.now();
     const lines: string[] = [];
@@ -468,5 +482,48 @@ describe("a renewal whose new expiry can't be written", () => {
     after.leaseTokens(source);
     expect(await after.registry.lookup(token)).toMatchObject({ ok: true });
     expect((await ask(after.url, token)).status).toBe(200);
+  });
+});
+
+// P2-R2e E1: a renewal read the clock three times, so one that began just before the old expiry
+// could answer ok for a token that had lapsed meanwhile, and could prune it from the ledger.
+describe("a renewal that begins just before the old expiry", () => {
+  it("is judged at one instant: answered, kept and moved, and the token works afterwards", async () => {
+    const base = Date.now();
+    let clock = base;
+    let ticking = false;
+    // Once ticking, every reading of the clock is a millisecond later than the one before.
+    const now = () => (ticking ? clock++ : clock);
+    const fake = provider();
+    const before = await start({ fetch: fake.fetch, now });
+    const tokens = before.leaseTokens(source);
+    const l = { ...lease(1, "r_1", base), expiresAt: base + 2000, cap: base + 10_000 };
+    const token = await mint(tokens, l);
+    clock = base + 1999;
+    ticking = true;
+    expect(await tokens.renew(l.id, base + 4000)).toEqual({ ok: true, value: undefined });
+    ticking = false;
+    expect(ledger().leases.map((k) => [k.id, k.expiresAt])).toEqual([[l.id, base + 4000]]);
+    expect(await before.registry.lookup(token)).toMatchObject({ ok: true });
+    // And across an immediate restart.
+    await stop(before);
+    const after = await start({ fetch: fake.fetch, now });
+    after.leaseTokens(source);
+    expect(await after.registry.lookup(token)).toMatchObject({ ok: true });
+  });
+
+  it("is refused when it begins at the old expiry", async () => {
+    const base = Date.now();
+    let clock = base;
+    const before = await start({ now: () => clock });
+    const tokens = before.leaseTokens(source);
+    const l = { ...lease(1, "r_1", base), expiresAt: base + 2000, cap: base + 10_000 };
+    await mint(tokens, l);
+    clock = base + 2000;
+    expect(await tokens.renew(l.id, base + 4000)).toMatchObject({
+      ok: false,
+      error: { code: "model_token" },
+    });
+    await stop(before);
   });
 });

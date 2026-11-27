@@ -469,10 +469,13 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
    * its request is sent. False: it couldn't be written (or mustn't be: a damaged ledger, or a
    * stopped proxy).
    */
-  function persist(): boolean {
+  function persist(renewing?: { at: number; id: string }): boolean {
     if (!leaseFile || restoring) return true;
     if (damaged !== undefined || stopped) return false;
-    const live = new Set(registry.liveLeases());
+    // A renewal in progress counts its token live at the instant it was admitted, so a clock that
+    // passes the old expiry meanwhile can't prune the record it is writing (P2-R2e E1).
+    const live = new Set(registry.liveLeases(renewing?.at));
+    if (renewing) live.add(renewing.id);
     for (const id of kept.keys()) if (!live.has(id)) kept.delete(id);
     const file: LeaseFile = {
       version: 2,
@@ -499,7 +502,13 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
         marked = true;
       } catch (error) {
         if ((error as { code?: unknown } | null)?.code === "EEXIST") marked = true;
-        else options.log?.(`model proxy: can't mark the ledger as kept: ${message(error)}`);
+        else {
+          // Without the marker a lost ledger would read as a first start and refill every account,
+          // so nothing chargeable is admitted until it is written (P2-R2e E2); the next write tries
+          // again.
+          options.log?.(`model proxy: can't mark the ledger as kept: ${message(error)}`);
+          return false;
+        }
       }
     return true;
   }
@@ -587,9 +596,12 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
     if (options.port !== undefined || wanted === undefined) throw error;
     const live = registry.liveLeases().flatMap((id) => kept.get(id) ?? []);
     if (live.length > 0) {
-      const last = new Date(Math.max(...live.map((l) => l.cap))).toISOString();
+      // A cap past what a Date holds (a huge stage limit, P2-R2e E5) still gets the port named.
+      const cap = Math.max(...live.map((l) => l.cap));
+      const by =
+        Number.isFinite(cap) && Math.abs(cap) <= 8.64e15 ? new Date(cap).toISOString() : "";
       throw new Error(
-        `the model proxy can't listen on port ${wanted} of 127.0.0.1 again (${message(error)}). Sandbox lanes started before this restart reach it only there, and ${live.length} of their lease tokens are still live, so it won't listen anywhere else: free port ${wanted} and start again (their leases end by ${last} at the latest). ${leaseFile} keeps the port.`,
+        `the model proxy can't listen on port ${wanted} of 127.0.0.1 again (${message(error)}). Sandbox lanes started before this restart reach it only there, and ${live.length} of their lease tokens are still live, so it won't listen anywhere else: free port ${wanted} and start again${by ? ` (their leases end by ${by} at the latest)` : ""}. ${leaseFile} keeps the port.`,
       );
     }
     options.log?.(
@@ -775,18 +787,23 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
         }
       },
       async renew(id, expiresAt) {
-        const next = registry.leaseRenewal(id, expiresAt);
-        if (!next)
-          return {
-            ok: false,
-            error: { code: "model_token", message: `${id} is revoked or has lapsed` },
-          };
+        // One instant for the whole renewal (P2-R2e E1): the token is live at it, and every step
+        // (the preview, the kept record, the move) is judged at it, so a clock that passes the
+        // old expiry midway can't answer ok for a token it has already let lapse.
+        const at = registry.now();
+        const lapsed = {
+          ok: false as const,
+          error: { code: "model_token", message: `${id} is revoked or has lapsed` },
+        };
+        const next = registry.leaseRenewal(id, expiresAt, at);
+        if (!next) return lapsed;
         // The new expiry is on disk before the token is moved, or neither happens (N8): a
         // restart never forgets a renewal this answered, and asking again moves it.
         const before = kept.get(id);
-        if (before && next.expiresAt !== before.expiresAt) {
+        const changed = before !== undefined && next.expiresAt !== before.expiresAt;
+        if (changed) {
           kept.set(id, next);
-          if (!persist()) {
+          if (!persist({ at, id })) {
             kept.set(id, before);
             return {
               ok: false,
@@ -797,7 +814,14 @@ export async function startModelProxy(options: ModelProxyOptions): Promise<Model
             };
           }
         }
-        registry.renewLease(id, expiresAt);
+        if (!registry.renewLease(id, expiresAt, at)) {
+          // Revoked meanwhile: the kept record goes back too, and the renewal is refused.
+          if (changed) {
+            kept.set(id, before);
+            persist();
+          }
+          return lapsed;
+        }
         return { ok: true, value: undefined };
       },
       async revoke(id) {

@@ -336,9 +336,9 @@ export class RunRegistry {
    * Moves a lease token's expiry later, never past its cap. False: no such token, or it was
    * revoked, or it has lapsed already (a renewal never revives one).
    */
-  renewLease(id: string, expiresAt: number): boolean {
+  renewLease(id: string, expiresAt: number, at = this.#now()): boolean {
     const lease = this.#leases.get(id);
-    if (!lease || lease.revoked || this.#now() >= lease.expiresAt) return false;
+    if (!lease || lease.revoked || at >= lease.expiresAt) return false;
     lease.expiresAt = Math.min(Math.max(lease.expiresAt, expiresAt), lease.cap);
     return true;
   }
@@ -346,11 +346,12 @@ export class RunRegistry {
   /**
    * What a live lease token's record would be once `renewLease(id, expiresAt)` moved it, without
    * moving it: a caller that keeps the record keeps this one first, and renews only once it is
-   * kept. Undefined where `renewLease` would refuse.
+   * kept. Undefined where `renewLease` would refuse. `at`: the instant the renewal was admitted;
+   * a caller passes the same one to every step of one renewal (P2-R2e E1).
    */
-  leaseRenewal(id: string, expiresAt: number): LeaseTokenRecord | undefined {
+  leaseRenewal(id: string, expiresAt: number, at = this.#now()): LeaseTokenRecord | undefined {
     const record = this.leaseRecord(id);
-    if (!record || this.#now() >= record.expiresAt) return undefined;
+    if (!record || at >= record.expiresAt) return undefined;
     return { ...record, expiresAt: Math.min(Math.max(record.expiresAt, expiresAt), record.cap) };
   }
 
@@ -531,9 +532,14 @@ export class RunRegistry {
     return true;
   }
 
-  /** The lease tokens that are neither revoked nor lapsed, by id. */
-  liveLeases(): string[] {
-    const now = this.#now();
+  /** The registry's clock: one reading, for a caller that needs one instant for several steps. */
+  now(): number {
+    return this.#now();
+  }
+
+  /** The lease tokens that are neither revoked nor lapsed (at `at`, default now), by id. */
+  liveLeases(at = this.#now()): string[] {
+    const now = at;
     return [...this.#leases.values()]
       .filter((l) => !l.revoked && now < l.expiresAt)
       .map((l) => l.id);
