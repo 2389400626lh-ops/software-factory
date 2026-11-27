@@ -606,12 +606,15 @@ P2-00c changed these contracts while P2-01a, P2-03, P2-04, P2-05, P2-06 and P2-0
 | P2-30 | MCP in `factory up` | `packages/cli/src/up-mcp*`, `packages/agent-stage/src/{harnesses,sandbox-spec,secrets}.ts` | GPT-6.2 Sol | The broker, the supervised gateway, egress allowlists and preflight wired; run JWTs per lease, with the broker lease renewed with the lease; the gateway caching no exchanged credential past the broker's lease deadline (ADR-0018, not verified); the harness's MCP config pointing at the gateway |
 | P2-31 | People across channels | `packages/cli/src/up-people*`, `packages/approvals/src/github-review.ts` | GPT-6.2 Astra | Slack cards and the link flow in `factory up`; the review bridge through the directory; notifications wired; a separation-of-duties test across web, GitHub review and Slack, with a rebound identity |
 | P2-32 | Factory MCP | `packages/factory-mcp` (new) | GPT-6.2 Astra | About nine tools (§5.8), session tokens hashed and expiring, a child never wider than its parent, leased claims, `submit` into the gates |
+| P2-32b | `Dispatcher.claimRun` and the blackboard for workers (added during the wave) | `packages/workflow/src/dispatch.ts`, `packages/sync` (additive `WORKER_ROUTES` and types), `packages/factory-mcp` | Opus 5.5 | `claimRun(runId, worker, claim, signal)`: candidates limited to one run before any reservation or grant, with `claim`'s admission, retry and replay, and a claim id bound to its worker and run; `WORKER_ROUTES.blackboardRead` and `blackboardAppend`; Factory MCP's blackboard tools |
 | P2-33 | Web app: connections, notifications, context | `apps/web` | Sonnet 5.5 | The Connect flow, the `needs_connection` Inbox item, notification settings with web push (a service worker), context records |
 | P2-34 | Push intake wired | `packages/cli/src/up-intake*`, `packages/server/src/hooks*` | GPT-6.2 Sol | The webhook listener (`/hooks/v1/:source`), the relay client (acks after intake commits), Socket Mode, source secrets; every source end to end on recorded deliveries |
 | P2-35 | Red team, Phase 2 | `packages/redteam` | Fable 5.2 | Injection tests for credentials in the sandbox and on the worker host, through MCP too; a Slack self-approval attempt; a forged `Factory-Net-Remote-Addr` on loopback; relay replay of a delivery, a pull and an ack; a delivery replayed to another source; a stale worker pushing after reclaim and after the freeze; a claim retried by another worker; a local process reading a replica over loopback without the owner socket; a viewer's open SSE stream receiving `user.identity_bound`; a moved Slack identity acting on its old owner's run |
 | P2-36 | ARR per task | `packages/resources` (new), `packages/agent-stage/src/skills.ts` | Sonnet 5.5 | `ResourceResolver` over the git catalog, the mirror and an optional ARR; the profile catalog and a classifier (a CEL `match`); fail-closed lock checks; text-skill search within policy |
 | P2-37 | `fanout`, `integrate`, selection (engine lane 3) | `packages/workflow` (not `contract.ts`), `packages/ledger` (per-branch entries) | Opus 5.5 | Independent, blackboard and partitioned fanout; a sandbox and branch per branch; `integrate` with the gates re-run on the merge; `best_by`, judge and person selection; the `fanout.*` events |
+| P2-37b | A git `BranchIntegrator` (added during the wave) | `packages/verify` | GPT-6.2 Sol | `createGitBranchIntegrator`: `merge-tree` in a bare scratch repository, fetching and pushing through the lease's Git proxy to `refs/heads/factory/<run>/<fanout id>`; hardened git; a conflict reported with its paths |
 | P2-38 | Context, connections and push served | `packages/server` (new routes only), `packages/cli/src/up-context*`, `packages/cli/src/replica.ts` (the context domain), `packages/broker/src/oauth-handler.ts` and `packages/cli/src/connect.ts` (the route prefix) | Opus 5.5 | The context domain composed into `factory up`'s engine and the replica's; `TEAM_API_ROUTES.context` and `contextRecord` over P2-28's service, writes checked by `accessFor` and `canActAs`; `connections` and `connect` (P2-29's handler at `/api/v0`); `pushKey`, `pushSubscriptions` and `pushSubscription` over P2-25's store |
+| P2-39 | The Wave 3 assembly (added during the wave) | `packages/cli/src/up*` with `up-agents.ts`, the new `up-integrations.ts` and `up-secrets.ts`; in `packages/server/src/app.ts`, the `link` and `mcp` mounts; `spec.integrations` in the schema (both reviewed by the lead) | Opus 5.5 | All five `wire…` calls from `up-agents.ts` (context, MCP, people, intake, Factory MCP), with the real `claimRun`; `spec.integrations` and the source settings; a credential store (the macOS Keychain, or 0600 files); one cross-process test with Slack, a webhook source and an MCP upstream faked |
 
 **Wave 3-0 (lead, `phase-2/wave-3`).** Contracts in `packages/contracts/src/api.ts`: `TEAM_API_ROUTES.connect`, `connections`, `pushKey`, `pushSubscriptions`, `pushSubscription`, `context` and `contextRecord`, with `ConnectEvent`, `ConnectionsResponse`, `PushKeyResponse`, `PushSubscriptionRequest`, `PushRegistrationResponse` and the `Context*` request and response types. P2-38 is added: no Wave 3 task served them.
 
@@ -864,3 +867,124 @@ P2-R1g, the last re-check, found nothing open on the solo path.
 - **Bulk Retry leaves out `outcome_unknown` runs;** each needs the reviewed key (P2-F39).
 - **Context:** ADR-0015 has no context rows. `accessFor` proposes read, `work_items.create`, `runs.act_any` and `workflows.propose`, not enforced by default. There are no restricted records: bodies are in event payloads.
 - **For the owner's live checks:** rebuild the egress gateway image (P2-F36); P2-29 needs a public HTTPS client-metadata URL; confirm Linear returns `agentSessions` and `agentActivities` newest first for `orderBy: createdAt`, and its OAuth permissions and ack timing.
+
+### Wave 3 (integrated into `phase-2/wave-3`, 2026-11-27)
+
+**Every Wave 3 task is merged:** P2-30 to P2-38, and three tasks added during the wave, P2-32b, P2-37b and P2-39. So are three fix rounds: Wave 3b (P2-F45 to P2-F57), Wave 3c (P2-F58 to P2-F66) and Wave 3d (P2-F67 to P2-F71). P2-F72 is **pending**. The contracts came first, in Wave 3-0 (`b8f6bc1`). At the owner's request, every task and review ran on Claude or OpenAI models, none on Gemini.
+
+| Task | Model | Merge | What it built |
+|---|---|---|---|
+| P2-32 | GPT-6.2 Astra | `0f9c80b` | `@agentrail/factory-mcp`: ten tools over Streamable HTTP, hashed expiring bearers, narrower children, leased claims, `submit` into the gates |
+| P2-36 | Sonnet 5.5 | `8a96b8a` | `@agentrail/resources`: `ResourceResolver` (mirror, git catalog, optional ARR), one digest format, profiles with a CEL classifier, `lock_mismatch` failing closed |
+| P2-34 | GPT-6.2 Sol | `9d0cd51` | Push intake: the webhook listener answers after a durable record; relay acks after commit; Linear polling with a saved cursor and replay |
+| P2-38 | Opus 5.5 | `abb3f84` | `wireContext`; the context, connection and push routes; context in the replica's engine |
+| P2-30 | GPT-6.2 Sol | `1086569` | `wireMcp`: the broker, the supervised gateway, preflight, a run JWT per lease; the DNS-checked outbound transport; ADR-0006's teardown cascade |
+| P2-31 | GPT-6.2 Astra | `e193351` | `wirePeople`: one Socket Mode connection, link codes kept across restarts, the review bridge's proof, Slack and web push, webhooks through a durable outbox |
+| P2-37 | Opus 5.5 | `6e3c7f5` | `fanout` (independent, blackboard, partitioned), per-branch leases, selection (`best_by`, `pareto`, `judge`, `human`), `integrate` with the gates re-run, per-branch ledger rows |
+| P2-33 | Sonnet 5.5 | `d839d27` | Web: `/connections` with the Connect flow, `/notifications` with `sw.js`, `/context` |
+| P2-35 | Fable 5.2 | `0cf3f19` | The Phase 2 red team, both passes: 75 Docker attacks under Vitest and Bun |
+| P2-32b | Opus 5.5 | `129e97e` | `Dispatcher.claimRun`; the blackboard on the worker routes and in Factory MCP |
+| P2-39 | Opus 5.5 | `05314df` | The Wave 3 assembly in `factory up`; `spec.integrations`; the credential store |
+| P2-37b | GPT-6.2 Sol | `e63713d` | A git `BranchIntegrator` through the Git proxy |
+
+**The lead's integration commits.**
+- `8e0b701`, `d56eebc`, `91cd26a`: the CLI's new dependencies, agent-stage's exports (`combineSkills`, `fromResolved`), and the agent image's `.dockerignore`.
+- `8047752`: `ContextStaleRevision`, the 409 for a stale context write.
+- `f61ba62`: removed P2-30's `/api/v0` → `/api/` rewrite, which broke every connect once P2-38 served the handler at `/api/v0`.
+- `979d819`: a `conflict` block names another run or the paths; a fanout's merge conflict is `conflict` again, not `policy_denied`.
+- `972147f`: the git integrator wired into `createScheduler`.
+- `aa1494c` (four test fakes in `.gitleaksignore`) and `05040d2` (the release smoke lists `apps/web/public`), after serial run 1.
+- P2-39's edits outside its lane, reviewed by the lead: the server's `link` route on the tailnet only, and `mcp` on loopback only; `spec.integrations` in the schema (additive, with a changelog entry).
+
+**Contracts and schema for the fix rounds (lead).**
+- **Wave 3b-0 (`1926ed6`):** `blocked.connectionScope` (events and run summary) and `MissingConnection.scope`; `McpServer.grant` (team or requester); `WorkerHello.mcp`; `TEAM_API_ROUTES.factoryMcpSessions` and `FactoryMcpSession{Request,Response}`; `ConnectionsResponse.flows` and `servers[].grant`; `Integrations.webhooks` (`WebhookDestination`) and `Integrations.web.https` (Tailscale, or certificate and key files). With the changelog, the generated types, the `.factory/.schemas` copy and the web `TEAM_ROUTES` copy.
+- **During Wave 3b:** `e6383cd` (`AccessRefusal` gains `flow_unavailable`; the `contextRecord` retry answers); `9c7b8b4` and `3094c9e` (blackboard pages, whose `after` is an opaque cursor); `f05eb35` (`DataPlaneRequest.mcp`, `DataPlaneGrant.mcpToken`); in `1e175dd`, `AgentStageHooks.lease` (workflow contract) and `LeaseAccess.git.enabledFor`.
+- **Wave 3c-0:** `68008e6` (`FanoutIntegratedPayload.stats`: `"unknown"`, or paths, lines and files, with at most 10,000 paths); `dc59886` (`TEAM_API_ROUTES.factoryMcpSessionRevoke` and `FactoryMcpSessionRevoke`, and the web copy).
+- **The lead's defaults:** a run uses the team's grant unless the server's `grant` is `requester`; browser sign-in only on the coordinator host, the device flow elsewhere; solo mode serves Connect on loopback, where `own` and `team` are one grant; HTTPS from either source, the owner's choice.
+
+**Reviews and fix rounds.**
+- **P2-R3a** (GPT-6.2 Astra, at `05314df`), on the Claude-written core: 10 high, 9 medium, 3 low; hold 2b and 2c. Details: [`docs/reviews/p2-r3a-wave-3.md`](../reviews/p2-r3a-wave-3.md).
+- **P2-R3b** (Claude Opus 5.5, at `05314df`; P2-37b at `972147f`), on the GPT-written tasks: 3 high, 5 medium, 17 low; hold 2b and 2c. Details: [`docs/reviews/p2-r3b-wave-3.md`](../reviews/p2-r3b-wave-3.md).
+- **P2-R3c** (GPT-6.2 Sol, at `05314df`), on the web app, the red team and resources: 4 high, 9 medium, 4 low; hold 2b and 2c. Details: [`docs/reviews/p2-r3c-wave-3.md`](../reviews/p2-r3c-wave-3.md).
+
+| Round | From | Re-checks |
+|---|---|---|
+| Wave 3b | `1926ed6` | P2-R3d (Astra, at `1e175dd`): 2b and 2c no-go; 24 fixed, 12 partly; 4 new highs. P2-R3e (Opus, at `1e175dd`): 2b go, 2c no-go on (5); 35 of 36 fixed; 1 new high |
+| Wave 3c | `dc59886` | P2-R3f (Astra, at `b97a247`): 2b and 2c no-go; 2 new highs. P2-R3g (Opus, at `b97a247`): 2b go; 2c go for its tasks, on two conditions; 13 of 13 fixed |
+| Wave 3d | `769e80e` | P2-R3h (Astra, at `fa95262`): 2b go for owner testing; 2c no-go for sign-off; M1 and M2 open. P2-R3i (Opus): **pending** |
+
+Every re-check was cross-vendor except on the red team: after OpenAI's safety filter stopped P2-R3d's review of `packages/redteam`, only Claude models reviewed it (see P2-R3c's write-up).
+
+| Fix | Model | Merge | Findings |
+|---|---|---|---|
+| P2-F45 | Opus 5.5 | `d935ed4` | R3a H7, H8, H9, M2, M4, L1, L3; `connectionScope` and `WorkerHello.mcp` in the engine; `effectiveStage` (R3a M5) |
+| P2-F46 | GPT-6.2 Sol | `8f11293` | R3b M5, L13–L16 |
+| P2-F47 | GPT-6.2 Sol | `a8db8eb` | R3b M1, M2, L1–L3; R3a H5 (= R3c H1), H1 (solo), M1; R3c H2 |
+| P2-F48 | Opus 5.5 | `cd093cd` | R3a H1 (team workers) |
+| P2-F49 | GPT-6.2 Astra | `a446888`, `1079b3b` | R3a H2; R3b H3, L6–L9; the blackboard tool's pages |
+| P2-F50 | GPT-6.2 Astra | `8d7b515` | R3b H1, M3, L4, L5; R3a H3 (notifications), M3, M6, M9 |
+| P2-F51 | GPT-6.2 Sol | `2dcc2ca` | R3b H2, M4, L10–L12 |
+| P2-F52 | Sonnet 5.5 | `2d60504` | R3c H1–H3, M1–M3, L1 |
+| P2-F53 | Fable 5.2 | `fb08e2b` | R3c H4, M4, M5, L2 |
+| P2-F54 | Sonnet 5.5 | `04578da` | R3c M6–M9, L3, L4 |
+| P2-F55 | GPT-6.2 Sol | `d3788c4` | R3a H4 |
+| P2-F56 | Opus 5.5 | `fcf8455` | R3a H6, H10, M7, M8, L2; the `factory up` side of H3 and H1 (solo) |
+| P2-F57 | Sonnet 5.5 | `15664d0` | The web app's solo Connections screen |
+| P2-F58 | Opus 5.5 | `7844c01` | R3d H3, M1, M3, M6, L1; R3e N1 (the dispatcher's `heldFor`) |
+| P2-F59 | Opus 5.5 | `9050741` | R3d H2, M5 |
+| P2-F60 | GPT-6.2 Astra | `fee7149` | R3e N1 (the hold), N5, N7 (= R3d M7) |
+| P2-F61 | GPT-6.2 Astra | `c9e6e17` | R3e N2, N3 |
+| P2-F62 | GPT-6.2 Sol | `d26288d` | R3e N9, N10 |
+| P2-F63 | GPT-6.2 Sol | `fc889c8` | R3e N4, the budget note |
+| P2-F64 | GPT-6.2 Sol | `0cb74b1` | R3d H1 |
+| P2-F65 | Fable 5.2 | `b97a247` | R3d H4 |
+| P2-F66 | Sonnet 5.5 | `7af415b` | R3d M4; the solo Inbox dialog |
+| P2-F67 | Opus 5.5 | `5a5d9f9` | R3f M1, M2, M3 |
+| P2-F68 | Opus 5.5 | `09d256e` | R3f H2 |
+| P2-F69 | GPT-6.2 Astra | `e7e3c3a` | R3f M5 (= R3g M1), R3g L5 |
+| P2-F70 | GPT-6.2 Sol | `bb63f34` | R3g M2 |
+| P2-F71 | GPT-6.2 Sol | `7005fef` | R3g M3 |
+| P2-F72 | Opus 5.5 | **pending** | R3h M1; the team-restart test for R3h M2 |
+
+**The lead's fixes and wiring during the rounds.**
+- **Wiring:** `853082e` (Wave 3b: remote MCP, `passRunner`, the integrator's directory and sweep, `wireWebTls`, webhooks); `1e175dd` (P2-F47 and P2-F49); `20d5096` (the revoke route); `30af14b` (the hold); `e6f391e` (pruning finished runs); `d25f21c` (the requester directory); `7a800f8` (the hold lookup checks that the holder can claim); `81ace2e` and `fa95262` (P2-F68's red-team world; P2-F67's ADR-0014 text).
+- **Fixes:** `d0a28c4` (R3d M2, R3e N8), `aa69814` (R3d L2), `1048f05` (R3f H1), `769e80e` (R3f M4), `6599677` (R3h M2).
+- **Tests:** `a827f7a`; `3c55aff` (a 6-second lease for the git lapse test); `77d00e9` (30 s for a core-source reopen); `a8af078`; `ac1fc75`.
+
+**Serial runs** of the full check and the Docker suites:
+- Run 1 (`972147f`) failed the secret scan and the release smoke (fixed in `aa1494c` and `05040d2`); 5 of 160 Postgres tests timed out under the load of twelve fix tasks.
+- Runs 2 (`fb08e2b`) and 3 (`b97a247`) passed everything, Postgres on a real postgres:17 container included, except gateway-stack.
+- Gateway-stack failed one test in each of runs 1 to 3, a different test each time: the upstream's in-memory audit read back wrong. Run alone straight after, it passed (42 of 42, and 35 of 35 mutations caught). Each failure came right after the red team's Docker suite.
+- Run 4 (`fa95262`) moves gateway-stack before the red team, to test that: **pending**.
+
+**Behaviour changes.**
+- **Connect:** browser sign-in works only on the coordinator host; elsewhere it gets 403 `flow_unavailable`, and the device flow. Solo mode serves Connect on loopback, and `factory connect` finds it (the default port, or `--port`).
+- **MCP:** an MCP run needs Docker in its pool and on its worker, or it blocks with `policy_denied` and `blocked.pool`. While the gateway is down, preflight answers `mcp_preflight_unavailable` and the run waits. A coordinator restart ends running attempts' MCP; upstream access tokens expire within 300 s, not revoked. A worker host offering MCP needs `openssl`, and the coordinator's factory-net must be restarted on the new build.
+- **Factory MCP:** `factory mcp session --run <id> --write <path>` writes a new 0600 client configuration; `--token-only` is for scripts; `--revoke` reads the token from stdin or `--token-file`. A session with `work.claim` holds its run (a second issue gets 409); an ineligible pool, tag or MCP profile gets 422 with the reason. A finished run's bearer gets 401. `/mcp` is loopback only.
+- **Notifications:** webhooks retry with capped back-off for a day, then dead-letter (the newest 256 kept). A new destination starts at the log's head; `backfill` is API-only. The Slack link page asks for a second confirmation. A Slack tap refused while the gate drains isn't acknowledged, so Slack sends it again.
+- **Intake:** a forged delivery gets 401 and no record. A signing secret shared by two sources is refused at start. A push source with an id needs its secrets to start. Linear polling overlaps by 5 minutes. A GitHub requester becomes a directory user only through a binding with their numeric id.
+- **Startup and shutdown:** no input before the startup sweep; mutations stop before the drain. A warning when `web.https` has no tailnet listener.
+- **Fanout:** overlapping partitions don't compile; a person's selection takes `keep: 1`; a merge's statistics are recorded in `fanout.integrated`, and over 1 MiB they are `unknown`; a cancelled branch's push is evidence, not its head; the blackboard on a fanout that doesn't share one answers `not_allowed`.
+- **Secrets:** in the macOS Keychain under `agentrail-factory`, elsewhere `~/.config/agentrail/secrets/<name>` (0600 files, a 0700 directory). `mcp.client_key`, `mcp.vault_key` and `push.vapid_key` are made on first start.
+- **CI:** the `redteam` job needs `openssl`, `python3` and `docker system dial-stdio`.
+
+**Needs the owner.**
+- **The 2b and 2c live checks,** on the reviews' conditions: 2c(5) on the coordinator host, on a Docker or SSH pool with no worker tags and no MCP servers in the stage's profile, with the session issued before the attempt is ready; 2c(2) with the Docker red-team suite (`REDTEAM_SUITE=1`) and the remote-worker path; 2b(2)'s approval created after `factory up` starts.
+- **HTTPS certificates** for mobile push: the Tailscale certificate (the name lands in public Certificate Transparency logs; Headscale can't issue one) or PEM files, with `--web-port`; then a phone, with the app installed from the HTTPS page on iOS.
+- **Accounts:** a Slack workspace and app; a Linear OAuth app with `actor=app`; Sentry and PagerDuty; a reachable hooks endpoint or the hosted relay; a public HTTPS webhook receiver; an MCP server with OAuth and the hosted CIMD document; ARR's real `arrDigest`, if ARR is wanted.
+- **Docker on Linux:** no review ran the Docker suites on Linux, the broker bound to the Docker bridge, or a real worker's egress gateway.
+- **Decisions:** P2-37's fanout rules (a question, no-op or budget stop fails a branch; a gate error disqualifies one; `judge` picks on its own); CEL refuses requests over 256 KiB, so a guard on merge statistics between 256 KiB and 1 MiB fails closed.
+
+**Accepted lows.**
+- R3e N6: intake's refusal counts are in no diagnostics, only a warning once a minute per source.
+- R3f L1: a retried first start can skip ancestor directory syncs. It needs a failed fsync, a retry, then a power loss.
+- R3f L2: the worker's front rebuilds the runner's deadline, a gap of microseconds; cancelling the attempt still cuts its streams.
+- R3g L1: a session whose token is lost holds its run until it expires.
+- R3g L2: a killed fetch leaves git's locks until the next start sweeps them.
+- R3g L3: `backfill` can't be set from `factory up`.
+- R3g L4: each claim look opens one store transaction per active run.
+- P2-F58's note: a run's own lease reporting after a cancel still gets an empty success receipt. Harmless.
+
+**Deferred.**
+- **Wave 4:** P2-40 wires resources (the eligible profile set, `mcpGateway`, the harness's MCP from the resolved bundle); P2-43 keeps branch events out of a run's current artifacts; a `factory up` test of a partitioned fanout end to end, for 2d(1).
+- **Open, unassigned:** a route to the Factory MCP for a developer off the coordinator host (ADR-0014); a trust anchor for a private-CA MCP upstream; the red team's `trustingGatewayRunner` drift from the product's runner (test only); Linear clock skew over 5 minutes.
