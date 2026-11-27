@@ -249,6 +249,7 @@ export function createProjection(options: ProjectionOptions) {
   const artifacts = new Map<string, ArtifactManifest>();
   /** Log positions of events on a run's stream that came before its run.created. */
   const early = new Map<string, number[]>();
+  const restricted = new Set<string>();
   const blobReferences = new Set<string>();
   const tombstones = new Set<string>();
 
@@ -741,6 +742,8 @@ export function createProjection(options: ProjectionOptions) {
     const position = log.length;
     log.push(event);
     positions.set(event.id, position);
+    if (event.type === "artifact.recorded" && event.payload.manifest.sensitivity === "restricted")
+      restricted.add(event.payload.manifest.hash);
 
     if (event.type === "work_item.created") {
       const item = event.payload.workItem;
@@ -1247,6 +1250,7 @@ export function createProjection(options: ProjectionOptions) {
         .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
         .map((workItem) => ({ workItem: clone(workItem), runIds: byItem.get(workItem.id) ?? [] }));
     },
+    restrictedBlob: (hash: string) => restricted.has(hash),
     referencesBlob: (hash: string) => blobReferences.has(hash) && !tombstones.has(hash),
     inbox(viewer = options.owner): InboxItem[] {
       const items = [...runs.values()].flatMap((run) => inboxFor(run, viewer));

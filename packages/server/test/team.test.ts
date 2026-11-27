@@ -1,0 +1,521 @@
+// Synthetic directory and catalog events follow ADR-0015 and schemas/v1beta1/user.schema.json.
+// Tailnet replies are the factory-net WhoIs wire goldens, shared with the sync authenticator.
+import { mkdtemp, readFile, rename, rm, stat } from "node:fs/promises";
+import { request } from "node:http";
+import { createServer } from "node:net";
+import { join } from "node:path";
+import {
+  API_ROUTES,
+  type FactoryEvent,
+  type Role,
+  type RunActionRequest,
+  TEAM_API_ROUTES,
+} from "@agentrail/contracts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { DirectorySnapshot } from "../../directory/src/index.ts";
+import { isWhoIs, REMOTE_ADDR_HEADER, type WhoIs } from "../../net/src/index.ts";
+import { replicaReads } from "../../sync/src/reads.ts";
+import type { Coordinator } from "../../workflow/src/contract.ts";
+import {
+  createApp,
+  eventDisclosure,
+  memorySource,
+  OWNER_SNAPSHOT_ROUTE,
+  startServer,
+  type TeamOptions,
+  toEvents,
+} from "../src/index.ts";
+import { ownerListener } from "../src/listeners.ts";
+import { serveBun } from "../src/serve-bun.ts";
+import { serveNode } from "../src/serve-node.ts";
+import { demoEvents, ORIGIN, OWNER, PORT, readFrames } from "./helpers.ts";
+
+const host = "factory.test";
+const addr = "100.64.0.1:1234";
+const owner = "sam.owner";
+const alice = "alice.viewer";
+const identity = { kind: "tailnet", id: "2", login: "alice" } as const;
+function directory(role: Role = "viewer"): DirectorySnapshot {
+  return {
+    owner,
+    users: [
+      { id: owner, status: "active", roles: ["admin"], identities: [] },
+      { id: alice, status: "active", roles: [role], identities: [identity] },
+    ],
+    bindings: [],
+    groups: [],
+  };
+}
+async function whois(kind: "user" | "tagged"): Promise<WhoIs> {
+  const value: unknown = JSON.parse(
+    await readFile(
+      new URL(`../../../go/factory-net/internal/api/testdata/whois-${kind}.json`, import.meta.url),
+      "utf8",
+    ),
+  );
+  if (!isWhoIs(value)) throw new Error("invalid WhoIs golden");
+  return value;
+}
+function wire(path: string, method = "GET", body?: unknown, tail = true) {
+  const origin = tail ? `https://${host}` : ORIGIN;
+  return new Request(origin + path, {
+    method,
+    headers: {
+      host: new URL(origin).host,
+      origin,
+      [REMOTE_ADDR_HEADER]: addr,
+      "content-type": "application/json",
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+}
+const cleanup: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  while (cleanup.length) await cleanup.pop()?.();
+});
+async function setup() {
+  let who = await whois("user");
+  let snapshot: DirectorySnapshot | null = directory();
+  let socket = "";
+  const tailnet: NonNullable<TeamOptions["tailnet"]> = {
+    stateDir: "/tmp",
+    hosts: [host],
+    port: 443,
+    tls: "tailnet-cert",
+    net: {
+      whois: vi.fn(async (requested: string) => {
+        expect(requested).toBe(addr);
+        return { ok: true as const, value: who };
+      }),
+      expose: async (req) => {
+        socket = req.target.slice("unix:".length);
+        return { ok: true, value: { ...req, tls: "tailnet-cert" } };
+      },
+      unexpose: async () => ({ ok: true, value: undefined }),
+    },
+  };
+  const team: TeamOptions = {
+    node: "factory",
+    directory: () => snapshot,
+    tailnet,
+    changeDirectory: vi.fn(async () => ({ ok: true as const })),
+  };
+  const coordinator = {
+    act: vi.fn<Coordinator["act"]>(async () => ({ ok: true, value: undefined })),
+    estimate: vi.fn<Coordinator["estimate"]>(),
+    submitWorkItem: vi.fn<Coordinator["submitWorkItem"]>(),
+  };
+  const source = memorySource(demoEvents());
+  const options = { source, version: "test", me: OWNER, team, coordinator };
+  const app = createApp({ ...options, port: () => PORT });
+  cleanup.push(async () => app.closeStreams());
+  return {
+    app,
+    options,
+    tailnet,
+    team,
+    source,
+    coordinator,
+    socket: () => socket,
+    role: (r: Role) => {
+      snapshot = directory(r);
+    },
+    snapshot: (s: DirectorySnapshot | null) => {
+      snapshot = s;
+    },
+    tagged: async () => {
+      who = await whois("tagged");
+    },
+    peer: (path: string, method = "GET", body?: unknown) =>
+      app.fetchOn("tailnet")(wire(path, method, body)),
+  };
+}
+function unix(
+  socketPath: string,
+  path: string,
+  method = "GET",
+  headers: Record<string, string> = {},
+) {
+  return new Promise<{ status: number; body: string; cookie: string }>((resolve, reject) => {
+    const req = request(
+      {
+        socketPath,
+        path,
+        method,
+        headers: { host: "localhost", origin: "http://localhost", ...headers },
+      },
+      (res) => {
+        let body = "";
+        res
+          .setEncoding("utf8")
+          .on("data", (part) => {
+            body += part;
+          })
+          .on("end", () =>
+            resolve({
+              status: res.statusCode ?? 0,
+              body,
+              cookie: res.headers["set-cookie"]?.[0] ?? "",
+            }),
+          )
+          .on("error", reject);
+      },
+    );
+    req.once("error", reject);
+    req.end();
+  });
+}
+
+describe("team transports", () => {
+  it("can restart on a stale socket and preserves another live listener", async () => {
+    const dir = await mkdtemp("/tmp/sf21-");
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const socket = join(dir, "owner.sock");
+    const original = join(dir, "original.sock");
+    const stale = createServer();
+    await new Promise<void>((resolve, reject) => {
+      stale.once("error", reject);
+      stale.listen(original, resolve);
+    });
+    // Keep a socket inode after closing its listener, as after an unclean stop.
+    await rename(original, socket);
+    await new Promise<void>((resolve) => stale.close(() => resolve()));
+    const handle = () => new Response("owner");
+    const listening = await ownerListener(socket, handle);
+    cleanup.push(() => listening.close());
+    await expect(ownerListener(socket, handle)).rejects.toThrow();
+    expect((await unix(socket, "/")).body).toBe("owner");
+  });
+  it("accepts owner credentials on a private socket; loopback cannot assert a peer or mint a code", async () => {
+    const h = await setup();
+    const dir = await mkdtemp("/tmp/sf21-");
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const socket = join(dir, "owner.sock");
+    let now = 1_800_000_000_000;
+    const server = await startServer({
+      ...h.options,
+      team: { ...h.team, now: () => now, tailnet: { ...h.tailnet, stateDir: dir } },
+      ownerSocket: socket,
+      port: 0,
+      serve: process.versions.bun ? serveBun : serveNode,
+    });
+    cleanup.push(() => server.close());
+    expect((await stat(socket)).mode & 0o777).toBe(0o600);
+    expect((await stat(h.socket())).mode & 0o777).toBe(0o600);
+    const remote = await unix(h.socket(), API_ROUTES.me, "GET", {
+      host,
+      [REMOTE_ADDR_HEADER]: addr,
+    });
+    expect(JSON.parse(remote.body)).toMatchObject({ id: alice, identity, via: "tailnet" });
+    expect((await unix(h.socket(), API_ROUTES.me)).status).toBe(403);
+    expect(JSON.parse((await unix(socket, API_ROUTES.me)).body)).toMatchObject({
+      id: owner,
+      via: "owner_socket",
+    });
+    const forged = await fetch(server.url + API_ROUTES.me, {
+      headers: { [REMOTE_ADDR_HEADER]: addr },
+    });
+    expect(forged.status).toBe(401);
+    expect(
+      (
+        await fetch(server.url + TEAM_API_ROUTES.loginCode, {
+          method: "POST",
+          headers: { origin: server.url },
+        })
+      ).status,
+    ).toBe(403);
+    async function code() {
+      const response = await unix(socket, TEAM_API_ROUTES.loginCode, "POST");
+      expect(response.status).toBe(200);
+      return JSON.parse(response.body) as { code: string; url: string; expiresAt: string };
+    }
+    const issued = await code();
+    expect(Buffer.from(issued.code, "base64url").length >= 16).toBe(true);
+    expect(Date.parse(issued.expiresAt) - now).toBe(120000);
+    const exchanges = await Promise.all(
+      [0, 1].map(() => fetch(issued.url, { redirect: "manual" })),
+    );
+    expect(exchanges.map((r) => r.status).sort()).toEqual([303, 401]);
+    const exchange = exchanges.find((r) => r.status === 303);
+    const cookie = exchange?.headers.get("set-cookie") ?? "";
+    expect(
+      cookie.includes("HttpOnly") &&
+        cookie.includes("SameSite=Strict") &&
+        !cookie.includes("Secure"),
+    ).toBe(true);
+    const headers = { cookie: cookie.split(";")[0] ?? "" };
+    expect(await (await fetch(server.url + API_ROUTES.me, { headers })).json()).toMatchObject({
+      via: "owner_session",
+      id: owner,
+    });
+    const stale = await code();
+    now += 120000;
+    expect((await fetch(stale.url, { redirect: "manual" })).status).toBe(401);
+    const tls = await code();
+    const secure = await unix(h.socket(), `${TEAM_API_ROUTES.login}?code=${tls.code}`, "GET", {
+      host,
+    });
+    expect(secure.status).toBe(303);
+    expect(secure.cookie.includes("; Secure")).toBe(true);
+    expect((await fetch(server.url + OWNER_SNAPSHOT_ROUTE, { headers })).status).toBe(404);
+    await server.close();
+    await expect(stat(socket)).rejects.toThrow();
+  });
+
+  it("uses stable WhoIs subjects, public/full users and the current permission table", async () => {
+    const h = await setup();
+    const users = () => h.peer(TEAM_API_ROUTES.users);
+    expect(await (await users()).json()).toMatchObject({
+      view: "public",
+      users: [{ id: owner }, { id: alice }],
+    });
+    expect((await (await users()).text()).includes("identities")).toBe(false);
+    expect((await h.peer(TEAM_API_ROUTES.nodes)).status).toBe(403);
+    const me = await (await h.peer(API_ROUTES.me)).json();
+    expect(me).toMatchObject({
+      via: "tailnet",
+      id: alice,
+      roles: ["viewer"],
+      can: ["read"],
+      identity,
+    });
+    h.role("maintainer");
+    expect(await (await users()).json()).toMatchObject({
+      view: "full",
+      users: [{ id: owner }, { identities: [identity] }],
+    });
+    expect((await h.peer(TEAM_API_ROUTES.nodes)).status).toBe(200);
+    await h.tagged();
+    expect(await (await h.peer(API_ROUTES.health)).json()).toMatchObject({ code: "not_a_person" });
+  });
+
+  it("checks each mutation and passes only server-proved identity into the decision", async () => {
+    const h = await setup();
+    const path = API_ROUTES.runActions.replace(":id", "r_demo913");
+    const action = (a: RunActionRequest) => h.peer(path, "POST", a);
+    for (const path of [API_ROUTES.workItems, API_ROUTES.estimate, TEAM_API_ROUTES.users])
+      expect((await h.peer(path, "POST", {})).status).toBe(403);
+    h.role("requester");
+    expect(
+      await (await action({ kind: "guide", message: "inspect the log" })).json(),
+    ).toMatchObject({ code: "not_own_run" });
+    const decide = {
+      kind: "decide",
+      approvalId: "approval",
+      decision: "approve",
+      bindsTo: [{ name: "change", hash: `sha256:${"a".repeat(64)}` }],
+    } as const;
+    expect(await (await h.peer(path, "POST", decide)).json()).toMatchObject({
+      code: "role_required",
+      needs: ["approver"],
+    });
+    h.role("approver");
+    expect((await h.peer(path, "POST", decide)).status).toBe(202);
+    expect(h.coordinator.act.mock.calls[0]?.slice(2)).toEqual([
+      { kind: "user", id: alice },
+      expect.any(String),
+      { channel: "web", authenticatedBy: identity },
+    ]);
+    expect(
+      (await h.peer(path, "POST", { ...decide, authenticatedBy: { kind: "owner_socket" } })).status,
+    ).toBe(400);
+    expect((await action({ kind: "rerun_gate" })).status).toBe(403);
+    h.role("maintainer");
+    expect((await action({ kind: "rerun_gate" })).status).toBe(202);
+    h.role("admin");
+    const cmd = { kind: "set_roles", id: alice, roles: ["viewer"] };
+    expect((await h.peer(TEAM_API_ROUTES.users, "POST", cmd)).status).toBe(202);
+    expect(h.team.changeDirectory).toHaveBeenCalledWith(
+      { ...cmd, authenticatedBy: identity },
+      { kind: "user", id: alice },
+      expect.any(String),
+    );
+    expect((await h.peer(TEAM_API_ROUTES.users, "POST", { ...cmd, roles: ["bogus"] })).status).toBe(
+      400,
+    );
+  });
+
+  it("bootstraps a solo coordinator only on the owner socket", async () => {
+    const h = await setup();
+    h.snapshot(null);
+    const cmd = { kind: "initialize", id: owner, github: { kind: "github", login: "sam", id: 42 } };
+    const init = () => wire(TEAM_API_ROUTES.users, "POST", cmd, false);
+    expect((await h.app.fetch(init())).status).toBe(403);
+    expect((await h.peer(TEAM_API_ROUTES.users, "POST", cmd)).status).toBe(403);
+    expect(
+      (
+        await h.app.fetchOn("owner_socket")(
+          wire(
+            TEAM_API_ROUTES.users,
+            "POST",
+            { kind: "set_roles", id: owner, roles: ["admin"] },
+            false,
+          ),
+        )
+      ).status,
+    ).toBe(404);
+    expect(
+      (await h.app.fetchOn("owner_socket")(wire(TEAM_API_ROUTES.loginCode, "POST", {}, false)))
+        .status,
+    ).toBe(404);
+    expect((await h.app.fetchOn("owner_socket")(init())).status).toBe(202);
+    expect(h.team.changeDirectory).toHaveBeenCalledWith(
+      { ...cmd, authenticatedBy: { kind: "owner_socket" } },
+      { kind: "user", id: owner },
+      expect.any(String),
+    );
+    h.snapshot(directory());
+    const duplicate = await h.app.fetchOn("owner_socket")(init());
+    expect(duplicate.status).toBe(409);
+    expect(await duplicate.json()).toMatchObject({ code: "duplicate", ok: false });
+    expect((await h.app.fetch(init())).status).toBe(403);
+    expect(h.team.changeDirectory).toHaveBeenCalledTimes(1);
+  });
+
+  it("serves a read replica only to its own owner, through baseline and login", async () => {
+    const h = await setup();
+    let complete = false;
+    const reads = replicaReads({
+      node: "laptop",
+      status: () => ({ state: "copying", coordinator: "factory" }),
+      log: {
+        baseline: async () => complete,
+        authority: async () => ({ state: "replica" }),
+      },
+      disclosure: eventDisclosure,
+    });
+    const team: TeamOptions = {
+      node: "laptop",
+      directory: () => directory(),
+      replica: { reads, owner: { kind: "user", id: alice }, blobs: { get: async () => null } },
+    };
+    const app = createApp({ ...h.options, team, port: () => PORT });
+    const get = (path: string, method = "GET") =>
+      app.fetchOn("owner_socket")(wire(path, method, undefined, false));
+    expect((await app.fetch(wire(API_ROUTES.health, "GET", undefined, false))).status).toBe(401);
+    expect(await (await get(API_ROUTES.health)).json()).toMatchObject({
+      node: { baseline: "copying", role: "replica" },
+    });
+    expect(await (await get(API_ROUTES.me)).json()).toMatchObject({
+      code: "replica_syncing",
+      coordinator: { node: "factory" },
+    });
+    complete = true;
+    expect(await (await get(API_ROUTES.me)).json()).toMatchObject({
+      via: "owner_socket",
+      id: alice,
+      roles: ["viewer"],
+    });
+    expect(await (await get(API_ROUTES.workItems, "POST")).json()).toMatchObject({
+      code: "read_only_replica",
+    });
+    const { url } = (await (await get(TEAM_API_ROUTES.loginCode, "POST")).json()) as {
+      url: string;
+    };
+    const ex = await app.fetch(
+      wire(new URL(url).pathname + new URL(url).search, "GET", undefined, false),
+    );
+    const req = wire(API_ROUTES.me, "GET", undefined, false);
+    req.headers.set("cookie", ex.headers.get("set-cookie")?.split(";")[0] ?? "");
+    expect(await (await app.fetch(req)).json()).toMatchObject({ via: "owner_session", id: alice });
+  });
+});
+
+describe("event disclosure", () => {
+  for (const stream of [API_ROUTES.events, API_ROUTES.runEvents.replace(":id", "r_demo913")]) {
+    it(`re-evaluates every row for an open ${stream} stream and closes on loss of read`, async () => {
+      const h = await setup();
+      h.role("maintainer");
+      const head = await h.source.head();
+      const response = await h.peer(`${stream}?lastEventId=${head}`);
+      if (!response.body) throw new Error("missing SSE stream");
+      const user = directory().users[1];
+      const payloads = {
+        "user.identity_bound": { id: alice, identity, provedBy: "admin" },
+        "user.identity_unbound": { id: alice, identity },
+        "user.added": { user },
+        "directory.initialized": { owner: alice, user },
+      };
+      const rows = eventDisclosure.map((row) => ({
+        type: row.type,
+        typeVersion: 1,
+        actor: { kind: "user" as const, id: owner },
+        stream: "directory",
+        payload: payloads[row.type],
+      }));
+      h.role("viewer");
+      const batch = toEvents(rows, "disclosure");
+      h.source.append(batch);
+      const expected = eventDisclosure
+        .filter((row) => row.withoutRestricted === "identities_removed")
+        .map((row) => row.type);
+      if (stream === API_ROUTES.events) {
+        const frames = await readFrames(response.body, expected.length);
+        expect(frames.events.map((e) => e.data.type)).toEqual(expected);
+        for (const { data } of frames.events)
+          expect(data.payload).toMatchObject({ user: { identities: [] } });
+      }
+      // Exercise a read model that includes related directory events in a cached detail.
+      const original = h.source.getRun;
+      h.source.getRun = async (...args) => {
+        const detail = await original(...args);
+        return detail && { ...detail, events: [...detail.events, ...batch] };
+      };
+      const detail = (await (await h.peer(API_ROUTES.run.replace(":id", "r_demo913"))).json()) as {
+        events: FactoryEvent[];
+      };
+      const visible = detail.events.filter((e) => e.node === "disclosure");
+      expect(visible.map((e) => e.type)).toEqual(expected);
+      for (const event of visible)
+        expect(event.payload).toMatchObject({ user: { identities: [] } });
+      const deactivated = directory();
+      deactivated.users = deactivated.users.filter((u) => u.id !== alice);
+      h.snapshot(deactivated);
+      // Directory-only append also wakes a stream scoped to a run.
+      h.source.append(
+        toEvents(
+          [
+            {
+              type: "user.deactivated",
+              typeVersion: 1,
+              stream: "directory",
+              actor: { kind: "user", id: owner },
+              payload: { id: alice, reason: "left" },
+            },
+          ],
+          "revoke",
+        ),
+      );
+      expect((await readFrames(response.body, 1)).done).toBe(true);
+    });
+  }
+  it("protects restricted content even when a normal manifest also names the same hash", async () => {
+    const h = await setup();
+    const fact = demoEvents().find((e) => e.type === "artifact.recorded");
+    if (fact?.type !== "artifact.recorded") throw new Error("missing demo artifact");
+    const { manifest } = fact.payload;
+    h.source.append(
+      toEvents(
+        ["restricted", "normal"].map((sensitivity) => ({
+          type: "artifact.recorded",
+          typeVersion: 1,
+          actor: fact.actor,
+          stream: fact.stream,
+          payload: { manifest: { ...manifest, sensitivity } },
+        })),
+        "sensitive",
+      ),
+    );
+    const get = vi.fn(async () => ({
+      mediaType: "text/plain",
+      content: new TextEncoder().encode("fixture"),
+    }));
+    const app = createApp({ ...h.options, blobs: { get }, port: () => PORT });
+    const blob = () =>
+      app.fetchOn("tailnet")(wire(API_ROUTES.blob.replace(":hash", manifest.hash)));
+    expect(await (await blob()).json()).toMatchObject({ code: "restricted" });
+    expect(get).not.toHaveBeenCalled();
+    h.role("maintainer");
+    expect(await (await blob()).text()).toBe("fixture");
+  });
+});
