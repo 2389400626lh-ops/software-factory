@@ -128,7 +128,7 @@ function scripted(ctx: WorkerExecutorContext): AgentStageExecutor {
       const beat = setInterval(() => void hooks.heartbeat(), Math.max(200, hooks.heartbeatMs));
       const work = await mkdtemp(join(tmpdir(), "sf-p2-20-agent-"));
       try {
-        const token = ctx.token(request);
+        const token = ctx.token(hooks.lease);
         let model: Model = () => modelCall(ctx.modelProxyUrl(), token);
         if (config.lane) {
           // One lane for the attempt, opened now: the production local lane's key-swapping

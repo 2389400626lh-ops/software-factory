@@ -82,14 +82,15 @@ function probe(runId: string, front: Parameters<typeof mcpCall>[0], token: strin
 
 function scripted(ctx: WorkerExecutorContext): AgentStageExecutor {
   return {
-    async run(request: AgentStageRequest) {
+    async run(request: AgentStageRequest, hooks) {
       const { runId, stage } = request;
       emit({ event: "started", runId, stage: stage.id, attempt: stage.attempt });
       const usage = { costUsd: 0 };
       let lane: ReturnType<NonNullable<WorkerExecutorContext["mcp"]>>;
       try {
         if (!ctx.mcp) throw new Error("no MCP on this worker");
-        lane = ctx.mcp(request);
+        // The lane of exactly the lease the runner assigned, ended with the attempt's signal.
+        lane = ctx.mcp(hooks.lease, hooks.signal);
       } catch (error) {
         emit({ event: "mcp", step: "lane", error: (error as Error).message });
         return {
