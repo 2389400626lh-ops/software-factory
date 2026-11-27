@@ -2,6 +2,12 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (Wave 3c-0)
+
+Additive: `FanoutIntegratedPayload.stats` (`events.schema.json`), what a merge changed (`paths`,
+`linesChanged`, `filesChanged`) or `"unknown"`, recorded with a `merged` outcome so that later
+decisions after a restart read the same statistics the first one did (P2-R3d M1).
+
 ## Unreleased (Wave 3b-0, the review fixes' contracts)
 
 Additive, all optional:

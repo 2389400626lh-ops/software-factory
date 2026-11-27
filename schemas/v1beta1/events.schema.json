@@ -4238,6 +4238,37 @@
             "minLength": 1
           },
           "minItems": 1
+        },
+        "stats": {
+          "description": "With merged (Wave 3b): what the merge changed, as the coordinator read it before deciding what follows it, or unknown when it couldn't be read. Later decisions read these, never the cache. A merge touching more than 10,000 paths records unknown.",
+          "oneOf": [
+            {
+              "const": "unknown"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["paths", "linesChanged", "filesChanged"],
+              "properties": {
+                "paths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "maxItems": 10000
+                },
+                "linesChanged": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "filesChanged": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          ]
         }
       },
       "allOf": [
