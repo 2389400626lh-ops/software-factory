@@ -274,20 +274,59 @@ it("cleans stale launch directories while preserving broker state", async () => 
   }
 });
 
-it("refuses new bindings and warns once after the gateway uses up its restarts", async () => {
+it("reports unavailable preflight, refuses bindings and warns once after exhausting restarts", async () => {
   const exit = Promise.withResolvers<void>();
   const f = await setup({}, exit);
   await f.connect(actor, tracker, "team-tracker");
   await f.connect(actor, review, "team-review");
+  const check = () =>
+    f.mcp.preflight.check.check(
+      {
+        runId: "test-run",
+        stage,
+        actor,
+        needs: [tracker, review].map((resource) => ({ resource, scopes: ["read"] })),
+      },
+      signal(),
+    );
+  expect(await check()).toEqual({ ok: true, value: [] });
   exit.resolve();
   expect(await f.mcp.gatewayExit).toMatchObject({ ok: false, error: { code: "restart_limit" } });
   expect(f.launches()).toBe(4);
+  expect(await check()).toMatchObject({
+    ok: false,
+    error: { code: "mcp_preflight_unavailable" },
+  });
   const now = Date.now();
   const lease = { id: "fresh-lease", grantedAt: now, expiresAt: now + 30_000, cap: now + 600_000 };
   const open = () => f.mcp.openAttempt({ runId: "test-run", profile }, lease);
   await expect(open()).rejects.toMatchObject({ code: "unavailable" });
   await expect(open()).rejects.toMatchObject({ code: "unavailable" });
   expect(f.warnings).toEqual(["MCP gateway stopped (restart_limit)"]);
+}, 10_000);
+
+it("refreshes gateway host pins on restart and refuses an unsafe replacement answer", async () => {
+  const exit = Promise.withResolvers<void>();
+  let trackerLookups = 0;
+  const f = await setup(
+    {
+      async gatewayLookup(host) {
+        if (host === "review.example") return [{ address: "8.8.8.8" }];
+        trackerLookups++;
+        if (trackerLookups === 1) return [{ address: "1.1.1.1" }];
+        if (trackerLookups === 2) return [{ address: "1.0.0.1" }];
+        return [{ address: "1.0.0.1" }, { address: "127.0.0.1" }];
+      },
+    },
+    exit,
+  );
+  expect(f.launch()?.hostPins).toContainEqual({ hostname: "tracker.example", address: "1.1.1.1" });
+  exit.resolve();
+  const result = await f.mcp.gatewayExit;
+  expect(f.launch()?.hostPins).toContainEqual({ hostname: "tracker.example", address: "1.0.0.1" });
+  expect(f.launches()).toBe(2);
+  expect(trackerLookups).toBe(3);
+  expect(result).toEqual({ ok: false, error: { code: "start_failed" } });
 }, 10_000);
 
 it("pins the checked gateway peers and refuses a mixed public/private DNS result", async () => {
