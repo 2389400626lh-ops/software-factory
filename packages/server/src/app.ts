@@ -686,7 +686,12 @@ export function createApp(options: AppOptions) {
     );
   }
   contextRoutes(app, options.context, { error, jsonBody, caller: teamCaller });
-  connectionRoutes(app, options.connections, { error, caller: coordinatorCaller, stillMay });
+  connectionRoutes(app, options.connections, {
+    error,
+    caller: coordinatorCaller,
+    solo: (c) => !team && (c.env?.listener ?? "loopback") === "loopback",
+    stillMay,
+  });
   pushRoutes(app, options.push, { error, jsonBody, caller: coordinatorCaller });
 
   if (options.link) {

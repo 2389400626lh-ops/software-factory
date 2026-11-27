@@ -39,6 +39,8 @@ export interface AllowedServer {
   readonly tools: readonly string[];
   /** The most scope the broker may request upstream for this run. */
   readonly scopes: readonly string[];
+  /** The grant to use for this resource. Absent means the run's actor. */
+  readonly subject?: string;
 }
 
 export const RUN_TOKEN_TYP = "run+jwt";
@@ -215,6 +217,8 @@ export function claimsProblem(claims: unknown): string | undefined {
     resources.add(server.resource);
     if (!isStringArray(server.tools, TOOL_NAME)) return `allowed.${name}.tools is malformed`;
     if (!isStringArray(server.scopes, SCOPE_TOKEN)) return `allowed.${name}.scopes is malformed`;
+    if (server.subject !== undefined && !isNonEmptyString(server.subject))
+      return `allowed.${name}.subject is malformed`;
   }
   return undefined;
 }

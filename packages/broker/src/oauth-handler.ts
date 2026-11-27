@@ -4,6 +4,8 @@ import { type ConnectRuntime, connectOAuth } from "./oauth-onboarding.ts";
 
 export interface ConnectionHost extends Omit<ConnectRuntime, "prompt" | "signal"> {
   servers: ReadonlyMap<string, Provider>;
+  /** On the solo owner's loopback listener, both scopes use the team bot. */
+  solo?: boolean;
   /** Resolve from the authenticated request at the coordinator. Refuse with undefined.
    * For a personal connection return the caller's own user subject. For a team
    * connection return its configured bot subject. Re-read privileges at commit. */
@@ -30,7 +32,7 @@ export function connectionHandler(host: ConnectionHost) {
     const team = match[2] === "team";
     const permission = team ? "connections.manage" : "work_items.create";
     const subject = await host.authorize(req, permission);
-    if (!subject?.startsWith(team ? "bot:" : "user:"))
+    if (!subject?.startsWith(team || host.solo ? "bot:" : "user:"))
       return jsonResponse(403, { error: "forbidden" });
     const config = host.servers.get(match[1] as string);
     if (!config) return jsonResponse(404, { error: "unknown_server" });

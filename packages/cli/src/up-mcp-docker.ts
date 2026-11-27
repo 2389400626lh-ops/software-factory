@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { lookup } from "node:dns/promises";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { isIPv4 } from "node:net";
+import { isIP, isIPv4 } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { GatewayDockerRunner } from "../../mcp-gateway/src/index.ts";
+import type { GatewayDockerRunner, GatewayHostPin } from "../../mcp-gateway/src/index.ts";
+import { allowedOutboundUrl } from "../../net/src/outbound.ts";
 import { emptyProxyEnvironment } from "../../sandbox/src/gateway.ts";
 
 const exec = promisify(execFile);
@@ -36,15 +38,67 @@ async function docker(args: string[], options: { signal?: AbortSignal; sessionKe
 /** What the gateway's container and network are named after (tests pass their own, P2-35). */
 export const MCP_GATEWAY_PREFIX = "agentrail-mcp";
 
+const COORDINATOR_LABEL = "agentrail.coordinator";
+const STATE_LABEL = "agentrail.mcp-state";
+
+export type GatewayLookup = (hostname: string) => Promise<readonly { address: string }[]>;
+
+/** Keep the URL's hostname for TLS and make Docker's hosts file pin it to a verified peer. */
+export async function pinGatewayHosts(
+  endpoints: readonly string[],
+  resolve: GatewayLookup = (hostname) => lookup(hostname, { all: true }),
+): Promise<GatewayHostPin[]> {
+  const hosts = new Set(endpoints.map((endpoint) => new URL(endpoint).hostname));
+  const pins = await Promise.all(
+    [...hosts].map(async (hostname) => {
+      if (isIP(hostname) || hostname.startsWith("[")) return undefined;
+      const answers = await resolve(hostname).catch(() => []);
+      const first = answers[0];
+      if (
+        !first ||
+        answers.some(({ address }) => {
+          const family = isIP(address);
+          if (!family || address.includes("%")) return true;
+          const literal = family === 6 ? `[${address}]` : address;
+          return !allowedOutboundUrl(new URL(`https://${literal}`));
+        })
+      )
+        throw new Error("MCP upstream DNS refused");
+      return { hostname, address: first.address };
+    }),
+  );
+  return pins.filter((pin) => pin !== undefined);
+}
+
 /** The broker is reachable only via a host interface on the gateway's path. */
 export async function openMcpDockerRuntime(
   directory: string,
   prefix: string = MCP_GATEWAY_PREFIX,
+  owner?: { coordinatorId: string; stateId: string },
 ): Promise<McpGatewayRuntime> {
   if (!/^[a-z0-9][a-z0-9_.-]{0,40}$/.test(prefix)) throw new Error("Invalid MCP gateway prefix");
+  const labels = owner
+    ? [`${COORDINATOR_LABEL}=${owner.coordinatorId}`, `${STATE_LABEL}=${owner.stateId}`]
+    : [];
+  if (owner) {
+    // State-directory scope also isolates independent stores whose coordinators share a name.
+    const filter = `--filter=label=${STATE_LABEL}=${owner.stateId}`;
+    const containers = await docker(["ps", "--all", "--quiet", filter]);
+    if (containers) await docker(["rm", "--force", ...containers.split(/\s+/)]);
+    const networks = await docker(["network", "ls", "--quiet", filter]);
+    if (networks) await docker(["network", "rm", ...networks.split(/\s+/)]);
+  }
+  const labelArgs = labels.map((label) => `--label=${label}`);
   const name = `${prefix}-${randomUUID()}`;
   const network = `${name}-net`;
-  const networkId = await docker(["network", "create", "--driver", "bridge", network]);
+  const networkId = await docker([
+    "network",
+    "create",
+    "--driver",
+    "bridge",
+    ...labelArgs,
+    network,
+  ]);
   const close = async () => {
     await docker(["network", "rm", networkId]);
   };
@@ -84,6 +138,10 @@ export async function openMcpDockerRuntime(
                 "--pull=never",
                 "--name",
                 launch.name,
+                ...labelArgs,
+                ...(launch.hostPins ?? []).map(
+                  ({ hostname, address }) => `--add-host=${hostname}:${address}`,
+                ),
                 "--network",
                 launch.network,
                 "--publish",

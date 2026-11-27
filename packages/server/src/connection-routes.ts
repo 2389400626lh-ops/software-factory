@@ -11,7 +11,9 @@
  * - `connections` (`read`) lists the configured servers and the caller's own and the team's
  *   connections, never anyone else's own.
  *
- * Both answer 404 in solo mode and on a replica: neither has a broker to hold grants.
+ * Solo loopback treats the caller as the owner and uses the bot for both scopes. Browser
+ * callbacks listen on the coordinator's loopback, so tailnet callers use the device flow.
+ * A replica never mounts a working connection service.
  */
 import {
   type AccessAction,
@@ -32,7 +34,7 @@ export interface ConnectionsOptions {
    * The connection runtime (P2-30's wiring): the configured servers, the OAuth transport, the
    * client key, the registration directory and `brokerFor`. The server supplies `authorize`.
    */
-  host: Omit<ConnectionHost, "authorize">;
+  host: Omit<ConnectionHost, "authorize" | "solo">;
   /** The running broker, whose grants `connections` reports. */
   broker: Pick<Broker, "preflight">;
   /** The subject team connections are stored under: the factory's bot (`bot:<team>`). */
@@ -44,9 +46,14 @@ export interface ConnectionsOptions {
 type Helpers = {
   error(c: Context, status: number, message: string): Response;
   caller(c: Context<ServerEnv>): Caller | undefined;
+  solo(c: Context<ServerEnv>): boolean;
   /** Whether the caller, against the directory as it stands now, may still do `action`. */
   stillMay(c: Context<ServerEnv>, caller: Caller, action: AccessAction): Promise<boolean>;
 };
+
+function browserAllowed(caller: Caller | undefined, solo: boolean): boolean {
+  return solo || caller?.via === "owner_socket" || caller?.via === "owner_session";
+}
 
 /** The grant's scopes among those configured, or undefined when there is no grant. */
 async function granted(
@@ -72,39 +79,56 @@ export function connectionRoutes(
 
   app.get(TEAM_API_ROUTES.connections, async (c) => {
     const caller = helpers.caller(c);
-    if (!options || !caller) return error(c, 404, "no connections in this mode");
+    const solo = helpers.solo(c);
+    if (!options || (!caller && !solo)) return error(c, 404, "no connections in this mode");
     const servers: ConnectionsResponse["servers"] = [];
     const connections: ConnectionView[] = [];
-    const own = `user:${caller.actor.id}`;
+    const own = solo ? options.teamSubject : `user:${caller?.actor.id}`;
     for (const [name, provider] of [...options.host.servers].sort(([a], [b]) =>
       a < b ? -1 : a > b ? 1 : 0,
     )) {
-      servers.push({ name, resource: provider.resource, scopes: [...provider.scopes] });
-      for (const [scope, subject] of [
-        ["own", own],
-        ["team", options.teamSubject],
+      servers.push({
+        name,
+        resource: provider.resource,
+        scopes: [...provider.scopes],
+        ...(provider.grant !== undefined && { grant: provider.grant }),
+      });
+      const ownScopes = await granted(options.broker, own, provider);
+      const teamScopes = solo
+        ? ownScopes
+        : await granted(options.broker, options.teamSubject, provider);
+      for (const [scope, scopes] of [
+        ["own", ownScopes],
+        ["team", teamScopes],
       ] as const) {
-        const scopes = await granted(options.broker, subject, provider);
         if (scopes) connections.push({ server: name, resource: provider.resource, scope, scopes });
       }
     }
-    return c.json({ servers, connections } satisfies ConnectionsResponse);
+    const flows: ConnectionsResponse["flows"] = browserAllowed(caller, solo)
+      ? ["browser", "device"]
+      : ["device"];
+    return c.json({ servers, connections, flows } satisfies ConnectionsResponse);
   });
 
   app.post(TEAM_API_ROUTES.connect, async (c) => {
     const caller = helpers.caller(c);
-    if (!options || !caller) return error(c, 404, "no connections in this mode");
+    const solo = helpers.solo(c);
+    if (!options || (!caller && !solo)) return error(c, 404, "no connections in this mode");
     const team = c.req.param("scope") === "team";
     const action: AccessAction = team ? "connections.manage" : "work_items.create";
-    if (!caller.view.can(caller.actor, action)) return denied(c, "role_required", action);
-    const subject = team ? options.teamSubject : `user:${caller.actor.id}`;
+    if (c.req.param("flow") === "browser" && !browserAllowed(caller, solo))
+      return denied(c, "role_required");
+    if (caller && !caller.view.can(caller.actor, action)) return denied(c, "role_required", action);
+    const subject = solo || team ? options.teamSubject : `user:${caller?.actor.id}`;
     const changed = options.changed;
     const handler = connectionHandler({
       ...options.host,
+      solo,
       // Called once before the flow starts and again just before the grant is stored.
       async authorize(_request, permission) {
         if (permission !== action) return undefined;
-        return (await helpers.stillMay(c, caller, action)) ? subject : undefined;
+        const allowed = solo || (caller && (await helpers.stillMay(c, caller, action)));
+        return allowed ? subject : undefined;
       },
       ...(changed
         ? {

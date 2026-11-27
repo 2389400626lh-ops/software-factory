@@ -27,7 +27,7 @@ async function setup(role: Parameters<typeof teamDirectory>[0] = "requester") {
   const connections: ConnectionsOptions = {
     host: {
       ...f.rt,
-      servers: new Map([["tracker", f.config]]),
+      servers: new Map([["tracker", { ...f.config, grant: "requester" }]]),
       async brokerFor(upstream) {
         beforeStore();
         return f.rt.brokerFor(upstream);
@@ -56,7 +56,7 @@ const lines = async (response: Response) =>
     .map((line) => JSON.parse(line));
 
 describe("connection routes", () => {
-  it("answer 404 in solo mode and without a broker", async () => {
+  it("connects either scope to the team bot in solo mode and answers 404 without a broker", async () => {
     const f = await oauthFixture(cleanup);
     const solo = soloApp({
       connections: {
@@ -65,22 +65,43 @@ describe("connection routes", () => {
         teamSubject: TEAM_BOT,
       },
     });
-    expect((await solo(TEAM_API_ROUTES.connections)).status).toBe(404);
-    expect((await solo(connect("own"), "POST")).status).toBe(404);
+    expect(await (await solo(TEAM_API_ROUTES.connections)).json()).toMatchObject({
+      flows: ["browser", "device"],
+      connections: [],
+    });
+    expect(await f.broker.preflight(TEAM_BOT, [f.config])).toHaveLength(1);
+    expect(await lines(await solo(connect("own"), "POST"))).toContainEqual({ connected: true });
+    expect(await f.broker.preflight(TEAM_BOT, [f.config])).toEqual([]);
+    expect(await (await solo(TEAM_API_ROUTES.connections)).json()).toMatchObject({
+      connections: [{ scope: "own" }, { scope: "team" }],
+    });
     const off = await teamApp();
     apps.push(off);
     expect((await off.peer(TEAM_API_ROUTES.connections)).status).toBe(404);
     expect((await off.peer(connect("own"), { method: "POST" })).status).toBe(404);
   });
 
-  it("connects a person's own server and lists it as theirs", async () => {
+  it("refuses browser consent over the tailnet and allows the person's own device flow", async () => {
     const h = await setup();
+    const browser = connect("own").replace(/device$/, "browser");
+    const refused = await h.peer(browser, { method: "POST" });
+    if (refused.status !== 403) await refused.body?.cancel();
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({ code: "role_required" });
     const before = (await (
       await h.peer(TEAM_API_ROUTES.connections)
     ).json()) as ConnectionsResponse;
     expect(before).toEqual({
-      servers: [{ name: "tracker", resource: h.f.config.resource, scopes: ["read", "write"] }],
+      servers: [
+        {
+          name: "tracker",
+          resource: h.f.config.resource,
+          scopes: ["read", "write"],
+          grant: "requester",
+        },
+      ],
       connections: [],
+      flows: ["device"],
     });
     const response = await h.peer(connect("own"), { method: "POST" });
     expect(response.status).toBe(200);
@@ -99,6 +120,35 @@ describe("connection routes", () => {
       await h.owner(TEAM_API_ROUTES.connections)
     ).json()) as ConnectionsResponse;
     expect(owners.connections).toEqual([]);
+    expect(owners.flows).toEqual(["browser", "device"]);
+  });
+
+  it("offers browser consent to an owner session on loopback", async () => {
+    const h = await setup();
+    const issued = await h.owner(TEAM_API_ROUTES.loginCode, { method: "POST" });
+    const { url } = (await issued.json()) as { url: string };
+    const origin = new URL(url).origin;
+    const exchange = await h.app.fetch(new Request(url, { headers: { host: new URL(url).host } }));
+    const cookie = exchange.headers.get("set-cookie")?.split(";")[0] ?? "";
+    const local = (path: string, method = "GET") =>
+      h.app.fetch(
+        new Request(origin + path, {
+          method,
+          headers: { host: new URL(url).host, origin, cookie },
+        }),
+      );
+    expect(await (await local(TEAM_API_ROUTES.connections)).json()).toMatchObject({
+      flows: ["browser", "device"],
+    });
+    const consent = await local(connect("own").replace(/device$/, "browser"), "POST");
+    const reader = consent.body?.getReader();
+    try {
+      expect(consent.status).toBe(200);
+      const first = await reader?.read();
+      expect(new TextDecoder().decode(first?.value)).toContain(`${h.f.config.issuer}/authorize`);
+    } finally {
+      await reader?.cancel();
+    }
   });
 
   it("takes the permission the scope names, on the owner socket and over the tailnet", async () => {

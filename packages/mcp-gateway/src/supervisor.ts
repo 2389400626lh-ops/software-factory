@@ -18,10 +18,13 @@ const MAX_RESTARTS = 3;
 const RESTART_DELAY_MS = 250;
 const DOCKER_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 
+export type GatewayHostPin = { readonly hostname: string; readonly address: string };
+
 export interface DockerGatewayLaunch {
   readonly image: typeof PINNED_GATEWAY_IMAGE;
   readonly name: string;
   readonly network: string;
+  readonly hostPins?: readonly GatewayHostPin[];
   readonly command: readonly ["-f", typeof GATEWAY_CONFIG_PATH];
   readonly publish: {
     readonly host: "127.0.0.1";
@@ -58,6 +61,7 @@ export interface GatewaySupervisorOptions {
   readonly deployment: GatewayDeployment;
   readonly name: string;
   readonly network: string;
+  readonly hostPins?: readonly GatewayHostPin[];
   /** Host path to the gateway client's broker signing key, provided by the coordinator. */
   readonly signingKeyFile: string;
   /** Fixed loopback port shared by every supervised launch. */
@@ -132,6 +136,7 @@ export async function superviseGateway(
     image: PINNED_GATEWAY_IMAGE,
     name: options.name,
     network: options.network,
+    ...(options.hostPins && { hostPins: options.hostPins }),
     command: ["-f", GATEWAY_CONFIG_PATH],
     publish: { host: "127.0.0.1", port: hostPort, containerPort: options.deployment.port },
     config: { contents: generated.value, target: GATEWAY_CONFIG_PATH, readOnly: true },

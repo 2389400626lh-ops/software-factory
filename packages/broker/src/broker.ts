@@ -93,7 +93,11 @@ export interface Broker {
    * granted the scopes the run's profile uses.
    */
   preflight(actor: string, resources: readonly RequiredConnection[]): Promise<MissingConnection[]>;
-  startRun(run: Extract<AdminCommand, { cmd: "run.start" }>["run"]): Promise<StartRunResult>;
+  startRun(
+    run: Extract<AdminCommand, { cmd: "run.start" }>["run"],
+    /** A local caller can confirm the current lease deadline after the async grant checks. */
+    confirmExpiry?: () => Promise<number>,
+  ): Promise<StartRunResult>;
   /**
    * Ends a run and revokes its upstream tokens. Idempotent, and worth
    * repeating while `failed` is above zero: each call retries the revocations
@@ -208,30 +212,30 @@ function buildBroker(config: BrokerConfig, adminKeys?: KeyResolver): Broker {
 
     async preflight(actor, wanted) {
       const missing: MissingConnection[] = [];
-      for (const { resource, scopes } of wanted) {
+      for (const { resource, scopes, subject = actor } of wanted) {
         const upstream = resources.get(resource);
         if (upstream === undefined) {
-          missing.push({ resource, subject: actor, reason: "unknown_resource" });
+          missing.push({ resource, subject, reason: "unknown_resource" });
           continue;
         }
         const granted = await tokens.grantScopes({
           issuer: upstream.issuer,
-          subject: actor,
+          subject,
           resource,
         });
         if (granted === undefined) {
-          missing.push({ resource, subject: actor, reason: "needs_connection" });
+          missing.push({ resource, subject, reason: "needs_connection" });
           continue;
         }
         const missingScopes = scopes.filter((scope) => !granted.includes(scope));
         if (missingScopes.length > 0) {
-          missing.push({ resource, subject: actor, reason: "insufficient_scope", missingScopes });
+          missing.push({ resource, subject, reason: "insufficient_scope", missingScopes });
         }
       }
       return missing;
     },
 
-    async startRun(run) {
+    async startRun(run, confirmExpiry) {
       const missing = await broker.preflight(run.actor, run.resources);
       if (missing.length > 0) {
         audit({
@@ -244,15 +248,16 @@ function buildBroker(config: BrokerConfig, adminKeys?: KeyResolver): Broker {
         });
         return { status: "needs_connection", missing };
       }
+      const lease =
+        confirmExpiry && run.lease ? { ...run.lease, expiresAt: await confirmExpiry() } : run.lease;
       if (
-        (adminKeys && !run.lease) ||
-        (run.lease &&
-          (run.lease.startedAt > now() || run.lease.expiresAt <= now() || run.exp <= now())) ||
+        (adminKeys && !lease) ||
+        (lease && (lease.startedAt > now() || lease.expiresAt <= now() || run.exp <= now())) ||
         runs.register({
           runId: run.id,
           jti: run.jti,
           exp: run.exp,
-          ...(run.lease && { lease: run.lease }),
+          ...(lease && { lease }),
         }) === "ended"
       ) {
         audit({ at: now(), event: "run.start_refused", run_id: run.id, reason: "run_ended" });
