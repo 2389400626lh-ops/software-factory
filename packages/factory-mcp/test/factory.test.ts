@@ -1,22 +1,39 @@
 // Synthetic MCP client and coordinator, following MCP Streamable HTTP and ADR-0006/0014.
 import { createHash } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { memorySource, type RunningServer, startServer } from "@agentrail/server";
+import { openSqlite } from "@agentrail/store";
+import type { GitProxy } from "@agentrail/workflow";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { expect, it } from "vitest";
-import { wireFactoryMcp } from "../../cli/src/up-factory-mcp.ts";
+import { startFakeGitProxy } from "../../agent-stage/test/fake-git-proxy.ts";
+import { forgeRepository, git as runGit } from "../../agent-stage/test/support.ts";
+import { runAsync } from "../../cli/src/main.ts";
+import { factoryMcpGitAccess, wireFactoryMcp } from "../../cli/src/up-factory-mcp.ts";
+import { lapsingProxy } from "../../cli/test/serve-workers/git-rpc.ts";
 import { harness as contextHarness } from "../../context/test/helpers.ts";
-import { fakeGitProxy } from "../../workflow/test/dispatch-fakes.ts";
+import { sqliteOpen } from "../../core/test/stores.ts";
+import { serveNode } from "../../server/src/serve-node.ts";
+import {
+  fakeDataPlane,
+  fakeGitProxy,
+  fakeModelTokens,
+} from "../../workflow/test/dispatch-fakes.ts";
 import { START, setup } from "../../workflow/test/fixture.ts";
 import { factorySessions, TOOLS } from "../src/index.ts";
 
 const origin = "http://127.0.0.1:7358";
 const url = new URL("/mcp", origin);
-async function client(token: string, handle: (r: Request) => Promise<Response>) {
+async function client(token: string, handle: URL | ((r: Request) => Promise<Response>)) {
   const c = new Client({ name: "factory-test", version: "1" });
   await c.connect(
-    new StreamableHTTPClientTransport(url, {
+    new StreamableHTTPClientTransport(handle instanceof URL ? handle : url, {
       requestInit: { headers: { Authorization: `Bearer ${token}` } },
-      fetch: async (input, init) => handle(new Request(String(input), init)),
+      ...(typeof handle === "function" && {
+        fetch: (input, init) => handle(new Request(String(input), init)),
+      }),
     }),
   );
   return {
@@ -60,9 +77,10 @@ const blackboardFlow = {
   },
 };
 
-async function fixture(workflow?: string) {
-  const clock = { now: START };
+async function fixture(workflow?: string, liveGit?: { proxy: GitProxy; baseSha: string }) {
+  const clock = { now: liveGit ? Date.now() : START };
   const git = fakeGitProxy(clock);
+  const plane = fakeDataPlane(clock);
   const t = await setup({
     clock,
     docs: [
@@ -80,15 +98,23 @@ async function fixture(workflow?: string) {
     gates: ["failed"],
     scheduler: {
       localWorker: false,
+      ...(liveGit && {
+        resolveRepo: async () => ({
+          ok: true as const,
+          value: {
+            cloneUrl: "https://forge.example/acme/app.git",
+            baseRef: "main",
+            baseSha: liveGit.baseSha,
+          },
+        }),
+      }),
       access: {
-        git: {
-          proxy: git.proxy,
-          credential: async () => ({
-            ok: true,
-            value: { token: "test-token-forge", expiresAt: clock.now + 3600000 },
-          }),
-          reach: () => "docker",
-        },
+        dataPlane: plane.plane,
+        model: fakeModelTokens(clock).model,
+        git: factoryMcpGitAccess(liveGit?.proxy ?? git.proxy, async () => ({
+          ok: true,
+          value: { token: "test-token-forge", expiresAt: clock.now + 3600000 },
+        })),
       },
     },
   });
@@ -98,16 +124,18 @@ async function fixture(workflow?: string) {
   await t.drain();
   const dispatcher = t.scheduler.workers;
   const ctx = contextHarness();
-  const wiring = wireFactoryMcp({
-    origin,
-    context: ctx.service,
-    engine: t.engine,
-    dispatcher,
-    claimRun: dispatcher.claimRun,
-  });
+  const wire = (origin: string) =>
+    wireFactoryMcp({
+      origin,
+      context: ctx.service,
+      engine: t.engine,
+      dispatcher,
+      claimRun: dispatcher.claimRun,
+    });
+  const wiring = wire(origin);
   const grant = { runId, scopes: TOOLS, expiresAt: clock.now + 86400000 };
   const token = await wiring.sessions.issue(grant);
-  return { t, ctx, clock, runId, other, grant, token, git, ...wiring };
+  return { t, ctx, clock, runId, other, grant, token, wire, plane, ...wiring };
 }
 
 it("stores hashed bearers, survives restart and enforces every child boundary", async () => {
@@ -121,10 +149,10 @@ it("stores hashed bearers, survives restart and enforces every child boundary", 
   const token = await sessions.child(f.token, child);
   expect(await sessions.authenticate(token)).toMatchObject(child);
   for (const bearer of [f.token, token]) {
-    const key = `factory-mcp:session:${createHash("sha256").update(bearer).digest("hex")}`;
-    const row = await f.t.store.transaction((tx) => tx.get("authority", key));
-    expect(JSON.parse(row ?? "null")).toMatchObject({ runId: f.runId });
-    expect(row).not.toContain(bearer);
+    const key = createHash("sha256").update(bearer).digest("hex");
+    const row = await f.t.store.transaction((tx) => tx.get("authority", "factory-mcp:sessions"));
+    expect(JSON.parse(row ?? "{}")[key]).toMatchObject({ runId: f.runId });
+    expect(row?.includes(bearer)).toBe(false);
     expect(await f.t.store.transaction((tx) => tx.get("authority", bearer))).toBeUndefined();
   }
   for (const extra of [
@@ -196,67 +224,115 @@ it("reads and writes attributed context, limits reads to the repository and rele
 });
 
 it("checks structured outputs and sends the exact submitted head through the workflow gates", async () => {
-  const f = await fixture();
-  const c = await client(f.token, f.handle);
-  const first = await c.call("work.claim", { key: "triage" });
-  expect(first).toMatchObject({ ok: true, claim: { stage: { id: "triage" } } });
-  expect(await c.call("work.claim", { key: "triage" })).toEqual(first);
-  const leaseId = first.claim.leaseId;
-  // The session's run, never the other ready run ahead of it.
-  expect((await f.t.scheduler.workers.lease(leaseId))?.runId).toBe(f.runId);
-  expect((await f.t.view(f.other)).current).toMatchObject({ kind: "agent", phase: "ready" });
-  // A run's own lease has no blackboard.
-  expect(await c.call("blackboard.read", { leaseId })).toMatchObject({
-    ok: false,
-    error: "not_allowed",
-  });
-  const rival = await client(await f.sessions.issue(f.grant), f.handle);
-  expect(await rival.call("work.claim", { key: "triage" })).toEqual({ ok: true, claim: null });
-  expect((await rival.call("progress", { leaseId, key: "p" })).ok).toBe(false);
-  expect(
-    (await c.call("progress", { leaseId, key: "p", message: "Reviewing the work item." })).ok,
-  ).toBe(true);
-  const triage = (content: string) => ({
-    leaseId,
-    outputs: [{ name: "triage", mediaType: "application/json", content }],
-  });
-  expect(await c.call("submit", triage("{}"))).toEqual({ ok: false, error: "invalid_artifact" });
-  const report = triage(
-    JSON.stringify({ class: "bugfix", risk: "low", summary: "Handle empty input" }),
-  );
-  expect((await rival.call("submit", report)).ok).toBe(false);
-  await expect(c.call("submit", { ...report, gatesPassed: true })).rejects.toThrow();
-  const raced = await Promise.all([c.call("submit", report), c.call("submit", report)]);
-  expect(raced.every((r) => r.ok)).toBe(true);
-  expect(raced.map((r) => r.duplicate).sort()).toEqual([false, true]);
-  expect(await c.call("submit", report)).toMatchObject({ ok: true, duplicate: true });
-  await f.t.drain();
-  const { claim } = await c.call("work.claim", { key: "implement" });
-  expect(claim.stage.id).toBe("implement");
-  const headSha = "b".repeat(40);
-  const rec = await f.t.scheduler.workers.lease(claim.leaseId);
-  if (!rec?.git) throw new Error("missing fake git session");
-  expect(f.git.push(rec.git.sessionId, claim.pushRef, headSha).ok).toBe(true);
-  const change = (headSha: string) => ({
-    leaseId: claim.leaseId,
-    outputs: [{ name: "change", headSha }],
-  });
-  expect((await c.call("submit", change("c".repeat(40)))).ok).toBe(false);
-  expect((await c.call("submit", change(headSha))).ok).toBe(true);
-  await f.t.drain();
-  expect((await f.t.view(f.runId)).artifacts.change?.git?.commit).toBe(headSha);
-  const gated = (await f.t.events(f.runId)).find((e) => e.type === "gate.pass_completed");
-  expect(gated?.payload).toMatchObject({
-    artifactHash: (await f.t.view(f.runId)).artifacts.change?.hash,
-    outcome: "failed",
-  });
-  expect((await f.t.view(f.runId)).current).toMatchObject({
-    kind: "agent",
-    stage: { id: "implement", attempt: 2 },
-  });
-  await c.close();
-  await rival.close();
-});
+  const repo = await forgeRepository();
+  const inner = await startFakeGitProxy(repo.bare);
+  const proxy = lapsingProxy(inner);
+  let server: RunningServer | undefined;
+  try {
+    const f = await fixture(undefined, { proxy, baseSha: repo.baseSha });
+    let wiring: ReturnType<typeof f.wire>;
+    server = await startServer({
+      source: memorySource(),
+      version: "test",
+      me: { kind: "user", id: "owner" },
+      port: 0,
+      serve: serveNode,
+      factoryMcpSessions: (body) => wiring.issueSession(body),
+      mcp: (r) => wiring.handle(r),
+    });
+    wiring = f.wire(server.url);
+    const config = await runAsync(
+      ["mcp", "session", "--run", f.runId, "--port", String(server.port)],
+      { cwd: repo.dir },
+    );
+    expect(config.code).toBe(0);
+    const token = /Bearer ([A-Za-z0-9_-]{43})/.exec(config.stdout)?.[1];
+    if (!token) throw new Error("Missing bearer in MCP client configuration");
+    const c = await client(token, new URL("/mcp", server.url));
+    const first = await c.call("work.claim", { key: "triage" });
+    expect(first).toMatchObject({ ok: true, claim: { stage: { id: "triage" } } });
+    expect(await c.call("work.claim", { key: "triage" })).toEqual(first);
+    const leaseId = first.claim.leaseId;
+    // The session's run, never the other ready run ahead of it.
+    expect((await f.t.scheduler.workers.lease(leaseId))?.runId).toBe(f.runId);
+    expect((await f.t.view(f.other)).current).toMatchObject({ kind: "agent", phase: "ready" });
+    // A run's own lease has no blackboard.
+    expect(await c.call("blackboard.read", { leaseId })).toMatchObject({
+      ok: false,
+      error: "not_allowed",
+    });
+    const rival = await client(await f.sessions.issue(f.grant), f.handle);
+    expect(await rival.call("work.claim", { key: "triage" })).toEqual({ ok: true, claim: null });
+    expect((await rival.call("progress", { leaseId, key: "p" })).ok).toBe(false);
+    expect(
+      (await c.call("progress", { leaseId, key: "p", message: "Reviewing the work item." })).ok,
+    ).toBe(true);
+    const triage = (content: string) => ({
+      leaseId,
+      outputs: [{ name: "triage", mediaType: "application/json", content }],
+    });
+    expect(await c.call("submit", triage("{}"))).toEqual({ ok: false, error: "invalid_artifact" });
+    const report = triage(
+      JSON.stringify({ class: "bugfix", risk: "low", summary: "Handle empty input" }),
+    );
+    expect((await rival.call("submit", report)).ok).toBe(false);
+    await expect(c.call("submit", { ...report, gatesPassed: true })).rejects.toThrow();
+    const raced = await Promise.all([c.call("submit", report), c.call("submit", report)]);
+    expect(raced.every((r) => r.ok)).toBe(true);
+    expect(raced.map((r) => r.duplicate).sort()).toEqual([false, true]);
+    expect(await c.call("submit", report)).toMatchObject({ ok: true, duplicate: true });
+    await f.t.drain();
+    const { claim } = await c.call("work.claim", { key: "implement" });
+    expect(claim.stage.id).toBe("implement");
+    expect(inner.opened.every((request) => request.reach === "loopback")).toBe(true);
+    expect(f.plane.grant(`dp:${claim.leaseId}`)).toBeUndefined();
+    expect(JSON.stringify(claim).includes("test-token-model")).toBe(false);
+    expect(typeof claim.remoteUrl).toBe("string");
+    expect(new URL(claim.remoteUrl).hostname).toBe("127.0.0.1");
+    const work = join(repo.dir, "work");
+    await writeFile(join(work, "src", "math.js"), "export const add = (a, b) => a + b;\n");
+    await runGit(work, ["add", "src/math.js"]);
+    await runGit(work, [
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.test",
+      "commit",
+      "-m",
+      "Implement change",
+    ]);
+    const headSha = await runGit(work, ["rev-parse", "HEAD"]);
+    await runGit(work, ["push", "-q", claim.remoteUrl, `HEAD:${claim.pushRef}`]).catch(() => {
+      throw new Error("push through the lease remote failed");
+    });
+    expect(await repo.refSha(claim.pushRef)).toBe(headSha);
+    const change = (headSha: string) => ({
+      leaseId: claim.leaseId,
+      outputs: [{ name: "change", headSha }],
+    });
+    expect((await c.call("submit", change("c".repeat(40)))).ok).toBe(false);
+    expect((await c.call("submit", change(headSha))).ok).toBe(true);
+    await f.t.drain();
+    expect(f.t.gates.requests.map((r) => r.change.git.headSha)).toEqual([headSha]);
+    expect((await f.t.view(f.runId)).artifacts.change?.git?.commit).toBe(headSha);
+    const gated = (await f.t.events(f.runId)).find((e) => e.type === "gate.pass_completed");
+    expect(gated?.payload).toMatchObject({
+      artifactHash: (await f.t.view(f.runId)).artifacts.change?.hash,
+      outcome: "failed",
+    });
+    expect((await f.t.view(f.runId)).current).toMatchObject({
+      kind: "agent",
+      stage: { id: "implement", attempt: 2 },
+    });
+    await c.close();
+    await rival.close();
+  } finally {
+    await server?.close();
+    proxy.stop();
+    await inner.stop();
+    await repo.dispose();
+  }
+}, 30_000);
 
 it("refuses an expired or reclaimed claim and leaves other runs alone", async () => {
   const f = await fixture();
@@ -350,4 +426,130 @@ it("lets each branch's session read the blackboard and append under its own leas
   );
   expect(await narrow.list()).toEqual(["work.get", "work.claim"]);
   await Promise.all([one.close(), two.close(), narrow.close()]);
+});
+
+it("requires context.record for a progress message and lets a child renew only its own claim", async () => {
+  const f = await fixture();
+  const parent = await client(f.token, f.handle);
+  const child = await client(
+    await f.sessions.child(f.token, {
+      ...f.grant,
+      scopes: ["work.claim", "progress"],
+      expiresAt: f.grant.expiresAt - 1,
+    }),
+    f.handle,
+  );
+  try {
+    const lease = (await parent.call("work.claim", { key: "parent" })).claim;
+    expect(await child.call("progress", { leaseId: lease.leaseId, key: "child" })).toEqual({
+      ok: false,
+      error: "unknown_claim",
+    });
+    const own = await client(
+      await f.sessions.issue({ ...f.grant, runId: f.other, scopes: ["work.claim", "progress"] }),
+      f.handle,
+    );
+    try {
+      const { claim } = await own.call("work.claim", { key: "work" });
+      const progress = { leaseId: claim.leaseId, key: "note" };
+      expect((await own.call("progress", progress)).ok).toBe(true);
+      expect((await own.call("progress", { ...progress, message: "private-progress" })).ok).toBe(
+        false,
+      );
+      expect(
+        await f.ctx.service.search({ repository: "acme/app", text: "private-progress" }),
+      ).toMatchObject({ total: 0 });
+    } finally {
+      await own.close();
+    }
+  } finally {
+    await Promise.all([child.close(), parent.close()]);
+  }
+});
+
+it("prunes expired sessions and revokes grants across restarts", async () => {
+  const f = await fixture();
+  const short = { ...f.grant, expiresAt: f.clock.now + 1000 };
+  const expired = await f.sessions.issue(short);
+  const live = await f.sessions.issue(f.grant);
+  const restarted = factorySessions(f.t.store, () => f.clock.now);
+  f.clock.now = short.expiresAt;
+  expect(await restarted.prune()).toBe(1);
+  expect(await restarted.prune()).toBe(0);
+  expect(await restarted.authenticate(expired)).toBeUndefined();
+  const child = await restarted.child(f.token, {
+    ...f.grant,
+    scopes: ["work.get"],
+    expiresAt: f.grant.expiresAt - 1,
+  });
+  expect(await restarted.revoke(f.token)).toBe(true);
+  expect(await restarted.authenticate(child)).toBeUndefined();
+  expect(await f.sessions.authenticate(f.token)).toBeUndefined();
+  expect(await restarted.revoke(f.token)).toBe(false);
+  expect(await f.sessions.authenticate(live)).toBeDefined();
+});
+
+it("bounds declared and streamed MCP bodies at 33 MiB while accepting larger valid tool calls", async () => {
+  const f = await fixture();
+  const headers = {
+    accept: "application/json, text/event-stream",
+    "content-type": "application/json",
+    authorization: `Bearer ${f.token}`,
+  };
+  const rpc = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  const post = (body: string | ReadableStream<Uint8Array>, extra?: Record<string, string>) =>
+    f.handle(
+      new Request(url.href, {
+        method: "POST",
+        headers: { ...headers, ...extra },
+        body,
+        duplex: "half",
+      } as RequestInit),
+    );
+  expect((await post(" ".repeat(4 * 1024 * 1024) + rpc)).status).toBe(200);
+  const max = 33 * 1024 * 1024;
+  expect((await post(rpc, { "content-length": String(max + 1) })).status).toBe(413);
+  const chunk = new Uint8Array(1024 * 1024);
+  let remaining = 36;
+  const oversized = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (remaining-- > 0) controller.enqueue(chunk);
+      else controller.close();
+    },
+  });
+  expect((await post(oversized)).status).toBe(413);
+});
+
+it("migrates existing digest rows, prunes on issue, and keeps revocation across a reopen", async () => {
+  const dir = await mkdtemp("/tmp/sf-f49-sessions-");
+  const path = join(dir, "sessions.sqlite");
+  let store = await openSqlite(sqliteOpen, path);
+  try {
+    let now = START;
+    const legacyToken = "test-token-legacy".padEnd(43, "x");
+    const key = `factory-mcp:session:${createHash("sha256").update(legacyToken).digest("hex")}`;
+    const original = {
+      runId: "r_legacy",
+      expiresAt: now + 3600_000,
+      scopes: ["progress"] as const,
+      worker: "mcp-legacy",
+    };
+    await store.transaction((tx) => tx.put("authority", key, JSON.stringify(original)));
+    const sessions = factorySessions(store, () => now);
+    const expired = await sessions.issue({ ...original, expiresAt: now + 1 });
+    now++;
+    const live = await sessions.issue(original);
+    expect(await sessions.prune()).toBe(0);
+    expect(await sessions.authenticate(expired)).toBeUndefined();
+    expect(await sessions.authenticate(legacyToken)).toEqual(original);
+    expect(await sessions.revoke(legacyToken)).toBe(true);
+    await store.close();
+    store = await openSqlite(sqliteOpen, path);
+    const reopened = factorySessions(store, () => now);
+    expect(await reopened.authenticate(legacyToken)).toBeUndefined();
+    expect(await reopened.authenticate(live)).toBeDefined();
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

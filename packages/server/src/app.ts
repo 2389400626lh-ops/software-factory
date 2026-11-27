@@ -104,6 +104,8 @@ export interface AppOptions {
    * browser checks (Host, Origin, the directory), which no MCP client passes.
    */
   mcp?: (request: Request) => Promise<Response>;
+  /** Issue a run-scoped bearer for the owner on the coordinator host. */
+  factoryMcpSessions?: (body: unknown) => Promise<Response>;
 }
 
 /** Where the Slack link page is (P2-31): `<web app>/link`. */
@@ -285,6 +287,20 @@ export function createApp(options: AppOptions) {
         return error(c, 403, `origin not allowed: ${origin ?? "(none)"}`);
     }
     await next();
+  });
+
+  app.post(TEAM_API_ROUTES.factoryMcpSessions, async (c) => {
+    const listener = c.env?.listener ?? "loopback";
+    if (team?.replica) return denied(c, "read_only_replica");
+    const allowed = async () =>
+      listener === ((await team?.directory()) ? "owner_socket" : "loopback");
+    if (listener === "tailnet" || !(await allowed())) return denied(c, "role_required");
+    if (!options.factoryMcpSessions) return error(c, 404, "Factory MCP is unavailable");
+    const body = await jsonBody(c);
+    if (!body.ok) return body.response;
+    // A solo coordinator can initialize its team while a loopback request is uploading.
+    if (team && !(await allowed())) return denied(c, "role_required");
+    return options.factoryMcpSessions(body.value);
   });
 
   if (team) {

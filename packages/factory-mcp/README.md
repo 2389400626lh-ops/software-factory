@@ -2,13 +2,23 @@
 
 Mount the handler returned by `wireFactoryMcp({ origin, engine, context, dispatcher, claimRun })` at `/mcp` on the coordinator. Pass the dispatcher's own `claimRun` (`dispatcher.claimRun`); `factoryMcpHandler` defaults to it. Use the externally configured upstream origin, the composed context service and the scheduler's existing dispatcher. The handler uses the official SDK's stateless Streamable HTTP transport. Each request authenticates its own bearer. Tool discovery and calls share the same allowlist.
 
-Issue an upstream credential with `sessions.issue({ runId, scopes, expiresAt })` on the trusted coordinator. Expiry is Unix time in milliseconds. Give the gateway the scoped Factory bearer through its upstream credential path. The session store retains a SHA-256 lookup key, run, allowed tools, expiry and independent worker identity. A child issued with `sessions.child(parentToken, grant)` needs the same run, a proper subset of scopes and an earlier expiry.
+Run the session command on the coordinator host with the active run ID.
+
+```sh
+factory mcp session --run r_example --scopes work.get,work.claim,progress,submit --ttl 3600
+```
+
+Paste the printed command into the shell to configure your MCP client. It contains the loopback endpoint and the session bearer. Scope defaults to all tools. The TTL is in seconds, defaults to one hour and can be up to eight hours. In team mode the CLI uses the owner socket under the factory state directory (select it with `--state-dir`). In solo mode it uses loopback (select a custom port with `--port`).
+
+Issue an upstream credential with `sessions.issue({ runId, scopes, expiresAt })` on the trusted coordinator. Expiry is Unix time in milliseconds. Give the gateway the scoped Factory bearer through its upstream credential path. The session store retains a SHA-256 lookup key, run, allowed tools, expiry and independent worker identity. A child issued with `sessions.child(parentToken, grant)` needs the same run, a proper subset of scopes and an earlier expiry. Each child has its own worker identity. It cannot renew, submit or use the blackboard under its parent's claim. It can claim a ready attempt when its scopes allow that.
+
+Issuing a session removes expired grants, and `sessions.prune()` performs the same cleanup on demand. `sessions.revoke(token)` invalidates the bearer and descendants issued under it. Previously issued child grants predate parent tracking and can be revoked individually.
 
 | Tool | Operation |
 | --- | --- |
 | `work.get` | Read the session's work item. |
-| `work.claim` | Pass a retry key to claim the run's ready attempt. The reply includes the lease ID, heartbeat interval and output declarations. |
-| `progress` | Renew that claim and optionally record a run-attributed progress note. |
+| `work.claim` | Pass a retry key to claim the run's ready attempt. The reply includes the lease ID, heartbeat interval, output declarations, and the lease's `remoteUrl` when Git access was opened. |
+| `progress` | Renew that claim and optionally record a repository note attributed to the run. Supplying a message requires `context.record`. |
 | `submit` | Submit the lease ID and declared outputs. For content, supply its name, media type and text. For a Git change, supply its name and the commit SHA pushed through the lease's git session. |
 | `context.search`, `context.get` | Read applicable team and repository records. Search accepts a limit and continuation cursor. |
 | `context.pack` | Assemble context and the work item within a token budget. |
@@ -17,7 +27,7 @@ Issue an upstream credential with `sessions.issue({ runId, scopes, expiresAt })`
 | `blackboard.read` | Under the session's lease of a fanout branch that shares a blackboard: the run's notes and its revision. |
 | `blackboard.append` | Under that lease: a note (at most 2000 characters) over the revision read, omitted for an empty board. A note over an older revision is refused (`invalid_report`: read it again). The same note retried lands once and gets its first answer. |
 
-The dispatcher checks the fence, blob receipts and frozen Git push evidence when it records an outcome. The workflow runs the stage's configured gates. For Git delivery the developer's checkout needs access to the lease's git proxy through the host transport. The MCP claim response carries the push ref and excludes the proxy credential.
+The dispatcher checks the fence, blob receipts and frozen Git push evidence when it records an outcome. The workflow runs the stage's configured gates. For Git delivery on the coordinator host, push from the developer's checkout to the returned `remoteUrl`, using `HEAD:<pushRef>` as the refspec. Submit the same commit SHA as the declared output's `headSha`. The URL contains a short-lived lease secret that can appear in the MCP client's tool transcript. It grants repository fetch and permits pushes only to the assigned ref. The proxy freezes pushes on submission and closes the session on lease cleanup. Keep the capability URL out of repository files and logs.
 
 ## Dispatcher integration
 
