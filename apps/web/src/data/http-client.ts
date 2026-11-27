@@ -73,6 +73,7 @@ import {
   splitEventId,
   type Timers,
 } from "./sse.ts";
+import { createTeamHttp } from "./team-http.ts";
 
 /** The snapshot's last event id on every GET (api.ts, EVENT_HEAD_HEADER). */
 export const EVENT_HEAD = "x-factory-event-head";
@@ -626,7 +627,16 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     return { ok: false, error: text };
   }
 
+  const teamHttp = createTeamHttp({
+    fetch: fetchFn,
+    url,
+    routes: TEAM_ROUTES,
+    viewer,
+    newKey,
+  });
+
   return {
+    ...teamHttp,
     source: "api",
     capabilities,
     // In solo mode GET me is the factory's owner

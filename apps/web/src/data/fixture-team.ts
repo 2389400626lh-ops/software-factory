@@ -1,0 +1,174 @@
+/**
+ * The fixture client's Phase 2 Wave 3 calls: connections and the Connect flow, web push
+ * registrations, and context records, over the demo stores, with the refusals a coordinator
+ * would give (a role, a replica) said as the HTTP client says them. Solo mode answers `NO_TEAM`.
+ */
+import type { ConnectEvent, NodeView, PushKeyResponse } from "@agentrail/contracts";
+import { accessMessage, isReplica, may, type Viewer } from "../model/access.ts";
+import { mayConnect, whyNotConnect } from "../model/connections.ts";
+import { kindAccess, staleText, whyNotWrite } from "../model/context.ts";
+import type { ContextWrite, Result } from "./client.ts";
+import { NO_TEAM, NOT_FOUND } from "./client.ts";
+import { createDemoConnections } from "./demo/connections.ts";
+import { createDemoContext, type DemoWrite } from "./demo/context.ts";
+import type { Scheduler } from "./fixture-client.ts";
+import type { TeamHttp } from "./team-http.ts";
+
+/**
+ * A VAPID public key for the demo: the example key of RFC 8292, section 3.2 (synthetic; nothing
+ * holds its private half here).
+ */
+export const DEMO_VAPID_KEY =
+  "BA1Hxzyi1RUM1b5wjxsn7nGxAszw2u61m164i3MrAIxHF6YK5h4SDYic-dRuU_RCPCfA5aq9ojSwk5Y2EmClBPs";
+
+/** How long the demo's sign-in takes after it shows the link. */
+export const DEMO_CONNECT_MS = 1500;
+
+export type FixtureTeamOptions = {
+  scheduler: Scheduler;
+  team: boolean;
+  viewer: () => Viewer;
+  node: () => NodeView | undefined;
+  wait: <T>(v: T) => Promise<T>;
+};
+
+export type FixtureTeam = TeamHttp & {
+  /** Someone else revises a context record, so the next write on the old digest is stale */
+  simulateContextEdit(recordId: string): boolean;
+};
+
+const replicaError = (node: NodeView | undefined) =>
+  accessMessage({
+    ok: false,
+    error: "read-only replica",
+    code: "read_only_replica",
+    coordinator: {
+      node: node?.coordinator ?? "coordinator",
+      ...(node?.coordinatorUrl ? { url: node.coordinatorUrl } : {}),
+    },
+  });
+
+export function createFixtureTeam(o: FixtureTeamOptions): FixtureTeam {
+  const connections = createDemoConnections(o.scheduler.now);
+  const context = createDemoContext(o.scheduler.now);
+  const push = new Map<string, { userId: string; endpoint: string }>();
+  let nextPush = 1;
+  const noTeam = { ok: false as const, error: NO_TEAM };
+  const { wait } = o;
+
+  /** A refusal before any rule: a replica writes nothing */
+  const onReplica = (): { ok: false; error: string } | undefined => {
+    const node = o.node();
+    return isReplica(node) ? { ok: false, error: replicaError(node) } : undefined;
+  };
+
+  const written = (w: DemoWrite): ContextWrite => {
+    if (w.ok) return w;
+    if (w.code === "stale_revision")
+      return {
+        ok: false,
+        error: staleText(),
+        stale: { current: w.current ?? "" },
+      };
+    return { ok: false, error: w.error };
+  };
+
+  return {
+    listConnections: () =>
+      wait(o.team ? { ok: true as const, value: connections.list(o.viewer().id) } : noTeam),
+
+    async connect(request, onPrompt, signal): Promise<Result> {
+      if (!o.team) return wait(noTeam);
+      const replica = onReplica();
+      if (replica) return wait(replica);
+      if (!mayConnect(o.viewer(), o.node(), request.scope))
+        return wait({ ok: false, error: whyNotConnect(request.scope) });
+      if (!connections.has(request.server))
+        return wait({ ok: false, error: "This factory has no server by that name" });
+      const userId = o.viewer().id;
+      const events: ConnectEvent[] = connections.script(request);
+      return new Promise<Result>((resolve) => {
+        let cancel = () => {};
+        const abort = () => {
+          cancel();
+          resolve({ ok: false, error: "Cancelled" });
+        };
+        if (signal?.aborted) return abort();
+        signal?.addEventListener("abort", abort, { once: true });
+        const play = (i: number) => {
+          const e = events[i];
+          if (!e) return resolve({ ok: false, error: "The demo stream ended early" });
+          if ("prompt" in e) {
+            onPrompt(e.prompt);
+            cancel = o.scheduler.after(DEMO_CONNECT_MS, () => play(i + 1));
+            return;
+          }
+          signal?.removeEventListener("abort", abort);
+          if ("connected" in e) {
+            connections.grant(request, userId);
+            resolve({ ok: true, value: undefined });
+          } else resolve({ ok: false, error: e.error });
+        };
+        cancel = o.scheduler.after(0, () => play(0));
+      });
+    },
+
+    pushKey: () =>
+      wait(
+        o.team
+          ? { ok: true as const, value: { publicKey: DEMO_VAPID_KEY } satisfies PushKeyResponse }
+          : noTeam,
+      ),
+
+    registerPush(subscription) {
+      if (!o.team) return wait(noTeam);
+      const replica = onReplica();
+      if (replica) return wait(replica);
+      const userId = o.viewer().id;
+      for (const [id, p] of push) if (p.endpoint === subscription.endpoint) push.delete(id);
+      const registrationId = `push_${nextPush++}`;
+      push.set(registrationId, { userId, endpoint: subscription.endpoint });
+      return wait({ ok: true as const, value: { registrationId } });
+    },
+
+    unregisterPush(registrationId) {
+      if (!o.team) return wait(noTeam);
+      const replica = onReplica();
+      if (replica) return wait(replica);
+      const p = push.get(registrationId);
+      if (p && p.userId === o.viewer().id) push.delete(registrationId);
+      return wait({ ok: true as const, value: undefined });
+    },
+
+    searchContext: (query) =>
+      wait(o.team ? { ok: true as const, value: context.search(query) } : noTeam),
+
+    getContextRecord(id) {
+      if (!o.team) return wait(noTeam);
+      const r = context.record(id);
+      return wait(r ? { ok: true as const, value: r } : { ok: false as const, error: NOT_FOUND });
+    },
+
+    createContextRecord(request) {
+      if (!o.team) return wait(noTeam);
+      const replica = onReplica();
+      if (replica) return wait(replica);
+      if (!may(o.viewer(), kindAccess(request.kind)))
+        return wait({ ok: false as const, error: whyNotWrite(request.kind) });
+      return wait(written(context.create(request, `user:${o.viewer().id}`)));
+    },
+
+    changeContextRecord(id, change) {
+      if (!o.team) return wait(noTeam);
+      const replica = onReplica();
+      if (replica) return wait(replica);
+      const kind = context.kindOf(id);
+      if (!kind) return wait({ ok: false as const, error: NOT_FOUND });
+      if (!may(o.viewer(), kindAccess(kind)))
+        return wait({ ok: false as const, error: whyNotWrite(kind) });
+      return wait(written(context.change(id, change, `user:${o.viewer().id}`)));
+    },
+
+    simulateContextEdit: (recordId) => context.simulateEdit(recordId, "user:u_jun"),
+  };
+}
