@@ -23,6 +23,9 @@ import {
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const nonce = () => randomBytes(24).toString("base64url");
 const publicBytes = (key: KeyObject) => key.export({ format: "der", type: "spki" });
+const BODY_DIGEST_HEADER = "x-device-body-sha256";
+const bodyDigest = (body?: Uint8Array) => digest(body ?? new Uint8Array());
+const NONCES_PER_DEVICE = 4096;
 export const deviceFingerprint = (key: KeyObject) =>
   `sha256:${digest(publicBytes(createPublicKey(key)))}`;
 
@@ -69,7 +72,7 @@ export async function deviceKey(stateDir: string): Promise<KeyObject> {
   return load();
 }
 
-type SignedFields = Pick<InboundPeerRequest, "method" | "path" | "headers"> & { body?: Uint8Array };
+type SignedFields = Pick<InboundPeerRequest, "method" | "path" | "headers">;
 /** JSON array framing binds the exact query, binary body and headers that affect worker calls. */
 function message(request: SignedFields, challenge: string) {
   const h = request.headers;
@@ -80,7 +83,7 @@ function message(request: SignedFields, challenge: string) {
       h[NODE_HEADER],
       request.method,
       request.path,
-      digest(request.body ?? new Uint8Array()),
+      h[BODY_DIGEST_HEADER],
       h["x-device-time"],
       h["x-device-nonce"],
       h[LEASE_HEADER] ?? "",
@@ -104,6 +107,7 @@ export function signDeviceRequest(
   headers["x-device-time"] = String(now);
   headers["x-device-nonce"] = nonce();
   headers["x-device-public"] = publicBytes(createPublicKey(key)).toString("base64url");
+  headers[BODY_DIGEST_HEADER] = bodyDigest(request.body);
   headers["x-device-signature"] = sign(
     null,
     message({ ...request, headers }, challenge),
@@ -113,65 +117,92 @@ export function signDeviceRequest(
 }
 
 /** A fresh listener challenge invalidates captured signatures across restarts and coordinators. */
-export function deviceVerifier(now = Date.now) {
+export function deviceVerifier(now = Date.now, monotonic = () => performance.now()) {
   const challenge = nonce();
-  const seen = new Map<string, number>();
+  const seen = new Map<string, { key: string; until: number }>();
+  const counts = new Map<string, number>();
   const window = 60_000;
-  return {
-    challenge,
-    verify(request: InboundPeerRequest) {
-      const h = request.headers,
-        node = h[NODE_HEADER],
-        n = h["x-device-nonce"],
-        pub = h["x-device-public"],
-        sig = h["x-device-signature"];
-      const at = Number(h["x-device-time"]),
-        current = now();
+  let wallOffset = now() - monotonic();
+  function clock() {
+    const elapsed = monotonic();
+    // Once a signature expires, a wall-clock rollback must not make it live again.
+    wallOffset = Math.max(wallOffset, now() - elapsed);
+    return { current: wallOffset + elapsed, elapsed };
+  }
+
+  function verifyHeaders(request: SignedFields) {
+    const h = request.headers,
+      node = h[NODE_HEADER],
+      n = h["x-device-nonce"],
+      pub = h["x-device-public"],
+      sig = h["x-device-signature"],
+      expected = h[BODY_DIGEST_HEADER];
+    const at = Number(h["x-device-time"]),
+      { current } = clock();
+    if (
+      !isNodeId(node) ||
+      !n ||
+      !/^[\w-]{32}$/.test(n) ||
+      !pub ||
+      !/^[\w-]{59}$/.test(pub) ||
+      !sig ||
+      !/^[\w-]{86}$/.test(sig) ||
+      !expected ||
+      !/^[0-9a-f]{64}$/.test(expected) ||
+      !Number.isSafeInteger(at) ||
+      Math.abs(at - current) > window
+    )
+      return undefined;
+    try {
+      const der = Buffer.from(pub, "base64url");
+      const key = createPublicKey({ key: der, format: "der", type: "spki" });
       if (
-        !isNodeId(node) ||
-        !n ||
-        !/^[\w-]{32}$/.test(n) ||
-        !pub ||
-        !/^[\w-]{59}$/.test(pub) ||
-        !sig ||
-        !/^[\w-]{86}$/.test(sig) ||
-        !Number.isSafeInteger(at) ||
-        Math.abs(at - current) > window
+        key.asymmetricKeyType !== "ed25519" ||
+        publicBytes(key).toString("base64url") !== pub ||
+        !verify(null, message(request, challenge), key, Buffer.from(sig, "base64url"))
       )
         return undefined;
-      try {
-        const der = Buffer.from(pub, "base64url");
-        const key = createPublicKey({ key: der, format: "der", type: "spki" });
-        if (
-          key.asymmetricKeyType !== "ed25519" ||
-          publicBytes(key).toString("base64url") !== pub ||
-          !verify(null, message(request, challenge), key, Buffer.from(sig, "base64url"))
-        )
-          return undefined;
-        const caller = {
-          transport: "https",
-          declaredNode: node,
-          key: `sha256:${digest(der)}`,
-        } as const;
-        // Only admitted devices occupy nonce slots. Joining has its own single-use token.
-        return {
-          caller,
-          acceptNonce() {
-            const checkedAt = now();
-            if (Math.abs(at - checkedAt) > window) return false;
-            for (const [id, until] of seen) {
-              if (until >= checkedAt) break;
-              seen.delete(id);
-            }
-            const id = `${pub}.${n}`;
-            if (seen.has(id) || seen.size >= 100_000) return false;
-            seen.set(id, checkedAt + 2 * window);
-            return true;
-          },
-        };
-      } catch {
-        return undefined;
-      }
+      const caller = {
+        transport: "https",
+        declaredNode: node,
+        key: `sha256:${digest(der)}`,
+      } as const;
+      // Only admitted devices occupy nonce slots. Joining has its own single-use token.
+      return {
+        caller,
+        matchesBody(body: Uint8Array) {
+          return Math.abs(at - clock().current) <= window && expected === bodyDigest(body);
+        },
+        acceptNonce() {
+          const { current, elapsed } = clock();
+          if (Math.abs(at - current) > window) return false;
+          for (const [id, entry] of seen) {
+            if (entry.until >= elapsed) break;
+            seen.delete(id);
+            const count = counts.get(entry.key) ?? 0;
+            if (count <= 1) counts.delete(entry.key);
+            else counts.set(entry.key, count - 1);
+          }
+          const id = `${caller.key}.${n}`;
+          const count = counts.get(caller.key) ?? 0;
+          if (seen.has(id) || count >= NONCES_PER_DEVICE) return false;
+          seen.set(id, { key: caller.key, until: elapsed + 2 * window });
+          counts.set(caller.key, count + 1);
+          return true;
+        },
+      };
+    } catch {
+      return undefined;
+    }
+  }
+  return {
+    challenge,
+    verifyHeaders,
+    verify(request: InboundPeerRequest) {
+      const signed = verifyHeaders(request);
+      if (signed?.matchesBody(request.body))
+        return { caller: signed.caller, acceptNonce: signed.acceptNonce };
+      return undefined;
     },
   };
 }
