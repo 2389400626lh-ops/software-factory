@@ -34,6 +34,10 @@ export type LinearClientOptions = {
   /** Obtain the current OAuth app actor token at call time. */
   token: (signal: AbortSignal) => Promise<string>;
   endpoint?: string;
+  /** Tests only: also accept a plain `http://127.0.0.1` endpoint. */
+  loopbackTest?: boolean;
+  /** The largest response body read, in bytes. A larger one is a bad response. Default 8 MiB. */
+  maxResponseBytes?: number;
   now?: () => number;
   fetch?: typeof fetch;
 };
@@ -42,6 +46,36 @@ export type LinearClient = ReturnType<typeof createLinearClient>;
 
 const requestTimeoutMs = 10_000;
 const defaultRateWaitMs = 60_000;
+const defaultMaxResponseBytes = 8 * 1024 * 1024;
+const tooLarge = Symbol("too large");
+
+/** Reads at most `limit` bytes of JSON. Unreadable or invalid JSON is `undefined`. */
+async function readJson(response: Response, limit: number): Promise<unknown> {
+  const declared = Number(response.headers.get("content-length") ?? NaN);
+  if (declared > limit) {
+    await response.body?.cancel().catch(() => {});
+    return tooLarge;
+  }
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel().catch(() => {});
+        return tooLarge;
+      }
+      chunks.push(value);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    return undefined;
+  }
+}
 
 function rateLimitUntil(response: Response, now: number): number {
   const value = response.headers.get("retry-after");
@@ -59,9 +93,12 @@ export function createLinearClient(options: LinearClientOptions) {
   const endpoint = new URL(options.endpoint ?? "https://api.linear.app/graphql");
   if (
     endpoint.protocol !== "https:" &&
-    !(endpoint.protocol === "http:" && endpoint.hostname === "127.0.0.1")
+    !(options.loopbackTest && endpoint.protocol === "http:" && endpoint.hostname === "127.0.0.1")
   )
-    throw Error("Linear GraphQL requires HTTPS or a loopback test endpoint");
+    throw Error("Linear GraphQL requires HTTPS, or loopbackTest for a loopback test endpoint");
+  const maxResponseBytes = options.maxResponseBytes ?? defaultMaxResponseBytes;
+  if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1)
+    throw Error("maxResponseBytes must be a positive integer");
   if (endpoint.username || endpoint.password)
     throw Error("Linear endpoint must not contain credentials");
   const now = options.now ?? Date.now;
@@ -113,7 +150,8 @@ export function createLinearClient(options: LinearClientOptions) {
           body: JSON.stringify({ query, variables }),
           signal: deadline,
         });
-        const envelope = object(await response.json().catch(() => undefined));
+        const json = await readJson(response, maxResponseBytes);
+        const envelope = json === tooLarge ? undefined : object(json);
         const errors = envelope?.errors;
         const throttled =
           response.status === 429 ||
@@ -136,6 +174,8 @@ export function createLinearClient(options: LinearClientOptions) {
             },
           };
         }
+        if (json === tooLarge)
+          return badResponse(`Linear GraphQL response exceeded ${maxResponseBytes} bytes`);
         const data = object(envelope?.data);
         if (!data || (errors !== undefined && (!Array.isArray(errors) || errors.length)))
           return badResponse("Linear GraphQL did not confirm the operation");

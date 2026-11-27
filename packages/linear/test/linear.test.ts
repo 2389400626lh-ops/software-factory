@@ -78,6 +78,7 @@ async function fakeGraphql(
   let now = start;
   const options = {
     endpoint: `http://127.0.0.1:${address.port}/graphql`,
+    loopbackTest: true,
     token: async () => "test-token-linear-app",
     now: () => now,
   };
@@ -131,6 +132,44 @@ function effect(
     params,
   };
 }
+
+describe("Linear GraphQL client", () => {
+  it("accepts plain HTTP only for a loopback test endpoint, and only when asked", () => {
+    const token = async () => "test-token-linear-app";
+    for (const endpoint of ["http://127.0.0.1:9/graphql", "http://localhost:9/graphql"])
+      expect(() => createLinearClient({ endpoint, token })).toThrow(/loopbackTest/);
+    expect(() =>
+      createLinearClient({ endpoint: "http://example.invalid/graphql", token, loopbackTest: true }),
+    ).toThrow(/HTTPS/);
+    expect(() =>
+      createLinearClient({ endpoint: "http://127.0.0.1:9/graphql", token, loopbackTest: true }),
+    ).not.toThrow();
+  });
+
+  it("stops reading a response larger than the cap, declared or streamed", async () => {
+    const filler = "x".repeat(4096);
+    const api = await fakeGraphql((operation, _variables, response) => {
+      if (operation === "Declared") return { data: { filler } };
+      response.setHeader("content-type", "application/json");
+      response.write(`{"data":{"filler":"`);
+      for (let i = 0; i < 4; i++) response.write(filler);
+      response.end(`"}}`);
+    });
+    const client = createLinearClient({ ...api.options, maxResponseBytes: 2048 });
+    for (const operation of ["Declared", "Streamed"])
+      expect(await client.graphql(`query ${operation} { viewer { id } }`, {}, signal)).toEqual({
+        ok: false,
+        error: {
+          code: "linear_bad_response",
+          message: "Linear GraphQL response exceeded 2048 bytes",
+          retryable: true,
+        },
+      });
+    expect(
+      await createLinearClient(api.options).graphql("query Declared { viewer { id } }", {}, signal),
+    ).toEqual({ ok: true, value: { filler } });
+  });
+});
 
 describe("Linear app session intake", () => {
   it("checks the signed installation and uses the prompt author", () => {
