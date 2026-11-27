@@ -5,7 +5,7 @@
  * and web push on the tailnet, and MCP's preflight and connection routes. No agent runs: in team
  * mode an attempt waits for a worker, and none comes.
  */
-import { createHmac, randomBytes } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -25,7 +25,7 @@ import { openSqlite } from "@agentrail/store";
 import { unixTransport, workerClient } from "@agentrail/sync";
 import { afterEach, describe, expect, it } from "vitest";
 import { type FakeGitProxy, startFakeGitProxy } from "../../agent-stage/test/fake-git-proxy.ts";
-import { openEncryptedVault, secret } from "../../broker/src/index.ts";
+import { importSigningKey } from "../../broker/src/index.ts";
 import {
   appUserId,
   graphqlSession,
@@ -37,6 +37,7 @@ import { createRelayApp, memoryRelayStore, registerEndpoint } from "../../relay/
 import type { ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
 import { fakeSocketModeServer, until } from "../../slack/test/fake-slack.ts";
 import { PRIYA, slashCommand, TEAM } from "../../slack/test/fixtures.ts";
+import { connectCommand } from "../src/connect.ts";
 import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
 import { startUp, type UpRuntime, type UpStarted } from "../src/up.ts";
 import type { AgentsRuntime } from "../src/up-agents.ts";
@@ -49,8 +50,6 @@ import {
   fakeMcpGateway,
   fakeTailnet,
   MCP_INTEGRATION,
-  MCP_ISSUER,
-  MCP_RESOURCE,
   sentryDelivery,
   TAILNET_PERSON,
 } from "./wave3/support.ts";
@@ -145,8 +144,6 @@ async function setup(options: {
   linear?: boolean;
   args?: Partial<UpArgs>;
   rt?: Partial<AgentsRuntime>;
-  /** Before factory up starts, with its state directory. */
-  before?: (stateDir: string) => Promise<void>;
 }): Promise<Setup> {
   // A team's sockets live in the state directory: keep its path short (macOS allows 104 bytes).
   const dir = await mkdtemp(join(options.team ? "/tmp" : tmpdir(), "sf-p2-39-"));
@@ -170,7 +167,6 @@ async function setup(options: {
   }
   const stateDir = join(checkout, ".factory-local");
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
-  await options.before?.(stateDir);
   const warnings: string[] = [];
   const rt: UpRuntime = {
     serve: serveNode,
@@ -489,7 +485,6 @@ describe("a team's coordinator with Wave 3 configured", () => {
     ]);
     expect(gateway.launches).toHaveLength(1);
     expect(gateway.launches[0]?.config.contents).toContain("failureMode: failClosed");
-    const { importSigningKey } = await import("../../broker/src/index.ts");
     const clientKey = await importSigningKey(
       JSON.parse(
         Buffer.from(secrets.values.get("mcp.client_key") ?? "", "base64url").toString("utf8"),
@@ -503,6 +498,7 @@ describe("a team's coordinator with Wave 3 configured", () => {
     expect(listed.json()).toEqual({
       servers: [{ name: "tracker", resource: "https://tracker.example/mcp", scopes: ["read"] }],
       connections: [],
+      flows: ["browser", "device"],
     });
     // A run whose profile names the tracker waits for its connection.
     const port = s.started.agents?.hooks?.port;
@@ -763,13 +759,12 @@ describe("a team's coordinator polling Linear and the relay", () => {
 });
 
 describe("solo factory up with MCP", () => {
-  it("binds each local attempt to the MCP gateway for its lease, and ends the binding with the attempt", async () => {
+  it("connects an empty solo vault through the CLI and binds the unblocked attempt to its lease", async () => {
     const gateway = fakeMcpGateway();
-    const vaultKey = randomBytes(32);
     const secrets = memorySecretStore({
-      "mcp.vault_key": vaultKey.toString("base64url"),
       "intake.alerts.signing_secret": SENTRY_SECRET,
     });
+    let authorization: Awaited<ReturnType<typeof fakeMcpAuthorization>> | undefined;
     // What the Docker provider was given, and asked to create.
     let resolve: ResolveSandboxSecret | undefined;
     let mcpGateway: unknown;
@@ -781,20 +776,14 @@ describe("solo factory up with MCP", () => {
       integrations: MCP_INTEGRATION,
       pool: "{ providers: [{ type: docker, isolation: container }] }",
       args: { hooksPort: 0, devUnsafeLocalSandbox: false },
-      // The team's connection is in the vault already, so the run's check finds nothing missing.
-      before: async (stateDir) => {
-        await mkdir(join(stateDir, "mcp"), { recursive: true, mode: 0o700 });
-        const vault = await openEncryptedVault(join(stateDir, "mcp", "vault.bin"), {
-          keychain: { getKey: async () => new Uint8Array(vaultKey) },
-        });
-        await vault.put(
-          { issuer: MCP_ISSUER, subject: "bot:acme", resource: MCP_RESOURCE },
-          { refreshToken: secret("test-token-team-refresh"), scopes: ["read"] },
-        );
-      },
       rt: {
         secrets,
         mcpGateway: gateway.runtime,
+        transport: async (url, init) => {
+          const answer = await authorization?.transport(url, init);
+          if (!answer) throw new Error(`unexpected call to ${url.origin}`);
+          return answer;
+        },
         gateway: dockerGatewaySandboxes({
           hasImage: () => true,
           dockerUp: () => true,
@@ -832,6 +821,31 @@ describe("solo factory up with MCP", () => {
       (await fetch(`http://127.0.0.1:${port}/hooks/v1/alerts`, { method: "POST", ...delivery }))
         .status,
     ).toBe(200);
+    const blocked = await poll(
+      async () =>
+        (await (await fetch(`${s.started.url}${API_ROUTES.runs}`)).json()) as RunsResponse,
+      (runs) => runs.some((run) => run.blocked?.reason === "needs_connection"),
+      "the solo run blocked on its connection",
+    );
+    expect(blocked).toHaveLength(1);
+    expect(created).toHaveLength(0);
+    const clientKey = await importSigningKey(
+      JSON.parse(
+        Buffer.from(secrets.values.get("mcp.client_key") ?? "", "base64url").toString("utf8"),
+      ),
+    );
+    authorization = await fakeMcpAuthorization({ clientKey, actor: "bot:acme" });
+    const messages: string[] = [];
+    const say = (message: string) => messages.push(message);
+    expect(
+      await connectCommand(
+        { server: "tracker", device: true, team: false, port: s.started.port },
+        join(s.stateDir, "owner.sock"),
+        say,
+        say,
+      ),
+    ).toBe(0);
+    expect(messages).toContain("Connected tracker.");
     await poll(
       async () => created.length,
       (n) => n > 0,

@@ -22,6 +22,8 @@ export interface Provider {
   resource: string;
   issuer: string;
   scopes: readonly string[];
+  /** Which subject a run uses for this server. Defaults to the team bot. */
+  grant?: "team" | "requester";
   /** Explicit origins for providers that split discovery, authorization and token services. */
   additionalOrigins?: readonly string[];
   /** Cleartext is available only to explicitly configured loopback fixtures. */

@@ -333,8 +333,8 @@ dockerTest(
       const mcp = await wireMcp({
         stateDir,
         team: "test-team",
-        // The task's own Docker names (AGENTS.md): sf-p2-30-<uuid>, never the product's.
-        gatewayPrefix: "sf-p2-30",
+        gatewayPrefix: "sf-p2-f47-smoke",
+        gatewayLookup: async () => [{ address: "1.1.1.1" }],
         clientKey: await generateSigningKey(),
         vault: createMemoryVault(),
         grants,

@@ -1,13 +1,16 @@
 import { lstat } from "node:fs/promises";
 import { request } from "node:http";
 import { createInterface } from "node:readline";
+import { DEFAULT_PORT } from "./up-args.ts";
 
-export const CONNECT_USAGE = "factory connect <server> [--team] [--device] [--socket <path>]";
+export const CONNECT_USAGE =
+  "factory connect <server> [--team] [--device] [--socket <path> | --port <solo port>]";
 export interface ConnectArgs {
   server: string;
   team: boolean;
   device: boolean;
   socket?: string;
+  port?: number;
 }
 
 export function parseConnect(args: readonly string[]) {
@@ -16,16 +19,29 @@ export function parseConnect(args: readonly string[]) {
   let team = false;
   let device = false;
   let socket: string | undefined;
+  let port: number | undefined;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "--team") team = true;
     else if (arg === "--device") device = true;
     else if (arg === "--socket" && args[i + 1] && !args[i + 1]?.startsWith("-")) socket = args[++i];
-    else if (!server && arg && /^[a-z][a-z0-9-]{0,62}$/.test(arg)) server = arg;
+    else if (arg === "--port") {
+      const value = args[++i] ?? "";
+      if (!/^[0-9]{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65535)
+        return { command: "error", message: CONNECT_USAGE } as const;
+      port = Number(value);
+    } else if (!server && arg && /^[a-z][a-z0-9-]{0,62}$/.test(arg)) server = arg;
     else return { command: "error", message: CONNECT_USAGE } as const;
   }
-  if (!server) return { command: "error", message: CONNECT_USAGE } as const;
-  const result: ConnectArgs = { server, team, device, ...(socket && { socket }) };
+  if (!server || (socket && port !== undefined))
+    return { command: "error", message: CONNECT_USAGE } as const;
+  const result: ConnectArgs = {
+    server,
+    team,
+    device,
+    ...(socket && { socket }),
+    ...(port !== undefined && { port }),
+  };
   return { command: "connect", args: result } as const;
 }
 
@@ -37,14 +53,22 @@ export async function connectCommand(
 ): Promise<number> {
   try {
     const path = args.socket ?? socketPath;
-    const stat = await lstat(path);
-    if (!stat.isSocket() || (process.getuid && stat.uid !== process.getuid())) {
+    const stat =
+      args.port === undefined
+        ? await lstat(path).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "ENOENT" || args.socket !== undefined) throw error;
+            return undefined;
+          })
+        : undefined;
+    if (stat && (!stat.isSocket() || (process.getuid && stat.uid !== process.getuid()))) {
       err("Expected a Unix socket owned by the current user.");
       return 1;
     }
+    const port = args.port ?? DEFAULT_PORT;
+    const host = stat ? "localhost" : `127.0.0.1:${port}`;
     const req = request({
-      socketPath: path,
-      headers: { host: "localhost", origin: "http://localhost", accept: "application/x-ndjson" },
+      ...(stat ? { socketPath: path } : { hostname: "127.0.0.1", port }),
+      headers: { host, origin: `http://${host}`, accept: "application/x-ndjson" },
       method: "POST",
       signal: AbortSignal.timeout(615_000),
       path: `/api/v0/connections/${args.server}/${args.team ? "team" : "own"}/${args.device ? "device" : "browser"}`,
@@ -84,7 +108,7 @@ export async function connectCommand(
     }
   } catch {
     err(
-      "Could not reach the factory connection service. Check factory up and the owner socket path.",
+      "Could not reach the factory connection service. Check factory up, the owner socket or the solo loopback port.",
     );
   }
   return 1;

@@ -153,7 +153,7 @@ export async function exchangeToken(
   const token = await ctx.tokens.get({
     runId: leaseId === undefined ? claims.run_id : leaseScope(claims.run_id, leaseId),
     resource: upstream,
-    subject: claims.act.sub,
+    subject: allowed.subject ?? claims.act.sub,
     scopes,
   });
   if (!token.ok) {

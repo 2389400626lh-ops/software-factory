@@ -1,7 +1,8 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { McpGrant } from "@agentrail/contracts";
+import type { McpGrant, Principal } from "@agentrail/contracts";
+import type { Fence } from "@agentrail/core";
 import { SandboxError, type SandboxSpec } from "@agentrail/sandbox";
 import type { AgentStageDeps } from "../../agent-stage/src/executor.ts";
 import { gatewayMcpServers } from "../../agent-stage/src/harnesses.ts";
@@ -31,10 +32,17 @@ import { allowedOutboundUrl } from "../../net/src/outbound.ts";
 import { type OutboundTransport, outboundTransport } from "../../net/src/outbound-transport.ts";
 import type { ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
 import type { LeaseMcpAccess } from "../../sync/src/contract.ts";
-import type { AgentStageRequest } from "../../workflow/src/contract.ts";
+import type { AgentStageRequest, LeaseGrant } from "../../workflow/src/contract.ts";
 import type { LeaseAccess } from "../../workflow/src/dispatch.ts";
+import { type AccessRecord, sameFence } from "../../workflow/src/dispatch-records.ts";
 import type { PreflightOptions } from "../../workflow/src/preflight.ts";
-import { type McpGatewayRuntime, openMcpDockerRuntime } from "./up-mcp-docker.ts";
+import { sameStageInstance } from "../../workflow/src/state.ts";
+import {
+  type GatewayLookup,
+  type McpGatewayRuntime,
+  openMcpDockerRuntime,
+  pinGatewayHosts,
+} from "./up-mcp-docker.ts";
 import { openMcpTlsFront, waitForMcpGateway } from "./up-mcp-http.ts";
 
 const RUN_ISSUER = "https://coordinator.factory.internal";
@@ -48,6 +56,7 @@ type Binding = NonNullable<SandboxSpec["secretBindings"]>[number];
 export type McpUpstream = UpstreamResource & {
   server: string;
   scopes: readonly string[];
+  grant?: "team" | "requester";
   endpoint?: string;
   additionalOrigins?: readonly string[];
 };
@@ -55,6 +64,8 @@ export type McpUpstream = UpstreamResource & {
 export type McpWireOptions = {
   stateDir: string;
   team: string;
+  /** The team coordinator's stable node ID. For solo mode use the state directory identity. */
+  coordinatorId?: string;
   /** The durable authorization-server identity used during onboarding and refresh. */
   clientKey: SigningKey;
   /** The coordinator's durable grant vault and issuance journal. */
@@ -63,6 +74,8 @@ export type McpWireOptions = {
   grants: readonly McpGrant[];
   upstreams: readonly McpUpstream[];
   actor?: NonNullable<PreflightOptions["actor"]>;
+  /** Resolve the run's requester only if they are a known directory user. Omit in solo mode. */
+  requester?(runId: string): Promise<Principal | undefined>;
   connectionsChanged?(): Promise<unknown>;
   onError?(error: Error): void;
   connections?: {
@@ -72,6 +85,8 @@ export type McpWireOptions = {
   /** The factory's Client ID Metadata Document, for `connectionHost` (default `connections`'). */
   clientUrl?: string;
   gateway?: McpGatewayRuntime;
+  /** DNS lookup for the Docker host pins. Fake gateways can opt in with a synthetic resolver. */
+  gatewayLookup?: GatewayLookup;
   /** Names the Docker gateway and its network, without `gateway`. Default `agentrail-mcp`. */
   gatewayPrefix?: string;
   gatewayKey?: SigningKey;
@@ -86,6 +101,10 @@ export type McpAttemptLease = {
   expiresAt: number;
   cap: number;
 };
+
+function unavailable(message: string): Error {
+  return new SandboxError("unavailable", message);
+}
 
 function deployUpstreams(input: readonly McpUpstream[]) {
   const byName = new Map<string, McpUpstream>();
@@ -156,11 +175,39 @@ export async function wireMcp(options: McpWireOptions) {
   const clock = options.now ?? Date.now;
   const now = () => Math.floor(clock() / 1_000);
   const actor = options.actor ?? `bot:${options.team}`;
+  const byResource = new Map(
+    [...upstreams.values()].map((upstream) => [upstream.resource, upstream]),
+  );
+  async function requesterSubject(runId: string, resources: readonly string[]) {
+    if (!resources.some((resource) => byResource.get(resource)?.grant === "requester"))
+      return undefined;
+    const requester = await options.requester?.(runId);
+    return requester?.kind === "user" ? `user:${requester.id}` : undefined;
+  }
+  function grantSubject(resource: string, personal: string | undefined) {
+    return byResource.get(resource)?.grant === "requester" ? personal : undefined;
+  }
   const transport = options.transport ?? outboundTransport;
   const state = join(options.stateDir, "mcp");
   await mkdir(state, { recursive: true, mode: 0o700 });
+  const stateId = createHash("sha256")
+    .update(await realpath(state))
+    .digest("hex");
+  const targets = gatewayTargets(selected, upstreams);
+  await Promise.all(
+    (await readdir(state, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith("launch-"))
+      .map(({ name }) => rm(join(state, name), { recursive: true, force: true })),
+  );
   const temporary = await mkdtemp(join(state, "launch-"));
   const stop = new AbortController();
+  let gatewayDown = false;
+  let ready = false;
+  function checkGateway(signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    stop.signal.throwIfAborted();
+    if (gatewayDown) throw unavailable("MCP gateway stopped");
+  }
   const bindings = new Map<
     string,
     { binding: Binding; token: string; runId: string; leaseId: string }
@@ -189,6 +236,24 @@ export async function wireMcp(options: McpWireOptions) {
   }
 
   try {
+    runtime =
+      options.gateway ??
+      (await openMcpDockerRuntime(temporary, options.gatewayPrefix, {
+        coordinatorId: options.coordinatorId ?? stateId,
+        stateId,
+      }));
+    const brokerHost = runtime.brokerHost;
+    const hostPins =
+      !options.gateway || options.gatewayLookup
+        ? await pinGatewayHosts(
+            targets.upstreams
+              .filter(({ server }) => selected.has(server))
+              .map(({ resource, endpoint }) => endpoint ?? resource),
+            options.gatewayLookup,
+          )
+        : undefined;
+    if (hostPins?.some(({ hostname }) => hostname.replace(/\.$/, "") === brokerHost))
+      throw new Error("MCP upstream hostname conflicts with the broker");
     const [runKey, adminKey, gatewayKey] = await Promise.all([
       generateSigningKey(),
       generateSigningKey(),
@@ -222,7 +287,6 @@ export async function wireMcp(options: McpWireOptions) {
       mode: 0o600,
       flag: "wx",
     });
-    runtime = options.gateway ?? (await openMcpDockerRuntime(temporary, options.gatewayPrefix));
     internal = await serve(
       (request) => {
         const url = new URL(request.url);
@@ -234,7 +298,7 @@ export async function wireMcp(options: McpWireOptions) {
       },
       { port: 0, host: runtime.brokerBindHost ?? "127.0.0.1" },
     );
-    const internalUrl = new URL(`http://${runtime.brokerHost}:${internal.port}`);
+    const internalUrl = new URL(`http://${brokerHost}:${internal.port}`);
     const portReservation = await serve(() => new Response(null, { status: 404 }), { port: 0 });
     const hostPort = portReservation.port;
     await portReservation.close();
@@ -243,7 +307,7 @@ export async function wireMcp(options: McpWireOptions) {
       {
         deployment: {
           port: 8080,
-          ...gatewayTargets(selected, upstreams),
+          ...targets,
           coordinator: {
             issuer: RUN_ISSUER,
             audience: AUDIENCE,
@@ -257,12 +321,18 @@ export async function wireMcp(options: McpWireOptions) {
         },
         name: runtime.name,
         network: runtime.network,
+        ...(hostPins && { hostPins }),
         signingKeyFile,
         hostPort,
       },
       runtime.docker,
       stop.signal,
-    );
+    ).then((result) => {
+      gatewayDown = true;
+      if (ready && !stop.signal.aborted && !result.ok)
+        options.onError?.(new Error(`MCP gateway stopped (${result.error.code})`));
+      return result;
+    });
     gatewayExit = supervised;
     await Promise.race([
       waitForMcpGateway(hostPort, stop.signal),
@@ -273,6 +343,8 @@ export async function wireMcp(options: McpWireOptions) {
       }),
     ]);
     tlsFront = await openMcpTlsFront(temporary, hostPort);
+    checkGateway();
+    ready = true;
     const gateway = { port: tlsFront.port, serverName: tlsFront.serverName, caPem: tlsFront.caPem };
     const authority = `${gateway.serverName}:${gateway.port}`;
     const mcpServers = gatewayMcpServers(authority);
@@ -294,15 +366,27 @@ export async function wireMcp(options: McpWireOptions) {
         return upstream && { resource: upstream.resource, scopes: upstream.scopes };
       },
       check: {
-        async check({ actor, needs }, signal) {
+        async check({ actor, needs, runId }, signal) {
           try {
             signal.throwIfAborted();
-            const missing = await broker.preflight(actor, needs);
+            const personal = await requesterSubject(
+              runId,
+              needs.map(({ resource }) => resource),
+            );
+            const missing = await broker.preflight(
+              actor,
+              needs.map(({ resource, scopes }) => ({
+                resource,
+                scopes,
+                subject: grantSubject(resource, personal) ?? actor,
+              })),
+            );
             signal.throwIfAborted();
             return {
               ok: true,
               value: missing.map(({ missingScopes, ...item }) => ({
                 ...item,
+                scope: item.subject === personal ? "own" : "team",
                 ...(missingScopes && { missingScopes: [...missingScopes] }),
               })),
             };
@@ -329,6 +413,7 @@ export async function wireMcp(options: McpWireOptions) {
       },
     } satisfies NonNullable<LeaseAccess["broker"]>;
     const resolveSecret: ResolveSandboxSecret = async ({ name, host }) => {
+      if (gatewayDown) return undefined;
       const entry = bindings.get(name);
       if (entry?.binding.host !== host) return undefined;
       return runs.leaseDeadline(entry.runId, entry.leaseId) > now() ? entry.token : undefined;
@@ -354,11 +439,11 @@ export async function wireMcp(options: McpWireOptions) {
       request: Pick<AgentStageRequest, "runId" | "profile">,
       fence: McpAttemptLease,
       signal?: AbortSignal,
+      currentExpiry?: () => Promise<number>,
     ) {
       const grants = request.profile?.spec.mcp;
       if (!grants?.length) return undefined;
-      signal?.throwIfAborted();
-      stop.signal.throwIfAborted();
+      checkGateway(signal);
       const subject = typeof actor === "function" ? actor(request) : actor;
       const allowed: Record<string, AllowedServer> = Object.create(null);
       for (const { server, tools } of grants) {
@@ -367,6 +452,14 @@ export async function wireMcp(options: McpWireOptions) {
         if (!upstream || !deployed || allowed[server] || tools.some((tool) => !deployed.has(tool)))
           throw new Error("MCP profile exceeds the gateway deployment");
         allowed[server] = { resource: upstream.resource, scopes: upstream.scopes, tools };
+      }
+      const personal = await requesterSubject(
+        request.runId,
+        Object.values(allowed).map(({ resource }) => resource),
+      );
+      for (const [server, grant] of Object.entries(allowed)) {
+        const subject = grantSubject(grant.resource, personal);
+        if (subject) allowed[server] = { ...grant, subject };
       }
       // Round down so whole-second JWT and broker deadlines never exceed the dispatcher cap.
       const cap = Math.floor(fence.cap / 1_000);
@@ -391,20 +484,40 @@ export async function wireMcp(options: McpWireOptions) {
         ttlSeconds: cap - at,
       });
       if (token.length > 8192) throw new Error("MCP run token exceeds the sandbox gateway limit");
-      signal?.throwIfAborted();
-      stop.signal.throwIfAborted();
-      const registered = await broker.startRun({
-        id: request.runId,
-        actor: subject,
-        jti: claims.jti,
-        exp: claims.exp,
-        lease,
-        resources: requiredConnections(allowed),
-      });
-      signal?.throwIfAborted();
-      stop.signal.throwIfAborted();
+      checkGateway(signal);
+      const confirmExpiry =
+        currentExpiry &&
+        (async () => {
+          const expiresAt = Math.min(cap, Math.floor((await currentExpiry()) / 1_000));
+          checkGateway(signal);
+          if (expiresAt <= now()) throw unavailable("the attempt's lease expired");
+          return expiresAt;
+        });
+      const registered = await broker.startRun(
+        {
+          id: request.runId,
+          actor: subject,
+          jti: claims.jti,
+          exp: claims.exp,
+          lease,
+          resources: requiredConnections(allowed),
+        },
+        confirmExpiry,
+      );
       if (registered.status !== "registered")
         throw new Error(`MCP lease registration failed (${registered.status})`);
+      try {
+        if (confirmExpiry) {
+          // A renewal may have arrived before registration, while the broker had no token.
+          const expiry = await confirmExpiry();
+          if (broker.renewLease(request.runId, lease.id, expiry).status !== "renewed")
+            throw unavailable("the attempt's MCP lease ended");
+        }
+        checkGateway(signal);
+      } catch (error) {
+        await broker.revokeLease(request.runId, lease.id);
+        throw error;
+      }
       const binding = { host: authority, name: `mcp:${randomUUID()}` };
       bindings.set(binding.name, { binding, token, runId: request.runId, leaseId: lease.id });
       const bindSandbox = (spec: SandboxSpec) => bindMcpSandbox(spec, binding);
@@ -467,6 +580,59 @@ export async function wireMcp(options: McpWireOptions) {
     await close().catch(() => undefined);
     throw error;
   }
+}
+
+/**
+ * The local lane hook. Pass the worker's assignment alongside the request and confirm against
+ * core's live fence, so projection delays and sibling branches cannot affect the binding.
+ */
+export function localMcpHook(
+  deployment: Pick<Awaited<ReturnType<typeof wireMcp>>, "openAttempt"> | undefined,
+  leases: {
+    record(id: LeaseGrant["leaseId"]): Promise<AccessRecord | undefined>;
+    expiresAt(fence: Fence, leaseId: LeaseGrant["leaseId"]): Promise<number | undefined>;
+  },
+) {
+  return async (
+    request: AgentStageRequest,
+    sandboxes: AgentStageDeps["sandboxes"],
+    signal: AbortSignal,
+    assignment?: Pick<LeaseGrant, "leaseId" | "fence">,
+  ) => {
+    if (!request.profile?.spec.mcp?.length) return undefined;
+    if (!deployment) throw unavailable("MCP deployment unavailable");
+    if (!assignment) throw unavailable("the attempt's assigned lease is missing");
+    const { leaseId, fence } = assignment;
+    async function current() {
+      signal.throwIfAborted();
+      const record = await leases.record(leaseId);
+      if (
+        !record ||
+        record.closed ||
+        record.handingBack ||
+        record.leaseId !== leaseId ||
+        record.runId !== request.runId ||
+        !sameStageInstance(record.stage, request.stage) ||
+        record.stage.iteration !== request.stage.iteration ||
+        !sameFence(record.fence, fence)
+      )
+        throw unavailable("the attempt's lease is no longer current");
+      const expiresAt = await leases.expiresAt(fence, leaseId);
+      signal.throwIfAborted();
+      if (expiresAt === undefined) throw unavailable("the attempt's lease is no longer current");
+      return { id: leaseId, grantedAt: record.grantedAt, expiresAt, cap: record.cap };
+    }
+    const opened = await deployment.openAttempt(request, await current(), signal, async () => {
+      return (await current()).expiresAt;
+    });
+    if (!opened) return undefined;
+    try {
+      return { deps: opened.sandboxDeps(sandboxes), close: opened.close };
+    } catch (error) {
+      opened.close();
+      throw error;
+    }
+  };
 }
 
 function withoutAuthorize(input: {
