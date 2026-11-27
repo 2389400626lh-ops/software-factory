@@ -14,6 +14,8 @@ import type {
 import { entryIdFor } from "./entries.ts";
 import { pickEntry } from "./merge.ts";
 import {
+  type BranchFacts,
+  type FanoutFacts,
   type GateFacts,
   type LedgerState,
   own,
@@ -59,6 +61,11 @@ export const LEDGER_EVENT_TYPES: ReadonlySet<string> = new Set([
   "change.resolved",
   "change.reverted",
   "ledger.entry_imported",
+  // P2-37: a fanout's branches, kept one entry each (`branchEntriesOf`).
+  "fanout.started",
+  "fanout.branch_completed",
+  "fanout.selected",
+  "fanout.integrated",
 ]);
 
 export const appliesToLedger = (event: EventEnvelope): boolean =>
@@ -79,6 +86,47 @@ const stageSlot = (stage: StageInstance): string =>
 
 const addDistinct = (list: readonly string[], value: string): string[] =>
   list.includes(value) ? (list as string[]) : [...list, value];
+
+/**
+ * Where a gate pass's artifact versions are kept: per stage id, and per fanout branch. A branch's
+ * versions are its own, so a sibling's change never counts as an edit after a passing version.
+ */
+const versionsKey = (stage: StageInstance): string =>
+  stage.branch === undefined ? stage.id : `${stage.id}#${stage.branch}`;
+
+const fanoutKey = (stage: StageInstance): string => `${stage.id}#${stage.attempt}`;
+
+/** A fanout's branch facts, changed by `change`; the run as it was when there is no such branch. */
+function withBranch(
+  run: RunFacts,
+  stage: StageInstance,
+  branch: string,
+  change: (b: BranchFacts) => BranchFacts,
+): RunFacts {
+  const fanouts = run.fanouts ?? {};
+  // A branch's stage instance carries its own attempt, so find the fanout that has the branch.
+  const key =
+    Object.keys(fanouts)
+      .filter((k) => own(fanouts, k)?.stage === stage.id && own(fanouts, k)?.branches[branch])
+      .sort((a, b) => (own(fanouts, b)?.attempt ?? 0) - (own(fanouts, a)?.attempt ?? 0))[0] ??
+    undefined;
+  const f = key === undefined ? undefined : own(fanouts, key);
+  const b = f ? own(f.branches, branch) : undefined;
+  if (key === undefined || !f || !b) return run;
+  return {
+    ...run,
+    fanouts: { ...fanouts, [key]: { ...f, branches: { ...f.branches, [branch]: change(b) } } },
+  };
+}
+
+function withFanout(
+  run: RunFacts,
+  stage: StageInstance,
+  change: (f: FanoutFacts) => FanoutFacts,
+): RunFacts {
+  const f = own(run.fanouts ?? {}, fanoutKey(stage));
+  return f ? { ...run, fanouts: { ...run.fanouts, [fanoutKey(stage)]: change(f) } } : run;
+}
 
 export function reduceLedger(state: LedgerState, envelope: EventEnvelope): LedgerState {
   if (!appliesToLedger(envelope)) {
@@ -205,8 +253,12 @@ function reduceRun(run: RunFacts, event: FactoryEvent, ms: number): RunFacts {
         ...(p.harness === undefined ? {} : { harness: p.harness }),
         ...(p.model === undefined ? {} : { model: p.model }),
       };
+      const counted =
+        p.stage.branch === undefined
+          ? run
+          : withBranch(run, p.stage, p.stage.branch, (b) => ({ ...b, attempts: b.attempts + 1 }));
       return {
-        ...run,
+        ...counted,
         agentInstances: addDistinct(run.agentInstances, stageKey(p.stage)),
         harnesses: p.harness === undefined ? run.harnesses : addDistinct(run.harnesses, p.harness),
         models: p.model === undefined ? run.models : addDistinct(run.models, p.model),
@@ -224,13 +276,24 @@ function reduceRun(run: RunFacts, event: FactoryEvent, ms: number): RunFacts {
       }
       const model = info?.model ?? "unknown";
       const prevModel = own(run.byModel, model) ?? { usd: 0 };
+      // A fanout branch's spend is the run's and the stage's, and the branch's too.
+      const spent =
+        stage.branch === undefined
+          ? run
+          : withBranch(run, stage, stage.branch, (b) => ({
+              ...b,
+              costUsd: b.costUsd + usage.costUsd,
+              ...(usage.activeMs === undefined && b.activeMs === undefined
+                ? {}
+                : { activeMs: (b.activeMs ?? 0) + (usage.activeMs ?? 0) }),
+            }));
       const prevStage = own(run.byStage ?? {}, stage.id) ?? { usd: 0 };
       const activeMs =
         usage.activeMs === undefined && prevStage.activeMs === undefined
           ? {}
           : { activeMs: (prevStage.activeMs ?? 0) + (usage.activeMs ?? 0) };
       return {
-        ...run,
+        ...spent,
         agentInstances,
         byStage: {
           ...run.byStage,
@@ -249,18 +312,20 @@ function reduceRun(run: RunFacts, event: FactoryEvent, ms: number): RunFacts {
       return { ...run, retries: run.retries + 1 };
     case "gate.pass_started": {
       const p = event.payload;
-      const prev = own(run.versions, p.stage.id) ?? { hashes: [] };
+      const at = versionsKey(p.stage);
+      const prev = own(run.versions, at) ?? { hashes: [] };
       const versions: StageVersions = { ...prev, hashes: addDistinct(prev.hashes, p.artifactHash) };
       return {
         ...run,
         gatePasses: run.gatePasses + 1,
         verifyOnly: run.verifyOnly || p.trigger === "verify_only",
-        versions: { ...run.versions, [p.stage.id]: versions },
+        versions: { ...run.versions, [at]: versions },
       };
     }
     case "gate.pass_completed": {
       const p = event.payload;
-      const prev = own(run.versions, p.stage.id) ?? { hashes: [] };
+      const at = versionsKey(p.stage);
+      const prev = own(run.versions, at) ?? { hashes: [] };
       const satisfied = p.outcome === "satisfied";
       const versions: StageVersions = {
         hashes: addDistinct(prev.hashes, p.artifactHash),
@@ -274,8 +339,55 @@ function reduceRun(run: RunFacts, event: FactoryEvent, ms: number): RunFacts {
         ...run,
         lastPassCompletedMs: Math.max(run.lastPassCompletedMs ?? 0, ms),
         ...(satisfied && run.firstSatisfiedMs === undefined ? { firstSatisfiedMs: ms } : {}),
-        versions: { ...run.versions, [p.stage.id]: versions },
+        versions: { ...run.versions, [at]: versions },
       };
+    }
+    case "fanout.started": {
+      const p = event.payload;
+      const branches: Record<string, BranchFacts> = {};
+      for (const b of p.branches)
+        branches[b.branch] = {
+          branch: b.branch,
+          ...(b.partition === undefined ? {} : { partition: b.partition }),
+          attempts: 0,
+          costUsd: 0,
+        };
+      const facts: FanoutFacts = {
+        stage: p.stage.id,
+        attempt: p.stage.attempt,
+        partitioned: p.branches.some((b) => b.partition !== undefined),
+        branches,
+      };
+      return { ...run, fanouts: { ...run.fanouts, [fanoutKey(p.stage)]: facts } };
+    }
+    case "fanout.branch_completed": {
+      const p = event.payload;
+      return withBranch(run, p.stage, p.branch, (b) => ({
+        ...b,
+        outcome: p.outcome,
+        ...(p.artifactHash === undefined ? {} : { artifactHash: p.artifactHash }),
+        ...(p.disqualifiedBy === undefined ? {} : { disqualifiedBy: p.disqualifiedBy }),
+        ...(p.metrics === undefined ? {} : { metrics: { ...p.metrics } }),
+      }));
+    }
+    case "fanout.selected": {
+      const p = event.payload;
+      return withFanout(run, p.stage, (f) => {
+        const branches = { ...f.branches };
+        for (const k of p.kept) {
+          const b = own(branches, k.branch);
+          if (b) branches[k.branch] = { ...b, selection: "kept" };
+        }
+        for (const d of p.dropped) {
+          const b = own(branches, d.branch);
+          if (b) branches[d.branch] = { ...b, selection: d.reason };
+        }
+        return { ...f, strategy: p.strategy, branches };
+      });
+    }
+    case "fanout.integrated": {
+      const p = event.payload;
+      return withFanout(run, p.stage, (f) => ({ ...f, integrated: p.outcome }));
     }
     case "gate.result_recorded": {
       const p = event.payload;

@@ -339,3 +339,66 @@ export function entryFor(
     provenance: { kind: "coordinator", ...options.provenance, node: run.node } as LedgerProvenance,
   };
 }
+
+/**
+ * One fanout branch's record (P2-37): which attempt of which fanout it was, what it cost, how it
+ * ended and what selection made of it. Not a `LedgerEntry` (one per run, schema-fixed): a finer
+ * row beside it, for Insights on whether parallel attempts pay off.
+ */
+export type LedgerBranchEntry = {
+  runId: string;
+  /** The fanout stage's id and attempt. */
+  stage: string;
+  attempt: number;
+  branch: string;
+  partition?: string;
+  /** `candidate`, `disqualified`, `failed` or `canceled`; absent while the branch runs. */
+  outcome?: string;
+  /** `kept`, or why selection dropped it (`not_selected`, `dominated`, …). */
+  selection?: string;
+  /** The strategy that selected among the branches, once it did. */
+  strategy?: string;
+  /** For a partitioned fanout: how the merge went. */
+  integrated?: "merged" | "conflict";
+  agentAttempts: number;
+  usd: number;
+  activeMs?: number;
+  artifactHash?: string;
+  disqualifiedBy?: string;
+  metrics?: Record<string, number>;
+};
+
+/** Every fanout branch the state has seen, by run, fanout attempt and branch. */
+export function branchEntriesOf(state: LedgerState): LedgerBranchEntry[] {
+  const out: LedgerBranchEntry[] = [];
+  const runs = Object.values(state.runs).sort((a, b) => a.runId.localeCompare(b.runId));
+  for (const run of runs) {
+    const fanouts = Object.values(run.fanouts ?? {}).sort(
+      (a, b) => a.stage.localeCompare(b.stage) || a.attempt - b.attempt,
+    );
+    for (const f of fanouts) {
+      const branches = Object.values(f.branches).sort(
+        (a, b) => Number(a.branch.slice(1)) - Number(b.branch.slice(1)),
+      );
+      for (const b of branches)
+        out.push({
+          runId: run.runId,
+          stage: f.stage,
+          attempt: f.attempt,
+          branch: b.branch,
+          ...(b.partition === undefined ? {} : { partition: b.partition }),
+          ...(b.outcome === undefined ? {} : { outcome: b.outcome }),
+          ...(b.selection === undefined ? {} : { selection: b.selection }),
+          ...(f.strategy === undefined ? {} : { strategy: f.strategy }),
+          ...(f.integrated === undefined ? {} : { integrated: f.integrated }),
+          agentAttempts: b.attempts,
+          usd: usd(b.costUsd),
+          ...(b.activeMs === undefined ? {} : { activeMs: b.activeMs }),
+          ...(b.artifactHash === undefined ? {} : { artifactHash: b.artifactHash }),
+          ...(b.disqualifiedBy === undefined ? {} : { disqualifiedBy: b.disqualifiedBy }),
+          ...(b.metrics === undefined ? {} : { metrics: { ...b.metrics } }),
+        });
+    }
+  }
+  return out;
+}
