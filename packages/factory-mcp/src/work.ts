@@ -1,0 +1,171 @@
+import {
+  type Dispatcher,
+  gitChangeHash,
+  hashBytes,
+  type ProducedArtifact,
+  type WorkClaim,
+  type WorkerService,
+  type WorkflowEngine,
+} from "@agentrail/workflow";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { z } from "zod";
+import type { Session } from "./sessions.ts";
+
+/** Restrict candidates before admission, including on retries. Unknown or unready run: ok(null). */
+export type ClaimRun = (
+  runId: string,
+  worker: string,
+  claim: WorkClaim,
+  signal: AbortSignal,
+) => ReturnType<WorkerService["claim"]>;
+
+const validator = new AjvJsonSchemaValidator();
+const name = z.string().min(1).max(128);
+export const output = z.union([
+  z.strictObject({
+    name,
+    content: z.string().max(524288),
+    mediaType: z.enum(["text/plain", "text/markdown", "application/json"]),
+  }),
+  z.strictObject({ name, headSha: z.string().regex(/^[a-f0-9]{40}$/) }),
+]);
+
+export function sessionWork(d: Dispatcher, claimRun: ClaimRun, s: Session, engine: WorkflowEngine) {
+  async function owned(id: string) {
+    const rec = await d.lease(id);
+    return rec?.worker === s.worker && rec.runId === s.runId && !rec.trusted ? rec : undefined;
+  }
+  const lost = { ok: false, error: "unknown_claim" } as const;
+  return {
+    async claim(key: string, signal: AbortSignal) {
+      const grant = {
+        key: s.worker,
+        pools: "*" as const,
+        tags: [],
+        trusted: false,
+        relay: false,
+        person: true,
+      };
+      d.admit(s.worker, grant, {
+        proof: s.expiresAt,
+        ask: async (expiry) => (engine.clock() < expiry ? grant : undefined),
+      });
+      const welcome = await d.hello(s.worker, {
+        protocol: 1,
+        version: "factory-mcp",
+        pools: ["*"],
+        providers: ["docker", "ssh"],
+        harnesses: ["*"],
+        capacity: { agents: 1 },
+      });
+      if (!welcome.ok) return { ok: false, error: welcome.error.code };
+      const r = await claimRun(s.runId, s.worker, { claimId: key, free: 1, waitMs: 0 }, signal);
+      if (!r.ok) return { ok: false, error: r.error.code };
+      if (!r.value) return { ok: true, claim: null };
+      const { lease, request } = r.value;
+      if (
+        request.runId !== s.runId ||
+        lease.fence.holder !== s.worker ||
+        engine.clock() >= s.expiresAt
+      )
+        return lost;
+      return {
+        ok: true,
+        claim: {
+          leaseId: lease.leaseId,
+          expiresAt: lease.expiresAt,
+          heartbeatMs: lease.heartbeatMs,
+          stage: request.stage,
+          outputs: request.outputs,
+          pushRef: request.pushRef,
+          inputs: request.inputs,
+        },
+      };
+    },
+    async heartbeat(id: string) {
+      const rec = await owned(id);
+      if (!rec) return lost;
+      const r = await d.renew(s.worker, rec.fence);
+      return r.ok ? { ok: true, expiresAt: r.value.expiresAt } : { ok: false, error: r.error.code };
+    },
+    async submit(id: string, outputs: z.infer<typeof output>[], summary?: string) {
+      const rec = await owned(id);
+      if (!rec) return lost;
+      const { request, fence } = rec;
+      const view = await engine.view(s.runId);
+      if (!view || !(await engine.loadConfig(view.configDigest)))
+        return { ok: false, error: "no_configuration" };
+      const declarations = engine.config(view.configDigest)?.definition.spec.artifacts;
+      const artifacts: ProducedArtifact[] = [];
+      const uploads: { hash: string; bytes: Uint8Array; mediaType: string }[] = [];
+      if (
+        new Set(outputs.map((o) => o.name)).size !== outputs.length ||
+        outputs.length !== request.outputs.length
+      )
+        return { ok: false, error: "invalid_outputs" };
+      for (const item of outputs) {
+        const type = request.outputs.find((o) => o.name === item.name)?.type;
+        const gitOutput = "headSha" in item;
+        if (!type || (type === "git/change") !== gitOutput)
+          return { ok: false, error: "invalid_outputs" };
+        if (gitOutput) {
+          if (!request.pushRef) return { ok: false, error: "no_push_ref" };
+          const git = {
+            repo: request.repo.slug,
+            ref: request.pushRef,
+            baseRef: request.repo.baseRef,
+            baseSha: request.repo.baseSha,
+            headSha: item.headSha,
+          };
+          artifacts.push({ name: item.name, type, git, hash: gitChangeHash(git) });
+        } else {
+          const schema = declarations?.[item.name]?.schema;
+          if (schema || item.mediaType === "application/json") {
+            try {
+              const json: unknown = JSON.parse(item.content);
+              if (
+                schema &&
+                (item.mediaType !== "application/json" ||
+                  !validator.getValidator(schema)(json).valid)
+              )
+                return { ok: false, error: "invalid_artifact" };
+            } catch {
+              return { ok: false, error: "invalid_artifact" };
+            }
+          }
+          const bytes = new TextEncoder().encode(item.content);
+          const hash = hashBytes(bytes);
+          uploads.push({ hash, bytes, mediaType: item.mediaType });
+          artifacts.push({
+            name: item.name,
+            type,
+            hash,
+            mediaType: item.mediaType,
+            sizeBytes: bytes.length,
+          });
+        }
+      }
+      // Validate every output before writing any blob. A retry racing the first report may
+      // find that it already released the fence. In that case report() checks the receipt first.
+      if (!rec.closed) {
+        for (const { hash, bytes, mediaType } of uploads) {
+          const written = await d.blobs.write(s.worker, fence, hash, bytes, mediaType);
+          if (!written.ok) {
+            if (written.error.code === "stale_fence") break;
+            return { ok: false, error: written.error.code };
+          }
+        }
+      }
+      // Only the dispatcher's fenced report can advance the attempt and schedule its gates.
+      const r = await d.report(s.worker, fence, {
+        outcome: {
+          kind: "submitted",
+          artifacts,
+          usage: { costUsd: 0 },
+          ...(summary === undefined ? {} : { summary }),
+        },
+      });
+      return r.ok ? { ok: true, ...r.value } : { ok: false, error: r.error.code };
+    },
+  };
+}
