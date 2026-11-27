@@ -8,6 +8,7 @@
  * | its outbox | `fileOutbox` in the state directory: a report waits there while the coordinator is unreachable, and is sent again byte for byte |
  * | agent stages | the same lane executor as `factory up --agents` (up-executor.ts), with the lease's model token from the assignment, and the lease's git session through the runner |
  * | sandboxes | Docker through the egress gateway, SSH pools, or the local provider behind `--dev-unsafe-local-sandbox` (up-sandboxes.ts) |
+ * | MCP | worker-mcp.ts (P2-F48): each lease's run token for the coordinator's MCP gateway, from its assignment, added outside the Docker sandbox by this host's front, which forwards through the relay (or, on the coordinator's host, to the gateway's own front) |
  *
  * It holds no forge credential and no model key: each lease's git session and model token are
  * minted by the coordinator and lapse with the lease, on the clocks of the processes that enforce
@@ -36,6 +37,7 @@ import {
   type PeerTransport,
   tailnetTransport,
   unixTransport,
+  type WorkerAttemptAccess,
   workerClient,
 } from "@agentrail/sync";
 import { directoryBlobStore } from "@agentrail/verify";
@@ -58,6 +60,12 @@ import { laneExecutor } from "./up-executor.ts";
 import { type AgentSandboxes, agentSandboxes } from "./up-sandboxes.ts";
 import { showAddress } from "./up-serve-workers.ts";
 import type { WorkerArgs } from "./worker-args.ts";
+import {
+  openWorkerMcp,
+  type WorkerMcp,
+  type WorkerMcpLane,
+  type WorkerMcpRoute,
+} from "./worker-mcp.ts";
 
 /** What the executor is built from, for a runtime that replaces it (tests). */
 export type WorkerExecutorContext = {
@@ -70,6 +78,11 @@ export type WorkerExecutorContext = {
   token(request: AgentStageRequest): string | undefined;
   /** The model proxy as this host reaches it, when an attempt starts. */
   modelProxyUrl(): string | undefined;
+  /**
+   * The attempt's MCP lane (P2-F48), when this worker offers MCP: the binding its sandbox gets on
+   * this host's front. Throws when the lease holds no MCP access. Close it when the attempt ends.
+   */
+  mcp?(request: AgentStageRequest): WorkerMcpLane;
 };
 
 /** What tests replace. Everything has a production default. */
@@ -84,6 +97,12 @@ export type WorkerRuntime = {
   executor?: (context: WorkerExecutorContext) => AgentStageExecutor;
   /** The sandbox providers this worker offers, when `executor` replaces the agent stage. */
   providers?: string[];
+  /**
+   * Whether this worker offers MCP (P2-F48). Default: when its Docker egress gateway's sandboxes
+   * are among its providers (`AgentSandboxes.useMcp`), with a route to the coordinator's gateway
+   * (its Unix socket, or `--relay`). Tests with a scripted executor pass `true`.
+   */
+  mcp?: boolean;
   /** The Docker egress gateway's sandboxes (bin.ts passes `dockerGatewaySandboxes()`). */
   gateway?: AgentSandboxes;
   localProvider?: SandboxProvider;
@@ -203,8 +222,11 @@ export async function startWorker(
   const client = workerClient({ transport, coordinator });
   const tokens = new Map<string, { token: string; fence: Fence }>();
   let welcomed: WorkerWelcome | undefined;
+  /** This host's MCP front, when it offers MCP (opened below, before the first hello). */
+  let mcp: WorkerMcp | undefined;
   const forget = (fence: Fence) => {
     for (const [key, held] of tokens) if (sameFence(held.fence, fence)) tokens.delete(key);
+    mcp?.forget(fence);
   };
   const service: WorkerService = {
     async hello(worker, hello) {
@@ -215,7 +237,7 @@ export async function startWorker(
         if (first) {
           if (args.readyJson)
             rt.out(
-              `${JSON.stringify({ event: "ready", node, coordinator: r.value.coordinator, pools: r.value.pools, version: VERSION })}\n`,
+              `${JSON.stringify({ event: "ready", node, coordinator: r.value.coordinator, pools: r.value.pools, version: VERSION, ...(mcp ? { mcp: true } : {}) })}\n`,
             );
           rt.out(
             `factory worker: ${node} follows ${r.value.coordinator} at ${showAddress(coordinator)}, serving ${r.value.pools.join(", ")}${r.value.tags.length ? ` (tags ${r.value.tags.join(", ")})` : ""}\n`,
@@ -227,18 +249,34 @@ export async function startWorker(
     async claim(worker, claim, signal) {
       const r = await client.claim(worker, claim, signal);
       if (r.ok && r.value) {
-        const { request, access, lease } = r.value;
+        const { request, lease } = r.value;
+        const access: WorkerAttemptAccess = r.value.access;
         if (access.model)
           tokens.set(attemptKey(request), { token: access.model.token, fence: lease.fence });
+        // Its MCP token, on this host's clock: the smaller of what the lease has and its TTL.
+        if (access.mcp)
+          mcp?.hold(
+            attemptKey(request),
+            lease.fence,
+            access.mcp,
+            Math.min(lease.remainingMs, lease.ttlMs),
+          );
         rt.out(
           `factory worker: running ${request.runId} ${request.stage.id} attempt ${request.stage.attempt} (lease ${lease.leaseId})\n`,
         );
       }
       return r;
     },
-    renew: (worker, fence) => client.renew(worker, fence),
+    async renew(worker, fence) {
+      const r = await client.renew(worker, fence);
+      if (r.ok) mcp?.renewed(fence, r.value.ttlMs);
+      else if (r.error.code === "stale_fence") mcp?.forget(fence);
+      return r;
+    },
     pushes: (worker, fence) => client.pushes(worker, fence),
     async report(worker, fence, report) {
+      // The attempt is over: its MCP token isn't needed for its report, or ever again.
+      mcp?.forget(fence);
       const r = await client.report(worker, fence, report);
       if (r.ok || r.error.code !== "unavailable") forget(fence);
       if (r.ok)
@@ -280,20 +318,23 @@ export async function startWorker(
     put: (content, mediaType) => (runnerOf().blobs() ?? local).put(content, mediaType),
     get: (hash) => (runnerOf().blobs() ?? local).get(hash),
   };
-  const context: WorkerExecutorContext = {
-    node,
-    git,
-    blobs,
-    token: (request) => tokens.get(attemptKey(request))?.token,
-    modelProxyUrl,
-  };
-
   const sandboxes = agentSandboxes({
     devLocal: args.devUnsafeLocalSandbox === true,
     ...(rt.gateway ? { gateway: rt.gateway } : {}),
     env,
     ...(rt.localProvider ? { localProvider: rt.localProvider } : {}),
   });
+  const context: WorkerExecutorContext = {
+    node,
+    git,
+    blobs,
+    token: (request) => tokens.get(attemptKey(request))?.token,
+    modelProxyUrl,
+    mcp(request) {
+      if (!mcp) throw new Error("this worker doesn't offer MCP");
+      return mcp.lane(attemptKey(request));
+    },
+  };
   const executor: AgentStageExecutor =
     rt.executor?.(context) ??
     laneExecutor({
@@ -315,6 +356,19 @@ export async function startWorker(
         skills: rt.skills ?? createGitSkillFetcher(),
       } satisfies Omit<AgentStageDeps, "sandboxes" | "modelProxyUrl" | "egress" | "harnesses">,
       ...(rt.harnesses ? { harnesses: rt.harnesses } : {}),
+      // An attempt whose profile names MCP servers gets its lease's lane, or fails: it never runs
+      // without the tools its profile names (P2-R3a H1).
+      async mcp(request, laneSandboxes) {
+        if (!request.profile?.spec.mcp?.length) return undefined;
+        const lane = context.mcp?.(request);
+        if (!lane) return undefined;
+        try {
+          return { deps: lane.sandboxDeps(laneSandboxes), close: () => lane.close() };
+        } catch (error) {
+          lane.close();
+          throw error;
+        }
+      },
     });
   const providers = [...(rt.executor ? (rt.providers ?? sandboxes.types) : sandboxes.types)];
   if (providers.length === 0) {
@@ -330,6 +384,24 @@ export async function startWorker(
       "factory worker: --dev-unsafe-local-sandbox: agents run on this machine without isolation, as you, with your files and network. Use it only for development.\n",
     );
 
+  // MCP (P2-F48): this host's front, before the first hello, which says so, and before any lane.
+  const route: WorkerMcpRoute | undefined =
+    coordinator.transport === "unix"
+      ? { loopback: true }
+      : args.relay
+        ? { relay: args.relay }
+        : undefined;
+  if (route && (rt.mcp ?? sandboxes.useMcp !== undefined))
+    try {
+      mcp = await openWorkerMcp({ stateDir, route });
+      sandboxes.useMcp?.({ gateway: mcp.gateway, resolveSecret: mcp.resolveSecret });
+    } catch (error) {
+      mcp = undefined;
+      rt.err(
+        `factory worker: MCP is off on this worker: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
+
   runner = createWorkerRunner({
     service,
     worker: node,
@@ -341,6 +413,7 @@ export async function startWorker(
       providers,
       harnesses: HARNESSES,
       capacity: { agents: args.capacity },
+      ...(mcp ? { mcp: true } : {}),
     },
     outbox: fileOutbox(join(stateDir, "outbox")),
     leaseBlobs: { local, remote },
@@ -354,7 +427,9 @@ export async function startWorker(
       rt.err(`factory worker: ${error instanceof Error ? error.message : String(error)}\n`),
   });
   const stop = new AbortController();
-  const done = runner.run(stop.signal).finally(() => sandboxes.close?.());
+  const done = runner
+    .run(stop.signal)
+    .finally(() => Promise.allSettled([sandboxes.close?.(), mcp?.close()]));
   let closing: Promise<void> | undefined;
   return {
     ok: true,

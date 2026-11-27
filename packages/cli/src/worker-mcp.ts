@@ -1,0 +1,398 @@
+/**
+ * MCP on a worker host (P2-F48; ADR-0006, ADR-0011, ADR-0014). The coordinator mints each lease's
+ * run token for its MCP gateway and sends it with the assignment (`LeaseMcpAccess`); this module
+ * gets it to the gateway without the sandbox ever holding it, as a local attempt's egress gateway
+ * does on the coordinator:
+ *
+ * | Hop | What carries the token |
+ * |---|---|
+ * | the sandbox | nothing: its harness names only `http://gateway.factory.internal:<port>/mcp` |
+ * | the Docker egress gateway, outside the box | `Authorization: Bearer`, from the lane's binding (`resolveSecret`), over TLS pinned to this front |
+ * | this front, on the worker's loopback | checks the bearer is an open lane's, of a lease still live on this host's clock |
+ * | a relayed worker: factory-net's relay, then the coordinator's data plane | the bearer, which the lease's data-plane grant names (`DATA_PLANE.mcp`) |
+ * | a worker on the coordinator's host | the bearer, over TLS to the gateway's front on loopback, pinned to its certificate |
+ *
+ * The token is held in memory only, never written or logged. It is forgotten when its lease ends
+ * here (a report, a release, a refused renewal, or its deadline on this host's clock), and a lane
+ * is dropped when its attempt ends: requests still open through it are cut then too.
+ */
+import { execFile } from "node:child_process";
+import { randomUUID, timingSafeEqual } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import {
+  type ClientRequest,
+  request as httpRequest,
+  type IncomingHttpHeaders,
+  type IncomingMessage,
+} from "node:http";
+import { createServer, request as httpsRequest } from "node:https";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import type { Fence } from "@agentrail/core";
+import { SandboxError, type SandboxSpec } from "@agentrail/sandbox";
+import type { AgentStageDeps } from "../../agent-stage/src/executor.ts";
+import { gatewayMcpServers } from "../../agent-stage/src/harnesses.ts";
+import { bindMcpSandbox } from "../../agent-stage/src/sandbox-spec.ts";
+import type { McpGateway, ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
+import { DATA_PLANE, type LeaseMcpAccess } from "../../sync/src/contract.ts";
+
+const HOST = "127.0.0.1";
+/** The name the sandbox's harness and the egress gateway know the MCP gateway by. */
+export const MCP_SERVER_NAME = "gateway.factory.internal";
+const METHODS = new Set(["GET", "POST", "DELETE"]);
+
+/** Where this host's MCP requests go. */
+export type WorkerMcpRoute =
+  /** A relayed worker: the relay's `/mcp` (its `--relay` origin), to the coordinator's data plane. */
+  | { relay: string }
+  /** A worker on the coordinator's host: the gateway's front on loopback, from each lease's access. */
+  | { loopback: true };
+
+/** An attempt's MCP lane: what its sandbox and harness are given, until `close`. */
+export type WorkerMcpLane = {
+  /** The harness's MCP servers: the one gateway, by this host's front. */
+  mcpServers: Readonly<Record<string, string>>;
+  /** This host's front, as the egress gateway pins it. */
+  gateway: McpGateway;
+  /** The sandbox with the lane's binding on the front's authority (`bindMcpSandbox`). */
+  bindSandbox(spec: SandboxSpec): SandboxSpec;
+  /** The egress gateway's resolver for the binding (`WorkerMcp.resolveSecret`). */
+  resolveSecret: ResolveSandboxSecret;
+  /** The executor's sandboxes with every Docker box bound, as `wireMcp`'s `sandboxDeps`. */
+  sandboxDeps(
+    sandboxes: AgentStageDeps["sandboxes"],
+  ): Pick<AgentStageDeps, "mcpServers" | "sandboxes">;
+  close(): void;
+};
+
+export type WorkerMcp = {
+  gateway: McpGateway;
+  /** The Docker provider's resolver for a lane's binding: its token while the lane is open. */
+  resolveSecret: ResolveSandboxSecret;
+  /** A lease's access from its assignment, with how long it has on this host's clock. */
+  hold(key: string, fence: Fence, access: LeaseMcpAccess, remainingMs: number): void;
+  /** A renewal: the lease has `ttlMs` more from now. */
+  renewed(fence: Fence, ttlMs: number): void;
+  /** The lease ended here: its token is forgotten, and its lanes' requests are cut. */
+  forget(fence: Fence): void;
+  /** The attempt's lane. Throws when its lease holds no MCP access, or no longer. */
+  lane(key: string): WorkerMcpLane;
+  /** Leases held now (tests). */
+  held(): number;
+  close(): Promise<void>;
+};
+
+export type WorkerMcpOptions = {
+  /** A private directory, where the front's key is made and removed at once. */
+  stateDir: string;
+  route: WorkerMcpRoute;
+  /** Milliseconds on a monotonic clock. Default `performance.now`. */
+  now?: () => number;
+  /** How often expired leases are forgotten. Default 1 s. */
+  sweepMs?: number;
+};
+
+type Held = {
+  key: string;
+  fence: Fence;
+  access: LeaseMcpAccess;
+  deadline: number;
+  lanes: Set<string>;
+};
+
+/** What a lane has open: the front's answers and their upstream requests, cut when it ends. */
+type Lane = { name: string; held: Held; open: Set<{ destroy(): unknown }> };
+
+const sameFence = (a: Fence, b: Fence) =>
+  a.stream === b.stream &&
+  a.holder === b.holder &&
+  a.epoch === b.epoch &&
+  a.generation === b.generation;
+
+/** A TLS identity for `gateway.factory.internal`, made here and kept in memory only. */
+async function tlsIdentity(stateDir: string): Promise<{ key: Buffer; cert: string }> {
+  const dir = await mkdtemp(join(stateDir, "mcp-front-"));
+  const keyFile = join(dir, "key.pem");
+  const certFile = join(dir, "cert.pem");
+  try {
+    await promisify(execFile)(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-nodes",
+        "-days",
+        "365",
+        "-subj",
+        `/CN=${MCP_SERVER_NAME}`,
+        "-addext",
+        `subjectAltName=DNS:${MCP_SERVER_NAME}`,
+        "-keyout",
+        keyFile,
+        "-out",
+        certFile,
+      ],
+      { timeout: 15_000 },
+    );
+    const [key, cert] = await Promise.all([readFile(keyFile), readFile(certFile, "utf8")]);
+    return { key, cert };
+  } catch {
+    throw new Error("could not make the MCP front's TLS identity (is openssl installed?)");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+function forwardHeaders(headers: IncomingHttpHeaders): IncomingHttpHeaders {
+  const forwarded = { ...headers };
+  for (const name of [
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "x-api-key",
+    ...(headers.connection
+      ?.toLowerCase()
+      .split(",")
+      .map((value) => value.trim()) ?? []),
+  ])
+    delete forwarded[name];
+  return forwarded;
+}
+
+/** The bearer of one `Authorization` header, or undefined. */
+function bearerOf(headers: IncomingHttpHeaders): string | undefined {
+  const value = headers.authorization;
+  if (typeof value !== "string" || headers["x-api-key"] !== undefined) return undefined;
+  const [scheme, token, extra] = value.split(" ");
+  return scheme?.toLowerCase() === "bearer" && token && extra === undefined ? token : undefined;
+}
+
+const sameToken = (a: string, b: string) => {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+};
+
+/** The gateway's front on the coordinator's host, from a lease's access. */
+function loopbackTarget(access: LeaseMcpAccess) {
+  const authority = new URL(`https://${access.authority}`);
+  const port = Number(authority.port);
+  if (authority.hostname !== MCP_SERVER_NAME || !Number.isInteger(port) || port < 1)
+    throw new Error("the lease's MCP authority isn't the coordinator's gateway");
+  return { port, servername: authority.hostname, ca: access.caPem };
+}
+
+/** Opens this host's MCP front. Throws when it can't (no openssl, no loopback port). */
+export async function openWorkerMcp(options: WorkerMcpOptions): Promise<WorkerMcp> {
+  const now = options.now ?? (() => performance.now());
+  const relay = "relay" in options.route ? new URL(DATA_PLANE.mcp, options.route.relay) : undefined;
+  if (relay && relay.protocol !== "http:") throw new Error("the relay must be an HTTP origin");
+  const leases = new Set<Held>();
+  const lanes = new Map<string, Lane>();
+  const live = (held: Held) => leases.has(held) && now() < held.deadline;
+
+  const cut = (lane: Lane) => {
+    for (const r of lane.open) r.destroy();
+    lane.open.clear();
+  };
+  const drop = (held: Held) => {
+    leases.delete(held);
+    for (const name of held.lanes) {
+      const lane = lanes.get(name);
+      if (lane) cut(lane);
+      lanes.delete(name);
+    }
+    held.lanes.clear();
+  };
+  const sweep = setInterval(() => {
+    for (const held of leases) if (!live(held)) drop(held);
+  }, options.sweepMs ?? 1_000);
+  sweep.unref?.();
+
+  const identity = await tlsIdentity(options.stateDir);
+  const server = createServer(
+    { key: identity.key, cert: identity.cert, minVersion: "TLSv1.2" },
+    (incoming, outgoing) => {
+      if (
+        incoming.url !== DATA_PLANE.mcp ||
+        !METHODS.has(incoming.method ?? "") ||
+        incoming.headers.upgrade !== undefined
+      ) {
+        outgoing.writeHead(404).end();
+        return;
+      }
+      const bearer = bearerOf(incoming.headers);
+      const lane =
+        bearer === undefined
+          ? undefined
+          : [...lanes.values()].find((l) => live(l.held) && sameToken(l.held.access.token, bearer));
+      if (!lane) {
+        incoming.resume();
+        outgoing.writeHead(403).end();
+        return;
+      }
+      lane.open.add(outgoing);
+      outgoing.once("close", () => lane.open.delete(outgoing));
+      const headers = forwardHeaders(incoming.headers);
+      const answer = (response: IncomingMessage) => {
+        lane.open.add(response);
+        response.once("close", () => lane.open.delete(response));
+        outgoing.writeHead(response.statusCode ?? 502, forwardHeaders(response.headers));
+        response.on("error", () => outgoing.destroy());
+        response.pipe(outgoing);
+      };
+      let upstream: ClientRequest;
+      try {
+        upstream = relay
+          ? httpRequest(relay, { method: incoming.method, agent: false, headers }, answer)
+          : httpsRequest(
+              {
+                hostname: HOST,
+                path: DATA_PLANE.mcp,
+                method: incoming.method,
+                agent: false,
+                headers,
+                minVersion: "TLSv1.2",
+                ...loopbackTarget(lane.held.access),
+              },
+              answer,
+            );
+      } catch {
+        incoming.resume();
+        outgoing.writeHead(502).end();
+        return;
+      }
+      lane.open.add(upstream);
+      upstream.once("close", () => lane.open.delete(upstream));
+      // The upstream's errors carry its address and the lease's request: never passed on.
+      upstream.on("error", () => {
+        if (outgoing.headersSent) outgoing.destroy();
+        else outgoing.writeHead(502).end();
+      });
+      outgoing.on("close", () => upstream.destroy());
+      incoming.on("error", () => upstream.destroy());
+      incoming.pipe(upstream);
+    },
+  );
+  // A failed handshake or request says nothing on this host's console.
+  server.on("tlsClientError", () => undefined);
+  server.on("clientError", (_error, socket) => socket.destroy());
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, HOST, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+  } catch (error) {
+    clearInterval(sweep);
+    throw error;
+  }
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    clearInterval(sweep);
+    server.close();
+    throw new Error("the MCP front has no port");
+  }
+  const gateway: McpGateway = {
+    port: address.port,
+    serverName: MCP_SERVER_NAME,
+    caPem: identity.cert,
+  };
+  const authority = `${MCP_SERVER_NAME}:${gateway.port}`;
+  const mcpServers = gatewayMcpServers(authority);
+  const heldBy = (fence: Fence) => [...leases].filter((h) => sameFence(h.fence, fence));
+
+  const resolveSecret: ResolveSandboxSecret = async ({ name, host }) => {
+    const lane = lanes.get(name);
+    return host === authority && lane && live(lane.held) ? lane.held.access.token : undefined;
+  };
+
+  return {
+    gateway,
+    resolveSecret,
+    hold(key, fence, access, remainingMs) {
+      for (const held of leases) if (held.key === key) drop(held);
+      leases.add({
+        key,
+        fence,
+        access,
+        deadline: now() + Math.max(0, remainingMs),
+        lanes: new Set(),
+      });
+    },
+    renewed(fence, ttlMs) {
+      for (const held of heldBy(fence))
+        if (live(held)) held.deadline = Math.max(held.deadline, now() + ttlMs);
+    },
+    forget(fence) {
+      for (const held of heldBy(fence)) drop(held);
+    },
+    lane(key) {
+      const held = [...leases].find((h) => h.key === key);
+      if (!held) throw new Error("the coordinator granted this lease no MCP access");
+      if (!live(held)) throw new Error("the lease's MCP access has lapsed on this host");
+      const name = `mcp:${randomUUID()}`;
+      const lane: Lane = { name, held, open: new Set() };
+      lanes.set(name, lane);
+      held.lanes.add(name);
+      const binding = { host: authority, name };
+      const bindSandbox = (spec: SandboxSpec) => bindMcpSandbox(spec, binding);
+      return {
+        mcpServers,
+        gateway,
+        bindSandbox,
+        resolveSecret,
+        sandboxDeps(sandboxes) {
+          const docker = sandboxes.docker;
+          const provider = docker?.provider;
+          if (
+            !docker ||
+            !provider?.capabilities().secretInjection ||
+            !provider.capabilities().egressControl
+          )
+            throw new SandboxError("unsupported", "MCP requires the Docker egress gateway");
+          return {
+            mcpServers,
+            sandboxes: {
+              docker: {
+                ...docker,
+                provider: {
+                  id: provider.id,
+                  capabilities: () => provider.capabilities(),
+                  list: (labels) => provider.list(labels),
+                  create: (spec) => provider.create(bindSandbox(spec)),
+                },
+              },
+            },
+          };
+        },
+        close() {
+          cut(lane);
+          lanes.delete(name);
+          held.lanes.delete(name);
+        },
+      };
+    },
+    held: () => leases.size,
+    async close() {
+      clearInterval(sweep);
+      for (const held of [...leases]) drop(held);
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    },
+  };
+}
