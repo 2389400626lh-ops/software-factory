@@ -396,6 +396,64 @@ describe("Linear app progress effects", () => {
     expect(api.operations.at(-1)).toBe("CreateComment");
   });
 
+  it("reports a read refused before any write as the refusal, not outcome_unknown", async () => {
+    const refuse = new Set<string>();
+    const api = await fakeGraphql((operation, _variables, response) => {
+      if (refuse.has(operation)) {
+        response.statusCode = operation === "ProgressSession" ? 401 : 403;
+        return {};
+      }
+      if (operation === "ProgressSession")
+        return { data: { ...appActor, agentSession: graphqlSession } };
+      throw Error("A refused read must prevent writes");
+    });
+    const tokenless = createLinearEffectors(
+      createLinearClient({ ...api.options, token: async () => "" }),
+      installation,
+    );
+    const refused = {
+      ok: false,
+      error: { code: "linear_refused" },
+      retryable: false,
+    };
+    for (const effector of tokenless)
+      expect(
+        await effector.apply(
+          effect(effector.name, { type: "thought", body: "Working on it." }),
+          signal,
+        ),
+      ).toMatchObject(refused);
+    expect(api.operations).toEqual([]);
+
+    for (const operations of [["ProgressSession"], ["FindComment", "FindActivity"]]) {
+      refuse.clear();
+      for (const operation of operations) refuse.add(operation);
+      for (const effector of createLinearEffectors(api.client, installation))
+        expect(
+          await effector.apply(
+            effect(effector.name, { type: "thought", body: "Working on it." }),
+            signal,
+          ),
+        ).toMatchObject(refused);
+    }
+    expect(api.operations).not.toContain("CreateComment");
+    expect(api.operations).not.toContain("CreateActivity");
+  });
+
+  it("keeps a refused write unsettled, since Linear may refuse an ID it already created", async () => {
+    const api = await fakeGraphql((operation, _variables, response) => {
+      if (operation === "ProgressSession")
+        return { data: { ...appActor, agentSession: graphqlSession } };
+      if (operation === "FindComment") return { data: { comments: page([]) } };
+      response.statusCode = 400;
+      return { errors: [{ message: "Entity already exists" }] };
+    });
+    expect(
+      await createLinearEffectors(api.client, installation)[0]?.apply(effect(), signal),
+    ).toMatchObject({ ok: false, error: { code: "outcome_unknown" }, retryable: false });
+    expect(api.operations).toEqual(["ProgressSession", "FindComment", "CreateComment"]);
+  });
+
   it("keeps a partial GraphQL lookup retryable when it cannot prove absence", async () => {
     const api = await fakeGraphql((operation) => {
       if (operation === "ProgressSession")
