@@ -4,12 +4,7 @@
   "description": "factory.yaml: intake, pools, routing, defaults and budgets for one repository.",
   "type": "object",
   "additionalProperties": false,
-  "required": [
-    "apiVersion",
-    "kind",
-    "metadata",
-    "spec"
-  ],
+  "required": ["apiVersion", "kind", "metadata", "spec"],
   "properties": {
     "apiVersion": {
       "$ref": "common.schema.json#/$defs/ApiVersion"
@@ -28,10 +23,7 @@
     "Pack": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "name",
-        "version"
-      ],
+      "required": ["name", "version"],
       "properties": {
         "name": {
           "$ref": "common.schema.json#/$defs/Name"
@@ -50,10 +42,7 @@
           "$ref": "common.schema.json#/$defs/IntakeSourceFields"
         }
       ],
-      "required": [
-        "type",
-        "workflow"
-      ],
+      "required": ["type", "workflow"],
       "properties": {
         "workflow": {
           "$ref": "common.schema.json#/$defs/WorkflowRef"
@@ -64,10 +53,7 @@
     "RoutingRule": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "when",
-        "pool"
-      ],
+      "required": ["when", "pool"],
       "properties": {
         "when": {
           "$ref": "common.schema.json#/$defs/Cel"
@@ -80,9 +66,7 @@
     "RoutingDefault": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "default"
-      ],
+      "required": ["default"],
       "properties": {
         "default": {
           "$ref": "common.schema.json#/$defs/PoolRef"
@@ -93,9 +77,7 @@
       "type": "object",
       "if": {
         "type": "object",
-        "required": [
-          "default"
-        ]
+        "required": ["default"]
       },
       "then": {
         "$ref": "#/$defs/RoutingDefault"
@@ -111,9 +93,7 @@
         "daily": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "max_cost_usd"
-          ],
+          "required": ["max_cost_usd"],
           "properties": {
             "max_cost_usd": {
               "type": "number",
@@ -124,9 +104,7 @@
         "monthly": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "max_cost_usd"
-          ],
+          "required": ["max_cost_usd"],
           "properties": {
             "max_cost_usd": {
               "type": "number",
@@ -160,9 +138,7 @@
         "daily": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "max_cost_usd"
-          ],
+          "required": ["max_cost_usd"],
           "properties": {
             "max_cost_usd": {
               "type": "number",
@@ -173,9 +149,7 @@
         "monthly": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "max_cost_usd"
-          ],
+          "required": ["max_cost_usd"],
           "properties": {
             "max_cost_usd": {
               "type": "number",
@@ -195,9 +169,7 @@
           "description": "The Slack app (one Socket Mode connection): cards, the link flow, commands and mentions. Its app-level and bot tokens are the secrets slack.app_token and slack.bot_token.",
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "team"
-          ],
+          "required": ["team"],
           "properties": {
             "team": {
               "description": "The workspace's (or Enterprise Grid organization's) id.",
@@ -210,11 +182,7 @@
           "description": "The Linear app installation behind a Linear intake source. Its OAuth app actor token is the secret linear.token.",
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "source",
-            "organization",
-            "app_user"
-          ],
+          "required": ["source", "organization", "app_user"],
           "properties": {
             "source": {
               "description": "The id of the intake source its agent sessions arrive on.",
@@ -237,10 +205,7 @@
           "description": "The webhook relay (ADR-0017) for Sentry and PagerDuty sources that can't reach this machine. Each endpoint's private key is the secret relay.<source>.private_key.",
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "origin",
-            "endpoints"
-          ],
+          "required": ["origin", "endpoints"],
           "properties": {
             "origin": {
               "type": "string",
@@ -264,9 +229,7 @@
           "description": "The MCP servers task profiles may name, behind the coordinator's gateway and broker (ADR-0006). The factory's OAuth client key, and the key of its encrypted grant vault, are made on first use and kept in the credential store.",
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "servers"
-          ],
+          "required": ["servers"],
           "properties": {
             "client_id_url": {
               "description": "The factory's Client ID Metadata Document, when the servers' authorization servers take one.",
@@ -289,9 +252,7 @@
           "description": "Web push notifications. The VAPID key is made on first use and kept in the credential store.",
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "subject"
-          ],
+          "required": ["subject"],
           "properties": {
             "subject": {
               "description": "Who push services may contact: a mailto: or https: URI.",
@@ -310,13 +271,7 @@
       "description": "One MCP server: its resource, and the OAuth authorization server the broker gets its tokens from.",
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "resource",
-        "issuer",
-        "token_endpoint",
-        "client_id",
-        "scopes"
-      ],
+      "required": ["resource", "issuer", "token_endpoint", "client_id", "scopes"],
       "properties": {
         "resource": {
           "description": "The server's resource URI (RFC 8707), its MCP endpoint unless endpoint says otherwise.",
@@ -362,10 +317,7 @@
     "FactorySpec": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "pools",
-        "routing"
-      ],
+      "required": ["pools", "routing"],
       "properties": {
         "packs": {
           "description": "Domain packs this factory uses. Their digests are pinned in factory.lock.",
@@ -412,9 +364,7 @@
           "minItems": 1,
           "contains": {
             "type": "object",
-            "required": [
-              "default"
-            ]
+            "required": ["default"]
           },
           "minContains": 1,
           "maxContains": 1
