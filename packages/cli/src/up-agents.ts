@@ -18,11 +18,19 @@
  * | GitHub reviews | up-reviews.ts, into `Coordinator.act` |
  * | after the merge | up-reviews.ts's forge observer: the merge queue, `verify_live`'s checks, the revert PR, the revert watch |
  * | telemetry | up-telemetry.ts, when an OTLP endpoint is set |
+ * | workers and replicas (`--serve-workers`) | up-serve-workers.ts: the store bound to this coordinator, the sync and worker routes, lease access |
  *
  * `prepareAgents` builds everything and checks what can be checked before anything starts (the
- * configuration compiles, a pool can run agents, a GitHub identity, factory-net). `start(url)`
- * starts the loops once the server listens; `close()` stops them in reverse order: intake and
- * reviews, then the scheduler (which hands running attempts back), then the proxies.
+ * configuration compiles, a pool can run agents, a GitHub identity, factory-net, the store's
+ * authority). `start(url)` starts the loops once the server listens; `close()` stops them in
+ * reverse order: the worker listeners, intake and reviews, then the scheduler (which hands running
+ * attempts back), then the proxies.
+ *
+ * With `--serve-workers` (ADR-0014) this process is a team's coordinator: no agent runs here, and
+ * every attempt is claimed by a worker (`factory worker`) through the worker routes, with a git
+ * session, a model-proxy token and (over the tailnet) a data-plane grant per lease. The startup
+ * follows ADR-0018: the store is migrated and bound first, the lease table is swept, the listeners
+ * open, and only then do the loops start. Without it nothing here changes.
  */
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -55,6 +63,7 @@ import {
   type WorkSourceConfig,
 } from "@agentrail/intake";
 import type { Price, PriceInput } from "@agentrail/model-proxy";
+import { createGitProxyClient } from "@agentrail/net";
 import type { SandboxProvider } from "@agentrail/sandbox";
 import type { CoreSource } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
@@ -106,6 +115,15 @@ import {
 } from "./up-model-proxy.ts";
 import { createForgeObserver, createReviewBridge } from "./up-reviews.ts";
 import { type AgentSandboxes, agentSandboxes, poolRefusal } from "./up-sandboxes.ts";
+import {
+  checkAuthority,
+  liveLease,
+  planServeWorkers,
+  type ServeWorkersRuntime,
+  type ServingWorkers,
+  serveWorkersAccess,
+  startServeWorkers,
+} from "./up-serve-workers.ts";
 import { runTelemetry } from "./up-telemetry.ts";
 import { upConnection } from "./up-verify.ts";
 
@@ -149,6 +167,13 @@ export interface AgentsRuntime {
   maxConcurrent?: number;
   telemetryFetch?: typeof fetch;
   now?: () => number;
+  /**
+   * The engine's monotonic clock, which a lookup effect's redelivery waits on (ADR-0018). Tests
+   * across processes speed it up; default `performance.now`.
+   */
+  coreMonotonic?: () => number;
+  /** `--serve-workers`: factory-net's API and data plane, and this machine's key (tests). */
+  serveWorkers?: ServeWorkersRuntime;
 }
 
 /** The coordinator the server calls; `fallback` takes actions on runs the engine doesn't know. */
@@ -166,6 +191,8 @@ export type AgentsStarted = {
   scheduler: ReturnType<typeof createScheduler>;
   /** One intake scan and one review pass now (tests; the loops do this on their own). */
   pollOnce(): Promise<void>;
+  /** `--serve-workers`: who this coordinator is, and where workers and replicas reach it. */
+  serving: ServingWorkers | undefined;
   /** Starts the loops. `url` is the web app's base URL, for pull request bodies and check runs. */
   start(url: string): void;
   close(): Promise<void>;
@@ -317,6 +344,12 @@ export async function prepareAgents(input: {
     ),
   ];
 
+  // `--serve-workers`: who this coordinator is, and where it listens. Checked before anything
+  // starts; the store is bound to it by the engine's first transaction (below).
+  const plan = args.serveWorkers
+    ? planServeWorkers(args, input.stateDir, input.cwd ?? process.cwd(), rt.serveWorkers)
+    : undefined;
+
   // 2. Where agents may run.
   const sandboxes = agentSandboxes({
     devLocal: args.devUnsafeLocalSandbox === true,
@@ -328,14 +361,18 @@ export async function prepareAgents(input: {
   for (const w of factory.workflows)
     if (w.definition.spec.stages.some((s) => s.kind === "agent"))
       for (const [name, spec] of Object.entries(w.pools)) pools.set(name, spec);
-  const refusals = [...pools].map(([name, spec]) =>
-    poolRefusal(name, spec, sandboxes, { devLocal: args.devUnsafeLocalSandbox === true }),
-  );
-  if (pools.size > 0 && refusals.every((r) => r !== undefined))
+  // A coordinator serving workers runs no agent itself: each worker checks its own sandboxes.
+  const refusals = plan
+    ? []
+    : [...pools].map(([name, spec]) =>
+        poolRefusal(name, spec, sandboxes, { devLocal: args.devUnsafeLocalSandbox === true }),
+      );
+  if (pools.size > 0 && refusals.length > 0 && refusals.every((r) => r !== undefined))
     fail(`no pool can run agents here:\n${refusals.map((r) => `  ${r}`).join("\n")}`);
   for (const r of refusals) if (r) warn(r);
   // Docker and the gateway image, checked now rather than at the first agent stage.
   if (
+    !plan &&
     rt.gateway?.preflight &&
     [...pools.values()].some((spec) =>
       spec.providers.some((p) => rt.gateway?.types.includes(p.type)),
@@ -388,6 +425,10 @@ export async function prepareAgents(input: {
   // 5. The proxies. factory-net first: without it no agent can clone.
   let gitProxy = rt.gitProxy;
   let supervised: Awaited<ReturnType<typeof superviseGitProxy>> | undefined;
+  // On the tailnet the git sessions are factory-net node's own: its data plane forwards a
+  // relayed worker's git traffic to them.
+  if (!gitProxy && plan?.tailnet)
+    gitProxy = createGitProxyClient({ socketPath: plan.tailnet.socketPath });
   if (!gitProxy) {
     const binary = findFactoryNet(env);
     if (!binary) fail(FACTORY_NET_MISSING);
@@ -406,8 +447,14 @@ export async function prepareAgents(input: {
       return view ? spendOf(view.usage) : undefined;
     },
     ...(rt.modelFetch ? { fetch: rt.modelFetch } : {}),
+    // A lease's token works only while its lease is live in this store (ADR-0018).
+    ...(plan ? { live: ({ leaseId }) => liveLease(input.store, leaseId, now()) } : {}),
     now,
   });
+  const stopProxies = async () => {
+    await modelProxy.close();
+    if (supervised?.ok) await supervised.value.close();
+  };
   if (modelProxy.providers.length === 0)
     warn(
       "no model API key in the environment (ANTHROPIC_API_KEY or OPENAI_API_KEY): agent stages will fail at their first model call",
@@ -483,7 +530,22 @@ export async function prepareAgents(input: {
     identity: { owner, agent: bot.principal, overrideActors: [owner] },
     describeChange: (git) => changes.stats(git),
     clock: now,
+    ...(plan || rt.coreMonotonic
+      ? {
+          core: {
+            ...(plan ? { identity: plan.identity } : {}),
+            ...(rt.coreMonotonic ? { monotonic: rt.coreMonotonic } : {}),
+          },
+        }
+      : {}),
   });
+  // Startup step 1 (ADR-0018): migrate and bind the store, or say plainly why it can't be.
+  try {
+    await checkAuthority(engine, plan?.identity);
+  } catch (error) {
+    await stopProxies();
+    throw error;
+  }
 
   // 8. Gate passes, agent stages, the scheduler, the coordinator.
   const judge = rt.judge ?? judgeFrom(env);
@@ -520,41 +582,44 @@ export async function prepareAgents(input: {
     now,
     onWarning: warn,
   });
+  const judgeCatalog = judge && typeof judge !== "string" ? judge.catalog : [];
+  async function runConfig(runId: string) {
+    const view = await engine.view(runId);
+    // What run.created recorded; a run from before Wave 8 reads its pinned configuration.
+    if (!view || !(await engine.loadConfig(view.configDigest)))
+      throw new Error("missing pinned workflow");
+    const workflow = engine.config(view.configDigest);
+    if (!workflow) throw new Error("missing pinned workflow");
+    return { limits: view.limits ?? limitsOf(workflow), workflow };
+  }
+  const gitCredential: AgentStageDeps["gitCredential"] =
+    rt.gitCredential ??
+    (async (_repo, signal) => {
+      const provider = connection.tokenProvider;
+      if (provider.getTokenWithExpiry) {
+        const result = await provider.getTokenWithExpiry(signal);
+        if (result.ok) return result;
+      } else {
+        // Static and legacy providers have no expiry metadata. Re-read them periodically.
+        const result = await provider.getToken(signal);
+        if (result.ok)
+          return { ok: true, value: { token: result.value, expiresAt: now() + 30 * 60_000 } };
+      }
+      return {
+        ok: false,
+        error: { code: "credential_unavailable", message: "no installation token" },
+      };
+    });
   const executor = laneExecutor({
     sandboxes,
     tokens: modelProxy.tokens,
     modelProxyUrl: modelProxy.url,
-    judgeCatalog: judge && typeof judge !== "string" ? judge.catalog : [],
+    judgeCatalog,
     authorLogin: bot.login,
-    async runConfig(runId) {
-      const view = await engine.view(runId);
-      // What run.created recorded; a run from before Wave 8 reads its pinned configuration.
-      if (!view || !(await engine.loadConfig(view.configDigest)))
-        throw new Error("missing pinned workflow");
-      const workflow = engine.config(view.configDigest);
-      if (!workflow) throw new Error("missing pinned workflow");
-      return { limits: view.limits ?? limitsOf(workflow), workflow };
-    },
+    runConfig,
     deps: {
       gitProxy: gitProxy as GitProxy,
-      gitCredential:
-        rt.gitCredential ??
-        (async (_repo, signal) => {
-          const provider = connection.tokenProvider;
-          if (provider.getTokenWithExpiry) {
-            const result = await provider.getTokenWithExpiry(signal);
-            if (result.ok) return result;
-          } else {
-            // Static and legacy providers have no expiry metadata. Re-read them periodically.
-            const result = await provider.getToken(signal);
-            if (result.ok)
-              return { ok: true, value: { token: result.value, expiresAt: now() + 30 * 60_000 } };
-          }
-          return {
-            ok: false,
-            error: { code: "credential_unavailable", message: "no installation token" },
-          };
-        }),
+      gitCredential,
       blobs,
       skills: rt.skills ?? createGitSkillFetcher(),
       botIdentity: bot.git,
@@ -581,6 +646,19 @@ export async function prepareAgents(input: {
     resolveRepo: rt.resolveRepo ?? repoResolver(github, host),
     resolverInputs: resolverInputs(changes),
     workerId: workerId(),
+    // A team's coordinator leaves every attempt to its workers, each lease with its own access.
+    ...(plan
+      ? {
+          localWorker: false,
+          node: plan.identity.coordinator,
+          access: serveWorkersAccess({
+            plan,
+            gitProxy: gitProxy as GitProxy,
+            gitCredential,
+            model: modelProxy.leaseTokens({ runConfig, judgeCatalog, authorLogin: bot.login }),
+          }),
+        }
+      : {}),
     ...(rt.leaseTtlMs === undefined ? {} : { leaseTtlMs: rt.leaseTtlMs }),
     // lease.granted records whole seconds, at least one.
     ...(rt.heartbeatMs === undefined ? {} : { heartbeatMs: Math.max(1000, rt.heartbeatMs) }),
@@ -601,10 +679,6 @@ export async function prepareAgents(input: {
 
   // 9. Intake: issues and schedules into the coordinator; rejections as a comment.
   const comment = effectors.find((e) => e.name === "github.comment") as Effector;
-  const stopProxies = async () => {
-    await modelProxy.close();
-    if (supervised?.ok) await supervised.value.close();
-  };
   let intake: ReturnType<typeof createWorkIntake>;
   try {
     intake = createWorkIntake({
@@ -674,7 +748,35 @@ export async function prepareAgents(input: {
     onWarning: warn,
   });
 
-  // 11. Loops.
+  // 11. `--serve-workers`: sweep the lease table, then open the data plane and the listeners
+  // (ADR-0018's startup steps 2 and 3). The loops start after them, in `start`.
+  let serving: ServingWorkers | undefined;
+  if (plan) {
+    try {
+      serving = await startServeWorkers({
+        plan,
+        stateDir: input.stateDir,
+        engine,
+        scheduler,
+        store: input.store,
+        source,
+        blobs,
+        owner,
+        pools: [...pools.keys()],
+        modelProxyUrl: modelProxy.url,
+        log: (line) => warn(line),
+        warn,
+      });
+    } catch (error) {
+      intakeStop.abort();
+      await intake.close().catch(() => undefined);
+      await stopProxies();
+      await telemetry.close();
+      return fail(`can't serve workers: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  // 12. Loops.
   const stop = new AbortController();
   let schedulerRun: Promise<void> | undefined;
   const timers: ReturnType<typeof setTimeout>[] = [];
@@ -724,6 +826,7 @@ export async function prepareAgents(input: {
     engine,
     scheduler,
     pollOnce,
+    serving,
     start(url) {
       baseUrl = url;
       schedulerRun = scheduler.run(stop.signal);
@@ -732,6 +835,8 @@ export async function prepareAgents(input: {
     },
     close() {
       closing ??= (async () => {
+        // No worker claims anything more once the coordinator is stopping.
+        await serving?.close();
         stop.abort();
         intakeStop.abort();
         for (const t of timers) clearTimeout(t);

@@ -29,6 +29,12 @@ import {
   parseLedgerArgs,
 } from "./ledger-args.ts";
 import { PLAN_USAGE, PLAN_USAGE_LINE, type PlanArgs, parsePlanArgs } from "./plan-args.ts";
+import {
+  parseReplicaArgs,
+  REPLICA_USAGE,
+  REPLICA_USAGE_LINE,
+  type ReplicaArgs,
+} from "./replica-args.ts";
 import { isRecordKind, KINDS, type Kind, RECORD_KINDS } from "./seams.ts";
 import {
   parseReplayArgs,
@@ -41,6 +47,12 @@ import {
   type SimulateArgs,
 } from "./simulate-args.ts";
 import { parseUpArgs, UP_USAGE, UP_USAGE_LINE, type UpArgs } from "./up-args.ts";
+import {
+  parseWorkerArgs,
+  WORKER_USAGE,
+  WORKER_USAGE_LINE,
+  type WorkerArgs,
+} from "./worker-args.ts";
 
 export type Parsed =
   | { command: "github-app"; argv: string[] }
@@ -52,6 +64,8 @@ export type Parsed =
   | { command: "simulate"; args: SimulateArgs }
   | { command: "replay"; args: ReplayArgs }
   | { command: "up"; args: UpArgs }
+  | { command: "worker"; args: WorkerArgs }
+  | { command: "replica"; args: ReplicaArgs }
   | { command: "gate"; args: GateRunArgs }
   | { command: "ledger"; args: LedgerImportArgs }
   | { command: "findings"; args: FindingsArgs }
@@ -76,6 +90,20 @@ export function parseArgs(argv: readonly string[]): Parsed {
     const up = parseUpArgs(args);
     if (up === "help") return { command: "help" };
     return up.ok ? { command: "up", args: up.args } : { command: "error", message: up.message };
+  }
+  if (command === "worker") {
+    const worker = parseWorkerArgs(args);
+    if (worker === "help") return { command: "help" };
+    return worker.ok
+      ? { command: "worker", args: worker.args }
+      : { command: "error", message: worker.message };
+  }
+  if (command === "replica") {
+    const replica = parseReplicaArgs(args);
+    if (replica === "help") return { command: "help" };
+    return replica.ok
+      ? { command: "replica", args: replica.args }
+      : { command: "error", message: replica.message };
   }
   if (command === "gate") {
     const gate = parseGateArgs(args);
@@ -178,6 +206,8 @@ Usage:
   ${REPLAY_USAGE_LINE}
   ${SCHEMAS_USAGE_LINE}
   ${UP_USAGE_LINE}
+  ${WORKER_USAGE_LINE}
+  ${REPLICA_USAGE_LINE}
   ${APP_USAGE}
   ${GATE_USAGE_LINE}
   ${LEDGER_USAGE_LINE}
@@ -211,6 +241,8 @@ ${SIMULATE_USAGE}
 ${REPLAY_USAGE}
 ${SCHEMAS_USAGE}
 ${UP_USAGE}
+${WORKER_USAGE}
+${REPLICA_USAGE}
 ${GATE_USAGE}
 ${LEDGER_USAGE}
 ${FINDINGS_USAGE}`;

@@ -26,7 +26,30 @@ export interface UpArgs {
   printPaths?: boolean;
   /** Stop when this process exits (`--parent-pid`). */
   parentPid?: number;
+  /**
+   * Serve remote workers and replicas (`--serve-workers`, ADR-0014): the sync and worker routes
+   * on `<state dir>/sync.sock`, and on the tailnet with `--tailnet-socket`. Agents run only on
+   * workers then (`factory worker`), never in this process.
+   */
+  serveWorkers?: boolean;
+  /** This coordinator's node id, the first time it serves workers (default: the host name). */
+  node?: string;
+  /** Where the sync socket is (default `<state dir>/sync.sock`). */
+  syncSocket?: string;
+  /** factory-net's API socket (`factory-net node`): serve workers and replicas over the tailnet. */
+  tailnetSocket?: string;
+  /** The tailnet port of the sync and worker routes (default 7350). */
+  syncPort?: number;
+  /** The tailnet port of the data plane, the workers' relays' git and model traffic (default 7351). */
+  dataPlanePort?: number;
 }
+
+export const DEFAULT_SYNC_PORT = 7350;
+export const DEFAULT_DATA_PLANE_PORT = 7351;
+
+const PORT = /^\d{1,5}$/;
+const tailnetPort = (v: string | undefined) =>
+  v !== undefined && PORT.test(v) && Number(v) >= 1 && Number(v) <= 65535 ? Number(v) : undefined;
 
 export type UpParsed = { ok: true; args: UpArgs } | { ok: false; message: string } | "help";
 
@@ -133,6 +156,41 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         args.webDir = v;
         break;
       }
+      case "--serve-workers":
+        if (inline !== undefined) return { ok: false, message: "--serve-workers takes no value" };
+        args.serveWorkers = true;
+        break;
+      case "--node": {
+        const v = value();
+        if (!v || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(v))
+          return {
+            ok: false,
+            message: "--node needs a node id (letters, digits, _ . -, at most 63)",
+          };
+        args.node = v;
+        break;
+      }
+      case "--sync-socket": {
+        const v = value();
+        if (!v || v.startsWith("-")) return { ok: false, message: "--sync-socket needs a path" };
+        args.syncSocket = v;
+        break;
+      }
+      case "--tailnet-socket": {
+        const v = value();
+        if (!v || v.startsWith("-"))
+          return { ok: false, message: "--tailnet-socket needs factory-net's API socket" };
+        args.tailnetSocket = v;
+        break;
+      }
+      case "--sync-port":
+      case "--data-plane-port": {
+        const port = tailnetPort(value());
+        if (port === undefined) return { ok: false, message: `${flag} needs a port from 1 to 65535` };
+        if (flag === "--sync-port") args.syncPort = port;
+        else args.dataPlanePort = port;
+        break;
+      }
       default:
         return {
           ok: false,
@@ -148,11 +206,32 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
   if (args.prices && !args.agents) return { ok: false, message: "--prices requires --agents" };
   if (args.demo && args.verify) return { ok: false, message: "Choose --demo or --verify" };
   if (args.demo && args.agents) return { ok: false, message: "Choose --demo or --agents" };
+  if (args.serveWorkers && !args.agents)
+    return { ok: false, message: "--serve-workers requires --agents" };
+  if (args.serveWorkers && args.devUnsafeLocalSandbox)
+    return {
+      ok: false,
+      message:
+        "--dev-unsafe-local-sandbox runs agents in this process; with --serve-workers they run on workers (pass it to factory worker instead)",
+    };
+  if (
+    !args.serveWorkers &&
+    (args.node || args.syncSocket || args.tailnetSocket || args.syncPort || args.dataPlanePort)
+  )
+    return {
+      ok: false,
+      message:
+        "--node, --sync-socket, --tailnet-socket, --sync-port and --data-plane-port require --serve-workers",
+    };
+  if ((args.syncPort || args.dataPlanePort) && !args.tailnetSocket)
+    return { ok: false, message: "--sync-port and --data-plane-port require --tailnet-socket" };
+  if (args.syncPort !== undefined && args.syncPort === args.dataPlanePort)
+    return { ok: false, message: "--sync-port and --data-plane-port must differ" };
   return { ok: true, args };
 }
 
 export const UP_USAGE_LINE =
-  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--max-agents <n>] [--owner <login>] [--prices <file>] [--dev-unsafe-local-sandbox]] [--repo owner/name]... [--app slug | --github-token]]";
+  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--max-agents <n>] [--owner <login>] [--prices <file>] [--dev-unsafe-local-sandbox] [--serve-workers [--node <id>] [--sync-socket <path>] [--tailnet-socket <path> [--sync-port <n>] [--data-plane-port <n>]]]] [--repo owner/name]... [--app slug | --github-token]]";
 
 export const UP_USAGE = `up        Start the local factory: the coordinator's HTTP API and the web app on
           http://127.0.0.1:<port>, over the event store in the state directory.
@@ -177,6 +256,20 @@ up options:
                      Development only: run agents on this machine WITHOUT a sandbox, as you, with
                      your files and network. Without it, agents run only in Docker (through the
                      egress gateway image) or SSH pools.
+  --serve-workers    Be a team's coordinator (with --agents): serve workers (factory worker) and
+                     replicas (factory replica) on <state dir>/sync.sock, and on the tailnet
+                     with --tailnet-socket. Agents then run only on workers. The store is bound
+                     to this machine from the first start.
+  --node <id>        This coordinator's node id, on its first --serve-workers start (default:
+                     the host name). It is kept in <state dir>/coordinator.json.
+  --sync-socket <path>
+                     The sync socket (default <state dir>/sync.sock).
+  --tailnet-socket <path>
+                     factory-net's API socket (a running \`factory-net node\`): serve workers and
+                     replicas on the tailnet, with WhoIs, and the workers' data plane.
+  --sync-port <n>    The tailnet port of the sync and worker routes (default ${DEFAULT_SYNC_PORT}).
+  --data-plane-port <n>
+                     The tailnet port of the data plane (default ${DEFAULT_DATA_PLANE_PORT}).
   --github-token     Use GITHUB_TOKEN even when an App is stored. Requires checks:write.
   --demo             Serve demo verification runs from an in-memory store. Nothing is
                      written to the state directory.

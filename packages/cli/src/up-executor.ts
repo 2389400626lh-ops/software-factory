@@ -6,6 +6,10 @@
  * limits), opens a lane from the `AgentSandboxes` seam (the sandbox providers, the model proxy as
  * those boxes see it, the egress decision), runs the attempt, and always closes the lane. The
  * token goes to the lane only, never into a request, an event or the sandbox.
+ *
+ * `factory worker` runs the same executor with the lease's token instead (`token`): the one the
+ * coordinator minted for the lease and sent with its assignment (ADR-0014), and the model proxy
+ * as it is reached from the worker's host (`modelProxyUrl`, the relay's `/model` on the tailnet).
  */
 import {
   type AgentStageDeps,
@@ -27,18 +31,26 @@ import type { AgentSandboxes } from "./up-sandboxes.ts";
 
 export type LaneExecutorOptions = {
   sandboxes: AgentSandboxes;
-  tokens: RunTokens;
-  /** The model proxy on loopback. */
-  modelProxyUrl: string;
-  /** The run's own limits (the workflow's and the factory's defaults), for its token's budget. */
-  runConfig(runId: string): Promise<{ limits: Limits; workflow: CompiledWorkflow }>;
+  /** The model proxy on loopback, or how to find it when an attempt starts. */
+  modelProxyUrl: string | (() => string | undefined);
   judgeCatalog?: readonly CatalogEntry[];
   authorLogin?: string;
   /** Everything the executor needs that doesn't depend on the lane. */
   deps: Omit<AgentStageDeps, "sandboxes" | "modelProxyUrl" | "egress" | "harnesses">;
   /** Harness drivers for an attempt. Default: Claude Code and Codex (`defaultHarnesses`). */
   harnesses?: (request: AgentStageRequest) => Readonly<Record<string, HarnessFactory>>;
-};
+} & (
+  | {
+      tokens: RunTokens;
+      /** The run's own limits (the workflow's and the factory's defaults), for its token's budget. */
+      runConfig(runId: string): Promise<{ limits: Limits; workflow: CompiledWorkflow }>;
+    }
+  | {
+      /** The attempt's own token (a worker's: its lease's, from the assignment). */
+      token(request: AgentStageRequest): Promise<string>;
+    }
+);
+
 
 const failed = (code: string, message: string, retryable: boolean): AgentStageOutcome => ({
   kind: "failed",
@@ -52,12 +64,15 @@ export function laneExecutor(options: LaneExecutorOptions): AgentStageExecutor {
   return leasedExecutor(async (request, hooks) => {
     let token: string;
     try {
-      const { limits, workflow } = await options.runConfig(request.runId);
-      token = await options.tokens.tokenFor(
-        request.runId,
-        limits,
-        workflowModels(workflow, options.judgeCatalog, options.authorLogin),
-      );
+      if ("token" in options) token = await options.token(request);
+      else {
+        const { limits, workflow } = await options.runConfig(request.runId);
+        token = await options.tokens.tokenFor(
+          request.runId,
+          limits,
+          workflowModels(workflow, options.judgeCatalog, options.authorLogin),
+        );
+      }
     } catch (error) {
       return failed(
         "model_proxy_token",
@@ -65,6 +80,10 @@ export function laneExecutor(options: LaneExecutorOptions): AgentStageExecutor {
         false,
       );
     }
+    const modelProxyUrl =
+      typeof options.modelProxyUrl === "string" ? options.modelProxyUrl : options.modelProxyUrl();
+    if (!modelProxyUrl)
+      return failed("model_proxy_unknown", "the coordinator's model proxy can't be found", true);
     let lane: Awaited<ReturnType<AgentSandboxes["open"]>>;
     try {
       lane = await options.sandboxes.open(
@@ -73,7 +92,7 @@ export function laneExecutor(options: LaneExecutorOptions): AgentStageExecutor {
           stage: request.stage,
           pool: request.pool,
           runToken: token,
-          modelProxyUrl: options.modelProxyUrl,
+          modelProxyUrl,
         },
         hooks.signal,
       );

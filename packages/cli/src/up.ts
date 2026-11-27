@@ -26,6 +26,7 @@ import { type AgentsRuntime, type AgentsStarted, prepareAgents } from "./up-agen
 import type { UpArgs } from "./up-args.ts";
 import { gatewayBuild } from "./up-docker-gateway.ts";
 import { findFactoryNet } from "./up-git-proxy.ts";
+import { showAddress } from "./up-serve-workers.ts";
 import { prepareVerify, type VerifyRuntime } from "./up-verify.ts";
 
 export interface UpRuntime {
@@ -373,6 +374,11 @@ export async function up(args: UpArgs, rt: UpRuntime): Promise<number> {
     ...(s.agents
       ? [
           `  agents:  ${s.agents.factory.workflows.map((w) => `${w.pin.name}@${w.pin.version}`).join(", ")}; model proxy ${s.agents.modelProxy.url} (${s.agents.modelProxy.providers.join(", ") || "no keys"})`,
+        ]
+      : []),
+    ...(s.agents?.serving
+      ? [
+          `  workers: coordinator ${s.agents.serving.identity.coordinator}, serving ${s.agents.serving.addresses.map(showAddress).join(" and ")}; agents run only on workers: factory worker --coordinator ${showAddress(s.agents.serving.addresses[0] as Parameters<typeof showAddress>[0])} --pool <name>`,
         ]
       : []),
     s.webDir
