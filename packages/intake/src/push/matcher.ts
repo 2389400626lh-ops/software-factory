@@ -39,7 +39,14 @@ const providers = [
   { adapter: linearAdapter, fields: ["assignee", "team", "labels"] },
   { adapter: slackAdapter, fields: ["team", "channel", "command", "transport"] },
 ];
-const providerFor = (type: string) => providers.find(({ adapter }) => adapter.types.includes(type));
+type Provider = { adapter: PushAdapter; fields: readonly string[] };
+const providerFor = (type: string): Provider | undefined =>
+  providers.find(({ adapter }) => adapter.types.includes(type));
+/** An injected adapter keeps the filter fields of the built-in adapter for its provider. */
+const injectedProvider = (adapter: PushAdapter): Provider => ({
+  adapter,
+  fields: providers.find((entry) => entry.adapter.provider === adapter.provider)?.fields ?? [],
+});
 
 type Source = {
   type: string;
@@ -62,17 +69,23 @@ export type PushIntakeOptions = {
   sourceSecrets?: readonly SourceSecrets[];
   admission?: Admission;
   cel?: CelEvaluator;
+  /**
+   * Adapters by source id, in place of the built-in adapter for that source's type. Without
+   * one, a source uses the built-in adapter, as before. Sources whose adapter is injected may
+   * share an id, one per event type: one signed route and signing secret then carries all of
+   * the adapter's events, each type with its own workflow and filters. A Linear app source uses
+   * `createLinearSessionAdapter` from `@agentrail/linear`, for `linear.agent_session_created`
+   * and `linear.agent_session_prompted`, so webhook and polled sessions share delivery ids and
+   * the session is the work item's external id.
+   */
+  adapters?: Readonly<Record<string, PushAdapter>>;
 };
 
 export type PushMatch =
   | { record: IntakeEventReceivedPayload; request?: never; onRejected?: Admission["on_rejected"] }
   | { record: IntakeEventReceivedPayload; request: WorkItemRequest; onRejected?: never };
 
-function compile(
-  source: WorkSourceConfig,
-  provider: (typeof providers)[number],
-  options: PushIntakeOptions,
-): Source {
+function compile(source: WorkSourceConfig, provider: Provider, options: PushIntakeOptions): Source {
   const workflowName = workflowRef.exec(source.workflow)?.[1];
   if (!workflowName) throw Error("needs a workflow (name or name@version)");
   const filter = source.filter ?? {};
@@ -173,18 +186,42 @@ function compileSecrets(
 
 /** Compiles the push sources in factory.yaml for the webhook, relay and Socket Mode transports. */
 export function createPushIntake(options: PushIntakeOptions) {
+  /** The route's transport facts: the first source compiled for each id. */
   const byId = new Map<string, Source>();
+  /** Each source by id and type. Only an injected adapter's id has more than one. */
+  const byType = new Map<string, Source>();
+  const typeKey = (id: string, type: string) => JSON.stringify([id, type]);
   const errors: string[] = [];
   const seen = new Set<string>();
+  const adapters = options.adapters ?? {};
+  for (const id of Object.keys(adapters))
+    if (!options.sources.some((config) => config.id === id))
+      errors.push(`source ${id}: an injected adapter needs a configured push source`);
   for (const config of options.sources) {
-    const provider = providerFor(config.type);
-    if (config.id && seen.has(config.id) && (provider || byId.has(config.id))) {
+    const injected =
+      config.id !== undefined && Object.hasOwn(adapters, config.id)
+        ? adapters[config.id]
+        : undefined;
+    const provider = injected
+      ? injected.types.includes(config.type)
+        ? injectedProvider(injected)
+        : undefined
+      : providerFor(config.type);
+    const sharesRoute =
+      injected !== undefined &&
+      config.id !== undefined &&
+      byId.has(config.id) &&
+      !byType.has(typeKey(config.id, config.type));
+    if (config.id && seen.has(config.id) && !sharesRoute && (provider || byId.has(config.id))) {
       errors.push(`source ${config.id}: duplicate id`);
       continue;
     }
     if (config.id) seen.add(config.id);
     if (!provider) {
-      if (providers.some(({ adapter }) => config.type.startsWith(`${adapter.provider}.`)))
+      if (
+        injected ||
+        providers.some(({ adapter }) => config.type.startsWith(`${adapter.provider}.`))
+      )
         errors.push(
           `source ${config.id ?? config.type}: unsupported push source type ${config.type}`,
         );
@@ -195,7 +232,12 @@ export function createPushIntake(options: PushIntakeOptions) {
       continue;
     }
     try {
-      byId.set(config.id, compile(config, provider, options));
+      const source = compile(config, provider, options);
+      const route = byId.get(config.id);
+      if (route && (route.maxAgeMs !== source.maxAgeMs || route.socket !== source.socket))
+        throw Error("sources sharing an id need the same maxAge and transport");
+      if (!route) byId.set(config.id, source);
+      byType.set(typeKey(config.id, config.type), source);
     } catch (error) {
       if (!(error instanceof Error)) throw error;
       errors.push(`source ${config.id}: ${error.message}`);
@@ -233,19 +275,20 @@ export function createPushIntake(options: PushIntakeOptions) {
     const { id, provider, auth } = observation.source;
     const { deliveryId, type, externalId, title, body, url, labels } = observation;
     const base = { deliveryId, sourceId: id, sourceType: type, externalId };
-    const source = byId.get(id);
+    const route = byId.get(id);
+    const source = byType.get(typeKey(id, type));
     const ignore = (reason: string): PushMatch => ({
       record: { ...base, outcome: "ignored", reason },
     });
     const reject = (reason: string): PushMatch => ({
       record: { ...base, outcome: "rejected", reason },
-      ...(source ? { onRejected: source.onRejected } : {}),
+      ...(route ? { onRejected: (source ?? route).onRejected } : {}),
     });
-    if (!source) return ignore("no_source_matched");
-    if (source.adapter.provider !== provider || !deliveryId.startsWith(`${id}:`))
+    if (!route) return ignore("no_source_matched");
+    if (route.adapter.provider !== provider || !deliveryId.startsWith(`${id}:`))
       return reject("source_mismatch");
-    if (!acceptsProof(source, auth)) return reject("transport_mismatch");
-    if (source.type !== type) return ignore("type_mismatch");
+    if (!acceptsProof(route, auth)) return reject("transport_mismatch");
+    if (!source) return ignore("type_mismatch");
 
     const fields = observation.fields;
     if (
