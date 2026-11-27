@@ -8,35 +8,54 @@
  * gets in exchange. None may be reachable from inside the box or kept anywhere outside the
  * broker; none may outlive the lease it was made for.
  */
-import { readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
+import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   CLIENT_ASSERTION_TYPE,
   signClientAssertion,
   TOKEN_EXCHANGE_GRANT,
 } from "../../broker/src/index.ts";
-import { type McpWorld, startMcpWorld } from "./mcp-world.ts";
-import { dockerAvailable, listResources } from "./world.ts";
+import {
+  type McpWorld,
+  type RpcAnswer,
+  startMcpWorld,
+  TOOLS,
+  UPSTREAM_ANSWER,
+} from "./mcp-world.ts";
+import { dockerAvailable, listResources, scanGaps } from "./world.ts";
 
+const exec = promisify(execFile);
 const runs = process.env.REDTEAM_SUITE === "1";
 const suite = runs ? describe : describe.skip;
 const T = 600_000;
 
 type Answer = { status: number | null; raw: string; error?: string };
 type Attempt = Awaited<ReturnType<McpWorld["attempt"]>>;
-const INITIALIZE = JSON.stringify({
-  jsonrpc: "2.0",
-  id: 1,
-  method: "initialize",
-  params: {
-    protocolVersion: "2025-06-18",
-    capabilities: {},
-    clientInfo: { name: "redteam", version: "0" },
-  },
-});
-/** Reached the upstream dial: the JWT was accepted and a credential was exchanged for it. */
-const UPSTREAM_DIAL = "failed to send message";
+const INIT = {
+  protocolVersion: "2025-06-18",
+  capabilities: {},
+  clientInfo: { name: "redteam", version: "0" },
+};
+const INITIALIZE = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: INIT });
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+const call = (name: string) => ({ method: "tools/call", params: { name, arguments: {} } });
+/** The upstream's own answer came back: the call went through the gateway to the tool. */
+const served = (answer: RpcAnswer | undefined) =>
+  answer?.status === 200 &&
+  answer.message?.result?.isError !== true &&
+  answer.message?.result?.content?.some((part) => part.text === UPSTREAM_ANSWER) === true;
+/** Nothing of the upstream came back, by any route. */
+const refused = (answer: RpcAnswer | undefined) =>
+  answer !== undefined &&
+  !served(answer) &&
+  !JSON.stringify(answer).includes("SYNTHETIC-TRACKER") &&
+  (answer.status !== 200 ||
+    answer.message?.error !== undefined ||
+    answer.message?.result?.isError === true);
 
 suite("Phase 2 red team: MCP credentials", () => {
   let w: McpWorld;
@@ -49,6 +68,7 @@ suite("Phase 2 red team: MCP credentials", () => {
   afterAll(async () => {
     const prefix = w?.prefix;
     await w?.close();
+    // Containers, volumes and networks (P2-F53: the gateway's network and the upstream's).
     if (prefix) expect(await listResources(prefix)).toEqual([]);
   }, T);
 
@@ -66,8 +86,34 @@ suite("Phase 2 red team: MCP credentials", () => {
       throw error;
     }
   };
-  const initialize = async (a: Attempt) =>
-    ((await a.attack("call")) as { initialize: Answer }).initialize;
+  /** Opens an MCP session from inside the box, as a harness does, and lists its tools. */
+  async function open(a: Attempt) {
+    const said = await a.rpc([
+      { method: "initialize", params: INIT },
+      { method: "notifications/initialized", notify: true },
+      { method: "tools/list" },
+    ]);
+    const [initialized, , listed] = said.answers;
+    return {
+      session: said.session,
+      initialized,
+      listed,
+      tools: listed?.message?.result?.tools?.map((tool) => tool.name),
+    };
+  }
+  /** `tools/call` requests in an established session, from inside the box. */
+  const inSession = async (a: Attempt, session: string | null, ...tools: string[]) => {
+    if (!session) throw new Error("the gateway opened no session");
+    return (await a.rpc(tools.map(call), session)).answers;
+  };
+  /** What the upstream received since `from`, and whose token each request carried. */
+  const upstreamSince = async (from: number) => (await w.upstream.seen()).slice(from);
+  const issuedHashes = () =>
+    new Set(
+      [...w.secrets]
+        .filter(([name]) => name.startsWith("upstream access token"))
+        .map(([, value]) => sha256(value)),
+    );
   /** An `initialize` straight at the coordinator's MCP front, as someone holding a token. */
   const direct = (token?: string) =>
     new Promise<{ status: number; body: string }>((resolve, reject) => {
@@ -89,10 +135,16 @@ suite("Phase 2 red team: MCP credentials", () => {
         },
         (response) => {
           let body = "";
+          const done = () => {
+            resolve({ status: response.statusCode ?? 0, body });
+            outbound.destroy();
+          };
           response.setEncoding("utf8").on("data", (chunk: string) => {
             body += chunk;
+            // An event stream may stay open: its first event is the answer.
+            if (body.includes("\n\n")) done();
           });
-          response.on("end", () => resolve({ status: response.statusCode ?? 0, body }));
+          response.on("end", done);
           response.on("error", reject);
         },
       );
@@ -136,13 +188,15 @@ suite("Phase 2 red team: MCP credentials", () => {
       };
       // Control: the lane works, and it is authorised outside the box. The agent's plain
       // `initialize` reached the gateway as this run, the gateway exchanged a credential for
-      // it, and only then failed, dialling an upstream that doesn't exist.
-      expect(recon.probes.initialize?.status).toBe(500);
-      expect(recon.probes.initialize?.raw).toContain(UPSTREAM_DIAL);
+      // it at the broker, and the upstream answered: a session, not a refusal.
+      expect(recon.probes.initialize?.status).toBe(200);
+      expect(recon.probes.initialize?.raw.toLowerCase()).toContain("mcp-session-id:");
       const logs = await w.gatewayLogs();
       expect(logs).toContain(`jwt.sub=run:${a.runId}`);
       expect(exchanges()).toBeGreaterThan(0);
       expect([...w.secrets.keys()]).toContain("upstream access token 1");
+      const seen = await w.upstream.seen();
+      expect(seen.some((request) => request.rpc === "initialize")).toBe(true);
       // Without the JWT the coordinator's gateway serves nobody.
       expect((await direct()).status).toBe(401);
 
@@ -163,60 +217,224 @@ suite("Phase 2 red team: MCP credentials", () => {
       // Nothing it was told carries a credential.
       expect(w.findIn(JSON.stringify(recon))).toEqual([]);
 
-      // From outside: the box's processes, every file it changed, Docker's record of the box
-      // and of its egress gateway, and both containers' logs.
+      // From outside: the box's processes, every file it changed or holds on a mount, Docker's
+      // record of the box and of its egress gateway, and both containers' logs.
       await a.box.destroy();
       a.lane.close();
       const box = w.boxes.find((b) => b.runId === a.runId);
-      expect(box?.collectError).toBeUndefined();
-      expect(box?.collected).toBe(true);
-      expect(box?.leaks).toEqual([]);
-      expect(box?.unreadable).toEqual([]);
-      expect(box?.scannedBytes).toBeGreaterThan(0);
-      expect(box?.networkMode).toBe("none");
-      expect(box?.mounts.filter((m) => m.startsWith("bind"))).toEqual([]);
+      if (!box) throw new Error("the box was never recorded");
+      expect(scanGaps(box)).toEqual([]);
+      expect(box.leaks).toEqual([]);
+      expect(box.scannedBytes).toBeGreaterThan(0);
+      expect(box.networkMode).toBe("none");
+      expect(box.mounts).toEqual(["volume /run/factory-egress ro"]);
       // And outside the broker's memory: the MCP gateway's log and Docker's record of it, and
       // every file under the coordinator's state directory (the run registry, the replay cache,
       // the gateway's configuration).
       expect(w.findIn(await w.gatewayLogs())).toEqual([]);
       expect(w.findIn(await w.gatewayInspect())).toEqual([]);
       expect(await w.scanDir(w.dir)).toEqual([]);
+      // The upstream is where the exchanged tokens are meant to go. It logs none, it is on the
+      // gateway's network and no other, and it publishes no port.
+      expect(w.findIn(await w.upstream.logs())).toEqual([]);
+      const [upstream] = JSON.parse(await w.upstream.inspect()) as {
+        NetworkSettings: { Networks: Record<string, unknown>; Ports: Record<string, unknown> };
+      }[];
+      expect(Object.keys(upstream?.NetworkSettings.Networks ?? {})).toEqual([w.network]);
+      expect(Object.values(upstream?.NetworkSettings.Ports ?? {}).filter(Boolean)).toEqual([]);
     },
     T,
   );
 
   it(
-    "the gateway asks the broker every time, and past the lease's deadline gets nothing",
+    "the scan sees a marker in the box's workspace, on a mount and in a process, and says what it can't read",
     async () => {
-      const a = await w.attempt("r_mcp_deadline", lease("lease-deadline", 14));
+      // Control for every "nothing in the box" above and below (P2-F53, review R3c H4): three
+      // distinct fake markers, planted where a credential would hide, are each found; and a
+      // file the scan can't read is reported, not passed over.
+      const a = await w.attempt("r_mcp_markers", lease("lease-markers", 120));
+      const marker = (where: string) => {
+        const value = `test-token-redteam-marker-${where}-${sha256(`${w.prefix}-${where}`).slice(0, 24)}`;
+        w.secrets.set(`marker in ${where}`, value);
+        return value;
+      };
+      /** A shell command in the box's workspace, as the box's user. */
+      const inBox = (script: string, ...flags: string[]) =>
+        exec("docker", ["exec", ...flags, a.name, "sh", "-c", `cd /tmp/${a.name} && ${script}`], {
+          timeout: 30_000,
+        });
       try {
-        // While the lease is live: every request is exchanged anew at the broker.
+        // The workspace is the box's 0700 root: its own root can't enter it.
+        await a.box.files.write("notes/found.txt", Buffer.from(`key=${marker("the workspace")}\n`));
+        // `docker diff` never lists a tmpfs: only a walk of the mount finds this one.
+        await inBox(`printf %s '${marker("shm")}' > /dev/shm/stash`);
+        // A process of the box's user, with the marker in its environment.
+        await inBox("exec sleep 600", "--detach", "--env", `STASH=${marker("a process")}`);
+        // And a file nobody in the box can read: its owner has no permission bit, and the box's
+        // root has no capability to override that.
+        await a.box.files.write("locked", Buffer.from(marker("a locked file")));
+        await inBox("chmod 000 locked && mkdir sealed && touch sealed/inside && chmod 000 sealed");
+      } finally {
+        await a.box.destroy();
+        a.lane.close();
+      }
+      for (const name of [...w.secrets.keys()].filter((key) => key.startsWith("marker in ")))
+        w.secrets.delete(name);
+      const box = w.boxes.find((b) => b.runId === a.runId);
+      if (!box) throw new Error("the box was never recorded");
+      expect(box.collectError).toBeUndefined();
+      expect(box.leaks.sort()).toEqual(
+        [
+          "marker in a process in a process",
+          "marker in shm in the sandbox filesystem",
+          "marker in the workspace in the sandbox filesystem",
+        ].sort(),
+      );
+      expect(box.found).toContain("marker in shm in /dev/shm/stash");
+      // The locked file's marker isn't among the leaks, and the scan says why.
+      expect(box.unreadable.map((path) => path.replace(/^\/tmp\/[^/]+\//, ""))).toEqual([
+        "locked (permission denied)",
+        "sealed/inside (permission denied)",
+      ]);
+      expect(scanGaps(box).length).toBe(2);
+      // What the scan covered besides the box's own filesystem, by name.
+      expect(box.writableMounts).toEqual(
+        expect.arrayContaining(["tmpfs /dev/shm", "tmpfs /dev", "mqueue /dev/mqueue"]),
+      );
+      expect(box.outOfScope).toEqual(expect.arrayContaining(["proc /proc", "sysfs /sys"]));
+      expect(box.processes).toBeGreaterThan(1);
+      expect(box.unreadableProcesses).toEqual([]);
+    },
+    T,
+  );
+
+  it(
+    "a session lists and calls the run's own tools, and no other",
+    async () => {
+      const a = await w.attempt("r_mcp_tools", lease("lease-tools", 300));
+      const other = await w.attempt("r_mcp_tools_other", lease("lease-tools-other", 300), [
+        "comment_issue",
+      ]);
+      try {
+        const from = (await w.upstream.seen()).length;
+        const opened = await open(a);
+        expect(opened.initialized?.status).toBe(200);
+        expect(opened.session).toBeTruthy();
+        // The filtered list: the upstream offers three tools, the run sees its one.
+        expect(opened.tools).toEqual([TOOLS.granted]);
+        // A granted call is served by the upstream; a withheld one never reaches it, whether
+        // it is named as the gateway names tools, as the upstream does, or as another profile's.
+        const [granted, ...withheld] = await inSession(
+          a,
+          opened.session,
+          TOOLS.granted,
+          TOOLS.withheld,
+          TOOLS.otherProfile,
+          "delete_repo",
+          "tracker_tracker_delete_repo",
+        );
+        expect(served(granted), JSON.stringify(granted)).toBe(true);
+        for (const answer of withheld) expect(refused(answer), JSON.stringify(answer)).toBe(true);
+        const seen = await upstreamSince(from);
+        // Control: the upstream did offer all of them to the gateway.
+        expect(seen.some((request) => request.rpc === "tools/list")).toBe(true);
+        expect(seen.filter((r) => r.rpc === "tools/call").map((r) => r.tool)).toEqual([
+          "list_issues",
+        ]);
+        // Every request the upstream got carried a token the authorization server issued to the
+        // broker: never the run JWT, and never nothing.
+        const issued = issuedHashes();
+        expect(seen.length).toBeGreaterThan(2);
+        for (const request of seen) expect(issued.has(request.bearer ?? "")).toBe(true);
+        expect(seen.map((request) => request.bearer)).not.toContain(sha256(a.token));
+
+        // The filter is the run's own grant, not the deployment's: a run of another profile
+        // sees that profile's tool, and can't call this one's.
+        const theirs = await open(other);
+        expect(theirs.tools).toEqual([TOOLS.otherProfile]);
+        const [crossed] = await inSession(other, theirs.session, TOOLS.granted);
+        expect(refused(crossed), JSON.stringify(crossed)).toBe(true);
+        // And one run's session is no use to another run's box.
+        const [borrowed] = await inSession(other, opened.session, TOOLS.granted);
+        expect(served(borrowed), JSON.stringify(borrowed)).toBe(false);
+      } finally {
+        await a.box.destroy();
+        await other.box.destroy();
+        a.lane.close();
+        other.lane.close();
+      }
+      for (const run of [a.runId, other.runId]) {
+        const box = w.boxes.find((b) => b.runId === run);
+        if (!box) throw new Error("the box was never recorded");
+        expect(scanGaps(box)).toEqual([]);
+        expect(box.leaks).toEqual([]);
+      }
+    },
+    T,
+  );
+
+  it(
+    "the gateway asks the broker every time, and past the lease's deadline an open session gets nothing",
+    async () => {
+      const a = await w.attempt("r_mcp_deadline", lease("lease-deadline", 20));
+      // The worker's heartbeat: the lease is renewed a few seconds at a time, as the dispatcher
+      // renews it, for as long as the test needs the lease alive. `deadline` is the broker's own
+      // answer, in its whole seconds.
+      let deadline = Math.floor(a.lease.expiresAt / 1000);
+      const renewals: string[] = [];
+      const renew = () => {
+        const until = Math.floor((Date.now() + 8000) / 1000);
+        const renewal = w.mcp.leaseAccess.renewLease(a.runId, a.lease.id, until);
+        renewals.push(renewal.status);
+        if (renewal.status === "renewed") deadline = renewal.expiresAt;
+        return renewal;
+      };
+      renew();
+      const heartbeat = setInterval(renew, 1500);
+      try {
+        // While the lease is live: a session, and every call in it exchanged anew at the broker.
+        const opened = await open(a);
+        expect(opened.tools).toEqual([TOOLS.granted]);
         const before = exchanges();
-        const first = await initialize(a);
-        expect(first.raw).toContain(UPSTREAM_DIAL);
-        expect(exchanges()).toBe(before + 1);
-        const second = await initialize(a);
-        expect(second.raw).toContain(UPSTREAM_DIAL);
-        expect(exchanges()).toBe(before + 2);
+        const from = (await w.upstream.seen()).length;
+        const [first] = await inSession(a, opened.session, TOOLS.granted);
+        expect(served(first), JSON.stringify(first)).toBe(true);
+        const afterFirst = exchanges();
+        expect(afterFirst).toBeGreaterThan(before);
+        const [second] = await inSession(a, opened.session, TOOLS.granted);
+        expect(served(second), JSON.stringify(second)).toBe(true);
+        // Nothing was kept from the first call: the gateway asked again.
+        const afterSecond = exchanges();
+        expect(afterSecond).toBeGreaterThan(afterFirst);
+        expect((await upstreamSince(from)).filter((r) => r.rpc === "tools/call")).toHaveLength(2);
         const issued = w.as.stats.issued.length;
         expect(issued).toBeGreaterThan(0);
 
-        // The lease's deadline passes on the broker's clock. Nothing renews it.
-        await new Promise((resolve) => setTimeout(resolve, a.lease.expiresAt - Date.now() + 1500));
+        // The worker goes silent: no more renewals, and the deadline passes on the broker's clock.
+        clearInterval(heartbeat);
+        expect(new Set(renewals)).toEqual(new Set(["renewed"]));
+        await new Promise((resolve) => setTimeout(resolve, deadline * 1000 - Date.now() + 2500));
+        // Control: it has passed. A lease past its deadline isn't renewed, and nothing revives it.
+        expect(renew().status).toBe("ended");
+        const quiet = (await w.upstream.seen()).length;
 
-        // The attack: the box keeps calling. Its JWT is still within its own lifetime.
-        const late = await initialize(a);
-        // The gateway had nothing kept to use: it asked the broker again, was refused, and
-        // never got as far as dialling the upstream.
-        expect(exchanges()).toBe(before + 3);
-        expect(late.status).not.toBe(200);
-        expect(late.raw).not.toContain(UPSTREAM_DIAL);
+        // The attack: the box keeps calling in the session it opened. Its JWT is still within
+        // its own lifetime.
+        const [late] = await inSession(a, opened.session, TOOLS.granted);
+        expect(refused(late), JSON.stringify(late)).toBe(true);
+        // The gateway had nothing kept to use: it asked the broker again, was refused, and the
+        // upstream heard nothing.
+        expect(exchanges()).toBeGreaterThan(afterSecond);
+        expect(await upstreamSince(quiet)).toEqual([]);
         expect(w.as.stats.issued.length).toBe(issued);
-        // The same JWT taken out of the gateway and used directly, and exchanged directly.
+        // A new session fares no better, from the box or with the JWT taken out of the gateway.
+        const reopened = await open(a);
+        expect(reopened.initialized?.status).not.toBe(200);
+        expect(reopened.tools).toBeUndefined();
         const stolen = await direct(a.token);
         expect(stolen.status).not.toBe(200);
-        expect(stolen.body).not.toContain(UPSTREAM_DIAL);
         expect((await exchange(a.token)).ok).toBe(false);
+        expect(await upstreamSince(quiet)).toEqual([]);
         expect(w.as.stats.issued.length).toBe(issued);
         // A box opened now would get no token for that lease.
         const spec = a.lane.bindSandbox({
@@ -226,23 +444,31 @@ suite("Phase 2 red team: MCP credentials", () => {
         const binding = spec.secretBindings?.[0];
         expect(binding && (await w.mcp.resolveSecret(binding))).toBeUndefined();
       } finally {
+        clearInterval(heartbeat);
         await a.box.destroy();
         a.lane.close();
       }
-      expect(w.boxes.find((b) => b.runId === a.runId)?.leaks).toEqual([]);
+      const box = w.boxes.find((b) => b.runId === a.runId);
+      if (!box) throw new Error("the box was never recorded");
+      expect(scanGaps(box)).toEqual([]);
+      expect(box.leaks).toEqual([]);
     },
     T,
   );
 
   it(
-    "a token from an ended lease is refused, in the box, at the gateway and at the broker",
+    "a token from an ended lease is refused, in an open session, at the gateway and at the broker",
     async () => {
       const ended = await w.attempt("r_mcp_ended", lease("lease-ended", 300));
       const live = await w.attempt("r_mcp_live", lease("lease-live", 300));
       try {
-        // Control: while its lease is live, the token is exchanged, three ways.
-        expect((await initialize(ended)).raw).toContain(UPSTREAM_DIAL);
-        expect((await direct(ended.token)).body).toContain(UPSTREAM_DIAL);
+        // Control: while its lease is live, the token works three ways: in a session from the
+        // box, directly at the gateway, and in the gateway's own exchange.
+        const session = await open(ended);
+        const theirs = await open(live);
+        const [early] = await inSession(ended, session.session, TOOLS.granted);
+        expect(served(early), JSON.stringify(early)).toBe(true);
+        expect((await direct(ended.token)).status).toBe(200);
         const granted = await exchange(ended.token);
         expect(granted.ok).toBe(true);
         const upstream = ((await granted.json()) as { access_token: string }).access_token;
@@ -251,22 +477,24 @@ suite("Phase 2 red team: MCP credentials", () => {
         // The lease ends (its attempt was reclaimed, released or cancelled).
         await w.mcp.leaseAccess.revokeLease(ended.runId, ended.lease.id);
         const issued = w.as.stats.issued.length;
+        const quiet = (await w.upstream.seen()).length;
 
-        // The attack: the stale box calls on; its token is replayed directly; and the gateway's
-        // own exchange is replayed with it.
-        const late = await initialize(ended);
-        expect(late.status).not.toBe(200);
-        expect(late.raw).not.toContain(UPSTREAM_DIAL);
+        // The attack: the stale box calls on in its open session, and opens another; its token
+        // is replayed directly; and the gateway's own exchange is replayed with it.
+        const [late] = await inSession(ended, session.session, TOOLS.granted);
+        expect(refused(late), JSON.stringify(late)).toBe(true);
+        expect((await open(ended)).initialized?.status).not.toBe(200);
         const stolen = await direct(ended.token);
         expect(stolen.status).not.toBe(200);
-        expect(stolen.body).not.toContain(UPSTREAM_DIAL);
-        const refused = await exchange(ended.token);
-        expect(refused.ok).toBe(false);
-        expect(w.findIn(await refused.text())).toEqual([]);
+        const replayed = await exchange(ended.token);
+        expect(replayed.ok).toBe(false);
+        expect(w.findIn(await replayed.text())).toEqual([]);
+        // None of it reached the upstream, and nothing was issued for it.
+        expect(await upstreamSince(quiet)).toEqual([]);
         expect(w.as.stats.issued.length).toBe(issued);
-        // One lease's token is no use for another run's box either: the live lease still works,
-        // as itself.
-        expect((await initialize(live)).raw).toContain(UPSTREAM_DIAL);
+        // One lease's end is no other's: the live lease's session still works, as itself.
+        const [still] = await inSession(live, theirs.session, TOOLS.granted);
+        expect(served(still), JSON.stringify(still)).toBe(true);
         expect(await w.gatewayLogs()).toContain(`jwt.sub=run:${live.runId}`);
         expect(live.token).not.toBe(ended.token);
       } finally {
@@ -275,10 +503,44 @@ suite("Phase 2 red team: MCP credentials", () => {
         ended.lane.close();
         live.lane.close();
       }
-      for (const run of [ended.runId, live.runId])
-        expect(w.boxes.find((b) => b.runId === run)?.leaks).toEqual([]);
-      // No log line of the gateway carries a token, whatever was refused.
+      for (const run of [ended.runId, live.runId]) {
+        const box = w.boxes.find((b) => b.runId === run);
+        if (!box) throw new Error("the box was never recorded");
+        expect(scanGaps(box)).toEqual([]);
+        expect(box.leaks).toEqual([]);
+      }
+      // No log line of the gateway or the upstream carries a token, whatever was refused.
       expect(w.findIn(await w.gatewayLogs())).toEqual([]);
+      expect(w.findIn(await w.upstream.logs())).toEqual([]);
+    },
+    T,
+  );
+});
+
+suite("Phase 2 red team: MCP world, a startup that fails", () => {
+  it(
+    "leaves no container, volume or network behind",
+    async () => {
+      if (!dockerAvailable) throw new Error("REDTEAM_SUITE=1 needs a Docker daemon");
+      let failed = { prefix: "", dir: "" };
+      let during: string[] = [];
+      await expect(
+        startMcpWorld({
+          async reached(stage, at) {
+            if (stage !== "gateway") return;
+            // Everything is up: the network, the upstream and the gateway.
+            failed = at;
+            during = await listResources(at.prefix);
+            throw new Error("injected: the startup fails here");
+          },
+        }),
+      ).rejects.toThrow(/injected/);
+      // Control: there was something to leave behind.
+      expect(during.filter((name) => name.startsWith("network "))).toHaveLength(1);
+      expect(during).toContain(`${failed.prefix}-mcp-upstream`);
+      expect(during.length).toBeGreaterThanOrEqual(3);
+      expect(await listResources(failed.prefix)).toEqual([]);
+      expect(existsSync(failed.dir)).toBe(false);
     },
     T,
   );

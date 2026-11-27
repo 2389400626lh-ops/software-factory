@@ -179,7 +179,15 @@ function buildImages() {
   return images;
 }
 
-export type CredentialsWorldOptions = { scenarios: readonly Scenario[] };
+export type CredentialsWorldOptions = {
+  scenarios: readonly Scenario[];
+  /**
+   * Called once the coordinator, factory-net's processes and the worker are up, with the prefix
+   * of the world's Docker resources and its directory. A test that throws from it fails the
+   * startup there, to check what a failed startup leaves behind (P2-F53).
+   */
+  reached?(stage: "worker", at: { prefix: string; dir: string; pids: number[] }): Promise<void>;
+};
 
 export async function startCredentialsWorld(options: CredentialsWorldOptions) {
   await buildImages();
@@ -502,6 +510,11 @@ export async function startCredentialsWorld(options: CredentialsWorldOptions) {
     );
     if (!worker.ok) throw new Error(`factory worker: ${worker.message}`);
     closers.push(() => worker.started.close());
+    await options.reached?.("worker", {
+      prefix,
+      dir,
+      pids: [node.child.pid, relay.child.pid].filter((pid) => pid !== undefined),
+    });
 
     const runs = new Map<string, string>();
     const api = async <T>(path: string): Promise<T> => {
