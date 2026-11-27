@@ -505,6 +505,27 @@ const hashShort = (h: string) => {
   return hex.slice(0, 7);
 };
 
+/** A context event reads as its writer's: a person's, an agent's or the factory's own. */
+const contextKind = (e: FactoryEvent): TimelineKind =>
+  e.actor.kind === "user" ? "human" : e.actor.kind === "agent" ? "agent" : "system";
+const recordKind = (kind: string) => kind.replace("_", " ");
+const contextScope = (
+  scope:
+    | { level: "team" }
+    | { level: "repository" | "paths"; repository: string; paths?: string[] },
+) =>
+  scope.level === "team"
+    ? "the whole team"
+    : scope.paths
+      ? `${scope.paths.join(", ")} in ${scope.repository}`
+      : scope.repository;
+const reservationHolder = (
+  holder: { kind: "run"; runId: string; branch?: string } | { kind: "user"; id: string },
+) =>
+  holder.kind === "run"
+    ? `Run ${holder.runId}${holder.branch ? ` (branch ${holder.branch})` : ""}`
+    : holder.id;
+
 /** Every catalog event type `narrate` has a sentence for; a test checks it against the schema. */
 export const NARRATED_EVENT_TYPES = [
   "intake.event_received",
@@ -569,6 +590,13 @@ export const NARRATED_EVENT_TYPES = [
   "group.put",
   "group.removed",
   "directory.default_role_set",
+  "context.record_created",
+  "context.record_revised",
+  "context.record_retired",
+  "context.paths_reserved",
+  "context.reservation_renewed",
+  "context.reservation_released",
+  "context.reservation_expired",
   "ledger.entry_imported",
 ] as const satisfies readonly EventType[];
 
@@ -808,6 +836,48 @@ export function narrate(e: FactoryEvent): Narrative {
       return {
         kind: "human",
         text: `${e.payload.role ? "Set the default role to viewer" : "Cleared the default role"}`,
+      };
+    case "context.record_created":
+      return {
+        kind: contextKind(e),
+        text: `Wrote the ${recordKind(e.payload.kind)} "${e.payload.content.title}"`,
+        detail: `${e.payload.recordId}, for ${contextScope(e.payload.content.scope)}`,
+      };
+    case "context.record_revised":
+      return {
+        kind: contextKind(e),
+        text: `Revised the ${recordKind(e.payload.kind)} "${e.payload.content.title}" (revision ${e.payload.revision})`,
+        detail: `${e.payload.recordId}, replacing ${hashShort(e.payload.previousDigest)} with ${hashShort(e.payload.digest)}`,
+      };
+    case "context.record_retired":
+      return {
+        kind: contextKind(e),
+        text: `Retired the ${recordKind(e.payload.kind)} ${e.payload.recordId}`,
+        ...(e.payload.reason ? { detail: e.payload.reason } : {}),
+      };
+    case "context.paths_reserved":
+      return {
+        kind: contextKind(e),
+        text: `${reservationHolder(e.payload.holder)} reserved ${e.payload.paths.join(", ")} in ${e.payload.repository}`,
+        detail: `${e.payload.purpose ? `${e.payload.purpose}. ` : ""}Held until ${e.payload.expiresAt} unless renewed`,
+      };
+    case "context.reservation_renewed":
+      return {
+        kind: "system",
+        text: `Path reservation ${e.payload.reservationId} in ${e.payload.repository} renewed`,
+        detail: `Now held until ${e.payload.expiresAt}`,
+      };
+    case "context.reservation_released":
+      return {
+        kind: contextKind(e),
+        text: `Path reservation ${e.payload.reservationId} in ${e.payload.repository} released`,
+        ...(e.payload.reason ? { detail: e.payload.reason } : {}),
+      };
+    case "context.reservation_expired":
+      return {
+        kind: "system",
+        text: `Path reservation ${e.payload.reservationId} in ${e.payload.repository} expired`,
+        detail: `No heartbeat arrived before ${e.payload.expiresAt}`,
       };
     case "ledger.entry_imported":
       return {

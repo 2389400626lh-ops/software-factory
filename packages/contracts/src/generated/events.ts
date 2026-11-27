@@ -8,6 +8,7 @@ import type {
   Code,
   DottedName,
   GitSha,
+  Glob,
   Harness,
   Id,
   Identifier,
@@ -96,7 +97,14 @@ export type FactoryEvent =
   | UserReactivatedEvent
   | GroupPutEvent
   | GroupRemovedEvent
-  | DirectoryDefaultRoleSetEvent;
+  | DirectoryDefaultRoleSetEvent
+  | ContextRecordCreatedEvent
+  | ContextRecordRevisedEvent
+  | ContextRecordRetiredEvent
+  | ContextPathsReservedEvent
+  | ContextReservationRenewedEvent
+  | ContextReservationReleasedEvent
+  | ContextReservationExpiredEvent;
 
 export type EventType =
   | "intake.event_received"
@@ -161,7 +169,14 @@ export type EventType =
   | "user.reactivated"
   | "group.put"
   | "group.removed"
-  | "directory.default_role_set";
+  | "directory.default_role_set"
+  | "context.record_created"
+  | "context.record_revised"
+  | "context.record_retired"
+  | "context.paths_reserved"
+  | "context.reservation_renewed"
+  | "context.reservation_released"
+  | "context.reservation_expired";
 
 /**
  * The exact template a run executes: its name, version and the digest of its effective, merged
@@ -1424,4 +1439,215 @@ export type DirectoryDefaultRoleSetEvent = EventEnvelope & {
     kind: "user";
   };
   stream: "directory";
+};
+
+/**
+ * What a context record is (architecture plan §5.8). decision: a choice the team made and why.
+ * spec: what something must do. convention: how the team writes code here. runbook: how to carry
+ * out a task. note: anything else worth keeping. run_summary: what one run did and learned.
+ */
+export type ContextRecordKind = "decision" | "spec" | "convention" | "runbook" | "note" | "run_summary";
+
+/** '<owner>/<name>', as a work item names its repository. */
+export type ContextRepository = string;
+
+/**
+ * Path globs relative to the repository root. A glob that names a directory covers everything
+ * inside it. The context service takes globs of at most 256 characters made of literal characters,
+ * '?', '*' and a whole-segment '**', so it can tell whether two globs overlap.
+ */
+export type ContextPaths = Glob[];
+
+export type ContextTeamScope = {
+  level: "team";
+};
+
+export type ContextRepositoryScope = {
+  level: "repository";
+  repository: ContextRepository;
+};
+
+export type ContextPathsScope = {
+  level: "paths";
+  repository: ContextRepository;
+  paths: ContextPaths;
+};
+
+/** Where a context record applies: the whole team, one repository, or some paths of one repository. */
+export type ContextScope = ContextTeamScope | ContextRepositoryScope | ContextPathsScope;
+
+/**
+ * A link from this record to another. supersedes: this record replaces the target, which readers
+ * then leave out. depends_on: this record needs the target to make sense. blocks: the target can't
+ * go ahead until this record is dealt with. derived_from: this record was written from the target.
+ */
+export type ContextRelation = {
+  type: "supersedes" | "depends_on" | "blocks" | "derived_from";
+  /** The other record's id. */
+  target: Id;
+};
+
+/**
+ * One revision of a context record: everything a revision can change. A revision replaces the
+ * whole content.
+ */
+export type ContextRecordContent = {
+  scope: ContextScope;
+  title: string;
+  /** Markdown. */
+  body: string;
+  tags?: string[];
+  relations?: ContextRelation[];
+  /** The run the record came from. A run_summary always names its run. */
+  runId?: RunId;
+};
+
+export type ContextReservationRunHolder = {
+  kind: "run";
+  runId: RunId;
+  branch?: Branch;
+};
+
+export type ContextReservationUserHolder = {
+  kind: "user";
+  id: string;
+};
+
+/** Who holds a path reservation: a run (or one fanout branch of it), or a person working by hand. */
+export type ContextReservationHolder = ContextReservationRunHolder | ContextReservationUserHolder;
+
+export type ContextRecordCreatedPayload = {
+  recordId: Id;
+  kind: ContextRecordKind;
+  revision: 1;
+  /** The digest of this revision: the SHA-256 of the canonical JSON of { recordId, kind, content }. */
+  digest: Sha256;
+  content: ContextRecordContent;
+};
+
+/** A context record was written for the first time. Its stream is 'context:record:<recordId>'. */
+export type ContextRecordCreatedEvent = EventEnvelope & {
+  type: "context.record_created";
+  typeVersion: 1;
+  payload: ContextRecordCreatedPayload;
+  stream: string;
+};
+
+export type ContextRecordRevisedPayload = {
+  recordId: Id;
+  kind: ContextRecordKind;
+  /** The record's revision number after this change: one more than before. */
+  revision: number;
+  /** The revision the writer read, which this one replaces. */
+  previousDigest: Sha256;
+  /** The digest of this revision. */
+  digest: Sha256;
+  content: ContextRecordContent;
+};
+
+/**
+ * A context record's content was replaced. The writer named the revision it had read; a writer who
+ * read an older one is refused, so nobody overwrites a revision they never saw.
+ */
+export type ContextRecordRevisedEvent = EventEnvelope & {
+  type: "context.record_revised";
+  typeVersion: 1;
+  payload: ContextRecordRevisedPayload;
+  stream: string;
+};
+
+export type ContextRecordRetiredPayload = {
+  recordId: Id;
+  kind: ContextRecordKind;
+  /** The record's revision number after this change. The content is the retired revision's. */
+  revision: number;
+  /** The revision that was retired. */
+  digest: Sha256;
+  reason?: string;
+};
+
+/** A context record was retired: it stays readable, and search and context packs leave it out. */
+export type ContextRecordRetiredEvent = EventEnvelope & {
+  type: "context.record_retired";
+  typeVersion: 1;
+  payload: ContextRecordRetiredPayload;
+  stream: string;
+};
+
+export type ContextPathsReservedPayload = {
+  reservationId: Id;
+  repository: ContextRepository;
+  paths: ContextPaths;
+  holder: ContextReservationHolder;
+  /** How long each heartbeat keeps the lease. */
+  ttlMs: number;
+  /** When the lease ends without a heartbeat. */
+  expiresAt: Timestamp;
+  purpose?: string;
+};
+
+/**
+ * A holder took a lease on some paths of a repository, so parallel work can keep clear of them
+ * (architecture plan §5.8). The lease ends at 'expiresAt' unless a heartbeat renews it. Its stream
+ * is 'context:paths:<repository>'.
+ */
+export type ContextPathsReservedEvent = EventEnvelope & {
+  type: "context.paths_reserved";
+  typeVersion: 1;
+  payload: ContextPathsReservedPayload;
+  stream: string;
+};
+
+export type ContextReservationRenewedPayload = {
+  reservationId: Id;
+  repository: ContextRepository;
+  /** The deadline this heartbeat replaced. */
+  previousExpiresAt: Timestamp;
+  /** The new deadline. */
+  expiresAt: Timestamp;
+};
+
+/** The holder's heartbeat moved a path reservation's deadline. A deadline never moves earlier. */
+export type ContextReservationRenewedEvent = EventEnvelope & {
+  type: "context.reservation_renewed";
+  typeVersion: 1;
+  payload: ContextReservationRenewedPayload;
+  stream: string;
+};
+
+export type ContextReservationReleasedPayload = {
+  reservationId: Id;
+  repository: ContextRepository;
+  /** The deadline the reservation had. */
+  expiresAt: Timestamp;
+  reason?: string;
+};
+
+/** The holder gave a path reservation up before its deadline. */
+export type ContextReservationReleasedEvent = EventEnvelope & {
+  type: "context.reservation_released";
+  typeVersion: 1;
+  payload: ContextReservationReleasedPayload;
+  stream: string;
+};
+
+export type ContextReservationExpiredPayload = {
+  reservationId: Id;
+  repository: ContextRepository;
+  /** The deadline that passed. */
+  expiresAt: Timestamp;
+};
+
+/**
+ * A path reservation's deadline passed with no heartbeat. The coordinator's timer records it; the
+ * reservation stopped counting at 'expiresAt' whether or not this event has been written yet.
+ */
+export type ContextReservationExpiredEvent = EventEnvelope & {
+  type: "context.reservation_expired";
+  typeVersion: 1;
+  payload: ContextReservationExpiredPayload;
+  actor: {
+    kind: "system";
+  };
+  stream: string;
 };
