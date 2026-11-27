@@ -24,7 +24,7 @@
  * Processes run on this test's runtime (`process.execPath`), Node with type stripping or Bun.
  */
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -317,14 +317,20 @@ async function forgeHttp(bare: string) {
 /**
  * factory-net, for the production git proxy: the installed or checkout binary, else one built
  * now when Go is installed. Undefined: neither.
+ *
+ * A binary built here is built once per process, in a directory of its own that lives as long as
+ * the process: never in a harness's directory, which its test removes while later tests still use
+ * the cached path (CI has no checkout binary, so every tailnet test after the first lost it).
  */
 let built: Promise<string | undefined> | undefined;
-export function factoryNetBinary(dir: string): Promise<string | undefined> {
+export function factoryNetBinary(_dir?: string): Promise<string | undefined> {
   const found = findFactoryNet(process.env);
   if (found) return Promise.resolve(found);
   if (spawnSync("go", ["version"]).status !== 0) return Promise.resolve(undefined);
   built ??= (async () => {
-    const binary = join(dir, "factory-net");
+    const own = mkdtempSync(join(tmpdir(), "sf-p2-20-bin-"));
+    process.once("exit", () => rmSync(own, { recursive: true, force: true }));
+    const binary = join(own, "factory-net");
     await promisify(execFile)("go", ["build", "-p", "2", "-o", binary, "./cmd/factory-net"], {
       cwd: resolve(fileURLToPath(new URL(".", import.meta.url)), "../../../../go/factory-net"),
     });
