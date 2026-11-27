@@ -105,6 +105,7 @@
         "@agentrail/approvals": "workspace:*",
         "@agentrail/budgets": "workspace:*",
         "@agentrail/cel": "workspace:*",
+        "@agentrail/context": "workspace:*",
         "@agentrail/contracts": "workspace:*",
         "@agentrail/core": "workspace:*",
         "@agentrail/directory": "workspace:*",

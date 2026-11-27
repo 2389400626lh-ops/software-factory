@@ -47,7 +47,7 @@ export async function connectCommand(
       headers: { host: "localhost", origin: "http://localhost", accept: "application/x-ndjson" },
       method: "POST",
       signal: AbortSignal.timeout(615_000),
-      path: `/api/connections/${args.server}/${args.team ? "team" : "own"}/${args.device ? "device" : "browser"}`,
+      path: `/api/v0/connections/${args.server}/${args.team ? "team" : "own"}/${args.device ? "device" : "browser"}`,
     });
     const response = await new Promise<import("node:http").IncomingMessage>((resolve, reject) => {
       req.once("error", reject);
