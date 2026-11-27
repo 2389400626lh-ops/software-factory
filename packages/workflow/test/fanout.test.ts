@@ -432,7 +432,7 @@ describe("fanout: partitions and integrate", () => {
     await checked(t);
   });
 
-  it("blocks on a conflict, naming the paths (as policy_denied: the catalog's conflict names another run)", async () => {
+  it("blocks on a conflict, naming the paths", async () => {
     const { t, runId } = await start({
       fanout: partitioned,
       paths: { b1: ["web/a.ts"], b2: ["api/b.ts"] },
@@ -449,7 +449,7 @@ describe("fanout: partitions and integrate", () => {
     const blocked = ofType(events, "run.status_changed").at(-1)?.payload;
     expect(blocked).toMatchObject({
       to: "blocked",
-      reason: "policy_denied",
+      reason: "conflict",
       blocked: { paths: ["api/schema.ts"] },
     });
     expect(blocked?.detail).toContain("conflict in api/schema.ts");

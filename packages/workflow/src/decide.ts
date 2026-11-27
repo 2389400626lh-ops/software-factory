@@ -3254,11 +3254,11 @@ function onIntegrated(m: M, cmd: Extract<RunCommand, { type: "integrate_result" 
     stageCompleted(m, f.stage, "failed", undefined, { code: "conflict", message: detail });
     if (def.integrate?.on_conflict === "fail")
       return status(m, "failed", { reason: "conflict", detail, stage: f.stage });
-    // The catalog's `conflict` names another run (`conflictsWith`), which a merge of one run's
-    // own branches has none of: the block is `policy_denied`, with the paths.
+    // A merge of one run's own branches names the paths it conflicts in (`blocked.paths`), not
+    // another run: the catalog's `conflict` takes either.
     return block(
       m,
-      "policy_denied",
+      "conflict",
       `${detail} Resolve it on the branches, or retry the fanout.`.slice(0, 500),
       { stage: f.stage, blocked: { paths } },
     );
