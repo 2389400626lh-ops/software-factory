@@ -12,7 +12,7 @@ import {
 } from "@agentrail/contracts";
 import { send } from "@agentrail/net";
 import { afterEach, describe, expect, it } from "vitest";
-import { type ReplicaStarted, startReplica } from "../src/replica.ts";
+import { type ReplicaStarted, replicaServer, startReplica } from "../src/replica.ts";
 import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
 import {
   crossProcessHarness,
@@ -45,6 +45,7 @@ async function replicaOf(harness: Harness, rebuild = false) {
       stateDir: join(harness.dir, "replica"),
       node: "laptop-replica",
       rebuild,
+      port: 0,
     },
     {
       cwd: harness.dir,
@@ -52,6 +53,14 @@ async function replicaOf(harness: Harness, rebuild = false) {
       err: () => {},
       stop: new Promise(() => {}),
       sqlite: sqliteOpen,
+      // The replica's owner-only server, on the owner socket in its state directory.
+      serve: replicaServer({
+        serve: process.versions.bun
+          ? (await import("@agentrail/server/serve-bun")).serveBun
+          : (await import("@agentrail/server/serve-node")).serveNode,
+        owner: { kind: "user", id: "tester.owner" },
+        port: 0,
+      }),
       waitMs: 500,
       backoffMs: { first: 50, most: 500 },
     },
@@ -61,10 +70,10 @@ async function replicaOf(harness: Harness, rebuild = false) {
   return started.started;
 }
 
-/** GET on the coordinator's owner socket. */
-async function ownerGet<T>(harness: Harness, path: string): Promise<T> {
+/** GET on an owner socket: the coordinator's, or (`socket`) a replica's. */
+async function ownerGet<T>(harness: Harness, path: string, socket?: string): Promise<T> {
   const r = await send({
-    socketPath: join(harness.stateDir, "owner.sock"),
+    socketPath: socket ?? join(harness.stateDir, "owner.sock"),
     method: "GET",
     path,
     headers: { ...OWNER_SOCKET_HEADERS },
@@ -266,6 +275,18 @@ describe("factory up --serve-workers with workers in other processes", () => {
       "the replica tailing",
     );
     expect((await replicaRun(r, first))?.status).toBe("succeeded");
+    // Its owner reads it on the replica's own owner socket, offline or not.
+    const replicaSocket = join(h.dir, "replica", "owner.sock");
+    expect(await ownerGet(h, API_ROUTES.health, replicaSocket)).toMatchObject({
+      node: { role: "replica" },
+    });
+    const served = await h.until(
+      () =>
+        ownerGet<{ id: string; status: string }[]>(h as Harness, API_ROUTES.runs, replicaSocket),
+      (runs) => runs.some((run) => run.id === first && run.status === "succeeded"),
+      "the replica serving the run",
+    );
+    expect(served.map((run) => run.id)).toContain(first);
     const authority = await r.log.authority();
     expect(authority).toMatchObject({
       state: "replica",

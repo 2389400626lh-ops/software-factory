@@ -12,7 +12,7 @@ import { githubApp } from "./github-app.ts";
 import { ledgerImport } from "./ledger.ts";
 import { run, runAsync } from "./main.ts";
 import { plan } from "./plan.ts";
-import { replica } from "./replica.ts";
+import { replica, replicaServer } from "./replica.ts";
 import { checkoutWebDir, defaultStateDir, up } from "./up.ts";
 import { dockerGatewaySandboxes } from "./up-docker-gateway.ts";
 import { worker } from "./worker.ts";
@@ -95,14 +95,20 @@ if (parsed.command === "connect") {
     gateway: dockerGatewaySandboxes(),
   });
 } else if (parsed.command === "replica") {
-  // The replica's owner-only server is P2-21's (packages/server); until it is passed here as
-  // `serve`, the replica copies the log and serves nothing.
+  // The replica's owner-only server: the owner socket and factory login sessions, read-only.
+  const owner = parsed.args.owner ?? process.env.USER ?? process.env.USERNAME ?? "owner";
   process.exitCode = await replica(parsed.args, {
     cwd: process.cwd(),
     out: (text) => process.stdout.write(text),
     err: (text) => process.stderr.write(text),
     stop: stopSignal(),
     sqlite: await sqlite(),
+    serve: replicaServer({
+      serve: process.versions.bun ? serveBun : serveNode,
+      owner: { kind: "user", id: owner, displayName: owner },
+      port: parsed.args.port,
+      webDir: parsed.args.webDir ?? checkoutWebDir(),
+    }),
   });
 } else if (parsed.command === "up") {
   // The entry point picks the runtime's socket server too. Both socket modules load on either

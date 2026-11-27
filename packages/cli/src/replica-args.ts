@@ -18,7 +18,15 @@ export interface ReplicaArgs {
   rebuild: boolean;
   /** Print one JSON line on stdout once the replica is copying. */
   readyJson?: boolean;
+  /** The replica owner's directory user id (default: the OS user name). */
+  owner?: string;
+  /** The browser's loopback port for `factory login` sessions (default 7348). */
+  port: number;
+  /** The built web app (default: the installed web app or apps/web/dist). */
+  webDir?: string;
 }
+
+export const DEFAULT_REPLICA_PORT = 7348;
 
 export type ReplicaParsed =
   | { ok: true; args: ReplicaArgs }
@@ -26,7 +34,7 @@ export type ReplicaParsed =
   | "help";
 
 export function parseReplicaArgs(argv: readonly string[]): ReplicaParsed {
-  const args: Partial<ReplicaArgs> = { rebuild: false };
+  const args: Partial<ReplicaArgs> = { rebuild: false, port: DEFAULT_REPLICA_PORT };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] as string;
     const [flag, inline] = a.startsWith("--") && a.includes("=") ? a.split(/=(.*)/s) : [a];
@@ -49,6 +57,29 @@ export function parseReplicaArgs(argv: readonly string[]): ReplicaParsed {
         if (inline !== undefined) return { ok: false, message: "--ready-json takes no value" };
         args.readyJson = true;
         break;
+      case "--owner": {
+        const v = value();
+        if (!v || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(v))
+          return { ok: false, message: "--owner needs your directory user id" };
+        args.owner = v;
+        break;
+      }
+      case "--port": {
+        const v = value();
+        if (v === undefined || !/^\d{1,5}$/.test(v) || Number(v) > 65535)
+          return {
+            ok: false,
+            message: "--port needs a number from 0 to 65535 (0 picks a free port)",
+          };
+        args.port = Number(v);
+        break;
+      }
+      case "--web-dir": {
+        const v = value();
+        if (!v) return { ok: false, message: "--web-dir needs a directory" };
+        args.webDir = v;
+        break;
+      }
       default:
         return {
           ok: false,
@@ -80,7 +111,7 @@ export function parseReplicaArgs(argv: readonly string[]): ReplicaParsed {
 }
 
 export const REPLICA_USAGE_LINE =
-  "factory replica --coordinator <unix:<socket> | host[:port] | https://origin> [--rebuild] [--state-dir <dir>] [--node <id>] [--tailnet-socket <path>] [--ready-json]";
+  "factory replica --coordinator <unix:<socket> | host[:port] | https://origin> [--rebuild] [--owner <id>] [--port <n>] [--state-dir <dir>] [--node <id>] [--tailnet-socket <path>] [--web-dir <dir>] [--ready-json]";
 
 export const REPLICA_USAGE = `replica   Keep a read-only copy of a team coordinator's log on this machine, to browse it
           offline. Only a maintainer's or an admin's machine, or a tagged replica node, is
@@ -95,8 +126,13 @@ replica options:
   --rebuild          After the replica stopped on a fork (a coordinator restored from a copy):
                      export the local log for inspection, then copy the coordinator's log from
                      the start. Cached blobs are kept.
+  --owner <id>       Your directory user id: whom the owner socket and factory login
+                     sessions act as (default: your OS user name).
+  --port <n>         The browser's port on 127.0.0.1, for factory login sessions (default
+                     ${DEFAULT_REPLICA_PORT}; 0 picks a free port). Loopback alone proves nothing.
   --state-dir <dir>  Its copy of the log, blob cache and owner socket (default
                      .factory-local/replica).
+  --web-dir <dir>    The built web app (default: the installed web app or apps/web/dist).
   --node <id>        Its node id on a Unix socket (default: from the host name, kept in the
                      state directory). On the tailnet it is the tailnet host name.
   --tailnet-socket <path>

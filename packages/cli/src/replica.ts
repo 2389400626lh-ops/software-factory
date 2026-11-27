@@ -16,15 +16,17 @@
  */
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { approvalPolicies } from "@agentrail/approvals";
 import { budgetPolicy } from "@agentrail/budgets";
-import type { NodeId } from "@agentrail/contracts";
-import { composeDomains, type Domain, type Json, type Views } from "@agentrail/core";
-import { directoryDomain } from "@agentrail/directory";
+import type { NodeId, Principal } from "@agentrail/contracts";
+import { composeDomains, type Domain, engine, type Json, type Views } from "@agentrail/core";
+import { type DirectorySnapshot, directoryDomain } from "@agentrail/directory";
 import { createNetClient, type NetClient } from "@agentrail/net";
-import type { SqliteOpen } from "@agentrail/store";
+import { coreSource, eventDisclosure, type Serve, startServer } from "@agentrail/server";
+import { type EventStore, openSqlite, type SqliteOpen } from "@agentrail/store";
 import {
   deviceKey,
   httpsTransport,
@@ -37,8 +39,8 @@ import {
   type ReplicaStatus,
   replicaBlobs,
   replicaLog,
+  replicaReads,
   replicator,
-  sqliteReplicaStore,
   tailnetTransport,
   unixTransport,
 } from "@agentrail/sync";
@@ -77,6 +79,8 @@ export function replicaDomain(): Domain<Json, Views> {
 export type ReplicaServeInput = {
   node: NodeId;
   stateDir: string;
+  /** The replica's own store, which only the replicator writes: what the server reads. */
+  store: EventStore;
   /** `<state dir>/owner.sock`: the owner's socket, 0600, in the 0700 state directory. */
   ownerSocket: string;
   coordinator: PeerAddress;
@@ -124,6 +128,87 @@ export type ReplicaStarted = {
 };
 
 const REPLICA_FILE = "replica.json";
+
+/**
+ * A replica's engine on a SQLite file, as `sqliteReplicaStore` (@agentrail/sync) opens it, keeping
+ * the open store for the replica's server to read. `--rebuild` replaces it before anything serves.
+ */
+function replicaStoreFile(options: {
+  open: SqliteOpen;
+  path: string;
+  node: NodeId;
+  domain: Domain<Json, Views>;
+}) {
+  let current: EventStore | undefined;
+  return {
+    store: () => current,
+    async open() {
+      const store = await openSqlite(options.open, options.path);
+      current = store;
+      const core = engine(store, options.node, options.domain, Date.now, { role: "replica" });
+      return { core, close: () => store.close() };
+    },
+    async destroy() {
+      for (const suffix of ["", "-wal", "-shm", "-journal"])
+        await rm(`${options.path}${suffix}`, { force: true });
+    },
+  };
+}
+
+/**
+ * The replica's owner-only server (P2-21's replica mode): the web app and the API over this
+ * replica's copy, read-only, on its owner socket and to `factory login` sessions (loopback
+ * TCP proves nothing), 503 `replica_syncing` until the copy holds the coordinator's baseline.
+ */
+export function replicaServer(options: {
+  serve: Serve;
+  /** The replica owner's directory user: whom the owner socket and its sessions act as. */
+  owner: Principal;
+  /** The browser's loopback port, for `factory login` sessions. */
+  port: number;
+  webDir?: string;
+}): ReplicaServe {
+  return async (input) => {
+    // Read only: nothing here appends, so its engine never writes the replica's store.
+    const source = await coreSource(input.store, { node: input.node, pollMs: 500 });
+    const reads = replicaReads({
+      node: input.node,
+      log: input.log,
+      status: input.status,
+      disclosure: eventDisclosure,
+    });
+    const views = input.log.core() as unknown as {
+      projections(stream: string): Promise<{ directory?: DirectorySnapshot | null }>;
+    };
+    try {
+      const server = await startServer({
+        serve: options.serve,
+        source,
+        version: VERSION,
+        me: options.owner,
+        port: options.port,
+        webDir: options.webDir,
+        blobs: input.blobs,
+        ownerSocket: input.ownerSocket,
+        team: {
+          node: input.node,
+          directory: async () => (await views.projections("directory")).directory ?? null,
+          replica: { owner: options.owner, reads, blobs: input.blobs },
+        },
+      });
+      return {
+        address: server.url,
+        async close() {
+          await server.close();
+          await source.close();
+        },
+      };
+    } catch (error) {
+      await source.close();
+      throw error;
+    }
+  };
+}
 
 function prepareDir(dir: string) {
   const fresh = !existsSync(dir);
@@ -228,15 +313,16 @@ export async function startReplica(
   }
 
   const storePath = join(stateDir, "replica.sqlite");
+  const files = replicaStoreFile({
+    open: rt.sqlite,
+    path: storePath,
+    node,
+    domain: replicaDomain(),
+  });
   let log: LocalReplicaLog<ReplicaCore>;
   try {
     log = await replicaLog({
-      store: sqliteReplicaStore({
-        open: rt.sqlite,
-        path: storePath,
-        node,
-        domain: replicaDomain(),
-      }),
+      store: files,
       exportDir: join(stateDir, "exports"),
     });
   } catch (error) {
@@ -290,6 +376,7 @@ export async function startReplica(
       server = await rt.serve({
         node,
         stateDir,
+        store: files.store() as EventStore,
         ownerSocket: join(stateDir, OWNER_SOCKET),
         coordinator,
         log,
