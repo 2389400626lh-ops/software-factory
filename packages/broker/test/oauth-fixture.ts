@@ -35,6 +35,9 @@ export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "")
     polls = 0,
     registrations = 0,
     exchanges = 0;
+  const revoked: string[] = [];
+  const callbackStatuses: number[] = [];
+  let issuedRefresh = "";
   const replay = createReplayCache();
   const clientId = fault === "dcr" ? "registered-factory" : clientUrl;
   const server = await serve(
@@ -60,8 +63,17 @@ export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "")
             authorization_endpoint: `${issuer}/authorize`,
             token_endpoint: `${issuer}/token`,
             device_authorization_endpoint: `${issuer}/device`,
+            revocation_endpoint: `${issuer}/revoke`,
             registration_endpoint: `${issuer}/register`,
           });
+        case "/tenant/revoke": {
+          const form = new URLSearchParams(await req.text());
+          const hint = form.get("token_type_hint");
+          if (form.get("token") !== (hint === "access_token" ? "test-token-access" : issuedRefresh))
+            return reply({}, 400);
+          revoked.push(String(hint));
+          return reply({});
+        }
         case "/tenant/register": {
           registrations++;
           const metadata = (await req.json()) as ReturnType<typeof clientMetadataDocument>;
@@ -80,10 +92,7 @@ export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "")
           challenge = q.get("code_challenge") ?? "";
           redirect = q.get("redirect_uri") ?? "";
           const target = new URL(redirect);
-          target.searchParams.set(
-            "state",
-            fault === "state" ? "incorrect" : (q.get("state") ?? ""),
-          );
+          target.searchParams.set("state", q.get("state") ?? "");
           target.searchParams.set("iss", fault === "issuer" ? `${issuer}/` : issuer);
           target.searchParams.set("code", "test-code");
           return Response.redirect(target.href);
@@ -105,7 +114,7 @@ export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "")
           exchanges++;
           const signed = await authenticateClient(form, {
             clients: new Map([[clientId, { clientId, keys }]]),
-            audiences: [req.url],
+            audiences: [issuer],
             replay,
             now: Math.floor(clock / 1000),
           });
@@ -128,10 +137,11 @@ export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "")
               return reply({ error: "invalid_grant" }, 400);
           }
           const scopes = fault === "scope" ? ["read"] : ["read", "write"];
+          issuedRefresh = as.issueGrant({ subject, resource, clientId, scopes });
           return reply({
             token_type: "Bearer",
             access_token: "test-token-access",
-            refresh_token: as.issueGrant({ subject, resource, clientId, scopes }),
+            refresh_token: issuedRefresh,
             scope: scopes.join(" "),
           });
         }
@@ -149,6 +159,7 @@ export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "")
     issuer,
     resource,
     clientId,
+    revocationEndpoint: `${issuer}/revoke`,
     tokenEndpoint: `${issuer}/token`,
   };
   const broker = createBroker({
@@ -165,6 +176,7 @@ export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "")
   const config = { resource, issuer, scopes: ["read", "write"], loopbackTest: true };
   const rt: ConnectRuntime = {
     clientUrl,
+    transport: fetch,
     registrationDirectory: dir,
     key,
     now: () => clock,
@@ -181,6 +193,15 @@ export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "")
         expect(prompt.userCode).toBe("TEST-CODE");
         return;
       }
+      if (fault === "stray") {
+        const redirect = new URL(prompt.url).searchParams.get("redirect_uri");
+        if (!redirect) throw new Error("Expected callback URI");
+        for (const query of ["", "?state=wrong", "?state=a&state=b"]) {
+          const response = await fetch(redirect + query);
+          callbackStatuses.push(response.status);
+          await response.text();
+        }
+      }
       const res = await fetch(prompt.url);
       expect(res.status).toBe(200);
       await res.text();
@@ -194,6 +215,8 @@ export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "")
     upstream,
     as,
     sleeps,
+    revoked,
+    callbackStatuses,
     exchanges: () => exchanges,
     registrations: () => registrations,
   };

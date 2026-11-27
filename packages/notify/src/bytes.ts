@@ -1,3 +1,5 @@
+import { allowedOutboundUrl } from "../../net/src/outbound.ts";
+
 export const utf8 = new TextEncoder();
 
 export function concat(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
@@ -37,15 +39,9 @@ export async function hkdf(
   return crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt, info }, key, length * 8);
 }
 
-export function deliveryEndpoint(value: string): URL {
+export function deliveryEndpoint(value: string, loopbackTest = false): URL {
   const url = URL.parse(value);
-  if (
-    !url ||
-    url.username ||
-    url.password ||
-    url.hash ||
-    (url.protocol !== "https:" && !(url.protocol === "http:" && url.hostname === "127.0.0.1"))
-  )
+  if (!url || !allowedOutboundUrl(url, loopbackTest))
     throw new TypeError("Invalid notification endpoint");
   return url;
 }

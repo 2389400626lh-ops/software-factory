@@ -10,7 +10,7 @@ Pass the projected Inbox item, a current `DirectoryView`, and channel rules to
 A rule without `kinds` matches all kinds. Overlapping rules produce one result per
 user and channel.
 
-The recorded owner determines the recipients. In team mode a user owner must be an
+Each assignee receives a notification. An item with no assignees uses its recorded owner. In team mode a user owner must be an
 active directory user with that exact ID. A team owner or an explicit `group:…`,
 `team:…`, or `role:…` owner reference expands through the directory. Use the
 recorded Inbox owner for requester and fallback assignments, including those
@@ -20,7 +20,7 @@ Solo mode supports direct user owners.
 `createFilePushSubscriptions` stores browser endpoints and keys in a coordinator-local
 0600 file. Supply an existing private parent directory and access the file from
 one coordinator process. Call `put` and `remove` with the user ID authenticated by
-the server. Each endpoint belongs to one user at a time, and each registration has
+the server. A user can register up to 16 endpoints. Each endpoint belongs to one user at a time, and each registration has
 its own ID. On HTTP 404 or 410, Web Push removes that registration if it still
 exists. Other failures preserve it.
 
@@ -31,10 +31,11 @@ with a fresh ECDH key and salt for each send, and uses a VAPID JWT scoped to the
 service's origin. The service worker can use the run ID to open the authenticated
 web UI. The notifier declares `at_least_once`.
 
-The composition root supplies a transport for both channels. It should enforce
-egress policy, including validation of resolved destinations for browser-supplied
-push endpoints. Requests use manual redirects and a 10-second timeout signal.
-HTTPS endpoints are supported, with HTTP on `127.0.0.1` for local receivers.
+The composition root must supply a transport that checks DNS results against
+factory-net's egress exclusions and connects only to an approved address.
+Web Push and webhooks also check literal HTTPS targets before delivery. Loopback
+fixtures using HTTP on `127.0.0.1` must explicitly enable `loopbackTest`.
+Requests use manual redirects and a 10-second timeout signal.
 
 [ADR-0015](../../docs/decisions/0015-users-roles-identity.md) ·
 [RFC 8292](https://www.rfc-editor.org/rfc/rfc8292.html) ·
@@ -81,7 +82,7 @@ if (!result.ok) return new Response(null, { status: 400 });
 const event = JSON.parse(new TextDecoder().decode(body));
 ```
 
-The verifier accepts timestamps within five minutes in either direction and
+The verifier accepts up to eight candidate signatures. It accepts timestamps within five minutes in either direction and
 returns the signed delivery ID. Receivers must deduplicate verified IDs across
 retries and replays, including duplicates that arrive inside that time window.
 Record the ID in the same transaction as the receiver's effect where possible.

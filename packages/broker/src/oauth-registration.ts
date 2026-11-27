@@ -9,6 +9,7 @@ import {
   fail,
   field,
   type Json,
+  type OAuthTransport,
   object,
   type Provider,
   registrationMetadata,
@@ -22,6 +23,8 @@ export async function clientIdentity(
   key: SigningKey,
   clientUrl: string | undefined,
   directory: string,
+  transport: OAuthTransport,
+  signal: AbortSignal,
 ) {
   if (metadata.client_id_metadata_document_supported === true && clientUrl)
     return clientMetadataDocument(clientUrl, key).client_id;
@@ -41,7 +44,8 @@ export async function clientIdentity(
   const registrationRequest = registrationMetadata(key);
   if (!metadata.device_authorization_endpoint)
     registrationRequest.grant_types = ["authorization_code", "refresh_token"];
-  const response = await request(endpoint(metadata.registration_endpoint, config), {
+  const response = await request(transport, endpoint(metadata.registration_endpoint, config), {
+    signal,
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(registrationRequest),

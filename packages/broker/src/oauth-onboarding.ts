@@ -14,6 +14,7 @@ import {
   fail,
   field,
   type Json,
+  type OAuthTransport,
   object,
   type Provider,
   REDIRECT,
@@ -26,6 +27,7 @@ import type { UpstreamResource } from "./upstream.ts";
 
 export type Prompt = { url: string; userCode?: string };
 export interface ConnectRuntime {
+  transport: OAuthTransport;
   key: SigningKey;
   clientUrl?: string;
   /** An existing private state directory on the coordinator. */
@@ -66,6 +68,11 @@ async function authorizationCode(
       res.writeHead(404).end();
       return;
     }
+    const echoed = single(received.searchParams, "state");
+    if (!echoed.ok || echoed.value !== state) {
+      res.writeHead(400, { "cache-control": "no-store" }).end();
+      return;
+    }
     // Flush the browser response before cleaning up the one-shot listener.
     res.writeHead(200, {
       "content-type": "text/plain",
@@ -102,10 +109,8 @@ async function authorizationCode(
     await prompt({ url: url.href });
     const query = await callback.promise;
     if (!query) fail("Authorization timed out or cancelled");
-    const echoed = single(query, "state");
     const issuer = single(query, "iss");
     const code = single(query, "code");
-    if (!echoed.ok || echoed.value !== state) fail("Authorization state mismatch");
     if (
       !issuer.ok ||
       ((issuer.value !== undefined || as.authorization_response_iss_parameter_supported === true) &&
@@ -188,19 +193,23 @@ export async function connectOAuth(
     const now = rt.now ?? Date.now;
     if (config.scopes.some((scope) => parseScope(scope)?.[0] !== scope))
       fail("Invalid configured scope");
-    const as = await discover(config);
+    const as = await discover(config, rt.transport, signal);
     const tokenEndpoint = endpoint(as.token_endpoint, config);
+    const revocationEndpoint =
+      as.revocation_endpoint === undefined ? undefined : endpoint(as.revocation_endpoint, config);
     const clientId = await clientIdentity(
       config,
       as,
       rt.key,
       rt.clientUrl,
       rt.registrationDirectory,
+      rt.transport,
+      signal,
     );
-    const post = async (url: URL, params: Record<string, string>) => {
-      signal.throwIfAborted();
-      return request(url, {
-        signal,
+    const post = async (url: URL, params: Record<string, string>, requestSignal = signal) => {
+      requestSignal.throwIfAborted();
+      return request(rt.transport, url, {
+        signal: requestSignal,
         method: "POST",
         body: new URLSearchParams({
           ...params,
@@ -209,7 +218,7 @@ export async function connectOAuth(
           client_assertion_type: CLIENT_ASSERTION_TYPE,
           client_assertion: await signClientAssertion(rt.key, {
             clientId,
-            audience: url.href,
+            audience: config.issuer,
             now: Math.floor(now() / 1000),
           }),
         }),
@@ -220,37 +229,56 @@ export async function connectOAuth(
       : await post(tokenEndpoint, await authorizationCode(config, as, clientId, rt.prompt, signal));
     if (!response.ok) fail("Token exchange rejected");
     const token = await object(response);
-    if (typeof token.token_type !== "string" || token.token_type.toLowerCase() !== "bearer")
-      fail("Expected a bearer access token");
-    field(token.access_token);
-    const refreshToken = secret(field(token.refresh_token));
-    const scopes =
-      token.scope === undefined
-        ? config.scopes
-        : typeof token.scope === "string"
-          ? parseScope(token.scope)
-          : undefined;
-    if (
-      !scopes ||
-      config.scopes.some((s) => !scopes.includes(s)) ||
-      scopes.some((s) => !config.scopes.includes(s))
-    )
-      fail("Granted scope differs from the requested scope");
-    const broker = await rt.brokerFor({
-      resource: config.resource,
-      issuer: config.issuer,
-      tokenEndpoint: tokenEndpoint.href,
-      clientId,
-      ...(as.revocation_endpoint !== undefined && {
-        revocationEndpoint: endpoint(as.revocation_endpoint, config).href,
-      }),
-    });
-    signal.throwIfAborted();
-    await broker.connect(
-      { issuer: config.issuer, subject, resource: config.resource },
-      { refreshToken, scopes },
-    );
-    return ok(undefined);
+    // Revocation has its own deadline so a cancelled flow can still clean up.
+    const revoke = async (hint: "access_token" | "refresh_token") => {
+      const value = token[hint];
+      if (!revocationEndpoint || typeof value !== "string" || !value) return;
+      try {
+        const response = await post(
+          revocationEndpoint,
+          { token: value, token_type_hint: hint },
+          AbortSignal.timeout(15_000),
+        );
+        await response.body?.cancel();
+      } catch {
+        // Best effort. Preserve the storage result even when the AS is unavailable.
+      }
+    };
+    let stored = false;
+    try {
+      if (typeof token.token_type !== "string" || token.token_type.toLowerCase() !== "bearer")
+        fail("Expected a bearer access token");
+      field(token.access_token);
+      const refreshToken = secret(field(token.refresh_token));
+      const scopes =
+        token.scope === undefined
+          ? config.scopes
+          : typeof token.scope === "string"
+            ? parseScope(token.scope)
+            : undefined;
+      if (
+        !scopes ||
+        config.scopes.some((s) => !scopes.includes(s)) ||
+        scopes.some((s) => !config.scopes.includes(s))
+      )
+        fail("Granted scope differs from the requested scope");
+      const broker = await rt.brokerFor({
+        resource: config.resource,
+        issuer: config.issuer,
+        tokenEndpoint: tokenEndpoint.href,
+        clientId,
+        ...(revocationEndpoint && { revocationEndpoint: revocationEndpoint.href }),
+      });
+      signal.throwIfAborted();
+      await broker.connect(
+        { issuer: config.issuer, subject, resource: config.resource },
+        { refreshToken, scopes },
+      );
+      stored = true;
+      return ok(undefined);
+    } finally {
+      await Promise.all([revoke("access_token"), stored ? undefined : revoke("refresh_token")]);
+    }
   } catch (error) {
     return err(
       error instanceof ConnectFailure ? error.message : "Could not complete the OAuth connection",
