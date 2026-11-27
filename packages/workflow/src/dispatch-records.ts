@@ -153,8 +153,13 @@ type HeadRecord = { current?: AcceptedHead; pending?: AcceptedHead };
 
 const fenceKey = (f: Fence) => `fence:${JSON.stringify([f.stream, f.generation, f.epoch])}`;
 const claimKey = (worker: string, claimId: string) => `claim:${JSON.stringify([worker, claimId])}`;
+/** One key per attempt; a fanout branch's names its branch too (P2-37). */
 const attemptKey = (runId: string, stage: StageInstance) =>
-  `attempt:${JSON.stringify([runId, stage.id, stage.attempt])}`;
+  `attempt:${JSON.stringify(
+    stage.branch === undefined
+      ? [runId, stage.id, stage.attempt]
+      : [runId, stage.id, stage.attempt, stage.branch],
+  )}`;
 const uploadKey = (leaseId: string, hash: string) => `upload:${JSON.stringify([leaseId, hash])}`;
 const headKey = (runId: string, ref: string) => `head:${JSON.stringify([runId, ref])}`;
 const accessKey = (leaseId: string) => `access:${leaseId}`;

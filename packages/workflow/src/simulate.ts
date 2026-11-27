@@ -12,6 +12,10 @@
  *   approvals: { review: [{ decision: "request_changes", comment: "Add a test." }, "approve"] },
  * });
  * ```
+ *
+ * A fanout (P2-37) is scripted per branch: `agents["generate.b2"]`, `branchGates["generate.b2"]`
+ * (its passes, with the metrics and judge verdicts selection reads), `integrations` for a
+ * partitioned fanout's merges, and `answers` for a person's pick (`"b2"`).
  */
 import type {
   FactoryEvent,
@@ -34,10 +38,12 @@ import {
   type AgentScript,
   type EffectScript,
   type GateScript,
+  type IntegrateScript,
   SIMULATED,
   scriptedEffectors,
   scriptedExecutor,
   scriptedGates,
+  scriptedIntegrator,
 } from "./scripted.ts";
 import { memoryBlobStore, simpleApprovalPolicies, simpleBudgetPolicy } from "./simple.ts";
 import { TERMINAL } from "./state.ts";
@@ -55,6 +61,15 @@ export type Scenario = {
   agents?: Record<string, AgentScript[]>;
   /** Gate passes, in order. Missing entries are satisfied. */
   gates?: GateScript[];
+  /**
+   * Gate passes per stage, in order: `<stage id>.<branch>` for a fanout's branch, the stage id
+   * for its merge. Taken before `gates`, which parallel branches would reach in any order.
+   */
+  branchGates?: Record<string, GateScript[]>;
+  /** A partitioned fanout's merges, in order. Missing entries merge cleanly. */
+  integrations?: IntegrateScript[];
+  /** What each attempt says it did, per agent stage or `<stage id>.<branch>`. */
+  summaries?: Record<string, string>;
   /** Per approval stage id, one decision per approval it opens. Missing entries approve. */
   approvals?: Record<string, ScriptedDecision[]>;
   /** Answers to the agent's questions, in order. */
@@ -132,10 +147,13 @@ export async function simulate(
       blobs,
       ...(scenario.agents ? { script: scenario.agents } : {}),
       ...(scenario.triage ? { triage: scenario.triage } : {}),
+      ...(scenario.summaries ? { summaries: scenario.summaries } : {}),
     }),
+    integrator: scriptedIntegrator(scenario.integrations),
     gates: scriptedGates({
       blobs,
       ...(scenario.gates ? { script: scenario.gates } : {}),
+      ...(scenario.branchGates ? { byStage: scenario.branchGates } : {}),
       specs: workflow.gates,
       record: (runId, facts) => engine.recordGateEvents(runId, facts),
     }),

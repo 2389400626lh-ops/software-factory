@@ -46,6 +46,7 @@ import {
   type RunCommand,
 } from "./decide.ts";
 import { type RunViews, runDomain, SYSTEM } from "./domain.ts";
+import { branchAgent, isBranchLease, runStreamOfLease } from "./fanout.ts";
 import {
   checkConnections,
   isPreflightJob,
@@ -53,7 +54,14 @@ import {
   type PreflightJob,
   type PreflightOptions,
 } from "./preflight.ts";
-import { currentChange, type RunView, TERMINAL } from "./state.ts";
+import { type ArtifactRecord, currentChange, type RunView, TERMINAL } from "./state.ts";
+
+/** A fanout branch's artifact by hash (its outputs aren't the run's versions). */
+function branchArtifact(view: RunView, hash: string): ArtifactRecord | undefined {
+  for (const b of view.fanout?.branches ?? [])
+    for (const a of Object.values(b.artifacts)) if (a.hash === hash) return a;
+  return undefined;
+}
 
 export * from "./preflight.ts";
 
@@ -126,8 +134,14 @@ export function userActor(p: Principal): Actor {
 export function gitChangeOf(
   view: RunView,
   hash?: string,
+  /** The artifact itself, when it isn't one of the run's versions (a fanout branch's). */
+  record?: ArtifactRecord,
 ): (ProducedArtifact & { git: GitChange }) | undefined {
-  const a = hash === undefined ? currentChange(view) : view.versions.find((v) => v.hash === hash);
+  const a =
+    record ??
+    (hash === undefined
+      ? currentChange(view)
+      : (view.versions.find((v) => v.hash === hash) ?? branchArtifact(view, hash)));
   if (!a?.git) return undefined;
   return {
     name: a.name,
@@ -274,6 +288,10 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     await loadConfig(v.configDigest);
     await learn(Object.values(v.artifacts));
     await describe(gitChangeOf(v));
+    // A fanout's branches' changes: selection and the partitions' paths read their stats.
+    for (const b of v.fanout?.branches ?? [])
+      for (const a of Object.values(b.artifacts))
+        if (a.type === "git/change") await describe(gitChangeOf(v, a.hash, a));
     return v;
   }
 
@@ -301,8 +319,11 @@ export function workflowEngine(options: WorkflowEngineOptions) {
         },
       };
     const config = configs.get(v.configDigest);
-    const stage = config?.definition.spec.stages.find((s) => s.id === p.stage.id);
-    if (!config || stage?.kind !== "agent")
+    const def = config?.definition.spec.stages.find((s) => s.id === p.stage.id);
+    // A fanout checks its branches' connections once, before its branches start (P2-37).
+    const stage =
+      def?.kind === "agent" ? def : def?.kind === "fanout" ? branchAgent(def) : undefined;
+    if (!config || stage === undefined)
       return {
         ok: false,
         error: { code: "no_configuration", message: "the run's configuration isn't loaded" },
@@ -341,6 +362,32 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     return fence ? core.handleWorker(command, fence, request) : core.handle(command);
   }
 
+  /**
+   * A fanout branch's outcome (P2-37), under the branch's own lease. Core admits a fenced command
+   * only on its fence's stream, and a branch's lease has a key of its own while its events are
+   * the run's, so the dispatcher checks the fence live before calling this, and the decider
+   * records the outcome only while the run's branch still names that lease, in this command's
+   * own transaction. Refused unless the fence is a branch lease of the command's run and names
+   * the command's branch. `request`: as for `handle`.
+   */
+  async function handleBranchOutcome(
+    command: Command<Json>,
+    fence: Fence,
+    request?: { digest: Sha256 },
+  ) {
+    const body = command.body as { type?: unknown; stage?: { branch?: unknown } };
+    if (
+      body.type !== "agent_outcome" ||
+      !isBranchLease(fence.stream) ||
+      runStreamOfLease(fence.stream) !== command.stream ||
+      fence.stream !== `${command.stream}/${String(body.stage?.branch)}`
+    )
+      return { ok: false, error: "stale-fence" } as const;
+    const runId = runIdOfStream(command.stream);
+    if (runId !== undefined) await prepare(runId);
+    return core.handle(command, undefined, request);
+  }
+
   return {
     core,
     deps,
@@ -353,6 +400,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     describe,
     prepare,
     handle,
+    handleBranchOutcome,
     config: (digest: string) => configs.get(digest),
     async active(): Promise<string[]> {
       return ((await core.projections("")).active as string[] | null) ?? [];

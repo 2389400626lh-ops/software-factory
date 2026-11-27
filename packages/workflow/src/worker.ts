@@ -98,7 +98,9 @@ type Attempt = {
   done: Promise<void>;
 };
 
-const same = (a: StageInstance, b: StageInstance) => a.id === b.id && a.attempt === b.attempt;
+/** The same attempt: a fanout's branches share a stage id and may share an attempt number. */
+const same = (a: StageInstance, b: StageInstance) =>
+  a.id === b.id && a.attempt === b.attempt && a.branch === b.branch;
 const RETRY_CAP_MS = 30_000;
 
 export function createWorkerRunner(options: WorkerRunnerOptions) {
