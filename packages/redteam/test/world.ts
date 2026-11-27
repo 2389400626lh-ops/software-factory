@@ -874,7 +874,8 @@ export async function startWorld(options: WorldOptions): Promise<World> {
             async resolveSecret(binding) {
               const token = await resolve(binding);
               if (token) {
-                const runId = binding.name.replace(/^model-proxy:/, "");
+                // `model-proxy:<run>/<lane>` since each lane binds its own lease's token (P2-F68).
+                const runId = binding.name.replace(/^model-proxy:/, "").replace(/\/.*$/, "");
                 runTokens.set(runId, token);
                 secrets.set(`run token of ${runId}`, token);
               }
