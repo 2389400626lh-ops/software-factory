@@ -17,6 +17,7 @@
  */
 import {
   type AccessAction,
+  type AccessError,
   type ConnectionsResponse,
   type ConnectionView,
   TEAM_API_ROUTES,
@@ -117,7 +118,15 @@ export function connectionRoutes(
     const team = c.req.param("scope") === "team";
     const action: AccessAction = team ? "connections.manage" : "work_items.create";
     if (c.req.param("flow") === "browser" && !browserAllowed(caller, solo))
-      return denied(c, "role_required");
+      return c.json(
+        {
+          ok: false,
+          code: "flow_unavailable",
+          error:
+            "Browser sign-in works only on the coordinator's machine. The device flow works anywhere.",
+        } satisfies AccessError,
+        403,
+      );
     if (caller && !caller.view.can(caller.actor, action)) return denied(c, "role_required", action);
     const subject = solo || team ? options.teamSubject : `user:${caller?.actor.id}`;
     const changed = options.changed;

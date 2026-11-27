@@ -87,7 +87,12 @@ describe("connection routes", () => {
     const refused = await h.peer(browser, { method: "POST" });
     if (refused.status !== 403) await refused.body?.cancel();
     expect(refused.status).toBe(403);
-    expect(await refused.json()).toMatchObject({ code: "role_required" });
+    expect(await refused.json()).toEqual({
+      ok: false,
+      code: "flow_unavailable",
+      error:
+        "Browser sign-in works only on the coordinator's machine. The device flow works anywhere.",
+    });
     const before = (await (
       await h.peer(TEAM_API_ROUTES.connections)
     ).json()) as ConnectionsResponse;
