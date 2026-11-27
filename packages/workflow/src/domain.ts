@@ -21,6 +21,10 @@
  * - A fired connection-check timer (preflight.ts) enqueues the check as an outbox row too (a
  *   `PreflightJob`: read-only, so no `effect.*`), which the workflow engine delivers itself. Its
  *   result comes back through `completed` as a `preflight_result` command.
+ * - A fired merge timer (fanout.ts, P2-37) enqueues the merge of a partitioned fanout's branches
+ *   as an outbox row (an `IntegrateJob`), which the scheduler delivers to its `BranchIntegrator`.
+ *   It pushes only to a factory branch through the coordinator's git proxy, never to the forge's
+ *   base, so it is no `effect.*`. Its result comes back as an `integrate_result` command.
  * - The decider is given the directory as the command's transaction read it (`deps.directory`),
  *   when the directory's domain is composed into the same engine (ADR-0015).
  * - Workers may send only `agent_outcome`, with their lease's fence.
@@ -34,6 +38,7 @@ import {
   guaranteeOf,
   type RunCommand,
 } from "./decide.ts";
+import { type IntegrateJob, isIntegrateJob, parseIntegrateTimer } from "./fanout.ts";
 import { isPreflightJob, type PreflightJob, parsePreflightTimer } from "./preflight.ts";
 import { foldRun, type RunView, TERMINAL } from "./state.ts";
 
@@ -136,6 +141,10 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
           const job: PreflightJob = { preflight: true, runId: e.stream.slice(4), timerId };
           return { effects: [{ key: `${timerId}@${e.id}`, request: job }] };
         }
+        if (parseIntegrateTimer(timerId)) {
+          const job: IntegrateJob = { integrate: true, runId: e.stream.slice(4), timerId };
+          return { effects: [{ key: `${timerId}@${e.id}`, request: job }] };
+        }
       }
       if (e.type === "effect.requested") {
         const p = e.payload as {
@@ -173,6 +182,17 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
           actor: SYSTEM.scheduler,
           body: {
             type: "revert_watch_result",
+            timerId: effect.request.timerId,
+            result: result ?? null,
+          } as Json,
+        };
+      if (isIntegrateJob(effect.request))
+        return {
+          key: `integrate-result:${effect.key}`,
+          stream: effect.stream,
+          actor: SYSTEM.scheduler,
+          body: {
+            type: "integrate_result",
             timerId: effect.request.timerId,
             result: result ?? null,
           } as Json,

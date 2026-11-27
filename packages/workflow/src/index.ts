@@ -11,6 +11,7 @@ export * from "./dispatch-request.ts";
 export * from "./domain.ts";
 export * from "./engine.ts";
 export * from "./factory-dir.ts";
+export * from "./fanout.ts";
 export * from "./memory-store.ts";
 export * from "./observe.ts";
 export * from "./overlay.ts";

@@ -27,6 +27,12 @@
  *   and the actor's role must allow the action (`canActAs`); steering is `runs.act_own` on one's
  *   own run or `runs.act_any`; overriding a gate is `gates.operate`; and every exclusion compares
  *   people by `samePerson`. Without a team directory, everything is as in Phase 1.
+ *
+ * Phase 2 (P2-37): a `fanout` stage (fanout.ts) runs its branches in parallel, each with its own
+ * lease and attempts, decided here like an agent attempt but kept out of the run's position: a
+ * branch's events name it in `stage.branch`. Once every branch has settled, selection keeps the
+ * best candidates and makes the first one's outputs the run's, or `integrate` merges the
+ * partitions' branches and the gates run again on the merge.
  */
 import type {
   AccessAction,
@@ -46,6 +52,7 @@ import type {
   EvidenceRef,
   Exclusion,
   FactoryEvent,
+  FanoutStage,
   GateStage,
   IntakeEventReceivedPayload,
   Limits,
@@ -86,11 +93,38 @@ import type {
   DirectoryView,
   EffectAmbiguityMs,
   EffectGuarantee,
+  IntegrationResult,
   MissingConnection,
   OutcomeUnknown,
   ProducedArtifact,
   TriageResult,
 } from "./contract.ts";
+import {
+  branchAgent,
+  branchGates,
+  branchGitBranch,
+  branchName,
+  branchPushRef,
+  type Candidate,
+  fanoutOf,
+  INTEGRATE_RETRY_MS,
+  INTEGRATE_TRIES,
+  integrateRef,
+  integrateTimerId,
+  mergedGates,
+  metricsOf,
+  noteDigest,
+  noteIdOf,
+  outsidePartition,
+  parseIntegrateTimer,
+  parseSelection,
+  passGatesOf,
+  type Ranking,
+  rankCandidates,
+  selectionOption,
+  selectionQuestionId,
+  widthOf,
+} from "./fanout.ts";
 import { issueStatus } from "./issue-status.ts";
 import type { PullState, RevertFound } from "./observe.ts";
 import {
@@ -110,9 +144,13 @@ import {
 import { durationMs } from "./simple.ts";
 import {
   type ApprovalRecord,
+  type ArtifactRecord,
+  type BranchRecord,
+  branchStage,
   type Current,
   currentChange,
   type EffectRecord,
+  type FanoutRecord,
   feedbackText,
   foldRun,
   isIssueStatus,
@@ -124,6 +162,7 @@ import {
   REVIEW_RESPONSE_BYTES,
   type RunView,
   revertKeyOf,
+  sameStageInstance,
   TERMINAL,
   TRANSCRIPT_TYPE,
   windowTimerOf,
@@ -161,6 +200,13 @@ export type OutcomeBody =
       transcript?: EvidenceRef;
     }
   | { kind: "canceled"; usage: Usage };
+
+/** A merge's answer as the `integrate_result` command carries it. */
+export type IntegrateResultBody =
+  | { ok: true; value: IntegrationResult }
+  | { ok: false; error: ErrorInfo & { retryable?: boolean } }
+  /** The run had moved past it when the row was delivered: nothing was merged. */
+  | { skipped: true };
 
 export type EffectResultBody =
   | { ok: true; result: Record<string, unknown>; externalUrl?: string }
@@ -258,6 +304,19 @@ export type RunCommand =
   | { type: "preflight_result"; timerId: string; result: PreflightResultBody | null }
   /** A connection changed (or may have): a run waiting on one checks again now. */
   | { type: "preflight_recheck" }
+  /**
+   * Phase 2 (P2-37): a fanout branch appends a note to the run's blackboard, under the lease it
+   * holds. `previousDigest` is the revision it read; a write over another is refused.
+   */
+  | {
+      type: "blackboard_append";
+      stage: StageInstance;
+      leaseId: string;
+      text: string;
+      previousDigest?: string;
+    }
+  /** Phase 2 (P2-37): the merge of a partitioned fanout's branches, through the outbox. */
+  | { type: "integrate_result"; timerId: string; result: IntegrateResultBody | null }
   | {
       type: "action";
       action: RunActionRequest;
@@ -418,7 +477,8 @@ const accountOf = (p: Principal) =>
   `${p.kind === "user" || p.kind === "bot" ? "account" : p.kind}:${p.id.toLowerCase()}`;
 const sameAccount = (a: Principal | undefined, b: Principal | undefined) =>
   a !== undefined && b !== undefined && accountOf(a) === accountOf(b);
-const sameStage = (a: StageInstance, b: StageInstance) => a.id === b.id && a.attempt === b.attempt;
+/** The same execution: id, attempt and fanout branch. */
+const sameStage = (a: StageInstance, b: StageInstance) => sameStageInstance(a, b);
 
 function stages(m: M): Stage[] {
   return m.config.definition.spec.stages;
@@ -762,6 +822,8 @@ function enter(
       return "started";
     case "verify_live":
       return startLive(m, stage, attempt);
+    case "fanout":
+      return startFanout(m, stage, attempt);
     default:
       block(m, "policy_denied", `Stage kind ${stage.kind} isn't supported yet.`, {
         stage: instance,
@@ -922,8 +984,10 @@ function onPreflight(m: M, cmd: Extract<RunCommand, { type: "preflight_result" }
   if (!at || m.s.preflight?.timer !== cmd.timerId) return;
   const r = cmd.result;
   if (r !== null && "skipped" in r) return;
-  const stage = stageDef(m, at.stage.id);
-  if (stage?.kind !== "agent") return;
+  const def = stageDef(m, at.stage.id);
+  // A fanout checks its branches' connections once, before it starts them (P2-37).
+  const stage = def?.kind === "agent" ? def : def?.kind === "fanout" ? branchAgent(def) : undefined;
+  if (stage === undefined) return;
   const rules = m.deps.preflight;
   // An answer that isn't a list of missing connections is no answer.
   const missing = r?.ok === true ? missingOf(r.missing) : undefined;
@@ -955,6 +1019,7 @@ function onPreflight(m: M, cmd: Extract<RunCommand, { type: "preflight_result" }
   }
   const first = missing[0];
   if (first === undefined) {
+    if (def?.kind === "fanout") return beginBranches(m, def, at.stage);
     return offerAttempt(
       m,
       at.stage,
@@ -1147,6 +1212,7 @@ function invalidOutputs(
   stage: AgentStage,
   artifacts: ProducedArtifact[],
   response: ReturnType<typeof reviewOutput>,
+  ref = pushRefFor(m.s.runId, stage.id),
 ): string | undefined {
   const decls = m.config.definition.spec.artifacts ?? {};
   const names = artifacts.map((a) => a.name);
@@ -1172,7 +1238,7 @@ function invalidOutputs(
     if (a.type === "git/change") {
       if (!a.git) return `${a.name} has no git pointer`;
       if (gitChangeHash(a.git) !== a.hash) return `${a.name}'s hash doesn't match its commits`;
-      if (a.git.ref !== pushRefFor(m.s.runId, stage.id))
+      if (a.git.ref !== ref)
         return `${a.name} was pushed to ${a.git.ref}, not the stage's own branch`;
       if (m.s.workItem.repo !== undefined && a.git.repo !== m.s.workItem.repo)
         return `${a.name} is in ${a.git.repo}, not ${m.s.workItem.repo}`;
@@ -1472,16 +1538,16 @@ function failStage(
 const mandatory = (enforcement: string) =>
   enforcement === "soft_mandatory" || enforcement === "hard_mandatory";
 
-function gatesOf(m: M, stageId: string): string[] {
-  const st = stageDef(m, stageId);
-  return st && (st.kind === "agent" || st.kind === "gate") ? (st.gates ?? []) : [];
+/** The gates of a pass over `stage`'s change: a fanout's branches and merge have their own. */
+function gatesOf(m: M, stage: StageInstance): string[] {
+  return passGatesOf(stages(m), stage);
 }
 function enforcementOf(m: M, pass: PassRecord, gate: string): string {
   return pass.results[gate]?.enforcement ?? m.config.gates[gate]?.enforcement ?? "hard_mandatory";
 }
 /** The first mandatory gate of a pass with one of `results`, in the stage's order. */
 function firstGate(m: M, pass: PassRecord, results: readonly string[]): string | undefined {
-  const order = pass.gates ?? gatesOf(m, pass.stage.id);
+  const order = pass.gates ?? gatesOf(m, pass.stage);
   if (pass.stoppedAt && results.includes(pass.results[pass.stoppedAt]?.result ?? ""))
     return pass.stoppedAt;
   return order.find(
@@ -1491,12 +1557,25 @@ function firstGate(m: M, pass: PassRecord, results: readonly string[]): string |
 
 function passSatisfied(m: M, pass: PassRecord) {
   const st = stageDef(m, pass.stage.id);
-  if (st?.kind === "gate" || st?.kind === "verify_live") stageCompleted(m, pass.stage, "succeeded");
+  // A fanout's merge passed its gates again: the fanout is done (P2-37).
+  if (st?.kind === "gate" || st?.kind === "verify_live" || st?.kind === "fanout")
+    stageCompleted(m, pass.stage, "succeeded");
   advance(m, pass.stage.id);
 }
 
 function passFailed(m: M, pass: PassRecord, gate: string, fingerprint: string, feedback?: string) {
   const st = stageDef(m, pass.stage.id);
+  // The merged branches failed a gate: no agent wrote the merge, so nothing takes the feedback.
+  if (st?.kind === "fanout") {
+    stageCompleted(m, pass.stage, "failed", undefined, {
+      code: "gate_failed",
+      message: `${gate} failed on the merged branches.`,
+    });
+    return block(m, "gate_failed", `${gate} failed on the merged branches of ${st.id}.`, {
+      stage: pass.stage,
+      blocked: { gate, retriesUsed: 0 },
+    });
+  }
   if (st?.kind === "gate") {
     stageCompleted(m, pass.stage, "failed", undefined, {
       code: "gate_failed",
@@ -1550,9 +1629,10 @@ function passFailed(m: M, pass: PassRecord, gate: string, fingerprint: string, f
 
 function onPassFinished(m: M, cmd: Extract<RunCommand, { type: "gate_pass_finished" }>) {
   const cur = m.s.current;
+  if (m.s.passes[cmd.passId]?.stage.branch !== undefined) return onBranchPass(m, cmd);
   if (cur.kind !== "gates" || cur.passId !== cmd.passId) return;
   const pass = m.s.passes[cmd.passId] as PassRecord;
-  const order = pass.gates ?? gatesOf(m, pass.stage.id);
+  const order = pass.gates ?? gatesOf(m, pass.stage);
   switch (cmd.outcome) {
     case "satisfied":
       return passSatisfied(m, pass);
@@ -1583,7 +1663,7 @@ function onPassFinished(m: M, cmd: Extract<RunCommand, { type: "gate_pass_finish
 
 /** After a waiver or a resolution: continue, start a new pass, or stay put. */
 function reconsider(m: M, pass: PassRecord) {
-  const order = pass.gates ?? gatesOf(m, pass.stage.id);
+  const order = pass.gates ?? gatesOf(m, pass.stage);
   const blocking = order.filter((g) => mandatory(enforcementOf(m, pass, g)));
   const results = blocking.map((g) => pass.results[g]?.result);
   if (results.some((r) => r === undefined)) {
@@ -2599,6 +2679,687 @@ function retryEffect(m: M, key: string) {
   requestAgain(m, effect);
 }
 
+// ─── Fanout (P2-37) ───────────────────────────────────────────────────────────────────────────
+
+/** The run's fanout while it is the run's current stage, with its definition. */
+function liveFanout(m: M): { f: FanoutRecord; def: FanoutStage } | undefined {
+  const cur = m.s.current;
+  const f = m.s.fanout;
+  if (cur.kind !== "fanout" || !f || !sameStage(cur.stage, f.stage) || TERMINAL.has(m.s.status))
+    return undefined;
+  const def = fanoutOf(stages(m), f.stage.id);
+  return def ? { f, def } : undefined;
+}
+
+/** The live fanout's branch that `stage` names, at exactly that attempt. */
+function branchIn(
+  m: M,
+  stage: StageInstance,
+): { f: FanoutRecord; def: FanoutStage; b: BranchRecord } | undefined {
+  const live = liveFanout(m);
+  if (!live || stage.branch === undefined || live.f.stage.id !== stage.id) return undefined;
+  const b = live.f.branches.find((x) => x.branch === stage.branch);
+  return b && b.attempt === stage.attempt ? { ...live, b } : undefined;
+}
+
+const oneLine = (text: string | undefined) => {
+  const line = text?.split("\n").find((l) => l.trim() !== "");
+  return line === undefined ? undefined : line.trim().slice(0, 200);
+};
+
+/** Enters a fanout: its stage starts, its connections are checked once, then its branches. */
+function startFanout(m: M, stage: FanoutStage, attempt: number): "started" | "blocked" {
+  const instance = { id: stage.id, attempt };
+  const spent = budgetOf(m);
+  if (spent.exceeded) {
+    block(
+      m,
+      "budget_exceeded",
+      `The run reached its ${spent.exceeded} budget before ${stage.id} could start.`,
+      { stage: instance },
+    );
+    return "blocked";
+  }
+  status(m, "running", { reason: "stage_started", stage: instance });
+  emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "fanout" });
+  const body = branchAgent(stage);
+  if (connectionNeeds(m.s, m.config, m.deps, body).length > 0) {
+    requestCheck(m, body, instance);
+    return "started";
+  }
+  beginBranches(m, stage, instance);
+  return "started";
+}
+
+/** `fanout.started`: every branch, with its git branch and partition, waits for a worker. */
+function beginBranches(m: M, stage: FanoutStage, instance: StageInstance) {
+  const n = widthOf(stage);
+  status(m, "running", {
+    reason: "stage_started",
+    detail: `${stage.id} starts ${n} branches.`,
+    stage: instance,
+  });
+  emit(m, "fanout.started", {
+    runId: m.s.runId,
+    stage: instance,
+    share: stage.share ?? "none",
+    branches: Array.from({ length: n }, (_, i) => {
+      const partition = stage.partitions?.[i];
+      return {
+        branch: branchName(i),
+        gitBranch: branchGitBranch(m.s.runId, branchName(i)),
+        ...(partition ? { partition: partition.id } : {}),
+      };
+    }),
+  });
+}
+
+/** A branch's lease: its attempt starts with its first one; a reclaimed one replaces the last. */
+function branchLeaseGranted(m: M, body: Extract<RunCommand, { type: "lease_granted" }>) {
+  const at = branchIn(m, body.stage);
+  if (!at) return;
+  const { b, def } = at;
+  if (b.phase === "leased") {
+    const old = b.lease;
+    if (!old || old.leaseId !== body.replaces) return;
+    emit(m, "lease.expired", { leaseId: old.leaseId, runId: m.s.runId, epoch: old.epoch });
+  } else if (b.phase !== "ready") return;
+  const r = resolveAgent(m.s, m.config, m.deps, branchAgent(def));
+  const pool = b.pool ?? r.pool;
+  if (b.started !== body.stage.attempt)
+    emit(m, "stage.started", {
+      runId: m.s.runId,
+      stage: body.stage,
+      kind: "agent",
+      ...(r.profile === undefined ? {} : { profile: r.profile }),
+      harness: r.harness,
+      ...(r.model === undefined ? {} : { model: r.model }),
+      pool,
+      runner: r.runner,
+      ...(r.isolation === undefined ? {} : { isolation: r.isolation }),
+    });
+  emit(m, "lease.granted", {
+    leaseId: body.leaseId,
+    runId: m.s.runId,
+    stage: body.stage,
+    worker: body.worker,
+    pool,
+    epoch: body.epoch,
+    expiresAt: iso(body.expiresAt),
+    heartbeatSeconds: body.heartbeatSeconds,
+  });
+}
+
+/** An artifact a branch submitted: the branch's own until selection or integration. */
+function recordBranchArtifact(
+  m: M,
+  a: ProducedArtifact,
+  stage: StageInstance,
+  b: BranchRecord,
+  derivedFrom: string[],
+) {
+  const prev = b.artifacts[a.name];
+  if (prev?.hash === a.hash) return;
+  const decl = m.config.definition.spec.artifacts?.[a.name];
+  emit(m, "artifact.recorded", {
+    manifest: {
+      hash: a.hash,
+      name: a.name,
+      type: a.type,
+      schemaVersion: 1,
+      producedBy: { runId: m.s.runId, stage },
+      derivedFrom,
+      ...(prev ? { supersedes: prev.hash } : {}),
+      sizeBytes: a.sizeBytes ?? 0,
+      sensitivity: decl?.sensitivity ?? "normal",
+      ...(a.mediaType === undefined ? {} : { mediaType: a.mediaType }),
+      ...(a.git
+        ? {
+            git: {
+              repo: a.git.repo,
+              commit: a.git.headSha,
+              branch: a.git.ref.replace(/^refs\/heads\//, ""),
+              baseRef: a.git.baseRef,
+              baseCommit: a.git.baseSha,
+            },
+          }
+        : {}),
+      createdAt: m.iso,
+    },
+  });
+}
+
+/** A branch's attempt reported. Its lease goes; what happens next is the branch's alone. */
+function onBranchOutcome(m: M, cmd: Extract<RunCommand, { type: "agent_outcome" }>) {
+  const at = branchIn(m, cmd.stage);
+  if (at?.b.phase !== "leased" || at.b.lease?.leaseId !== cmd.leaseId) return;
+  const { def, b } = at;
+  const body = branchAgent(def);
+  const o = cmd.outcome;
+  emit(m, "lease.released", {
+    leaseId: cmd.leaseId,
+    runId: m.s.runId,
+    epoch: at.b.lease.epoch,
+    reason: o.kind === "canceled" ? "canceled" : "completed",
+  });
+  if ("transcript" in o) recordTranscript(m, cmd.stage, o.transcript);
+  const resume = "resume" in o ? o.resume : undefined;
+  switch (o.kind) {
+    case "submitted": {
+      const invalid = invalidOutputs(
+        m,
+        body,
+        o.artifacts,
+        undefined,
+        branchPushRef(m.s.runId, b.branch),
+      );
+      if (invalid)
+        return failBranch(
+          m,
+          cmd.stage,
+          o.usage,
+          { code: "invalid_output", message: `The agent's submission was refused: ${invalid}.` },
+          true,
+          resume,
+        );
+      const derivedFrom = inputHashes(m, body);
+      for (const a of o.artifacts) recordBranchArtifact(m, a, cmd.stage, b, derivedFrom);
+      emit(m, "stage.submitted", {
+        runId: m.s.runId,
+        stage: cmd.stage,
+        artifacts: o.artifacts.map((a): Binding => ({ name: a.name, hash: a.hash })),
+      });
+      stageCompleted(m, cmd.stage, "succeeded", o.usage, undefined, resume);
+      const change = o.artifacts.find((a) => a.type === "git/change");
+      const primary = (change ?? o.artifacts[0]) as ProducedArtifact;
+      const stats = change ? (cmd.change ?? m.deps.contents.stats(change.hash)) : undefined;
+      const summary = oneLine(o.summary);
+      // A partition's branch changes only its own paths (its reservation, §5.8).
+      const partition = def.partitions?.find((p) => p.id === b.partition);
+      if (partition && change) {
+        const outside = stats ? outsidePartition(partition, stats.paths) : undefined;
+        if (outside === undefined || outside.length > 0)
+          return completeBranch(m, cmd.stage, "disqualified", {
+            artifactHash: change.hash,
+            disqualifiedBy: "partition_paths",
+            summary:
+              outside === undefined
+                ? `Its changed paths couldn't be read, so its partition ${partition.id} can't be checked.`
+                : `Changed ${outside.slice(0, 3).join(", ")}${outside.length > 3 ? ` and ${outside.length - 3} more` : ""}, outside partition ${partition.id}.`,
+          });
+      }
+      const now = branchIn(m, cmd.stage)?.b;
+      // Its gates run on its change (the scheduler starts the pass the fold opened).
+      if (now?.phase === "gates" && branchGates(def).length > 0) return;
+      return completeBranch(m, cmd.stage, "candidate", {
+        artifactHash: primary.hash,
+        ...(summary === undefined ? {} : { summary }),
+        metrics: metricsOf({}, stats),
+      });
+    }
+    case "question":
+      // A branch runs on its own: nobody answers one of several attempts mid-way.
+      stageCompleted(m, cmd.stage, "succeeded", o.usage, undefined, resume);
+      return completeBranch(m, cmd.stage, "failed", {
+        summary: `It asked a question a branch can't wait for: ${o.question}`.slice(0, 200),
+      });
+    case "no_op":
+      stageCompleted(m, cmd.stage, "succeeded", o.usage);
+      return completeBranch(m, cmd.stage, "failed", {
+        summary: `It found nothing to do: ${o.reason}`.slice(0, 200),
+      });
+    case "budget_exceeded":
+      stageCompleted(
+        m,
+        cmd.stage,
+        "failed",
+        o.usage,
+        { code: "budget_exceeded", message: "The attempt reached its budget." },
+        resume,
+      );
+      return completeBranch(m, cmd.stage, "failed", { summary: "It stopped at its budget." });
+    case "failed":
+      return failBranch(m, cmd.stage, o.usage, o.error, o.retryable, resume);
+    case "canceled":
+      return failBranch(
+        m,
+        cmd.stage,
+        o.usage,
+        { code: "canceled", message: "The attempt stopped before it finished." },
+        true,
+      );
+  }
+}
+
+/** A branch's attempt failed: one more when it is worth it, else the branch has failed. */
+function failBranch(
+  m: M,
+  instance: StageInstance,
+  usage: Usage,
+  error: ErrorInfo,
+  retryable: boolean,
+  resume?: string,
+) {
+  stageCompleted(m, instance, "failed", usage, error, resume);
+  const at = branchIn(m, instance);
+  if (!at) return;
+  if (retryable && at.b.errorRetries < 1) {
+    emit(m, "stage.retry_scheduled", {
+      runId: m.s.runId,
+      stage: { ...instance, attempt: (m.s.branchAttempts?.[at.b.branch] ?? instance.attempt) + 1 },
+      cause: "error",
+      retriesUsed: 0,
+      retriesMax: maxGateRetries(m, branchAgent(at.def)),
+    });
+    return;
+  }
+  completeBranch(m, instance, "failed", {
+    summary: (oneLine(error.message) ?? error.code).slice(0, 200),
+  });
+}
+
+/** `fanout.branch_completed`; once every branch has, the fanout selects or integrates. */
+function completeBranch(
+  m: M,
+  instance: StageInstance,
+  outcome: "candidate" | "disqualified" | "failed" | "canceled",
+  extra: {
+    artifactHash?: string;
+    summary?: string;
+    metrics?: Record<string, number>;
+    disqualifiedBy?: string;
+  } = {},
+) {
+  emit(m, "fanout.branch_completed", {
+    runId: m.s.runId,
+    stage: instance,
+    branch: instance.branch,
+    outcome,
+    ...(extra.artifactHash === undefined ? {} : { artifactHash: extra.artifactHash }),
+    ...(extra.summary === undefined || extra.summary === "" ? {} : { summary: extra.summary }),
+    ...(extra.disqualifiedBy === undefined ? {} : { disqualifiedBy: extra.disqualifiedBy }),
+    ...(extra.metrics === undefined || Object.keys(extra.metrics).length === 0
+      ? {}
+      : { metrics: extra.metrics }),
+  });
+  const live = liveFanout(m);
+  if (live?.f.branches.every((x) => x.phase === "done")) settleFanout(m, live.f, live.def);
+}
+
+/** A branch's gates: satisfied makes it a candidate; anything else disqualifies it. */
+function onBranchPass(m: M, cmd: Extract<RunCommand, { type: "gate_pass_finished" }>) {
+  const live = liveFanout(m);
+  const b = live?.f.branches.find((x) => x.passId === cmd.passId && x.phase === "gates");
+  const pass = m.s.passes[cmd.passId];
+  if (!live || !b || !pass) return;
+  const instance = branchStage(live.f, b);
+  const metrics = metricsOf(pass.results, m.deps.contents.stats(pass.artifactHash));
+  if (cmd.outcome === "satisfied")
+    return completeBranch(m, instance, "candidate", { artifactHash: pass.artifactHash, metrics });
+  const order = pass.gates ?? gatesOf(m, pass.stage);
+  const gate =
+    firstGate(m, pass, ["fail"]) ??
+    firstGate(m, pass, ["error"]) ??
+    firstGate(m, pass, ["inconclusive"]) ??
+    order[0] ??
+    "gates";
+  completeBranch(m, instance, "disqualified", {
+    artifactHash: pass.artifactHash,
+    disqualifiedBy: gate,
+    metrics,
+  });
+}
+
+function candidateOf(m: M, def: FanoutStage, b: BranchRecord): Candidate {
+  const judge = def.select?.strategy === "judge" ? def.select.judge : undefined;
+  const pass = b.passId === undefined ? undefined : m.s.passes[b.passId];
+  const verdict = judge === undefined ? undefined : pass?.results[judge];
+  return {
+    branch: b.branch,
+    artifactHash: b.artifactHash ?? "",
+    metrics: { ...(b.metrics ?? {}) },
+    ...(verdict
+      ? {
+          judge: {
+            result: verdict.result,
+            ...(verdict.confidence === undefined ? {} : { confidence: verdict.confidence }),
+          },
+        }
+      : {}),
+  };
+}
+
+const names = (bs: readonly BranchRecord[]) =>
+  bs
+    .map(
+      (b) =>
+        `${b.branch}${b.partition ? ` (${b.partition})` : ""} ${b.outcome === "disqualified" ? `disqualified by ${b.disqualifiedBy ?? "a gate"}` : (b.outcome ?? "unfinished")}`,
+    )
+    .join(", ");
+
+/** Every branch has settled: partitions are merged; attempts are selected among. */
+function settleFanout(m: M, f: FanoutRecord, def: FanoutStage) {
+  if (f.selected || f.integration) return;
+  if (f.partitioned) {
+    const missing = f.branches.filter((b) => b.outcome !== "candidate");
+    if (missing.length > 0) {
+      const detail =
+        `${def.id} can't integrate: ${names(missing)}. Retry runs the fanout again.`.slice(0, 500);
+      stageCompleted(m, f.stage, "failed", undefined, {
+        code: "partition_failed",
+        message: detail,
+      });
+      return block(m, "policy_denied", detail, { stage: f.stage });
+    }
+    return requestIntegration(m, f.stage, 1, 0);
+  }
+  const candidates = f.branches.filter((b) => b.outcome === "candidate");
+  if (candidates.length === 0) {
+    const detail =
+      `No branch of ${def.id} is a candidate: ${names(f.branches)}. Retry runs the fanout again.`.slice(
+        0,
+        500,
+      );
+    stageCompleted(m, f.stage, "failed", undefined, { code: "no_candidate", message: detail });
+    return block(m, "policy_denied", detail, { stage: f.stage });
+  }
+  const select = def.select ?? { strategy: "best_by" as const };
+  const ranked = candidates.map((b) => candidateOf(m, def, b));
+  if (select.strategy === "human") {
+    const options = candidates.map((b, i) => selectionOption(ranked[i] as Candidate, b.summary));
+    return ask(
+      m,
+      f.stage,
+      selectionQuestionId(m.s.runId, f.stage),
+      `Which branch of ${def.id} should the run keep? ${candidates.length} of ${f.branches.length} passed their gates. Answer with its branch, such as ${candidates[0]?.branch}.`,
+      options,
+    );
+  }
+  keepBranches(m, f, def, select.strategy, rankCandidates(select, ranked));
+}
+
+/**
+ * `fanout.selected`, then the first kept branch's outputs become the run's: recorded again under
+ * the fanout's own stage, so approvals and effects bind to them as to any stage's outputs.
+ */
+function keepBranches(
+  m: M,
+  f: FanoutRecord,
+  def: FanoutStage,
+  strategy: "best_by" | "pareto" | "judge" | "human",
+  ranking: Ranking,
+) {
+  const order = (branch: string) => Number(branch.slice(1));
+  const dropped = [
+    ...ranking.dropped,
+    ...f.branches
+      .filter((b) => b.outcome !== "candidate")
+      .map((b) => ({ branch: b.branch, reason: b.outcome ?? "failed" })),
+  ].sort((a, b) => order(a.branch) - order(b.branch));
+  emit(m, "fanout.selected", {
+    runId: m.s.runId,
+    stage: f.stage,
+    strategy,
+    ...(ranking.objectives && ranking.objectives.length > 0
+      ? { objectives: ranking.objectives }
+      : {}),
+    kept: ranking.kept.map((c) => ({
+      branch: c.branch,
+      artifactHash: c.artifactHash,
+      ...(Object.keys(c.metrics).length === 0 ? {} : { metrics: c.metrics }),
+    })),
+    dropped,
+  });
+  const best = f.branches.find((b) => b.branch === ranking.kept[0]?.branch);
+  if (!best) return;
+  const body = branchAgent(def);
+  const derivedFrom = inputHashes(m, body);
+  const outputs = Object.values(best.artifacts).sort(
+    (a, b) => body.outputs.indexOf(a.name) - body.outputs.indexOf(b.name),
+  );
+  for (const a of outputs) recordArtifact(m, producedOf(a), f.stage, derivedFrom);
+  const change = outputs.find((a) => a.type === "git/change");
+  if (change) classifyChange(m, change.hash);
+  stageCompleted(m, f.stage, "succeeded");
+  advance(m, def.id);
+}
+
+/** A recorded artifact as a stage's output again. */
+function producedOf(a: ArtifactRecord): ProducedArtifact {
+  return {
+    name: a.name,
+    type: a.type as ProducedArtifact["type"],
+    hash: a.hash,
+    ...(a.mediaType === undefined ? {} : { mediaType: a.mediaType }),
+    sizeBytes: a.sizeBytes,
+    ...(a.git
+      ? {
+          git: {
+            repo: a.git.repo,
+            ref: `refs/heads/${a.git.branch ?? ""}`,
+            baseRef: a.git.baseRef ?? "",
+            baseSha: a.git.baseCommit ?? "",
+            headSha: a.git.commit,
+          },
+        }
+      : {}),
+  };
+}
+
+/** The risk rules over a change that became the run's: they can raise the tier, never lower it. */
+function classifyChange(m: M, hash: string) {
+  const floor = m.s.risk?.tier;
+  const stats = m.deps.contents.stats(hash);
+  const c = classify(
+    m.config.definition.spec.risk,
+    scope(m, stats ?? UNKNOWN_CHANGE),
+    floor,
+    m.s.risk?.rule,
+  );
+  emit(m, "run.risk_classified", {
+    runId: m.s.runId,
+    tier: c.tier,
+    ...(floor ? { previousTier: floor } : {}),
+    rule: c.rule,
+  });
+}
+
+/** The branch a person's answer picks, or a refusal that names the choices. */
+function pickOf(
+  m: M,
+  def: FanoutStage,
+  q: Extract<Current, { kind: "question" }>,
+  text: string,
+): string {
+  const f = m.s.fanout;
+  if (!f || !sameStage(f.stage, q.stage) || f.selected)
+    return refuse("not_applicable", `${def.id}'s branches are no longer waiting for a pick.`);
+  const candidates = f.branches.filter((b) => b.outcome === "candidate").map((b) => b.branch);
+  const pick = parseSelection(text, candidates);
+  if (pick === undefined)
+    return refuse(
+      "invalid_decision",
+      `Answer with the branch to keep: ${candidates.join(", ")}.`.slice(0, 500),
+    );
+  return pick;
+}
+
+function keepPicked(m: M, def: FanoutStage, pick: string) {
+  const f = m.s.fanout as FanoutRecord;
+  const candidates = f.branches.filter((b) => b.outcome === "candidate");
+  const chosen = candidates.find((b) => b.branch === pick) as BranchRecord;
+  keepBranches(m, f, def, "human", {
+    kept: [candidateOf(m, def, chosen)],
+    dropped: candidates
+      .filter((b) => b.branch !== pick)
+      .map((b) => ({ branch: b.branch, reason: "not_selected" as const })),
+  });
+}
+
+/** Asks the outbox to merge the branches, `inMs` from now (domain.ts delivers it). */
+function requestIntegration(m: M, instance: StageInstance, n: number, inMs: number) {
+  setTimer(m, integrateTimerId(m.s.runId, instance, n), "wait", m.now + inMs, {
+    stage: instance,
+  });
+}
+
+/** The merge's answer: merged (its gates run again), a conflict, or a failure to retry. */
+function onIntegrated(m: M, cmd: Extract<RunCommand, { type: "integrate_result" }>) {
+  const live = liveFanout(m);
+  if (!live || live.f.integration?.timer !== cmd.timerId || live.f.integrated) return;
+  const r = cmd.result;
+  if (r !== null && "skipped" in r) return;
+  const { f, def } = live;
+  const n = live.f.integration.n;
+  const stop = (code: string, detail: string) => {
+    stageCompleted(m, f.stage, "failed", undefined, { code, message: detail.slice(0, 500) });
+    block(m, "policy_denied", detail.slice(0, 500), { stage: f.stage });
+  };
+  if (r === null || !r.ok) {
+    const error =
+      r === null
+        ? { code: "invalid_result", message: "the integrator's answer couldn't be read" }
+        : r.error;
+    const retryable = r === null || r.error.retryable === true;
+    if (retryable && n < INTEGRATE_TRIES)
+      return requestIntegration(m, f.stage, n + 1, INTEGRATE_RETRY_MS * 2 ** (n - 1));
+    return stop(
+      "integrate_failed",
+      `The branches of ${def.id} couldn't be merged: ${error.message}. Retry runs the fanout again.`,
+    );
+  }
+  const branches = f.branches.map((b) => b.branch);
+  const v = r.value;
+  if (v.outcome === "conflict") {
+    const paths = (Array.isArray(v.conflictPaths) ? v.conflictPaths : [])
+      .filter((p): p is string => typeof p === "string" && p !== "")
+      .slice(0, 100);
+    if (paths.length === 0)
+      return stop(
+        "integrate_failed",
+        `The integrator reported a conflict in ${def.id} naming no path.`,
+      );
+    emit(m, "fanout.integrated", {
+      runId: m.s.runId,
+      stage: f.stage,
+      outcome: "conflict",
+      branches,
+      conflictPaths: paths,
+    });
+    const detail =
+      `The branches of ${def.id} conflict in ${paths.slice(0, 3).join(", ")}${paths.length > 3 ? ` and ${paths.length - 3} more` : ""}.`.slice(
+        0,
+        500,
+      );
+    stageCompleted(m, f.stage, "failed", undefined, { code: "conflict", message: detail });
+    if (def.integrate?.on_conflict === "fail")
+      return status(m, "failed", { reason: "conflict", detail, stage: f.stage });
+    // The catalog's `conflict` names another run (`conflictsWith`), which a merge of one run's
+    // own branches has none of: the block is `policy_denied`, with the paths.
+    return block(
+      m,
+      "policy_denied",
+      `${detail} Resolve it on the branches, or retry the fanout.`.slice(0, 500),
+      { stage: f.stage, blocked: { paths } },
+    );
+  }
+  // The merge is checked against what the coordinator asked for, never taken at its word.
+  const changes = f.branches.map((b) =>
+    Object.values(b.artifacts).find((a) => a.type === "git/change"),
+  );
+  const first = changes[0];
+  const change = v.change;
+  const output = first?.name ?? "change";
+  const expected = integrateRef(m.s.runId, def.id);
+  const git = change?.git;
+  const wrong =
+    !git || change.type !== "git/change"
+      ? "it isn't a git change"
+      : git.ref !== expected
+        ? `it was pushed to ${git.ref}, not ${expected}`
+        : gitChangeHash(git) !== change.hash
+          ? "its hash doesn't match its commits"
+          : git.repo !== first?.git?.repo || git.baseSha !== first?.git?.baseCommit
+            ? "it isn't on the branches' repository and base"
+            : undefined;
+  if (wrong !== undefined)
+    return stop("integrate_invalid", `The integrator's merge of ${def.id} was refused: ${wrong}.`);
+  emit(m, "fanout.integrated", {
+    runId: m.s.runId,
+    stage: f.stage,
+    outcome: "merged",
+    artifactHash: change.hash,
+    branches,
+  });
+  recordArtifact(
+    m,
+    { ...change, name: output },
+    f.stage,
+    changes.flatMap((c) => (c ? [c.hash] : [])),
+  );
+  classifyChange(m, change.hash);
+  if (mergedGates(def).length > 0)
+    return status(m, "verifying", { reason: "submitted", stage: f.stage });
+  stageCompleted(m, f.stage, "succeeded");
+  advance(m, def.id);
+}
+
+/** A cancel stops every branch still going; the fanout selects nothing. */
+function cancelBranches(m: M) {
+  const f = m.s.fanout;
+  if (!f) return;
+  for (const b of f.branches) {
+    if (b.phase === "done") continue;
+    const instance = branchStage(f, b);
+    if (b.lease)
+      emit(m, "lease.released", {
+        leaseId: b.lease.leaseId,
+        runId: m.s.runId,
+        epoch: b.lease.epoch,
+        reason: "canceled",
+      });
+    if (b.started === b.attempt) stageCompleted(m, instance, "canceled");
+    emit(m, "fanout.branch_completed", {
+      runId: m.s.runId,
+      stage: instance,
+      branch: b.branch,
+      outcome: "canceled",
+    });
+  }
+}
+
+/**
+ * A note on the run's blackboard, from a branch's live lease. The writer names the revision it
+ * read; a note written over a newer one is refused, so no sibling's note is lost unseen.
+ */
+function appendNote(m: M, cmd: Extract<RunCommand, { type: "blackboard_append" }>) {
+  const at = branchIn(m, cmd.stage);
+  if (at?.def.share !== "blackboard")
+    refuse(
+      "not_applicable",
+      "Only a running branch of a fanout that shares a blackboard writes to it.",
+    );
+  const { b } = at as NonNullable<typeof at>;
+  if (b.phase !== "leased" || b.lease?.leaseId !== cmd.leaseId)
+    refuse("not_applicable", "Only the branch's current lease writes to the blackboard.");
+  const text = typeof cmd.text === "string" ? cmd.text.trim() : "";
+  if (text === "") refuse("reason_required", "A note needs text.");
+  if (text.length > 2000) refuse("invalid_decision", "A note is at most 2000 characters.");
+  const board = m.s.blackboard;
+  if ((cmd.previousDigest ?? undefined) !== board?.digest)
+    refuse("stale_binding", "The blackboard changed since you read it: read it again.");
+  const noteId = noteIdOf((board?.notes.length ?? 0) + 1);
+  emit(m, "blackboard.note_appended", {
+    runId: m.s.runId,
+    stage: cmd.stage,
+    noteId,
+    branch: b.branch,
+    text,
+    ...(board?.digest === undefined ? {} : { previousDigest: board.digest }),
+    digest: noteDigest(board?.digest, noteId, b.branch, text),
+  });
+}
+
 // ─── Timers ───────────────────────────────────────────────────────────────────────────────────
 
 function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
@@ -2607,6 +3368,8 @@ function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
   // A connection check's timer: the check itself goes through the outbox (domain.ts), and its
   // result is decided on its own.
   if (parsePreflightTimer(cmd.timerId)) return;
+  // A merge's timer: the merge goes through the outbox too (domain.ts, P2-37).
+  if (parseIntegrateTimer(cmd.timerId)) return;
   const retry = /^(.*):retry:(?:checks:-?\d+:)?\d+$/.exec(cmd.timerId);
   if (retry) {
     const fx = m.s.effects[retry[1] as string];
@@ -2858,12 +3621,16 @@ function act(
       if (q.questionId !== action.questionId)
         refuse("stale_binding", "That question is no longer the open one.");
       if (action.text.trim() === "") refuse("reason_required", "An answer needs text.");
+      const asked = stageDef(m, q.stage.id);
+      // A person's pick among a fanout's candidates (P2-37): checked before it is recorded.
+      const pick = asked?.kind === "fanout" ? pickOf(m, asked, q, action.text) : undefined;
       emit(m, "run.input_received", {
         runId: s.runId,
         questionId: q.questionId,
         answer: action.text,
       });
-      const stage = stageDef(m, q.stage.id);
+      if (asked?.kind === "fanout" && pick) return keepPicked(m, asked, pick);
+      const stage = asked;
       if (stage?.kind !== "agent") return;
       startAgent(m, stage, (m.s.attempts[stage.id] ?? 0) + 1);
       return;
@@ -2990,7 +3757,7 @@ function act(
       if (
         action.gate !== undefined &&
         last &&
-        !(last.gates ?? gatesOf(m, last.stage.id)).includes(action.gate)
+        !(last.gates ?? gatesOf(m, last.stage)).includes(action.gate)
       )
         refuse("not_applicable", `${action.gate} isn't one of this pass's gates.`);
       return startPassAgain(m, "rerun_gate");
@@ -3020,6 +3787,7 @@ function act(
           });
         if (s.status !== "queued") stageCompleted(m, cur.stage, "canceled");
       }
+      if (cur.kind === "fanout") cancelBranches(m);
       status(m, "canceled", {
         reason: "canceled",
         ...(action.reason?.trim() ? { detail: action.reason.trim().slice(0, 500) } : {}),
@@ -3199,6 +3967,10 @@ export function decideRun(
         break;
       }
       case "lease_granted": {
+        if (body.stage.branch !== undefined) {
+          if (m.s) branchLeaseGranted(m, body);
+          break;
+        }
         const cur = m.s?.current;
         if (cur?.kind !== "agent" || !sameStage(cur.stage, body.stage) || TERMINAL.has(m.s.status))
           break;
@@ -3242,6 +4014,17 @@ export function decideRun(
         break;
       }
       case "lease_expired": {
+        if (body.stage.branch !== undefined) {
+          const at = m.s ? branchIn(m, body.stage) : undefined;
+          // A branch's worker is gone: the branch is offered again; the others go on.
+          if (at?.b.lease?.leaseId === body.leaseId)
+            emit(m, "lease.expired", {
+              leaseId: body.leaseId,
+              runId: m.s.runId,
+              epoch: at.b.lease.epoch,
+            });
+          break;
+        }
         const cur = m.s?.current;
         if (
           cur?.kind !== "agent" ||
@@ -3264,6 +4047,17 @@ export function decideRun(
         break;
       }
       case "lease_released": {
+        if (body.stage.branch !== undefined) {
+          const at = m.s ? branchIn(m, body.stage) : undefined;
+          if (at?.b.lease?.leaseId === body.leaseId)
+            emit(m, "lease.released", {
+              leaseId: body.leaseId,
+              runId: m.s.runId,
+              epoch: at.b.lease.epoch,
+              reason: "handed_over",
+            });
+          break;
+        }
         const cur = m.s?.current;
         if (cur?.kind === "agent" && cur.lease?.leaseId === body.leaseId)
           emit(m, "lease.released", {
@@ -3275,7 +4069,10 @@ export function decideRun(
         break;
       }
       case "agent_outcome":
-        if (m.s && !TERMINAL.has(m.s.status)) onOutcome(m, body);
+        if (m.s && !TERMINAL.has(m.s.status)) {
+          if (body.stage.branch !== undefined) onBranchOutcome(m, body);
+          else onOutcome(m, body);
+        }
         break;
       case "lease_conflict":
         // Recorded whatever the run's state: both results are kept and shown.
@@ -3353,6 +4150,13 @@ export function decideRun(
         break;
       case "preflight_recheck":
         if (m.s) recheckConnections(m);
+        break;
+      case "blackboard_append":
+        if (!m.s) return { refusal: { code: "not_applicable", message: "There is no such run." } };
+        appendNote(m, body);
+        break;
+      case "integrate_result":
+        if (m.s) onIntegrated(m, body);
         break;
       case "action":
         if (!m.s) return { refusal: { code: "not_applicable", message: "There is no such run." } };

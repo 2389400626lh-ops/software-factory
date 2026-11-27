@@ -1271,3 +1271,58 @@ export type BudgetAdmission =
       /** What open reservations hold in the window. */
       reservedUsd: number;
     };
+
+// ─── Phase 2: fanout integration (P2-37) ─────────────────────────────────────────────────────────
+
+/**
+ * Additive (P2-37, the lead reviews it). A partitioned `fanout` ends with `integrate`: the
+ * partitions' branches are merged with git, never by an agent editing a shared tree (architecture
+ * plan §5.8), and the gates run again on the merged result. The engine asks a `BranchIntegrator`
+ * through the outbox, so a restart neither loses nor repeats the request's outcome: the request is
+ * delivered at least once, and an integrator must answer the same request (`integrationId`) with
+ * the same merge.
+ *
+ * The integrator holds what the merge needs (a clone, the git proxy's session for `targetRef`);
+ * nothing of it reaches a sandbox. It merges `branches` in order onto `baseSha` and pushes the
+ * result to `targetRef`, or reports the paths that conflict without pushing anything.
+ */
+export type IntegrationRequest = {
+  runId: string;
+  /** The fanout stage's own instance (no `branch`). */
+  stage: StageInstance;
+  /** Unique per request; a repeat of the same id must give the same answer. */
+  integrationId: string;
+  /** "owner/name". */
+  repo: string;
+  baseRef: string;
+  baseSha: string;
+  /** The partitions' changes, in partition order. Every one is on `baseSha`. */
+  branches: {
+    /** `b<n>`. */
+    branch: string;
+    /** The partition's id. */
+    partition: Identifier;
+    change: ProducedArtifact & { git: GitChange };
+  }[];
+  /** Where the merge is pushed: `refs/heads/factory/<runId>/<fanout stage id>`. */
+  targetRef: string;
+  /** The output name the merged change is recorded under (the partitions' `git/change`). */
+  output: Identifier;
+};
+
+export type IntegrationResult =
+  /** The merge, pushed to `targetRef`: a `git/change` on `baseSha`, hashed as `GitChange` says. */
+  | { outcome: "merged"; change: ProducedArtifact & { git: GitChange } }
+  /** The branches conflict; nothing was pushed. Paths relative to the repository root. */
+  | { outcome: "conflict"; conflictPaths: string[] };
+
+export interface BranchIntegrator {
+  /**
+   * Never rejects: a throw is recorded as a failure that may be retried. `{ ok: false }` with
+   * `retryable` (a clone or the git proxy unreachable) is tried again; otherwise the run blocks.
+   */
+  integrate(
+    request: IntegrationRequest,
+    signal: AbortSignal,
+  ): Promise<Result<IntegrationResult, ErrorInfo & { retryable?: boolean }>>;
+}
