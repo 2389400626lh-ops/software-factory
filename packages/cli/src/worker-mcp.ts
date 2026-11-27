@@ -12,9 +12,21 @@
  * | a relayed worker: factory-net's relay, then the coordinator's data plane | the bearer, which the lease's data-plane grant names (`DATA_PLANE.mcp`) |
  * | a worker on the coordinator's host | the bearer, over TLS to the gateway's front on loopback, pinned to its certificate |
  *
- * The token is held in memory only, never written or logged. It is forgotten when its lease ends
- * here (a report, a release, a refused renewal, or its deadline on this host's clock), and a lane
- * is dropped when its attempt ends: requests still open through it are cut then too.
+ * The token is held in memory only, never written or logged.
+ *
+ * - **Each lease is its own** (Wave 3c, P2-R3d H2): a hold, and every lane opened under it, is
+ *   keyed by the exact lease id and fence the runner assigned (`AgentStageHooks.lease`). A
+ *   fanout's sibling branches share a stage id and may share an attempt number, so nothing here is
+ *   keyed by the stage: one branch's hold, renewal or end never touches another's.
+ * - **Its deadline is the runner's** (P2-R3d M5): the `LeaseDeadline` the worker keeps for the
+ *   lease (worker-deadline.ts in `@agentrail/workflow`), from the claim's or the renewal's send
+ *   time, less the margin, on both clocks. Every request checks it, so a wall clock that moved on
+ *   alone (a laptop that slept) refuses at once; a sweep drops a lapsed hold and cuts its streams.
+ * - **It ends with its attempt**: a lane is bound to its attempt's signal, which the runner aborts
+ *   when its own deadline passes, a renewal is refused, the run is canceled or the worker stops.
+ *   The lane closes then, cutting the requests open through it, whether the attempt cooperates or
+ *   not. The token is forgotten when its lease ends here (a report, a release, a refused renewal,
+ *   or the deadline).
  */
 import { execFile } from "node:child_process";
 import { randomUUID, timingSafeEqual } from "node:crypto";
@@ -30,6 +42,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Fence } from "@agentrail/core";
 import { SandboxError, type SandboxSpec } from "@agentrail/sandbox";
+import { type Instant, instant, type LeaseDeadline, type WorkerClocks } from "@agentrail/workflow";
 import type { AgentStageDeps } from "../../agent-stage/src/executor.ts";
 import { gatewayMcpServers } from "../../agent-stage/src/harnesses.ts";
 import { bindMcpSandbox } from "../../agent-stage/src/sandbox-spec.ts";
@@ -65,18 +78,31 @@ export type WorkerMcpLane = {
   close(): void;
 };
 
+/** The lease a hold and its lanes belong to: exactly the one the runner assigned. */
+export type WorkerMcpLease = { leaseId: string; fence: Fence };
+
+/**
+ * The lease's deadline on this host: the runner's own (`LeaseDeadline`), which the worker keeps
+ * current as renewals are sent and answered. Read at every request.
+ */
+export type WorkerMcpDeadline = Pick<LeaseDeadline, "passed">;
+
 export type WorkerMcp = {
   gateway: McpGateway;
   /** The Docker provider's resolver for a lane's binding: its token while the lane is open. */
   resolveSecret: ResolveSandboxSecret;
-  /** A lease's access from its assignment, with how long it has on this host's clock. */
-  hold(key: string, fence: Fence, access: LeaseMcpAccess, remainingMs: number): void;
-  /** A renewal: the lease has `ttlMs` more from now. */
-  renewed(fence: Fence, ttlMs: number): void;
+  /**
+   * A lease's access from its assignment, live until `deadline` passes on either clock. Holding
+   * the same lease again (a replayed claim) replaces its access and deadline, and keeps its lanes.
+   */
+  hold(lease: WorkerMcpLease, access: LeaseMcpAccess, deadline: WorkerMcpDeadline): void;
   /** The lease ended here: its token is forgotten, and its lanes' requests are cut. */
   forget(fence: Fence): void;
-  /** The attempt's lane. Throws when its lease holds no MCP access, or no longer. */
-  lane(key: string): WorkerMcpLane;
+  /**
+   * The attempt's lane, under exactly `lease`, closed when `signal` aborts (the runner stopped the
+   * attempt). Throws when the lease holds no MCP access, or no longer, or the attempt has stopped.
+   */
+  lane(lease: WorkerMcpLease, signal: AbortSignal): WorkerMcpLane;
   /** Leases held now (tests). */
   held(): number;
   close(): Promise<void>;
@@ -86,17 +112,17 @@ export type WorkerMcpOptions = {
   /** A private directory, where the front's key is made and removed at once. */
   stateDir: string;
   route: WorkerMcpRoute;
-  /** Milliseconds on a monotonic clock. Default `performance.now`. */
-  now?: () => number;
-  /** How often expired leases are forgotten. Default 1 s. */
+  /** The worker's clocks, the ones its runner times leases on. Default `Date.now`, `performance.now`. */
+  clocks?: WorkerClocks;
+  /** How often lapsed leases are forgotten and their streams cut. Default 1 s. */
   sweepMs?: number;
 };
 
 type Held = {
   key: string;
-  fence: Fence;
+  lease: WorkerMcpLease;
   access: LeaseMcpAccess;
-  deadline: number;
+  deadline: WorkerMcpDeadline;
   lanes: Set<string>;
 };
 
@@ -108,6 +134,16 @@ const sameFence = (a: Fence, b: Fence) =>
   a.holder === b.holder &&
   a.epoch === b.epoch &&
   a.generation === b.generation;
+
+/** A lease's key: its id and every part of its fence. */
+export const leaseKey = (lease: WorkerMcpLease) =>
+  JSON.stringify([
+    lease.leaseId,
+    lease.fence.stream,
+    lease.fence.holder,
+    lease.fence.epoch,
+    lease.fence.generation,
+  ]);
 
 /** A TLS identity for `gateway.factory.internal`, made here and kept in memory only. */
 async function tlsIdentity(stateDir: string): Promise<{ key: Buffer; cert: string }> {
@@ -194,19 +230,20 @@ function loopbackTarget(access: LeaseMcpAccess) {
 
 /** Opens this host's MCP front. Throws when it can't (no openssl, no loopback port). */
 export async function openWorkerMcp(options: WorkerMcpOptions): Promise<WorkerMcp> {
-  const now = options.now ?? (() => performance.now());
+  const clocks = options.clocks ?? { wall: Date.now, monotonic: () => performance.now() };
+  const at = (): Instant => instant(clocks);
   const relay = "relay" in options.route ? new URL(DATA_PLANE.mcp, options.route.relay) : undefined;
   if (relay && relay.protocol !== "http:") throw new Error("the relay must be an HTTP origin");
-  const leases = new Set<Held>();
+  const leases = new Map<string, Held>();
   const lanes = new Map<string, Lane>();
-  const live = (held: Held) => leases.has(held) && now() < held.deadline;
+  const live = (held: Held) => leases.get(held.key) === held && !held.deadline.passed(at());
 
   const cut = (lane: Lane) => {
     for (const r of lane.open) r.destroy();
     lane.open.clear();
   };
   const drop = (held: Held) => {
-    leases.delete(held);
+    if (leases.get(held.key) === held) leases.delete(held.key);
     for (const name of held.lanes) {
       const lane = lanes.get(name);
       if (lane) cut(lane);
@@ -215,7 +252,7 @@ export async function openWorkerMcp(options: WorkerMcpOptions): Promise<WorkerMc
     held.lanes.clear();
   };
   const sweep = setInterval(() => {
-    for (const held of leases) if (!live(held)) drop(held);
+    for (const held of [...leases.values()]) if (!live(held)) drop(held);
   }, options.sweepMs ?? 1_000);
   sweep.unref?.();
 
@@ -312,7 +349,8 @@ export async function openWorkerMcp(options: WorkerMcpOptions): Promise<WorkerMc
   };
   const authority = `${MCP_SERVER_NAME}:${gateway.port}`;
   const mcpServers = gatewayMcpServers(authority);
-  const heldBy = (fence: Fence) => [...leases].filter((h) => sameFence(h.fence, fence));
+  const heldBy = (fence: Fence) =>
+    [...leases.values()].filter((h) => sameFence(h.lease.fence, fence));
 
   const resolveSecret: ResolveSandboxSecret = async ({ name, host }) => {
     const lane = lanes.get(name);
@@ -322,31 +360,41 @@ export async function openWorkerMcp(options: WorkerMcpOptions): Promise<WorkerMc
   return {
     gateway,
     resolveSecret,
-    hold(key, fence, access, remainingMs) {
-      for (const held of leases) if (held.key === key) drop(held);
-      leases.add({
-        key,
-        fence,
-        access,
-        deadline: now() + Math.max(0, remainingMs),
-        lanes: new Set(),
-      });
-    },
-    renewed(fence, ttlMs) {
-      for (const held of heldBy(fence))
-        if (live(held)) held.deadline = Math.max(held.deadline, now() + ttlMs);
+    hold(lease, access, deadline) {
+      const key = leaseKey(lease);
+      const held = leases.get(key);
+      if (held) {
+        held.access = access;
+        held.deadline = deadline;
+      } else
+        leases.set(key, {
+          key,
+          lease: { leaseId: lease.leaseId, fence: { ...lease.fence } },
+          access,
+          deadline,
+          lanes: new Set(),
+        });
     },
     forget(fence) {
       for (const held of heldBy(fence)) drop(held);
     },
-    lane(key) {
-      const held = [...leases].find((h) => h.key === key);
+    lane(lease, signal) {
+      const held = leases.get(leaseKey(lease));
       if (!held) throw new Error("the coordinator granted this lease no MCP access");
       if (!live(held)) throw new Error("the lease's MCP access has lapsed on this host");
+      if (signal.aborted) throw new Error("the attempt has stopped");
       const name = `mcp:${randomUUID()}`;
       const lane: Lane = { name, held, open: new Set() };
       lanes.set(name, lane);
       held.lanes.add(name);
+      const close = () => {
+        signal.removeEventListener("abort", close);
+        cut(lane);
+        lanes.delete(name);
+        held.lanes.delete(name);
+      };
+      // The runner stopped the attempt (its deadline, a refused renewal, a cancel, shutdown).
+      signal.addEventListener("abort", close, { once: true });
       const binding = { host: authority, name };
       const bindSandbox = (spec: SandboxSpec) => bindMcpSandbox(spec, binding);
       return {
@@ -378,17 +426,13 @@ export async function openWorkerMcp(options: WorkerMcpOptions): Promise<WorkerMc
             },
           };
         },
-        close() {
-          cut(lane);
-          lanes.delete(name);
-          held.lanes.delete(name);
-        },
+        close,
       };
     },
     held: () => leases.size,
     async close() {
       clearInterval(sweep);
-      for (const held of [...leases]) drop(held);
+      for (const held of [...leases.values()]) drop(held);
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
         server.closeAllConnections();
