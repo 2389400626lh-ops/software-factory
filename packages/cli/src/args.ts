@@ -1,3 +1,4 @@
+import { CONNECT_USAGE, type ConnectArgs, parseConnect } from "./connect.ts";
 import {
   EXPLAIN_USAGE,
   EXPLAIN_USAGE_LINE,
@@ -45,6 +46,7 @@ import { parseTeamArgs, TEAM_USAGE, TEAM_USAGE_LINE, type TeamArgs } from "./tea
 import { parseUpArgs, UP_USAGE, UP_USAGE_LINE, type UpArgs } from "./up-args.ts";
 
 export type Parsed =
+  | { command: "connect"; args: ConnectArgs }
   | { command: "github-app"; argv: string[] }
   | { command: "validate"; dir: string | undefined; json: boolean; kind: Kind | undefined }
   | { command: "init"; args: InitArgs }
@@ -74,6 +76,7 @@ export function parseArgs(argv: readonly string[]): Parsed {
     return { command: "version" };
   }
   const command = args.shift();
+  if (command === "connect") return parseConnect(args);
   if (command === "github-app")
     return args.includes("--help") ? { command: "help" } : { command, argv: args };
   if (command === "up") {
@@ -196,6 +199,7 @@ Usage:
   ${REPLAY_USAGE_LINE}
   ${SCHEMAS_USAGE_LINE}
   ${UP_USAGE_LINE}
+  ${CONNECT_USAGE}
   ${APP_USAGE}
   ${GATE_USAGE_LINE}
   ${LEDGER_USAGE_LINE}

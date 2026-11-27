@@ -65,6 +65,7 @@ export function run(argv: readonly string[], io: Io): Outcome {
       const code = parsed.command === "init" ? init(parsed.args, rt) : schemas(parsed.args, rt);
       return { code, stdout, stderr };
     }
+    case "connect":
     case "gate":
     case "ledger":
     case "plan":
