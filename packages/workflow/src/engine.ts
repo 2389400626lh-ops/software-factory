@@ -99,6 +99,17 @@ export type WorkflowEngineOptions = {
     view(views: Readonly<Record<string, unknown>>): DirectoryView | undefined;
     approvals?(directory: DirectoryView): ApprovalPolicies;
   };
+  /**
+   * Phase 2 Wave 3 (P2-38): more domains in this engine, each taking the streams under its
+   * `prefix` (the context domain under `context:`), composed beside the run domain and the
+   * directory (`composeDomains`). Their deciders read the directory's row in the same
+   * transaction. Absent or empty: the engine runs only the run domain and the directory.
+   */
+  domains?: readonly {
+    prefix: string;
+    // biome-ignore lint/suspicious/noExplicitAny: each domain has its own command and view types.
+    domain: Domain<any, any>;
+  }[];
 };
 
 /** Whether the run is in its connection check: checking, or blocked on a missing connection. */
@@ -189,12 +200,22 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   const runs = runDomain(deps);
   // With a directory, one engine runs both domains, so a run command's transaction reads the
   // directory's row. The composed domain erases the member types; the run views are still there.
-  const domain = options.directory
-    ? (composeDomains([
-        { prefix: "", domain: runs },
-        { prefix: options.directory.prefix ?? "directory", domain: options.directory.domain },
-      ]) as unknown as Domain<Json, RunViews>)
-    : runs;
+  const extra = options.domains ?? [];
+  const domain =
+    options.directory || extra.length > 0
+      ? (composeDomains([
+          { prefix: "", domain: runs },
+          ...(options.directory
+            ? [
+                {
+                  prefix: options.directory.prefix ?? "directory",
+                  domain: options.directory.domain,
+                },
+              ]
+            : []),
+          ...extra,
+        ]) as unknown as Domain<Json, RunViews>)
+      : runs;
   const raw = engine(options.store, options.node, domain, clock, options.core);
   /**
    * The core engine, with one difference: a connection check's outbox row is delivered here, by

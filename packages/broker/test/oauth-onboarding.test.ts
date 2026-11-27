@@ -131,7 +131,7 @@ describe("MCP connections", () => {
       expect(
         (
           await handler(
-            new Request(`http://localhost/api/connections/tracker/${target}/browser`, {
+            new Request(`http://localhost/api/v0/connections/tracker/${target}/browser`, {
               method: "POST",
             }),
           )
@@ -156,7 +156,7 @@ describe("MCP connections", () => {
       },
     });
     const response = await handler(
-      new Request("http://localhost/api/connections/tracker/own/device", {
+      new Request("http://localhost/api/v0/connections/tracker/own/device", {
         method: "POST",
         signal: abort.signal,
       }),
@@ -182,7 +182,7 @@ describe("MCP connections", () => {
         },
       });
       const response = await handler(
-        new Request("http://localhost/api/connections/tracker/own/device", { method: "POST" }),
+        new Request("http://localhost/api/v0/connections/tracker/own/device", { method: "POST" }),
       );
       const events = (await response.text())
         .trim()
