@@ -447,7 +447,13 @@ export async function prepareAgents(input: {
   if (!gitProxy) {
     const binary = findFactoryNet(env);
     if (!binary) fail(FACTORY_NET_MISSING);
-    supervised = await superviseGitProxy({ binary: binary as string, onLog: warn });
+    // A coordinator (`--serve-workers`) keeps its git proxy across its own restart, for as long
+    // as a session lives, so a running attempt keeps its session (P2-R2a H4, P2-F35).
+    supervised = await superviseGitProxy({
+      binary: binary as string,
+      onLog: warn,
+      ...(plan ? { keepFor: input.stateDir } : {}),
+    });
     if (!supervised.ok) fail(`the git proxy didn't start: ${supervised.error.message}`);
     gitProxy = (supervised as Extract<typeof supervised, { ok: true }>).value.proxy;
   }
