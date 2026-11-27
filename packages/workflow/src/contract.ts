@@ -280,6 +280,16 @@ export interface AgentStageExecutor {
  * the upstream credential on the way out, so the sandbox never holds one.
  */
 export type GitSessionRequest = {
+  /**
+   * Phase 2 (P2-20 blocker 5): the session id, chosen by the caller. The dispatcher derives it from
+   * the lease (`gs:<leaseId>`), so a writer that lost the reply to `open` (a timeout, a restart)
+   * can still close the session it may have opened. Opening an id that is already open with the
+   * same request returns that session again; with a different request, or an id that was closed or
+   * has expired, the proxy refuses (`conflict`). The proxy keeps a closed id until the cap it was
+   * opened with (`maxExpiresAt`, else `expiresAt`) has passed. Absent: the proxy picks one (Phase 1).
+   * Text of 1–128 characters from `[A-Za-z0-9._:-]`.
+   */
+  id?: string;
   runId: string;
   stage: StageInstance;
   /** "owner/name". */
@@ -333,7 +343,12 @@ export interface GitProxy {
   open(request: GitSessionRequest): Promise<Result<GitSession>>;
   /** Every ref update in the session so far, in order. */
   pushes(sessionId: string): Promise<Result<GitPushRecord[]>>;
-  /** Revokes the session at once. Safe to call twice. */
+  /**
+   * Revokes the session at once. Safe to call twice, and for an id the proxy doesn't know (it
+   * resolves). It resolves only once the proxy has confirmed the close: when the proxy can't be
+   * reached, or answers with an error, it **rejects**, and the caller keeps the revocation pending
+   * and retries it (P2-20 blocker 4).
+   */
   close(sessionId: string): Promise<void>;
   /**
    * Phase 2 (ADR-0014, P2-06): moves the session's expiry later, never earlier, and never past the
@@ -349,6 +364,59 @@ export interface GitProxy {
    * evidence was read. Idempotent.
    */
   freeze?(sessionId: string): Promise<Result<{ frozen: true }>>;
+}
+
+// ─── Connections (P2-24) ─────────────────────────────────────────────────────────────────────────
+
+/**
+ * One upstream MCP server an attempt needs, and the scopes it needs there: the broker's
+ * `RequiredConnection` (`requiredConnections` in `@agentrail/broker`), which this mirrors.
+ */
+export type RequiredConnection = {
+  /** The upstream server's canonical URI. */
+  resource: string;
+  scopes: string[];
+};
+
+/** A connection an attempt needs and doesn't have: the broker's `MissingConnection`. */
+export type MissingConnection = {
+  resource: string;
+  /** Whose connection it would be: the run's actor. */
+  subject: string;
+  /**
+   * `needs_connection`: nothing connected. `insufficient_scope`: connected, without a scope the
+   * attempt needs (reconnecting with it fixes it). `unknown_resource`: the broker has no such
+   * server configured; a person fixes the configuration, not a connection.
+   */
+  reason: "needs_connection" | "insufficient_scope" | "unknown_resource";
+  /** With `insufficient_scope`: the scopes the grant lacks. */
+  missingScopes?: string[];
+};
+
+/**
+ * The check the engine makes before an attempt starts (P2-24): does the run's actor have every
+ * connection the stage needs? `factory up` implements it over the broker's
+ * `preflight(actor, resources)` (P2-30 wires it in Wave 3); tests use a fake.
+ *
+ * - An empty list: the attempt may start.
+ * - A non-empty list: the run is blocked `needs_connection`, with `blocked.connection` naming the
+ *   first missing server (`resource`, as a `Name`), and resumes once a later check is empty.
+ * - `{ ok: false }`: the check couldn't run (the broker is unreachable). The engine retries it; it
+ *   never starts the attempt on a failed check, and never blocks the run on one either.
+ *
+ * Read-only and idempotent: the engine may call it again for the same attempt at any time.
+ */
+export interface ConnectionPreflight {
+  check(
+    input: {
+      runId: string;
+      stage: StageInstance;
+      /** The run's actor: whose connections count. */
+      actor: string;
+      needs: RequiredConnection[];
+    },
+    signal: AbortSignal,
+  ): Promise<Result<MissingConnection[]>>;
 }
 
 // ─── Gates ───────────────────────────────────────────────────────────────────────────────────────

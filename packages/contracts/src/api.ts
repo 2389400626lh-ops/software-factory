@@ -342,7 +342,30 @@ export const TEAM_API_ROUTES = {
   users: `${API_PREFIX}/users`,
   /** GET: the workers and replicas the coordinator knows, live (`NodesResponse`). Maintainers. */
   nodes: `${API_PREFIX}/nodes`,
+  /**
+   * POST, on the owner's 0600 socket only (`factory login`): a one-time code for a browser session
+   * as the owner (`LoginCodeResponse`). Any other channel answers 403 `AccessError`. On a
+   * coordinator and on a replica alike (ADR-0013 problem 9, ADR-0015).
+   */
+  loginCode: `${API_PREFIX}/login/code`,
+  /**
+   * GET `?code=…`, from the browser: exchanges a code from `loginCode` for a session cookie
+   * (`HttpOnly`, `SameSite=Strict`, and `Secure` unless the page is on loopback) and redirects to
+   * `/`. The session's channel is `owner_session`. A used, expired or unknown code answers 401
+   * `AccessError` and opens nothing. Not under `API_PREFIX`: the browser opens it as a page.
+   */
+  login: "/login",
 } as const;
+
+/** POST `TEAM_API_ROUTES.loginCode`. */
+export type LoginCodeResponse = {
+  /** Single use; at least 128 bits of randomness; never logged. */
+  code: string;
+  /** The page to open: this server's `login` route with the code, e.g. `http://127.0.0.1:4100/login?code=…`. */
+  url: string;
+  /** RFC 3339. At most 120 s after it was issued. */
+  expiresAt: string;
+};
 
 /**
  * Something a person may do, as ADR-0015's table names it. The server checks each request against
