@@ -15,7 +15,13 @@ import { createServer, request as httpRequest } from "node:http";
 import type { GitProxy, GitPushRecord, GitSession, GitSessionRequest } from "@agentrail/workflow";
 import type { FakeGitProxy } from "../../../agent-stage/test/fake-git-proxy.ts";
 
-type Opened = { session: GitSession; cap: number; timer?: ReturnType<typeof setTimeout> };
+type Opened = {
+  session: GitSession;
+  /** The fake's own id for the session, when the caller chose another (`GitSessionRequest.id`). */
+  inner: string;
+  cap: number;
+  timer?: ReturnType<typeof setTimeout>;
+};
 
 export type LapsingProxy = GitProxy & {
   /** Every session's expiry and whether it lapsed, by id. */
@@ -38,23 +44,36 @@ export function lapsingProxy(inner: FakeGitProxy): LapsingProxy {
       return;
     }
     s.lapsed = true;
-    void inner.close(id);
+    void inner.close(o.inner);
   };
+  /** The fake's id for a session, by the id its caller knows. */
+  const own = (id: string) => opened.get(id)?.inner ?? id;
   return {
     sessions,
     async open(request) {
+      // A caller-chosen id (P2-20 blocker 5) opens once: the same request gets the same session.
+      const chosen = request.id;
+      const held = chosen === undefined ? undefined : opened.get(chosen);
+      if (held) {
+        const s = sessions.get(chosen as string);
+        return s && !s.lapsed && !s.closed
+          ? { ok: true, value: { ...held.session, expiresAt: s.expiresAt } }
+          : { ok: false, error: { code: "conflict", message: "the session was closed" } };
+      }
       const r = await inner.open(request);
       if (!r.ok) return r;
+      const id = chosen ?? r.value.id;
+      const session = { ...r.value, id };
       const cap = (request as GitSessionRequest & { maxExpiresAt?: number }).maxExpiresAt;
-      opened.set(r.value.id, { session: r.value, cap: cap ?? request.expiresAt });
-      sessions.set(r.value.id, {
+      opened.set(id, { session, inner: r.value.id, cap: cap ?? request.expiresAt });
+      sessions.set(id, {
         expiresAt: request.expiresAt,
         lapsed: false,
         frozen: false,
         closed: false,
       });
-      lapse(r.value.id);
-      return r;
+      lapse(id);
+      return { ok: true, value: session };
     },
     async extend(id, expiresAt) {
       const o = opened.get(id);
@@ -71,12 +90,12 @@ export function lapsingProxy(inner: FakeGitProxy): LapsingProxy {
       s.frozen = true;
       return { ok: true, value: { frozen: true } };
     },
-    pushes: (id) => inner.pushes(id),
+    pushes: (id) => inner.pushes(own(id)),
     async close(id) {
       const s = sessions.get(id);
       if (s) s.closed = true;
       clearTimeout(opened.get(id)?.timer);
-      await inner.close(id);
+      await inner.close(own(id));
     },
     stop() {
       for (const o of opened.values()) clearTimeout(o.timer);
