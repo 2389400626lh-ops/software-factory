@@ -127,7 +127,13 @@ export function loginSessions(clock?: () => number) {
   };
 }
 
-export async function authenticate(c: Context<ServerEnv>, team: TeamOptions, session: boolean) {
+/** `admit` false checks only who is asking, for files that hold no part of a replica's copy. */
+export async function authenticate(
+  c: Context<ServerEnv>,
+  team: TeamOptions,
+  session: boolean,
+  admit = true,
+) {
   const listener = c.env?.listener ?? "loopback";
   let proof: DirectoryAuthentication;
   let via: AuthChannel;
@@ -140,15 +146,12 @@ export async function authenticate(c: Context<ServerEnv>, team: TeamOptions, ses
     const who = await team.tailnet.net.whois(addr);
     if (!who.ok) return denied(c, "unauthenticated");
     if (who.value.kind !== "user") return denied(c, "not_a_person");
-    if (session) {
-      via = "owner_session";
-      proof = { kind: via };
-    } else {
-      via = "tailnet";
-      proof = { kind: "tailnet", id: who.value.user.id, login: who.value.user.loginName };
-    }
+    // WhoIs is the only proof on the tailnet (ADR-0015): a session cookie is for the host's own
+    // browser, so one replayed here is ignored, never a way to become the owner.
+    via = "tailnet";
+    proof = { kind: "tailnet", id: who.value.user.id, login: who.value.user.loginName };
   } else return denied(c, "unauthenticated");
-  if (team.replica) {
+  if (team.replica && admit) {
     const admission = await team.replica.reads.admit({
       via,
       method: c.req.method,
@@ -203,20 +206,33 @@ export function nodeView(team: TeamOptions): MaybeAsync<NodeView> {
   return team.replica?.reads.node() ?? { id: team.node, role: "coordinator" };
 }
 
+/** Whether a listener serves TLS, so the browser's origin is https and a cookie may be Secure. */
+export function servesTls(team: TeamOptions | undefined, listener: Listener) {
+  return listener === "tailnet" && team?.tailnet?.tls === "tailnet-cert";
+}
+
 export function actionRefusal(
   c: Context,
   caller: Caller,
-  kind: RunActionRequest["kind"],
+  request: RunActionRequest,
   requester?: Principal,
 ) {
   let action: AccessAction;
-  switch (kind) {
+  switch (request.kind) {
     case "waive_gate":
     case "resolve_gate":
     case "rerun_gate":
       action = "gates.operate";
       break;
     case "decide":
+      // ADR-0015: a requester may still reject their own request with a reason (withdraw). The
+      // decider applies the withdraw rule (runs.act_own on exactly the recorded requester).
+      if (
+        request.decision === "reject" &&
+        requester &&
+        caller.view.can(caller.actor, "runs.act_own", { requester })
+      )
+        return;
       action = "approvals.decide";
       break;
     case "revert":

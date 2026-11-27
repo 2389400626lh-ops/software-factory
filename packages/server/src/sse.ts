@@ -68,6 +68,7 @@ export function sseHub(source: ReadModelSource, defaults: SseOptions = {}) {
     let keepalive: ReturnType<typeof setInterval> | undefined;
     let unsubscribe: (() => void) | undefined;
     let ctl: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let checking = false;
 
     function finish(error?: Error) {
       if (done) return;
@@ -107,6 +108,18 @@ export function sseHub(source: ReadModelSource, defaults: SseOptions = {}) {
           keepalive = setInterval(
             () => {
               if (done) return;
+              // An idle stream must still notice a session that expired or a viewer who lost
+              // read: no event would arrive to be refused (ADR-0015).
+              if (access && !checking) {
+                checking = true;
+                access.mayRead().then(
+                  (ok) => {
+                    checking = false;
+                    if (!ok) finish();
+                  },
+                  () => finish(new Error("event stream unavailable")),
+                );
+              }
               const full = (controller.desiredSize ?? 1) <= 0;
               if (!full) {
                 fullSince = undefined;
