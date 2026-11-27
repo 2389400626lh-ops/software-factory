@@ -14,7 +14,13 @@ export {
   usageCostUsd,
 } from "./prices.ts";
 export { createModelProxy, type ProxyOptions, type Upstream } from "./proxy.ts";
-export { modelMatches, type RegistryOptions, RunRegistry } from "./registry.ts";
+export {
+  type LeaseTokenGrant,
+  type LeaseTokenRecord,
+  modelMatches,
+  type RegistryOptions,
+  RunRegistry,
+} from "./registry.ts";
 export { type RunningProxy, serveProxy } from "./server.ts";
 export type {
   Budget,

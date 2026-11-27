@@ -12,10 +12,26 @@ import { githubApp } from "./github-app.ts";
 import { ledgerImport } from "./ledger.ts";
 import { run, runAsync } from "./main.ts";
 import { plan } from "./plan.ts";
+import { replica, replicaServer } from "./replica.ts";
 import { checkoutWebDir, defaultStateDir, up } from "./up.ts";
 import { dockerGatewaySandboxes } from "./up-docker-gateway.ts";
+import { worker } from "./worker.ts";
 
 const argv = process.argv.slice(2);
+
+/** Resolves with the first SIGINT or SIGTERM; a second one while shutting down exits at once. */
+function stopSignal(): Promise<string> {
+  return new Promise<string>((resolve) => {
+    const on = (signal: NodeJS.Signals) => {
+      process.once(signal, () => {
+        resolve(signal);
+        process.once(signal, () => process.exit(130));
+      });
+    };
+    on("SIGINT");
+    on("SIGTERM");
+  });
+}
 const parsed = parseArgs(argv);
 // The entry point picks the runtime's SQLite driver (ADR-0007), lazily, because Node has no
 // bun:sqlite and Bun has no node:sqlite.
@@ -69,21 +85,36 @@ if (parsed.command === "connect") {
     out: (text) => process.stdout.write(text),
     err: (text) => process.stderr.write(text),
   });
+} else if (parsed.command === "worker") {
+  process.exitCode = await worker(parsed.args, {
+    cwd: process.cwd(),
+    out: (text) => process.stdout.write(text),
+    err: (text) => process.stderr.write(text),
+    stop: stopSignal(),
+    // Docker agent sandboxes go through the egress gateway (ADR-0011).
+    gateway: dockerGatewaySandboxes(),
+  });
+} else if (parsed.command === "replica") {
+  // The replica's owner-only server: the owner socket and factory login sessions, read-only.
+  const owner = parsed.args.owner ?? process.env.USER ?? process.env.USERNAME ?? "owner";
+  process.exitCode = await replica(parsed.args, {
+    cwd: process.cwd(),
+    out: (text) => process.stdout.write(text),
+    err: (text) => process.stderr.write(text),
+    stop: stopSignal(),
+    sqlite: await sqlite(),
+    serve: replicaServer({
+      serve: process.versions.bun ? serveBun : serveNode,
+      owner: { kind: "user", id: owner, displayName: owner },
+      port: parsed.args.port,
+      webDir: parsed.args.webDir ?? checkoutWebDir(),
+    }),
+  });
 } else if (parsed.command === "up") {
   // The entry point picks the runtime's socket server too. Both socket modules load on either
   // runtime; only the chosen one runs.
   const sqliteDriver = await sqlite();
-  const stop = new Promise<string>((resolve) => {
-    const on = (signal: NodeJS.Signals) => {
-      process.once(signal, () => {
-        resolve(signal);
-        // A second signal while shutting down exits at once.
-        process.once(signal, () => process.exit(130));
-      });
-    };
-    on("SIGINT");
-    on("SIGTERM");
-  });
+  const stop = stopSignal();
   process.exitCode = await up(parsed.args, {
     serve: process.versions.bun ? serveBun : serveNode,
     openStore: (path) => openSqlite(sqliteDriver, path),

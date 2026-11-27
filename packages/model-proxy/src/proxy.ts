@@ -25,6 +25,13 @@ export interface ProxyOptions {
   defaultMaxOutputTokens?: number;
   /** Rough size of a token in request bytes, used to reserve input budget. Default 3. */
   bytesPerToken?: number;
+  /**
+   * Whether a lease token's lease is still live (ADR-0018): asked on every request a lease token
+   * makes, after its lookup, from the coordinator's lease table. False refuses the request as an
+   * expired token would be (401). A token's own revocation and expiry are checked again,
+   * synchronously, just before the request is sent.
+   */
+  live?: (lease: { runId: string; leaseId: string }) => boolean | Promise<boolean>;
 }
 
 interface Route {
@@ -190,7 +197,8 @@ function chargeFor(
  * and Bun. `serveProxy` in server.ts wraps it in an HTTP listener.
  *
  * What it does for each request:
- * 1. Reads the run token from `x-api-key` or `Authorization: Bearer` and looks it up.
+ * 1. Reads the run token from `x-api-key` or `Authorization: Bearer` and looks it up. A lease's
+ *    token is also checked against the live lease table (`live`).
  * 2. Checks the provider, the path and the model against the run's grant.
  * 3. Reserves budget for the worst case, or refuses. The reservation re-checks that the run is
  *    still alive, and nothing is awaited between it and sending the request.
@@ -247,6 +255,19 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     }
     const { runId, grant } = found;
     const base = { runId, provider };
+    if (found.lease) {
+      let live = false;
+      try {
+        live = opts.live ? await opts.live({ runId, leaseId: found.lease.leaseId }) : true;
+      } catch {
+        // A lease table that can't be read vouches for nothing.
+        live = false;
+      }
+      if (!live) {
+        record({ ...base, status: 401, outcome: "refused_auth" });
+        return jsonError(401, "authentication_error", "invalid or expired run token");
+      }
+    }
 
     if (!grant.providers.includes(provider)) {
       record({ ...base, status: 403, outcome: "refused_provider" });
@@ -300,6 +321,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
           Math.ceil(raw.byteLength / bytesPerToken),
           requestedOutput(parsed, defaultOut),
           provider,
+          found.lease?.id,
         );
         if (!reserved.ok) {
           if (reserved.code !== "budget") {

@@ -1,0 +1,468 @@
+/**
+ * The cross-process harness for `factory up --serve-workers` and `factory worker` (ADR-0014,
+ * ADR-0018): a coordinator and its workers as real processes, talking over the coordinator's
+ * Unix socket (`<state dir>/sync.sock`), with only these stand-ins, all in the test process so
+ * they outlive any coordinator:
+ *
+ * - **GitHub** is `agent-forge.ts` (recorded REST and GraphQL shapes over a real bare repository),
+ *   served over HTTP; a test can hold a comment's answer after GitHub committed it, which is a
+ *   comment in flight when the coordinator dies.
+ * - **The git proxy** is the agent stage's fake (`git http-backend` per session) with factory-net's
+ *   Phase 2 lifetime rules, reached over a socket (git-rpc.ts): its sessions lapse on this
+ *   process's clock, with or without a coordinator.
+ * - **The model provider** is a fake that answers every request; the model proxy in front of it is
+ *   the coordinator's own.
+ * - **The agent** is a script (worker-proc.ts) that works as the agent stage does with git: it
+ *   opens the lease's session, clones through it, commits, pushes and reports the pushed head.
+ *
+ * Processes run on this test's runtime (`process.execPath`), Node with type stripping or Bun.
+ */
+import { type ChildProcess, spawn } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  API_ROUTES,
+  type FactoryEvent,
+  type RunDetailResponse,
+  type RunsResponse,
+} from "@agentrail/contracts";
+import { send } from "@agentrail/net";
+import { startFakeGitProxy } from "../../../agent-stage/test/fake-git-proxy.ts";
+import { type AgentForge, agentForge } from "../agent-forge.ts";
+import { type LapsingProxy, lapsingProxy, serveGitRpc } from "./git-rpc.ts";
+
+export const SLUG = "acme/widget";
+export const BOT = "acme-factory[bot]";
+export const OWNER = "tester";
+/** The comment stage's text, so a test counts only its comments (not the run's status comment). */
+export const DONE = "FACTORY-DONE-COMMENT";
+
+const FACTORY_YAML = `apiVersion: factory/v1beta1
+kind: Factory
+metadata: { name: acme }
+spec:
+  intake:
+    sources:
+      - id: issues
+        type: github.issue_labeled
+        filter: { label: factory, repos: [${SLUG}] }
+        workflow: acme.remote
+  pools:
+    workers: { providers: [{ type: local, isolation: direct }] }
+  routing: [{ default: workers }]
+  defaults: { runner: default, harness: claude-code }
+`;
+const RUNNER_YAML = `apiVersion: factory/v1beta1
+kind: Runner
+metadata: { name: default }
+spec:
+  verify_commands: { test: "true" }
+`;
+/** An agent stage on a worker, then the pull request, then a comment: two lookup effects. */
+const WORKFLOW_YAML = `apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: acme.remote, version: 1 }
+spec:
+  artifacts: { change: { type: git/change } }
+  stages:
+    - id: implement
+      kind: agent
+      agent: implement
+      permissions: workspace_write
+      outputs: [change]
+    - id: open_pr
+      kind: effect
+      effector: github.open_pull_request
+      input: change
+    - id: comment
+      kind: effect
+      effector: github.comment
+      with: { body: "${DONE}" }
+`;
+
+export type Line = Record<string, unknown> & { event?: string };
+
+export type Proc = {
+  child: ChildProcess;
+  /** Every JSON line it printed, in order. */
+  lines: Line[];
+  output(): string;
+  /** Resolves with the first JSON line that matches. */
+  waitFor(match: (line: Line) => boolean, what: string, ms?: number): Promise<Line>;
+  exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+  /** SIGKILL: a crash. */
+  kill(): Promise<void>;
+  /** SIGTERM, then waits for the exit. */
+  stop(): Promise<void>;
+};
+
+function spawnProc(script: string, config: string): Proc {
+  const child = spawn(process.execPath, [fileURLToPath(new URL(script, import.meta.url)), config], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const lines: Line[] = [];
+  let text = "";
+  let pending = "";
+  const waiters = new Set<() => void>();
+  const onData = (chunk: Buffer) => {
+    const s = chunk.toString();
+    text += s;
+    pending += s;
+    let end = pending.indexOf("\n");
+    while (end >= 0) {
+      const line = pending.slice(0, end).trim();
+      pending = pending.slice(end + 1);
+      if (line.startsWith("{"))
+        try {
+          lines.push(JSON.parse(line) as Line);
+        } catch {
+          // Not a JSON line.
+        }
+      end = pending.indexOf("\n");
+    }
+    for (const wake of [...waiters]) wake();
+  };
+  child.stdout?.on("data", onData);
+  child.stderr?.on("data", (chunk: Buffer) => {
+    text += chunk.toString();
+  });
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+    child.once("exit", (code, signal) => {
+      resolve({ code, signal });
+      for (const wake of [...waiters]) wake();
+    }),
+  );
+  let gone = false;
+  void exited.then(() => {
+    gone = true;
+  });
+  return {
+    child,
+    lines,
+    output: () => text,
+    waitFor(match, what, ms = 60_000) {
+      return new Promise<Line>((resolve, reject) => {
+        const check = () => {
+          const found = lines.find(match);
+          if (found) {
+            waiters.delete(check);
+            clearTimeout(timer);
+            resolve(found);
+          } else if (gone) {
+            waiters.delete(check);
+            clearTimeout(timer);
+            reject(new Error(`exited before ${what}:\n${text.slice(-4000)}`));
+          }
+        };
+        const timer = setTimeout(() => {
+          waiters.delete(check);
+          reject(new Error(`no ${what} in ${ms} ms:\n${text.slice(-4000)}`));
+        }, ms);
+        waiters.add(check);
+        check();
+      });
+    },
+    exited,
+    async kill() {
+      if (!gone) child.kill("SIGKILL");
+      await exited;
+    },
+    async stop() {
+      if (!gone) child.kill("SIGTERM");
+      const done = await Promise.race([
+        exited.then(() => true),
+        new Promise<false>((r) => setTimeout(() => r(false), 20_000)),
+      ]);
+      if (!done) child.kill("SIGKILL");
+      await exited;
+    },
+  };
+}
+
+/** A GitHub served over HTTP from the forge, whose comment answers a test can hold. */
+async function forgeServer(forge: AgentForge) {
+  let hold: ((body: string) => boolean) | undefined;
+  const held: { body: string; res: ServerResponse }[] = [];
+  const heldWaiters = new Set<() => void>();
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", async () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      const url = new URL(req.url ?? "/", forge.connection.baseUrl);
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers[k] = v;
+      const answer = await (forge.connection.fetch as NonNullable<typeof forge.connection.fetch>)(
+        url,
+        { method: req.method ?? "GET", headers, ...(body ? { body } : {}) },
+      );
+      const comment = req.method === "POST" && /\/issues\/\d+\/comments$/.test(url.pathname);
+      if (comment && hold?.(body)) {
+        // GitHub committed it; the answer never reaches the coordinator.
+        hold = undefined;
+        held.push({ body, res });
+        for (const wake of [...heldWaiters]) wake();
+        return;
+      }
+      const out: Record<string, string> = {};
+      answer.headers.forEach((value, key) => {
+        out[key] = value;
+      });
+      res.writeHead(answer.status, out);
+      res.end(Buffer.from(await answer.arrayBuffer()));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    server,
+    /** Holds the answer to the next comment POST `match` accepts. Resolves once it is held. */
+    holdComment(match: (body: string) => boolean) {
+      hold = match;
+      return new Promise<string>((resolve) => {
+        const check = () => {
+          const first = held[0];
+          if (!first) return;
+          heldWaiters.delete(check);
+          resolve(first.body);
+        };
+        heldWaiters.add(check);
+      });
+    },
+    drop() {
+      for (const h of held.splice(0)) h.res.destroy();
+    },
+  };
+}
+
+/** A model provider that answers every message with a little usage. */
+async function modelUpstream() {
+  const calls: string[] = [];
+  const server = createServer((req, res) => {
+    calls.push(`${req.method} ${req.url}`);
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "msg_test",
+          content: [],
+          usage: { input_tokens: 3, output_tokens: 2 },
+        }),
+      );
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, server, calls };
+}
+
+const closeServer = (server: Server) =>
+  new Promise<void>((resolve) => {
+    server.closeAllConnections();
+    server.close(() => resolve());
+  });
+
+export type CoordinatorOptions = {
+  ttlMs: number;
+  heartbeatMs: number;
+  /** How much faster the engine's monotonic clock runs: a lookup's redelivery waits 2 min on it. */
+  monotonicScale?: number;
+  /** More of `factory up`'s options. */
+  extra?: Record<string, unknown>;
+};
+
+export type WorkerScript =
+  /** Push at once and report. */
+  | "push"
+  /** Open the session, then wait for `release(runId)` before pushing. */
+  | "wait"
+  /** Open the session, then never push (until killed). */
+  | "hang";
+
+export async function crossProcessHarness() {
+  const dir = await mkdtemp(join(tmpdir(), "sf-p2-20-"));
+  const forge = await agentForge({
+    dir,
+    slug: SLUG,
+    bot: BOT,
+    files: { "README.md": "# widget\n", "src/math.js": "export const add = (a, b) => a + b;\n" },
+  });
+  forge.grant(OWNER, "write");
+  const github = await forgeServer(forge);
+  const fake = await startFakeGitProxy(forge.bare);
+  const proxy: LapsingProxy = lapsingProxy(fake);
+  const gitSocket = join(dir, "git.sock");
+  const rpc = await serveGitRpc(proxy, gitSocket);
+  const model = await modelUpstream();
+  const checkout = join(dir, "checkout");
+  for (const [path, text] of Object.entries({
+    "factory.yaml": FACTORY_YAML,
+    "runners/default.yaml": RUNNER_YAML,
+    "workflows/acme.yaml": WORKFLOW_YAML,
+  })) {
+    await mkdir(dirname(join(checkout, ".factory", path)), { recursive: true });
+    await writeFile(join(checkout, ".factory", path), text);
+  }
+  const stateDir = join(checkout, ".factory-local");
+  const socket = join(stateDir, "sync.sock");
+  const control = join(dir, "control");
+  await mkdir(control, { recursive: true });
+  const procs: Proc[] = [];
+  let configs = 0;
+  let coordinatorUrl = "";
+
+  async function config(value: unknown) {
+    const file = join(dir, `config-${++configs}.json`);
+    await writeFile(file, JSON.stringify(value));
+    return file;
+  }
+
+  /** In team mode loopback proves nothing (ADR-0015): reads go over the owner socket. */
+  let ownerReads = false;
+  async function api<T>(path: string): Promise<T> {
+    if (ownerReads) {
+      const r = await send({
+        socketPath: join(stateDir, "owner.sock"),
+        method: "GET",
+        path,
+        headers: { host: "localhost", origin: "http://localhost", accept: "application/json" },
+        timeoutMs: 10_000,
+      });
+      if (!r.ok) throw new Error(r.error.message);
+      const text = new TextDecoder().decode(r.value.body);
+      if (r.value.status !== 200) throw new Error(`${path}: ${r.value.status} ${text}`);
+      return JSON.parse(text) as T;
+    }
+    const response = await fetch(`${coordinatorUrl}${path}`);
+    if (!response.ok) throw new Error(`${path}: ${response.status} ${await response.text()}`);
+    return (await response.json()) as T;
+  }
+
+  const h = {
+    dir,
+    forge,
+    proxy,
+    model,
+    stateDir,
+    socket,
+    procs,
+    async coordinator(options: CoordinatorOptions) {
+      const proc = spawnProc(
+        "./coordinator-proc.ts",
+        await config({
+          checkout,
+          stateDir,
+          forgeUrl: github.url,
+          gitSocket,
+          bare: forge.bare,
+          modelUpstream: model.url,
+          owner: OWNER,
+          bot: BOT,
+          ...options,
+        }),
+      );
+      procs.push(proc);
+      const ready = await proc.waitFor((l) => l.event === "ready", "the coordinator's ready line");
+      coordinatorUrl = String(ready.url);
+      return proc;
+    },
+    async worker(name: string, script: WorkerScript = "push") {
+      const proc = spawnProc(
+        "./worker-proc.ts",
+        await config({
+          socket,
+          stateDir: join(dir, `worker-${name}`),
+          node: `worker-${name}`,
+          script,
+          control,
+        }),
+      );
+      procs.push(proc);
+      await proc.waitFor((l) => l.event === "ready", `worker ${name}'s welcome`);
+      return proc;
+    },
+    /** Reads the coordinator's API over its owner socket from now on (team mode). */
+    readAsOwner() {
+      ownerReads = true;
+    },
+    /** Lets a `wait` worker push for `runId`. */
+    async release(runId: string) {
+      await writeFile(join(control, `go-${runId}`), "");
+    },
+    /** A labelled issue; the coordinator's intake picks it up. */
+    issue(title: string) {
+      return forge.issue({ title, body: `${title}.`, label: "factory", actor: OWNER });
+    },
+    holdComment: github.holdComment,
+    dropHeld: github.drop,
+    runs: () => api<RunsResponse>(API_ROUTES.runs),
+    detail: (runId: string) => api<RunDetailResponse>(API_ROUTES.run.replace(":id", runId)),
+    /** Polls until `ready` holds. */
+    async until<T>(
+      read: () => Promise<T>,
+      ready: (value: T) => boolean,
+      what: string,
+      ms = 90_000,
+    ) {
+      const deadline = Date.now() + ms;
+      let last: T | undefined;
+      let error: unknown;
+      while (Date.now() < deadline) {
+        try {
+          last = await read();
+          if (ready(last)) return last;
+        } catch (e) {
+          error = e;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error(
+        `never ${what}: ${JSON.stringify(last)?.slice(-3000)} ${String(error ?? "")}\n${procs
+          .map((p) => p.output().slice(-2500))
+          .join("\n---\n")}`,
+      );
+    },
+    /** The run of the issue numbered `number`, once intake has started it. */
+    async runOf(number: number) {
+      const runs = await h.until(
+        h.runs,
+        (list) => list.some((r) => runIssue(r) === number),
+        `a run for issue #${number}`,
+      );
+      return runs.find((r) => runIssue(r) === number)?.id as string;
+    },
+    /** This issue's comments from the comment stage. */
+    doneComments(number: number) {
+      return (forge.comments.get(number) ?? []).filter((c) => c.body.includes(DONE));
+    },
+    pullsOf(runId: string) {
+      return forge.pulls.filter((p) => p.head.includes(runId));
+    },
+    async close() {
+      await Promise.allSettled(procs.map((p) => p.kill()));
+      github.drop();
+      proxy.stop();
+      await rpc.close();
+      await fake.stop();
+      await closeServer(github.server);
+      await closeServer(model.server);
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+  return h;
+}
+
+/** The issue number a run started from (its work item's `#n`). */
+function runIssue(run: RunsResponse[number]): number | undefined {
+  const n = run.workItem.externalId?.match(/#(\d+)$/)?.[1];
+  return n === undefined ? undefined : Number(n);
+}
+
+export type Harness = Awaited<ReturnType<typeof crossProcessHarness>>;
+
+export const eventsOf = (d: RunDetailResponse, type: FactoryEvent["type"]) =>
+  d.events.filter((e) => e.type === type);

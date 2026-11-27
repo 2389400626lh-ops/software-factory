@@ -20,6 +20,7 @@
     "@agentrail/budgets": "workspace:*",
     "@agentrail/cel": "workspace:*",
     "@agentrail/contracts": "workspace:*",
+    "@agentrail/core": "workspace:*",
     "@agentrail/directory": "workspace:*",
     "@agentrail/effectors": "workspace:*",
     "@agentrail/gates": "workspace:*",

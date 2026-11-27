@@ -1,0 +1,394 @@
+/**
+ * `factory worker --coordinator <addr>` (ADR-0014): runs agent attempts for a team's coordinator.
+ *
+ * | Piece | From |
+ * |---|---|
+ * | the worker loop | `createWorkerRunner` (@agentrail/workflow): claims with its own ids, its own deadline on two clocks, renewals as heartbeats, reports through a local outbox, attempts handed back at shutdown |
+ * | the coordinator | `workerClient` and `leaseBlobs` (@agentrail/sync) over `PeerTransport`: a Unix socket on the coordinator's machine, or the tailnet through factory-net |
+ * | its outbox | `fileOutbox` in the state directory: a report waits there while the coordinator is unreachable, and is sent again byte for byte |
+ * | agent stages | the same lane executor as `factory up --agents` (up-executor.ts), with the lease's model token from the assignment, and the lease's git session through the runner |
+ * | sandboxes | Docker through the egress gateway, SSH pools, or the local provider behind `--dev-unsafe-local-sandbox` (up-sandboxes.ts) |
+ *
+ * It holds no forge credential and no model key: each lease's git session and model token are
+ * minted by the coordinator and lapse with the lease, on the clocks of the processes that enforce
+ * them. A worker on the coordinator's machine reaches the model proxy directly (its address is in
+ * `coordinator.json` beside the socket, read at each attempt, since a restarted coordinator's
+ * proxy has a new port); over the tailnet, its sandboxes' git and model traffic goes through
+ * factory-net's relay to the coordinator's data plane (`--relay`).
+ */
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  type AgentStageDeps,
+  createGitSkillFetcher,
+  type HarnessFactory,
+  type SkillFetcher,
+} from "@agentrail/agent-stage";
+import type { NodeId } from "@agentrail/contracts";
+import type { Fence } from "@agentrail/core";
+import { createNetClient, type NetClient, relayGitRemote } from "@agentrail/net";
+import type { SandboxProvider } from "@agentrail/sandbox";
+import {
+  leaseBlobs,
+  type PeerAddress,
+  type PeerTransport,
+  tailnetTransport,
+  unixTransport,
+  workerClient,
+} from "@agentrail/sync";
+import { directoryBlobStore } from "@agentrail/verify";
+import {
+  type AgentStageExecutor,
+  type AgentStageRequest,
+  type BlobStore,
+  createWorkerRunner,
+  fileOutbox,
+  type GitProxy,
+  type WorkerClocks,
+  type WorkerRunner,
+  type WorkerService,
+  type WorkerWelcome,
+} from "@agentrail/workflow";
+import { coordinatorInfoBeside, nodeIdFromHost } from "./coordinator-identity.ts";
+import { VERSION } from "./main.ts";
+import { defaultStateDir } from "./up.ts";
+import { laneExecutor } from "./up-executor.ts";
+import { type AgentSandboxes, agentSandboxes } from "./up-sandboxes.ts";
+import { showAddress } from "./up-serve-workers.ts";
+import type { WorkerArgs } from "./worker-args.ts";
+
+/** What the executor is built from, for a runtime that replaces it (tests). */
+export type WorkerExecutorContext = {
+  node: NodeId;
+  /** The lease's git session, through the runner (`open` returns the assignment's session). */
+  git: GitProxy;
+  /** Local first, then the coordinator, under the lease whose request names the blob. */
+  blobs: BlobStore;
+  /** The lease's model token, from its assignment. */
+  token(request: AgentStageRequest): string | undefined;
+  /** The model proxy as this host reaches it, when an attempt starts. */
+  modelProxyUrl(): string | undefined;
+};
+
+/** What tests replace. Everything has a production default. */
+export type WorkerRuntime = {
+  cwd: string;
+  out: (text: string) => void;
+  err: (text: string) => void;
+  /** Resolves with a signal name when the worker should stop. */
+  stop: Promise<string>;
+  env?: Record<string, string | undefined>;
+  /** Replaces the agent stage (tests: a scripted executor). */
+  executor?: (context: WorkerExecutorContext) => AgentStageExecutor;
+  /** The sandbox providers this worker offers, when `executor` replaces the agent stage. */
+  providers?: string[];
+  /** The Docker egress gateway's sandboxes (bin.ts passes `dockerGatewaySandboxes()`). */
+  gateway?: AgentSandboxes;
+  localProvider?: SandboxProvider;
+  harnesses?: (request: AgentStageRequest) => Readonly<Record<string, HarnessFactory>>;
+  skills?: SkillFetcher;
+  /** Replaces the transport to the coordinator. */
+  transport?: PeerTransport;
+  /** factory-net's API (tests). Default: a client on `--tailnet-socket`. */
+  net?: Pick<NetClient, "fetch" | "status">;
+  clocks?: WorkerClocks;
+  /** How long a claim waits at the coordinator (default 25 s). */
+  claimWaitMs?: number;
+  /** The first backoff after a refused hello or claim (default 1 s). */
+  retryMs?: number;
+  host?: () => string;
+};
+
+export type WorkerStarted = {
+  node: NodeId;
+  coordinator: PeerAddress;
+  runner: WorkerRunner;
+  /** The coordinator's welcome, once it has answered. */
+  welcome(): WorkerWelcome | undefined;
+  /** Resolves when the loop has stopped (after `close`). */
+  done: Promise<void>;
+  close(): Promise<void>;
+};
+
+const WORKER_FILE = "worker.json";
+const HARNESSES = ["claude-code", "codex", "opencode", "pi"];
+
+/** The state directory, private and ignored by git. */
+function prepareDir(dir: string) {
+  const fresh = !existsSync(dir);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const ignore = join(dir, ".gitignore");
+  if (fresh || !existsSync(ignore))
+    writeFileSync(ignore, "# A worker's local state (its outbox). Never commit it.\n*\n");
+}
+
+/** Its node id on a Unix socket: chosen once per state directory, so two workers never share one. */
+function unixNode(stateDir: string, node: string | undefined, host: () => string): NodeId {
+  const file = join(stateDir, WORKER_FILE);
+  let kept: string | undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as { node?: unknown };
+    if (typeof parsed.node === "string") kept = parsed.node;
+  } catch {
+    // First start.
+  }
+  const chosen =
+    node ??
+    kept ??
+    `${nodeIdFromHost(host()).slice(0, 50)}-w${randomBytes(3).toString("hex")}`.replace(/^-/, "");
+  if (chosen !== kept)
+    writeFileSync(file, `${JSON.stringify({ node: chosen })}\n`, { mode: 0o600 });
+  return chosen;
+}
+
+const attemptKey = (r: { runId: string; stage: { id: string; attempt: number } }) =>
+  `${r.runId}\u0000${r.stage.id}\u0000${r.stage.attempt}`;
+const sameFence = (a: Fence, b: Fence) =>
+  a.stream === b.stream &&
+  a.holder === b.holder &&
+  a.epoch === b.epoch &&
+  a.generation === b.generation;
+
+export async function startWorker(
+  args: WorkerArgs,
+  rt: WorkerRuntime,
+): Promise<{ ok: true; started: WorkerStarted } | { ok: false; message: string }> {
+  const env = rt.env ?? process.env;
+  const host = rt.host ?? hostname;
+  const stateDir = args.stateDir
+    ? resolve(rt.cwd, args.stateDir)
+    : join(defaultStateDir(rt.cwd), "worker");
+  try {
+    prepareDir(stateDir);
+  } catch (error) {
+    return {
+      ok: false,
+      message: `cannot create the state directory ${stateDir}: ${String(error)}`,
+    };
+  }
+  const coordinator: PeerAddress =
+    args.coordinator.transport === "unix"
+      ? { transport: "unix", socketPath: resolve(rt.cwd, args.coordinator.socketPath) }
+      : args.coordinator;
+
+  // Who this worker is, and how it reaches its coordinator.
+  let node: NodeId;
+  let transport: PeerTransport;
+  if (coordinator.transport === "unix") {
+    node = unixNode(stateDir, args.node, host);
+    transport = rt.transport ?? unixTransport({ node });
+  } else if (coordinator.transport === "tailnet") {
+    const net =
+      rt.net ?? createNetClient({ socketPath: resolve(rt.cwd, args.tailnetSocket as string) });
+    const status = await net.status();
+    const self = status.ok ? status.value.self : undefined;
+    if (!self)
+      return {
+        ok: false,
+        message: `factory-net isn't on the tailnet${status.ok ? "" : ` (${status.error.message})`}: start factory-net node first`,
+      };
+    node = self.hostName;
+    transport =
+      rt.transport ??
+      tailnetTransport({ net, node, ...(coordinator.port ? { port: coordinator.port } : {}) });
+  } else
+    return {
+      ok: false,
+      message: "a worker reaches its coordinator over a Unix socket or the tailnet",
+    };
+
+  // The worker protocol, with the lease's model token kept for its attempt.
+  const client = workerClient({ transport, coordinator });
+  const tokens = new Map<string, { token: string; fence: Fence }>();
+  let welcomed: WorkerWelcome | undefined;
+  const forget = (fence: Fence) => {
+    for (const [key, held] of tokens) if (sameFence(held.fence, fence)) tokens.delete(key);
+  };
+  const service: WorkerService = {
+    async hello(worker, hello) {
+      const r = await client.hello(worker, hello);
+      if (r.ok) {
+        const first = welcomed === undefined;
+        welcomed = r.value;
+        if (first) {
+          if (args.readyJson)
+            rt.out(
+              `${JSON.stringify({ event: "ready", node, coordinator: r.value.coordinator, pools: r.value.pools, version: VERSION })}\n`,
+            );
+          rt.out(
+            `factory worker: ${node} follows ${r.value.coordinator} at ${showAddress(coordinator)}, serving ${r.value.pools.join(", ")}${r.value.tags.length ? ` (tags ${r.value.tags.join(", ")})` : ""}\n`,
+          );
+        }
+      }
+      return r;
+    },
+    async claim(worker, claim, signal) {
+      const r = await client.claim(worker, claim, signal);
+      if (r.ok && r.value) {
+        const { request, access, lease } = r.value;
+        if (access.model)
+          tokens.set(attemptKey(request), { token: access.model.token, fence: lease.fence });
+        rt.out(
+          `factory worker: running ${request.runId} ${request.stage.id} attempt ${request.stage.attempt} (lease ${lease.leaseId})\n`,
+        );
+      }
+      return r;
+    },
+    renew: (worker, fence) => client.renew(worker, fence),
+    pushes: (worker, fence) => client.pushes(worker, fence),
+    async report(worker, fence, report) {
+      const r = await client.report(worker, fence, report);
+      if (r.ok || r.error.code !== "unavailable") forget(fence);
+      if (r.ok)
+        rt.out(
+          `factory worker: reported ${r.value.leaseId} (${report.outcome.kind}${r.value.duplicate ? ", already recorded" : ""})\n`,
+        );
+      return r;
+    },
+    async release(worker, fence, reason) {
+      const r = await client.release(worker, fence, reason);
+      forget(fence);
+      return r;
+    },
+  };
+
+  // Where this host reaches the model proxy: the relay's `/model`, or the coordinator's own.
+  const modelProxyUrl = () => {
+    if (args.relay) return `${args.relay}/model`;
+    if (args.modelProxy) return args.modelProxy;
+    return coordinator.transport === "unix"
+      ? coordinatorInfoBeside(coordinator.socketPath)?.modelProxy
+      : undefined;
+  };
+
+  const local = directoryBlobStore(join(stateDir, "blobs"));
+  const remote = leaseBlobs({ transport, coordinator });
+  let runner: WorkerRunner | undefined;
+  const runnerOf = () => {
+    if (!runner) throw new Error("the worker runner isn't built yet");
+    return runner;
+  };
+  // The runner's own adapters: the lease's session, and blobs under the lease.
+  const git: GitProxy = {
+    open: (request) => runnerOf().gitProxy.open(request),
+    pushes: (sessionId) => runnerOf().gitProxy.pushes(sessionId),
+    close: (sessionId) => runnerOf().gitProxy.close(sessionId),
+  };
+  const blobs: BlobStore = {
+    put: (content, mediaType) => (runnerOf().blobs() ?? local).put(content, mediaType),
+    get: (hash) => (runnerOf().blobs() ?? local).get(hash),
+  };
+  const context: WorkerExecutorContext = {
+    node,
+    git,
+    blobs,
+    token: (request) => tokens.get(attemptKey(request))?.token,
+    modelProxyUrl,
+  };
+
+  const sandboxes = agentSandboxes({
+    devLocal: args.devUnsafeLocalSandbox === true,
+    ...(rt.gateway ? { gateway: rt.gateway } : {}),
+    env,
+    ...(rt.localProvider ? { localProvider: rt.localProvider } : {}),
+  });
+  const executor: AgentStageExecutor =
+    rt.executor?.(context) ??
+    laneExecutor({
+      sandboxes,
+      modelProxyUrl,
+      async token(request) {
+        const token = context.token(request);
+        if (!token) throw new Error("the coordinator granted this lease no model token");
+        return token;
+      },
+      deps: {
+        gitProxy: git,
+        // The coordinator's git proxy adds the forge credential: a worker never holds one.
+        gitCredential: async () => ({
+          ok: false,
+          error: { code: "credential_unavailable", message: "a worker holds no forge credential" },
+        }),
+        blobs,
+        skills: rt.skills ?? createGitSkillFetcher(),
+      } satisfies Omit<AgentStageDeps, "sandboxes" | "modelProxyUrl" | "egress" | "harnesses">,
+      ...(rt.harnesses ? { harnesses: rt.harnesses } : {}),
+    });
+  const providers = [...(rt.executor ? (rt.providers ?? sandboxes.types) : sandboxes.types)];
+  if (providers.length === 0) {
+    await sandboxes.close?.();
+    return {
+      ok: false,
+      message:
+        "this worker has no sandbox provider: install Docker with the egress gateway image, configure an SSH pool, or (development only) pass --dev-unsafe-local-sandbox",
+    };
+  }
+  if (args.devUnsafeLocalSandbox)
+    rt.err(
+      "factory worker: --dev-unsafe-local-sandbox: agents run on this machine without isolation, as you, with your files and network. Use it only for development.\n",
+    );
+
+  runner = createWorkerRunner({
+    service,
+    worker: node,
+    executor,
+    hello: {
+      protocol: 1,
+      version: VERSION,
+      pools: args.pools,
+      providers,
+      harnesses: HARNESSES,
+      capacity: { agents: args.capacity },
+    },
+    outbox: fileOutbox(join(stateDir, "outbox")),
+    leaseBlobs: { local, remote },
+    ...(args.relay
+      ? { gitRemote: (url: string) => relayGitRemote(url, args.relay as string) }
+      : {}),
+    ...(rt.clocks ? { clocks: rt.clocks } : {}),
+    ...(rt.claimWaitMs === undefined ? {} : { claimWaitMs: rt.claimWaitMs }),
+    ...(rt.retryMs === undefined ? {} : { retryMs: rt.retryMs }),
+    onError: (error) =>
+      rt.err(`factory worker: ${error instanceof Error ? error.message : String(error)}\n`),
+  });
+  const stop = new AbortController();
+  const done = runner.run(stop.signal).finally(() => sandboxes.close?.());
+  let closing: Promise<void> | undefined;
+  return {
+    ok: true,
+    started: {
+      node,
+      coordinator,
+      runner,
+      welcome: () => welcomed,
+      done,
+      close() {
+        closing ??= (async () => {
+          stop.abort();
+          await done;
+        })();
+        return closing;
+      },
+    },
+  };
+}
+
+/** Runs `factory worker` until `rt.stop` resolves. Returns the exit code. */
+export async function worker(args: WorkerArgs, rt: WorkerRuntime): Promise<number> {
+  const result = await startWorker(args, rt);
+  if (!result.ok) {
+    rt.err(`factory worker: ${result.message}\n`);
+    return 1;
+  }
+  const s = result.started;
+  rt.out(
+    `factory worker: ${s.node} connecting to ${showAddress(s.coordinator)}. Press Ctrl+C to stop.\n`,
+  );
+  const signal = await Promise.race([rt.stop, s.done.then(() => "stopped")]);
+  rt.out(`factory worker: ${signal}, handing running attempts back\n`);
+  await s.close();
+  rt.out("factory worker: stopped\n");
+  return 0;
+}

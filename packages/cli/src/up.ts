@@ -15,6 +15,7 @@ import {
   startServer,
 } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
+import { ownerSocketPath } from "./coordinator-identity.ts";
 import {
   checkoutRoot,
   type InstallPathOptions,
@@ -22,10 +23,16 @@ import {
   isCompiled,
 } from "./install-paths.ts";
 import { VERSION } from "./main.ts";
-import { type AgentsRuntime, type AgentsStarted, prepareAgents } from "./up-agents.ts";
+import {
+  type AgentsRuntime,
+  type AgentsStarted,
+  prepareAgents,
+  WORKFLOW_NODE,
+} from "./up-agents.ts";
 import type { UpArgs } from "./up-args.ts";
 import { gatewayBuild } from "./up-docker-gateway.ts";
 import { findFactoryNet } from "./up-git-proxy.ts";
+import { planServeWorkers, type ServeWorkersPlan, showAddress } from "./up-serve-workers.ts";
 import { prepareVerify, type VerifyRuntime } from "./up-verify.ts";
 
 export interface UpRuntime {
@@ -174,7 +181,23 @@ export async function startUp(
   };
 
   try {
-    source = await coreSource(store, { node: args.demo ? "demo" : "local", owner });
+    // A team's coordinator: its identity first, so every engine on the store carries it (the
+    // server's own engine writes as the workflow engine's node, under the same identity).
+    let plan: ServeWorkersPlan | undefined;
+    if (args.agents && args.serveWorkers) {
+      try {
+        plan = planServeWorkers(args, dirname(storePath), rt.cwd, rt.agents?.serveWorkers);
+      } catch (error) {
+        await cleanup();
+        return { ok: false, message: String((error as Error)?.message ?? error) };
+      }
+    }
+    source = await coreSource(
+      store,
+      plan
+        ? { node: WORKFLOW_NODE, owner, identity: plan.identity }
+        : { node: args.demo ? "demo" : "local", owner },
+    );
     const warn = (message: string) => rt.err(`factory up: ${message}\n`);
     if (args.agents) {
       const root = dirname(defaultStateDir(rt.cwd));
@@ -201,6 +224,7 @@ export async function startUp(
           version: VERSION,
           rt: rt.agents ?? {},
           warn,
+          ...(plan ? { plan } : {}),
         });
       } catch (error) {
         await cleanup();
@@ -258,6 +282,10 @@ export async function startUp(
           : {}),
         serve: rt.serve,
         source,
+        // A team's coordinator: the owner's socket, and the directory, its changes and the nodes.
+        ...(agents?.team
+          ? { ownerSocket: ownerSocketPath(dirname(storePath)), team: agents.team }
+          : {}),
         version: VERSION,
         me: owner,
         port: args.port,
@@ -373,6 +401,11 @@ export async function up(args: UpArgs, rt: UpRuntime): Promise<number> {
     ...(s.agents
       ? [
           `  agents:  ${s.agents.factory.workflows.map((w) => `${w.pin.name}@${w.pin.version}`).join(", ")}; model proxy ${s.agents.modelProxy.url} (${s.agents.modelProxy.providers.join(", ") || "no keys"})`,
+        ]
+      : []),
+    ...(s.agents?.serving
+      ? [
+          `  workers: coordinator ${s.agents.serving.identity.coordinator}, serving ${s.agents.serving.addresses.map(showAddress).join(" and ")}; agents run only on workers: factory worker --coordinator ${showAddress(s.agents.serving.addresses[0] as Parameters<typeof showAddress>[0])} --pool <name>`,
         ]
       : []),
     s.webDir

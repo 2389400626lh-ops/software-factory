@@ -46,8 +46,14 @@ export function run(argv: readonly string[], io: Io): Outcome {
         stderr: "factory: github-app runs only from the factory binary\n",
       };
     case "up":
-      // Long-running and asynchronous: bin.ts starts it with up() from up.ts.
-      return { code: 2, stdout: "", stderr: "factory: `up` runs only from the factory binary\n" };
+    case "worker":
+    case "replica":
+      // Long-running and asynchronous: bin.ts starts them with up(), worker() and replica().
+      return {
+        code: 2,
+        stdout: "",
+        stderr: `factory: \`${parsed.command}\` runs only from the factory binary\n`,
+      };
     case "init":
     case "schemas": {
       let stdout = "";

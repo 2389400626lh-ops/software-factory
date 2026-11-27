@@ -1,15 +1,61 @@
-/** Harness factories over the exec drivers (packages/harness). */
+/**
+ * Harness factories over the exec drivers (packages/harness), and the check that a session a
+ * later attempt resumes can move to that attempt's sandbox.
+ */
 import {
   claudeCodeProtocol,
   codexProtocol,
   createExecDriver,
   type ExecDriverOptions,
   type ExecProtocol,
+  type HarnessDriver,
+  harnessError,
   opencodeProtocol,
   piProtocol,
   sandboxProcessRunner,
 } from "@agentrail/harness";
 import type { HarnessFactory } from "./executor.ts";
+
+/**
+ * Whether a later attempt can resume this driver's sessions (P2-R1b L15). Every attempt runs in a
+ * new sandbox, and in Phase 2 on whichever worker claims it, so a session resumes only when it
+ * travels with its native state files or lives server-side. OpenCode 1.2+ keeps its sessions in
+ * a local SQLite database the resume bundle doesn't carry, so its capabilities say `none`.
+ */
+export function resumesAcrossSandboxes(driver: HarnessDriver): boolean {
+  const { sessions } = driver.capabilities();
+  return sessions.supportsResume && sessions.resumeAcrossSandboxes !== "none";
+}
+
+/**
+ * The driver, unless its sessions can't resume in another sandbox: then one whose `resume` answers
+ * `resume_mismatch`, so the agent stage starts a fresh session with the whole prompt (which
+ * carries the answer or the feedback) instead of resuming a session that isn't there.
+ */
+export function acrossSandboxes(driver: HarnessDriver): HarnessDriver {
+  if (resumesAcrossSandboxes(driver)) return driver;
+  return {
+    id: driver.id,
+    harness: driver.harness,
+    capabilities: () => driver.capabilities(),
+    start: (spec) => driver.start(spec),
+    resume: async () => ({
+      ok: false,
+      error: harnessError(
+        "resume_mismatch",
+        `${driver.harness} sessions can't be resumed in another sandbox; starting a new session`,
+      ),
+    }),
+  };
+}
+
+/** A harness factory whose drivers resume only across sandboxes they can (`acrossSandboxes`). */
+export function resumableHarness(factory: HarnessFactory): HarnessFactory {
+  return async (context) => {
+    const built = await factory(context);
+    return built.ok ? { ok: true, value: acrossSandboxes(built.value) } : built;
+  };
+}
 
 /** Factory defaults used both for the harness command and the run's model grant. */
 export function defaultHarnessModel(harness: string): string | undefined {
@@ -32,11 +78,13 @@ export function execHarness(
 ): HarnessFactory {
   return async ({ sandbox, root }) => ({
     ok: true,
-    value: createExecDriver({
-      protocol,
-      runner: sandboxProcessRunner(sandbox, { root }),
-      ...options,
-    }),
+    value: acrossSandboxes(
+      createExecDriver({
+        protocol,
+        runner: sandboxProcessRunner(sandbox, { root }),
+        ...options,
+      }),
+    ),
   });
 }
 

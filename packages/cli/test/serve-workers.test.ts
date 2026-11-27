@@ -1,0 +1,451 @@
+/**
+ * `factory up --serve-workers` and `factory worker` across processes (ADR-0014's and ADR-0018's
+ * P2-20 conditions), on recorded data: the coordinator and its workers are real processes on one
+ * machine, over the coordinator's Unix socket, with the stand-ins in serve-workers/support.ts.
+ */
+import { execFileSync, spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { join } from "node:path";
+import {
+  API_ROUTES,
+  type NodesResponse,
+  type RunDetailResponse,
+  TEAM_API_ROUTES,
+} from "@agentrail/contracts";
+import { send } from "@agentrail/net";
+import { afterEach, describe, expect, it } from "vitest";
+import { nodeCommand } from "../src/node.ts";
+import { type ReplicaStarted, replicaServer, startReplica } from "../src/replica.ts";
+import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
+import {
+  crossProcessHarness,
+  DONE,
+  eventsOf,
+  type Harness,
+  type Line,
+} from "./serve-workers/support.ts";
+
+const sqliteOpen = (
+  process.versions.bun
+    ? await import("@agentrail/store/sqlite-bun")
+    : await import("@agentrail/store/sqlite-node")
+).open;
+
+let h: Harness | undefined;
+let replicas: ReplicaStarted[] = [];
+
+afterEach(async () => {
+  for (const r of replicas) await r.close();
+  replicas = [];
+  await h?.close();
+  h = undefined;
+});
+
+async function replicaOf(
+  harness: Harness,
+  rebuild = false,
+  https?: { origin: string; stateDir: string; ca: Buffer },
+) {
+  const started = await startReplica(
+    {
+      coordinator: https
+        ? { transport: "https", origin: https.origin }
+        : { transport: "unix", socketPath: harness.socket },
+      stateDir: https?.stateDir ?? join(harness.dir, "replica"),
+      ...(https ? {} : { node: "laptop-replica" }),
+      rebuild,
+      port: 0,
+    },
+    {
+      cwd: harness.dir,
+      out: () => {},
+      err: () => {},
+      stop: new Promise(() => {}),
+      sqlite: sqliteOpen,
+      // The replica's owner-only server, on the owner socket in its state directory.
+      serve: replicaServer({
+        serve: process.versions.bun
+          ? (await import("@agentrail/server/serve-bun")).serveBun
+          : (await import("@agentrail/server/serve-node")).serveNode,
+        owner: { kind: "user", id: "tester.owner" },
+        port: 0,
+      }),
+      waitMs: 500,
+      backoffMs: { first: 50, most: 500 },
+      ...(https ? { ca: https.ca } : {}),
+    },
+  );
+  if (!started.ok) throw new Error(started.message);
+  replicas.push(started.started);
+  return started.started;
+}
+
+const hasOpenssl = spawnSync("openssl", ["version"]).status === 0;
+
+/** A self-signed certificate for 127.0.0.1, as P2-23's own test makes one. */
+function selfSigned(dir: string) {
+  const config = join(dir, "openssl.cnf");
+  writeFileSync(
+    config,
+    "[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=localhost\n[ext]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n",
+  );
+  execFileSync(
+    "openssl",
+    ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-config", config, "-days", "1"].concat([
+      "-keyout",
+      join(dir, "tls.key"),
+      "-out",
+      join(dir, "tls.crt"),
+    ]),
+    { stdio: "ignore" },
+  );
+  return { cert: join(dir, "tls.crt"), key: join(dir, "tls.key") };
+}
+
+/** A port free on 127.0.0.1 now. */
+const freePort = () =>
+  new Promise<number>((resolve, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      server.close(() => resolve(typeof address === "object" && address ? address.port : 0));
+    });
+  });
+
+/** GET on an owner socket: the coordinator's, or (`socket`) a replica's. */
+async function ownerGet<T>(harness: Harness, path: string, socket?: string): Promise<T> {
+  const r = await send({
+    socketPath: socket ?? join(harness.stateDir, "owner.sock"),
+    method: "GET",
+    path,
+    headers: { ...OWNER_SOCKET_HEADERS },
+    timeoutMs: 10_000,
+  });
+  if (!r.ok) throw new Error(r.error.message);
+  return JSON.parse(new TextDecoder().decode(r.value.body)) as T;
+}
+
+/** A replica's view of a run, folded by its own engine from the commits it ingested. */
+async function replicaRun(r: ReplicaStarted, runId: string) {
+  const core = r.log.core() as unknown as {
+    projections(stream: string): Promise<{ run: { status: string } | null }>;
+  };
+  return (await core.projections(`run:${runId}`)).run;
+}
+
+const finished = (status: string) => status === "succeeded";
+
+/** Polls the run's detail until it has finished. */
+const runFinished = (harness: Harness, runId: string) =>
+  harness.until(
+    () => harness.detail(runId),
+    (d: RunDetailResponse) => finished(d.run.status),
+    `run ${runId} finished`,
+    120_000,
+  );
+
+const statuses = (d: RunDetailResponse) =>
+  eventsOf(d, "run.status_changed").map((e) => (e.payload as { to: string }).to);
+const grantedTo = (d: RunDetailResponse) =>
+  eventsOf(d, "lease.granted").map((e) => (e.payload as { worker: string }).worker);
+const probeOf = (runId: string, after: number, match: (l: Line) => boolean) => (l: Line) =>
+  l.event === "probe" && l.runId === runId && (l.at as number) > after && match(l);
+
+describe("factory up --serve-workers with workers in other processes", () => {
+  it("runs a labelled issue's attempt on a worker, with one pull request and one comment", async () => {
+    h = await crossProcessHarness();
+    await h.coordinator({ ttlMs: 6000, heartbeatMs: 1000 });
+    const w = await h.worker("a");
+    const issue = h.issue("Add a note");
+    const runId = await h.runOf(issue.number);
+    const done = await runFinished(h, runId);
+    // The attempt ran on the worker, under its lease, with the lease's model token.
+    expect(
+      eventsOf(done, "lease.granted").map((e) => (e.payload as { worker: string }).worker),
+    ).toEqual(["worker-a"]);
+    expect(w.lines.find((l) => l.event === "model" && l.runId === runId)).toMatchObject({
+      status: 200,
+    });
+    expect(h.pullsOf(runId)).toHaveLength(1);
+    expect(h.doneComments(issue.number)).toHaveLength(1);
+  }, 180_000);
+
+  it("a worker killed mid-attempt: the run shows stalled, then finishes on another worker with one pull request", async () => {
+    h = await crossProcessHarness();
+    await h.coordinator({ ttlMs: 3000, heartbeatMs: 1000 });
+    const a = await h.worker("a", "hang");
+    const issue = h.issue("Survive a crash");
+    const runId = await h.runOf(issue.number);
+    await a.waitFor((l) => l.event === "session" && l.runId === runId, "worker a's session");
+    await a.kill();
+    await h.worker("b");
+    const done = await runFinished(h, runId);
+    expect(grantedTo(done)).toEqual(["worker-a", "worker-b"]);
+    expect(eventsOf(done, "lease.expired")).toHaveLength(1);
+    expect(statuses(done)).toContain("stalled");
+    expect(statuses(done).at(-1)).toBe("succeeded");
+    expect(h.pullsOf(runId)).toHaveLength(1);
+    expect(h.doneComments(issue.number)).toHaveLength(1);
+  }, 180_000);
+
+  it("a coordinator restart with an attempt running and a comment in flight: one pull request and one comment each", async () => {
+    h = await crossProcessHarness();
+    const timing = { ttlMs: 12_000, heartbeatMs: 2000, monotonicScale: 100 };
+    let c = await h.coordinator(timing);
+    const w = await h.worker("a", "wait");
+    // The first run goes through to its comment, which GitHub commits and never answers.
+    const held = h.holdComment((body) => body.includes(DONE));
+    const one = h.issue("First");
+    const first = await h.runOf(one.number);
+    await h.release(first);
+    // The second run's attempt is running on the worker meanwhile.
+    const two = h.issue("Second");
+    const second = await h.runOf(two.number);
+    await w.waitFor((l) => l.event === "session" && l.runId === second, "the second attempt");
+    await held;
+    // The coordinator dies with the comment in flight, and comes back within the lease's TTL.
+    await c.kill();
+    h.dropHeld();
+    c = await h.coordinator(timing);
+    const back = Date.now();
+    // The running attempt's model token works again: its record outlived the coordinator.
+    await w.waitFor(
+      probeOf(second, back, (l) => l.model === 200),
+      "the lease's model token working after the restart",
+    );
+    await h.release(second);
+    const [d1, d2] = [await runFinished(h, first), await runFinished(h, second)];
+    // The comment was delivered again after the restart, looked for its marker first, and
+    // found the one GitHub had committed.
+    expect(h.doneComments(one.number)).toHaveLength(1);
+    const commentStarts = eventsOf(d1, "effect.started").filter((e) => {
+      const p = e.payload as { effect: string; idempotencyKey: string };
+      return p.effect === "github.comment" && !p.idempotencyKey.includes(":issue-status:");
+    });
+    expect(commentStarts.length).toBeGreaterThanOrEqual(2);
+    expect(h.pullsOf(first)).toHaveLength(1);
+    // The running attempt kept its lease across the restart: granted once, never expired.
+    expect(grantedTo(d2)).toEqual(["worker-a"]);
+    expect(eventsOf(d2, "lease.expired")).toHaveLength(0);
+    expect(h.pullsOf(second)).toHaveLength(1);
+    expect(h.doneComments(two.number)).toHaveLength(1);
+  }, 240_000);
+
+  it("a coordinator down longer than a lease: the worker's git session lapses on the git proxy's clock alone", async () => {
+    h = await crossProcessHarness();
+    const timing = { ttlMs: 3000, heartbeatMs: 1000 };
+    const c = await h.coordinator(timing);
+    const a = await h.worker("a", "hang");
+    const issue = h.issue("Outlast the coordinator");
+    const runId = await h.runOf(issue.number);
+    await a.waitFor(
+      probeOf(runId, 0, (l) => l.git === true && l.model === 200),
+      "the lease's session and token working",
+    );
+    const session = String(
+      (await a.waitFor((l) => l.event === "session" && l.runId === runId, "the session")).id,
+    );
+    const killed = Date.now();
+    await c.kill();
+    // The model proxy runs in the coordinator's process: it serves nothing once that stops.
+    await a.waitFor(
+      probeOf(runId, killed, (l) => l.model !== 200),
+      "the model token refused",
+    );
+    // The git session works until its own expiry (the lease's, plus one TTL), then lapses on
+    // the git proxy's clock, with no coordinator to revoke it.
+    await a.waitFor(
+      probeOf(runId, killed, (l) => l.git === true),
+      "the session still working",
+    );
+    const lapsed = await a.waitFor(
+      probeOf(runId, killed, (l) => l.git === false),
+      "the session lapsed",
+      30_000,
+    );
+    expect((lapsed.at as number) - killed).toBeLessThan(2 * timing.ttlMs + 3000);
+    expect(h.proxy.sessions.get(session)).toMatchObject({ lapsed: true, closed: false });
+    // Back again: the sweep records the stall, and the attempt runs again elsewhere.
+    await a.kill();
+    await h.coordinator(timing);
+    await h.worker("b");
+    const done = await runFinished(h, runId);
+    expect(statuses(done)).toContain("stalled");
+    expect(grantedTo(done)).toEqual(["worker-a", "worker-b"]);
+    expect(h.pullsOf(runId)).toHaveLength(1);
+  }, 180_000);
+
+  it("a laptop worker offline past its deadline stops, and its late report is refused and recorded as a conflict", async () => {
+    h = await crossProcessHarness();
+    await h.coordinator({ ttlMs: 3000, heartbeatMs: 1000 });
+    const a = await h.worker("a", "wait");
+    const issue = h.issue("Sleep through it");
+    const runId = await h.runOf(issue.number);
+    await a.waitFor((l) => l.event === "session" && l.runId === runId, "worker a's session");
+    // The laptop goes to sleep holding the lease; another worker is granted the attempt.
+    a.child.kill("SIGSTOP");
+    const b = await h.worker("b", "wait");
+    await b.waitFor((l) => l.event === "session" && l.runId === runId, "worker b's session");
+    // Back online: past its own deadline, it stops at once and reports what it has, which the
+    // coordinator refuses and records as the attempt having run twice.
+    a.child.kill("SIGCONT");
+    const conflicted = await h.until(
+      () => h?.detail(runId) as Promise<RunDetailResponse>,
+      (d) => eventsOf(d, "lease.conflict_detected").length > 0,
+      "the conflict recorded",
+    );
+    expect(eventsOf(conflicted, "lease.conflict_detected")).toHaveLength(1);
+    await h.release(runId);
+    const done = await runFinished(h, runId);
+    expect(grantedTo(done)).toEqual(["worker-a", "worker-b"]);
+    expect(eventsOf(done, "lease.conflict_detected")).toHaveLength(1);
+    expect(h.pullsOf(runId)).toHaveLength(1);
+  }, 180_000);
+
+  it("a replica copies the coordinator's log commit by commit, follows it live, and --rebuild starts it over", async () => {
+    h = await crossProcessHarness();
+    await h.coordinator({ ttlMs: 6000, heartbeatMs: 1000 });
+    await h.worker("a");
+    const one = h.issue("Copied later");
+    const first = await h.runOf(one.number);
+    await runFinished(h, first);
+    // A new replica copies the history, binding the coordinator it found there.
+    const r = await replicaOf(h);
+    await h.until(
+      async () => r.replicator.status(),
+      (s) => s.state === "tailing",
+      "the replica tailing",
+    );
+    expect((await replicaRun(r, first))?.status).toBe("succeeded");
+    // Its owner reads it on the replica's own owner socket, offline or not.
+    const replicaSocket = join(h.dir, "replica", "owner.sock");
+    expect(await ownerGet(h, API_ROUTES.health, replicaSocket)).toMatchObject({
+      node: { role: "replica" },
+    });
+    const served = await h.until(
+      () =>
+        ownerGet<{ id: string; status: string }[]>(h as Harness, API_ROUTES.runs, replicaSocket),
+      (runs) => runs.some((run) => run.id === first && run.status === "succeeded"),
+      "the replica serving the run",
+    );
+    expect(served.map((run) => run.id)).toContain(first);
+    const authority = await r.log.authority();
+    expect(authority).toMatchObject({
+      state: "replica",
+      following: { key: "machine:test-coordinator", writer: "workflow" },
+    });
+    // A later run arrives commit by commit while it tails.
+    const two = h.issue("Copied live");
+    const second = await h.runOf(two.number);
+    await runFinished(h, second);
+    await h.until(
+      () => replicaRun(r, second),
+      (run) => run?.status === "succeeded",
+      "the replica holding the second run",
+    );
+    // `--rebuild` exports the old copy, then copies the coordinator's log from the start.
+    await r.close();
+    replicas = [];
+    const again = await replicaOf(h, true);
+    expect(again.rebuilt?.exported).toBeGreaterThan(0);
+    await h.until(
+      () => replicaRun(again, second),
+      (run) => run?.status === "succeeded",
+      "the rebuilt replica holding the runs",
+    );
+  }, 180_000);
+
+  it("factory team init on the owner socket starts the directory in the run engine, and it replicates", async () => {
+    h = await crossProcessHarness();
+    await h.coordinator({ ttlMs: 6000, heartbeatMs: 1000 });
+    await h.worker("a");
+    const r = await replicaOf(h);
+    const init = await postOwner(join(h.stateDir, "owner.sock"), TEAM_API_ROUTES.users, {
+      kind: "initialize",
+      id: "tester.owner",
+      github: { kind: "github", login: "tester", id: 4242 },
+    });
+    expect(init).toMatchObject({ ok: true, value: { status: 202 } });
+    h.readAsOwner();
+    // The owner socket is the directory's admin now.
+    expect(await ownerGet(h, API_ROUTES.me)).toMatchObject({
+      id: "tester.owner",
+      via: "owner_socket",
+    });
+    // The node list shows the worker and the replica, as the coordinator heard from them.
+    const nodes = await ownerGet<NodesResponse>(h, TEAM_API_ROUTES.nodes);
+    const listed = (nodes as { nodes?: { id: string; roles: string[] }[] }).nodes ?? nodes;
+    expect(listed).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "worker-a", roles: ["worker"] }),
+        expect.objectContaining({ id: "laptop-replica", roles: ["worker", "replica"] }),
+      ]),
+    );
+    // The replica copies the directory too: its engine runs the same domains.
+    await h.until(
+      async () =>
+        (
+          (await (
+            r.log.core() as unknown as {
+              projections(s: string): Promise<{ directory: { owner: string } | null }>;
+            }
+          ).projections("directory")) as { directory: { owner: string } | null }
+        ).directory,
+      (d) => d?.owner === "tester.owner",
+      "the replica holding the directory",
+    );
+    // Runs still go through: the run decider reads the directory in its transaction now.
+    const issue = h.issue("After the team");
+    const runId = await h.runOf(issue.number);
+    await runFinished(h, runId);
+    expect(h.pullsOf(runId)).toHaveLength(1);
+  }, 180_000);
+
+  (hasOpenssl ? it : it.skip)(
+    "a replica joined with a device key follows the coordinator over HTTPS, with no tailnet",
+    async () => {
+      h = await crossProcessHarness();
+      const tls = selfSigned(h.dir);
+      const port = await freePort();
+      await h.coordinator({
+        ttlMs: 6000,
+        heartbeatMs: 1000,
+        extra: { httpsPort: port, tlsCert: tls.cert, tlsKey: tls.key },
+      });
+      await h.worker("a");
+      const init = await postOwner(join(h.stateDir, "owner.sock"), TEAM_API_ROUTES.users, {
+        kind: "initialize",
+        id: "tester.owner",
+        github: { kind: "github", login: "tester", id: 4242 },
+      });
+      expect(init).toMatchObject({ ok: true, value: { status: 202 } });
+      h.readAsOwner();
+      const issue = h.issue("Over HTTPS");
+      const runId = await h.runOf(issue.number);
+      await runFinished(h, runId);
+      // The owner mints a join token on the coordinator's node-admin socket; the laptop joins.
+      const token = await nodeCommand(
+        { kind: "token", role: "replica", pools: [], stateDir: h.stateDir },
+        { cwd: h.dir },
+      );
+      expect(token).toMatchObject({ code: 0 });
+      const origin = `https://127.0.0.1:${port}`;
+      const laptop = join(h.dir, "laptop");
+      const ca = readFileSync(tls.cert);
+      const joined = await nodeCommand(
+        { kind: "join", origin, token: token.stdout.trim(), stateDir: laptop },
+        { cwd: h.dir, ca },
+      );
+      expect(joined).toMatchObject({ code: 0 });
+      const r = await replicaOf(h, false, { origin, stateDir: laptop, ca });
+      await h.until(
+        () => replicaRun(r, runId),
+        (run) => run?.status === "succeeded",
+        "the HTTPS replica holding the run",
+      );
+    },
+    180_000,
+  );
+});
