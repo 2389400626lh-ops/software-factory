@@ -1,0 +1,492 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { McpGrant } from "@agentrail/contracts";
+import { SandboxError, type SandboxSpec } from "@agentrail/sandbox";
+import type { AgentStageDeps } from "../../agent-stage/src/executor.ts";
+import { gatewayMcpServers } from "../../agent-stage/src/harnesses.ts";
+import { bindMcpSandbox } from "../../agent-stage/src/sandbox-spec.ts";
+import {
+  type AllowedServer,
+  type Broker,
+  createFileReplayCache,
+  createFileRunStore,
+  createLeaseBroker,
+  createRunRegistry,
+  createSigningKeyRing,
+  exportPrivateKeyPem,
+  type GrantVault,
+  generateSigningKey,
+  keyResolver,
+  mintRunToken,
+  publicJwks,
+  requiredConnections,
+  type SigningKey,
+  serve,
+  type UpstreamResource,
+} from "../../broker/src/index.ts";
+import { type ConnectionHost, connectionHandler } from "../../broker/src/oauth-handler.ts";
+import { type GatewayDeployment, superviseGateway } from "../../mcp-gateway/src/index.ts";
+import { allowedOutboundUrl } from "../../net/src/outbound.ts";
+import { type OutboundTransport, outboundTransport } from "../../net/src/outbound-transport.ts";
+import type { ResolveSandboxSecret } from "../../sandbox/src/gateway.ts";
+import type { AgentStageRequest } from "../../workflow/src/contract.ts";
+import type { LeaseAccess } from "../../workflow/src/dispatch.ts";
+import type { PreflightOptions } from "../../workflow/src/preflight.ts";
+import { type McpGatewayRuntime, openMcpDockerRuntime } from "./up-mcp-docker.ts";
+import { openMcpTlsFront, waitForMcpGateway } from "./up-mcp-http.ts";
+
+const RUN_ISSUER = "https://coordinator.factory.internal";
+const BROKER_ISSUER = "https://broker.factory.internal";
+const AUDIENCE = "https://gateway.factory.internal";
+const CLIENT_ID = "factory-mcp-gateway";
+const RUN_JWKS = "/run-jwks.json";
+
+type Binding = NonNullable<SandboxSpec["secretBindings"]>[number];
+
+export type McpUpstream = UpstreamResource & {
+  server: string;
+  scopes: readonly string[];
+  endpoint?: string;
+  additionalOrigins?: readonly string[];
+};
+
+export type McpWireOptions = {
+  stateDir: string;
+  team: string;
+  /** The durable authorization-server identity used during onboarding and refresh. */
+  clientKey: SigningKey;
+  /** The coordinator's durable grant vault and issuance journal. */
+  vault: GrantVault;
+  /** Deploy the union of the configured profiles' MCP grants. */
+  grants: readonly McpGrant[];
+  upstreams: readonly McpUpstream[];
+  actor?: NonNullable<PreflightOptions["actor"]>;
+  connectionsChanged?(): Promise<unknown>;
+  onError?(error: Error): void;
+  connections?: {
+    clientUrl?: string;
+    authorize: ConnectionHost["authorize"];
+  };
+  gateway?: McpGatewayRuntime;
+  gatewayKey?: SigningKey;
+  transport?: OutboundTransport;
+  /** Epoch milliseconds, as in the dispatcher. */
+  now?: () => number;
+};
+
+export type McpAttemptLease = {
+  id: string;
+  grantedAt: number;
+  expiresAt: number;
+  cap: number;
+};
+
+function deployUpstreams(input: readonly McpUpstream[]) {
+  const byName = new Map<string, McpUpstream>();
+  const resources = new Set<string>();
+  for (const upstream of input) {
+    const { server, resource, endpoint, issuer, tokenEndpoint, revocationEndpoint } = upstream;
+    if (
+      byName.has(server) ||
+      resources.has(resource) ||
+      ![
+        resource,
+        endpoint ?? resource,
+        issuer,
+        tokenEndpoint,
+        ...(revocationEndpoint ? [revocationEndpoint] : []),
+      ].every((value) => allowedOutboundUrl(new URL(value)))
+    )
+      throw new TypeError("Invalid or duplicate MCP upstream");
+    resources.add(resource);
+    byName.set(server, {
+      ...upstream,
+      scopes: [...upstream.scopes],
+      // Until a provider's revocation behavior is known, protect the shared refresh grant.
+      revocationCascadesToRefreshToken: upstream.revocationCascadesToRefreshToken ?? true,
+    });
+  }
+  return byName;
+}
+
+function deployedGrants(grants: readonly McpGrant[]) {
+  const byServer = new Map<string, Set<string>>();
+  for (const { server, tools } of grants) {
+    const selected = byServer.get(server) ?? new Set<string>();
+    for (const tool of tools) selected.add(tool);
+    byServer.set(server, selected);
+  }
+  return byServer;
+}
+
+function gatewayTargets(
+  selected: ReadonlyMap<string, ReadonlySet<string>>,
+  upstreams: ReadonlyMap<string, McpUpstream>,
+): Pick<GatewayDeployment, "grants" | "upstreams"> {
+  const grants = [...selected].map(([server, tools]) => ({ server, tools: [...tools] }));
+  const targets: GatewayDeployment["upstreams"][number][] = [...upstreams.values()];
+  if (selected.size === 1) {
+    // The pinned gateway requires at least two targets to evaluate conditions.
+    // This target has no broker resource and is never allowed in a run token.
+    let server = "factory-denied";
+    while (upstreams.has(server)) server = `factory-denied-${randomUUID()}`;
+    grants.push({ server, tools: ["unavailable"] });
+    targets.push({
+      server,
+      resource: "https://factory-denied.invalid/mcp",
+      endpoint: "http://127.0.0.1:1/mcp",
+    });
+  }
+  return { grants, upstreams: targets };
+}
+
+/** Coordinator composition. Call before starting the engine and dispatcher. */
+export async function wireMcp(options: McpWireOptions) {
+  const upstreams = deployUpstreams(options.upstreams);
+  const selected = deployedGrants(options.grants);
+  if (!selected.size || [...selected.keys()].some((server) => !upstreams.has(server)))
+    throw new TypeError("MCP gateway needs configured upstreams for its profile grants");
+
+  const clock = options.now ?? Date.now;
+  const now = () => Math.floor(clock() / 1_000);
+  const actor = options.actor ?? `bot:${options.team}`;
+  const transport = options.transport ?? outboundTransport;
+  const state = join(options.stateDir, "mcp");
+  await mkdir(state, { recursive: true, mode: 0o700 });
+  const temporary = await mkdtemp(join(state, "launch-"));
+  const stop = new AbortController();
+  const bindings = new Map<
+    string,
+    { binding: Binding; token: string; runId: string; leaseId: string }
+  >();
+  let runtime: McpGatewayRuntime | undefined;
+  let internal: Awaited<ReturnType<typeof serve>> | undefined;
+  let tlsFront: Awaited<ReturnType<typeof openMcpTlsFront>> | undefined;
+  let gatewayExit: ReturnType<typeof superviseGateway> | undefined;
+  let closing: Promise<void> | undefined;
+  function close(): Promise<void> {
+    closing ??= (async () => {
+      bindings.clear();
+      stop.abort();
+      const results = await Promise.allSettled([tlsFront?.close(), gatewayExit, internal?.close()]);
+      const cleanup = await Promise.allSettled([
+        runtime?.close?.(),
+        rm(temporary, { recursive: true, force: true }),
+      ]);
+      if ([...results, ...cleanup].some((result) => result.status === "rejected"))
+        throw new Error("Could not stop the MCP deployment");
+      const result = await gatewayExit;
+      if (result && !result.ok && result.error.code === "remove_failed")
+        throw new Error("Could not remove the MCP gateway");
+    })();
+    return closing;
+  }
+
+  try {
+    const [runKey, adminKey, gatewayKey] = await Promise.all([
+      generateSigningKey(),
+      generateSigningKey(),
+      options.gatewayKey ?? generateSigningKey(),
+    ]);
+    const runKeys = createSigningKeyRing(runKey, now);
+    const adminKeys = createSigningKeyRing(adminKey, now);
+    const runs = createRunRegistry(createFileRunStore(join(state, "runs.json"), now));
+    const broker = createLeaseBroker({
+      issuer: BROKER_ISSUER,
+      runIssuer: RUN_ISSUER,
+      runKeys: runKeys.resolve,
+      adminKeys: adminKeys.resolve,
+      resources: [...upstreams.values()],
+      clientKey: options.clientKey,
+      vault: options.vault,
+      runs,
+      replay: createFileReplayCache(join(state, "replay.json")),
+      now,
+      fetch: (url, init) => transport(new URL(url), init),
+      gateways: [
+        {
+          clientId: CLIENT_ID,
+          keys: keyResolver({ jwks: publicJwks(gatewayKey) }),
+          runTokenAudience: AUDIENCE,
+        },
+      ],
+    });
+    const signingKeyFile = join(temporary, "gateway-key.pem");
+    await writeFile(signingKeyFile, await exportPrivateKeyPem(gatewayKey), {
+      mode: 0o600,
+      flag: "wx",
+    });
+    runtime = options.gateway ?? (await openMcpDockerRuntime(temporary));
+    internal = await serve(
+      (request) => {
+        const url = new URL(request.url);
+        if (!url.search && request.method === "GET" && url.pathname === RUN_JWKS)
+          return Response.json(runKeys.jwks());
+        if (!url.search && request.method === "POST" && url.pathname === "/token")
+          return broker.fetch(request);
+        return new Response(null, { status: 404 });
+      },
+      { port: 0, host: runtime.brokerBindHost ?? "127.0.0.1" },
+    );
+    const internalUrl = new URL(`http://${runtime.brokerHost}:${internal.port}`);
+    const portReservation = await serve(() => new Response(null, { status: 404 }), { port: 0 });
+    const hostPort = portReservation.port;
+    await portReservation.close();
+
+    const supervised = superviseGateway(
+      {
+        deployment: {
+          port: 8080,
+          ...gatewayTargets(selected, upstreams),
+          coordinator: {
+            issuer: RUN_ISSUER,
+            audience: AUDIENCE,
+            jwksUrl: new URL(RUN_JWKS, internalUrl).href,
+          },
+          broker: {
+            tokenEndpoint: new URL("/token", internalUrl).href,
+            clientId: CLIENT_ID,
+            assertionAudience: BROKER_ISSUER,
+          },
+        },
+        name: runtime.name,
+        network: runtime.network,
+        signingKeyFile,
+        hostPort,
+      },
+      runtime.docker,
+      stop.signal,
+    );
+    gatewayExit = supervised;
+    await Promise.race([
+      waitForMcpGateway(hostPort, stop.signal),
+      supervised.then((result) => {
+        throw new Error(
+          `MCP gateway stopped during startup${result.ok ? "" : ` (${result.error.code})`}`,
+        );
+      }),
+    ]);
+    tlsFront = await openMcpTlsFront(temporary, hostPort);
+    const gateway = { port: tlsFront.port, serverName: tlsFront.serverName, caPem: tlsFront.caPem };
+    const authority = `${gateway.serverName}:${gateway.port}`;
+    const mcpServers = gatewayMcpServers(authority);
+
+    const connect: Broker["connect"] = async (key, grant) => {
+      const result = await broker.connect(key, grant);
+      try {
+        await options.connectionsChanged?.();
+      } catch {
+        options.onError?.(new Error("Could not wake preflight after storing an MCP connection"));
+      }
+      return result;
+    };
+
+    const preflight: PreflightOptions = {
+      actor,
+      server(name) {
+        const upstream = upstreams.get(name);
+        return upstream && { resource: upstream.resource, scopes: upstream.scopes };
+      },
+      check: {
+        async check({ actor, needs }, signal) {
+          try {
+            signal.throwIfAborted();
+            const missing = await broker.preflight(actor, needs);
+            signal.throwIfAborted();
+            return {
+              ok: true,
+              value: missing.map(({ missingScopes, ...item }) => ({
+                ...item,
+                ...(missingScopes && { missingScopes: [...missingScopes] }),
+              })),
+            };
+          } catch {
+            return {
+              ok: false,
+              error: {
+                code: "mcp_preflight_unavailable",
+                message: "MCP connection check unavailable",
+              },
+            };
+          }
+        },
+      },
+    };
+
+    const leaseAccess = {
+      renewLease: broker.renewLease,
+      async revokeLease(runId, leaseId) {
+        for (const [name, binding] of bindings) {
+          if (binding.runId === runId && binding.leaseId === leaseId) bindings.delete(name);
+        }
+        return broker.revokeLease(runId, leaseId);
+      },
+    } satisfies NonNullable<LeaseAccess["broker"]>;
+    const resolveSecret: ResolveSandboxSecret = async ({ name, host }) => {
+      const entry = bindings.get(name);
+      if (entry?.binding.host !== host) return undefined;
+      return runs.leaseDeadline(entry.runId, entry.leaseId) > now() ? entry.token : undefined;
+    };
+
+    const connections =
+      options.connections &&
+      withConnections({
+        options: options.connections,
+        upstreams,
+        clientKey: options.clientKey,
+        transport,
+        state,
+        connect,
+        clock,
+      });
+
+    async function openAttempt(
+      request: Pick<AgentStageRequest, "runId" | "profile">,
+      fence: McpAttemptLease,
+      signal?: AbortSignal,
+    ) {
+      const grants = request.profile?.spec.mcp;
+      if (!grants?.length) return undefined;
+      signal?.throwIfAborted();
+      stop.signal.throwIfAborted();
+      const subject = typeof actor === "function" ? actor(request) : actor;
+      const allowed: Record<string, AllowedServer> = Object.create(null);
+      for (const { server, tools } of grants) {
+        const upstream = upstreams.get(server);
+        const deployed = selected.get(server);
+        if (!upstream || !deployed || allowed[server] || tools.some((tool) => !deployed.has(tool)))
+          throw new Error("MCP profile exceeds the gateway deployment");
+        allowed[server] = { resource: upstream.resource, scopes: upstream.scopes, tools };
+      }
+      // Round down so whole-second JWT and broker deadlines never exceed the dispatcher cap.
+      const cap = Math.floor(fence.cap / 1_000);
+      const startedAt = Math.min(Math.floor(fence.grantedAt / 1_000), cap - 601);
+      const lease = {
+        id: fence.id,
+        startedAt,
+        expiresAt: Math.min(cap, Math.floor(fence.expiresAt / 1_000)),
+        timeLimitSeconds: cap - startedAt - 600,
+      };
+      const at = now();
+      const { token, claims } = await mintRunToken(runKeys.current(), {
+        issuer: RUN_ISSUER,
+        audience: AUDIENCE,
+        runId: request.runId,
+        lease,
+        team: options.team,
+        profile: request.profile?.name ?? "",
+        actor: subject,
+        allowed,
+        now: at,
+        ttlSeconds: cap - at,
+      });
+      if (token.length > 8192) throw new Error("MCP run token exceeds the sandbox gateway limit");
+      signal?.throwIfAborted();
+      stop.signal.throwIfAborted();
+      const registered = await broker.startRun({
+        id: request.runId,
+        actor: subject,
+        jti: claims.jti,
+        exp: claims.exp,
+        lease,
+        resources: requiredConnections(allowed),
+      });
+      signal?.throwIfAborted();
+      stop.signal.throwIfAborted();
+      if (registered.status !== "registered")
+        throw new Error(`MCP lease registration failed (${registered.status})`);
+      const binding = { host: authority, name: `mcp:${randomUUID()}` };
+      bindings.set(binding.name, { binding, token, runId: request.runId, leaseId: lease.id });
+      const bindSandbox = (spec: SandboxSpec) => bindMcpSandbox(spec, binding);
+      return {
+        mcpServers,
+        bindSandbox,
+        /** Feed these into runAgentAttempt after opening the normal model/git lane. */
+        sandboxDeps(
+          sandboxes: AgentStageDeps["sandboxes"],
+        ): Pick<AgentStageDeps, "mcpServers" | "sandboxes"> {
+          const docker = sandboxes.docker;
+          const provider = docker?.provider;
+          if (
+            !docker ||
+            !provider?.capabilities().secretInjection ||
+            !provider.capabilities().egressControl
+          )
+            throw new SandboxError(
+              "unsupported",
+              "MCP requires a coordinator Docker egress gateway",
+            );
+          return {
+            mcpServers,
+            sandboxes: {
+              docker: {
+                ...docker,
+                provider: {
+                  id: provider.id,
+                  capabilities: () => provider.capabilities(),
+                  list: (labels) => provider.list(labels),
+                  create: (spec) => provider.create(bindSandbox(spec)),
+                },
+              },
+            },
+          };
+        },
+        close() {
+          bindings.delete(binding.name);
+        },
+      };
+    }
+
+    return {
+      brokerIssuer: BROKER_ISSUER,
+      connect,
+      connections,
+      preflight,
+      gateway,
+      gatewayExit: supervised,
+      leaseAccess,
+      resolveSecret,
+      openAttempt,
+      close,
+    };
+  } catch (error) {
+    await close().catch(() => undefined);
+    throw error;
+  }
+}
+
+function withConnections(input: {
+  options: NonNullable<McpWireOptions["connections"]>;
+  upstreams: ReadonlyMap<string, McpUpstream>;
+  clientKey: SigningKey;
+  transport: OutboundTransport;
+  state: string;
+  connect: Broker["connect"];
+  clock: () => number;
+}) {
+  const host: ConnectionHost = {
+    ...input.options,
+    transport: input.transport,
+    key: input.clientKey,
+    registrationDirectory: input.state,
+    servers: input.upstreams,
+    now: input.clock,
+    async brokerFor(discovered) {
+      const known = [...input.upstreams.values()].find(
+        ({ resource }) => resource === discovered.resource,
+      );
+      if (
+        !known ||
+        known.issuer !== discovered.issuer ||
+        known.clientId !== discovered.clientId ||
+        known.tokenEndpoint !== discovered.tokenEndpoint ||
+        known.revocationEndpoint !== discovered.revocationEndpoint
+      )
+        throw new Error("OAuth metadata differs from the broker deployment");
+      return { connect: input.connect };
+    },
+  };
+  // The handler serves the contract's `/api/v0/connections/:server/:scope/:flow` itself (P2-38).
+  return connectionHandler(host);
+}

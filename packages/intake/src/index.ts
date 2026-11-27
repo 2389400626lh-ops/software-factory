@@ -27,6 +27,7 @@ export { linearAdapter } from "./push/linear.ts";
 export { createPushIntake, type PushIntakeOptions, type PushMatch } from "./push/matcher.ts";
 export { pagerDutyAdapter } from "./push/pagerduty.ts";
 export { sentryAdapter } from "./push/sentry.ts";
+export type { PushAdapter } from "./push/signature.ts";
 export { slackAdapter } from "./push/slack.ts";
 export {
   CRON_TYPE,

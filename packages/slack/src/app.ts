@@ -88,14 +88,14 @@ export type SlackAppOptions = {
   admissions: PushAdmissionStore;
   coordinator: Pick<Coordinator, "recordIntake" | "submitWorkItem" | "act">;
   /** The directory as it stands now. Called per envelope. */
-  directory: () => DirectoryView;
+  directory: () => DirectoryView | Promise<DirectoryView>;
   approvals: ApprovalLookup;
   /**
    * Read once an approval a Slack vote went to no longer waits, so its card says how it closed.
    * Absent, refused or not final: the card closes with neutral text and a link, never "Approved".
    */
   outcomes?: ApprovalOutcomeLookup;
-  links: LinkCodes;
+  links: Pick<LinkCodes, "issue">;
   web: Pick<SlackWebApi, "postMessage" | "postEphemeral" | "update">;
   /** The factory's web UI, for links on cards and replies. */
   webBaseUrl: string;
@@ -203,8 +203,8 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
     later(() => sent, "card update");
   }
 
-  function linked(identity: SlackIdentity): Principal | undefined {
-    const directory = options.directory();
+  async function linked(identity: SlackIdentity): Promise<Principal | undefined> {
+    const directory = await options.directory();
     const principal = directory.resolve(identity);
     return principal.kind === "user" && directory.user(principal.id) ? principal : undefined;
   }
@@ -247,7 +247,7 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
       for (const observation of parsed.observations) {
         const result = await options.intake.recordAndSubmit(
           observation,
-          options.directory(),
+          await options.directory(),
           options.coordinator,
           options.admissions,
         );
@@ -258,7 +258,10 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
     return { ok: true, matches };
   }
 
-  function intakeReply(matches: PushMatch[], identity: SlackIdentity | undefined): string {
+  async function intakeReply(
+    matches: PushMatch[],
+    identity: SlackIdentity | undefined,
+  ): Promise<string> {
     const best = [...matches].sort(
       (a, b) => OUTCOME_RANK[b.record.outcome] - OUTCOME_RANK[a.record.outcome],
     )[0];
@@ -267,7 +270,7 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
     if (outcome === "matched")
       return `Got it: submitted as work item ${workItemId ?? ""}. Follow it at ${options.webBaseUrl}`;
     if (outcome === "rejected" && reason === "requester_not_admitted")
-      return identity && linked(identity)
+      return identity && (await linked(identity))
         ? "Your factory account doesn't have the requester role, so this can't start work."
         : `Your Slack account isn't linked to a factory user. Run \`${command} link\` to link it.`;
     if (outcome === "rejected") return `The factory refused this (${reason}).`;
@@ -284,10 +287,10 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
     return { ack: true };
   }
 
-  function link(envelope: Envelope): AckDecision {
+  async function link(envelope: Envelope): Promise<AckDecision> {
     const identity = slackIdentity(envelope.payload.team_id, envelope.payload.user_id);
     if (!identity) return reply(envelope, "This Slack account can't be linked.");
-    const bound = linked(identity);
+    const bound = await linked(identity);
     if (bound)
       return reply(
         envelope,
@@ -314,7 +317,7 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
     }
     const result = await toIntake(envelope, receivedAt);
     if (!result.ok) return { ack: false, reason: result.reason };
-    return reply(envelope, intakeReply(result.matches, slackIdentity(p.team_id, p.user_id)));
+    return reply(envelope, await intakeReply(result.matches, slackIdentity(p.team_id, p.user_id)));
   }
 
   /** An approval's recorded status once it no longer waits; undefined when it can't be read. */
@@ -350,7 +353,7 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
       report("Slack approval interaction with an invalid identity or card");
       return { ack: true };
     }
-    const actor = linked(identity);
+    const actor = await linked(identity);
     if (!actor) {
       say(
         `Your Slack account isn't linked to a factory user, so it can't approve. Run \`${command} link\` to link it.`,

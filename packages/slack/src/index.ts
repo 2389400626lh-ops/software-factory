@@ -23,7 +23,14 @@ export {
   runUrl,
 } from "./cards.ts";
 export { type Clock, systemClock } from "./clock.ts";
-export { LINK_CODE_TTL_MS, type LinkCodes, memoryLinkCodes, normalizeLinkCode } from "./link.ts";
+export {
+  generateLinkCode,
+  LINK_CODE_TTL_MS,
+  type LinkCodes,
+  linkCodeDigest,
+  memoryLinkCodes,
+  normalizeLinkCode,
+} from "./link.ts";
 export {
   type AckDecision,
   createSocketModeClient,

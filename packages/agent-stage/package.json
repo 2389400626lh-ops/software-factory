@@ -8,6 +8,7 @@
   "dependencies": {
     "@agentrail/contracts": "workspace:*",
     "@agentrail/harness": "workspace:*",
+    "@agentrail/resources": "workspace:*",
     "@agentrail/sandbox": "workspace:*",
     "@agentrail/workflow": "workspace:*",
     "yaml": "2.9.1"

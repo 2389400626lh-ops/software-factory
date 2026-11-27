@@ -6,6 +6,7 @@ import type {
   SandboxProvider,
   SandboxSpec,
 } from "@agentrail/sandbox";
+import { SandboxError } from "@agentrail/sandbox";
 import { fail, ok, type Step } from "./errors.ts";
 
 /** One sandbox provider the executor can use, keyed by the pool's provider `type`. */
@@ -134,6 +135,20 @@ export function defaultEgress(input: EgressInput): Step<EgressPolicy | undefined
  */
 export function modelBindingName(runId: string): string {
   return `model-proxy:${runId}`;
+}
+
+/** Only a provider that enforces the MCP route may attach its opaque lease binding. */
+export function bindMcpSandbox(
+  spec: SandboxSpec,
+  binding: NonNullable<SandboxSpec["secretBindings"]>[number],
+): SandboxSpec {
+  if (
+    spec.network?.mode !== "allowlist" ||
+    !spec.network.allow.includes(binding.host) ||
+    spec.secretBindings?.some(({ host }) => host === binding.host)
+  )
+    throw new SandboxError("invalid", "MCP requires its own allowlisted gateway authority");
+  return { ...spec, secretBindings: [...(spec.secretBindings ?? []), binding] };
 }
 
 /**

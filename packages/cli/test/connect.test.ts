@@ -48,7 +48,7 @@ describe("factory connect", () => {
         (text) => seen.push(text),
       );
       expect(outcome).toBe(0);
-      expect(route).toBe("/api/connections/tracker/team/device");
+      expect(route).toBe("/api/v0/connections/tracker/team/device");
       expect(seen).toEqual([
         "Open https://as.example.test/verify and enter TEST-CODE",
         "Connected tracker.",

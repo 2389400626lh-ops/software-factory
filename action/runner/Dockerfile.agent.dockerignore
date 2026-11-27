@@ -15,6 +15,7 @@
 !packages/core/package.json
 !packages/directory/package.json
 !packages/effectors/package.json
+!packages/factory-mcp/package.json
 !packages/gates/package.json
 !packages/github-app/package.json
 !packages/github/package.json
@@ -29,6 +30,7 @@
 !packages/notify/package.json
 !packages/redteam/package.json
 !packages/relay/package.json
+!packages/resources/package.json
 !packages/sandbox/package.json
 !packages/server/package.json
 !packages/slack/package.json

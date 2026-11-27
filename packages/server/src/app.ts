@@ -5,6 +5,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import {
+  type AccessAction,
   type ActionRefusal,
   API_PREFIX,
   API_ROUTES,
@@ -29,8 +30,11 @@ import { type Context, Hono } from "hono";
 import type { TeamCommand } from "../../directory/src/index.ts";
 import { BlobUnavailable } from "../../sync/src/blobs.ts";
 import type { BlobStore, Coordinator, WorkItemRequest } from "../../workflow/src/contract.ts";
+import { type ConnectionsOptions, connectionRoutes } from "./connection-routes.ts";
+import { type ContextRoutesOptions, contextRoutes } from "./context-routes.ts";
 import { directoryCommand } from "./directory-request.ts";
 import { blobPolicies } from "./policies.ts";
+import { type PushOptions, pushRoutes } from "./push-routes.ts";
 import { isRecord, isRefusal, parseAction, parseWorkItem, SHA256 } from "./requests.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
 import { type SseOptions, sseHub } from "./sse.ts";
@@ -38,6 +42,7 @@ import { notBuiltPage, serveStatic, signInPage } from "./static.ts";
 import {
   actionRefusal,
   authenticate,
+  type Caller,
   denied,
   directoryResponse,
   eventAccess,
@@ -76,6 +81,15 @@ export interface AppOptions {
   workflows?: () => WorkflowsResponse | Promise<WorkflowsResponse>;
   blobs?: Pick<BlobStore, "get">;
   sse?: SseOptions;
+  /**
+   * Phase 2 Wave 3 (P2-38): the team's context records (`TEAM_API_ROUTES.context` and
+   * `contextRecord`) over P2-28's service. Served in team mode, and read-only on a replica.
+   */
+  context?: ContextRoutesOptions;
+  /** P2-38: `TEAM_API_ROUTES.connect` and `connections`, over the running broker (P2-30). */
+  connections?: ConnectionsOptions;
+  /** P2-38: web push registrations (`pushKey`, `pushSubscriptions`, `pushSubscription`; P2-31). */
+  push?: PushOptions;
 }
 
 /** Content Security Policy for the built web app. React 19 hoists `<style>` elements, so styles
@@ -145,7 +159,7 @@ export async function readLimited(request: Request, max: number): Promise<string
 }
 const SAFE = new Set(["GET", "HEAD", "OPTIONS"]);
 
-function error(
+export function error(
   c: Context,
   status: number,
   message: string,
@@ -609,6 +623,35 @@ export function createApp(options: AppOptions) {
     return new Response(new Uint8Array(blob.content), { headers });
   });
 
+  // Phase 2 Wave 3 (P2-38): context, connections and push. Each answers 404 without a team
+  // caller: in solo mode, and before the directory exists.
+  /** The caller in team mode: a coordinator with a directory, or a replica's owner. */
+  function teamCaller(c: Context<ServerEnv>): Caller | undefined {
+    const caller = c.get("caller");
+    return caller && (caller.snapshot || team?.replica) ? caller : undefined;
+  }
+  /** The caller on a team's coordinator: what holds grants and push registrations. */
+  const coordinatorCaller = (c: Context<ServerEnv>) => (team?.replica ? undefined : teamCaller(c));
+  /** Whether the caller, against the directory as it stands now, may still do `action`. */
+  async function stillMay(c: Context<ServerEnv>, caller: Caller, action: AccessAction) {
+    if (!team) return false;
+    if (caller.via === "owner_session" && !sessions.valid(c.req.header("cookie") ?? ""))
+      return false;
+    const snapshot = await team.directory();
+    if (!snapshot) return false;
+    const now = resolveCaller(team, snapshot, caller.proof, caller.via);
+    return Boolean(
+      now &&
+        now.actor.kind === caller.actor.kind &&
+        now.actor.id === caller.actor.id &&
+        now.view.can(now.actor, "read") &&
+        now.view.can(now.actor, action),
+    );
+  }
+  contextRoutes(app, options.context, { error, jsonBody, caller: teamCaller });
+  connectionRoutes(app, options.connections, { error, caller: coordinatorCaller, stillMay });
+  pushRoutes(app, options.push, { error, jsonBody, caller: coordinatorCaller });
+
   // Known API paths with the wrong method.
   const allowed: [string, string][] = [
     [API_ROUTES.health, "GET, HEAD"],
@@ -631,6 +674,13 @@ export function createApp(options: AppOptions) {
       [TEAM_API_ROUTES.nodes, "GET, HEAD"],
       [TEAM_API_ROUTES.loginCode, "POST"],
       [TEAM_API_ROUTES.login, "GET"],
+      [TEAM_API_ROUTES.context, "GET, HEAD, POST"],
+      [TEAM_API_ROUTES.contextRecord, "GET, HEAD, POST"],
+      [TEAM_API_ROUTES.connections, "GET, HEAD"],
+      [TEAM_API_ROUTES.connect, "POST"],
+      [TEAM_API_ROUTES.pushKey, "GET, HEAD"],
+      [TEAM_API_ROUTES.pushSubscriptions, "POST"],
+      [TEAM_API_ROUTES.pushSubscription, "DELETE"],
     );
   for (const [route, allow] of allowed)
     app.all(route, (c) => error(c, 405, `method not allowed: ${c.req.method}`, { allow }));
@@ -674,13 +724,14 @@ function blobMediaType(mediaType: string): string {
   return BLOB_MEDIA_TYPE.test(mediaType) ? mediaType : "text/plain; charset=utf-8";
 }
 
-async function jsonBody(
+export async function jsonBody(
   c: Context,
+  max = MAX_JSON_BYTES,
 ): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
   const type = c.req.header("content-type") ?? "";
   if (!/^application\/json(?:\s*;|\s*$)/i.test(type))
     return { ok: false, response: error(c, 415, "content-type must be application/json") };
-  const text = await readLimited(c.req.raw, MAX_JSON_BYTES);
+  const text = await readLimited(c.req.raw, max);
   if (text === undefined) return { ok: false, response: error(c, 413, "request body too large") };
   try {
     return { ok: true, value: JSON.parse(text) };
