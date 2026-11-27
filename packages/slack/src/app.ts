@@ -16,6 +16,11 @@
  *   re-resolves the proof in its own transaction and applies the policy, eligibility and
  *   separation of duties as the web does. The envelope is acknowledged once the coordinator has
  *   answered, accepted or refused.
+ * - An accepted vote is one vote, not the decision. The approval is read again afterwards: while
+ *   its quorum is still open the card shows who voted and how many votes are in, and keeps its
+ *   button for the next approver; only once the approval no longer waits does it become the final
+ *   card. Card updates for one message go out in the order they were decided, and a final card is
+ *   never followed by an open one, so a slower read of an earlier vote can't reopen it.
  */
 import { createHash } from "node:crypto";
 import type { ApprovalInboxItem, Principal, SlackIdentity } from "@agentrail/contracts";
@@ -30,6 +35,7 @@ import type { Coordinator, DirectoryView, Result } from "@agentrail/workflow";
 import {
   APPROVE_ACTION_ID,
   approvalCard,
+  type Card,
   cardMode,
   decidedCard,
   decodeCardValue,
@@ -147,6 +153,8 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
    */
   const answered = new Set<string>();
   const MAX_ANSWERED = 1000;
+  /** Per approval card (`channel ts`): whether it shows the final card, and its last update. */
+  const cards = new Map<string, { final: boolean; last: Promise<unknown> }>();
 
   function withSlash(url: string) {
     return url.endsWith("/") ? url : `${url}/`;
@@ -161,6 +169,20 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
       .catch(() => report(`Slack ${what} failed`))
       .finally(() => after.delete(p));
     after.add(p);
+  }
+
+  /** Replaces a card, after the updates already sent for it. A final card is never replaced. */
+  function updateCard(channel: string, ts: string, card: Card, final: boolean) {
+    const key = `${channel} ${ts}`;
+    const earlier = cards.get(key);
+    if (earlier?.final) return;
+    const sent = (earlier?.last ?? Promise.resolve()).then(() =>
+      options.web.update({ channel, ts, ...card }),
+    );
+    cards.delete(key);
+    cards.set(key, { final, last: sent.catch(() => undefined) });
+    if (cards.size > MAX_ANSWERED) cards.delete(cards.keys().next().value as string);
+    later(() => sent, "card update");
   }
 
   function linked(identity: SlackIdentity): Principal | undefined {
@@ -334,8 +356,23 @@ export function createSlackApp(options: SlackAppOptions): SlackApp {
       return { ack: true };
     }
     if (channel && messageTs) {
-      const card = decidedCard(item.title, { slackUser: identity.user }, url);
-      later(() => options.web.update({ channel, ts: messageTs, ...card }), "card update");
+      // The vote is in; whether the approval is decided is the approval's to say.
+      let current: ApprovalInboxItem | undefined;
+      try {
+        current = await options.approvals(value.run, value.approval);
+      } catch {
+        report("Slack card update skipped: the approval couldn't be read after a vote");
+        return { ack: true };
+      }
+      const voted = { slackUser: identity.user };
+      if (current && current.run.id === value.run && current.approval.approvalId === value.approval)
+        updateCard(
+          channel,
+          messageTs,
+          approvalCard(current, { webBaseUrl: options.webBaseUrl, voted }),
+          false,
+        );
+      else updateCard(channel, messageTs, decidedCard(item.title, voted, url), true);
     }
     return { ack: true };
   }
