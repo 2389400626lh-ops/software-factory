@@ -172,6 +172,8 @@ export interface AgentsRuntime {
    * across processes speed it up; default `performance.now`.
    */
   coreMonotonic?: () => number;
+  /** How long a taken outbox row is hidden before it may be delivered again (default 5 min). */
+  effectVisibilityMs?: number;
   /** `--serve-workers`: factory-net's API and data plane, and this machine's key (tests). */
   serveWorkers?: ServeWorkersRuntime;
 }
@@ -660,6 +662,7 @@ export async function prepareAgents(input: {
         }
       : {}),
     ...(rt.leaseTtlMs === undefined ? {} : { leaseTtlMs: rt.leaseTtlMs }),
+    ...(rt.effectVisibilityMs === undefined ? {} : { effectVisibilityMs: rt.effectVisibilityMs }),
     // lease.granted records whole seconds, at least one.
     ...(rt.heartbeatMs === undefined ? {} : { heartbeatMs: Math.max(1000, rt.heartbeatMs) }),
     maxConcurrent: args.maxAgents ?? rt.maxConcurrent ?? 2,

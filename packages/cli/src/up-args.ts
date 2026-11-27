@@ -186,7 +186,8 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
       case "--sync-port":
       case "--data-plane-port": {
         const port = tailnetPort(value());
-        if (port === undefined) return { ok: false, message: `${flag} needs a port from 1 to 65535` };
+        if (port === undefined)
+          return { ok: false, message: `${flag} needs a port from 1 to 65535` };
         if (flag === "--sync-port") args.syncPort = port;
         else args.dataPlanePort = port;
         break;

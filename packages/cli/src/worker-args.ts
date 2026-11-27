@@ -28,7 +28,8 @@ export interface WorkerArgs {
 export type WorkerParsed = { ok: true; args: WorkerArgs } | { ok: false; message: string } | "help";
 
 const NODE_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
-const HOST = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,62})(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}))*|\[[0-9A-Fa-f:.]+\]|\d{1,3}(?:\.\d{1,3}){3})$/;
+const HOST =
+  /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,62})(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}))*|\[[0-9A-Fa-f:.]+\]|\d{1,3}(?:\.\d{1,3}){3})$/;
 
 /** `unix:<path>`, or a tailnet `host[:port]` (default port 7350). */
 export function parseCoordinator(text: string): PeerAddress | undefined {

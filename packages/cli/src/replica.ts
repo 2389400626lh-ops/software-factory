@@ -141,7 +141,8 @@ function unixNode(stateDir: string, node: string | undefined, host: () => string
   }
   const chosen =
     node ?? kept ?? `${nodeIdFromHost(host()).slice(0, 50)}-r${randomBytes(3).toString("hex")}`;
-  if (chosen !== kept) writeFileSync(file, `${JSON.stringify({ node: chosen })}\n`, { mode: 0o600 });
+  if (chosen !== kept)
+    writeFileSync(file, `${JSON.stringify({ node: chosen })}\n`, { mode: 0o600 });
   return chosen;
 }
 
@@ -174,7 +175,10 @@ export async function startReplica(
   try {
     prepareDir(stateDir);
   } catch (error) {
-    return { ok: false, message: `cannot create the state directory ${stateDir}: ${String(error)}` };
+    return {
+      ok: false,
+      message: `cannot create the state directory ${stateDir}: ${String(error)}`,
+    };
   }
   const coordinator: PeerAddress =
     args.coordinator.transport === "unix"
@@ -205,7 +209,12 @@ export async function startReplica(
   let log: LocalReplicaLog<ReplicaCore>;
   try {
     log = await replicaLog({
-      store: sqliteReplicaStore({ open: rt.sqlite, path: storePath, node, domain: replicaDomain() }),
+      store: sqliteReplicaStore({
+        open: rt.sqlite,
+        path: storePath,
+        node,
+        domain: replicaDomain(),
+      }),
       exportDir: join(stateDir, "exports"),
     });
   } catch (error) {

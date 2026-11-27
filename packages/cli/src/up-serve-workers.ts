@@ -25,7 +25,12 @@ import { mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { EventEnvelope, NodeId, Principal } from "@agentrail/contracts";
 import { PromotedStore } from "@agentrail/core";
-import { type DirectorySnapshot, directoryDomain, directoryView, soloDirectory } from "@agentrail/directory";
+import {
+  type DirectorySnapshot,
+  directoryDomain,
+  directoryView,
+  soloDirectory,
+} from "@agentrail/directory";
 import { createDataPlaneClient, createNetClient, type NetClient } from "@agentrail/net";
 import type { CoreSource } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
@@ -48,8 +53,8 @@ import {
   workerRoutes,
 } from "@agentrail/sync";
 import {
-  accessIn,
   type AgentStageRequest,
+  accessIn,
   type BlobStore,
   type DirectoryView,
   type GitProxy,

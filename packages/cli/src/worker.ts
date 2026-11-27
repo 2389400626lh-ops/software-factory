@@ -137,11 +137,9 @@ function unixNode(stateDir: string, node: string | undefined, host: () => string
   const chosen =
     node ??
     kept ??
-    `${nodeIdFromHost(host()).slice(0, 50)}-w${randomBytes(3).toString("hex")}`.replace(
-      /^-/,
-      "",
-    );
-  if (chosen !== kept) writeFileSync(file, `${JSON.stringify({ node: chosen })}\n`, { mode: 0o600 });
+    `${nodeIdFromHost(host()).slice(0, 50)}-w${randomBytes(3).toString("hex")}`.replace(/^-/, "");
+  if (chosen !== kept)
+    writeFileSync(file, `${JSON.stringify({ node: chosen })}\n`, { mode: 0o600 });
   return chosen;
 }
 
@@ -165,7 +163,10 @@ export async function startWorker(
   try {
     prepareDir(stateDir);
   } catch (error) {
-    return { ok: false, message: `cannot create the state directory ${stateDir}: ${String(error)}` };
+    return {
+      ok: false,
+      message: `cannot create the state directory ${stateDir}: ${String(error)}`,
+    };
   }
   const coordinator: PeerAddress =
     args.coordinator.transport === "unix"

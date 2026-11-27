@@ -1,0 +1,206 @@
+/**
+ * A worker process for the cross-process tests: `factory worker` as `worker()` runs it, with a
+ * scripted agent instead of a harness in a sandbox. The agent works as the agent stage does with
+ * git: it opens the lease's session through the runner, clones through it, commits, pushes to the
+ * request's push ref, and reports the head it pushed. It also calls the model proxy once with the
+ * lease's token.
+ *
+ * It prints one JSON line per thing a test waits for: `ready` (the coordinator's welcome, from
+ * `worker()` itself), `started`, `model`, `session`, `pushed`, and `probe` lines: once it holds a
+ * session, every 400 ms until it is killed, whether that session's git URL still answers and
+ * whether the model proxy still takes the lease's token, with the time. Those keep going after the
+ * attempt ends, to watch the lease's grants lapse on their own clocks.
+ *
+ * argv[2]: a JSON file with the coordinator's socket, this worker's node id and its script.
+ */
+import { execFile } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import {
+  type AgentStageExecutor,
+  type AgentStageOutcome,
+  type AgentStageRequest,
+  gitChangeHash,
+} from "@agentrail/workflow";
+import { type WorkerExecutorContext, worker } from "../../src/worker.ts";
+
+const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
+  socket: string;
+  stateDir: string;
+  node: string;
+  script: "push" | "wait" | "hang";
+  control: string;
+};
+
+const parent = process.ppid;
+setInterval(() => {
+  if (process.ppid !== parent) process.exit(1);
+}, 500).unref();
+
+const run = promisify(execFile);
+const GIT_ENV = {
+  PATH: process.env.PATH ?? "/usr/bin:/bin",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_TERMINAL_PROMPT: "0",
+};
+const git = (cwd: string, args: string[]) =>
+  run("git", args, { cwd, env: GIT_ENV, timeout: 30_000 }).then((r) => r.stdout.trim());
+const emit = (line: Record<string, unknown>) =>
+  process.stdout.write(`${JSON.stringify({ ...line, at: Date.now() })}\n`);
+const usage = { costUsd: 0.01 };
+
+async function modelCall(base: string | undefined, token: string | undefined) {
+  if (!base || !token) return { status: 0, error: "no model proxy or token" };
+  try {
+    const response = await fetch(`${base}/anthropic/v1/messages`, {
+      method: "POST",
+      headers: { "x-api-key": token, "content-type": "application/json" },
+      body: JSON.stringify({ model: "claude-sonnet-5-5", max_tokens: 10, messages: [] }),
+      signal: AbortSignal.timeout(5000),
+    });
+    await response.arrayBuffer();
+    return { status: response.status };
+  } catch (error) {
+    return { status: 0, error: (error as Error).message };
+  }
+}
+
+/** Watches one session's grants until the process dies. */
+function probe(runId: string, remoteUrl: string, ctx: WorkerExecutorContext, token?: string) {
+  const loop = async () => {
+    let git_ok = false;
+    try {
+      await run("git", ["ls-remote", remoteUrl], { env: GIT_ENV, timeout: 5000 });
+      git_ok = true;
+    } catch {
+      git_ok = false;
+    }
+    const model = await modelCall(ctx.modelProxyUrl(), token);
+    emit({ event: "probe", runId, git: git_ok, model: model.status });
+    setTimeout(loop, 400);
+  };
+  void loop();
+}
+
+const until = (done: () => boolean, signal: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    const check = () => {
+      if (signal.aborted || done()) return resolve();
+      setTimeout(check, 100);
+    };
+    check();
+  });
+
+function scripted(ctx: WorkerExecutorContext): AgentStageExecutor {
+  return {
+    async run(request: AgentStageRequest, hooks): Promise<AgentStageOutcome> {
+      const { runId, stage } = request;
+      emit({ event: "started", runId, stage: stage.id, attempt: stage.attempt });
+      const beat = setInterval(() => void hooks.heartbeat(), Math.max(200, hooks.heartbeatMs));
+      const work = await mkdtemp(join(tmpdir(), "sf-p2-20-agent-"));
+      try {
+        const token = ctx.token(request);
+        emit({ event: "model", runId, ...(await modelCall(ctx.modelProxyUrl(), token)) });
+        const opened = await ctx.git.open({
+          runId,
+          stage,
+          repo: request.repo.slug,
+          upstream: request.repo.cloneUrl,
+          pushRefs: request.pushRef ? [request.pushRef] : [],
+          credential: async () => ({ ok: false, error: { code: "none", message: "none" } }),
+          expiresAt: 0,
+          reach: "loopback",
+        });
+        if (!opened.ok) return { kind: "failed", error: opened.error, retryable: true, usage };
+        const session = opened.value;
+        emit({ event: "session", runId, id: session.id });
+        probe(runId, session.remoteUrl, ctx, token);
+        if (config.script === "hang") await until(() => false, hooks.signal);
+        if (config.script === "wait")
+          await until(() => existsSync(join(config.control, `go-${runId}`)), hooks.signal);
+        if (hooks.signal.aborted) return { kind: "canceled", usage };
+        const ref = request.pushRef as string;
+        await git(work, ["clone", "-q", session.remoteUrl, "repo"]);
+        const repo = join(work, "repo");
+        await writeFile(join(repo, `change-${runId}.txt`), `${runId} ${stage.attempt}\n`);
+        await git(repo, ["add", "-A"]);
+        await git(repo, [
+          "-c",
+          "user.name=Factory",
+          "-c",
+          "user.email=factory@example.test",
+          "commit",
+          "-q",
+          "-m",
+          `Change for ${runId}`,
+        ]);
+        await git(repo, ["push", "-q", "origin", `HEAD:${ref}`]);
+        const head = await git(repo, ["rev-parse", "HEAD"]);
+        const pushes = await ctx.git.pushes(session.id);
+        if (
+          !pushes.ok ||
+          !pushes.value.some((p) => p.ref === ref && p.newSha === head && p.accepted)
+        )
+          return {
+            kind: "failed",
+            error: { code: "push_unconfirmed", message: JSON.stringify(pushes) },
+            retryable: true,
+            usage,
+          };
+        emit({ event: "pushed", runId, head });
+        const change = {
+          repo: request.repo.slug,
+          ref,
+          baseRef: request.repo.baseRef,
+          baseSha: request.repo.baseSha,
+          headSha: head,
+        };
+        return {
+          kind: "submitted",
+          artifacts: [
+            { name: "change", type: "git/change", hash: gitChangeHash(change), git: change },
+          ],
+          usage,
+          summary: `Changed ${runId}.`,
+        };
+      } catch (error) {
+        return {
+          kind: "failed",
+          error: { code: "agent_failed", message: (error as Error).message },
+          retryable: true,
+          usage,
+        };
+      } finally {
+        clearInterval(beat);
+        await rm(work, { recursive: true, force: true });
+      }
+    },
+  };
+}
+
+const stop = new Promise<string>((resolve) => process.once("SIGTERM", () => resolve("SIGTERM")));
+process.exitCode = await worker(
+  {
+    coordinator: { transport: "unix", socketPath: config.socket },
+    pools: ["workers"],
+    capacity: 2,
+    stateDir: config.stateDir,
+    node: config.node,
+    readyJson: true,
+  },
+  {
+    cwd: config.stateDir,
+    out: (text) => process.stdout.write(text),
+    err: (text) => process.stderr.write(text),
+    stop,
+    executor: scripted,
+    providers: ["local"],
+    claimWaitMs: 2000,
+    retryMs: 200,
+  },
+);
+process.exit();

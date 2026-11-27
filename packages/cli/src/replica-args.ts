@@ -20,7 +20,10 @@ export interface ReplicaArgs {
   readyJson?: boolean;
 }
 
-export type ReplicaParsed = { ok: true; args: ReplicaArgs } | { ok: false; message: string } | "help";
+export type ReplicaParsed =
+  | { ok: true; args: ReplicaArgs }
+  | { ok: false; message: string }
+  | "help";
 
 export function parseReplicaArgs(argv: readonly string[]): ReplicaParsed {
   const args: Partial<ReplicaArgs> = { rebuild: false };

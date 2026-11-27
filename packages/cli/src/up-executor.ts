@@ -51,7 +51,6 @@ export type LaneExecutorOptions = {
     }
 );
 
-
 const failed = (code: string, message: string, retryable: boolean): AgentStageOutcome => ({
   kind: "failed",
   error: { code, message },

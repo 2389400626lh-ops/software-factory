@@ -90,7 +90,10 @@ export type LeaseTokens = {
   }): Promise<
     { ok: true; value: { token: string; expiresAt: number } } | { ok: false; error: ProxyError }
   >;
-  renew(id: string, expiresAt: number): Promise<{ ok: true; value: undefined } | { ok: false; error: ProxyError }>;
+  renew(
+    id: string,
+    expiresAt: number,
+  ): Promise<{ ok: true; value: undefined } | { ok: false; error: ProxyError }>;
   revoke(id: string): Promise<void>;
 };
 type ProxyError = { code: string; message: string };
