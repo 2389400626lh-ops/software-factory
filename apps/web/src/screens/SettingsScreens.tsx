@@ -1,9 +1,13 @@
-/** Runners and Connections (thin placeholders on fixture data). */
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader } from "@/components/ui/card";
-import { toast } from "@/components/ui/toaster";
-import { useFactory } from "@/data/react";
+/**
+ * Runners and Connections (thin placeholders on fixture data). The Connections placeholder is the
+ * solo fixture demo's only (`ConnectionsRoute`); solo mode over the API and team mode use the real
+ * screen.
+ */
+import { Badge } from "../components/ui/badge.tsx";
+import { Button } from "../components/ui/button.tsx";
+import { Card, CardContent, CardHeader } from "../components/ui/card.tsx";
+import { toast } from "../components/ui/toaster.tsx";
+import { useFactory } from "../data/react.tsx";
 
 const POOLS = [
   {
@@ -80,7 +84,7 @@ const CONNECTIONS = [
   { id: "pagerduty", label: "PagerDuty", detail: "incident intake", connected: true },
 ];
 
-export function ConnectionsScreen() {
+export function DemoConnectionsScreen() {
   const { client } = useFactory();
   return (
     <div className="sf-page">

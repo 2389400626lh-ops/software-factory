@@ -228,10 +228,14 @@ export interface FactoryClient {
   /** Team mode, maintainers: the workers and replicas the coordinator knows, live */
   listNodes(): Promise<Result<NodeSummary[]>>;
 
-  // Phase 2 Wave 3: connections, web push and context records. Team mode only: solo mode answers
-  // `NO_TEAM` and shows none of them.
+  // Phase 2 Wave 3: connections, web push and context records. Push and context are team mode
+  // only: solo mode answers `NO_TEAM` and shows none of them. Connections work in solo mode too
+  // (Wave 3b, P2-F57), where the owner on loopback connects for this machine's runs.
 
-  /** The MCP servers this factory can connect, and the viewer's and the team's connections */
+  /**
+   * The MCP servers this factory can connect, and the viewer's and the team's connections.
+   * `NO_MCP` when the factory has none configured (404).
+   */
   listConnections(): Promise<Result<ConnectionsResponse>>;
   /**
    * Connects `server` for the viewer (`own`) or the team (`team`), in the browser or with a
@@ -307,6 +311,12 @@ export const BROWSER_FLOW_REFUSED =
 export const PUSH_OFF = "Web push is off on this factory: its operator hasn't given it a VAPID key";
 
 export const NOT_FOUND = "Not found";
+
+/**
+ * Why there are no connections here: the factory has no MCP servers configured (404 on
+ * `connections`), so its broker isn't running.
+ */
+export const NO_MCP = "This factory has no MCP servers configured";
 
 /** What the team calls answer in solo mode, where there is no team. */
 export const NO_TEAM = "This factory runs solo: it has no team. `factory team init` starts one.";

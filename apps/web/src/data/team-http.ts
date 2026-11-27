@@ -1,7 +1,9 @@
 /**
  * Phase 2 Wave 3 over HTTP: connections and the Connect flow, web push registrations, and context
- * records (`TEAM_API_ROUTES.connect` … `contextRecord`, served by P2-38). Team mode only; in solo
- * mode every call answers `NO_TEAM` without a request.
+ * records (`TEAM_API_ROUTES.connect` … `contextRecord`, served by P2-38). Team mode only, but for
+ * connections: in solo mode push and context answer `NO_TEAM` without a request, while
+ * `connections` and `connect` ask the server, which serves them to the owner on loopback when MCP
+ * is configured (P2-F47) and answers 404 (`NO_MCP`) when it isn't.
  *
  * Failures are values with a sentence: an `AccessError` (a role, a replica) as `accessMessage`
  * says it, the API's `{ ok: false, error }`, or the broker's bare `{ error: code }`. A context
@@ -30,7 +32,7 @@ import type {
   FactoryClient,
   Result,
 } from "./client.ts";
-import { BROWSER_FLOW_REFUSED, NO_TEAM, NOT_FOUND, PUSH_OFF } from "./client.ts";
+import { BROWSER_FLOW_REFUSED, NO_MCP, NO_TEAM, NOT_FOUND, PUSH_OFF } from "./client.ts";
 
 /** The routes, as the web app's `TEAM_ROUTES` restates them. */
 type Routes = {
@@ -245,9 +247,10 @@ export function createTeamHttp(o: TeamHttpOptions): TeamHttp {
 
   return {
     listConnections: async () => {
-      if (!team) return noTeam;
+      // Solo mode too: the owner on loopback (P2-F47). 404: no MCP servers configured
       const r = await get(o.routes.connections, isConnections);
-      return r.ok ? { ok: true, value: connectionsOf(r.value) } : r;
+      if (!r.ok) return r.error === NOT_FOUND ? { ok: false, error: NO_MCP } : r;
+      return { ok: true, value: connectionsOf(r.value) };
     },
 
     async connect(
@@ -255,7 +258,6 @@ export function createTeamHttp(o: TeamHttpOptions): TeamHttp {
       onPrompt: (p: ConnectPrompt) => void,
       signal?: AbortSignal,
     ): Promise<Result> {
-      if (!team) return noTeam;
       if (!SERVER_NAME.test(request.server))
         return { ok: false, error: `"${request.server}" isn't a server name this factory takes` };
       const path = o.routes.connect

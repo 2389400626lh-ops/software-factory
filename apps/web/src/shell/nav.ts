@@ -25,10 +25,10 @@ type NavItem = {
   count?: "inbox" | "runs" | "review";
   section?: "settings" | "team";
   /** Shown only when the client has this */
-  needs?: "catalog" | "ledger" | "workItems" | "workflows";
+  needs?: "catalog" | "ledger" | "workItems" | "workflows" | "agents";
   /** Team mode only: to every member, or to those who may see the node list (maintainers) */
   team?: "member" | "nodes";
-  /** Shown in team mode too, even without `needs` (Connections: the team's real screen) */
+  /** Shown in team mode too, even without `needs` */
   orTeam?: boolean;
 };
 
@@ -45,7 +45,8 @@ const NAV: NavItem[] = [
     to: "/connections",
     label: "Connections",
     section: "settings",
-    needs: "catalog",
+    // Wherever agents run (MCP is for agents), solo mode included (P2-F57); in team mode always
+    needs: "agents",
     orTeam: true,
   },
   { to: "/notifications", label: "Notifications", section: "settings", team: "member" },

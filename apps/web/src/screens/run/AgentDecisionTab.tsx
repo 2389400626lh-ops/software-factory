@@ -101,7 +101,8 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
   const caps = useCaps(run.requesterId);
   const viewer = useViewer();
   const node = useNode();
-  // Team mode, P2-33: a run that needs a server connected links to the Connect flow for it
+  // P2-33 (and solo mode over the API, P2-F57): a run that needs a server connected links to the
+  // Connect flow for it
   const connectServer =
     run.blocked?.reason === "needs_connection" ? run.blocked.connection : undefined;
   const connectHere =
@@ -273,7 +274,9 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
               return setAsk(ASK.cancel);
             }}
           />
-          {connectHere ? <ConnectHere server={connectHere} scope={connectScope} /> : null}
+          {connectHere ? (
+            <ConnectHere server={connectHere} scope={connectScope} solo={viewer.mode === "solo"} />
+          ) : null}
         </Section>
       )}
 
