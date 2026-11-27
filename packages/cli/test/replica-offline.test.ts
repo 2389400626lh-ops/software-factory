@@ -5,6 +5,9 @@
  * The coordinator is in this process: a team coordinator's engine behind the real sync routes, on
  * a Unix socket. factory-net is a stand-in whose `status` and `fetch` the test turns off and on;
  * its `fetch` carries each request to that socket, as factory-net carries it over the tailnet.
+ *
+ * And how old the copy is (P2-R2d N13): the time of the last page is kept in the copy's store, so
+ * a cold start offline reports the copy's real age, and `--rebuild` clears it.
  */
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -162,13 +165,17 @@ afterEach(async () => {
 type Output = { out: string[]; err: string[] };
 async function start(
   net: FakeNet,
-  options: { stateDir?: string; rebuild?: boolean } = {},
+  options: {
+    stateDir?: string;
+    rebuild?: boolean;
+    coordinator?: ReplicaArgs["coordinator"];
+  } = {},
 ): Promise<
   ({ ok: true; replica: ReplicaStarted } | { ok: false; message: string }) & { output: Output }
 > {
   const output: Output = { out: [], err: [] };
   const args: ReplicaArgs = {
-    coordinator: { transport: "tailnet", host: "mini", port: 7350 },
+    coordinator: options.coordinator ?? { transport: "tailnet", host: "mini", port: 7350 },
     stateDir: options.stateDir ?? join(dir, "replica"),
     tailnetSocket: join(dir, "factory-net.sock"),
     rebuild: options.rebuild ?? false,
@@ -235,6 +242,17 @@ async function servedRuns(stateDir: string): Promise<string[]> {
   return served.body.map((run) => run.id).sort();
 }
 
+/** What a stopped replica's store keeps as the time of its last page: the raw value, and as read. */
+async function keptSync(stateDir: string) {
+  const store = await openSqlite(sqliteOpen, join(stateDir, "replica.sqlite"));
+  try {
+    const raw = await store.transaction((tx) => tx.get("clock", "replica-synced"));
+    return { raw, at: raw ? Number(raw) : undefined };
+  } finally {
+    await store.close();
+  }
+}
+
 const tailing = (replica: ReplicaStarted) =>
   until(
     () => replica.replicator.status(),
@@ -264,26 +282,38 @@ describe("a tailnet replica started without factory-net (P2-R2a M9)", () => {
     expect(coordinator.runs.length).toBeGreaterThan(0);
     expect(await servedRuns(stateDir)).toEqual(coordinator.runs);
     await stopReplica(first.replica);
+    // When its last page arrived: what the copy's age is counted from, kept in its store.
+    const synced = first.replica.replicator.status().syncedAt as number;
+    expect(synced).toBeGreaterThan(0);
+    expect((await keptSync(stateDir)).at).toBe(synced);
 
     for (const state of ["down", "starting"] as const) {
       // A cold start with factory-net stopped, or still coming up: no `self` to ask for.
       net.state = state;
       const before = net.fetches;
+      // Some time after the last sync, so the two can't be mistaken for each other.
+      await new Promise((r) => setTimeout(r, 30));
+      const coldAt = Date.now();
       const cold = await start(net);
       if (!cold.ok) throw new Error(`a whole copy didn't start offline: ${cold.message}`);
       expect(cold.replica.node).toBe("laptop");
       expect(cold.output.err.join("")).toContain("Serving laptop's copy from disk");
       // Its owner reads the copy on the owner socket.
       expect(await servedRuns(stateDir)).toEqual(coordinator.runs);
-      // The banner's data: a replica of mini, whole, with no sync in this process ("stale").
+      // The banner's data: a replica of mini, whole, last synced when the earlier process got
+      // its last page (P2-R2d N13). Not "never", and not the time of this start.
       const health = await ownerGet<HealthResponse>(stateDir, API_ROUTES.health);
       expect(health.body.node).toMatchObject({
         id: "laptop",
         role: "replica",
         coordinator: "mini",
         baseline: "complete",
+        syncedAt: new Date(synced).toISOString(),
       });
-      expect(health.body.node?.syncedAt).toBeUndefined();
+      expect(Date.parse(health.body.node?.syncedAt as string)).toBeLessThan(coldAt);
+      expect(cold.output.err.join("")).toContain(
+        `as of its last sync (${new Date(synced).toISOString()})`,
+      );
       // The transport is retried apart from serving, and nothing leaves this node meanwhile.
       const retrying = await until(
         () => cold.replica.replicator.status(),
@@ -293,8 +323,12 @@ describe("a tailnet replica started without factory-net (P2-R2a M9)", () => {
       expect(retrying.state).not.toBe("tailing");
       expect(retrying.error?.message).toContain("factory-net isn't on the tailnet");
       expect(net.fetches).toBe(before);
-      if (state === "down") await stopReplica(cold.replica);
-      else {
+      // Failing to reach the coordinator moved nothing: the age is still the last page's.
+      expect(retrying.syncedAt).toBe(synced);
+      if (state === "down") {
+        await stopReplica(cold.replica);
+        expect((await keptSync(stateDir)).at).toBe(synced);
+      } else {
         // factory-net is back under the same name: the replica follows the same authority on.
         await coordinator.append();
         net.state = "running";
@@ -305,8 +339,73 @@ describe("a tailnet replica started without factory-net (P2-R2a M9)", () => {
           following: { coordinator: "mini", key: IDENTITY.key, writer: "workflow" },
         });
         expect(net.fetches).toBeGreaterThan(before);
+        // And the copy is as new as its newest page again.
+        await until(
+          () => cold.replica.replicator.status().syncedAt,
+          (at) => at !== undefined && at >= coldAt,
+          "a page after factory-net came back",
+        );
+        const fresh = await ownerGet<HealthResponse>(stateDir, API_ROUTES.health);
+        expect(Date.parse(fresh.body.node?.syncedAt as string)).toBeGreaterThanOrEqual(coldAt);
       }
     }
+  }, 60_000);
+
+  it("a copy that never kept a sync time says so, and --rebuild clears the one it kept", async () => {
+    const net = fakeNet();
+    const stateDir = join(dir, "replica");
+    const first = await start(net);
+    if (!first.ok) throw new Error(first.message);
+    await tailing(first.replica);
+    await caughtUp(first.replica);
+    await stopReplica(first.replica);
+    expect((await keptSync(stateDir)).at).toBeGreaterThan(0);
+
+    // A whole copy with no time kept (one made before the time was kept): offline it has none
+    // to report, so health gives none and the banner keeps its "never synced" wording.
+    const store = await openSqlite(sqliteOpen, join(stateDir, "replica.sqlite"));
+    await store.transaction((tx) => tx.put("clock", "replica-synced", ""));
+    await store.close();
+    net.state = "down";
+    const cold = await start(net);
+    if (!cold.ok) throw new Error(cold.message);
+    const health = await ownerGet<HealthResponse>(stateDir, API_ROUTES.health);
+    expect(health.body.node).toMatchObject({ role: "replica", baseline: "complete" });
+    expect(health.body.node?.syncedAt).toBeUndefined();
+    expect(cold.output.err.join("")).toContain("as of its last sync;");
+    await stopReplica(cold.replica);
+
+    // --rebuild, over a Unix socket so it can run with the coordinator away. A copy first:
+    const unixDir = join(dir, "u");
+    const unix = { transport: "unix", socketPath: coordinator.socketPath } as const;
+    const copied = await start(net, { stateDir: unixDir, coordinator: unix });
+    if (!copied.ok) throw new Error(copied.message);
+    await tailing(copied.replica);
+    await caughtUp(copied.replica);
+    await stopReplica(copied.replica);
+    expect((await keptSync(unixDir)).at).toBeGreaterThan(0);
+    // Rebuilt while nothing answers at the coordinator's address: the copy is empty again.
+    const rebuilt = await start(net, {
+      stateDir: unixDir,
+      coordinator: { transport: "unix", socketPath: join(dir, "gone.sock") },
+      rebuild: true,
+    });
+    if (!rebuilt.ok) throw new Error(rebuilt.message);
+    expect(rebuilt.replica.rebuilt?.exported).toBeGreaterThan(0);
+    expect(rebuilt.replica.replicator.status().syncedAt).toBeUndefined();
+    const emptied = await ownerGet<HealthResponse>(unixDir, API_ROUTES.health);
+    expect(emptied.body.node).toMatchObject({ role: "replica", baseline: "copying" });
+    expect(emptied.body.node?.syncedAt).toBeUndefined();
+    await stopReplica(rebuilt.replica);
+    // Nothing is kept, and nothing was written to the new, empty store to say so.
+    expect(await keptSync(unixDir)).toEqual({ raw: undefined, at: undefined });
+
+    // Copying again keeps a time again.
+    const again = await start(net, { stateDir: unixDir, coordinator: unix });
+    if (!again.ok) throw new Error(again.message);
+    await tailing(again.replica);
+    await stopReplica(again.replica);
+    expect((await keptSync(unixDir)).at).toBeGreaterThan(0);
   }, 60_000);
 
   it("a first copy, a partial copy and --rebuild still wait for the tailnet", async () => {

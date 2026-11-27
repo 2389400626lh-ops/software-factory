@@ -30,7 +30,11 @@ export type ReplicaReadsOptions = {
   /** This replica's node id. */
   node: NodeId;
   log: Pick<ReplicaLog, "baseline" | "authority">;
-  /** The replicator's status, for the banner. */
+  /**
+   * The replicator's status, for the banner. Its `syncedAt` is the last page's time, which the
+   * replicator keeps across restarts (`ReplicatorSettings.synced`): a copy started while its
+   * coordinator is away reports its real age, and only one that never had a page reports none.
+   */
   status: () => ReplicaStatus;
   /** Where the coordinator's own API is, when known: where to read meanwhile, and to act. */
   coordinatorUrl?: string;

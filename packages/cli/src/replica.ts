@@ -18,6 +18,11 @@
  * request leaves until factory-net is back under that same name. A first copy, a partial one and
  * `--rebuild` still need the tailnet first.
  *
+ * **How old the copy is** (P2-R2d N13). The time of the last page from the coordinator is kept in
+ * the copy's own store, beside the log it came with (`syncedKeeper`), so a start that can't reach
+ * the coordinator still reports the copy's real age in health, and the banner shows it. A copy
+ * that has never had a page has no time. `--rebuild` deletes the store, and the time with it.
+ *
  * A replica writes nothing the coordinator sees and never promotes (Phase 3). It is granted only
  * to tagged replica nodes and to machines whose owner may `read_restricted`; the coordinator
  * decides that from the transport (WhoIs and the directory), not from anything said here.
@@ -217,6 +222,38 @@ export function replicaServer(options: {
       await source.close();
       throw error;
     }
+  };
+}
+
+/** Where a replica's store keeps the time of its last page: core's `clock` bucket, its own key. */
+const SYNCED_KEY = "replica-synced";
+
+/**
+ * The replicator's `synced` over the replica's store (P2-R2d N13): the time is read from, and
+ * kept in, the store the commits are in, so the two can't tell different stories, and a rebuild
+ * that deletes the store deletes the time. `store` is asked each time, because a rebuild replaces
+ * the store. Nothing is written to a store that holds no time when there is none to keep: an
+ * empty store stays empty until the replica adopts it.
+ */
+async function syncedKeeper(store: () => EventStore | undefined) {
+  const read = (current: EventStore) =>
+    current.transaction(async (tx) => {
+      const raw = await tx.get("clock", SYNCED_KEY);
+      const at = Number(raw);
+      return raw && Number.isSafeInteger(at) && at > 0 ? at : undefined;
+    });
+  const first = store();
+  const at = first ? await read(first) : undefined;
+  return {
+    ...(at === undefined ? {} : { at }),
+    async keep(next: number | undefined) {
+      const current = store();
+      if (!current) return;
+      await current.transaction(async (tx) => {
+        if (next !== undefined) await tx.put("clock", SYNCED_KEY, String(Math.trunc(next)));
+        else if (await tx.get("clock", SYNCED_KEY)) await tx.put("clock", SYNCED_KEY, "");
+      });
+    },
   };
 }
 
@@ -449,6 +486,17 @@ export async function startReplica(
         : `cannot open the replica's store ${storePath}: ${text}`,
     };
   }
+  // The copy's age, from its own store: what an offline start reports until a page arrives.
+  let synced: Awaited<ReturnType<typeof syncedKeeper>>;
+  try {
+    synced = await syncedKeeper(files.store);
+  } catch (error) {
+    await log.close();
+    return {
+      ok: false,
+      message: `cannot read the replica's store ${storePath}: ${String((error as Error)?.message ?? error)}`,
+    };
+  }
   if (offline !== undefined) {
     // Without the tailnet only a whole copy starts: one that follows a coordinator and holds the
     // baseline. A first copy has nothing to serve, and a partial one serves nothing either way.
@@ -470,7 +518,7 @@ export async function startReplica(
       };
     }
     rt.err(
-      `factory replica: ${offline}. Serving ${node}'s copy from disk, as of its last sync; following resumes when factory-net is back on the tailnet as ${node}.\n`,
+      `factory replica: ${offline}. Serving ${node}'s copy from disk, as of its last sync${synced.at === undefined ? "" : ` (${new Date(synced.at).toISOString()})`}; following resumes when factory-net is back on the tailnet as ${node}.\n`,
     );
   }
   const blobs = replicaBlobs({
@@ -483,6 +531,7 @@ export async function startReplica(
     { log, transport, coordinator, roles: ["replica"], blobRefs: runBlobReferences, blobs },
     {
       version: VERSION,
+      synced,
       ...(rt.waitMs === undefined ? {} : { waitMs: rt.waitMs }),
       ...(rt.backoffMs ? { backoffMs: rt.backoffMs } : {}),
       onStatus(status) {

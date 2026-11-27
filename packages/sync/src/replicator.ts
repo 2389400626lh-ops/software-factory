@@ -11,6 +11,9 @@
  *   keeps any part of a refused commit: core ingests a commit in one transaction or not at all.
  * - **Network trouble never throws.** A failed call is retried with backoff, from hello, so a
  *   coordinator restart mid-tail costs one failed long-poll.
+ * - **The copy's age outlives the process.** The time of the last page ingested whole is kept
+ *   where the caller says (`synced`, beside the log), and a rebuild clears it, so a copy started
+ *   while the coordinator can't be reached still says how old it is.
  */
 import type { EventEnvelope, NodeId, Sha256 } from "@agentrail/contracts";
 import type { Result } from "@agentrail/workflow";
@@ -77,6 +80,18 @@ export type ReplicatorSettings = {
   tombstoned?: (event: EventEnvelope) => readonly Sha256[];
   /** Told on every status change, for logs. */
   onStatus?: (status: ReplicaStatus) => void;
+  /**
+   * The last successful sync, kept beside the log so a restart still knows the copy's age
+   * (P2-R2d N13). Without it the time lives only in this process, and a copy started while the
+   * coordinator can't be reached reports none.
+   *
+   * - `at`: the time an earlier process kept, read before this one starts. The status carries
+   *   it from the start, until a page arrives.
+   * - `keep`: called with the time of each page that was ingested whole, and with `undefined`
+   *   once a rebuild has emptied the log. It may reject: the log goes on, and the time is kept
+   *   with the next page.
+   */
+  synced?: { at?: number; keep(at: number | undefined): Promise<void> };
 };
 
 /** A `Replicator` a person can restart from the beginning after a `fork` or `ahead`. */
@@ -128,7 +143,19 @@ export function replicator(
   const timeoutMs = settings.timeoutMs ?? 10_000;
   const backoff = settings.backoffMs ?? { first: 250, most: 30_000 };
 
-  let status: ReplicaStatus = { state: "connecting" };
+  const kept = settings.synced?.at;
+  let status: ReplicaStatus = {
+    state: "connecting",
+    ...(kept === undefined ? {} : { syncedAt: kept }),
+  };
+  /** Keeps the last sync's time beside the log. A time that can't be kept doesn't stop the log. */
+  async function keepSynced(at: number | undefined) {
+    try {
+      await settings.synced?.keep(at);
+    } catch {
+      // Kept with the next page.
+    }
+  }
   function set(next: ReplicaStatus) {
     status = next;
     settings.onStatus?.({ ...next });
@@ -368,10 +395,13 @@ export function replicator(
       }
     }
     const baseline = await log.baseline();
+    const syncedAt = clock();
+    // Beside the commits it came with, before anyone is told: a restart finds the same time.
+    await keepSynced(syncedAt);
     set({
       state: baseline ? "tailing" : "copying",
       ...(status.coordinator ? { coordinator: status.coordinator } : {}),
-      syncedAt: clock(),
+      syncedAt,
       lagCommits: Math.max(0, page.head.seq - (held?.seq ?? 0)),
     });
     // "More" that brings nothing new would spin. A lost cursor explains it once or twice (the
@@ -403,8 +433,11 @@ export function replicator(
   async function rebuildNow(): Promise<Rebuilt> {
     move("rebuilding");
     const result = await log.rebuild();
-    if (result.ok) set({ state: "connecting" });
-    else move("failed", result.error);
+    if (result.ok) {
+      // The log is empty again: it has no last sync, here or kept.
+      await keepSynced(undefined);
+      set({ state: "connecting" });
+    } else move("failed", result.error);
     return result;
   }
 
