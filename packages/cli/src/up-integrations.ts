@@ -13,6 +13,7 @@
  * | `integrations.linear` | Linear's sessions, effectors and polling | `linear.token` |
  * | `integrations.mcp` (`servers`), and the profiles' `mcp` grants | the gateway and broker (up-mcp.ts) | made on first use: `mcp.client_key`, `mcp.vault_key` |
  * | `integrations.push` (`subject`) | web push (up-people.ts) | made on first use: `push.vapid_key` |
+ * | `integrations.webhooks` (`<id>: { url }`) | outbound webhooks for run state changes (up-people.ts's notifications) | `webhook.<id>.secret`: a Standard Webhooks key, `whsec_` and the key in base64 |
  *
  * A missing secret stops the start, with every missing one named and how to store it.
  */
@@ -26,6 +27,7 @@ import {
   importSigningKey,
   type SigningKey,
 } from "../../broker/src/index.ts";
+import { LINEAR_SESSION_CREATED, LINEAR_SESSION_PROMPTED } from "../../linear/src/index.ts";
 import type { McpUpstream } from "./up-mcp.ts";
 import type { SecretStore } from "./up-secrets.ts";
 
@@ -54,6 +56,11 @@ export type McpSettings = {
   clientUrl?: string;
 };
 export type WebPushSettings = { subject: string; privateKey: webcrypto.JsonWebKey };
+/**
+ * One outbound webhook destination (P2-R3a H3), resolved: its id, where deliveries go, and the raw
+ * bytes of its Standard Webhooks signing key. The shape `wirePeople`'s `webhooks` option takes.
+ */
+export type WebhookSettings = { id: string; url: string; secret: Uint8Array };
 
 export type IntegrationSettings = {
   slack?: SlackSettings;
@@ -66,11 +73,33 @@ export type IntegrationSettings = {
   };
   mcp?: McpSettings;
   webPush?: WebPushSettings;
+  /** `integrations.webhooks`, each with its signing key: for `wirePeople`'s `webhooks`. */
+  webhooks?: WebhookSettings[];
   /** Sources nothing serves, profiles whose servers aren't configured: said, not fatal. */
   warnings: string[];
 };
 
 const PUSH_TYPE = /^(sentry|pagerduty|linear)\./;
+/** The intake source types a Linear agent session arrives as: what `integrations.linear` serves. */
+const LINEAR_SESSION_TYPES: ReadonlySet<string> = new Set([
+  LINEAR_SESSION_CREATED,
+  LINEAR_SESSION_PROMPTED,
+]);
+/** The fewest key bytes a webhook's signing secret may have (Standard Webhooks: 24 to 64). */
+const WEBHOOK_KEY_MIN_BYTES = 24;
+
+/**
+ * A Standard Webhooks signing secret's key: `whsec_` and the key in base64 (canonical, so what
+ * decodes is what was written), at least 24 bytes. Undefined for anything else.
+ */
+function webhookKey(text: string): Uint8Array | undefined {
+  const match = /^whsec_([A-Za-z0-9+/]+={0,2})$/.exec(text.trim());
+  const encoded = match?.[1];
+  if (encoded === undefined) return undefined;
+  const key = Buffer.from(encoded, "base64");
+  if (key.toString("base64").replace(/=+$/, "") !== encoded.replace(/=+$/, "")) return undefined;
+  return key.length >= WEBHOOK_KEY_MIN_BYTES ? new Uint8Array(key) : undefined;
+}
 
 /** Every MCP grant of every task profile of every workflow. */
 export function profileGrants(factory: CompiledFactory): McpGrant[] {
@@ -90,26 +119,51 @@ export function profileGrants(factory: CompiledFactory): McpGrant[] {
 const b64url = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64url");
 const fromB64url = (text: string) => Buffer.from(text, "base64url");
 
-/** A JWK kept as base64url JSON (what `factory up` writes), made on first use. */
+/**
+ * A JWK kept as base64url JSON (what `factory up` writes), made on first use. A start that finds
+ * none makes one and `create`s it; if another start (sharing the store) kept its own first, that
+ * one is used instead (P2-R3a H10).
+ */
 async function keptJwk<T>(
   secrets: SecretStore,
   name: string,
   make: () => Promise<{ jwk: webcrypto.JsonWebKey; value: T }>,
   read: (jwk: webcrypto.JsonWebKey) => Promise<T>,
 ): Promise<{ value: T; made: boolean }> {
-  const stored = await secrets.get(name);
-  if (stored !== undefined) {
+  const parse = async (stored: string) => {
     let jwk: webcrypto.JsonWebKey;
     try {
       jwk = JSON.parse(fromB64url(stored).toString("utf8")) as webcrypto.JsonWebKey;
     } catch {
       throw new Error(`the secret ${name} in ${secrets.where} isn't a key factory up made`);
     }
-    return { value: await read(jwk), made: false };
-  }
+    return read(jwk);
+  };
+  const stored = await secrets.get(name);
+  if (stored !== undefined) return { value: await parse(stored), made: false };
   const made = await make();
-  await secrets.set(name, b64url(new TextEncoder().encode(JSON.stringify(made.jwk))));
-  return { value: made.value, made: true };
+  const kept = await secrets.create(
+    name,
+    b64url(new TextEncoder().encode(JSON.stringify(made.jwk))),
+  );
+  return kept.made
+    ? { value: made.value, made: true }
+    : { value: await parse(kept.value), made: false };
+}
+
+/** A 256-bit key kept as base64url, made on first use, the same way (P2-R3a H10). */
+async function keptKey(secrets: SecretStore, name: string): Promise<Uint8Array> {
+  const parse = (stored: string) => {
+    const key = new Uint8Array(fromB64url(stored));
+    if (key.length !== 32)
+      throw new Error(`the secret ${name} in ${secrets.where} isn't a 256-bit key`);
+    return key;
+  };
+  const stored = await secrets.get(name);
+  if (stored !== undefined) return parse(stored);
+  const made = new Uint8Array(randomBytes(32));
+  const kept = await secrets.create(name, b64url(made));
+  return kept.made ? made : parse(kept.value);
 }
 
 /** A relay endpoint's key: the PEM, or the PEM in base64 on one line (a Keychain prompt). */
@@ -175,6 +229,15 @@ export async function loadIntegrations(input: {
   if (linear && !push.some((s) => s.id === linear.source))
     throw new Error(
       `integrations.linear names the intake source ${linear.source}, which factory.yaml doesn't define`,
+    );
+  // The Linear adapter and the poll-only exemption from a signing secret are for a Linear agent
+  // session source only: never a Sentry or PagerDuty source's id (P2-R3a M8).
+  const notSession = linear
+    ? push.filter((s) => s.id === linear.source && !LINEAR_SESSION_TYPES.has(s.type))
+    : [];
+  if (linear && notSession.length)
+    throw new Error(
+      `integrations.linear names the intake source ${linear.source}, which is a ${[...new Set(notSession.map((s) => s.type))].join(" and ")} source: it must be a Linear agent session source (${[...LINEAR_SESSION_TYPES].join(" or ")})`,
     );
   const relayEndpoints = Object.entries(config.relay?.endpoints ?? {});
   for (const [id] of relayEndpoints)
@@ -269,16 +332,7 @@ export async function loadIntegrations(input: {
         warnings.push(
           `made the factory's MCP OAuth client key (mcp.client_key in ${secrets().where}). Publish its public key in the client's metadata document before connecting a server.`,
         );
-      const storedVault = await secrets().get("mcp.vault_key");
-      let vaultKey: Uint8Array;
-      if (storedVault === undefined) {
-        vaultKey = new Uint8Array(randomBytes(32));
-        await secrets().set("mcp.vault_key", b64url(vaultKey));
-      } else {
-        vaultKey = new Uint8Array(fromB64url(storedVault));
-        if (vaultKey.length !== 32)
-          throw new Error(`the secret mcp.vault_key in ${secrets().where} isn't a 256-bit key`);
-      }
+      const vaultKey = await keptKey(secrets(), "mcp.vault_key");
       out.mcp = {
         team: input.name,
         upstreams: Object.entries(servers).map(([server, s]) => ({
@@ -323,6 +377,27 @@ export async function loadIntegrations(input: {
     out.webPush = { subject: config.push.subject, privateKey: key.value };
   }
 
+  // Outbound webhooks (P2-R3a H3): each destination's signing key, from the store.
+  const destinations = Object.entries(config.webhooks ?? {});
+  if (destinations.length) {
+    const webhooks: WebhookSettings[] = [];
+    for (const [id, destination] of destinations) {
+      const name = `webhook.${id}.secret`;
+      const text = await secrets().get(name);
+      if (text === undefined) {
+        missing.push(name);
+        continue;
+      }
+      const secret = webhookKey(text);
+      if (!secret)
+        throw new Error(
+          `the secret ${name} in ${secrets().where} isn't a Standard Webhooks signing secret: it must be whsec_ followed by the key in base64, at least ${WEBHOOK_KEY_MIN_BYTES} bytes`,
+        );
+      webhooks.push({ id, url: destination.url, secret });
+    }
+    out.webhooks = webhooks;
+  }
+
   if (missing.length)
     throw new Error(
       `factory up needs these secrets, and ${secrets().where} doesn't have them:\n${missing
@@ -334,4 +409,4 @@ export async function loadIntegrations(input: {
 
 /** Whether anything Wave 3 wires (beyond the context service) is configured. */
 export const anyIntegration = (s: IntegrationSettings) =>
-  Boolean(s.slack || s.push || s.mcp || s.webPush);
+  Boolean(s.slack || s.push || s.mcp || s.webPush || s.webhooks?.length);

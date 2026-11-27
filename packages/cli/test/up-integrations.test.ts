@@ -9,10 +9,16 @@ import { join } from "node:path";
 import type { Integrations } from "@agentrail/contracts";
 import { compileFactory, type FactoryDocument } from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { openEncryptedVault, secret } from "../../broker/src/index.ts";
 import { agentLoader } from "../src/agent-loader.ts";
 import { parseUpArgs } from "../src/up-args.ts";
 import { loadIntegrations } from "../src/up-integrations.ts";
-import { fileSecretStore, keychainSecretStore, memorySecretStore } from "../src/up-secrets.ts";
+import {
+  fileSecretStore,
+  keychainSecretStore,
+  memorySecretStore,
+  type SecretStore,
+} from "../src/up-secrets.ts";
 
 let dir = "";
 beforeEach(() => {
@@ -216,6 +222,187 @@ describe("loadIntegrations", () => {
     expect(loaded.push?.sourceSecrets).toEqual([
       { sourceId: "alerts", secrets: ["test-token-new", "test-token-old"] },
     ]);
+  });
+});
+
+describe("two first starts sharing one credential store (P2-R3a H10)", () => {
+  const config: Integrations = { mcp: tracker, push: { subject: "mailto:owner@example.test" } };
+  const load = async (secrets: SecretStore) =>
+    loadIntegrations({
+      integrations: config,
+      sources: [],
+      factory: await factoryWith(true),
+      name: "acme",
+      secrets: () => secrets,
+      hooks: false,
+    });
+  /**
+   * The race two starts on one machine can run: every read of a key made on first use answers
+   * (that there is none) only once both starts have asked, so both make one.
+   */
+  function bothAskFirst(store: SecretStore): SecretStore {
+    const asked = new Map<string, { count: number; both: PromiseWithResolvers<void> }>();
+    return {
+      ...store,
+      async get(name) {
+        const value = await store.get(name);
+        if (!/^(mcp\.client_key|mcp\.vault_key|push\.vapid_key)$/.test(name)) return value;
+        const entry = asked.get(name) ?? { count: 0, both: Promise.withResolvers<void>() };
+        asked.set(name, entry);
+        if (++entry.count === 2) entry.both.resolve();
+        await entry.both.promise;
+        return value;
+      },
+    };
+  }
+  const KEY = {
+    issuer: "https://authorization.example",
+    subject: "bot:acme",
+    resource: "https://tracker.example/mcp",
+  };
+
+  it("gives both the key that was kept, so both vaults reopen afterwards", async () => {
+    const shared = fileSecretStore(join(dir, "secrets"));
+    const racing = bothAskFirst(shared);
+    const [a, b] = await Promise.all([load(racing), load(racing)]);
+    expect(a.mcp?.vaultKey).toEqual(b.mcp?.vaultKey);
+    expect(a.webPush?.privateKey).toEqual(b.webPush?.privateKey);
+    // Only the start whose key was kept says it made the client key.
+    const made = [a, b].filter((s) => s.warnings.join(" ").includes("Publish its public key"));
+    expect(made).toHaveLength(1);
+    // Each start keeps its own vault, in its own state directory, under the key it was given.
+    for (const [i, started] of [a, b].entries()) {
+      const vaultKey = started.mcp?.vaultKey as Uint8Array;
+      mkdirSync(join(dir, `state-${i}`), { mode: 0o700 });
+      const vault = await openEncryptedVault(join(dir, `state-${i}`, "vault.bin"), {
+        keychain: { getKey: async () => vaultKey },
+      });
+      await vault.put(KEY, { refreshToken: secret(`test-token-refresh-${i}`), scopes: ["read"] });
+    }
+    // The next start of each reads the store's keys: both vaults open, and hold their grants.
+    for (const i of [0, 1]) {
+      const again = await load(shared);
+      const vaultKey = again.mcp?.vaultKey as Uint8Array;
+      const vault = await openEncryptedVault(join(dir, `state-${i}`, "vault.bin"), {
+        keychain: { getKey: async () => vaultKey },
+      });
+      expect((await vault.get(KEY))?.refreshToken.expose()).toBe(`test-token-refresh-${i}`);
+      expect(again.webPush?.privateKey).toEqual(a.webPush?.privateKey);
+    }
+  });
+
+  it("gives two ordinary concurrent starts the same VAPID and vault keys", async () => {
+    const shared = fileSecretStore(join(dir, "secrets"));
+    const [a, b] = await Promise.all([load(shared), load(shared)]);
+    expect(a.webPush?.privateKey).toEqual(b.webPush?.privateKey);
+    expect(a.mcp?.vaultKey).toEqual(b.mcp?.vaultKey);
+  });
+});
+
+describe("integrations.linear's source (P2-R3a M8)", () => {
+  const LINEAR = {
+    source: "alerts",
+    organization: "00000000-0000-4000-8000-000000000001",
+    app_user: "00000000-0000-4000-8000-000000000002",
+    poll: true,
+  };
+  const load = async (
+    type: string,
+    secrets = memorySecretStore({ "linear.token": "test-token-linear" }),
+  ) =>
+    loadIntegrations({
+      integrations: { linear: LINEAR },
+      sources: [{ id: "alerts", type, workflow: "acme.triage" }] as never,
+      factory: await factoryWith(false),
+      name: "acme",
+      secrets: () => secrets,
+      hooks: true,
+    });
+
+  it("refuses a Sentry or a PagerDuty source's id, before the Linear adapter or its exemption", async () => {
+    // Without the check, a polled "Linear" source skipped the Sentry source's signing secret.
+    await expect(load("sentry.issue_alert")).rejects.toThrow(
+      /intake source alerts, which is a sentry\.issue_alert source: it must be a Linear agent session source/,
+    );
+    await expect(load("pagerduty.incident_triggered")).rejects.toThrow(
+      /which is a pagerduty\.incident_triggered source/,
+    );
+    await expect(load("linear.issue_assigned")).rejects.toThrow(
+      /must be a Linear agent session source/,
+    );
+  });
+
+  it("keeps a polled Linear session source, which needs no signing secret", async () => {
+    const loaded = await load("linear.agent_session_created");
+    expect(loaded.push?.linear).toMatchObject({ sourceId: "alerts", poll: true });
+    expect(loaded.push?.sourceSecrets).toEqual([]);
+  });
+});
+
+describe("integrations.webhooks (P2-R3a H3)", () => {
+  /** A Standard Webhooks secret for `bytes` of key (fake, a repeated letter). */
+  const whsec = (bytes: number, letter = "k") =>
+    `whsec_${Buffer.alloc(bytes, letter).toString("base64")}`;
+  const load = async (secrets: SecretStore) =>
+    loadIntegrations({
+      integrations: {
+        webhooks: {
+          ops: { url: "https://hooks.example/ops" },
+          audit: { url: "https://audit.example/in" },
+        },
+      },
+      sources: [],
+      factory: await factoryWith(false),
+      name: "acme",
+      secrets: () => secrets,
+      hooks: false,
+    });
+
+  it("resolves each destination with its signing key's bytes", async () => {
+    const loaded = await load(
+      memorySecretStore({
+        "webhook.ops.secret": whsec(32),
+        "webhook.audit.secret": whsec(24, "a"),
+      }),
+    );
+    expect(loaded.webhooks).toEqual([
+      {
+        id: "ops",
+        url: "https://hooks.example/ops",
+        secret: new Uint8Array(Buffer.alloc(32, "k")),
+      },
+      {
+        id: "audit",
+        url: "https://audit.example/in",
+        secret: new Uint8Array(Buffer.alloc(24, "a")),
+      },
+    ]);
+  });
+
+  it("names a missing key with the other missing secrets", async () => {
+    await expect(load(memorySecretStore({ "webhook.ops.secret": whsec(32) }))).rejects.toThrow(
+      /needs these secrets[\s\S]*webhook\.audit\.secret: set webhook\.audit\.secret/,
+    );
+  });
+
+  it("refuses a key that isn't whsec_ and base64, or is shorter than 24 bytes, without quoting it", async () => {
+    for (const bad of [
+      whsec(23),
+      Buffer.alloc(32, "k").toString("base64"),
+      "whsec_not base64!",
+      "whsec_",
+      "test-token-plain-text",
+    ]) {
+      const failure = await load(
+        memorySecretStore({ "webhook.ops.secret": bad, "webhook.audit.secret": whsec(32) }),
+      ).catch((error: Error) => error.message);
+      expect(failure).toMatch(
+        /the secret webhook\.ops\.secret in memory isn't a Standard Webhooks signing secret/,
+      );
+      // Never the value: the key part of a whsec_ secret, or all of anything else.
+      const value = bad.replace(/^whsec_/, "");
+      if (value) expect(failure).not.toContain(value);
+    }
   });
 });
 
