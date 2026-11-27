@@ -271,6 +271,8 @@ export type CoordinatorOptions = {
   heartbeatMs: number;
   /** How much faster the engine's monotonic clock runs: a lookup's redelivery waits 2 min on it. */
   monotonicScale?: number;
+  /** More of `factory up`'s options. */
+  extra?: Record<string, unknown>;
 };
 
 export type WorkerScript =

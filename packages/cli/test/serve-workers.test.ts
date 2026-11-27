@@ -3,6 +3,9 @@
  * P2-20 conditions), on recorded data: the coordinator and its workers are real processes on one
  * machine, over the coordinator's Unix socket, with the stand-ins in serve-workers/support.ts.
  */
+import { execFileSync, spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import {
   API_ROUTES,
@@ -12,6 +15,7 @@ import {
 } from "@agentrail/contracts";
 import { send } from "@agentrail/net";
 import { afterEach, describe, expect, it } from "vitest";
+import { nodeCommand } from "../src/node.ts";
 import { type ReplicaStarted, replicaServer, startReplica } from "../src/replica.ts";
 import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
 import {
@@ -38,12 +42,18 @@ afterEach(async () => {
   h = undefined;
 });
 
-async function replicaOf(harness: Harness, rebuild = false) {
+async function replicaOf(
+  harness: Harness,
+  rebuild = false,
+  https?: { origin: string; stateDir: string; ca: Buffer },
+) {
   const started = await startReplica(
     {
-      coordinator: { transport: "unix", socketPath: harness.socket },
-      stateDir: join(harness.dir, "replica"),
-      node: "laptop-replica",
+      coordinator: https
+        ? { transport: "https", origin: https.origin }
+        : { transport: "unix", socketPath: harness.socket },
+      stateDir: https?.stateDir ?? join(harness.dir, "replica"),
+      ...(https ? {} : { node: "laptop-replica" }),
       rebuild,
       port: 0,
     },
@@ -63,12 +73,46 @@ async function replicaOf(harness: Harness, rebuild = false) {
       }),
       waitMs: 500,
       backoffMs: { first: 50, most: 500 },
+      ...(https ? { ca: https.ca } : {}),
     },
   );
   if (!started.ok) throw new Error(started.message);
   replicas.push(started.started);
   return started.started;
 }
+
+const hasOpenssl = spawnSync("openssl", ["version"]).status === 0;
+
+/** A self-signed certificate for 127.0.0.1, as P2-23's own test makes one. */
+function selfSigned(dir: string) {
+  const config = join(dir, "openssl.cnf");
+  writeFileSync(
+    config,
+    "[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=localhost\n[ext]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n",
+  );
+  execFileSync(
+    "openssl",
+    ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-config", config, "-days", "1"].concat([
+      "-keyout",
+      join(dir, "tls.key"),
+      "-out",
+      join(dir, "tls.crt"),
+    ]),
+    { stdio: "ignore" },
+  );
+  return { cert: join(dir, "tls.crt"), key: join(dir, "tls.key") };
+}
+
+/** A port free on 127.0.0.1 now. */
+const freePort = () =>
+  new Promise<number>((resolve, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      server.close(() => resolve(typeof address === "object" && address ? address.port : 0));
+    });
+  });
 
 /** GET on an owner socket: the coordinator's, or (`socket`) a replica's. */
 async function ownerGet<T>(harness: Harness, path: string, socket?: string): Promise<T> {
@@ -358,4 +402,50 @@ describe("factory up --serve-workers with workers in other processes", () => {
     await runFinished(h, runId);
     expect(h.pullsOf(runId)).toHaveLength(1);
   }, 180_000);
+
+  (hasOpenssl ? it : it.skip)(
+    "a replica joined with a device key follows the coordinator over HTTPS, with no tailnet",
+    async () => {
+      h = await crossProcessHarness();
+      const tls = selfSigned(h.dir);
+      const port = await freePort();
+      await h.coordinator({
+        ttlMs: 6000,
+        heartbeatMs: 1000,
+        extra: { httpsPort: port, tlsCert: tls.cert, tlsKey: tls.key },
+      });
+      await h.worker("a");
+      const init = await postOwner(join(h.stateDir, "owner.sock"), TEAM_API_ROUTES.users, {
+        kind: "initialize",
+        id: "tester.owner",
+        github: { kind: "github", login: "tester", id: 4242 },
+      });
+      expect(init).toMatchObject({ ok: true, value: { status: 202 } });
+      h.readAsOwner();
+      const issue = h.issue("Over HTTPS");
+      const runId = await h.runOf(issue.number);
+      await runFinished(h, runId);
+      // The owner mints a join token on the coordinator's node-admin socket; the laptop joins.
+      const token = await nodeCommand(
+        { kind: "token", role: "replica", pools: [], stateDir: h.stateDir },
+        { cwd: h.dir },
+      );
+      expect(token).toMatchObject({ code: 0 });
+      const origin = `https://127.0.0.1:${port}`;
+      const laptop = join(h.dir, "laptop");
+      const ca = readFileSync(tls.cert);
+      const joined = await nodeCommand(
+        { kind: "join", origin, token: token.stdout.trim(), stateDir: laptop },
+        { cwd: h.dir, ca },
+      );
+      expect(joined).toMatchObject({ code: 0 });
+      const r = await replicaOf(h, false, { origin, stateDir: laptop, ca });
+      await h.until(
+        () => replicaRun(r, runId),
+        (run) => run?.status === "succeeded",
+        "the HTTPS replica holding the run",
+      );
+    },
+    180_000,
+  );
 });

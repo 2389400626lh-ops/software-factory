@@ -21,7 +21,7 @@
  * 3. the data plane and the sync and worker listeners open;
  * 4. only then does the scheduler start (the outbox, under core's ambiguity wait).
  */
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { approvalPolicies } from "@agentrail/approvals";
 import type { EventEnvelope, NodeId, NodeSummary, Principal } from "@agentrail/contracts";
@@ -77,6 +77,7 @@ import {
   publishCoordinatorInfo,
   syncSocketPath,
 } from "./coordinator-identity.ts";
+import { wireDeviceCoordinator } from "./node-admin.ts";
 import { DEFAULT_DATA_PLANE_PORT, DEFAULT_SYNC_PORT, type UpArgs } from "./up-args.ts";
 
 /** factory-net's data plane, as the coordinator drives it (`createDataPlaneClient`). */
@@ -109,6 +110,14 @@ export type ServeWorkersPlan = {
     syncPort: number;
     dataPlanePort: number;
   };
+  /** Device-key HTTPS (P2-23): the listener's address, certificate and key. */
+  https?: {
+    host: string;
+    port: number;
+    cert: Buffer;
+    key: Buffer;
+    advertisedOrigin?: string;
+  };
 };
 
 const fail = (message: string): never => {
@@ -136,6 +145,22 @@ export function planServeWorkers(
   mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 });
   const { coordinator, key } = identity.value;
   const plan: ServeWorkersPlan = { identity: { coordinator, key }, socketPath };
+  if (args.httpsPort !== undefined && args.tlsCert && args.tlsKey) {
+    const read = (flag: string, file: string) => {
+      try {
+        return readFileSync(resolve(cwd, file));
+      } catch (error) {
+        return fail(`${flag} ${file}: ${(error as Error).message}`);
+      }
+    };
+    plan.https = {
+      host: args.httpsHost ?? "127.0.0.1",
+      port: args.httpsPort,
+      cert: read("--tls-cert", args.tlsCert),
+      key: read("--tls-key", args.tlsKey),
+      ...(args.httpsOrigin ? { advertisedOrigin: args.httpsOrigin } : {}),
+    };
+  }
   if (args.tailnetSocket) {
     const netSocket = resolve(cwd, args.tailnetSocket);
     plan.tailnet = {
@@ -506,6 +531,22 @@ export async function startServeWorkers(input: {
           }),
         ),
       );
+    }
+    // Device-key HTTPS (P2-23): its own authenticator and the node-admin socket beside it.
+    const https = plan.https;
+    if (https) {
+      const up = await wireDeviceCoordinator({
+        stateDir: input.stateDir,
+        engine: engine.core as unknown as Parameters<typeof wireDeviceCoordinator>[0]["engine"],
+        tls: https,
+        routes: (reauthenticate) => [
+          syncRoutes({ log, blobs, onPeer }),
+          workerRoutes(known.observe(input.scheduler.workers), { reauthenticate }),
+        ],
+        signal: stop.signal,
+      });
+      closing.push(up.closed);
+      addresses.push(up.address);
     }
     // Workers on this machine reach the model proxy directly; they read where it is here.
     publishCoordinatorInfo(input.stateDir, { node, modelProxy: input.modelProxyUrl });

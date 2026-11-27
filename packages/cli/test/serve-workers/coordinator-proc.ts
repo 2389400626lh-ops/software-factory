@@ -22,6 +22,8 @@ const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
   ttlMs: number;
   heartbeatMs: number;
   monotonicScale?: number;
+  /** More of `factory up`'s options (the HTTPS listener's). */
+  extra?: Record<string, unknown>;
 };
 
 // Gone with the test that started it.
@@ -53,6 +55,7 @@ process.exitCode = await up(
     serveWorkers: true,
     owner: config.owner,
     readyJson: true,
+    ...config.extra,
   },
   {
     serve,

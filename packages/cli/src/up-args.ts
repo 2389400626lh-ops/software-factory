@@ -44,6 +44,15 @@ export interface UpArgs {
   dataPlanePort?: number;
   /** Serve the web app on the tailnet on this port too, with WhoIs identity (`--web-port`). */
   webPort?: number;
+  /**
+   * Serve workers and replicas over HTTPS with device keys too (P2-23, no tailnet needed): the
+   * listener's port, address, certificate and key, and the origin peers are told to use.
+   */
+  httpsPort?: number;
+  httpsHost?: string;
+  tlsCert?: string;
+  tlsKey?: string;
+  httpsOrigin?: string;
 }
 
 export const DEFAULT_SYNC_PORT = 7350;
@@ -187,13 +196,29 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
       }
       case "--sync-port":
       case "--data-plane-port":
-      case "--web-port": {
+      case "--web-port":
+      case "--https-port": {
         const port = tailnetPort(value());
         if (port === undefined)
           return { ok: false, message: `${flag} needs a port from 1 to 65535` };
         if (flag === "--sync-port") args.syncPort = port;
         else if (flag === "--data-plane-port") args.dataPlanePort = port;
-        else args.webPort = port;
+        else if (flag === "--web-port") args.webPort = port;
+        else args.httpsPort = port;
+        break;
+      }
+      case "--https-host":
+      case "--tls-cert":
+      case "--tls-key":
+      case "--https-origin": {
+        const v = value();
+        if (!v || v.startsWith("-")) return { ok: false, message: `${flag} needs a value` };
+        if (flag === "--https-host") args.httpsHost = v;
+        else if (flag === "--tls-cert") args.tlsCert = v;
+        else if (flag === "--tls-key") args.tlsKey = v;
+        else if (!/^https:\/\/[^/?#@]+\/?$/.test(v))
+          return { ok: false, message: "--https-origin needs an https:// origin" };
+        else args.httpsOrigin = v.replace(/\/$/, "");
         break;
       }
       default:
@@ -226,12 +251,17 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
       args.tailnetSocket ||
       args.syncPort ||
       args.dataPlanePort ||
-      args.webPort)
+      args.webPort ||
+      args.httpsPort ||
+      args.httpsHost ||
+      args.tlsCert ||
+      args.tlsKey ||
+      args.httpsOrigin)
   )
     return {
       ok: false,
       message:
-        "--node, --sync-socket, --tailnet-socket, --sync-port, --data-plane-port and --web-port require --serve-workers",
+        "--node, --sync-socket, --tailnet-socket, --sync-port, --data-plane-port, --web-port and the --https and --tls options require --serve-workers",
     };
   if ((args.syncPort || args.dataPlanePort || args.webPort) && !args.tailnetSocket)
     return {
@@ -243,6 +273,14 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
     args.dataPlanePort ?? DEFAULT_DATA_PLANE_PORT,
     ...(args.webPort === undefined ? [] : [args.webPort]),
   ];
+  const https = [args.httpsPort, args.tlsCert, args.tlsKey];
+  if (https.some((v) => v !== undefined) && https.some((v) => v === undefined))
+    return {
+      ok: false,
+      message: "serving over HTTPS takes --https-port, --tls-cert and --tls-key together",
+    };
+  if ((args.httpsHost || args.httpsOrigin) && args.httpsPort === undefined)
+    return { ok: false, message: "--https-host and --https-origin require --https-port" };
   if (args.tailnetSocket && new Set(ports).size !== ports.length)
     return { ok: false, message: "--sync-port, --data-plane-port and --web-port must differ" };
 
@@ -250,7 +288,7 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
 }
 
 export const UP_USAGE_LINE =
-  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--max-agents <n>] [--owner <login>] [--prices <file>] [--dev-unsafe-local-sandbox] [--serve-workers [--node <id>] [--sync-socket <path>] [--tailnet-socket <path> [--sync-port <n>] [--data-plane-port <n>] [--web-port <n>]]]] [--repo owner/name]... [--app slug | --github-token]]";
+  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--max-agents <n>] [--owner <login>] [--prices <file>] [--dev-unsafe-local-sandbox] [--serve-workers [--node <id>] [--sync-socket <path>] [--tailnet-socket <path> [--sync-port <n>] [--data-plane-port <n>] [--web-port <n>]] [--https-port <n> --tls-cert <file> --tls-key <file> [--https-host <addr>] [--https-origin <url>]]]] [--repo owner/name]... [--app slug | --github-token]]";
 
 export const UP_USAGE = `up        Start the local factory: the coordinator's HTTP API and the web app on
           http://127.0.0.1:<port>, over the event store in the state directory.
@@ -291,6 +329,11 @@ up options:
                      The tailnet port of the data plane (default ${DEFAULT_DATA_PLANE_PORT}).
   --web-port <n>     Also serve the web app on this tailnet port, knowing each person by WhoIs.
                      On the coordinator's own machine the browser needs factory login.
+  --https-port <n> --tls-cert <file> --tls-key <file>
+                     Also serve replicas (and their node joins) over HTTPS with device keys, for
+                     a team without a tailnet (factory node token, factory node join).
+  --https-host <addr>  The address the HTTPS listener binds (default 127.0.0.1).
+  --https-origin <url> The origin peers use, when it isn't https://<host>:<port>.
   --github-token     Use GITHUB_TOKEN even when an App is stored. Requires checks:write.
   --demo             Serve demo verification runs from an in-memory store. Nothing is
                      written to the state directory.

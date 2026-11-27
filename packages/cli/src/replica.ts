@@ -109,6 +109,8 @@ export type ReplicaRuntime = {
   serve?: ReplicaServe;
   transport?: PeerTransport;
   net?: Pick<NetClient, "fetch" | "status">;
+  /** The CA an https:// coordinator's certificate is checked against (default: the system's). */
+  ca?: string | Buffer;
   host?: () => string;
   /** The replicator's long-poll and backoff (tests make them short). */
   waitMs?: number;
@@ -295,7 +297,9 @@ export async function startReplica(
         message: `this state directory joined ${profile.origin}, not ${coordinator.origin}`,
       };
     node = profile.node;
-    transport = rt.transport ?? httpsTransport({ node, key: await deviceKey(stateDir) });
+    transport =
+      rt.transport ??
+      httpsTransport({ node, key: await deviceKey(stateDir), ...(rt.ca ? { ca: rt.ca } : {}) });
   } else {
     const net =
       rt.net ?? createNetClient({ socketPath: resolve(rt.cwd, args.tailnetSocket as string) });
