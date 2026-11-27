@@ -3,7 +3,7 @@
  * process: their command lines, the coordinator's identity, the startup refusals (ADR-0018), the
  * node list, and lease tokens kept across a coordinator restart.
  */
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +18,11 @@ import {
 } from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseArgs } from "../src/args.ts";
-import { coordinatorIdentity, nodeIdFromHost } from "../src/coordinator-identity.ts";
+import {
+  coordinatorIdentity,
+  keepCoordinatorNode,
+  nodeIdFromHost,
+} from "../src/coordinator-identity.ts";
 import { run } from "../src/main.ts";
 import { replicaDomain, statusLine } from "../src/replica.ts";
 import { parseReplicaArgs } from "../src/replica-args.ts";
@@ -189,19 +193,23 @@ describe("the coordinator's identity", () => {
     });
     expect(first).toEqual({
       ok: true,
-      value: { coordinator: "Mac-Mini.local", key: "machine:a", created: true },
+      value: { coordinator: "Mac-Mini.local", key: "machine:a", kept: false },
     });
+    // Deriving it wrote nothing (P2-R2d N10): the name is kept once the store admits it.
     const file = join(dir, "coordinator.json");
+    expect(existsSync(file)).toBe(false);
+    keepCoordinatorNode(dir, "Mac-Mini.local");
     expect(statSync(file).mode & 0o777).toBe(0o600);
     expect(readFileSync(file, "utf8")).not.toContain("machine:a");
     // Restarted: the same node; on another machine (a copied directory), another key.
     expect(coordinatorIdentity(dir, { host: () => "renamed", key: () => "machine:b" })).toEqual({
       ok: true,
-      value: { coordinator: "Mac-Mini.local", key: "machine:b", created: false },
+      value: { coordinator: "Mac-Mini.local", key: "machine:b", kept: true },
     });
-    expect(coordinatorIdentity(dir, { node: "other" })).toMatchObject({
-      ok: false,
-      error: expect.stringContaining("keeps its node id"),
+    // --node names another candidate: the store decides (admitCoordinator), not this file.
+    expect(coordinatorIdentity(dir, { node: "other", key: () => "machine:b" })).toMatchObject({
+      ok: true,
+      value: { coordinator: "other", kept: false },
     });
     expect(nodeIdFromHost("--")).toBe("coordinator");
   });
