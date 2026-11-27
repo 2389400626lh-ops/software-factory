@@ -130,15 +130,14 @@ Its scope was P2-F45, F48, F52, F53, F54, F56 and F57, and the lead's commits. F
 
 | New | Finding | Fixed by | Next re-check |
 |---|---|---|---|
-| M2 | One DNS failure at a supervised restart stops the MCP gateway for good. Probed | P2-F70 (`bb63f34`): a DNS exception at launch uses the restart budget, with a 250 ms back-off and fresh pins; a mixed public and private answer still stops the launch | P2-R3i: **pending** |
+| M2 | One DNS failure at a supervised restart stops the MCP gateway for good. Probed | P2-F70 (`bb63f34`): a DNS exception at launch uses the restart budget, with a 250 ms back-off and fresh pins; a mixed public and private answer still stops the launch | Fixed within the restart budget (P2-R3i). Its low, a budget of about 0.75 s, fixed by lead `3bc86f1`: a relaunch whose lookups keep failing reuses the last checked pins |
 | L2 | An integration killed during a fetch (SIGKILL) leaves git's locks until the next start | None: the start sweep removes them | Accepted |
 | L3 | `backfill` can't be set from `factory up` | None: off is the right default, and the API has it | Accepted |
 
 ### P2-R3i (Claude Opus 5.5, high)
-On P2-F69, P2-F70 and P2-F71. **Verdict: pending.**
+On P2-F69, P2-F70 and P2-F71, at `fa95262`. **Verdict: 2b go; 2c go for these tasks.** All four findings are fixed, each with a test that fails without its fix, and there is no new High or Medium. The conditions that stand: 2c(5) needs a Docker or SSH pool with no worker tags and no MCP servers in the profile (now enforced, with a reason), and 2c(2) needs the Docker red-team suite. Its lows: L1, the DNS retry lasted only about 0.75 s, fixed by lead `3bc86f1` (a relaunch whose lookups keep failing reuses its last checked pins; a first launch still needs a good lookup); L2, no `factory up` test catches a revert of the hold's re-check, accepted (P2-F69's route tests cover the check).
 
 ## Open or deferred
-- **Pending:** P2-R3i's verdict on P2-F70 (R3g M2).
 - **Accepted lows:** R3e N6 (no diagnostics for refusal counts), R3g L2 (locks after a killed fetch), R3g L3 (no `backfill` setting).
 - **Open:**
   - **A remote developer's Factory MCP session.** `/mcp` is loopback only, so a session runs on the coordinator host. A relay route for a remote developer is an ADR-0014 decision, still open from H3.

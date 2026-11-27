@@ -148,7 +148,7 @@ Each re-check below lists only its new findings in this review's area. The other
 | M2 | A cold engine without the run's pinned config acks a branch report with zero events | P2-F67: `config_unavailable` rolls back; the worker gets `unavailable` | Closed (R3h) |
 | M3 | Merge statistics over the 4 MiB result limit are dropped before they are bounded | P2-F67: `recordableStats`, bounded at 1 MiB before serializing | Closed (R3h) |
 | M4 | Slack acks and caches a tap the draining gate refused | Lead `769e80e`: `{ ack: false }`, not cached | Closed (R3h) |
-| M5 | A `work.get`-only session, or a run with an MCP profile, takes a hold it can't claim | P2-F69 (`e7e3c3a`): no hold without `work.claim`; 422 with a reason for a provider, tag or MCP mismatch; lead `7a800f8` | Partly (R3h): R3h M2. R3i: **pending** |
+| M5 | A `work.get`-only session, or a run with an MCP profile, takes a hold it can't claim | P2-F69 (`e7e3c3a`): no hold without `work.claim`; 422 with a reason for a provider, tag or MCP mismatch; lead `7a800f8` | Partly (R3h): R3h M2, fixed by lead `6599677`. Fixed (P2-R3i: a local pool gets 422 with the reason; a `work.get`-only session holds nothing) |
 | L1 | A retried first start can skip the ancestor directory syncs | None | Accepted |
 | L2 | The worker's front rebuilds the runner's deadline | None | Accepted |
 
@@ -157,10 +157,10 @@ Each re-check below lists only its new findings in this review's area. The other
 
 | New | Finding | Fixed by | Next re-check |
 |---|---|---|---|
-| M1 | Same as R3f M5 | P2-F69 | P2-R3i: **pending** |
+| M1 | Same as R3f M5 | P2-F69 | Fixed (P2-R3i) |
 | L1 | A session whose token is lost holds its run until it expires | None (revocation by token exists) | Accepted |
 | L4 | Each claim look opens one store transaction per active run | None | Accepted |
-| L5 | No `factory up` test of the hold | P2-F69: `packages/cli/test/up-factory-mcp-hold.test.ts` | P2-R3i: **pending** |
+| L5 | No `factory up` test of the hold | P2-F69: `packages/cli/test/up-factory-mcp-hold.test.ts` | Fixed (P2-R3i: it fails when the lead's wiring is replaced) |
 
 ### P2-R3h (GPT-6.2 Astra, high, at `fa95262`)
 - **Verdict:** 2b go for owner testing; 2c no-go for sign-off. 119 tests passed on each runtime. With the fixes removed, nine regression cases failed on each.
@@ -172,10 +172,10 @@ Each re-check below lists only its new findings in this review's area. The other
 | M2 | At a team restart, a worker can claim a held attempt before the hold lookup exists | Lead `6599677`: the lookup is built before the scheduler. P2-F72 adds the team-restart test, which fails on `6599677^` | **pending** |
 
 ### P2-R3i (Claude Opus 5.5, high)
-On P2-F69, P2-F70 and P2-F71. **Verdict: pending.**
+On P2-F69, P2-F70 and P2-F71, at `fa95262`. **Verdict: 2b go; 2c go for these tasks.** All four findings are fixed, each with a test that fails without its fix, and there is no new High or Medium. The conditions that stand: 2c(5) needs a Docker or SSH pool with no worker tags and no MCP servers in the profile (now enforced, with a reason), and 2c(2) needs the Docker red-team suite. Its lows: L1, the DNS retry lasted only about 0.75 s, fixed by lead `3bc86f1` (a relaunch whose lookups keep failing reuses its last checked pins; a first launch still needs a good lookup); L2, no `factory up` test catches a revert of the hold's re-check, accepted (P2-F69's route tests cover the check).
 
 ## Open or deferred
-- **Pending:** P2-F72's merge (R3h M1, and the test for M2), and P2-R3i's verdict on P2-F69.
+- **Pending:** P2-F72's merge (R3h M1, and the test for M2).
 - **Accepted lows:**
   - R3f L1: a retried first start can skip ancestor syncs. It needs a failed directory fsync, then a retry, then a power loss.
   - R3f L2: a gap of microseconds at the deadline boundary. Cancelling the attempt still cuts the streams.

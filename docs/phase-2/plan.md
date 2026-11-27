@@ -911,7 +911,7 @@ P2-R1g, the last re-check, found nothing open on the solo path.
 |---|---|---|
 | Wave 3b | `1926ed6` | P2-R3d (Astra, at `1e175dd`): 2b and 2c no-go; 24 fixed, 12 partly; 4 new highs. P2-R3e (Opus, at `1e175dd`): 2b go, 2c no-go on (5); 35 of 36 fixed; 1 new high |
 | Wave 3c | `dc59886` | P2-R3f (Astra, at `b97a247`): 2b and 2c no-go; 2 new highs. P2-R3g (Opus, at `b97a247`): 2b go; 2c go for its tasks, on two conditions; 13 of 13 fixed |
-| Wave 3d | `769e80e` | P2-R3h (Astra, at `fa95262`): 2b go for owner testing; 2c no-go for sign-off; M1 and M2 open. P2-R3i (Opus): **pending** |
+| Wave 3d | `769e80e` | P2-R3h (Astra, at `fa95262`): 2b go for owner testing; 2c no-go for sign-off; M1 and M2 open. P2-R3i (Opus, at `fa95262`): 2b go; 2c go for its tasks; no new High or Medium. Its L1 fixed by lead `3bc86f1`, L2 accepted |
 
 Every re-check was cross-vendor except on the red team: after OpenAI's safety filter stopped P2-R3d's review of `packages/redteam`, only Claude models reviewed it (see P2-R3c's write-up).
 

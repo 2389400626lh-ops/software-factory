@@ -57,7 +57,7 @@ Wave 3b (P2-F45 to P2-F57) started from `1926ed6`. P2-R3d re-checked these findi
 | Finding | Fixed by (merge or commit) | After the re-checks |
 |---|---|---|
 | H1 remote browser Connect | P2-F52 (`2d60504`): the browser flow only when `flows` lists it, with a fallback to the device flow; P2-F47 (`a8db8eb`): 403 `flow_unavailable` off the coordinator host; lead `e6383cd`, `9635c99` | Closed for the agreed split (R3d, R3e). A remote browser needs a provider with the device flow |
-| H2 personal Connect | P2-F47: a subject per server (`McpServer.grant`); P2-F52: the scope from `blocked.connectionScope` and honest copy; lead `1e175dd` (the requester lookup) | Partly: R3d H1, then R3g M3. P2-F71; P2-R3i: **pending** |
+| H2 personal Connect | P2-F47: a subject per server (`McpServer.grant`); P2-F52: the scope from `blocked.connectionScope` and honest copy; lead `1e175dd` (the requester lookup) | Partly: R3d H1, then R3g M3. P2-F71. Fixed (P2-R3i) |
 | H3 stale context retry | P2-F52; P2-F50 (`8d7b515`) and lead `e6383cd` (the server's retry answers) | Closed (R3d) |
 | H4 incomplete scan | P2-F53 (`fb08e2b`): `box-scan.ts`, collector failures fail the scan, the inventory compared, mounts walked, markers planted | Partly: R3d H4. Closed by P2-F65 (R3g) |
 | M1 manifest | P2-F52: `manifest.webmanifest` and the Apple tags; the server already served its MIME type | Closed |
@@ -98,13 +98,12 @@ Verdict in P2-R3a's write-up. It closed R3d M3 and M4, P2-F57's and P2-F66's sol
 
 | New | Finding | Fixed by | Next re-check |
 |---|---|---|---|
-| M3 | A login-only GitHub binding gives a requester's identity, and their personal grants, to another account that holds that login | P2-F71 (`7005fef`): only a binding that matches the numeric GitHub id resolves to a user; a login-only match keeps the identity fallback | P2-R3i: **pending** |
+| M3 | A login-only GitHub binding gives a requester's identity, and their personal grants, to another account that holds that login | P2-F71 (`7005fef`): only a binding that matches the numeric GitHub id resolves to a user; a login-only match keeps the identity fallback | Fixed (P2-R3i: probe G2 now keeps the other account an identity; a numeric-id binding still resolves) |
 
 ### P2-R3i (Claude Opus 5.5, high)
-On P2-F69, P2-F70 and P2-F71. **Verdict: pending.**
+On P2-F69, P2-F70 and P2-F71, at `fa95262`. **Verdict: 2b go; 2c go for these tasks.** All four findings are fixed, each with a test that fails without its fix, and there is no new High or Medium. The conditions that stand: 2c(5) needs a Docker or SSH pool with no worker tags and no MCP servers in the profile (now enforced, with a reason), and 2c(2) needs the Docker red-team suite. Its lows: L1, the DNS retry lasted only about 0.75 s, fixed by lead `3bc86f1` (a relaunch whose lookups keep failing reuses its last checked pins; a first launch still needs a good lookup); L2, no `factory up` test catches a revert of the hold's re-check, accepted (P2-F69's route tests cover the check).
 
 ## Open or deferred
-- **Pending:** P2-R3i's verdict on P2-F71 (R3g M3).
 - **Owner:**
   - **Mobile push** needs HTTPS on the coordinator: the Tailscale certificate (names in public Certificate Transparency logs) or PEM files, with `--web-port`; then a real phone, and on iOS an app installed from the HTTPS page.
   - **Remote Connect:** the browser flow works only on the coordinator host; a teammate elsewhere needs a provider that supports the device flow.
