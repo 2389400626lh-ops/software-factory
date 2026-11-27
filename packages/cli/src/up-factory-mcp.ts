@@ -5,14 +5,9 @@ import {
   factoryMcpHandler,
   factorySessions,
   sessionRequest,
+  sessionRevoke,
 } from "@agentrail/factory-mcp";
-import {
-  type Dispatcher,
-  isTerminal,
-  type LeaseAccess,
-  type WorkerGrant,
-  type WorkflowEngine,
-} from "@agentrail/workflow";
+import type { Dispatcher, LeaseAccess, WorkerGrant, WorkflowEngine } from "@agentrail/workflow";
 
 type GitAccess = NonNullable<LeaseAccess["git"]>;
 
@@ -43,25 +38,38 @@ export function wireFactoryMcp(opts: {
   const sessions = factorySessions(engine.options.store, engine.clock);
   return {
     sessions,
+    heldFor: sessions.heldFor,
     handle: factoryMcpHandler({ ...opts, sessions }),
     async issueSession(body: unknown): Promise<Response> {
       const parsed = sessionRequest.safeParse(body);
       if (!parsed.success)
         return Response.json({ ok: false, error: "Invalid run, scopes or TTL" }, { status: 400 });
       const { runId, ttlSeconds } = parsed.data;
-      const view = await engine.view(runId);
-      if (!view || isTerminal(view))
-        return Response.json({ ok: false, error: "Unknown or finished run" }, { status: 404 });
       const scopes = [...new Set(parsed.data.scopes)];
       const expiresAt = engine.clock() + ttlSeconds * 1000;
-      const token = await sessions.issue({ runId, scopes, expiresAt });
+      const result = await sessions.issueHeld({ runId, scopes, expiresAt });
+      if (!result.ok) {
+        if (result.error === "already_held")
+          return Response.json(
+            { ok: false, error: "Another session holds this run" },
+            { status: 409 },
+          );
+        return Response.json({ ok: false, error: "Unknown or finished run" }, { status: 404 });
+      }
       const issued: FactoryMcpSessionResponse = {
         url: new URL("/mcp", opts.origin).href,
-        token,
+        token: result.token,
         scopes,
         expiresAt: new Date(expiresAt).toISOString(),
       };
       return Response.json(issued, { status: 201, headers: { "cache-control": "no-store" } });
+    },
+    async revokeSession(body: unknown): Promise<Response> {
+      const parsed = sessionRevoke.safeParse(body);
+      if (!parsed.success)
+        return Response.json({ ok: false, error: "Expected a session token" }, { status: 400 });
+      await sessions.revoke(parsed.data.token);
+      return new Response(null, { status: 204 });
     },
   };
 }

@@ -1,6 +1,6 @@
 // Synthetic MCP client and coordinator, following MCP Streamable HTTP and ADR-0006/0014.
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { memorySource, type RunningServer, startServer } from "@agentrail/server";
 import { openSqlite } from "@agentrail/store";
@@ -241,14 +241,14 @@ it("checks structured outputs and sends the exact submitted head through the wor
       mcp: (r) => wiring.handle(r),
     });
     wiring = f.wire(server.url);
-    const config = await runAsync(
-      ["mcp", "session", "--run", f.runId, "--port", String(server.port)],
+    const configPath = join(repo.dir, "factory.json");
+    const issued = await runAsync(
+      ["mcp", "session", "--run", f.runId, "--port", String(server.port), "--write", configPath],
       { cwd: repo.dir },
     );
-    expect(config.code).toBe(0);
-    const token = /Bearer ([A-Za-z0-9_-]{43})/.exec(config.stdout)?.[1];
-    if (!token) throw new Error("Missing bearer in MCP client configuration");
-    const c = await client(token, new URL("/mcp", server.url));
+    expect(issued.code).toBe(0);
+    const { url, headers } = JSON.parse(await readFile(configPath, "utf8")).mcpServers.factory;
+    const c = await client(headers.Authorization.slice("Bearer ".length), new URL(url));
     const first = await c.call("work.claim", { key: "triage" });
     expect(first).toMatchObject({ ok: true, claim: { stage: { id: "triage" } } });
     expect(await c.call("work.claim", { key: "triage" })).toEqual(first);

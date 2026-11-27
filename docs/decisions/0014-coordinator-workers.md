@@ -244,6 +244,14 @@ Phase 3 (ADR-0018's appendix keeps P2-00b's handoff, recovery and promotion hold
 - **factory-net (P2-06, merged):** `relay`, the coordinator's data plane and its grants.
 - **The CLI (P2-20):** `factory worker --coordinator <addr>`, `factory replica --coordinator <addr>`, and `factory up --serve-workers`.
 
+### External Factory MCP sessions (Wave 3c)
+
+The coordinator grants the owner's external MCP worker an exclusive hold on the run when it issues the session. A second owner session for the same run receives 409. The scheduler consults the durable session registry when admitting a claim, including claims by its local worker and team workers. The hold covers ready and future attempts. An existing lease keeps its fence and deadline. Expiry or owner revocation releases the hold. Child sessions and gateway credentials have separate workers and do not inherit it.
+
+The owner can issue and revoke over the team owner socket or solo loopback. Every MCP request checks for a finished run at authentication. The CLI hands Claude Code a new owner-readable configuration file. Only its path travels in the client command.
+
+**Go** for milestone 2c(5) once the scheduler uses the hold lookup. The owner's live Claude Code claim, push and gated submission on the assembled coordinator still require verification.
+
 ## Consequences
 
 - **The contracts.** `WorkerService` and its types are in `packages/workflow/src/contract.ts`. The transport, `WORKER_ROUTES` and `DATA_PLANE` are in `@agentrail/sync`.
