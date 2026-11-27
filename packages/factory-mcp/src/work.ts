@@ -4,6 +4,7 @@ import {
   hashBytes,
   type ProducedArtifact,
   type WorkClaim,
+  type WorkerRefusal,
   type WorkerService,
   type WorkflowEngine,
 } from "@agentrail/workflow";
@@ -11,7 +12,10 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv
 import { z } from "zod";
 import type { Session } from "./sessions.ts";
 
-/** Restrict candidates before admission, including on retries. Unknown or unready run: ok(null). */
+/**
+ * `Dispatcher.claimRun`: candidates cut to the run before admission, retries bound to the same
+ * worker and run. Unknown or unready run: ok(null). Injectable for tests and wrappers.
+ */
 export type ClaimRun = (
   runId: string,
   worker: string,
@@ -36,6 +40,8 @@ export function sessionWork(d: Dispatcher, claimRun: ClaimRun, s: Session, engin
     return rec?.worker === s.worker && rec.runId === s.runId && !rec.trusted ? rec : undefined;
   }
   const lost = { ok: false, error: "unknown_claim" } as const;
+  /** The refusal, and the coordinator's own words for it (never the agent's). */
+  const refused = (e: WorkerRefusal) => ({ ok: false, error: e.code, message: e.message }) as const;
   return {
     async claim(key: string, signal: AbortSignal) {
       const grant = {
@@ -81,6 +87,26 @@ export function sessionWork(d: Dispatcher, claimRun: ClaimRun, s: Session, engin
           inputs: request.inputs,
         },
       };
+    },
+    /** The run's blackboard, under this session's own lease of a fanout branch that shares one. */
+    async board(id: string) {
+      const rec = await owned(id);
+      if (!rec) return lost;
+      const r = await d.blackboard.read(s.worker, rec.fence);
+      return r.ok ? { ok: true, ...r.value } : refused(r.error);
+    },
+    /**
+     * A note on the board under this session's lease, over the revision it read. The dispatcher
+     * keys it by the lease and what it says, so a retry lands once and gets the first answer.
+     */
+    async note(id: string, text: string, previousDigest?: string) {
+      const rec = await owned(id);
+      if (!rec) return lost;
+      const r = await d.blackboard.append(s.worker, rec.fence, {
+        text,
+        ...(previousDigest === undefined ? {} : { previousDigest }),
+      });
+      return r.ok ? { ok: true, ...r.value } : refused(r.error);
     },
     async heartbeat(id: string) {
       const rec = await owned(id);

@@ -1704,7 +1704,14 @@
                   "properties": {
                     "blocked": {
                       "type": "object",
-                      "required": ["conflictsWith"]
+                      "anyOf": [
+                        {
+                          "required": ["conflictsWith"]
+                        },
+                        {
+                          "required": ["paths"]
+                        }
+                      ]
                     }
                   }
                 }

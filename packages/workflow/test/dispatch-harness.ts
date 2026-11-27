@@ -101,6 +101,9 @@ export async function coordinatorFor(
     git?: Parameters<typeof fakeGitProxy>[1];
     /** The agent stage's own limits (`max_minutes`). */
     limits?: Record<string, number>;
+    /** Another factory, and the workflow `submit` starts in it (a fanout's, P2-37). */
+    factory?: CompiledFactory;
+    workflow?: string;
   } = {},
 ) {
   const clock = { now: Date.parse("2026-11-27T10:00:00.000Z") };
@@ -116,7 +119,7 @@ export async function coordinatorFor(
   /** Runs once, inside the next grant check (a slow WhoIs). */
   const hooks: { checking?: () => unknown } = {};
   const errors: unknown[] = [];
-  const factory = await implementFactory(options.limits);
+  const factory = options.factory ?? (await implementFactory(options.limits));
   const access: LeaseAccess = {
     git: {
       proxy: git.proxy,
@@ -174,7 +177,7 @@ export async function coordinatorFor(
     submit() {
       runs += 1;
       return t.submit({
-        workflow: "acme.implement",
+        workflow: options.workflow ?? "acme.implement",
         dedupeKey: `acme/app#${100 + runs}`,
         source: { type: "github.issue", externalId: `#${100 + runs}`, deliveryId: `w-${runs}` },
       });

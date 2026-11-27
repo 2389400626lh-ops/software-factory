@@ -119,9 +119,22 @@
  *   `pendingUntil` it gave for its tokens (R1a-H7, R1c-H3). One that left only tokens no upstream
  *   can revoke (`failed: 0, pending: n`) keeps an expiry-only entry until their `pendingUntil`,
  *   never asked again (R1e).
+ * - **Fanout branches** (P2-37) are attempts like any other, each under a lease of its own: core
+ *   keys a lease by stream and a run has one, so a branch's lease is claimed under its own key
+ *   (`run:<id>/b<n>`, `branchLeaseStream`), with its own epoch, git session, model token and
+ *   records, while every command it leads to is recorded on the run's stream. Core admits a
+ *   fenced command only on its fence's own stream, so a branch's report is admitted by its fence
+ *   here instead: the lease is checked live, under this dispatcher's hold, just before the report
+ *   is recorded, and the decider records it only while the run's branch still names that lease
+ *   (checked in the recording transaction), so a report under a lease the run has replaced is
+ *   never recorded. Its receipt names no worker; its request digest names the worker and fence.
+ * - **A claim for one run** (`claimRun`, the Factory MCP's `work.claim`, P2-32b) is a claim whose
+ *   candidates are cut to that run before any pool slot is reserved or lease granted, with every
+ *   other check the same. Its claim id answers that run only: a retry for another run, or for any
+ *   run, is refused. A fanout's branches are the run's attempts, one leased per claim.
  */
 import type { NodeId, Sha256, StageInstance } from "@agentrail/contracts";
-import { type Fence, type Json, requestDigest } from "@agentrail/core";
+import { type Command, type Fence, type Json, requestDigest } from "@agentrail/core";
 import type { StoreTransaction } from "@agentrail/store";
 import { canonical, gitChangeHash, hashBytes, sha256Hex } from "./canonical.ts";
 import type {
@@ -175,7 +188,15 @@ import {
 } from "./dispatch-request.ts";
 import { SYSTEM } from "./domain.ts";
 import { runStream, type WorkflowEngine } from "./engine.ts";
-import { type RunView, TERMINAL } from "./state.ts";
+import { type BlackboardNote, isBranchLease, leaseStreamOf, runStreamOfLease } from "./fanout.ts";
+import {
+  type AgentAttempt,
+  agentAttempt,
+  agentAttempts,
+  type RunView,
+  sameStageInstance,
+  TERMINAL,
+} from "./state.ts";
 
 /**
  * What the transport proved about a worker (`PeerIdentity` in `@agentrail/sync`, cut down). The
@@ -383,8 +404,16 @@ const refuse = (
 ): Refused => ({ ok: false, error: { code, message, ...extra } });
 const ok = <T>(value: T) => ({ ok: true as const, value });
 
+/**
+ * `<runId>:<stage id>:<attempt>:g<generation>e<epoch>`. A fanout branch's names its branch in the
+ * stage part (`<fanout id>.b<n>`), since each branch's lease counts its own epochs.
+ */
 export const leaseIdOf = (runId: string, stage: StageInstance, fence: Fence): LeaseId =>
-  `${runId}:${stage.id}:${stage.attempt}:g${fence.generation}e${fence.epoch}`;
+  `${runId}:${stage.branch === undefined ? stage.id : `${stage.id}.${stage.branch}`}:${stage.attempt}:g${fence.generation}e${fence.epoch}`;
+
+/** One admission slot per attempt: a run's, or one of its fanout branches'. */
+const slotOf = (runId: string, stage: StageInstance) =>
+  stage.branch === undefined ? runId : `${runId}/${stage.branch}`;
 
 /** `GitSessionRequest.id`'s grammar. */
 const SESSION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -411,7 +440,7 @@ export const gitSessionIdOf = (leaseId: string): string => {
  */
 export const PUSH_RECORDS = 256;
 
-const same = (a: StageInstance, b: StageInstance) => a.id === b.id && a.attempt === b.attempt;
+const same = sameStageInstance;
 
 /**
  * ADR-0018's hard cap: the attempt's time limit plus ten minutes, or six hours without one, as the
@@ -491,8 +520,17 @@ export function createDispatcher(options: DispatcherOptions) {
   /** Each worker's grant as its latest call proved it, and how to ask for it again. */
   const grants = new Map<NodeId, { grant: WorkerGrant; check?: GrantCheck }>();
   const welcomed = new Map<NodeId, { hello: WorkerHello; pools: readonly string[] }>();
-  /** Assignments answered, by worker and claim id, until the lease's first renewal. */
-  const replies = new Map<string, Promise<Result<AttemptAssignment | null, WorkerRefusal>>>();
+  /**
+   * Assignments answered, by worker and claim id, until the lease's first renewal, with the run
+   * the claim was cut to (`claimRun`; undefined: any run): a retry is answered only for that.
+   */
+  const replies = new Map<
+    string,
+    {
+      answer: Promise<Result<AttemptAssignment | null, WorkerRefusal>>;
+      target: string | undefined;
+    }
+  >();
   /** What each answered assignment's grants were confirmed at, for a replay (R1e). */
   const handedOut = new Map<string, Confirmed>();
   /**
@@ -550,6 +588,21 @@ export function createDispatcher(options: DispatcherOptions) {
    */
   function live(fence: Fence): Promise<{ live: boolean; expires: number }> {
     return store.transaction((tx) => leaseState(tx, fence, clock()));
+  }
+
+  /**
+   * Records an attempt's outcome under its lease. The run's own lease admits it in core, in the
+   * recording transaction. A fanout branch's lease has its own key (P2-37), which core's fence
+   * check can't take for a command on the run's stream: the lease is checked live here, under
+   * the report's hold, and the decider records the outcome only while the run's branch names this
+   * lease. While the lease is live no other can be granted for the branch, so an outcome the
+   * decider records nothing for came after the run moved on (a cancel), as it can for the run's
+   * own lease, and is answered the same way.
+   */
+  async function recordOutcome(command: Command<Json>, fence: Fence, request?: { digest: Sha256 }) {
+    if (!isBranchLease(fence.stream)) return engine.handle(command, fence, request);
+    if (!(await live(fence)).live) return { ok: false, error: "stale-fence" } as const;
+    return engine.handleBranchOutcome(command, fence, request);
   }
 
   /**
@@ -763,15 +816,10 @@ export function createDispatcher(options: DispatcherOptions) {
     });
   }
 
+  /** Whether the run still holds the lease's attempt under that lease (a branch's included). */
   function current(v: RunView | null, record: AccessRecord) {
-    const cur = v?.current;
-    return (
-      !!v &&
-      !TERMINAL.has(v.status) &&
-      cur?.kind === "agent" &&
-      same(cur.stage, record.stage) &&
-      cur.lease?.leaseId === record.leaseId
-    );
+    const cur = agentAttempt(v, record.stage);
+    return !!cur && same(cur.stage, record.stage) && cur.lease?.leaseId === record.leaseId;
   }
 
   /** Why a lease isn't current any more, for `stale_fence`. */
@@ -782,7 +830,7 @@ export function createDispatcher(options: DispatcherOptions) {
     const leases = await records.attempt(record.runId, record.stage);
     if (leases.indexOf(record.leaseId) < leases.length - 1) return "reclaimed";
     const v = await engine.view(record.runId);
-    if (!v || TERMINAL.has(v.status) || v.current.kind !== "agent") return "canceled";
+    if (!v || TERMINAL.has(v.status) || !agentAttempt(v, record.stage)) return "canceled";
     return "expired";
   }
 
@@ -1705,10 +1753,10 @@ export function createDispatcher(options: DispatcherOptions) {
   async function openPerPool() {
     const counts = new Map<string, number>();
     const open = await records.open();
-    const recorded = new Set(open.map((r) => r.runId));
+    const recorded = new Set(open.map((r) => slotOf(r.runId, r.stage)));
     for (const r of open) counts.set(r.pool, (counts.get(r.pool) ?? 0) + 1);
-    for (const [runId, { pool }] of granting)
-      if (!recorded.has(runId)) counts.set(pool, (counts.get(pool) ?? 0) + 1);
+    for (const [slot, { pool }] of granting)
+      if (!recorded.has(slot)) counts.set(pool, (counts.get(pool) ?? 0) + 1);
     return counts;
   }
 
@@ -1719,18 +1767,18 @@ export function createDispatcher(options: DispatcherOptions) {
    */
   let admitting: Promise<unknown> = Promise.resolve();
   function reserve(
-    runId: string,
+    key: string,
     pool: ReturnType<typeof agentPool>,
   ): Promise<(() => void) | undefined> {
     const run = admitting.then(async () => {
-      if (granting.has(runId)) return undefined;
+      if (granting.has(key)) return undefined;
       if (pool.limit !== undefined && ((await openPerPool()).get(pool.name) ?? 0) >= pool.limit)
         return undefined;
       const slot = { pool: pool.name };
-      granting.set(runId, slot);
-      // Released once, by this reservation only: a later one for the run is never dropped.
+      granting.set(key, slot);
+      // Released once, by this reservation only: a later one for the attempt is never dropped.
       return () => {
-        if (granting.get(runId) === slot) granting.delete(runId);
+        if (granting.get(key) === slot) granting.delete(key);
       };
     });
     admitting = run.catch(() => {});
@@ -1771,11 +1819,16 @@ export function createDispatcher(options: DispatcherOptions) {
     return ok(now);
   }
 
-  /** Grants one ready attempt to `worker`, or says why it can't; undefined: none is ready. */
+  /**
+   * Grants one ready attempt to `worker`, or says why it can't; undefined: none is ready.
+   * `target`: only that run's attempts are candidates (`claimRun`), cut before any pool slot is
+   * reserved or any lease granted, so no other run's attempt is ever looked at.
+   */
   async function grantOne(
     worker: NodeId,
     said: { hello: WorkerHello; pools: readonly string[] },
     claimId: string,
+    target?: string,
   ): Promise<Result<AttemptAssignment, WorkerRefusal> | undefined> {
     if (!grants.has(worker)) return refuse("not_allowed", `${worker} holds no worker grant here.`);
     const gate = await writer("This node is a replica; claim from its coordinator.");
@@ -1783,31 +1836,36 @@ export function createDispatcher(options: DispatcherOptions) {
     // The grant as it stands when an attempt is ready for it, asked once per look (H8): a
     // long-polled claim waits with no other call from its worker that would carry a revocation.
     let grant: WorkerGrant | undefined;
-    for (const runId of await engine.active()) {
-      if (granting.has(runId)) continue;
+    const active = await engine.active();
+    for (const runId of target === undefined ? active : active.filter((id) => id === target)) {
       let v = await engine.view(runId);
       if (v && !engine.config(v.configDigest)) v = await engine.prepare(runId);
-      const cur = v?.current;
-      if (!v || TERMINAL.has(v.status) || cur?.kind !== "agent" || cur.phase !== "ready") continue;
-      let pool: ReturnType<typeof agentPool>;
-      try {
-        pool = agentPool(engine, v, cur);
-      } catch {
-        continue;
-      }
-      if (!grant) {
-        const now = await grantNow(worker);
-        if (!now.ok) return now;
-        grant = now.value;
-      }
-      if (!fits(grant, said, pool)) continue;
-      const free = await reserve(runId, pool);
-      if (!free) continue;
-      try {
-        const granted = await grantAttempt(worker, said, claimId, v, cur, pool, free);
-        if (granted) return granted;
-      } finally {
-        free();
+      if (!v || TERMINAL.has(v.status)) continue;
+      // The run's agent attempt, or each of its fanout's branches that waits for a worker.
+      for (const cur of agentAttempts(v)) {
+        if (cur.phase !== "ready") continue;
+        const slot = slotOf(runId, cur.stage);
+        if (granting.has(slot)) continue;
+        let pool: ReturnType<typeof agentPool>;
+        try {
+          pool = agentPool(engine, v, cur);
+        } catch {
+          continue;
+        }
+        if (!grant) {
+          const now = await grantNow(worker);
+          if (!now.ok) return now;
+          grant = now.value;
+        }
+        if (!fits(grant, said, pool)) continue;
+        const free = await reserve(slot, pool);
+        if (!free) continue;
+        try {
+          const granted = await grantAttempt(worker, said, claimId, v, cur, pool, free);
+          if (granted) return granted;
+        } finally {
+          free();
+        }
       }
     }
     return undefined;
@@ -1887,7 +1945,7 @@ export function createDispatcher(options: DispatcherOptions) {
     }
     const released = await engine.handle({
       key: `release:${lease.leaseId}`,
-      stream: lease.fence.stream,
+      stream: runStreamOfLease(lease.fence.stream),
       actor: SYSTEM.scheduler,
       body: { type: "lease_released", stage: lease.stage, leaseId: lease.leaseId },
     });
@@ -2057,10 +2115,10 @@ export function createDispatcher(options: DispatcherOptions) {
   ): Promise<Refused | undefined> {
     h.quiet();
     const outcome = { kind: "failed", error, retryable: true, usage: { costUsd: 0 } };
-    const recorded = await engine.handle(
+    const recorded = await recordOutcome(
       {
         key: `outcome:${lease.leaseId}`,
-        stream: lease.fence.stream,
+        stream: runStreamOfLease(lease.fence.stream),
         actor: SYSTEM.scheduler,
         body: {
           type: "agent_outcome",
@@ -2101,11 +2159,13 @@ export function createDispatcher(options: DispatcherOptions) {
   ): Promise<Result<AttemptAssignment, WorkerRefusal> | undefined> {
     const pool = spec.name;
     const stream = runStream(v.runId);
-    const claimed = await core.leases.claim(stream, worker, ttl);
+    // A fanout branch's lease is its own, under its own key (P2-37); its events are the run's.
+    const leaseStream = leaseStreamOf(v.runId, cur.stage);
+    const claimed = await core.leases.claim(leaseStream, worker, ttl);
     if (!claimed.ok) return claimed.error === "not-authority" ? notCoordinator() : undefined;
     const lease = claimed.lease;
     const fence: Fence = {
-      stream,
+      stream: leaseStream,
       holder: lease.holder,
       epoch: lease.epoch,
       generation: lease.generation,
@@ -2135,7 +2195,7 @@ export function createDispatcher(options: DispatcherOptions) {
         return undefined;
       }
       const fresh = (await engine.view(v.runId)) ?? v;
-      const attempt = fresh.current.kind === "agent" ? fresh.current : cur;
+      const attempt: AgentAttempt = agentAttempt(fresh, cur.stage) ?? cur;
       const it: Ours = { fence, leaseId, stage: attempt.stage };
       options.onPreparing?.(worker);
       let built: Result<AgentStageRequest> | undefined;
@@ -2237,7 +2297,7 @@ export function createDispatcher(options: DispatcherOptions) {
     if (v && !engine.config(v.configDigest)) v = await engine.prepare(rec.runId);
     if (!v || !current(v, rec)) return "gone";
     try {
-      return agentPool(engine, v, v.current as AgentCurrent);
+      return agentPool(engine, v, agentAttempt(v, rec.stage) as AgentCurrent);
     } catch {
       return undefined;
     }
@@ -2301,7 +2361,8 @@ export function createDispatcher(options: DispatcherOptions) {
       if (!done.ok) return done;
       handedOut.set(rec.leaseId, done.value.confirmed);
       const again = ok({ ...a, lease: done.value.lease, access: done.value.access });
-      if (replies.has(key)) replies.set(key, Promise.resolve(again));
+      const kept = replies.get(key);
+      if (kept) replies.set(key, { answer: Promise.resolve(again), target: kept.target });
       return again;
     } finally {
       h.done();
@@ -2332,7 +2393,7 @@ export function createDispatcher(options: DispatcherOptions) {
     if (live) {
       const released = await engine.handle({
         key: `release:${record.leaseId}`,
-        stream: record.fence.stream,
+        stream: runStream(record.runId),
         actor: SYSTEM.scheduler,
         body: { type: "lease_released", stage: record.stage, leaseId: record.leaseId },
       });
@@ -2350,6 +2411,7 @@ export function createDispatcher(options: DispatcherOptions) {
     said: { hello: WorkerHello; pools: readonly string[] },
     claim: WorkClaim,
     signal: AbortSignal,
+    target?: string,
   ): Promise<Result<AttemptAssignment | null, WorkerRefusal>> {
     const waitMs = Math.max(0, Math.min(Number(claim.waitMs) || 0, MAX_WAIT_MS));
     const until = Date.now() + waitMs;
@@ -2364,7 +2426,7 @@ export function createDispatcher(options: DispatcherOptions) {
       : said;
     for (;;) {
       if (!(claim.free >= 1)) return ok(null);
-      const granted = await grantOne(worker, asked, claim.claimId);
+      const granted = await grantOne(worker, asked, claim.claimId, target);
       if (granted) return granted;
       const left = until - Date.now();
       if (signal.aborted || left <= 0) return ok(null);
@@ -2392,7 +2454,7 @@ export function createDispatcher(options: DispatcherOptions) {
     if (later !== undefined) {
       const conflict = await engine.handle({
         key: `conflict:${record.leaseId}:${later}`,
-        stream: record.fence.stream,
+        stream: runStream(record.runId),
         actor: SYSTEM.coordinator,
         body: {
           type: "lease_conflict",
@@ -2493,7 +2555,7 @@ export function createDispatcher(options: DispatcherOptions) {
     digest: string,
   ): Promise<Result<ReportAccepted, WorkerRefusal>> {
     const { fence, leaseId } = rec;
-    const stream = fence.stream;
+    const stream = runStream(rec.runId);
     if (!validOutcome(sent.outcome))
       return refuse("invalid_report", "The report's outcome doesn't validate.");
     if (canonical(sent).length > REPORT_BYTES)
@@ -2559,7 +2621,7 @@ export function createDispatcher(options: DispatcherOptions) {
         };
       }
       const { body, change } = settlement;
-      const handled = await engine.handle(
+      const handled = await recordOutcome(
         {
           key: `outcome:${leaseId}`,
           stream,
@@ -2613,6 +2675,81 @@ export function createDispatcher(options: DispatcherOptions) {
     return ok(rec);
   }
 
+  const otherTarget = (claimId: string) =>
+    refuse(
+      "not_allowed",
+      `Claim id ${JSON.stringify(claimId).slice(0, 140)} was used for a claim of another run; a retry names the same run, and a new claim a new id.`,
+    );
+
+  /**
+   * A claim (`WorkerService.claim`), for any run, or only for `target`'s attempts (`claimRun`).
+   * Every check is the same either way; a target only cuts the candidates, before admission.
+   * A claim id answers one target: a retry with another (a run, or any run) is refused, with
+   * nothing granted, handed back or replayed. After a restart only the lease's record is left,
+   * which names its run: a claim for another run under its id is refused the same way.
+   */
+  async function claimFor(
+    worker: NodeId,
+    claim: WorkClaim,
+    signal: AbortSignal,
+    target?: string,
+  ): Promise<Result<AttemptAssignment | null, WorkerRefusal>> {
+    const grant = grants.get(worker);
+    const said = welcomed.get(worker);
+    if (!grant || !said)
+      return refuse("not_allowed", "This coordinator hasn't welcomed the worker: say hello first.");
+    if (typeof claim.claimId !== "string" || claim.claimId === "")
+      return refuse("not_allowed", "A claim needs a claim id.");
+    const key = JSON.stringify([worker, claim.claimId]);
+    const earlier = replies.get(key);
+    if (earlier) {
+      if (earlier.target !== target) return otherTarget(claim.claimId);
+      return answerAgain(worker, key, await earlier.answer);
+    }
+    // The answer is installed before the first await (H5): a retry racing its original waits
+    // for the same answer instead of claiming a second attempt under the same claim id.
+    const answer = (async () => {
+      const before = await records.byClaim(worker, claim.claimId);
+      if (before && target !== undefined && before.runId !== target)
+        return otherTarget(claim.claimId);
+      if (before) return claimedBefore(before);
+      return longPoll(worker, said, claim, signal, target);
+    })();
+    replies.set(key, { answer, target });
+    let result: Result<AttemptAssignment | null, WorkerRefusal>;
+    try {
+      result = await answer;
+    } catch (error) {
+      if (replies.get(key)?.answer === answer) replies.delete(key);
+      throw error;
+    }
+    // Only an assignment is kept, until its lease's first renewal.
+    if ((!result.ok || result.value === null) && replies.get(key)?.answer === answer)
+      replies.delete(key);
+    return result;
+  }
+
+  /**
+   * A claim for one run's attempts only (the Factory MCP's `work.claim`: a session is bound to
+   * its run). It answers what `claim` answers, after the same grant, pool and admission checks;
+   * the candidates are cut to `runId` before any slot is reserved or lease granted, so no other
+   * run is ever leased. A fanout's branches are the run's attempts: each claim leases at most one
+   * ready branch, in branch order, under the branch's own lease (`run:<id>/b<n>`), so sessions
+   * claiming one run share its branches out. A retry is answered only to the same worker for the
+   * same run. A run that is unknown, finished or has nothing ready answers `null` after the
+   * claim's wait, like any claim that finds nothing.
+   */
+  async function claimRun(
+    runId: string,
+    worker: NodeId,
+    claim: WorkClaim,
+    signal: AbortSignal,
+  ): Promise<Result<AttemptAssignment | null, WorkerRefusal>> {
+    if (typeof runId !== "string" || runId === "")
+      return refuse("not_allowed", "A claim for one run names the run.");
+    return claimFor(worker, claim, signal, runId);
+  }
+
   // ── The service ────────────────────────────────────────────────────────────────────────────
 
   const service: WorkerService = {
@@ -2656,38 +2793,7 @@ export function createDispatcher(options: DispatcherOptions) {
       return ok(welcome);
     },
 
-    async claim(worker, claim, signal) {
-      const grant = grants.get(worker);
-      const said = welcomed.get(worker);
-      if (!grant || !said)
-        return refuse(
-          "not_allowed",
-          "This coordinator hasn't welcomed the worker: say hello first.",
-        );
-      if (typeof claim.claimId !== "string" || claim.claimId === "")
-        return refuse("not_allowed", "A claim needs a claim id.");
-      const key = JSON.stringify([worker, claim.claimId]);
-      const earlier = replies.get(key);
-      if (earlier) return answerAgain(worker, key, await earlier);
-      // The answer is installed before the first await (H5): a retry racing its original waits
-      // for the same answer instead of claiming a second attempt under the same claim id.
-      const answer = (async () => {
-        const before = await records.byClaim(worker, claim.claimId);
-        if (before) return claimedBefore(before);
-        return longPoll(worker, said, claim, signal);
-      })();
-      replies.set(key, answer);
-      let result: Result<AttemptAssignment | null, WorkerRefusal>;
-      try {
-        result = await answer;
-      } catch (error) {
-        if (replies.get(key) === answer) replies.delete(key);
-        throw error;
-      }
-      // Only an assignment is kept, until its lease's first renewal.
-      if ((!result.ok || result.value === null) && replies.get(key) === answer) replies.delete(key);
-      return result;
-    },
+    claim: (worker, claim, signal) => claimFor(worker, claim, signal),
 
     async renew(worker, fence) {
       const owned = await own(worker, fence);
@@ -2777,8 +2883,13 @@ export function createDispatcher(options: DispatcherOptions) {
         // The receipt before the fence (ADR-0018): the same bytes get the first answer, even
         // after the lease ended; other bytes under this lease are refused.
         const receipt = await core.receipt(`outcome:${rec.leaseId}`);
+        // A branch's report was recorded on the run's stream, so its receipt names no worker;
+        // its request digest names the worker and the fence (P2-37).
+        const by =
+          receipt?.worker === worker ||
+          (receipt?.worker === undefined && isBranchLease(rec.fence.stream));
         if (receipt)
-          return receipt.request === digest && receipt.worker === worker
+          return receipt.request === digest && by
             ? ok({ leaseId: rec.leaseId, duplicate: true })
             : refuse("invalid_report", "A different report was recorded for this lease.");
         return record(rec, report, digest);
@@ -2819,7 +2930,7 @@ export function createDispatcher(options: DispatcherOptions) {
       if (rec) {
         const released = await engine.handle({
           key: `release:${leaseId}`,
-          stream: fence.stream,
+          stream: runStream(rec.runId),
           actor: SYSTEM.scheduler,
           body: { type: "lease_released", stage: rec.stage, leaseId },
         });
@@ -2892,6 +3003,86 @@ export function createDispatcher(options: DispatcherOptions) {
     },
   };
 
+  // ── The blackboard (P2-37) ──────────────────────────────────────────────────────────────────
+
+  /**
+   * The run's blackboard, for a fanout branch's live lease that shares one: read it, or append a
+   * note naming the revision read. The decider refuses a note over a newer revision, so a sibling's
+   * note is never lost unseen. The note's key is the lease and what it says, so a retry lands once.
+   */
+  const blackboard = {
+    async read(
+      worker: NodeId,
+      fence: Fence,
+    ): Promise<Result<{ notes: BlackboardNote[]; digest?: string }, WorkerRefusal>> {
+      const rec = await leaseFor(worker, fence);
+      if (!rec.ok) return rec;
+      if (rec.value.stage.branch === undefined)
+        return refuse("not_allowed", "This lease runs no fanout branch.");
+      const v = await engine.view(rec.value.runId);
+      // Only a fanout that shares one reads it: another fanout's branches work alone (P2-32b).
+      if (v?.fanout?.share !== "blackboard")
+        return refuse("not_allowed", "This lease's fanout shares no blackboard.");
+      return ok({
+        notes: v?.blackboard?.notes ?? [],
+        ...(v?.blackboard ? { digest: v.blackboard.digest } : {}),
+      });
+    },
+    async append(
+      worker: NodeId,
+      fence: Fence,
+      note: { text: string; previousDigest?: string },
+    ): Promise<Result<{ noteId: string; digest: string }, WorkerRefusal>> {
+      const rec = await leaseFor(worker, fence);
+      if (!rec.ok) return rec;
+      const { runId, stage, leaseId } = rec.value;
+      if (stage.branch === undefined)
+        return refuse("not_allowed", "This lease runs no fanout branch.");
+      const body = {
+        type: "blackboard_append",
+        stage,
+        leaseId,
+        text: typeof note.text === "string" ? note.text : "",
+        ...(typeof note.previousDigest === "string" ? { previousDigest: note.previousDigest } : {}),
+      } as const;
+      const key = `note:${leaseId}:${sha256Hex(canonical([body.text, body.previousDigest ?? null]))}`;
+      /** The note this write recorded, by the event its command's receipt names. */
+      const recorded = async () => {
+        const ids = (await core.receipt(key))?.events ?? [];
+        const id = ids[0];
+        const event = id === undefined ? undefined : await store.transaction((tx) => tx.event(id));
+        const p = event?.payload as { noteId?: string; digest?: string } | undefined;
+        return p?.noteId !== undefined && p.digest !== undefined
+          ? ok({ noteId: p.noteId, digest: p.digest })
+          : undefined;
+      };
+      // A retry of a note that landed gets its first answer, whatever was written since.
+      const earlier = await recorded();
+      if (earlier) return earlier;
+      // Not a stale lease: the decider says `not_applicable` for both, and this one is final.
+      if ((await engine.view(runId))?.fanout?.share !== "blackboard")
+        return refuse("not_allowed", "This lease's fanout shares no blackboard.");
+      const preview = await engine.preview(runId, body, SYSTEM.scheduler);
+      if ("refusal" in preview)
+        return refuse(
+          preview.refusal.code === "not_applicable" ? "stale_fence" : "invalid_report",
+          preview.refusal.message,
+          preview.refusal.code === "not_applicable" ? { reason: "expired" } : {},
+        );
+      const handled = await engine.handle({
+        key,
+        stream: runStream(runId),
+        actor: SYSTEM.scheduler,
+        body: body as unknown as Json,
+      });
+      if (!handled.ok) return unrecorded(handled.error, "the note isn't recorded");
+      return (
+        (await recorded()) ??
+        refuse("invalid_report", "The blackboard changed since it was read: read it again.")
+      );
+    },
+  };
+
   // ── The sweep ──────────────────────────────────────────────────────────────────────────────
 
   /**
@@ -2909,34 +3100,41 @@ export function createDispatcher(options: DispatcherOptions) {
     const adapters: Promise<unknown>[] = [];
     for (const runId of await engine.active()) {
       const v = await engine.view(runId);
-      const cur = v?.current;
-      if (!v || cur?.kind !== "agent" || cur.phase !== "leased" || !cur.lease) continue;
-      if (TERMINAL.has(v.status) || opts.skip?.(cur.lease.leaseId)) continue;
-      const stream = runStream(runId);
-      const claimed = await core.leases.claim(stream, SWEEPER, ttl);
-      if (!claimed.ok) continue;
-      const { lease } = claimed;
-      const stalled = await engine.handle({
-        key: `stall:${cur.lease.leaseId}`,
-        stream,
-        actor: SYSTEM.scheduler,
-        body: { type: "lease_expired", stage: cur.stage, leaseId: cur.lease.leaseId },
-      });
-      await core.leases.release({
-        stream,
-        holder: lease.holder,
-        epoch: lease.epoch,
-        generation: lease.generation,
-      });
-      if (stalled.ok) did = true;
-      const old = await records.get(cur.lease.leaseId);
-      if (old && !old.closed) await close(old, "expired", { into: adapters });
+      if (!v || TERMINAL.has(v.status)) continue;
+      // The run's attempt, and each fanout branch's, under its own lease key.
+      for (const cur of agentAttempts(v)) {
+        if (cur.phase !== "leased" || !cur.lease || opts.skip?.(cur.lease.leaseId)) continue;
+        const stream = runStream(runId);
+        const leaseStream = leaseStreamOf(runId, cur.stage);
+        const claimed = await core.leases.claim(leaseStream, SWEEPER, ttl);
+        if (!claimed.ok) continue;
+        const { lease } = claimed;
+        const stalled = await engine.handle({
+          key: `stall:${cur.lease.leaseId}`,
+          stream,
+          actor: SYSTEM.scheduler,
+          body: { type: "lease_expired", stage: cur.stage, leaseId: cur.lease.leaseId },
+        });
+        await core.leases.release({
+          stream: leaseStream,
+          holder: lease.holder,
+          epoch: lease.epoch,
+          generation: lease.generation,
+        });
+        if (stalled.ok) did = true;
+        const old = await records.get(cur.lease.leaseId);
+        if (old && !old.closed) await close(old, "expired", { into: adapters });
+      }
     }
     // Within one heartbeat of a lease's expiry, and at startup before the data plane opens. A
     // live lease is checked against the run too (H7): one whose attempt is no longer the run's (a
     // cancel) loses its access now, even if its worker has stopped renewing.
     for (const rec of await records.open()) {
-      if (opts.skip?.(rec.leaseId) || granting.has(rec.runId) || reporting.has(rec.leaseId))
+      if (
+        opts.skip?.(rec.leaseId) ||
+        granting.has(slotOf(rec.runId, rec.stage)) ||
+        reporting.has(rec.leaseId)
+      )
         continue;
       if (!(await live(rec.fence)).live) {
         await close(rec, "expired", { into: adapters });
@@ -2963,8 +3161,10 @@ export function createDispatcher(options: DispatcherOptions) {
     },
     /** What is kept for a worker between its calls: its grant and its check (tests, the node list). */
     admitted: (worker: NodeId) => grants.get(worker),
+    claimRun,
     sweep,
     blobs,
+    blackboard,
     kick,
     acceptedHead,
     /** The durable record of a lease (tests, the node list). */

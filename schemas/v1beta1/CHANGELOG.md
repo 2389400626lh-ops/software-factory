@@ -19,6 +19,10 @@ outside services by name and address only (`Integrations`):
 Every secret they need lives in the coordinator's credential store, never in the file. New
 definitions beside it: `LinearId` and `McpServer`.
 
+## Unreleased (Wave 3, a fanout's merge conflict)
+
+A blocked run with reason `conflict` names either the run it conflicts with (`blocked.conflictsWith`) or the paths it conflicts in (`blocked.paths`): a fanout's merge of its own branches has the second, not the first (P2-37).
+
 ## Unreleased (P2-23, device-key nodes)
 
 The directory stream records `node.joined` with the node id, key fingerprint, role, pools and tags. `node.retired` identifies the binding revoked by the device or forgotten by an administrator. Both events use version 1.

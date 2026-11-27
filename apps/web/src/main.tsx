@@ -69,6 +69,8 @@ selectClient({
       ...fixtureMode(window.location.search),
     });
     client.startLive();
+    // The demo's controls, for scripted checks of the demo (scripts/browser-check.ts) only
+    (window as { __sfDemo?: unknown }).__sfDemo = client;
     tree = (
       <FactoryProvider client={client} controls={client} demoReason={selection.reason}>
         <NodeProvider>

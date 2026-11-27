@@ -82,6 +82,15 @@ export function CommandPalette({
             label: "Simulate: #482 rebased onto main with conflicts",
             keywords: "rebase stale patch-id",
           },
+          ...(viewer.mode === "team"
+            ? [
+                {
+                  id: "ctx-edit:ctx_merge_queue",
+                  label: "Simulate: Jun revises the merge-queue decision",
+                  keywords: "context stale revision",
+                },
+              ]
+            : []),
           ...[...people.values()]
             .filter((p) => p.kind === "user" && p.id !== me.id)
             .map((p) => ({
@@ -115,6 +124,12 @@ export function CommandPalette({
           ? "Same patch-id, clean rebase: approvals carry over; gates re-run on the new base."
           : "The rebase needed conflict resolution: approvals are struck out, even with the same patch-id.",
       });
+    }
+    if (kind === "ctx-edit" && arg && controls) {
+      if (controls.simulateContextEdit(arg))
+        toast.info("Jun revised the record", {
+          description: "A revision or retirement based on the old one is now refused as stale.",
+        });
     }
     if (kind === "as" && arg && controls) {
       controls.setActingAs(arg);

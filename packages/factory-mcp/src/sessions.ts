@@ -13,6 +13,8 @@ export const TOOLS = [
   "context.record",
   "paths.reserve",
   "paths.release",
+  "blackboard.read",
+  "blackboard.append",
 ] as const;
 export type Scope = (typeof TOOLS)[number];
 export type SessionGrant = { runId: string; scopes: readonly Scope[]; expiresAt: number };

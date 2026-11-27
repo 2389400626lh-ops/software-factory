@@ -1,7 +1,10 @@
 /**
  * Scripted stand-ins for the work the engine hands out: an `AgentStageExecutor`, a
- * `GatePassRunner` and `Effector`s that follow a script instead of doing anything. `simulate`
- * runs the real engine with them; the package's tests use them as fakes.
+ * `GatePassRunner`, `Effector`s and a `BranchIntegrator` that follow a script instead of doing
+ * anything. `simulate` runs the real engine with them; the package's tests use them as fakes.
+ *
+ * A fanout's branches (P2-37) are scripted by `<stage id>.<branch>` (`generate.b2`), falling back
+ * to the stage id; each branch's change is its own, so branches never share a head.
  */
 import type { GateSpec, Principal, StageInstance } from "@agentrail/contracts";
 import type { ResumeBundle } from "@agentrail/harness";
@@ -12,14 +15,20 @@ import type {
   AgentStageOutcome,
   AgentStageRequest,
   BlobStore,
+  BranchIntegrator,
   Effector,
   EffectRequest,
   EffectResult,
   GatePassRequest,
   GatePassRunner,
+  IntegrationRequest,
   ProducedArtifact,
   TriageResult,
 } from "./contract.ts";
+
+/** A script key for a stage instance: `<id>.<branch>` for a fanout branch, else the id. */
+const scriptKey = (stage: StageInstance) =>
+  stage.branch === undefined ? stage.id : `${stage.id}.${stage.branch}`;
 
 /** One attempt of an agent stage. */
 export type AgentScript =
@@ -35,8 +44,13 @@ export type AgentScript =
 
 export type ScriptedExecutorOptions = {
   blobs: BlobStore;
-  /** Per stage id, one entry per attempt in order. Missing entries submit. */
+  /**
+   * Per stage id, one entry per attempt in order. Missing entries submit. A fanout branch looks
+   * for `<stage id>.<branch>` first.
+   */
   script?: Record<string, AgentScript[]>;
+  /** What an attempt says it did (`submitted.summary`), per script key. Default "Done.". */
+  summaries?: Record<string, string>;
   /** What a triage stage answers (merged over a low-risk bugfix). */
   triage?: Partial<TriageResult>;
   /** Cost of each attempt. */
@@ -90,7 +104,10 @@ export function scriptedExecutor(options: ScriptedExecutorOptions): ScriptedExec
     const out: ProducedArtifact[] = [];
     for (const o of req.outputs) {
       if (o.type === "git/change") {
-        const headSha = sha256Hex(`${req.runId}:${req.stage.id}:${req.stage.attempt}`).slice(0, 40);
+        const branch = req.stage.branch === undefined ? "" : `:${req.stage.branch}`;
+        const headSha = sha256Hex(
+          `${req.runId}:${req.stage.id}:${req.stage.attempt}${branch}`,
+        ).slice(0, 40);
         const git = {
           repo: req.repo.slug,
           ref: req.pushRef ?? `refs/heads/factory/${req.runId}/${req.stage.id}`,
@@ -147,9 +164,13 @@ export function scriptedExecutor(options: ScriptedExecutorOptions): ScriptedExec
       requests.push(structuredClone(req));
       for (const w of waiters.get(req.stage.id) ?? []) w(req);
       waiters.delete(req.stage.id);
-      const n = counts.get(req.stage.id) ?? 0;
-      counts.set(req.stage.id, n + 1);
-      const step = options.script?.[req.stage.id]?.[n] ?? "submit";
+      const key = scriptKey(req.stage);
+      const n = counts.get(key) ?? 0;
+      counts.set(key, n + 1);
+      const step =
+        (req.stage.branch === undefined ? undefined : options.script?.[key]?.[n]) ??
+        options.script?.[req.stage.id]?.[n] ??
+        "submit";
       const resume = options.exportResume === false ? {} : { resume: bundle(req, n + 1) };
       const transcript = options.transcripts
         ? {
@@ -182,7 +203,7 @@ export function scriptedExecutor(options: ScriptedExecutorOptions): ScriptedExec
           kind: "submitted",
           artifacts: await produce(req),
           usage: usage(),
-          summary: "Done.",
+          summary: options.summaries?.[key] ?? "Done.",
           ...resume,
           ...transcript,
         };
@@ -221,13 +242,23 @@ export type GateScript =
       fingerprint?: string;
       /** A non-mandatory gate that fails without failing the pass. */
       advisoryFail?: string;
+      /** What each gate measured (`gate.result_recorded.metrics`), by gate. */
+      metrics?: Record<string, Record<string, number>>;
+      /** An `llm_judge` gate's verdict and confidence, by gate. */
+      judge?: Record<string, { result: "pass" | "fail" | "inconclusive"; confidence?: number }>;
     }
   /** The runner itself fails (no result). */
   | "broken";
 
 export type ScriptedGatesOptions = {
   blobs: BlobStore;
+  /** Gate passes in the order they run. */
   script?: GateScript[];
+  /**
+   * Per stage (`<stage id>.<branch>` for a fanout branch, else the stage id), its passes in
+   * order. Taken before `script`, which branches running at once would reach in any order.
+   */
+  byStage?: Record<string, GateScript[]>;
   /** The gate specs, for kind and enforcement. */
   specs?: Record<string, GateSpec>;
   /** Where the runner records its gate.* events (the engine's `recordGateEvents`). */
@@ -241,11 +272,17 @@ export function scriptedGates(
   options: ScriptedGatesOptions,
 ): GatePassRunner & { requests: GatePassRequest[] } {
   const requests: GatePassRequest[] = [];
+  const perStage = new Map<string, number>();
+  let ordered = 0;
   return {
     requests,
     async run(req) {
       requests.push(structuredClone(req));
-      const raw = options.script?.[requests.length - 1] ?? "satisfied";
+      const key = scriptKey(req.stage);
+      const own = options.byStage?.[key];
+      const n = perStage.get(key) ?? 0;
+      perStage.set(key, n + 1);
+      const raw = (own ? own[n] : options.script?.[ordered++]) ?? "satisfied";
       if (raw === "broken")
         return {
           ok: false,
@@ -277,6 +314,8 @@ export function scriptedGates(
       for (const gate of req.gates) {
         if (stoppedAt !== undefined) break;
         const advisory = "advisoryFail" in step ? step.advisoryFail : undefined;
+        const judged = "judge" in step ? step.judge?.[gate] : undefined;
+        const measured = "metrics" in step ? step.metrics?.[gate] : undefined;
         const result =
           gate === failing
             ? step.outcome === "failed"
@@ -284,7 +323,7 @@ export function scriptedGates(
               : step.outcome
             : gate === advisory
               ? "fail"
-              : "pass";
+              : (judged?.result ?? "pass");
         fact("gate.result_recorded", {
           gate,
           kind: spec(gate)?.kind ?? "command",
@@ -296,8 +335,21 @@ export function scriptedGates(
           cached: false,
           execution: 1,
           evidence: [],
+          ...(measured ? { metrics: measured } : {}),
+          ...(judged
+            ? {
+                judge: {
+                  model: "scripted/judge",
+                  ...(judged.confidence === undefined ? {} : { confidence: judged.confidence }),
+                },
+              }
+            : {}),
           ...(result === "fail"
-            ? { fingerprint: step.fingerprint ?? `${gate}:${req.stage.attempt}` }
+            ? {
+                fingerprint:
+                  ("fingerprint" in step ? step.fingerprint : undefined) ??
+                  `${gate}:${req.stage.attempt}`,
+              }
             : {}),
         });
         if (gate === failing && (result === "fail" || result === "error")) stoppedAt = gate;
@@ -402,6 +454,52 @@ export function scriptedEffectors(script: Record<string, EffectScript[]> = {}): 
     }),
   );
   return Object.assign(list, { calls, applied });
+}
+
+/** One merge of a fanout's branches: merged, a conflict on these paths, or the integrator down. */
+export type IntegrateScript = "merged" | { conflict: string[] } | "unavailable" | "refused";
+
+/**
+ * A `BranchIntegrator` that merges by script. A merge is a new commit on the branches' base,
+ * pushed to the target ref, the same for the same request (`integrationId`).
+ */
+export function scriptedIntegrator(
+  script: IntegrateScript[] = [],
+): BranchIntegrator & { requests: IntegrationRequest[] } {
+  const requests: IntegrationRequest[] = [];
+  return {
+    requests,
+    async integrate(req) {
+      requests.push(structuredClone(req));
+      const step = script[requests.length - 1] ?? "merged";
+      if (step === "unavailable")
+        return {
+          ok: false,
+          error: { code: "clone_failed", message: "the scratch clone failed", retryable: true },
+        };
+      if (step === "refused")
+        return {
+          ok: false,
+          error: { code: "push_refused", message: "the git proxy refused the push" },
+        };
+      if (typeof step === "object")
+        return { ok: true, value: { outcome: "conflict", conflictPaths: [...step.conflict] } };
+      const git = {
+        repo: req.repo,
+        ref: req.targetRef,
+        baseRef: req.baseRef,
+        baseSha: req.baseSha,
+        headSha: sha256Hex(`merge:${req.runId}:${req.integrationId}`).slice(0, 40),
+      };
+      return {
+        ok: true,
+        value: {
+          outcome: "merged",
+          change: { name: req.output, type: "git/change", hash: gitChangeHash(git), git },
+        },
+      };
+    },
+  };
 }
 
 export const SIMULATED = {

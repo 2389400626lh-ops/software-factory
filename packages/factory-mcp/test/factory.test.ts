@@ -7,7 +7,7 @@ import { wireFactoryMcp } from "../../cli/src/up-factory-mcp.ts";
 import { harness as contextHarness } from "../../context/test/helpers.ts";
 import { fakeGitProxy } from "../../workflow/test/dispatch-fakes.ts";
 import { START, setup } from "../../workflow/test/fixture.ts";
-import { type ClaimRun, factorySessions, TOOLS } from "../src/index.ts";
+import { factorySessions, TOOLS } from "../src/index.ts";
 
 const origin = "http://127.0.0.1:7358";
 const url = new URL("/mcp", origin);
@@ -32,12 +32,41 @@ async function client(token: string, handle: (r: Request) => Promise<Response>) 
     close: () => c.close(),
   };
 }
-async function fixture() {
+/** A fanout of two branches that share a blackboard (P2-37). */
+const blackboardFlow = {
+  file: ".factory/workflows/fanout.yaml",
+  data: {
+    apiVersion: "factory/v1beta1",
+    kind: "WorkflowTemplate",
+    metadata: { name: "acme.fanout", version: 1 },
+    spec: {
+      artifacts: { change: { type: "git/change" } },
+      stages: [
+        {
+          id: "generate",
+          kind: "fanout",
+          width: 2,
+          share: "blackboard",
+          stage: {
+            kind: "agent",
+            agent: "implementer",
+            permissions: "workspace_write",
+            outputs: ["change"],
+          },
+          select: { strategy: "best_by", by: "-diff.lines" },
+        },
+      ],
+    },
+  },
+};
+
+async function fixture(workflow?: string) {
   const clock = { now: START };
   const git = fakeGitProxy(clock);
   const t = await setup({
     clock,
     docs: [
+      blackboardFlow,
       {
         file: ".factory/profiles/brief.yaml",
         data: {
@@ -63,22 +92,22 @@ async function fixture() {
       },
     },
   });
-  const runId = await t.submit();
+  // A second ready run first in the dispatcher's candidates: only the session's run is claimed.
+  const other = await t.submit({ dedupeKey: "acme/app#99", workflow: "dev.issue-to-pr" });
+  const runId = await t.submit(workflow ? { workflow } : {});
+  await t.drain();
   const dispatcher = t.scheduler.workers;
-  // Exactly one run in this dispatcher's candidate set. Unknown targets never enter claim().
-  const claimRun: ClaimRun = async (id, ...args) =>
-    id === runId ? dispatcher.claim(...args) : { ok: true, value: null };
   const ctx = contextHarness();
   const wiring = wireFactoryMcp({
     origin,
     context: ctx.service,
     engine: t.engine,
     dispatcher,
-    claimRun,
+    claimRun: dispatcher.claimRun,
   });
   const grant = { runId, scopes: TOOLS, expiresAt: clock.now + 86400000 };
   const token = await wiring.sessions.issue(grant);
-  return { t, ctx, clock, runId, grant, token, git, ...wiring };
+  return { t, ctx, clock, runId, other, grant, token, git, ...wiring };
 }
 
 it("stores hashed bearers, survives restart and enforces every child boundary", async () => {
@@ -173,6 +202,14 @@ it("checks structured outputs and sends the exact submitted head through the wor
   expect(first).toMatchObject({ ok: true, claim: { stage: { id: "triage" } } });
   expect(await c.call("work.claim", { key: "triage" })).toEqual(first);
   const leaseId = first.claim.leaseId;
+  // The session's run, never the other ready run ahead of it.
+  expect((await f.t.scheduler.workers.lease(leaseId))?.runId).toBe(f.runId);
+  expect((await f.t.view(f.other)).current).toMatchObject({ kind: "agent", phase: "ready" });
+  // A run's own lease has no blackboard.
+  expect(await c.call("blackboard.read", { leaseId })).toMatchObject({
+    ok: false,
+    error: "not_allowed",
+  });
   const rival = await client(await f.sessions.issue(f.grant), f.handle);
   expect(await rival.call("work.claim", { key: "triage" })).toEqual({ ok: true, claim: null });
   expect((await rival.call("progress", { leaseId, key: "p" })).ok).toBe(false);
@@ -248,4 +285,69 @@ it("refuses an expired or reclaimed claim and leaves other runs alone", async ()
     ).ok,
   ).toBe(false);
   await Promise.all([c.close(), other.close(), rival.close()]);
+});
+
+it("lets each branch's session read the blackboard and append under its own lease, once per note", async () => {
+  const f = await fixture("acme.fanout");
+  const one = await client(f.token, f.handle);
+  const two = await client(await f.sessions.issue(f.grant), f.handle);
+  const a = (await one.call("work.claim", { key: "a" })).claim;
+  const b = (await two.call("work.claim", { key: "b" })).claim;
+  expect([a.stage, b.stage]).toEqual([
+    { id: "generate", attempt: 1, branch: "b1" },
+    { id: "generate", attempt: 1, branch: "b2" },
+  ]);
+  expect(a.inputs.map((i: { name: string }) => i.name)).toContain("fanout_blackboard");
+  expect(await two.call("blackboard.read", { leaseId: b.leaseId })).toEqual({
+    ok: true,
+    notes: [],
+  });
+  const text = "Memoizing breaks on multi-byte quotes; don't retry.";
+  const first = await one.call("blackboard.append", { leaseId: a.leaseId, text });
+  expect(first).toMatchObject({ ok: true, noteId: "n_01" });
+  // A retried note lands once, with its first answer.
+  expect(await one.call("blackboard.append", { leaseId: a.leaseId, text })).toEqual(first);
+  const read = await two.call("blackboard.read", { leaseId: b.leaseId });
+  expect(read).toEqual({
+    ok: true,
+    notes: [expect.objectContaining({ noteId: "n_01", branch: "b1", text })],
+    digest: first.digest,
+  });
+  // Each session acts only under its own lease.
+  for (const [tool, args] of [
+    ["blackboard.read", { leaseId: a.leaseId }],
+    ["blackboard.append", { leaseId: a.leaseId, text: "mine now", previousDigest: first.digest }],
+  ] as const)
+    expect(await two.call(tool, args)).toEqual({ ok: false, error: "unknown_claim" });
+  const second = await two.call("blackboard.append", {
+    leaseId: b.leaseId,
+    text: "Profile: 61% of time in quote scanning.",
+    previousDigest: first.digest,
+  });
+  expect(second).toMatchObject({ ok: true, noteId: "n_02" });
+  // A note over a revision older than the board's is refused, with the reason.
+  const stale = await one.call("blackboard.append", {
+    leaseId: a.leaseId,
+    text: "Trying a table-driven scanner.",
+    previousDigest: first.digest,
+  });
+  expect(stale).toMatchObject({ ok: false, error: "invalid_report" });
+  expect(stale.message).toContain("read it again");
+  await expect(one.call("blackboard.append", { leaseId: a.leaseId, text: "" })).rejects.toThrow();
+  await expect(
+    one.call("blackboard.append", { leaseId: a.leaseId, text, previousDigest: "latest" }),
+  ).rejects.toThrow();
+  const notes = (await f.t.events(f.runId)).filter((e) => e.type === "blackboard.note_appended");
+  expect(notes.map((e) => (e.payload as { branch: string }).branch)).toEqual(["b1", "b2"]);
+  // A session scoped without the blackboard doesn't see it.
+  const narrow = await client(
+    await f.sessions.child(f.token, {
+      ...f.grant,
+      expiresAt: f.grant.expiresAt - 1000,
+      scopes: ["work.get", "work.claim"],
+    }),
+    f.handle,
+  );
+  expect(await narrow.list()).toEqual(["work.get", "work.claim"]);
+  await Promise.all([one.close(), two.close(), narrow.close()]);
 });

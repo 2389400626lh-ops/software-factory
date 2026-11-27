@@ -1,14 +1,18 @@
 import { createRootRoute, createRoute, createRouter } from "@tanstack/react-router";
+import { ConnectionsRoute } from "@/screens/ConnectionsScreen";
+import { ContextRecordScreen } from "@/screens/ContextRecordScreen";
+import { ContextScreen } from "@/screens/ContextScreen";
 import { gated } from "@/screens/Gated";
 import { InboxScreen } from "@/screens/InboxScreen";
 import { InsightsScreen } from "@/screens/InsightsScreen";
 import { NewWorkItemScreen } from "@/screens/NewWorkItemScreen";
 import { NodesScreen } from "@/screens/NodesScreen";
+import { NotificationsScreen } from "@/screens/NotificationsScreen";
 import { PlanReviewScreen } from "@/screens/PlanReviewScreen";
 import { ReviewQueueScreen } from "@/screens/ReviewQueueScreen";
 import { RUN_TABS, RunDetailScreen, type RunTab } from "@/screens/RunDetailScreen";
 import { RunsScreen } from "@/screens/RunsScreen";
-import { ConnectionsScreen, RunnersScreen } from "@/screens/SettingsScreens";
+import { RunnersScreen } from "@/screens/SettingsScreens";
 import { TeamScreen } from "@/screens/TeamScreen";
 import { WorkflowsScreen } from "@/screens/WorkflowsScreen";
 import { WorkItemsScreen } from "@/screens/WorkItemsScreen";
@@ -48,6 +52,23 @@ const planRoute = createRoute({
   component: gated(PlanReviewScreen, "agents", "Plan review"),
 });
 
+/**
+ * Connections: Phase 1's screen in solo mode; in team mode the servers, your grants and the
+ * team's, and the Connect flow (`?connect=<server>` opens it for that server).
+ */
+const connectionsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/connections",
+  validateSearch: (s: Record<string, unknown>): { connect?: string } =>
+    typeof s.connect === "string" && /^[a-z][a-z0-9-]{0,62}$/.test(s.connect)
+      ? { connect: s.connect }
+      : {},
+  component: function Connections() {
+    const { connect } = connectionsRoute.useSearch();
+    return <ConnectionsRoute connect={connect} />;
+  },
+});
+
 const page = <P extends string>(path: P, component: () => React.ReactNode) =>
   createRoute({ getParentRoute: () => rootRoute, path, component });
 
@@ -62,10 +83,13 @@ const routeTree = rootRoute.addChildren([
   page("/review", gated(ReviewQueueScreen, "catalog", "Review queue")),
   page("/insights", gated(InsightsScreen, "ledger", "Insights")),
   page("/runners", gated(RunnersScreen, "catalog", "Runners")),
-  page("/connections", gated(ConnectionsScreen, "catalog", "Connections")),
+  connectionsRoute,
   // Phase 2, team mode (each screen says so in solo mode)
   page("/team", TeamScreen),
   page("/nodes", NodesScreen),
+  page("/notifications", () => <NotificationsScreen />),
+  page("/context", ContextScreen),
+  page("/context/$recordId", ContextRecordScreen),
 ]);
 
 export const router = createRouter({ routeTree, defaultPreload: false });

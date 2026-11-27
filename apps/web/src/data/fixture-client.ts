@@ -42,6 +42,7 @@ import { toInboxItem, toRunDetail, toRunSummary } from "./contract-map.ts";
 import { type ActionOutcome, createDemoBackend } from "./demo/backend.ts";
 import { OWNER as DEMO_OWNER, demoRuns, type Log, phase2Runs } from "./demo/scenarios.ts";
 import { DEMO_DIRECTORY, demoDirectory, demoNodes, demoNodeView, demoRoles } from "./demo/team.ts";
+import { createFixtureTeam } from "./fixture-team.ts";
 import { type FixtureOptions, generateFixtures } from "./fixtures.ts";
 import { createRng } from "./rng.ts";
 
@@ -75,6 +76,8 @@ export type FixtureControls = {
   simulateRebase(runId: string, clean: boolean): void;
   /** Fixture time: the moment the fixtures were generated for */
   fixtureNow(): number;
+  /** Team mode: someone else revises a context record, so a write on the old revision is stale */
+  simulateContextEdit(recordId: string): boolean;
 };
 
 export type FixtureClient = FactoryClient & FixtureControls;
@@ -277,6 +280,14 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
       ? new Promise((resolve) => scheduler.after(latency, () => resolve(v)))
       : Promise.resolve(v);
   const me = (): Principal => people.get(actingAs) as Principal;
+  // Phase 2 Wave 3: connections, web push and context records (team mode only)
+  const teamCalls = createFixtureTeam({
+    scheduler,
+    team,
+    viewer: () => currentViewer(),
+    node: nodeView,
+    wait,
+  });
   const clone = <T>(v: T): T => structuredClone(v);
 
   function emit(event: RunEvent) {
@@ -732,6 +743,7 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
             },
       );
     },
+    ...teamCalls,
     viewer: currentViewer,
     node: () => wait(nodeView()),
     getDirectory() {

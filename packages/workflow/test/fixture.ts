@@ -102,6 +102,12 @@ export type SetupOptions = {
   agents?: Record<string, AgentScript[]>;
   triage?: Partial<TriageResult>;
   gates?: GateScript[];
+  /** Gate passes per stage (`<stage id>.<branch>` for a fanout's branch), taken before `gates`. */
+  gatesByStage?: Record<string, GateScript[]>;
+  /** The workflow whose gate specs the scripted gates record kinds and enforcement from. */
+  specsFrom?: string;
+  /** What each attempt says it did, per agent stage or `<stage id>.<branch>`. */
+  summaries?: Record<string, string>;
   effects?: Record<string, EffectScript[]>;
   change?: ChangeStats;
   approvals?: ApprovalPolicies;
@@ -166,11 +172,13 @@ export async function setup(options: SetupOptions = {}) {
     ...(options.triage ? { triage: options.triage } : {}),
     ...(options.costUsd === undefined ? {} : { costUsd: options.costUsd }),
     ...(options.transcripts ? { transcripts: true } : {}),
+    ...(options.summaries ? { summaries: options.summaries } : {}),
   });
-  const workflow = factory.get("dev.issue-to-pr");
+  const workflow = factory.get(options.specsFrom ?? "dev.issue-to-pr");
   const gates = scriptedGates({
     blobs,
     ...(options.gates ? { script: options.gates } : {}),
+    ...(options.gatesByStage ? { byStage: options.gatesByStage } : {}),
     ...(workflow ? { specs: workflow.gates } : {}),
     ...(options.recordGates === false
       ? {}

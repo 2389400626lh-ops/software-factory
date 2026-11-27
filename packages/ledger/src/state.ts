@@ -46,6 +46,32 @@ export type StageVersions = {
 
 export type Marker = { ms: number; eventId: EventId };
 
+/** One branch of a fanout (P2-37), as the ledger keeps it: what it cost and how it ended. */
+export type BranchFacts = {
+  branch: string;
+  partition?: string;
+  /** Its agent attempts started. */
+  attempts: number;
+  costUsd: number;
+  activeMs?: number;
+  outcome?: "candidate" | "disqualified" | "failed" | "canceled";
+  artifactHash?: string;
+  disqualifiedBy?: string;
+  metrics?: Record<string, number>;
+  /** What selection did with it: `kept`, or the reason it was dropped. */
+  selection?: string;
+};
+
+/** One execution of a fanout stage. */
+export type FanoutFacts = {
+  stage: string;
+  attempt: number;
+  partitioned: boolean;
+  strategy?: string;
+  integrated?: "merged" | "conflict";
+  branches: Record<string, BranchFacts>;
+};
+
 export type RunFacts = {
   runId: string;
   workItemId: string;
@@ -102,6 +128,11 @@ export type RunFacts = {
     headSha?: string;
     by?: Principal;
   };
+  /**
+   * The run's fanouts (P2-37), by `<stage id>#<attempt>`. Optional: absent until a fanout starts,
+   * so state folded from logs without one is unchanged.
+   */
+  fanouts?: Record<string, FanoutFacts>;
   /**
    * The git commit of each of this run's git artifacts (`artifact.recorded`), by artifact hash.
    * Optional: state folded before the ledger read `artifact.recorded` has none.

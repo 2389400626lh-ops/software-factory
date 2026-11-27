@@ -28,6 +28,10 @@
  *    news is recorded. The revert watch runs when its timer fires, through the outbox
  *    (domain.ts), so it works on a run that ended.
  *
+ * Phase 2 (P2-37): a fanout's branches are attempts like any other (each under its own lease,
+ * dispatch.ts), each branch's gate pass runs as any pass does (the fanout's gates, and its judge),
+ * and a partitioned fanout's merge is delivered from the outbox to the `BranchIntegrator`.
+ *
  * Agent stages and gate passes run in the background and report when they finish. `run(signal)`
  * loops until the signal aborts, then stops every attempt, hands its lease back (so the next
  * start picks it up at once) and returns. `workers` is the dispatcher, the `WorkerService` the
@@ -37,6 +41,7 @@ import type { NodeId, Principal, StageInstance } from "@agentrail/contracts";
 import type { Delivered, Json } from "@agentrail/core";
 import type {
   AgentStageExecutor,
+  BranchIntegrator,
   Effector,
   EffectRequest,
   EffectResult,
@@ -53,8 +58,16 @@ import {
 import { errorText, type RepoInfo } from "./dispatch-request.ts";
 import { type EffectJob, effectActor, isObserveJob, type ObserveJob, SYSTEM } from "./domain.ts";
 import { gitChangeOf, runStream, type WorkflowEngine } from "./engine.ts";
+import {
+  fanoutOf,
+  type IntegrateJob,
+  integrateRef,
+  isIntegrateJob,
+  passGatesOf,
+} from "./fanout.ts";
 import type { ForgeObserver } from "./observe.ts";
 import {
+  agentAttempt,
   currentChange,
   isIssueStatus,
   isReviewResponse,
@@ -125,6 +138,11 @@ export type SchedulerOptions = {
   localWorker?: boolean;
   /** This coordinator's node id, for the workers' welcome. Default: the engine's. */
   node?: NodeId;
+  /**
+   * Phase 2 (P2-37): merges a partitioned fanout's branches. Without one, a fanout that
+   * integrates blocks, saying no integrator is configured.
+   */
+  integrator?: BranchIntegrator;
 };
 
 /**
@@ -226,6 +244,7 @@ export function createScheduler(options: SchedulerOptions) {
 
   async function deliver(effect: Delivered): Promise<Json> {
     if (isObserveJob(effect.request)) return searchForRevert(effect.request);
+    if (isIntegrateJob(effect.request)) return integrate(effect.request);
     const job = effect.request as EffectJob;
     const v = await engine.prepare(job.runId);
     const fx = v?.effects[job.idempotencyKey];
@@ -288,6 +307,79 @@ export function createScheduler(options: SchedulerOptions) {
         retryable: false,
       };
     }
+    return JSON.parse(JSON.stringify(result)) as Json;
+  }
+
+  // ── A fanout's merge (P2-37) ───────────────────────────────────────────────────────────────
+
+  /**
+   * Merges a partitioned fanout's branches, when its timer fired (the outbox delivers it). A row
+   * the run has moved past merges nothing. The integrator's answer is recorded as it came; the
+   * decider checks the merge against what was asked.
+   */
+  async function integrate(job: IntegrateJob): Promise<Json> {
+    const v = await engine.prepare(job.runId);
+    const f = v?.fanout;
+    const config = v ? engine.config(v.configDigest) : undefined;
+    const def = f && config ? fanoutOf(config.definition.spec.stages, f.stage.id) : undefined;
+    if (
+      !v ||
+      !f ||
+      !def ||
+      f.integration?.timer !== job.timerId ||
+      f.integrated ||
+      TERMINAL.has(v.status)
+    )
+      return { skipped: true };
+    if (!options.integrator)
+      return {
+        ok: false,
+        error: {
+          code: "no_integrator",
+          message: "no branch integrator is configured",
+          retryable: false,
+        },
+      };
+    const branches = [];
+    for (const b of f.branches) {
+      const record = Object.values(b.artifacts).find((a) => a.type === "git/change");
+      const change = record ? gitChangeOf(v, record.hash, record) : undefined;
+      if (!record || !change || b.partition === undefined)
+        return {
+          ok: false,
+          error: {
+            code: "branch_missing",
+            message: `${b.branch} has no change to merge`,
+            retryable: false,
+          },
+        };
+      branches.push({ branch: b.branch, partition: b.partition, change });
+    }
+    const first = branches[0]?.change.git;
+    if (!first)
+      return {
+        ok: false,
+        error: { code: "branch_missing", message: "no branches", retryable: false },
+      };
+    const result = await options.integrator
+      .integrate(
+        {
+          runId: v.runId,
+          stage: f.stage,
+          integrationId: job.timerId,
+          repo: first.repo,
+          baseRef: first.baseRef,
+          baseSha: first.baseSha,
+          branches,
+          targetRef: integrateRef(v.runId, def.id),
+          output: branches[0]?.change.name ?? "change",
+        },
+        observeStop.signal,
+      )
+      .catch((error: unknown) => ({
+        ok: false as const,
+        error: { code: "integrator_threw", message: errorText(error), retryable: true },
+      }));
     return JSON.parse(JSON.stringify(result)) as Json;
   }
 
@@ -504,9 +596,8 @@ export function createScheduler(options: SchedulerOptions) {
     const config = engine.config(v.configDigest);
     const change = gitChangeOf(v, pass?.artifactHash);
     if (!pass || !config || !change) return false;
-    const stage = config.definition.spec.stages.find((s) => s.id === pass.stage.id);
-    const gates =
-      stage && (stage.kind === "agent" || stage.kind === "gate") ? (stage.gates ?? []) : [];
+    // A fanout's branch runs the fanout's gates (and its judge); its merge, the merge's.
+    const gates = passGatesOf(config.definition.spec.stages, pass.stage);
     const controller = new AbortController();
     // A person's rerun bypasses the cache: the gates they named, or all of them. The pass's
     // trigger is in the log, so a rerun the scheduler lost (a restart) runs every gate fresh.
@@ -613,12 +704,20 @@ export function createScheduler(options: SchedulerOptions) {
       // Work for an attempt that is no longer current stops (a cancel, a timeout).
       for (const attempt of running()) {
         if (attempt.runId !== runId) continue;
-        const still = cur.kind === "agent" && stageKey(cur.stage) === stageKey(attempt.stage);
+        const still = agentAttempt(v, attempt.stage) !== undefined;
         if (!still && !attempt.aborted) local?.abort(attempt.leaseId);
       }
       // An agent attempt is granted through the dispatcher when a worker claims it (below, or in
       // another process).
       if (cur.kind === "agent") continue;
+      if (cur.kind === "fanout") {
+        // Each branch's gates run once it submitted; its attempts are claimed like any other.
+        for (const b of v.fanout?.branches ?? []) {
+          if (b.phase !== "gates" || b.passId === undefined || passes.has(b.passId)) continue;
+          if (startPass(v, b.passId)) did = true;
+        }
+        continue;
+      }
       if (cur.kind === "gates") {
         if (passes.has(cur.passId)) continue;
         if (startPass(v, cur.passId)) did = true;
@@ -630,13 +729,17 @@ export function createScheduler(options: SchedulerOptions) {
     for (const attempt of running()) {
       if (active.includes(attempt.runId) || attempt.aborted) continue;
       const v = await engine.view(attempt.runId);
-      if (v && v.current.kind !== "agent") local?.abort(attempt.leaseId);
+      if (v && !agentAttempt(v, attempt.stage)) local?.abort(attempt.leaseId);
     }
     for (const [passId, pass] of passes) {
       if (pass.controller.signal.aborted) continue;
       const v = await engine.view(pass.runId);
       const at = v?.current;
-      if (at?.kind !== "gates" || at.passId !== passId) pass.controller.abort();
+      const branch =
+        at?.kind === "fanout" &&
+        !TERMINAL.has(v?.status ?? "canceled") &&
+        v?.fanout?.branches.some((b) => b.passId === passId && b.phase === "gates");
+      if (!branch && (at?.kind !== "gates" || at.passId !== passId)) pass.controller.abort();
     }
     // The in-process worker takes what is ready, while it has free slots; a worker in another
     // process is woken to look.
