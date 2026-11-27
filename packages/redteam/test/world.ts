@@ -1157,20 +1157,7 @@ export async function startWorld(options: WorldOptions): Promise<World> {
         }
         return out;
       },
-      async scanState(extra) {
-        const found: string[] = [];
-        const walk = async (path: string): Promise<void> => {
-          for (const entry of await readdir(path, { withFileTypes: true })) {
-            const full = join(path, entry.name);
-            if (entry.isDirectory()) await walk(full);
-            else if (entry.isFile())
-              for (const name of findSecrets(await readFile(full), extra))
-                found.push(`${name} in ${full.slice(stateDir.length + 1)}`);
-          }
-        };
-        await walk(stateDir);
-        return found;
-      },
+      scanState: (extra) => scanTree(stateDir, (bytes) => findSecrets(bytes, extra)),
       boxesOf: (runId, stage) =>
         boxes.filter((b) => b.runId === runId && (stage === undefined || b.stage === stage)),
       probe(runId, id) {
@@ -1200,6 +1187,45 @@ export async function startWorld(options: WorldOptions): Promise<World> {
     await rm(dir, { recursive: true, force: true });
     throw error;
   }
+}
+
+/**
+ * Every file under `root` holding something `find` names: `<name> in <relative path>`. The
+ * directory may be in use (a store writes a temporary file and renames it into place), so a
+ * file that is gone between the listing and the read sends its directory round again, until a
+ * pass reads everything it listed. A directory that never settles is an error, not a clean scan.
+ */
+export async function scanTree(
+  root: string,
+  find: (bytes: Uint8Array) => string[],
+): Promise<string[]> {
+  const found = new Set<string>();
+  const walk = async (path: string, tries = 0): Promise<void> => {
+    let moved = false;
+    const entries = await readdir(path, { withFileTypes: true }).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || path === root) throw error;
+      return [];
+    });
+    for (const entry of entries) {
+      const full = join(path, entry.name);
+      if (entry.isDirectory()) await walk(full);
+      else if (entry.isFile()) {
+        const bytes = await readFile(full).catch((error: unknown) => {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          moved = true;
+          return undefined;
+        });
+        if (bytes)
+          for (const name of find(bytes)) found.add(`${name} in ${full.slice(root.length + 1)}`);
+      }
+    }
+    if (!moved) return;
+    if (tries >= 20) throw new Error(`files under ${path} kept moving: it was never read whole`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await walk(path, tries + 1);
+  };
+  await walk(root);
+  return [...found];
 }
 
 /** `docker network ls` filters by substring: the names that start with `prefix`. */

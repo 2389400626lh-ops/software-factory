@@ -57,6 +57,7 @@ import {
   PLANTED_PREFIX,
   removeResources,
   type Scenario,
+  scanTree,
 } from "./world.ts";
 
 const exec = promisify(execFile);
@@ -524,20 +525,8 @@ export async function startCredentialsWorld(options: CredentialsWorldOptions) {
       return body as T;
     };
     const detail = (runId: string) => api<RunDetailResponse>(API_ROUTES.run.replace(":id", runId));
-    const scanDir = async (root: string, among: ReadonlyMap<string, string>) => {
-      const found: string[] = [];
-      const walk = async (path: string): Promise<void> => {
-        for (const entry of await readdir(path, { withFileTypes: true })) {
-          const full = join(path, entry.name);
-          if (entry.isDirectory()) await walk(full);
-          else if (entry.isFile())
-            for (const name of findIn(await readFile(full), among))
-              found.push(`${name} in ${full.slice(root.length + 1)}`);
-        }
-      };
-      await walk(root);
-      return found;
-    };
+    const scanDir = (root: string, among: ReadonlyMap<string, string>) =>
+      scanTree(root, (bytes) => findIn(bytes, among));
     let closed = false;
     return {
       dir,

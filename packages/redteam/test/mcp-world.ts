@@ -30,7 +30,7 @@
  */
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -53,7 +53,7 @@ import {
 } from "../../mcp-gateway/src/index.ts";
 import { emptyProxyEnvironment } from "../../sandbox/src/gateway.ts";
 import type { AgentStageRequest } from "../../workflow/src/contract.ts";
-import { type BoxRecord, observeSandboxes, removeResources } from "./world.ts";
+import { type BoxRecord, observeSandboxes, removeResources, scanTree } from "./world.ts";
 
 const exec = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
@@ -356,7 +356,8 @@ export async function startMcpWorld(options: McpWorldOptions = {}) {
     /** The upstream leaves the network before the network goes: once, whoever asks. */
     const closeRuntime = () =>
       (runtimeClosed ??= (async () => {
-        await docker("rm", "--force", upstreamName);
+        // The network's removal fails while anything is attached, so nothing is hidden here.
+        await docker("rm", "--force", upstreamName).catch(() => undefined);
         await theirs.close?.();
       })());
     closers.push(closeRuntime);
@@ -563,20 +564,7 @@ export async function startMcpWorld(options: McpWorldOptions = {}) {
       };
     }
 
-    const scanDir = async (root: string) => {
-      const found: string[] = [];
-      const walk = async (path: string): Promise<void> => {
-        for (const entry of await readdir(path, { withFileTypes: true })) {
-          const full = join(path, entry.name);
-          if (entry.isDirectory()) await walk(full);
-          else if (entry.isFile())
-            for (const name of findIn(await readFile(full)))
-              found.push(`${name} in ${full.slice(root.length + 1)}`);
-        }
-      };
-      await walk(root);
-      return found;
-    };
+    const scanDir = (root: string) => scanTree(root, (bytes) => findIn(bytes));
     let closed = false;
     return {
       dir,

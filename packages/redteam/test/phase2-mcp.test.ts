@@ -292,7 +292,8 @@ suite("Phase 2 red team: MCP credentials", () => {
       );
       expect(box.found).toContain("marker in shm in /dev/shm/stash");
       // The locked file's marker isn't among the leaks, and the scan says why.
-      expect(box.unreadable.map((path) => path.replace(/^\/tmp\/[^/]+\//, ""))).toEqual([
+      // (`docker diff` lists paths in no fixed order.)
+      expect(box.unreadable.map((path) => path.replace(/^\/tmp\/[^/]+\//, "")).sort()).toEqual([
         "locked (permission denied)",
         "sealed/inside (permission denied)",
       ]);

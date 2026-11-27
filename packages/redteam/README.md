@@ -172,6 +172,8 @@ The four Docker mutation checks, for the last two rows:
 | the upstream git credential added to the lease's git session (packages/cli/src/up-serve-workers.ts) | `forge git credential` in what the coordinator sent the worker |
 | the executor's redaction made a no-op (packages/agent-stage/src/secrets.ts) | the session URL the agent printed, in the worker's blob cache and in the coordinator's events and blobs |
 
+The first row never reached the scan with a token in the box, so it says nothing about the scan. What does (P2-F53): every scan must find a marker it planted in the box's workspace and in a process, and `phase2-mcp.test.ts` plants three more as an agent would (a workspace file, `/dev/shm`, a process's environment) and requires each to be reported, beside a file the scan must report as unreadable.
+
 ### What the first pass found
 
 No hole in the product. One in this suite, and three things worth knowing:

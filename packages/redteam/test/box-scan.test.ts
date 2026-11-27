@@ -21,7 +21,7 @@ import {
   type ScanTarget,
   scanBox,
 } from "./box-scan.ts";
-import { type BoxRecord, scanGaps } from "./world.ts";
+import { type BoxRecord, scanGaps, scanTree } from "./world.ts";
 
 const SECRET = "test-token-redteam-unit-0123456789abcdef";
 const secrets = new Map([["the planted secret", SECRET]]);
@@ -449,6 +449,25 @@ describe("the scan, when its collector fails or falls short", () => {
   it("what the box wrote while the scan ran is named", async () => {
     const scan = await scanBox(standIn({ later: ["/tmp/box/written-late"] }), secrets);
     expect(scan.lateWrites).toEqual(["/tmp/box/written-late"]);
+  });
+});
+
+describe("scanTree: a state directory in use", () => {
+  it("finds a secret at any depth, and fails on a root that isn't there", async () => {
+    const root = mkdtempSync(join(tmpdir(), "sf-p2-f53-tree-"));
+    try {
+      mkdirSync(join(root, "blobs", "ab"), { recursive: true });
+      writeFileSync(join(root, "blobs", "ab", "transcript"), `said ${SECRET}`);
+      writeFileSync(join(root, "events.db"), "nothing");
+      const find = (bytes: Uint8Array) =>
+        Buffer.from(bytes).includes(SECRET) ? ["the planted secret"] : [];
+      expect(await scanTree(root, find)).toEqual([
+        `the planted secret in ${join("blobs", "ab", "transcript")}`,
+      ]);
+      await expect(scanTree(join(root, "missing"), find)).rejects.toThrow(/ENOENT/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
