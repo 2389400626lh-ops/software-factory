@@ -30,6 +30,7 @@
 !packages/notify/package.json
 !packages/redteam/package.json
 !packages/relay/package.json
+!packages/resources/package.json
 !packages/sandbox/package.json
 !packages/server/package.json
 !packages/slack/package.json
