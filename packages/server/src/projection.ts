@@ -142,6 +142,8 @@ export interface PolicyBook {
 }
 
 export interface ProjectionOptions {
+  /** A configured Slack app can accept decisions on unrestricted pinned policies. */
+  slackEnabled?: boolean;
   /** The local owner, who owns gate asks in solo mode. */
   owner: Principal;
   now?: () => number;
@@ -241,6 +243,7 @@ function budgetsOf(limits: Limits | undefined): RunDetailResponse["limits"] {
 
 /** An incremental fold of the event log into API v0 read models. */
 export function createProjection(options: ProjectionOptions) {
+  let slackEnabled = options.slackEnabled === true;
   const now = options.now ?? Date.now;
   const log: FactoryEvent[] = [];
   const positions = new Map<string, number>();
@@ -331,6 +334,7 @@ export function createProjection(options: ProjectionOptions) {
           if (b.retriesUsed !== undefined)
             info.retries = { used: b.retriesUsed, max: run.retriesMax ?? b.retriesUsed };
           if (b.connection !== undefined) info.connection = b.connection;
+          if (b.connectionScope !== undefined) info.connectionScope = b.connectionScope;
           if (b.pool !== undefined) info.pool = b.pool;
           if (b.dependsOn !== undefined) info.dependsOn = b.dependsOn;
           if (b.conflictsWith !== undefined) info.conflictsWith = b.conflictsWith;
@@ -1058,8 +1062,9 @@ export function createProjection(options: ProjectionOptions) {
                 ? {
                     viewArtifact: rules.viewArtifact || plan,
                     reason: rules.reason,
-                    // No list: any channel; these are the two this factory has.
-                    channels: rules.channels ?? ["web", "github_review"],
+                    channels:
+                      rules.channels ??
+                      (slackEnabled ? ["web", "github_review", "slack"] : ["web", "github_review"]),
                   }
                 : {
                     viewArtifact: plan || s.riskTier !== "low",
@@ -1252,6 +1257,9 @@ export function createProjection(options: ProjectionOptions) {
     },
     restrictedBlob: (hash: string) => restricted.has(hash),
     referencesBlob: (hash: string) => blobReferences.has(hash) && !tombstones.has(hash),
+    enableSlack() {
+      slackEnabled = true;
+    },
     inbox(viewer = options.owner): InboxItem[] {
       const items = [...runs.values()].flatMap((run) => inboxFor(run, viewer));
       return clone(

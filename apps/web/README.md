@@ -158,10 +158,10 @@ offers it, and none of what follows shows. In team mode (`MeResponse.mode: "team
   or the run, sends `retry` with that key: the factory looks it up first and can't do it twice.
 
 - **`needs_connection`** (P2-24): the run names the MCP server (`blocked.connection`). The Inbox's
-  "Connect, then check" and the run say to run `factory connect <server>` on the factory's machine
-  (the web Connect flow is P2-33), that the engine checks again every 60 s and as soon as a
-  connection changes, and offer "Check again", which sends `retry`. No `connect` request is sent:
-  it isn't a `RunActionRequest`.
+  "Connect, then check" starts the web Connect flow for that server (below), says the engine checks
+  again every 60 s and as soon as a connection changes, and offers "Check again", which sends
+  `retry`; `factory connect <server>` stays as the alternative. The run links to the flow too. No
+  `connect` run action is sent: it isn't a `RunActionRequest`.
 - **`checking_connections`**: a `queued` run whose attempt waits for its connection check reads
   "checking connections" wherever the state is shown, with the server's `detail` (for instance a
   check that can't run yet), and lists under "Moving on its own" in the Inbox.
@@ -172,6 +172,58 @@ number in the footer" is the `outcome_unknown` run, "Find why checkout p99 laten
 `needs_connection` one, and "Summarize last week's checkout errors" is checking connections. Add `&node=replica` or `&node=copying` for
 the banner. The new routes are read from `TEAM_API_ROUTES` (`TEAM_ROUTES` in
 `data/http-client.ts`, held equal by a test), not `API_ROUTES`, until the server serves them.
+
+### Connections, notifications and context (Phase 2 Wave 3, P2-33)
+
+Team mode only; solo mode shows none of it (the solo `/connections` is Phase 1's screen, and
+every call answers `NO_TEAM` without a request). The server side is P2-38's; the app follows
+`TEAM_API_ROUTES.connect` … `contextRecord` and was built against the fake server and fixtures.
+
+- **Connections** (`/connections`, `?connect=<server>` opens the flow): each configured MCP server
+  with your grant and the team's. **The Connect flow** (`components/team/ConnectFlow.tsx`):
+  connect for yourself (`work_items.create`) or the team (`connections.manage`), by signing in in
+  this browser or with a device code. It reads `connect`'s NDJSON stream (`model/connections.ts`):
+  the link it shows must be `https:` (or loopback `http:`), and opens in a new tab with
+  `noopener`; a stream that ends before `connected` or `error` failed; closing the dialog aborts
+  the request. Wave 3b (P2-F52): "in this browser" is offered only where `ConnectionsResponse.flows`
+  lists `browser` (its callback is on the coordinator's own loopback, so only the factory's
+  machine); elsewhere the device code, and a refused browser sign-in (403) goes on with the code,
+  saying why. Whose grant a run needs is the block's `blocked.connectionScope` (absent: the
+  team's), never its sentence; the Inbox and the run's link (`&scope=own|team`) carry it, and the
+  flow starts there and says when only an admin can give it. Each server shows whose grant runs use
+  (`servers[].grant`), and the copy says plainly when a connection won't unblock the run (an own
+  grant on a team-grant server). With no run to go by, someone who may connect both picks one.
+  `?data=fixtures&team=1` serves both flows; the fixture client's `connectFlows: ["device"]` is a
+  teammate's browser.
+- **Notifications** (`/notifications`): web push in this browser. "Turn on" asks for permission
+  first (while the click counts), then subscribes with `pushKey`'s VAPID key through the service
+  worker (`public/sw.js`) and registers the subscription; the registration id is kept in
+  `localStorage` to unregister on "Turn off". "Off" is said only once the browser's subscription
+  is gone (read back after unsubscribing) and the factory's registration removed, found again by
+  re-registering the endpoint when no id is kept; a failure stays "on" and can be retried. On
+  load the screen reconciles with the factory (`reconcilePush`): a registration it removed is
+  registered again, and a subscription made with an older key shows as off. The page declares
+  Home Screen installation (`public/manifest.webmanifest`, standalone, and the Apple web-app meta
+  tags), which iPhone and iPad need for push. Where push can't work the screen says why instead of
+  offering the switch: plain HTTP (it needs HTTPS or localhost), no push support, iPhone or iPad
+  outside the home screen, notifications blocked, push off on the factory (404 on `pushKey`), a
+  replica. The service worker shows only the item's kind and run (the push carries
+  `{ runId, itemId, kind }`) and opens the run on a click, after checking the parsed URL is this
+  origin and exactly `/` or `/runs/<run id>` (anything else opens the Inbox); it caches nothing.
+- **Context** (`/context`, `/context/$recordId`): search with words, kinds, tags, repository,
+  path, level, run, and retired or superseded records; a record with its scope, relations, what
+  replaced it, its body (Markdown as React elements; only `https:` and `mailto:` links) and every
+  revision. Records and revisions an agent wrote (`agent:` or a run) are marked as such.
+  Create, revise and retire follow the context permission mapping (`kindAccess`, held equal to
+  P2-28's by a test): a note takes requester, a run summary or anything else maintainer. A
+  revision names the digest the person read; on `stale_revision` nothing is saved, the form keeps
+  the text, shows the revision that is current now, and saves over it only when pressed again.
+  That second save waits until the reload has landed and the new revision shows, with every field
+  it replaces (title, body, where it applies, tags), and names exactly that revision's digest
+  (`writeGate`); a reload in flight or failed holds it, with "Load it again" (P2-F52).
+
+To try it: `?data=fixtures&team=1`, then Connections, Notifications and Context in the nav. In
+⌘K, "Simulate: Jun revises the merge-queue decision" makes an open revision stale.
 
 ### Insights and verify-only runs on real data (P1-14)
 
@@ -216,7 +268,10 @@ the banner. The new routes are read from `TEAM_API_ROUTES` (`TEAM_ROUTES` in
 | `/review` | Spot audits of auto-approved runs, judge calibration (thin) | review-center | `screens/ReviewQueueScreen.tsx` |
 | `/work-items` | Work items with their runs, newest first | empty-state, skeleton | `screens/WorkItemsScreen.tsx` |
 | `/work-items/new` | New work item: the request, the cost estimate (range and basis) before anything starts | button, text-field, text-area, toaster | `screens/NewWorkItemScreen.tsx`, `components/agent/WorkItemForm.tsx`, `EstimateView.tsx` |
-| `/runners`, `/connections` | Pools; integrations, with Connect for the blocked SRE run (thin) | card, badge, button | `screens/SettingsScreens.tsx` |
+| `/runners`, `/connections` (solo) | Pools; integrations, with Connect for the blocked SRE run (thin) | card, badge, button | `screens/SettingsScreens.tsx` |
+| `/connections` (team) | MCP servers with your grant and the team's; the Connect flow | card, badge, button, dialog, segmented-control, spinner | `screens/ConnectionsScreen.tsx`, `components/team/ConnectFlow.tsx` |
+| `/notifications` (team) | Web push in this browser, or why it can't work here | card, badge, button, toaster | `screens/NotificationsScreen.tsx`, `model/push.ts`, `public/sw.js` |
+| `/context`, `/context/$recordId` (team) | Context search; a record with its revisions; create, revise, retire | text-field, text-area, select, tag-input, toggle-group, checkbox, dialog | `screens/ContextScreen.tsx`, `screens/ContextRecordScreen.tsx`, `components/context/*` |
 
 Routing is TanStack Router with code-based routes (`src/router.tsx`); the run tab and the runs layout
 live in the URL.

@@ -31,6 +31,14 @@
  * git session or model token is gone (factory-net or a proxy restarted too: their secrets aren't
  * kept, so nothing can put them back) hands the lease back and tells the worker so
  * (`surfaceLostAccess`), and the attempt is offered again at once.
+ *
+ * **MCP on a worker** (P2-F48, `serveWorkersMcp`). A lease whose profile names MCP servers, on a
+ * worker whose hello said `mcp`, gets a run token for the coordinator's MCP gateway, minted in
+ * the lease's handover beside its model token (the same grants as a local attempt, through
+ * `wireMcp`'s broker), named in its data-plane grant, and sent as `access.mcp`. The broker's
+ * deadline for the lease (`leaseAccess`) and the data-plane grant move with each renewal and end
+ * with the lease, as the model token does. A relayed worker's `/mcp` reaches the gateway's
+ * loopback TLS front through the data plane; a worker on this host dials that front itself.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
@@ -72,6 +80,7 @@ import {
   workerRoutes,
 } from "@agentrail/sync";
 import {
+  type AccessRecord,
   type AgentStageRequest,
   type ApprovalPolicies,
   accessIn,
@@ -86,6 +95,8 @@ import {
   type WorkflowEngine,
   type WorkflowEngineOptions,
 } from "@agentrail/workflow";
+import type { McpGateway } from "../../sandbox/src/gateway.ts";
+import type { LeaseMcpAccess } from "../../sync/src/contract.ts";
 import {
   type CoordinatorIdentity,
   coordinatorIdentity,
@@ -96,6 +107,7 @@ import {
 import { wireDeviceCoordinator } from "./node-admin.ts";
 import { DEFAULT_DATA_PLANE_PORT, DEFAULT_SYNC_PORT, type UpArgs } from "./up-args.ts";
 import { GIT_PROXY_PERSISTENCE } from "./up-git-proxy.ts";
+import type { RemoteMcpLease } from "./up-mcp.ts";
 import { MODEL_TOKEN_PERSISTENCE } from "./up-model-proxy.ts";
 
 // The dispatcher logs adapter failures after extending its lease. Keep this failure scoped to
@@ -281,6 +293,18 @@ export function serveWorkersAccess(input: {
   gitProxy: GitProxy;
   gitCredential: NonNullable<LeaseAccess["git"]>["credential"];
   model: NonNullable<LeaseAccess["model"]>;
+  /** MCP on workers (P2-F48): its token minted with each lease's model token. */
+  mcp?: ServeWorkersMcp;
+}): LeaseAccess {
+  const access = leaseAccessOf(input);
+  return input.mcp ? input.mcp.access(access) : access;
+}
+
+function leaseAccessOf(input: {
+  plan: ServeWorkersPlan;
+  gitProxy: GitProxy;
+  gitCredential: NonNullable<LeaseAccess["git"]>["credential"];
+  model: NonNullable<LeaseAccess["model"]>;
 }): LeaseAccess {
   input.plan.lost ??= new Set();
   const lost = input.plan.lost;
@@ -356,6 +380,153 @@ export function serveWorkersAccess(input: {
           },
         }
       : {}),
+  };
+}
+
+/** What `serveWorkersMcp` needs: the minting, the dispatcher's lease records, the gateway. */
+export type ServeWorkersMcpOptions = {
+  /**
+   * Mints a lease's MCP access (`remoteMcpAccess` over `wireMcp`, in up-mcp.ts). Undefined: the
+   * profile names no MCP server. A throw fails the lease's handover, which revokes what it opened.
+   */
+  mint(lease: RemoteMcpLease): Promise<LeaseMcpAccess | undefined>;
+  /** The dispatcher's record of a lease (`Dispatcher.lease`): its request, worker, grant and cap. */
+  lease(
+    leaseId: string,
+  ): Promise<Pick<AccessRecord, "request" | "worker" | "grantedAt" | "cap"> | undefined>;
+  /** The gateway's loopback TLS front (`wireMcp`'s `gateway`): the data plane's MCP target. */
+  gateway: McpGateway;
+};
+
+export type ServeWorkersMcp = ReturnType<typeof serveWorkersMcp>;
+
+/** The lease a model token or data-plane grant id names (`mt:<lease>`, `dp:<lease>`). */
+const leaseOfId = (prefix: "mt:" | "dp:", id: string) =>
+  id.startsWith(prefix) ? id.slice(prefix.length) : undefined;
+
+/**
+ * MCP for a team's workers (P2-F48; ADR-0014, ADR-0018). One object, given to both
+ * `serveWorkersAccess` (the lease's access, as the dispatcher opens and ends it) and
+ * `startServeWorkers` (the worker routes and the data plane):
+ *
+ * - **Minted in the handover.** When the dispatcher mints a lease's model token, under writer
+ *   authority and the lease's fence, a lease whose profile names MCP servers, on a worker whose
+ *   hello said `mcp`, gets its MCP run token too. A failure fails the mint, so the handover ends
+ *   and the dispatcher revokes what it opened, the broker's lease among them.
+ * - **Named in the data-plane grant.** A relayed worker's grant (`dp:<lease>`) names the token, so
+ *   the data plane forwards `/mcp` only with it, from that worker, while the grant lives: renewed
+ *   with the lease, revoked when it ends, lapsing on factory-net's clock otherwise.
+ * - **Sent with the assignment** as `access.mcp` (`LeaseMcpAccess`), a replayed claim's too.
+ * - **Forgotten** when the lease's model token is revoked, which the dispatcher does when the
+ *   lease ends. The broker's lease, which the token is checked against at every exchange, is ended
+ *   then too (`leaseAccess.revokeLease`).
+ * - **Not on a data plane that can't forward it.** factory-net outlives the coordinator, so a
+ *   coordinator may start against an older one (`withoutRelay`): relayed workers then get no MCP
+ *   token, and their MCP attempts fail closed, while workers on this host keep theirs.
+ */
+export function serveWorkersMcp(options: ServeWorkersMcpOptions) {
+  const leases = new Map<string, LeaseMcpAccess>();
+  /** What each worker's latest hello said. The dispatcher, too, keeps only the latest. */
+  const capable = new Map<NodeId, boolean>();
+  /** Whether each worker's grant is behind the relay, as the transport proved it last. */
+  const relayed = new Map<NodeId, boolean>();
+  let relayMcp = true;
+  return {
+    gateway: options.gateway,
+    /** factory-net's data plane can't forward `/mcp`: relayed workers get no MCP token. */
+    withoutRelay() {
+      relayMcp = false;
+    },
+    /** The lease's MCP access now, by lease id (tests). */
+    held: (leaseId: string) => leases.get(leaseId),
+    /** The lease's access, with its MCP token minted beside its model token. */
+    access(access: LeaseAccess): LeaseAccess {
+      const model = access.model;
+      const plane = access.dataPlane;
+      return {
+        ...access,
+        ...(model
+          ? {
+              model: {
+                ...model,
+                async mint(lease) {
+                  const minted = await model.mint(lease);
+                  if (!minted.ok) return minted;
+                  const record = await options.lease(lease.leaseId);
+                  if (!record?.request.profile?.spec.mcp?.length) return minted;
+                  if (capable.get(record.worker) !== true) return minted;
+                  if (!relayMcp && relayed.get(record.worker) !== false) return minted;
+                  try {
+                    const mcp = await options.mint({
+                      request: record.request,
+                      leaseId: lease.leaseId,
+                      grantedAt: record.grantedAt,
+                      expiresAt: lease.expiresAt,
+                      cap: lease.cap,
+                    });
+                    if (mcp) leases.set(lease.leaseId, mcp);
+                  } catch (error) {
+                    return {
+                      ok: false,
+                      error: {
+                        code: "mcp_unavailable",
+                        message: `its MCP token wasn't minted: ${error instanceof Error ? error.message : String(error)}`,
+                      },
+                    };
+                  }
+                  return minted;
+                },
+                revoke(id) {
+                  const lease = leaseOfId("mt:", id);
+                  if (lease !== undefined) leases.delete(lease);
+                  return model.revoke(id);
+                },
+              },
+            }
+          : {}),
+        ...(plane
+          ? {
+              dataPlane: {
+                ...plane,
+                installGrant(grant) {
+                  const lease = leaseOfId("dp:", grant.id);
+                  const mcp = lease === undefined ? undefined : leases.get(lease);
+                  // factory-net's grant takes `mcpToken` beside `modelToken`; the client sends
+                  // the grant as given (`DataPlaneGrant` in @agentrail/net doesn't name it yet).
+                  const named: typeof grant & { mcpToken?: string } = mcp
+                    ? { ...grant, mcpToken: mcp.token }
+                    : grant;
+                  return plane.installGrant(named);
+                },
+              },
+            }
+          : {}),
+      };
+    },
+    /** The worker routes' service: each hello noted, each assignment with its MCP access. */
+    service(service: WorkerRoutesService): WorkerRoutesService {
+      return {
+        ...service,
+        admit(worker, grant, check) {
+          relayed.set(worker, grant.relay);
+          return service.admit(worker, grant, check);
+        },
+        hello(worker, hello) {
+          capable.set(worker, hello.mcp === true);
+          return service.hello(worker, hello);
+        },
+        async claim(worker, claim, signal) {
+          const claimed = await service.claim(worker, claim, signal);
+          if (!claimed.ok || !claimed.value) return claimed;
+          const mcp = leases.get(claimed.value.lease.leaseId);
+          if (!mcp) return claimed;
+          return {
+            ok: true,
+            value: { ...claimed.value, access: { ...claimed.value.access, mcp } },
+          };
+        },
+      };
+    },
   };
 }
 
@@ -630,6 +801,8 @@ export async function startServeWorkers(input: {
   heartbeatMs: number;
   log: (line: string) => void;
   warn: (message: string) => void;
+  /** MCP on workers (P2-F48): the same object `serveWorkersAccess` was given. */
+  mcp?: ServeWorkersMcp;
 }): Promise<ServingWorkers> {
   const { plan, engine } = input;
   const node: NodeId = plan.identity.coordinator;
@@ -665,7 +838,8 @@ export async function startServeWorkers(input: {
       );
   };
   plan.lost ??= new Set();
-  const workers = surfaceLostAccess(input.scheduler.workers, input.store, plan.lost);
+  const lost = surfaceLostAccess(input.scheduler.workers, input.store, plan.lost);
+  const workers = input.mcp ? input.mcp.service(lost) : lost;
   const serve = async (listener: PeerListener, authenticator: PeerAuthenticator) => {
     const routes: SyncRoutes[] = [
       syncRoutes({ log, blobs, onPeer }),
@@ -734,11 +908,30 @@ export async function startServeWorkers(input: {
     // Publish the local address before reconciling the plane, the last fallible step.
     publishCoordinatorInfo(input.stateDir, { node, modelProxy: input.modelProxyUrl });
     if (tailnet) {
-      const started = await tailnet.dataPlane.start({
+      const gateway = input.mcp?.gateway;
+      // With MCP, a worker's `/mcp` goes to the gateway's TLS front, its certificate pinned.
+      const request: Parameters<DataPlane["start"]>[0] & { mcp?: McpGateway } = {
         port: tailnet.dataPlanePort,
         modelTarget: input.modelProxyUrl,
         owner: tailnet.owner,
-      });
+        ...(gateway
+          ? { mcp: { port: gateway.port, serverName: gateway.serverName, caPem: gateway.caPem } }
+          : {}),
+      };
+      let started = await tailnet.dataPlane.start(request);
+      if (!started.ok && request.mcp) {
+        // An older factory-net (it outlives the coordinator) knows no MCP target: without it,
+        // relayed workers' MCP attempts fail closed, and everything else works.
+        const { mcp: _mcp, ...plain } = request;
+        const again = await tailnet.dataPlane.start(plain);
+        if (again.ok) {
+          input.mcp?.withoutRelay();
+          input.warn(
+            `MCP: factory-net's data plane can't forward a worker's MCP requests (${started.error.message}): it is older than this coordinator. Attempts whose profiles name MCP servers won't run on workers over the tailnet until factory-net is restarted.`,
+          );
+          started = again;
+        }
+      }
       if (!started.ok)
         fail(`factory-net refused to start the data plane: ${started.error.message}`);
     }

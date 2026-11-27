@@ -21,19 +21,34 @@
  * - A fired connection-check timer (preflight.ts) enqueues the check as an outbox row too (a
  *   `PreflightJob`: read-only, so no `effect.*`), which the workflow engine delivers itself. Its
  *   result comes back through `completed` as a `preflight_result` command.
+ * - A fired merge timer (fanout.ts, P2-37) enqueues the merge of a partitioned fanout's branches
+ *   as an outbox row (an `IntegrateJob`), which the scheduler delivers to its `BranchIntegrator`.
+ *   It pushes only to a factory branch through the coordinator's git proxy, never to the forge's
+ *   base, so it is no `effect.*`. Its result comes back as an `integrate_result` command.
  * - The decider is given the directory as the command's transaction read it (`deps.directory`),
  *   when the directory's domain is composed into the same engine (ADR-0015).
- * - Workers may send only `agent_outcome`, with their lease's fence.
+ * - Workers may send only `agent_outcome`, with their lease's fence, and a fanout branch's
+ *   `blackboard_append`. A branch's command is fenced by the branch's own lease (`fencedBy`,
+ *   `run:<id>/b<n>`), which core checks in the transaction that decides it (P2-R3d H3).
+ * - A fanout branch's outcome or note that its branch no longer holds the lease for, by the time
+ *   its transaction decides it (the branch was canceled, reclaimed or given to another lease),
+ *   throws `LeaseLapsed` (P2-R3a H9, P2-R3d H3), which undoes that transaction: nothing is
+ *   recorded, no receipt either. The workflow engine answers it `stale-fence`.
  */
 import { type Actor, validate } from "@agentrail/contracts";
 import type { Domain, Json } from "@agentrail/core";
 import {
+  CONFIG_UNAVAILABLE,
+  ConfigUnavailable,
   type DomainDeps,
   decideRun,
   EFFECT_AMBIGUITY_MS,
   guaranteeOf,
+  LEASE_LAPSED,
+  LeaseLapsed,
   type RunCommand,
 } from "./decide.ts";
+import { type IntegrateJob, isBranchLease, isIntegrateJob, parseIntegrateTimer } from "./fanout.ts";
 import { isPreflightJob, type PreflightJob, parsePreflightTimer } from "./preflight.ts";
 import { foldRun, type RunView, TERMINAL } from "./state.ts";
 
@@ -101,6 +116,14 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         deps,
         deps.directory?.view(views as Readonly<Record<string, unknown>>),
       );
+      // A branch's command whose lease ran out undoes its whole transaction (P2-R3a H9): no
+      // receipt is written, so nothing says it was decided. The engine answers `stale-fence`.
+      if ("refusal" in decision && decision.refusal.code === LEASE_LAPSED)
+        throw new LeaseLapsed(decision.refusal.message);
+      // A worker's report or note this process can't decide yet (R3f M2): undone the same way,
+      // and answered as retryable.
+      if ("refusal" in decision && decision.refusal.code === CONFIG_UNAVAILABLE)
+        throw new ConfigUnavailable(decision.refusal.message);
       return "facts" in decision ? decision.facts : [];
     },
     intents(e) {
@@ -134,6 +157,10 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         const timerId = (e.payload as { timerId: string }).timerId;
         if (parsePreflightTimer(timerId)) {
           const job: PreflightJob = { preflight: true, runId: e.stream.slice(4), timerId };
+          return { effects: [{ key: `${timerId}@${e.id}`, request: job }] };
+        }
+        if (parseIntegrateTimer(timerId)) {
+          const job: IntegrateJob = { integrate: true, runId: e.stream.slice(4), timerId };
           return { effects: [{ key: `${timerId}@${e.id}`, request: job }] };
         }
       }
@@ -177,6 +204,17 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
             result: result ?? null,
           } as Json,
         };
+      if (isIntegrateJob(effect.request))
+        return {
+          key: `integrate-result:${effect.key}`,
+          stream: effect.stream,
+          actor: SYSTEM.scheduler,
+          body: {
+            type: "integrate_result",
+            timerId: effect.request.timerId,
+            result: result ?? null,
+          } as Json,
+        };
       if (isPreflightJob(effect.request))
         return {
           key: `preflight-result:${effect.key}`,
@@ -206,7 +244,28 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
         body: { type: "timer_fired", timerId: p.timerId, purpose: p.purpose },
       };
     },
-    workerCommand: (command) => (command.body as { type?: unknown }).type === "agent_outcome",
+    // An attempt's outcome, and a fanout branch's note, which only a branch's lease writes.
+    workerCommand(command) {
+      const body = command.body as { type?: unknown; stage?: { branch?: unknown } };
+      return (
+        body.type === "agent_outcome" ||
+        (body.type === "blackboard_append" && typeof body.stage?.branch === "string")
+      );
+    },
+    /**
+     * A fanout branch's outcome or note is admitted under the branch's own lease (P2-R3d H3):
+     * its key names the run's stream and the command's branch, and nothing else.
+     */
+    fencedBy(command, lease) {
+      const body = command.body as { type?: unknown; stage?: { branch?: unknown } };
+      const branch = body.stage?.branch;
+      return (
+        (body.type === "agent_outcome" || body.type === "blackboard_append") &&
+        typeof branch === "string" &&
+        isBranchLease(lease) &&
+        lease === `${command.stream}/${branch}`
+      );
+    },
     accepts: (e) => validate("Event", e).ok,
   };
 }

@@ -165,7 +165,7 @@ Between a claim and the assignment the coordinator holds a lease it hasn't hande
      - any reported field that differs is `invalid_report`, and the hash is computed from the coordinator's tuple;
   6. checks the report is within size limits and validates.
 - **Then it records.** It describes the change, as the scheduler does today, and records `agent_outcome` under the fence, with the run's new `AcceptedHead` in the same transaction. The receipt key is `outcome:<leaseId>`, and the receipt holds the digest of the worker's request. Then it closes the session; the snapshot survives the close.
-- **Accepted heads.** One is written whenever a frozen snapshot of a *live* lease's session holds an accepted push: on an accepted report, and when the coordinator closes a live lease's session (release, cancel). A push by a session whose lease had already ended never becomes one, so a stale worker can't move the head a resumed attempt is checked against.
+- **Accepted heads.** One is written whenever a frozen snapshot of a *live* lease's session holds an accepted push: on an accepted report, and when the coordinator closes a live lease's session after a hand-back the log took (a release). A cancel's push is kept only as evidence, in the lease's frozen snapshot, and never becomes the head (Wave 3d, P2-F67). A push by a session whose lease had already ended never becomes one, so a stale worker can't move the head a resumed attempt is checked against.
 - **A live lease's close owes its head durably** (P2-F28, blockers 3 and 7). The transaction that marks the lease's record closed also records the head as owed (`closing`). The head is taken (freeze, snapshot, accept under the live fence), then core's lease is released, then the session is revoked, in that order. A caller (a release, a renewal that found a cancel, the sweep) waits at most one heartbeat for all of it; what is left (a stalled freeze, a restart in between) the next sweep resumes while the fence is live. Once the lease has ended, the head can't be accepted any more: the sweep releases nothing and revokes the session. A close whose freeze stalls can hold core's lease, and so delay offering the attempt again, by up to one TTL. The snapshot is kept with its session id, freeze proof and completeness: a close resumed after a restart takes its head from that snapshot even when factory-net has lost the session, and the head is accepted in the transaction that checks the live fence and marks the head step done, so it is taken once. The sweep waits one heartbeat in all, from its start (P2-F38).
 - **Retries.** Core reads the receipt before the fence (ADR-0018), and compares the retry's request digest, `{ worker, fence, report }` in canonical JSON, with the receipt's, not the command the coordinator enriched:
   - an identical retried report gets `{ duplicate: true }`, even after the lease has ended;
@@ -243,6 +243,14 @@ Phase 3 (ADR-0018's appendix keeps P2-00b's handoff, recovery and promotion hold
 - **The git proxy (P2-06b):** `extend` and `freeze` on its management socket, and `GitProxy.extend` and `GitProxy.freeze` in `packages/net/src/git-proxy.ts`.
 - **factory-net (P2-06, merged):** `relay`, the coordinator's data plane and its grants.
 - **The CLI (P2-20):** `factory worker --coordinator <addr>`, `factory replica --coordinator <addr>`, and `factory up --serve-workers`.
+
+### External Factory MCP sessions (Wave 3c)
+
+The coordinator grants the owner's external MCP worker an exclusive hold on the run when it issues the session. A second owner session for the same run receives 409. The scheduler consults the durable session registry when admitting a claim, including claims by its local worker and team workers. The hold covers ready and future attempts. An existing lease keeps its fence and deadline. Expiry or owner revocation releases the hold. Child sessions and gateway credentials have separate workers and do not inherit it.
+
+The owner can issue and revoke over the team owner socket or solo loopback. Every MCP request checks for a finished run at authentication. The CLI hands Claude Code a new owner-readable configuration file. Only its path travels in the client command.
+
+**Go** for milestone 2c(5) once the scheduler uses the hold lookup. The owner's live Claude Code claim, push and gated submission on the assembled coordinator still require verification.
 
 ## Consequences
 

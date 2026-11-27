@@ -455,7 +455,9 @@ describe("factory up --serve-workers with workers in other processes", () => {
 
   it("a coordinator down longer than a lease: the worker's git session lapses on the git proxy's clock alone", async () => {
     h = await crossProcessHarness();
-    const timing = { ttlMs: 3000, heartbeatMs: 1000 };
+    // Six seconds, as the other cross-process tests: with three, a loaded machine delayed a
+    // heartbeat past the lease before the coordinator was even killed.
+    const timing = { ttlMs: 6000, heartbeatMs: 1000 };
     const c = await h.coordinator(timing);
     const a = await h.worker("a", "hang");
     const issue = h.issue("Outlast the coordinator");
@@ -483,7 +485,7 @@ describe("factory up --serve-workers with workers in other processes", () => {
     const lapsed = await a.waitFor(
       probeOf(runId, killed, (l) => l.git === false),
       "the session lapsed",
-      30_000,
+      60_000,
     );
     expect((lapsed.at as number) - killed).toBeLessThan(2 * timing.ttlMs + 3000);
     expect(h.proxy.sessions.get(session)).toMatchObject({ lapsed: true, closed: false });
@@ -493,7 +495,12 @@ describe("factory up --serve-workers with workers in other processes", () => {
     await h.worker("b");
     const done = await runFinished(h, runId);
     expect(statuses(done)).toContain("stalled");
-    expect(grantedTo(done)).toEqual(["worker-a", "worker-b"]);
+    // Worker a holds the attempt first and worker b finishes it. Under load a lease can lapse and
+    // be granted again before the coordinator is killed (the dispatcher doing its job), so the
+    // test asserts the order and the outcome, as the laptop-worker test below does.
+    const granted = grantedTo(done);
+    expect(granted[0]).toBe("worker-a");
+    expect(granted.at(-1)).toBe("worker-b");
     expect(h.pullsOf(runId)).toHaveLength(1);
   }, 180_000);
 

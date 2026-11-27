@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ReasonInput } from "@/components/agent/ReasonInput";
 import { RetryEffectBody, RetryEffectFooter } from "@/components/agent/RetryEffect";
 import { GateSummary, RiskBadge, RunStateBadge, StageRail } from "@/components/bits";
+import { ConnectDialog } from "@/components/team/ConnectDialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog } from "@/components/ui/dialog";
@@ -47,7 +48,7 @@ import {
   toggleSelected,
   triageOrder,
 } from "@/model/inbox";
-import { connectionHelp, type EffectKey, effectKeyOf, phaseOf } from "@/model/phase";
+import { type EffectKey, effectKeyOf, phaseOf } from "@/model/phase";
 import { BLOCKED } from "@/model/states";
 import type { InboxItem, Principal, RunSummary, SemanticState } from "@/model/types";
 import { usePrefs } from "@/theme/prefs";
@@ -847,47 +848,6 @@ function RetryEffectDialog({
       footer={<RetryEffectFooter effect={effect} onClose={onClose} onSend={onSend} />}
     >
       <RetryEffectBody effect={effect} />
-    </Dialog>
-  );
-}
-
-/**
- * A run blocked `needs_connection` (P2-24): which server, how to connect it (`factory connect`;
- * the web Connect flow comes in Wave 3), and that the engine checks again every minute and as
- * soon as a connection changes. "Check again" sends `retry`, which checks now.
- */
-function ConnectDialog({
-  item,
-  onClose,
-  onCheck,
-}: {
-  item: InboxItem;
-  onClose: () => void;
-  onCheck: () => void;
-}) {
-  const help = connectionHelp(item);
-  return (
-    <Dialog
-      open
-      onOpenChange={(o) => !o && onClose()}
-      title={help?.server ? `Connect ${help.server}` : "Connect the server this run needs"}
-      description={`${item.title}: ${item.blocked?.detail ?? ""}`}
-      footer={
-        <>
-          <Button variant="secondary" onClick={onClose}>
-            Close
-          </Button>
-          <Button variant="primary" onClick={onCheck} data-check-connections>
-            Check again
-          </Button>
-        </>
-      }
-    >
-      <div className="sf-stack" data-needs-connection={help?.server ?? ""}>
-        <p>On the factory's machine, run:</p>
-        <pre className="sf-mono">{help?.command}</pre>
-        <p className="sf-muted">{help?.text}</p>
-      </div>
     </Dialog>
   );
 }

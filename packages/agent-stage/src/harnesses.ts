@@ -66,6 +66,11 @@ export function defaultHarnessModel(harness: string): string | undefined {
   return undefined;
 }
 
+/** agentgateway multiplexes all granted targets through one streamable HTTP endpoint. */
+export function gatewayMcpServers(authority: string): Readonly<Record<string, string>> {
+  return { gateway: `http://${authority}/mcp` };
+}
+
 export type ExecHarnessOptions = Pick<
   ExecDriverOptions,
   "command" | "extraEnv" | "timing" | "clock"

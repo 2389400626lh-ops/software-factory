@@ -17,6 +17,34 @@ describe("factory connect", () => {
     });
     expect(parseArgs(["connect", "tracker", "--subject", "user:someone"]).command).toBe("error");
   });
+  it("connects over solo loopback using the port reported by factory up", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "sf-p2-f47-connect-"));
+    const server = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/x-ndjson" });
+      const accepted =
+        req.method === "POST" &&
+        req.url === "/api/v0/connections/tracker/own/device" &&
+        req.headers.origin === `http://${req.headers.host}`;
+      res.end(accepted ? '{"connected":true}\n' : '{"error":"unexpected request"}\n');
+    });
+    await new Promise<void>((resolve, reject) =>
+      server.once("error", reject).listen(0, "127.0.0.1", resolve),
+    );
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("missing loopback address");
+      const parsed = parseArgs(["connect", "tracker", "--device", "--port", String(address.port)]);
+      expect(parsed.command).toBe("connect");
+      if (parsed.command !== "connect") return;
+      const messages: string[] = [];
+      const say = (message: string) => messages.push(message);
+      expect(await connectCommand(parsed.args, join(directory, "owner.sock"), say, say)).toBe(0);
+      expect(messages).toEqual(["Connected tracker."]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
   it("shows device instructions before waiting for completion on the owner socket", async () => {
     const directory = await mkdtemp(join(tmpdir(), "sf29-"));
     const path = join(directory, "owner.sock");
@@ -48,7 +76,7 @@ describe("factory connect", () => {
         (text) => seen.push(text),
       );
       expect(outcome).toBe(0);
-      expect(route).toBe("/api/connections/tracker/team/device");
+      expect(route).toBe("/api/v0/connections/tracker/team/device");
       expect(seen).toEqual([
         "Open https://as.example.test/verify and enter TEST-CODE",
         "Connected tracker.",

@@ -14,6 +14,8 @@ export interface UpstreamResource {
   readonly tokenEndpoint: string;
   /** RFC 7009. Optional: not every upstream has one. */
   readonly revocationEndpoint?: string;
+  /** RFC 7009 §2.1 allows access-token revocation to revoke the shared refresh grant. */
+  readonly revocationCascadesToRefreshToken?: boolean;
   /** The broker's client id at this authorization server. */
   readonly clientId: string;
   /**
@@ -70,7 +72,7 @@ export interface RevocationResult {
   readonly failed: number;
   /**
    * Tokens that are still live upstream after this call: the failed ones, and
-   * those whose upstream has no revocation endpoint. They are forgotten only
+   * those whose upstream has no safe access-token revocation. They are forgotten only
    * when revoked or expired.
    */
   readonly pending: number;
@@ -111,7 +113,9 @@ export interface UpstreamTokenSourceOptions {
   readonly vault: GrantVault;
   /** Signs the broker's `private_key_jwt` assertions to upstream authorization servers. */
   readonly clientKey: SigningKey;
-  readonly fetch: typeof fetch;
+  readonly fetch: (url: string, init: RequestInit) => Promise<Response>;
+  /** Also apply current deployment policy to credentials recovered from an older journal. */
+  readonly skipAccessRevocation?: (resource: UpstreamResource) => boolean;
   /** Epoch seconds. */
   readonly now: () => number;
   /** A cached token with less than this left is refreshed instead. Defaults to 15 s. */
@@ -351,6 +355,7 @@ export function createUpstreamTokenSource(
         token: token.expose(),
         token_type_hint: "access_token",
       });
+      void response.body?.cancel().catch(() => undefined);
       return response.ok;
     } catch {
       return false;
@@ -399,15 +404,20 @@ export function createUpstreamTokenSource(
     for (const issuance of issuances) if (issuance.expiresAt <= at) forget(issuance);
     const outcomes = await Promise.all(
       live.map(async (issuance) => {
-        const done = await revoke(issuance.resource, issuance.accessToken);
+        const { resource } = issuance;
+        const attempted =
+          resource.revocationEndpoint !== undefined &&
+          !resource.revocationCascadesToRefreshToken &&
+          !options.skipAccessRevocation?.(resource);
+        const done = attempted && (await revoke(resource, issuance.accessToken));
         if (done) forget(issuance);
-        return { issuance, done };
+        return { issuance, attempted, done };
       }),
     );
     const left = outcomes.filter((outcome) => !outcome.done).map((outcome) => outcome.issuance);
     return {
       revoked: outcomes.length - left.length,
-      failed: left.filter((issuance) => issuance.resource.revocationEndpoint !== undefined).length,
+      failed: outcomes.filter(({ attempted, done }) => attempted && !done).length,
       pending: left.length,
       ...(left.length === 0
         ? {}

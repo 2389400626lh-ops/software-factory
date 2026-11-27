@@ -221,6 +221,12 @@ export type AgentStageHooks = {
    */
   heartbeat(): Promise<boolean>;
   heartbeatMs: number;
+  /**
+   * The lease this attempt runs under (Wave 3b, P2-R3a M1): what the worker was assigned, so the
+   * executor binds per-lease access (the MCP run token) to exactly it, not to whatever the run's
+   * view names. The worker runner always passes it; an executor run outside one may not.
+   */
+  lease?: Pick<LeaseGrant, "leaseId" | "fence">;
 };
 
 export type AgentStageOutcome =
@@ -384,8 +390,16 @@ export type RequiredConnection = {
 /** A connection an attempt needs and doesn't have: the broker's `MissingConnection`. */
 export type MissingConnection = {
   resource: string;
-  /** Whose connection it would be: the run's actor. */
+  /**
+   * Whose connection it would be: the team's bot (`bot:<team>`), or the requester (`user:<id>`)
+   * where the server's `grant` is `requester` and the directory knows them (Wave 3b).
+   */
   subject: string;
+  /**
+   * The same, as the web app shows it (Wave 3b): `team` for the bot's grant, `own` for the
+   * requester's. The engine copies it into `blocked.connectionScope`. Absent means `team`.
+   */
+  scope?: "own" | "team";
   /**
    * `needs_connection`: nothing connected. `insufficient_scope`: connected, without a scope the
    * attempt needs (reconnecting with it fixes it). `unknown_resource`: the broker has no such
@@ -414,7 +428,12 @@ export interface ConnectionPreflight {
     input: {
       runId: string;
       stage: StageInstance;
-      /** The run's actor: whose connections count. */
+      /**
+       * The run's actor: the team's bot. The adapter decides, per server, whose grant counts
+       * (architecture plan §5.6, Wave 3b): the bot's, or the run's requester's where the server's
+       * `grant` is `requester` and the directory knows them. It names that in each
+       * `MissingConnection`'s `subject` and `scope`, and the run's lease uses the same grants.
+       */
       actor: string;
       needs: RequiredConnection[];
     },
@@ -889,6 +908,12 @@ export type WorkerHello = {
   /** Harnesses it can run, such as `claude-code`, `codex`. */
   harnesses: string[];
   capacity: { agents: number };
+  /**
+   * Wave 3b: this worker's sandboxes can reach the coordinator's MCP gateway (through its relay).
+   * The dispatcher gives an attempt whose profile names an MCP server only to a worker that says
+   * so, or to the coordinator's own local worker. Absent means no.
+   */
+  mcp?: boolean;
 };
 
 export type WorkerWelcome = {
@@ -1004,7 +1029,8 @@ export type AttemptReport = { outcome: AgentStageOutcome };
 /**
  * The last head the coordinator accepted for one of a run's push refs, with where it came from.
  * Written in the transaction that records the snapshot it came from: the frozen snapshot of the
- * lease whose report was accepted, or of a live lease's session when the coordinator closed it.
+ * lease whose report was accepted, or of a live lease's session when the coordinator closed it
+ * after a hand-back the log took (a release; a cancel's push stays evidence only, Wave 3d).
  * A push by a session whose lease had already ended never becomes one.
  */
 export type AcceptedHead = {
@@ -1271,3 +1297,58 @@ export type BudgetAdmission =
       /** What open reservations hold in the window. */
       reservedUsd: number;
     };
+
+// ─── Phase 2: fanout integration (P2-37) ─────────────────────────────────────────────────────────
+
+/**
+ * Additive (P2-37, the lead reviews it). A partitioned `fanout` ends with `integrate`: the
+ * partitions' branches are merged with git, never by an agent editing a shared tree (architecture
+ * plan §5.8), and the gates run again on the merged result. The engine asks a `BranchIntegrator`
+ * through the outbox, so a restart neither loses nor repeats the request's outcome: the request is
+ * delivered at least once, and an integrator must answer the same request (`integrationId`) with
+ * the same merge.
+ *
+ * The integrator holds what the merge needs (a clone, the git proxy's session for `targetRef`);
+ * nothing of it reaches a sandbox. It merges `branches` in order onto `baseSha` and pushes the
+ * result to `targetRef`, or reports the paths that conflict without pushing anything.
+ */
+export type IntegrationRequest = {
+  runId: string;
+  /** The fanout stage's own instance (no `branch`). */
+  stage: StageInstance;
+  /** Unique per request; a repeat of the same id must give the same answer. */
+  integrationId: string;
+  /** "owner/name". */
+  repo: string;
+  baseRef: string;
+  baseSha: string;
+  /** The partitions' changes, in partition order. Every one is on `baseSha`. */
+  branches: {
+    /** `b<n>`. */
+    branch: string;
+    /** The partition's id. */
+    partition: Identifier;
+    change: ProducedArtifact & { git: GitChange };
+  }[];
+  /** Where the merge is pushed: `refs/heads/factory/<runId>/<fanout stage id>`. */
+  targetRef: string;
+  /** The output name the merged change is recorded under (the partitions' `git/change`). */
+  output: Identifier;
+};
+
+export type IntegrationResult =
+  /** The merge, pushed to `targetRef`: a `git/change` on `baseSha`, hashed as `GitChange` says. */
+  | { outcome: "merged"; change: ProducedArtifact & { git: GitChange } }
+  /** The branches conflict; nothing was pushed. Paths relative to the repository root. */
+  | { outcome: "conflict"; conflictPaths: string[] };
+
+export interface BranchIntegrator {
+  /**
+   * Never rejects: a throw is recorded as a failure that may be retried. `{ ok: false }` with
+   * `retryable` (a clone or the git proxy unreachable) is tried again; otherwise the run blocks.
+   */
+  integrate(
+    request: IntegrationRequest,
+    signal: AbortSignal,
+  ): Promise<Result<IntegrationResult, ErrorInfo & { retryable?: boolean }>>;
+}

@@ -42,7 +42,7 @@ export type SlackWebApiOptions = {
   botToken: string;
   /** Default `https://slack.com/api/`. Tests point it at a fake on 127.0.0.1. */
   baseUrl?: string;
-  fetch?: typeof fetch;
+  fetch?: (url: URL, request: RequestInit) => Promise<Response>;
   /** Per-call timeout. Default 10 s. */
   timeoutMs?: number;
 };

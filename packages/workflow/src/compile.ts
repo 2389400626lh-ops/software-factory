@@ -10,6 +10,13 @@
  * configuration it started with across restarts and config changes.
  *
  * Errors are values that name the file and the JSON Pointer of the offending value.
+ *
+ * Phase 2 (P2-37): `fanout` stages compile (fanout.ts). A workflow has at most one, since every
+ * fanout's branches push to `factory/<run>/b<n>`, and no other stage may be named like a branch.
+ * Its branches are checked as an agent stage is; its gates, its selection's metrics and judge,
+ * its partitions' globs and its merge's gates must all resolve. Gates and partitions need the
+ * branch to output exactly one `git/change`: a pass runs on a change, and a merge merges them.
+ * `loop`, `spawn` and `wait` are still refused.
  */
 import {
   type AgentStage,
@@ -17,6 +24,7 @@ import {
   type ArtifactDecl,
   type Defaults,
   type Factory,
+  type FanoutStage,
   type GateSpec,
   type Pool,
   type PoolSpec,
@@ -31,10 +39,13 @@ import {
   type WorkflowDefinition,
   type WorkItem,
 } from "@agentrail/contracts";
+import { parseGlobs } from "@agentrail/gates";
 import { canonical, digestOf, hashBytes } from "./canonical.ts";
 import { checkCel, isTemplate, scopeOf } from "./cel.ts";
 import type { AgentDefinition, Result } from "./contract.ts";
+import { BRANCH, branchGates } from "./fanout.ts";
 import { type ExtendsEntry, isRec, type Rec, resolveExtendsIn } from "./overlay.ts";
+import { globsMayOverlap } from "./partition-overlap.ts";
 import { builtinTemplates } from "./templates.ts";
 
 /** One parsed YAML document of a `.factory/` directory. */
@@ -312,12 +323,26 @@ async function compileOne(
 
   // Stage ids are unique (expanded approval stages included).
   const seen = new Set<string>();
+  const fanouts = stages.filter((s) => s.kind === "fanout").length;
+  let fanoutsSeen = 0;
   stages.forEach((s, i) => {
-    if (["fanout", "loop", "spawn", "wait"].includes(s.kind))
+    if (["loop", "spawn", "wait"].includes(s.kind))
       ctx.err(
         at(i, "kind"),
         "unsupported-stage",
         `stage kind ${s.kind} isn't supported by the 1b engine yet`,
+      );
+    if (s.kind === "fanout" && ++fanoutsSeen > 1)
+      ctx.err(
+        at(i, "kind"),
+        "one-fanout",
+        `stage ${s.id} is a second fanout: a workflow has one, since every fanout's branches push to factory/<run>/b<n>`,
+      );
+    if (fanouts > 0 && BRANCH.test(s.id))
+      ctx.err(
+        at(i, "id"),
+        "reserved-stage-id",
+        `stage id ${s.id} is a fanout branch's name; its ref would be a branch's`,
       );
     if (seen.has(s.id)) ctx.err(at(i, "id"), "duplicate-stage", `stage id ${s.id} is used twice`);
     seen.add(s.id);
@@ -373,45 +398,152 @@ async function compileOne(
     }
   };
 
+  /**
+   * An agent stage's body: its outputs and inputs declared, its agent, runner and profile found.
+   * `path` points into the document: the stage itself, or a fanout's `stage`; `idPath` is where
+   * a missing agent named after the stage points.
+   */
+  const agentBody = async (
+    stage: AgentStage,
+    path: (...rest: Array<string | number>) => Array<string | number>,
+    idPath: Array<string | number>,
+  ) => {
+    for (const [j, out] of stage.outputs.entries())
+      if (!(out in artifacts))
+        ctx.err(
+          path("outputs", j),
+          "unknown-artifact",
+          `output ${out} isn't declared in spec.artifacts`,
+        );
+    for (const [j, input] of (stage.inputs ?? []).entries())
+      if (!((input.split(".").pop() as string) in artifacts))
+        ctx.err(
+          path("inputs", j),
+          "unknown-artifact",
+          `input ${input} isn't declared in spec.artifacts`,
+        );
+    const name = stage.agent ?? stage.id;
+    const loaded = await ctx.options.loadAgent(name);
+    if (!loaded.ok)
+      ctx.err(
+        stage.agent === undefined ? idPath : path("agent"),
+        "unknown-agent",
+        `agent ${name}: ${loaded.error.message}`,
+      );
+    else agents[name] = loaded.value;
+    const runnerName = stage.runner ?? spec.defaults?.runner ?? ctx.factoryDefaults.runner;
+    runner(runnerName, stage.runner === undefined ? idPath : path("runner"));
+    const profile = stage.profile ?? (loaded.ok ? loaded.value.meta.profile : undefined);
+    if (profile !== undefined && !isTemplate(profile)) {
+      const found = ctx.profiles.get(profile);
+      if (found === undefined)
+        ctx.err(
+          path("profile"),
+          "unknown-profile",
+          `task profile ${profile} is not defined in .factory/profiles/`,
+        );
+      else profiles[profile] = found;
+    }
+  };
+
+  /** A fanout's gates, selection, partitions and merge (stage.schema.json, `FanoutStage`). */
+  const checkFanout = (
+    stage: FanoutStage,
+    path: (...rest: Array<string | number>) => Array<string | number>,
+  ) => {
+    for (const [j, g] of (stage.gates ?? []).entries()) gate(g, path("gates", j));
+    for (const [j, g] of (stage.integrate?.gates ?? []).entries())
+      gate(g, path("integrate", "gates", j));
+    const select = stage.select;
+    // A metric is `<gate>.<metric>` of one of the fanout's gates, or the change's `diff.*`.
+    const ownGates = new Set([...(stage.gates ?? []), "diff"]);
+    const metric = (objective: string, where: Array<string | number>) => {
+      const gateName = objective.replace(/^-/, "").split(".")[0] as string;
+      if (!ownGates.has(gateName))
+        ctx.err(
+          where,
+          "unknown-metric",
+          `${objective} names gate ${gateName}, which isn't one of ${stage.id}'s gates (or diff)`,
+        );
+    };
+    if (select?.strategy === "best_by" && select.by !== undefined)
+      metric(select.by, path("select", "by"));
+    if (select?.strategy === "pareto")
+      for (const [j, o] of (select.objectives ?? []).entries())
+        metric(o, path("select", "objectives", j));
+    if (select?.strategy === "judge" && select.judge !== undefined) {
+      gate(select.judge, path("select", "judge"));
+      const kind = gates[select.judge]?.kind;
+      if (kind !== undefined && kind !== "llm_judge")
+        ctx.err(
+          path("select", "judge"),
+          "judge-not-llm",
+          `select.judge names ${select.judge}, a ${kind} gate; a judge is an llm_judge gate`,
+        );
+    }
+    // A person's answer names one branch, and the kept branch's outputs become the run's
+    // (P2-R3a M4): a person's pick keeps exactly one.
+    if (select?.strategy === "human" && select.keep !== undefined && select.keep !== 1)
+      ctx.err(
+        path("select", "keep"),
+        "select-keep",
+        `select.keep is ${select.keep}, but with strategy human a person picks one branch: keep is 1`,
+      );
+    else if (select?.keep !== undefined && stage.width !== undefined && select.keep > stage.width)
+      ctx.err(
+        path("select", "keep"),
+        "select-keep",
+        `select.keep is ${select.keep}, more than the ${stage.width} branches`,
+      );
+    const changes = stage.stage.outputs.filter((o) => artifacts[o]?.type === "git/change");
+    if ((branchGates(stage).length > 0 || stage.partitions !== undefined) && changes.length !== 1)
+      ctx.err(
+        path("stage", "outputs"),
+        "fanout-needs-change",
+        `${stage.id}'s branches must output exactly one git/change: ${stage.partitions ? "integrate merges them" : "their gates run on it"}`,
+      );
+    const ids = new Set<string>();
+    const partitions = stage.partitions ?? [];
+    for (const [j, partition] of partitions.entries()) {
+      if (ids.has(partition.id))
+        ctx.err(
+          path("partitions", j, "id"),
+          "duplicate-partition",
+          `partition ${partition.id} is named twice`,
+        );
+      ids.add(partition.id);
+      const invalid = parseGlobs(partition.paths).invalid;
+      for (const bad of invalid)
+        ctx.err(
+          path("partitions", j, "paths"),
+          "invalid-glob",
+          `partition ${partition.id}'s path ${bad.pattern}: ${bad.error}`,
+        );
+      // Each path belongs to one partition (P2-R3a H7): a glob that may match a path an earlier
+      // partition's glob matches is refused. "May": only globs provably disjoint pass. An
+      // invalid glob is reported as such, above, and compared with nothing.
+      const valid = (globs: readonly string[]) => parseGlobs(globs).globs.map((g) => g.pattern);
+      const own = new Set(valid(partition.paths));
+      for (const [k, glob] of partition.paths.entries()) {
+        if (!own.has(glob)) continue;
+        const earlier = partitions
+          .slice(0, j)
+          .flatMap((p) => valid(p.paths).map((g) => ({ id: p.id, glob: g })))
+          .find((x) => globsMayOverlap(x.glob, glob));
+        if (earlier)
+          ctx.err(
+            path("partitions", j, "paths", k),
+            "partition-overlap",
+            `partition ${partition.id}'s path ${glob} can match a path that partition ${earlier.id}'s ${earlier.glob} matches; each path belongs to one partition`,
+          );
+      }
+    }
+  };
+
   for (const [i, stage] of stages.entries()) {
     if (stage.kind === "agent") {
-      for (const [j, out] of stage.outputs.entries())
-        if (!(out in artifacts))
-          ctx.err(
-            at(i, "outputs", j),
-            "unknown-artifact",
-            `output ${out} isn't declared in spec.artifacts`,
-          );
-      for (const [j, input] of (stage.inputs ?? []).entries())
-        if (!((input.split(".").pop() as string) in artifacts))
-          ctx.err(
-            at(i, "inputs", j),
-            "unknown-artifact",
-            `input ${input} isn't declared in spec.artifacts`,
-          );
+      await agentBody(stage, (...rest) => at(i, ...rest), at(i, "id"));
       for (const [j, g] of (stage.gates ?? []).entries()) gate(g, at(i, "gates", j));
-      const name = stage.agent ?? stage.id;
-      const loaded = await ctx.options.loadAgent(name);
-      if (!loaded.ok)
-        ctx.err(
-          at(i, stage.agent === undefined ? "id" : "agent"),
-          "unknown-agent",
-          `agent ${name}: ${loaded.error.message}`,
-        );
-      else agents[name] = loaded.value;
-      const runnerName = stage.runner ?? spec.defaults?.runner ?? ctx.factoryDefaults.runner;
-      runner(runnerName, at(i, stage.runner === undefined ? "id" : "runner"));
-      const profile = stage.profile ?? (loaded.ok ? loaded.value.meta.profile : undefined);
-      if (profile !== undefined && !isTemplate(profile)) {
-        const found = ctx.profiles.get(profile);
-        if (found === undefined)
-          ctx.err(
-            at(i, "profile"),
-            "unknown-profile",
-            `task profile ${profile} is not defined in .factory/profiles/`,
-          );
-        else profiles[profile] = found;
-      }
       if (
         stage.on_gate_fail &&
         !stages.some((s) => s.id === stage.on_gate_fail?.feedback_to && s.kind === "agent")
@@ -421,6 +553,13 @@ async function compileOne(
           "unknown-stage",
           `feedback_to names ${stage.on_gate_fail.feedback_to}, which isn't an agent stage`,
         );
+    } else if (stage.kind === "fanout") {
+      await agentBody(
+        { ...stage.stage, id: stage.id, kind: "agent" } as AgentStage,
+        (...rest) => at(i, "stage", ...rest),
+        at(i, "id"),
+      );
+      checkFanout(stage, (...rest) => at(i, ...rest));
     } else if (stage.kind === "gate") {
       for (const [j, g] of stage.gates.entries()) gate(g, at(i, "gates", j));
     } else if (stage.kind === "approval") {
@@ -466,7 +605,10 @@ async function compileOne(
   }
   // Every task profile is a candidate for a stage that names none (its `match` picks it).
   for (const [name, p] of ctx.profiles) profiles[name] ??= p;
-  if (stages.some((s) => s.kind === "agent") && Object.keys(pools).length === 0)
+  if (
+    stages.some((s) => s.kind === "agent" || s.kind === "fanout") &&
+    Object.keys(pools).length === 0
+  )
     ctx.err(
       ["spec", "stages"],
       "no-pool",

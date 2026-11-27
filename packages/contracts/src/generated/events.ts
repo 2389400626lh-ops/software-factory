@@ -213,6 +213,11 @@ export type BlockedDetail = {
   retriesUsed?: number;
   /** The MCP server whose grant is missing. */
   connection?: Name;
+  /**
+   * Whose grant that server needs: the requester's own (own) or the team's (team). Absent means
+   * team.
+   */
+  connectionScope?: "own" | "team";
   pool?: Name;
   dependsOn?: WorkItemId;
   conflictsWith?: RunId;
@@ -1140,6 +1145,19 @@ export type FanoutIntegratedPayload = {
   artifactHash?: Sha256;
   branches: Branch[];
   conflictPaths?: string[];
+  /**
+   * With merged (Wave 3b): what the merge changed, as the coordinator read it before deciding what
+   * follows it, or unknown when it couldn't be read. Later decisions read these, never the cache.
+   * A merge touching more than 10,000 paths, or whose statistics are over 1 MiB of JSON, records
+   * unknown.
+   */
+  stats?: 
+    | "unknown"
+    | {
+      paths: string[];
+      linesChanged: number;
+      filesChanged: number;
+    };
 };
 
 /** The partitions' branches were merged with git, or the merge hit conflicts. */

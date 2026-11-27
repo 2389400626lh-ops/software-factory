@@ -14,14 +14,25 @@ import { EstimateView } from "@/components/agent/EstimateView";
 import { ReadinessHeadline } from "@/components/agent/Readiness";
 import { ReasonInput } from "@/components/agent/ReasonInput";
 import { Hash, Section } from "@/components/bits";
+import { ConnectHere } from "@/components/team/ConnectHere";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { TextArea } from "@/components/ui/text-area";
 import { toast } from "@/components/ui/toaster";
 import type { RunAction } from "@/data/client";
-import { useBlob, useCaps, useFactory, useMe, useNow, usePeople } from "@/data/react";
+import {
+  useBlob,
+  useCaps,
+  useFactory,
+  useMe,
+  useNode,
+  useNow,
+  usePeople,
+  useViewer,
+} from "@/data/react";
 import { relative } from "@/lib/format";
 import { currentEvidence } from "@/model/approval";
+import { mayConnect, neededScope } from "@/model/connections";
 import {
   approvalAvailability,
   type DecisionDraft,
@@ -88,6 +99,18 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
   const [busy, setBusy] = useState(false);
   // What this viewer may do on this run: their role, and whether this node takes actions
   const caps = useCaps(run.requesterId);
+  const viewer = useViewer();
+  const node = useNode();
+  // P2-33 (and solo mode over the API, P2-F57): a run that needs a server connected links to the
+  // Connect flow for it
+  const connectServer =
+    run.blocked?.reason === "needs_connection" ? run.blocked.connection : undefined;
+  const connectHere =
+    connectServer && (mayConnect(viewer, node, "own") || mayConnect(viewer, node, "team"))
+      ? connectServer
+      : undefined;
+  // Whose grant the run needs (Wave 3b's `blocked.connectionScope`), carried by the link
+  const connectScope = neededScope(run.blocked);
   const approval = openApprovalOf(run);
   const plan = approval ? isPlanApproval(approval, run.artifactViews) : false;
   const artifact = run.artifact;
@@ -251,6 +274,9 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
               return setAsk(ASK.cancel);
             }}
           />
+          {connectHere ? (
+            <ConnectHere server={connectHere} scope={connectScope} solo={viewer.mode === "solo"} />
+          ) : null}
         </Section>
       )}
 

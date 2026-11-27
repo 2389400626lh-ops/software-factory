@@ -26,8 +26,8 @@ type Tailnet interface {
 	WhoIs(ctx context.Context, addr string) (*apitype.WhoIsResponse, error)
 	// Listen listens for TCP on the tailnet only, e.g. ":80".
 	Listen(addr string) (net.Listener, error)
-	// ListenTLS is Listen with a certificate issued by the control plane.
-	ListenTLS(addr string) (net.Listener, error)
+	// CertPair returns a PEM chain and key for this node from its local Tailscale client.
+	CertPair(ctx context.Context, domain string) (certPEM, keyPEM []byte, err error)
 	// Dial opens a TCP connection over the tailnet.
 	Dial(ctx context.Context, addr string) (net.Conn, error)
 }

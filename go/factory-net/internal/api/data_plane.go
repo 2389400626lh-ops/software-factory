@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -23,6 +26,35 @@ type DataPlaneRequest struct {
 	Port        int    `json:"port"`
 	ModelTarget string `json:"modelTarget"`
 	Owner       string `json:"owner,omitempty"`
+	// MCP is the coordinator's MCP gateway, its TLS front on loopback (P2-F48): a worker's /mcp
+	// goes there, under the lease grant that names its bearer. Absent: /mcp is 404.
+	MCP *MCPTarget `json:"mcp,omitempty"`
+}
+
+// MCPTarget is the MCP gateway's loopback TLS front: its port, and the name and certificate it
+// presents, which the data plane pins.
+type MCPTarget struct {
+	Port       int    `json:"port"`
+	ServerName string `json:"serverName"`
+	CAPEM      string `json:"caPem"`
+}
+
+var mcpServerName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+
+// upstream checks the target and pins its certificate. Undefined target: no MCP lane.
+func (m *MCPTarget) upstream() (relay.Upstream, bool) {
+	if m == nil {
+		return relay.Upstream{}, true
+	}
+	roots := x509.NewCertPool()
+	if m.Port < 1 || m.Port > 65535 || len(m.ServerName) > 253 || !mcpServerName.MatchString(m.ServerName) ||
+		len(m.CAPEM) > 16<<10 || !roots.AppendCertsFromPEM([]byte(m.CAPEM)) {
+		return relay.Upstream{}, false
+	}
+	return relay.Upstream{
+		Origin: &url.URL{Scheme: "https", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(m.Port))},
+		TLS:    &tls.Config{ServerName: m.ServerName, RootCAs: roots, MinVersion: tls.VersionTLS12},
+	}, true
 }
 
 func (s *Server) handleDataPlane(w http.ResponseWriter, r *http.Request) {
@@ -39,6 +71,11 @@ func (s *Server) handleDataPlane(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "modelTarget must be a literal loopback HTTP origin or an absolute Unix socket")
 		return
 	}
+	mcp, valid := req.MCP.upstream()
+	if !valid {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "mcp must name a loopback port, a server name and its certificate")
+		return
+	}
 	if s.gitDataPort == 0 {
 		writeError(w, http.StatusServiceUnavailable, CodeUnavailable, "data plane requires an explicit --git-port for the Git data listener")
 		return
@@ -46,7 +83,7 @@ func (s *Server) handleDataPlane(w http.ResponseWriter, r *http.Request) {
 	if !s.running(w, r.Context()) {
 		return
 	}
-	created, err := s.startDataPlane(req, model)
+	created, err := s.startDataPlane(req, model, mcp)
 	if err != nil {
 		writeAPIError(w, err)
 		return
@@ -70,10 +107,11 @@ func (p *planeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // Caller holds s.mu.
-func (s *Server) dataPlaneRoutes(model *target) http.Handler {
+func (s *Server) dataPlaneRoutes(model *target, mcp relay.Upstream) http.Handler {
 	return relay.DataPlane(
 		relay.Upstream{Origin: model.origin, Socket: model.unix},
 		relay.Upstream{Origin: &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(s.gitDataPort))}},
+		mcp,
 		s.dataGrantFor,
 	)
 }
@@ -82,8 +120,9 @@ func (s *Server) dataPlaneRoutes(model *target) http.Handler {
 // coordinator's, and a coordinator that restarted while factory-net kept running asks for it
 // again (P2-R2a H3). On the same port its model target is replaced in place; on another port the
 // new one is bound before the old one closes. Either way the grants stay, on their own deadlines,
-// for the workers whose leases outlived the restart. It reports whether it opened a new one.
-func (s *Server) startDataPlane(req DataPlaneRequest, model *target) (bool, error) {
+// for the workers whose leases outlived the restart. Its MCP target is replaced the same way: a
+// restarted coordinator's gateway has a new front. It reports whether it opened a new one.
+func (s *Server) startDataPlane(req DataPlaneRequest, model *target, mcp relay.Upstream) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.revocationLoadErr != nil {
@@ -97,9 +136,9 @@ func (s *Server) startDataPlane(req DataPlaneRequest, model *target) (bool, erro
 		return false, &apiError{http.StatusConflict, CodeConflict, "the data plane belongs to another coordinator"}
 	}
 	if old != nil && old.info.Port == req.Port {
-		old.plane.set(s.dataPlaneRoutes(model))
+		old.plane.set(s.dataPlaneRoutes(model, mcp))
 		old.info.Target = req.ModelTarget
-		s.logf("data plane: tailnet port %d kept, model target replaced", req.Port)
+		s.logf("data plane: tailnet port %d kept, model and MCP targets replaced", req.Port)
 		return false, nil
 	}
 	if s.exposed[req.Port] != nil {
@@ -110,7 +149,7 @@ func (s *Server) startDataPlane(req DataPlaneRequest, model *target) (bool, erro
 		return false, &apiError{http.StatusConflict, CodeConflict, "could not bind data-plane tailnet port: " + err.Error()}
 	}
 	plane := &planeHandler{}
-	plane.set(s.dataPlaneRoutes(model))
+	plane.set(s.dataPlaneRoutes(model, mcp))
 	e := &exposure{
 		info:  Exposure{Port: req.Port, Target: req.ModelTarget},
 		ln:    ln,

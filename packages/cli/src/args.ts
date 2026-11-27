@@ -30,6 +30,7 @@ import {
   parseLedgerArgs,
 } from "./ledger-args.ts";
 import { LOGIN_USAGE, LOGIN_USAGE_LINE, type LoginArgs, parseLoginArgs } from "./login-args.ts";
+import { MCP_SESSION_USAGE, type McpSessionArgs, parseMcpSession } from "./mcp-session.ts";
 import { NODE_USAGE, type NodeArgs, parseNodeArgs } from "./node-args.ts";
 import { PLAN_USAGE, PLAN_USAGE_LINE, type PlanArgs, parsePlanArgs } from "./plan-args.ts";
 import {
@@ -59,6 +60,7 @@ import {
 } from "./worker-args.ts";
 
 export type Parsed =
+  | { command: "mcp-session"; args: McpSessionArgs }
   | { command: "connect"; args: ConnectArgs }
   | { command: "node"; args: NodeArgs }
   | { command: "github-app"; argv: string[] }
@@ -92,6 +94,7 @@ export function parseArgs(argv: readonly string[]): Parsed {
     return { command: "version" };
   }
   const command = args.shift();
+  if (command === "mcp") return parseMcpSession(args);
   if (command === "connect") return parseConnect(args);
   if (command === "node") return parseNodeArgs(args);
   if (command === "github-app")
@@ -234,6 +237,7 @@ Usage:
   ${WORKER_USAGE_LINE}
   ${REPLICA_USAGE_LINE}
   ${CONNECT_USAGE}
+  ${MCP_SESSION_USAGE}
   ${APP_USAGE}
   ${GATE_USAGE_LINE}
   ${LEDGER_USAGE_LINE}

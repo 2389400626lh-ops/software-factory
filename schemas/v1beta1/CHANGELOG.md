@@ -2,6 +2,47 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (Wave 3c-0)
+
+Additive: `FanoutIntegratedPayload.stats` (`events.schema.json`), what a merge changed (`paths`,
+`linesChanged`, `filesChanged`) or `"unknown"`, recorded with a `merged` outcome so that later
+decisions after a restart read the same statistics the first one did (P2-R3d M1).
+
+## Unreleased (Wave 3b-0, the review fixes' contracts)
+
+Additive, all optional:
+
+- `BlockedDetail.connectionScope` (`events.schema.json`) and `BlockedInfo.connectionScope`
+  (`run-summary.schema.json`): whose grant a `needs_connection` run needs, `own` (the requester's)
+  or `team`. Before, the web app read it from the block's sentence.
+- `McpServer.grant` (`factory.schema.json`): whose grant a run uses on that server, `team` (the
+  default) or `requester` (architecture plan §5.6).
+- `Integrations.webhooks` with the new `WebhookDestination`: outbound webhooks for every run state
+  change. Each destination's signing secret is in the credential store.
+- `Integrations.web.https`: the coordinator's web app over HTTPS on the tailnet, with Tailscale's
+  certificates or a certificate and key you provide.
+
+## Unreleased (P2-39, the Wave 3 assembly)
+
+Additive: `FactorySpec.integrations` in `factory.schema.json`, the coordinator's connections to
+outside services by name and address only (`Integrations`):
+
+- `slack`: the workspace `team` id;
+- `linear`: the app installation behind a Linear intake `source` (`organization`, `app_user`, and
+  `poll`);
+- `relay`: the relay's `origin` and each source's relay endpoint id (`endpoints`);
+- `mcp`: the MCP servers task profiles may name (`servers`, each a `McpServer`: `resource`,
+  `endpoint`, `issuer`, `token_endpoint`, `revocation_endpoint`, `client_id`, `scopes`,
+  `revocation_cascades`), and the factory's Client ID Metadata Document (`client_id_url`);
+- `push`: the VAPID `subject` for web push.
+
+Every secret they need lives in the coordinator's credential store, never in the file. New
+definitions beside it: `LinearId` and `McpServer`.
+
+## Unreleased (Wave 3, a fanout's merge conflict)
+
+A blocked run with reason `conflict` names either the run it conflicts with (`blocked.conflictsWith`) or the paths it conflicts in (`blocked.paths`): a fanout's merge of its own branches has the second, not the first (P2-37).
+
 ## Unreleased (P2-23, device-key nodes)
 
 The directory stream records `node.joined` with the node id, key fingerprint, role, pools and tags. `node.retired` identifies the binding revoked by the device or forgotten by an administrator. Both events use version 1.

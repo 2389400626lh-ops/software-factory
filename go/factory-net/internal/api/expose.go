@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ type exposure struct {
 	ln    net.Listener
 	srv   *http.Server
 	owner string
+	files CertificateFiles
 	// The data plane's routes (startDataPlane), or an exposure's reverse proxy to its target,
 	// replaceable in place.
 	plane  *planeHandler
@@ -37,32 +39,32 @@ type exposure struct {
 // A port exposed already is in use while its target answers. When its target no longer answers
 // (a server whose process died without unexposing, such as a coordinator that crashed and starts
 // its listener again on a new socket; P2-R2a H3), the same owner can replace the target in place.
-// Changing TLS mode requires stopping the old exposure explicitly.
+// Changing TLS mode or the configured certificate paths requires stopping the old exposure explicitly.
 func (s *Server) Expose(req ExposeRequest) (Exposure, error) {
-	e, _, err := s.expose(req, "")
+	e, _, err := s.expose(context.Background(), req, "")
 	return e, err
 }
 
-func (s *Server) expose(req ExposeRequest, owner string) (Exposure, bool, error) {
+func (s *Server) expose(ctx context.Context, req ExposeRequest, owner string) (Exposure, bool, error) {
 	if req.TLS == "" {
 		req.TLS = TLSNone
 	}
 	if req.Port < 1 || req.Port > 65535 {
 		return Exposure{}, false, &apiError{http.StatusBadRequest, CodeBadRequest, fmt.Sprintf("port %d out of range 1-65535", req.Port)}
 	}
-	if req.TLS != TLSNone && req.TLS != TLSTailnetCert {
-		return Exposure{}, false, &apiError{http.StatusBadRequest, CodeBadRequest, fmt.Sprintf("tls must be %q or %q, got %q", TLSNone, TLSTailnetCert, req.TLS)}
+	if err := validateExposureTLS(req); err != nil {
+		return Exposure{}, false, err
 	}
-	target, err := parseTarget(req.Target)
+	destination, err := parseTarget(req.Target)
 	if err != nil {
 		return Exposure{}, false, &apiError{http.StatusBadRequest, CodeBadRequest, err.Error()}
 	}
 
 	if req.Private {
-		if err := checkPrivateSocket(target.unix); err != nil {
+		if err := checkPrivateSocket(destination.unix); err != nil {
 			return Exposure{}, false, &apiError{http.StatusBadRequest, CodeBadRequest, err.Error()}
 		}
-		target.private = true
+		destination.private = true
 	}
 	inUse := func() error {
 		return &apiError{http.StatusConflict, CodeConflict, fmt.Sprintf("tailnet port %d is already exposed", req.Port)}
@@ -73,40 +75,55 @@ func (s *Server) expose(req ExposeRequest, owner string) (Exposure, bool, error)
 		s.mu.Unlock()
 		return Exposure{}, false, inUse()
 	}
-	if old := s.exposed[req.Port]; old != nil {
-		if old.owner != owner || old.info.TLS != req.TLS {
+	var files CertificateFiles
+	if req.TLSFiles != nil {
+		files = *req.TLSFiles
+	}
+	old := s.exposed[req.Port]
+	var previous *target
+	if old != nil {
+		if old.owner != owner || old.info.TLS != req.TLS || old.files != files {
 			s.mu.Unlock()
 			return Exposure{}, false, inUse()
 		}
-		previous := old.target
-		s.mu.Unlock()
-		if previous.answers(s.dialTimeout) {
-			return Exposure{}, false, inUse()
-		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		// The original listener can stay in place across multiple replacements. Check that
-		// the target whose liveness we tested is still the one serving on it.
-		if s.closing || s.exposed[req.Port] != old || old.target != previous {
-			return Exposure{}, false, inUse()
-		}
-		old.plane.set(target.reverseProxy(s.logf))
+		previous = old.target
+	}
+	s.mu.Unlock()
+	if previous != nil && previous.answers(s.dialTimeout) {
+		return Exposure{}, false, inUse()
+	}
+	config, err := s.exposureTLS(ctx, req.TLS, files)
+	if err != nil {
+		return Exposure{}, false, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Certificate acquisition and liveness checks can take time. The port and any old target
+	// must still be in the state we checked before starting them.
+	if s.closing || (s.dataPlane != nil && s.dataPlane.info.Port == req.Port) ||
+		s.exposed[req.Port] != old || (old != nil && old.target != previous) {
+		return Exposure{}, false, inUse()
+	}
+	if err := ctx.Err(); err != nil {
+		return Exposure{}, false, err
+	}
+	if old != nil {
+		old.plane.set(destination.reverseProxy(s.logf))
 		old.info.Target = req.Target
-		old.target = target
+		old.target = destination
 		s.logf("expose: tailnet port %d taken over from a target that no longer answers -> %s", req.Port, req.Target)
 		return old.info, false, nil
 	}
-	defer s.mu.Unlock()
-	listen := s.tn.Listen
-	if req.TLS == TLSTailnetCert {
-		listen = s.tn.ListenTLS
-	}
-	ln, err := listen(":" + strconv.Itoa(req.Port))
+	ln, err := s.tn.Listen(":" + strconv.Itoa(req.Port))
 	if err != nil {
 		return Exposure{}, false, &apiError{http.StatusConflict, CodeConflict, fmt.Sprintf("listen on tailnet port %d: %v", req.Port, err)}
 	}
+	if config != nil {
+		ln = tls.NewListener(ln, config)
+	}
 	handler := &planeHandler{}
-	handler.set(target.reverseProxy(s.logf))
+	handler.set(destination.reverseProxy(s.logf))
 	e := &exposure{
 		info: Exposure{Port: req.Port, Target: req.Target, TLS: req.TLS},
 		ln:   ln,
@@ -115,8 +132,9 @@ func (s *Server) expose(req ExposeRequest, owner string) (Exposure, bool, error)
 			ReadHeaderTimeout: 10 * time.Second,
 		},
 		plane:  handler,
-		target: target,
+		target: destination,
 		owner:  owner,
+		files:  files,
 	}
 	s.exposed[req.Port] = e
 	go func() {
@@ -191,7 +209,7 @@ func (s *Server) Exposures(st *ipnstate.Status) []Exposure {
 
 func exposureURL(host string, e Exposure) string {
 	scheme, def := "http", 80
-	if e.TLS == TLSTailnetCert {
+	if e.TLS == TLSTailnetCert || e.TLS == TLSFiles {
 		scheme, def = "https", 443
 	}
 	if e.Port == def {
@@ -219,7 +237,7 @@ func (s *Server) handleExpose(w http.ResponseWriter, r *http.Request) {
 	if req.TLS == TLSTailnetCert && !s.running(w, r.Context()) {
 		return
 	}
-	e, created, err := s.expose(req.ExposeRequest, req.Owner)
+	e, created, err := s.expose(r.Context(), req.ExposeRequest, req.Owner)
 	if err != nil {
 		writeAPIError(w, err)
 		return

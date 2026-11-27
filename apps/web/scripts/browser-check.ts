@@ -5,7 +5,10 @@
  * verifying live, rolling back, a gate failure without retry, the owner's answer, per-attempt
  * transcripts, limits), and Phase 2's team mode (the Team and Nodes screens, identities only for
  * those who may see them, buttons by role, the replica banner, and the run blocked as
- * `outcome_unknown` retried from the Inbox under its effect's key), and fails on any console error.
+ * `outcome_unknown` retried from the Inbox under its effect's key), Wave 3's screens (the Connect
+ * flow in the browser and with a code, from Connections and from the `needs_connection` Inbox item;
+ * Notifications with the service worker; context search, a record with its revisions, a revision
+ * refused as stale and saved again, and writes by role), and fails on any console error.
  *
  * Not part of `bun run check` (it needs Chrome and a running dev server):
  *
@@ -399,6 +402,15 @@ await step("solo mode shows nothing of Phase 2: no Team, no Nodes, no banner", a
     throw new Error("team chrome in solo mode");
   if (await js("document.body.innerText.includes('Show the build number')"))
     throw new Error("the Phase 2 demo run in solo mode");
+  if ((await js(navHas("Context"))) || (await js(navHas("Notifications"))))
+    throw new Error("Wave 3 screens in the solo nav");
+  await go("/notifications?data=fixtures");
+  await until("solo says so", "document.body.innerText.includes('This factory runs solo')");
+  await go("/connections?data=fixtures");
+  await until(
+    "Phase 1's connections",
+    "document.body.innerText.includes('GitHub App') && !document.querySelector('[data-server]')",
+  );
 });
 
 await step(
@@ -476,6 +488,186 @@ await step("needs_connection: factory connect for the named server, then Check a
   await until(
     "checking",
     "document.querySelector('[data-phase-row=checking_connections]')?.innerText.includes('Find why checkout p99') && ![...document.querySelectorAll('.sf-inbox__list .sf-row:not([data-phase-row])')].some((r) => r.innerText.includes('Find why checkout p99'))",
+  );
+});
+
+const dialog = "document.querySelector('dialog[open]')";
+
+await step("connections: an admin connects sentry in the browser; the grant shows", async () => {
+  await go("/connections?data=fixtures&team=1");
+  await until("servers", "!!document.querySelector('[data-server=sentry] [data-grant=none]')");
+  if (!(await js("!!document.querySelector('[data-server=github] [data-grant=team]')")))
+    throw new Error("no team grant for github");
+  await js(HELPERS);
+  await js("__click('Connect sentry', document.querySelector('[data-server=sentry]'))");
+  await until("flow", `!!${dialog}?.querySelector('[data-connect-state=idle]')`);
+  if (!(await js(`${dialog}.innerText.includes('For the team')`)))
+    throw new Error("an admin isn't offered the team's connection");
+  // No run to go by: the admin picks whose connection it is before any sign-in starts
+  if (await js(`!!${dialog}.querySelector('[data-connect-start]')`))
+    throw new Error("a sign-in is offered before the person picks whose connection");
+  await js(`${dialog}.querySelector('[data-choose-scope=own]').click(); true`);
+  await until("chosen", `!!${dialog}?.querySelector('[data-connect-start=browser]')`);
+  await js(`${dialog}.querySelector('[data-connect-start=browser]').click(); true`);
+  await until(
+    "the link",
+    `${dialog}?.querySelector('[data-connect-link]')?.href.startsWith('https://auth.example.test/authorize')`,
+  );
+  if (!(await js(`${dialog}.querySelector('[data-connect-link]').rel.includes('noopener')`)))
+    throw new Error("the sign-in link isn't noopener");
+  await until("connected", `!!${dialog}?.querySelector('[data-connect-state=connected]')`);
+  await js(`${dialog}.querySelector('button[aria-label=Close]').click(); true`);
+  await until("own grant", "!!document.querySelector('[data-server=sentry] [data-grant=own]')");
+});
+
+await step("connections: a requester gets a code, and no team connection", async () => {
+  await go("/connections?data=fixtures&team=1&connect=linear");
+  await until("flow open", `!!${dialog}?.querySelector('[data-connect-server=linear]')`);
+  await actAs("u_marco");
+  await until("no team scope", `!${dialog}?.innerText.includes('For the team')`);
+  await js(`${dialog}.querySelector('[data-connect-start=device]').click(); true`);
+  await until("code", `!!${dialog}?.querySelector('[data-user-code="WDJB-MJHT"]')`);
+  await actAs("u_sam");
+  await go("/connections?data=fixtures&team=1");
+  await actAs("u_sam");
+  await until("listed", "!!document.querySelector('[data-server=sentry]')");
+  await js(HELPERS);
+  await until(
+    "a viewer sees the grants and may connect nothing",
+    "document.body.innerText.includes('Connecting a server needs the requester role') && !__btn('Connect sentry') && !__btn('Connect again')",
+  );
+});
+
+await step("needs_connection: the Inbox item starts the Connect flow for its server", async () => {
+  await go("/?data=fixtures&team=1");
+  await until(
+    "the row",
+    "document.body.innerText.includes('Find why checkout p99 latency doubled')",
+  );
+  await js(HELPERS);
+  await js(
+    `__click('Connect, then check', [...document.querySelectorAll('.sf-row')].find((r) => r.innerText.includes('Find why checkout p99')))`,
+  );
+  await until(
+    "the flow for sentry",
+    `!!${dialog}?.querySelector('[data-needs-connection=sentry] [data-connect-server=sentry][data-connect-state=idle]')`,
+  );
+  // The browser sign-in shows once the connections list says it works here (Wave 3b)
+  await until("the browser sign-in", `!!${dialog}?.querySelector('[data-connect-start=browser]')`);
+  await js(`${dialog}.querySelector('[data-connect-start=browser]').click(); true`);
+  await until("connected", `!!${dialog}?.querySelector('[data-connect-state=connected]')`);
+  await js(`${dialog}.querySelector('[data-check-connections]').click(); true`);
+  await until(
+    "checking",
+    "document.querySelector('[data-phase-row=checking_connections]')?.innerText.includes('Find why checkout p99')",
+  );
+});
+
+await step("needs_connection: the run links to the Connect flow for its server", async () => {
+  await go("/runs/r_a20?data=fixtures&team=1");
+  await until(
+    "the link",
+    "document.querySelector('[data-connect-here]')?.getAttribute('href') === '/connections?connect=sentry&scope=team'",
+  );
+  await js("document.querySelector('[data-connect-here]').click(); true");
+  await until(
+    "the flow, on the team's connection",
+    `!!${dialog}?.querySelector('[data-connect-server=sentry][data-connect-scope=team]')`,
+  );
+});
+
+await step("notifications: offered on a secure page; the service worker registers", async () => {
+  await go("/notifications?data=fixtures&team=1");
+  await until("ready", "!!document.querySelector('[data-push=ready] [data-push-on]')");
+  if (!(await js(navHas("Notifications")))) throw new Error("no Notifications in the team nav");
+  const scope = await js(
+    "navigator.serviceWorker.register('/sw.js', { scope: '/' }).then((r) => r.scope)",
+  );
+  if (scope !== `${BASE}/`) throw new Error(`service worker scope ${String(scope)}`);
+  await js(
+    "navigator.serviceWorker.getRegistrations().then((rs) => Promise.all(rs.map((r) => r.unregister()))).then(() => true)",
+  );
+});
+
+await step("context: search, filter, and a record an agent wrote, marked as such", async () => {
+  await go("/context?data=fixtures&team=1");
+  await until(
+    "hits",
+    "Number(document.querySelector('[data-context-hits]')?.dataset.contextHits) === 6",
+  );
+  if (await js("!!document.querySelector('[data-record=ctx_use_yarn]')"))
+    throw new Error("a retired record in the default search");
+  await js(HELPERS);
+  await js("__type(document.querySelector('[data-context-search] input'), 'flakes')");
+  await js("document.querySelector('[data-context-go]').click(); true");
+  await until(
+    "one hit, an agent's",
+    "document.querySelectorAll('[data-record]').length === 1 && !!document.querySelector('[data-record=ctx_flaky_checkout] [data-agent-written]')",
+  );
+  await js("document.querySelector('[data-record=ctx_flaky_checkout] a').click(); true");
+  await until(
+    "the record",
+    "!!document.querySelector('[data-record=ctx_flaky_checkout] [data-agent-note]') && document.body.innerText.includes('in run r_a04')",
+  );
+});
+
+await step(
+  "context: a revision refused as stale says so, then saves over the new one",
+  async () => {
+    await go("/context/ctx_merge_queue?data=fixtures&team=1");
+    await until(
+      "record",
+      "!!document.querySelector('[data-record=ctx_merge_queue][data-revision=\"2\"]')",
+    );
+    await until("revisions", "document.querySelectorAll('[data-rev]').length === 2");
+    await js(HELPERS);
+    await js("document.querySelector('[data-record-revise]').click(); true");
+    await until("form", `!!${dialog}?.querySelector('[data-record-form]')`);
+    await js(`__type(__field('Body', ${dialog}), 'Every change goes through the queue.')`);
+    // Someone else revises the record meanwhile
+    await js("window.__sfDemo.simulateContextEdit('ctx_merge_queue')");
+    await js(`${dialog}.querySelector('[data-record-save]').click(); true`);
+    await until(
+      "stale",
+      `${dialog}?.querySelector('[data-stale]')?.innerText.includes('Someone changed this record after you opened it')`,
+    );
+    await until(
+      "now at 3, shown",
+      `__btn('Save over revision 3', ${dialog}) !== undefined && ${dialog}.querySelector('[data-current-revision="3"]')?.innerText.includes('Checked again')`,
+    );
+    if (!(await js(`__field('Body', ${dialog}).value === 'Every change goes through the queue.'`)))
+      throw new Error("the draft was lost");
+    await js(`__click('Save over revision 3', ${dialog})`);
+    await until(
+      "saved as 4",
+      "!document.querySelector('dialog[open]') && !!document.querySelector('[data-record=ctx_merge_queue][data-revision=\"4\"]') && document.body.innerText.includes('Every change goes through the queue.')",
+    );
+  },
+);
+
+await step("context: writes by role: a viewer none, a requester notes", async () => {
+  await go("/context/ctx_merge_queue?data=fixtures&team=1");
+  await until("revise", "!!document.querySelector('[data-record-revise]')");
+  await actAs("u_sam");
+  await until(
+    "why not",
+    "!document.querySelector('[data-record-revise]') && document.querySelector('[data-why-not]')?.innerText.includes('maintainer')",
+  );
+  await go("/context?data=fixtures&team=1");
+  await until("hits", "!!document.querySelector('[data-context-hits]')");
+  await actAs("u_sam");
+  await until("no new for a viewer", "!document.querySelector('[data-context-new]')");
+  await actAs("u_marco");
+  await until("new for a requester", "!!document.querySelector('[data-context-new]')");
+  await js(HELPERS);
+  await js("document.querySelector('[data-context-new]').click(); true");
+  await until("form", `!!${dialog}?.querySelector('[data-record-form]')`);
+  await js(`__type(__field('Title', ${dialog}), 'Staging resets nightly')`);
+  await js(`__type(__field('Body', ${dialog}), 'Data in staging is wiped at 02:00 UTC.')`);
+  await js(`${dialog}.querySelector('[data-record-save]').click(); true`);
+  await until(
+    "on the new record",
+    "location.pathname === '/context/ctx_n01' && document.querySelector('h1')?.innerText === 'Staging resets nightly'",
   );
 });
 

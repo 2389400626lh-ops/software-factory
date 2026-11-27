@@ -38,6 +38,8 @@ export interface LedgerQuery {
 }
 
 export interface ReadModelSource {
+  /** Enable Slack in default approval channels once the coordinator wires its app. */
+  enableSlack?(): void;
   /** Owner-socket diagnostics for findings and replay, read in one store transaction. */
   snapshot?(): Promise<{ events: EventEnvelope[]; projections: { key: string; value: string }[] }>;
   listRuns(): Promise<RunSummary[]>;
@@ -71,6 +73,7 @@ export interface ReadModelSource {
 }
 
 export interface MemorySourceOptions {
+  slackEnabled?: boolean;
   /** The local owner. Gate asks in the inbox belong to them. */
   owner?: Principal;
   /** Clock used when reading approval expiry. */
@@ -137,6 +140,7 @@ export function projectionSource(options: MemorySourceOptions = {}) {
   }
 
   const source: ReadModelSource = {
+    enableSlack: projection.enableSlack,
     usePolicies(next) {
       book = next;
     },

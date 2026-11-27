@@ -23,9 +23,15 @@ export interface PushRegistration extends PushSubscription {
 
 export interface PushSubscriptions {
   list(userId: string): readonly PushRegistration[];
-  put(userId: string, subscription: PushSubscription): Promise<PushRegistration>;
+  put(
+    userId: string,
+    subscription: PushSubscription,
+    options?: { replaceOldest: boolean },
+  ): Promise<PushRegistration>;
   remove(userId: string, registrationId: string): void;
 }
+
+export class PushEndpointInUse extends Error {}
 
 export const maxSubscriptions = 16;
 
@@ -34,7 +40,7 @@ type Row = PushRegistration & { userId: string };
 /** Coordinator-local storage. The containing directory must be private to the coordinator. */
 export function createFilePushSubscriptions(
   path: string,
-  options: { loopbackTest?: boolean } = {},
+  options: { loopbackTest?: boolean; publish?: typeof renameSync } = {},
 ): PushSubscriptions {
   function load(): Row[] {
     try {
@@ -55,7 +61,7 @@ export function createFilePushSubscriptions(
       } finally {
         closeSync(file);
       }
-      renameSync(temp, path);
+      (options.publish ?? renameSync)(temp, path);
       const directory = openSync(dirname(path), "r");
       try {
         fsyncSync(directory);
@@ -73,7 +79,7 @@ export function createFilePushSubscriptions(
         .filter((row) => row.userId === userId)
         .map(({ endpoint, keys, registrationId }) => ({ endpoint, keys, registrationId }));
     },
-    async put(userId, subscription) {
+    async put(userId, subscription, policy) {
       if (!userId) throw new TypeError("A Web Push subscription requires a user");
       const endpoint = deliveryEndpoint(subscription.endpoint, options.loopbackTest).href;
       const keys = { p256dh: subscription.keys.p256dh, auth: subscription.keys.auth };
@@ -82,11 +88,18 @@ export function createFilePushSubscriptions(
       // There is one coordinator writer. Read/modify/write is synchronous after validation.
       // One browser subscription belongs to one account, including on a shared browser.
       const registration = { endpoint, keys, registrationId: crypto.randomUUID() };
-      const rows = load().filter((row) => row.endpoint !== endpoint);
-      if (rows.filter((row) => row.userId === userId).length >= maxSubscriptions)
+      const rows = load();
+      if (rows.some((row) => row.endpoint === endpoint && row.userId !== userId))
+        throw new PushEndpointInUse("Push endpoint is already registered");
+
+      const own = rows.filter((row) => row.userId === userId && row.endpoint !== endpoint);
+      if (own.length >= maxSubscriptions && !policy?.replaceOldest)
         throw new RangeError("Web Push subscription limit reached");
-      rows.push({ ...registration, userId });
-      save(rows);
+      save([
+        ...rows.filter((row) => row.userId !== userId),
+        ...own.slice(1 - maxSubscriptions),
+        { ...registration, userId },
+      ]);
       return registration;
     },
     remove(userId, registrationId) {

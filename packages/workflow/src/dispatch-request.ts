@@ -4,6 +4,11 @@
  * and the outcome as the `agent_outcome` command carries it (the resume bundle stored, by hash).
  * The dispatcher (dispatch.ts) builds both for every worker, in-process or remote, so there is one
  * code path (ADR-0014).
+ *
+ * A fanout branch's attempt (P2-37) runs the fanout's `stage` under the fanout's id, pushes only to
+ * its own branch (`factory/<run>/b<n>`), and gets two inputs of its own besides the stage's: its
+ * slice of the work (`fanout_partition`), and the run's blackboard as it stood when the request
+ * was built (`fanout_blackboard`), each stored as a blob the lease may read.
  */
 import type { AgentStage } from "@agentrail/contracts";
 import type { ChangeStats } from "./cel.ts";
@@ -16,6 +21,13 @@ import type {
 } from "./contract.ts";
 import { limitsOf, type OutcomeBody, resolveAgent, reviewOutput, runBudget } from "./decide.ts";
 import { gitChangeOf, type WorkflowEngine } from "./engine.ts";
+import {
+  agentStageOf,
+  branchPushRef,
+  fanoutOf,
+  partitionBrief,
+  renderBlackboard,
+} from "./fanout.ts";
 import type { Current, RunView } from "./state.ts";
 
 export type RepoInfo = { cloneUrl: string; baseRef: string; baseSha: string };
@@ -65,12 +77,16 @@ export const errorText = (e: unknown) => (e instanceof Error ? e.message : Strin
 /** The pool an attempt runs in: the pinned one, on recovery too, and its run cap. */
 export function agentPool(engine: WorkflowEngine, v: RunView, cur: AgentCurrent) {
   const config = engine.config(v.configDigest);
-  const stage = config?.definition.spec.stages.find((s) => s.id === cur.stage.id);
-  if (!config || stage?.kind !== "agent") throw Error("Agent stage configuration is missing");
+  const stage = config ? agentStageOf(config.definition.spec.stages, cur.stage) : undefined;
+  if (!config || stage === undefined) throw Error("Agent stage configuration is missing");
   const r = resolveAgent(v, config, engine.deps, stage);
   const name = cur.pool ?? r.pool;
   const spec = config.pools[name];
-  return { name, limit: spec?.max_concurrent_runs, spec, harness: r.harness };
+  // Wave 3b (`WorkerHello.mcp`): an attempt whose profile names MCP servers needs a worker whose
+  // sandboxes reach the coordinator's MCP gateway.
+  const profile = r.profile === undefined ? undefined : config.profiles[r.profile];
+  const mcp = (profile?.mcp?.length ?? 0) > 0;
+  return { name, limit: spec?.max_concurrent_runs, spec, harness: r.harness, mcp };
 }
 
 async function text(
@@ -93,12 +109,13 @@ export async function buildRequest(
   signal: AbortSignal,
 ): Promise<Result<AgentStageRequest>> {
   const config = engine.config(v.configDigest);
-  const stage = config?.definition.spec.stages.find((s) => s.id === cur.stage.id);
-  if (!config || stage?.kind !== "agent")
+  const stage = config ? agentStageOf(config.definition.spec.stages, cur.stage) : undefined;
+  if (!config || stage === undefined)
     return {
       ok: false,
       error: { code: "config_missing", message: "the run's configuration isn't loaded" },
     };
+  const branch = cur.stage.branch;
   const r = resolveAgent(v, config, engine.deps, stage as AgentStage);
   const agent = config.agents[r.agentName];
   const runner = config.runners[r.runner];
@@ -141,14 +158,19 @@ export async function buildRequest(
     name,
     type: decls[name]?.type ?? "unknown/unknown",
   }));
-  const response = reviewOutput(v, stage, config);
+  // A branch answers no review: its outputs become the run's only once it is selected.
+  const response = branch === undefined ? reviewOutput(v, stage, config) : undefined;
   if (response && !stage.outputs.includes(response.name)) outputs.push(response);
   const pushRef =
     outputs.some((o) => o.type === "git/change") && r.permissions === "workspace_write"
-      ? `refs/heads/factory/${v.runId}/${stage.id}`
+      ? branch === undefined
+        ? `refs/heads/factory/${v.runId}/${stage.id}`
+        : branchPushRef(v.runId, branch)
       : undefined;
+  if (branch !== undefined) inputs.push(...(await branchInputs(engine, v, cur, signal)));
   let feedback: AgentStageRequest["feedback"];
-  const previous = cur.feedback ?? v.reviewFeedback?.[stage.id];
+  const previous =
+    cur.feedback ?? (branch === undefined ? v.reviewFeedback?.[stage.id] : undefined);
   if (previous) {
     const body = previous.text ?? (await text(engine, previous.hash, signal));
     feedback = {
@@ -206,6 +228,45 @@ export async function buildRequest(
       },
     },
   };
+}
+
+/** What a fanout branch is given besides its stage's inputs: its slice, and the blackboard. */
+async function branchInputs(
+  engine: WorkflowEngine,
+  v: RunView,
+  cur: AgentCurrent,
+  signal: AbortSignal,
+): Promise<ProducedArtifact[]> {
+  const config = engine.config(v.configDigest);
+  const fanout = config ? fanoutOf(config.definition.spec.stages, cur.stage.id) : undefined;
+  const branch = v.fanout?.branches.find((b) => b.branch === cur.stage.branch);
+  if (!fanout || !branch) return [];
+  const out: ProducedArtifact[] = [];
+  const store = async (name: string, type: string, text: string) => {
+    signal.throwIfAborted();
+    const hash = await engine.options.blobs.put(text, "text/markdown");
+    out.push({
+      name,
+      type: type as ProducedArtifact["type"],
+      hash,
+      mediaType: "text/markdown",
+      sizeBytes: new TextEncoder().encode(text).byteLength,
+    });
+  };
+  const partition = fanout.partitions?.find((p) => p.id === branch.partition);
+  if (partition)
+    await store(
+      "fanout_partition",
+      "fanout/partition",
+      partitionBrief(v.runId, fanout, partition, branch.branch),
+    );
+  if (fanout.share === "blackboard")
+    await store(
+      "fanout_blackboard",
+      "fanout/blackboard",
+      renderBlackboard(v.blackboard?.notes ?? [], v.blackboard?.digest),
+    );
+  return out;
 }
 
 /** The outcome as the worker command carries it: the resume bundle stored, by hash. */

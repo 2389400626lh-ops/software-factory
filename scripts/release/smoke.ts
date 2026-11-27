@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { gatewayInputs } from "./build.ts";
 import { DEFAULT_OUT, hostTarget, layout, ROOT, version } from "./layout.ts";
@@ -79,8 +87,13 @@ function checkInventory(archive: string, root: string, host: ReturnType<typeof l
     "THIRD_PARTY.md",
     host.factory,
     host.factoryNet,
-    `${host.web}/favicon.svg`,
     `${host.web}/index.html`,
+    // Vite copies apps/web/public as it is: the favicon, the service worker, the manifest.
+    ...readdirSync(join(ROOT, "apps/web/public"), { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) =>
+        join(host.web, entry.parentPath.slice(join(ROOT, "apps/web/public").length), entry.name),
+      ),
     ...assets,
     ...gatewayInputs(join(ROOT, "go/factory-net")).map(
       (f) => `${host.gateway}/${f === "Dockerfile.gateway" ? "Dockerfile" : f}`,

@@ -10,8 +10,10 @@ export {
 export {
   type DockerGatewayLaunch,
   type GatewayDockerRunner,
+  type GatewayHostPin,
   type GatewaySupervisorOptions,
   lintGatewayRuntime,
   PINNED_GATEWAY_IMAGE,
+  RetryableGatewayStartError,
   superviseGateway,
 } from "./supervisor.ts";

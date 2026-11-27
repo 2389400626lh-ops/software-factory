@@ -5,6 +5,8 @@
  */
 
 import type {
+  ConnectionsResponse,
+  ContextRecordResponse,
   DirectoryResponse,
   LedgerEntry,
   NodeSummary,
@@ -22,9 +24,9 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { narrow, type Viewer } from "@/model/access";
-import type { RunEvent } from "@/model/events";
-import type { InboxItem, Principal, RunDetail, RunSummary } from "@/model/types";
+import { narrow, type Viewer } from "../model/access.ts";
+import type { RunEvent } from "../model/events.ts";
+import type { InboxItem, Principal, RunDetail, RunSummary } from "../model/types.ts";
 import type {
   BlobText,
   Capabilities,
@@ -350,6 +352,28 @@ export function useNodes(): Live<NodeSummary[]> {
     unwrap(() => client.listNodes()),
     sub,
     "nodes",
+  );
+}
+
+/** Team mode: the servers this factory can connect, with the viewer's and the team's grants. */
+export function useConnections(): Live<ConnectionsResponse> {
+  const { client } = useFactory();
+  const sub = useCallback(() => NEVER, []);
+  return useLive(
+    unwrap(() => client.listConnections()),
+    sub,
+    "connections",
+  );
+}
+
+/** Team mode: one context record with its revisions; `reload` after a write. */
+export function useContextRecord(id: string): Live<ContextRecordResponse> {
+  const { client } = useFactory();
+  const sub = useCallback(() => NEVER, []);
+  return useLive(
+    unwrap(() => client.getContextRecord(id)),
+    sub,
+    `context:${id}`,
   );
 }
 

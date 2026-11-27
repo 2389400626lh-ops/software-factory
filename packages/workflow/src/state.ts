@@ -28,6 +28,7 @@ import type {
   Usage,
   WorkItem,
 } from "@agentrail/contracts";
+import { type BlackboardNote, parseIntegrateTimer } from "./fanout.ts";
 import { CHECKING_CONNECTIONS, parsePreflightTimer } from "./preflight.ts";
 
 export const TERMINAL: ReadonlySet<RunStatus> = new Set([
@@ -96,6 +97,10 @@ export type GateRecord = {
   kind: string;
   fingerprint?: string;
   previous?: "fail" | "error" | "inconclusive";
+  /** On a fanout branch's pass only (P2-37): what the gate measured, for selection. */
+  metrics?: Record<string, number>;
+  /** On a fanout branch's pass only: an `llm_judge` gate's confidence. */
+  confidence?: number;
 };
 
 export type PassRecord = {
@@ -176,6 +181,54 @@ export function isIssueStatus(fx: EffectRecord, runId: string) {
   );
 }
 
+/** Where a fanout branch is (P2-37): waiting for a worker, leased, in its gates, or done. */
+export type BranchPhase = "ready" | "leased" | "gates" | "done";
+
+/** One branch of the run's fanout, folded from the events that name it in `stage.branch`. */
+export type BranchRecord = {
+  branch: string;
+  gitBranch: string;
+  /** The partition it owns, in a partitioned fanout. */
+  partition?: string;
+  /** Its latest attempt: the `attempt` of its stage instance. */
+  attempt: number;
+  phase: BranchPhase;
+  pool?: string;
+  lease?: LeaseRecord;
+  /** The resume bundle its last attempt exported, by blob hash. */
+  resume?: string;
+  /** Attempts it was given again after a failure worth another one. */
+  errorRetries: number;
+  /** The attempt whose `stage.started` was recorded (at its first lease). */
+  started?: number;
+  /** What it submitted, by output name: the latest version of each. */
+  artifacts: Record<string, ArtifactRecord>;
+  /** Its gate pass, while its gates run and after. */
+  passId?: string;
+  outcome?: "candidate" | "disqualified" | "failed" | "canceled";
+  artifactHash?: string;
+  summary?: string;
+  metrics?: Record<string, number>;
+  disqualifiedBy?: string;
+  /** What selection did with it. */
+  kept?: boolean;
+  dropped?: string;
+};
+
+/** The run's fanout (P2-37): its branches, and how selection or integration ended. */
+export type FanoutRecord = {
+  /** The fanout stage's own instance. */
+  stage: StageInstance;
+  share: "none" | "blackboard";
+  partitioned: boolean;
+  /** In branch order, `b1` first. */
+  branches: BranchRecord[];
+  selected?: { strategy: string; kept: string[] };
+  integrated?: { outcome: "merged" | "conflict"; artifactHash?: string; conflictPaths?: string[] };
+  /** The latest merge asked of the outbox: its timer, and how many were asked. */
+  integration?: { timer: string; n: number };
+};
+
 export type TimerRecord = {
   timerId: string;
   purpose: TimerPurpose;
@@ -234,6 +287,8 @@ export type Current =
       askedAt: string;
     }
   | { kind: "inconclusive"; stage: StageInstance; passId: string }
+  /** A fanout runs its branches, then selects or integrates (`RunView.fanout`). */
+  | { kind: "fanout"; stage: StageInstance }
   | {
       kind: "blocked";
       stage?: StageInstance;
@@ -244,6 +299,8 @@ export type Current =
       effect?: string;
       /** For `needs_connection`: the MCP server whose connection is missing. */
       connection?: string;
+      /** For `needs_connection`: whose grant it needs, the requester's (`own`) or the team's. */
+      connectionScope?: "own" | "team";
     }
   | { kind: "none" };
 
@@ -315,7 +372,29 @@ export type RunView = {
   reverted?: { at: string; sha?: string; detectedBy: string };
   /** The revert watch: the end of its window, and how many searches it has scheduled. */
   revertWatch?: { until: string; tries: number };
+  /** The run's fanout, from `fanout.started` (P2-37). A later attempt of it replaces it. */
+  fanout?: FanoutRecord;
+  /** The latest attempt of each fanout branch, across the fanout's attempts. */
+  branchAttempts?: Record<string, number>;
+  /** The run's blackboard (`share: blackboard`): its notes and revision, across attempts. */
+  blackboard?: { notes: BlackboardNote[]; digest: string };
+  /**
+   * What each merge changed, by the merged change's hash, as `fanout.integrated` recorded it
+   * (`stats`, P2-R3d M1): its paths and size, or `unknown`. Every decision after the merge reads
+   * a merged change's statistics here, never from a process's cache, so a restart can't change
+   * them. Absent for a merge recorded before Wave 3c.
+   */
+  mergeStats?: Record<string, RecordedStats>;
 };
+
+/** A change's statistics as the log records them: its paths and size, or `unknown`. */
+export type RecordedStats =
+  | { paths: string[]; linesChanged: number; filesChanged: number }
+  | "unknown";
+
+/** A change's statistics as the run's log recorded them (a merge's), when it recorded any. */
+export const recordedStats = (view: RunView, hash: string): RecordedStats | undefined =>
+  view.mergeStats?.[hash];
 
 export type MergedChange = {
   /** The commit on the base branch. */
@@ -336,12 +415,64 @@ export const revertKeyOf = (runId: string) => `${runId}:revert:1:github.revert`;
 export const windowTimerOf = (passId: string) => `${passId}:window`;
 
 export const stageKey = (s: StageInstance) => `${s.id}#${s.attempt}`;
-const same = (a: StageInstance | undefined, b: StageInstance | undefined) =>
-  a !== undefined && b !== undefined && a.id === b.id && a.attempt === b.attempt;
+/** `stageKey`, and the fanout branch when there is one: one key per attempt of one branch. */
+export const attemptKey = (s: StageInstance) =>
+  s.branch === undefined ? stageKey(s) : `${stageKey(s)}#${s.branch}`;
+/** The same execution of a stage: id, attempt, and fanout branch (absent on both, or equal). */
+export const sameStageInstance = (a: StageInstance | undefined, b: StageInstance | undefined) =>
+  a !== undefined &&
+  b !== undefined &&
+  a.id === b.id &&
+  a.attempt === b.attempt &&
+  a.branch === b.branch;
+const same = sameStageInstance;
 
 export function passIdFor(runId: string, stage: StageInstance, n: number): string {
-  return `${runId}:${stage.id}:${stage.attempt}:pass${n}`;
+  const id = stage.branch === undefined ? stage.id : `${stage.id}.${stage.branch}`;
+  return `${runId}:${id}:${stage.attempt}:pass${n}`;
 }
+
+/** A fanout branch's stage instance. */
+export const branchStage = (f: FanoutRecord, b: BranchRecord): StageInstance => ({
+  id: f.stage.id,
+  attempt: b.attempt,
+  branch: b.branch,
+});
+
+/** The run's fanout branch an event's stage names (any attempt of it). */
+function branchOf(s: RunView, stage: StageInstance | undefined): BranchRecord | undefined {
+  if (stage?.branch === undefined || s.fanout?.stage.id !== stage.id) return undefined;
+  return s.fanout.branches.find((b) => b.branch === stage.branch);
+}
+
+export type AgentAttempt = Extract<Current, { kind: "agent" }>;
+
+/**
+ * Every agent attempt the run has open: its current agent stage's, and while a fanout runs, each
+ * branch's that waits for a worker or holds a lease. The dispatcher grants, renews and sweeps
+ * each of them under its own lease.
+ */
+export function agentAttempts(v: RunView | null): AgentAttempt[] {
+  if (!v || TERMINAL.has(v.status)) return [];
+  const cur = v.current;
+  if (cur.kind === "agent") return [cur];
+  const f = v.fanout;
+  if (cur.kind !== "fanout" || !f || !sameStageInstance(cur.stage, f.stage)) return [];
+  return f.branches
+    .filter((b) => b.phase === "ready" || b.phase === "leased")
+    .map((b) => ({
+      kind: "agent",
+      stage: branchStage(f, b),
+      phase: b.phase === "leased" ? "leased" : "ready",
+      ...(b.pool === undefined ? {} : { pool: b.pool }),
+      ...(b.lease ? { lease: b.lease } : {}),
+      ...(b.resume === undefined ? {} : { resume: b.resume }),
+    }));
+}
+
+/** The run's open agent attempt for exactly `stage` (its branch included), if it has one. */
+export const agentAttempt = (v: RunView | null, stage: StageInstance) =>
+  agentAttempts(v).find((a) => sameStageInstance(a.stage, stage));
 
 function actorPrincipal(e: EventEnvelope): Principal {
   const a = e.actor;
@@ -441,6 +572,9 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           ...(s.lastPassId === undefined ? {} : { passId: s.lastPassId }),
           ...(p.blocked?.effect === undefined ? {} : { effect: p.blocked.effect }),
           ...(p.blocked?.connection === undefined ? {} : { connection: p.blocked.connection }),
+          ...(p.blocked?.connectionScope === undefined
+            ? {}
+            : { connectionScope: p.blocked.connectionScope }),
         };
       } else if (p.to === "running" && p.reason === "effect_retried" && p.stage) {
         // A person retried the effect the run was blocked on: its stage is current again.
@@ -498,6 +632,16 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       break;
     case "stage.started": {
       const p = e.payload;
+      // A fanout branch's attempt is the branch's, never the run's position.
+      if (p.stage.branch !== undefined) {
+        const b = branchOf(s, p.stage);
+        if (b) {
+          b.attempt = p.stage.attempt;
+          b.started = p.stage.attempt;
+          if (p.pool) b.pool = p.pool;
+        }
+        break;
+      }
       s.attempts[p.stage.id] = p.stage.attempt;
       s.kinds[p.stage.id] = p.kind;
       if (s.skipped.includes(p.stage.id)) {
@@ -522,6 +666,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         };
       } else if (p.kind === "approval") s.current = { kind: "approval", stage: p.stage };
       else if (p.kind === "effect") s.current = { kind: "effect", stage: p.stage };
+      else if (p.kind === "fanout") s.current = { kind: "fanout", stage: p.stage };
       break;
     }
     case "stage.skipped":
@@ -530,11 +675,28 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       if (!s.detour.includes(e.payload.stage.id)) s.cursor = e.payload.stage.id;
       break;
     case "stage.completed":
+      // Every branch's spend counts against the run's budget.
       if (e.payload.usage) s.usage.push(e.payload.usage);
-      if (e.payload.resume !== undefined) s.sessions[e.payload.stage.id] = e.payload.resume;
+      if (e.payload.stage.branch !== undefined) {
+        const b = branchOf(s, e.payload.stage);
+        if (b && e.payload.resume !== undefined) b.resume = e.payload.resume;
+      } else if (e.payload.resume !== undefined) s.sessions[e.payload.stage.id] = e.payload.resume;
       break;
     case "stage.retry_scheduled": {
       const p = e.payload;
+      if (p.stage.branch !== undefined) {
+        // A branch's attempt that failed for a reason worth another try: offered again.
+        const b = branchOf(s, p.stage);
+        if (b) {
+          b.attempt = p.stage.attempt;
+          b.phase = "ready";
+          b.errorRetries++;
+          delete b.lease;
+          delete b.passId;
+          s.branchAttempts = { ...s.branchAttempts, [b.branch]: p.stage.attempt };
+        }
+        break;
+      }
       const id = p.stage.id;
       if (p.cause === "gate_failed") {
         s.gateRetries[id] = {
@@ -590,9 +752,35 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       }
       break;
     }
-    case "stage.submitted":
-      if (s.reviewFeedback) delete s.reviewFeedback[e.payload.stage.id];
+    case "stage.submitted": {
+      const p = e.payload;
+      if (p.stage.branch !== undefined) {
+        // A branch that submitted a change has a gate pass waiting for it. The decider settles
+        // a branch with no gates at once, and that pass goes with it (fanout.branch_completed).
+        const b = branchOf(s, p.stage);
+        const change = p.artifacts
+          .map((a) => b?.artifacts[a.name])
+          .find((a) => a?.type === "git/change" && a.hash !== undefined);
+        if (b && change) {
+          const key = attemptKey(p.stage);
+          const n = (s.passCount[key] ?? 0) + 1;
+          s.passCount[key] = n;
+          const passId = passIdFor(s.runId, p.stage, n);
+          s.passes[passId] = {
+            passId,
+            stage: p.stage,
+            artifactHash: change.hash,
+            trigger: "submitted",
+            results: {},
+          };
+          b.passId = passId;
+          b.phase = "gates";
+        }
+        break;
+      }
+      if (s.reviewFeedback) delete s.reviewFeedback[p.stage.id];
       break;
+    }
     case "artifact.recorded": {
       const m: ArtifactManifest = e.payload.manifest;
       const record: ArtifactRecord = {
@@ -606,6 +794,12 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         ...(m.git === undefined ? {} : { git: m.git }),
         ...(m.supersedes === undefined ? {} : { supersedes: m.supersedes }),
       };
+      // A branch's outputs are the branch's until selection or integration makes one the run's.
+      if (m.producedBy.stage.branch !== undefined) {
+        const b = branchOf(s, m.producedBy.stage);
+        if (b && m.type !== TRANSCRIPT_TYPE && m.type !== RESUME_TYPE) b.artifacts[m.name] = record;
+        break;
+      }
       // Old logs recorded the resume bundle as an artifact; transcripts are evidence. Neither is
       // one of the run's named artifacts.
       if (m.type === RESUME_TYPE) s.sessions[m.producedBy.stage.id] = m.hash;
@@ -615,7 +809,19 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       }
       break;
     }
-    case "lease.granted":
+    case "lease.granted": {
+      const b = branchOf(s, e.payload.stage);
+      if (b && b.attempt === e.payload.stage.attempt && b.phase !== "done") {
+        b.phase = "leased";
+        b.lease = {
+          leaseId: e.payload.leaseId,
+          epoch: e.payload.epoch,
+          worker: e.payload.worker,
+          expiresAt: e.payload.expiresAt,
+        };
+        if (e.payload.pool) b.pool = e.payload.pool;
+        break;
+      }
       if (s.current.kind === "agent" && same(s.current.stage, e.payload.stage)) {
         s.current.phase = "leased";
         s.current.lease = {
@@ -626,13 +832,20 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         };
       }
       break;
+    }
     case "lease.released":
-    case "lease.expired":
+    case "lease.expired": {
       if (s.current.kind === "agent" && s.current.lease?.leaseId === e.payload.leaseId) {
         delete s.current.lease;
         s.current.phase = "ready";
       }
+      const b = s.fanout?.branches.find((x) => x.lease?.leaseId === e.payload.leaseId);
+      if (b) {
+        delete b.lease;
+        if (b.phase === "leased") b.phase = "ready";
+      }
       break;
+    }
     case "run.input_requested":
       if (e.payload.resume !== undefined) s.sessions[e.payload.stage.id] = e.payload.resume;
       s.current = {
@@ -662,13 +875,19 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       break;
     }
     case "gate.result_recorded": {
-      const pass = s.passes[e.payload.passId];
+      const p = e.payload;
+      const pass = s.passes[p.passId];
+      // What a branch's gates measured is what selection ranks it by.
+      const branch = pass?.stage.branch !== undefined;
+      const confidence = branch ? p.judge?.confidence : undefined;
       if (pass)
-        pass.results[e.payload.gate] = {
-          result: e.payload.result,
-          enforcement: e.payload.enforcement,
-          kind: e.payload.kind,
-          ...(e.payload.fingerprint === undefined ? {} : { fingerprint: e.payload.fingerprint }),
+        pass.results[p.gate] = {
+          result: p.result,
+          enforcement: p.enforcement,
+          kind: p.kind,
+          ...(p.fingerprint === undefined ? {} : { fingerprint: p.fingerprint }),
+          ...(branch && p.metrics !== undefined ? { metrics: { ...p.metrics } } : {}),
+          ...(confidence === undefined ? {} : { confidence }),
         };
       break;
     }
@@ -840,6 +1059,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       };
       // A connection check's timer asks for the check; it bounds no wait.
       const check = parsePreflightTimer(p.timerId);
+      const merge = check ? undefined : parseIntegrateTimer(p.timerId);
       if (check)
         s.preflight = {
           stage: check.stage,
@@ -847,7 +1067,11 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           checks: check.n,
           delayMs: Math.max(0, Date.parse(p.fireAt) - Date.parse(e.occurredAt)),
         };
-      else if (p.purpose === "wait" || p.purpose === "input_expiry") {
+      else if (merge) {
+        // A merge of the fanout's branches, asked of the outbox; it bounds no wait either.
+        if (s.fanout && same(s.fanout.stage, merge.stage))
+          s.fanout.integration = { timer: p.timerId, n: merge.n };
+      } else if (p.purpose === "wait" || p.purpose === "input_expiry") {
         if (p.approvalId === undefined && !p.timerId.includes(":retry:")) s.waitTimer = p.timerId;
       }
       if (p.purpose === "revert_watch")
@@ -855,6 +1079,99 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           until: s.revertWatch?.until ?? p.fireAt,
           tries: (s.revertWatch?.tries ?? 0) + 1,
         };
+      break;
+    }
+    case "fanout.started": {
+      const p = e.payload;
+      const attempts = { ...s.branchAttempts };
+      s.fanout = {
+        stage: p.stage,
+        share: p.share,
+        partitioned: p.branches.some((b) => b.partition !== undefined),
+        branches: p.branches.map((b) => {
+          const attempt = (attempts[b.branch] ?? 0) + 1;
+          attempts[b.branch] = attempt;
+          return {
+            branch: b.branch,
+            gitBranch: b.gitBranch,
+            ...(b.partition === undefined ? {} : { partition: b.partition }),
+            attempt,
+            phase: "ready",
+            errorRetries: 0,
+            artifacts: {},
+          };
+        }),
+      };
+      s.branchAttempts = attempts;
+      s.current = { kind: "fanout", stage: p.stage };
+      break;
+    }
+    case "fanout.branch_completed": {
+      const p = e.payload;
+      const b = branchOf(s, p.stage);
+      if (!b) break;
+      b.phase = "done";
+      b.outcome = p.outcome;
+      delete b.lease;
+      if (p.artifactHash !== undefined) b.artifactHash = p.artifactHash;
+      if (p.summary !== undefined) b.summary = p.summary;
+      if (p.metrics !== undefined) b.metrics = { ...p.metrics };
+      if (p.disqualifiedBy !== undefined) b.disqualifiedBy = p.disqualifiedBy;
+      // A pass that never ran (a fanout without gates) isn't one.
+      const pass = b.passId === undefined ? undefined : s.passes[b.passId];
+      if (pass && pass.gates === undefined && Object.keys(pass.results).length === 0) {
+        delete s.passes[pass.passId];
+        delete b.passId;
+      }
+      break;
+    }
+    case "fanout.selected": {
+      const p = e.payload;
+      const f = s.fanout;
+      if (!f || !same(f.stage, p.stage)) break;
+      f.selected = { strategy: p.strategy, kept: p.kept.map((k) => k.branch) };
+      for (const k of p.kept) {
+        const b = f.branches.find((x) => x.branch === k.branch);
+        if (b) b.kept = true;
+      }
+      for (const d of p.dropped) {
+        const b = f.branches.find((x) => x.branch === d.branch);
+        if (b) b.dropped = d.reason;
+      }
+      break;
+    }
+    case "fanout.integrated": {
+      const p = e.payload;
+      const f = s.fanout;
+      if (!f || !same(f.stage, p.stage)) break;
+      f.integrated = {
+        outcome: p.outcome,
+        ...(p.artifactHash === undefined ? {} : { artifactHash: p.artifactHash }),
+        ...(p.conflictPaths === undefined ? {} : { conflictPaths: [...p.conflictPaths] }),
+      };
+      if (p.artifactHash !== undefined && p.stats !== undefined)
+        s.mergeStats = {
+          ...s.mergeStats,
+          [p.artifactHash]:
+            p.stats === "unknown"
+              ? "unknown"
+              : {
+                  paths: [...p.stats.paths],
+                  linesChanged: p.stats.linesChanged,
+                  filesChanged: p.stats.filesChanged,
+                },
+        };
+      break;
+    }
+    case "blackboard.note_appended": {
+      const p = e.payload;
+      s.blackboard = {
+        notes: [
+          ...(s.blackboard?.notes ?? []),
+          { noteId: p.noteId, branch: p.branch, text: p.text, digest: p.digest, at: e.occurredAt },
+        ],
+        digest: p.digest,
+      };
       break;
     }
     case "timer.fired":

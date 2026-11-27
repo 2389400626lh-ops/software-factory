@@ -1,8 +1,10 @@
-// Package relay forwards the two sandbox traffic classes between fixed listeners.
+// Package relay forwards the sandbox traffic classes between fixed listeners: model and git
+// (ADR-0014), and a lease's MCP lane to the coordinator's MCP gateway (P2-F48).
 package relay
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"log"
 	"net"
@@ -16,6 +18,9 @@ import (
 type Upstream struct {
 	Origin *url.URL
 	Socket string
+	// TLS, when set, is the client configuration for an https Origin: the MCP gateway's front,
+	// whose certificate is pinned (its own CA and server name).
+	TLS *tls.Config
 }
 
 type route string
@@ -23,6 +28,7 @@ type route string
 const (
 	model route = "/model"
 	git   route = "/git"
+	mcp   route = "/mcp"
 )
 
 // match implements DATA_PLANE. Validate the escaped path before either
@@ -32,6 +38,15 @@ func match(r *http.Request) route {
 		return ""
 	}
 	path := r.URL.EscapedPath()
+	// The MCP lane: exactly /mcp, as the gateway's TLS front serves it, with the methods of MCP's
+	// streamable HTTP transport and no query.
+	if path == string(mcp) {
+		if (r.Method == http.MethodPost || r.Method == http.MethodGet || r.Method == http.MethodDelete) &&
+			r.URL.RawQuery == "" && !r.URL.ForceQuery {
+			return mcp
+		}
+		return ""
+	}
 	parts := strings.Split(path, "/")
 	if len(parts) < 4 || parts[0] != "" {
 		return ""
@@ -78,13 +93,19 @@ func Worker(coordinator Upstream) http.Handler {
 	})
 }
 
-// DataPlane strips the routing prefix after authenticating the tailnet peer.
-func DataPlane(modelTarget, gitTarget Upstream, grant func(*http.Request) context.Context) http.Handler {
+// DataPlane strips the routing prefix after authenticating the tailnet peer. mcpTarget, when it
+// has an Origin, is the coordinator's MCP gateway (its loopback TLS front): /mcp goes there as it
+// is, under the grant that names the request's bearer. Without one, /mcp is 404.
+func DataPlane(modelTarget, gitTarget, mcpTarget Upstream, grant func(*http.Request) context.Context) http.Handler {
 	modelProxy := forwarding(modelTarget, model)
 	gitProxy := forwarding(gitTarget, git)
+	var mcpProxy *httputil.ReverseProxy
+	if mcpTarget.Origin != nil {
+		mcpProxy = forwarding(mcpTarget, "")
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		kind := match(r)
-		if kind == "" {
+		if kind == "" || (kind == mcp && mcpProxy == nil) {
 			http.NotFound(w, r)
 			return
 		}
@@ -98,9 +119,12 @@ func DataPlane(modelTarget, gitTarget Upstream, grant func(*http.Request) contex
 		stop := context.AfterFunc(grantCtx, cancel)
 		defer stop()
 		r = r.WithContext(ctx)
-		if kind == model {
+		switch kind {
+		case model:
 			modelProxy.ServeHTTP(w, r)
-		} else {
+		case mcp:
+			mcpProxy.ServeHTTP(w, r)
+		default:
 			gitProxy.ServeHTTP(w, r)
 		}
 	})
@@ -110,6 +134,7 @@ func forwarding(target Upstream, strip route) *httputil.ReverseProxy {
 	dial := (&net.Dialer{Timeout: 5 * time.Second}).DialContext
 	transport := &http.Transport{
 		DialContext: dial, DisableCompression: true, IdleConnTimeout: time.Minute,
+		TLSClientConfig: target.TLS,
 	}
 	if target.Socket != "" {
 		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {

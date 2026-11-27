@@ -1,14 +1,18 @@
 import { createRootRoute, createRoute, createRouter } from "@tanstack/react-router";
+import { ConnectionsRoute } from "@/screens/ConnectionsScreen";
+import { ContextRecordScreen } from "@/screens/ContextRecordScreen";
+import { ContextScreen } from "@/screens/ContextScreen";
 import { gated } from "@/screens/Gated";
 import { InboxScreen } from "@/screens/InboxScreen";
 import { InsightsScreen } from "@/screens/InsightsScreen";
 import { NewWorkItemScreen } from "@/screens/NewWorkItemScreen";
 import { NodesScreen } from "@/screens/NodesScreen";
+import { NotificationsScreen } from "@/screens/NotificationsScreen";
 import { PlanReviewScreen } from "@/screens/PlanReviewScreen";
 import { ReviewQueueScreen } from "@/screens/ReviewQueueScreen";
 import { RUN_TABS, RunDetailScreen, type RunTab } from "@/screens/RunDetailScreen";
 import { RunsScreen } from "@/screens/RunsScreen";
-import { ConnectionsScreen, RunnersScreen } from "@/screens/SettingsScreens";
+import { RunnersScreen } from "@/screens/SettingsScreens";
 import { TeamScreen } from "@/screens/TeamScreen";
 import { WorkflowsScreen } from "@/screens/WorkflowsScreen";
 import { WorkItemsScreen } from "@/screens/WorkItemsScreen";
@@ -48,6 +52,28 @@ const planRoute = createRoute({
   component: gated(PlanReviewScreen, "agents", "Plan review"),
 });
 
+/**
+ * Connections: the servers, the grants and the Connect flow (`?connect=<server>` opens it for
+ * that server; `&scope=own|team`, from a blocked run, is whose grant that run needs). In team mode
+ * your grants and the team's; in solo mode over the API (P2-F57) the one grant this machine's runs
+ * use, connected with no choice of scope. The solo fixture demo keeps Phase 1's placeholder.
+ */
+const connectionsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/connections",
+  validateSearch: (s: Record<string, unknown>): { connect?: string; scope?: "own" | "team" } =>
+    typeof s.connect === "string" && /^[a-z][a-z0-9-]{0,62}$/.test(s.connect)
+      ? {
+          connect: s.connect,
+          ...(s.scope === "own" || s.scope === "team" ? { scope: s.scope } : {}),
+        }
+      : {},
+  component: function Connections() {
+    const { connect, scope } = connectionsRoute.useSearch();
+    return <ConnectionsRoute connect={connect} scope={scope} />;
+  },
+});
+
 const page = <P extends string>(path: P, component: () => React.ReactNode) =>
   createRoute({ getParentRoute: () => rootRoute, path, component });
 
@@ -62,10 +88,13 @@ const routeTree = rootRoute.addChildren([
   page("/review", gated(ReviewQueueScreen, "catalog", "Review queue")),
   page("/insights", gated(InsightsScreen, "ledger", "Insights")),
   page("/runners", gated(RunnersScreen, "catalog", "Runners")),
-  page("/connections", gated(ConnectionsScreen, "catalog", "Connections")),
+  connectionsRoute,
   // Phase 2, team mode (each screen says so in solo mode)
   page("/team", TeamScreen),
   page("/nodes", NodesScreen),
+  page("/notifications", () => <NotificationsScreen />),
+  page("/context", ContextScreen),
+  page("/context/$recordId", ContextRecordScreen),
 ]);
 
 export const router = createRouter({ routeTree, defaultPreload: false });

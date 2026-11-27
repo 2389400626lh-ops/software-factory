@@ -11,6 +11,15 @@
  * With `team` it is a Phase 2 coordinator or replica in team mode: `TEAM_API_ROUTES.users` and
  * `nodes`, and `refuse` answers any route (but health) with an `AccessError`, as a server does to
  * a browser without a session, a viewer's action, or a replica still copying history.
+ *
+ * Wave 3 (P2-38's routes, built in parallel): with `team.connections` it serves `connections` and
+ * `connect` (an NDJSON stream; refusals as P2-38 sends them), with `team.pushKey` the
+ * push routes, and with `team.context` the context routes (`stale_revision` with the current
+ * digest). Writes are checked against `me.can` as the coordinator would.
+ *
+ * Solo mode with `soloConnections` (Wave 3b, P2-F47's routes): the owner on loopback, whose
+ * `connections` lists the one grant (the team bot's) as both `own` and `team`, and whose `connect`
+ * stores it whichever scope it names. Without it, solo answers both routes 404 (no MCP configured).
  */
 import type {
   AccessError,
@@ -27,8 +36,11 @@ import type {
 } from "@agentrail/contracts";
 import { API_ROUTES, TEAM_API_ROUTES } from "@agentrail/contracts";
 import type { DemoBackend } from "../src/data/demo/backend.ts";
+import type { DemoConnections } from "../src/data/demo/connections.ts";
+import type { DemoContext } from "../src/data/demo/context.ts";
 import type { EventSourceLike } from "../src/data/sse.ts";
 import { CLOSED, CONNECTING, OPEN, type Timers } from "../src/data/sse.ts";
+import { kindAccess, parseContextQuery } from "../src/model/context.ts";
 
 export type FakeState = {
   health: HealthResponse;
@@ -42,7 +54,22 @@ export type FakeState = {
   /** Agent runs and the Milestone 1b routes. Absent: a verify-only server */
   agent?: DemoBackend;
   /** Phase 2, team mode: the directory and the node list. Absent: solo (both answer 404) */
-  team?: { directory: DirectoryResponse; nodes: NodeSummary[] };
+  team?: {
+    directory: DirectoryResponse;
+    nodes: NodeSummary[];
+    /** Wave 3: the connections routes */
+    connections?: DemoConnections;
+    /** Raw lines `connect` streams instead of the demo's script */
+    connectLines?: string[];
+    /** `connect` sends its first line, then holds the stream open until the request aborts */
+    connectHang?: boolean;
+    /** Wave 3: the VAPID key; absent, web push is off (404) */
+    pushKey?: string;
+    /** Wave 3: the context routes */
+    context?: DemoContext;
+  };
+  /** Solo mode with MCP configured: the connections routes, one grant for both scopes */
+  soloConnections?: DemoConnections;
   /** Phase 2: routes (by name) that answer this refusal, with its status */
   refuse?: { routes: string[]; status: 401 | 403 | 503; error: AccessError };
 };
@@ -64,8 +91,10 @@ const routeOf = (path: string): Hit["route"] => {
     const re = new RegExp(`^${template.replace(":id", "[^/]+").replace(":hash", "[^/]+")}$`);
     if (re.test(path)) return name as keyof typeof API_ROUTES;
   }
-  for (const [name, template] of Object.entries(TEAM_API_ROUTES))
-    if (path === template) return name as keyof typeof TEAM_API_ROUTES;
+  for (const [name, template] of Object.entries(TEAM_API_ROUTES)) {
+    const re = new RegExp(`^${template.replace(/:[a-z]+/g, "[^/]+")}$`);
+    if (re.test(path)) return name as keyof typeof TEAM_API_ROUTES;
+  }
   return "unknown";
 };
 
@@ -81,6 +110,13 @@ export function fakeFetch(
 ) {
   const hits: Hit[] = [];
   const actions: { runId: string; body: RunActionRequest }[] = [];
+  /** Push registrations by id: who registered which endpoint */
+  const pushes = new Map<string, { user: string; endpoint: string }>();
+  let nextPush = 1;
+  const can = (action: string) =>
+    !Array.isArray(state.me.can) || (state.me.can as string[]).includes(action);
+  const roleRequired = (needs: string[]) =>
+    json(403, { ok: false, error: "role required", code: "role_required", needs });
   let drops = opts.dropActions ?? 0;
   const agent = state.agent;
   const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
@@ -151,6 +187,131 @@ export function fakeFetch(
         return state.team
           ? json(200, { nodes: state.team.nodes })
           : json(404, { ok: false, error: "no nodes: solo mode" });
+      case "connections": {
+        if (state.team?.connections) return json(200, state.team.connections.list(state.me.id));
+        if (!state.soloConnections)
+          return json(404, { ok: false, error: "no connections in this mode" });
+        // As P2-F47's solo route: the bot's grant, reported as both scopes
+        const list = state.soloConnections.list("solo");
+        const bot = list.connections.filter((c) => c.scope === "team");
+        return json(200, {
+          ...list,
+          connections: [...bot.map((c) => ({ ...c, scope: "own" })), ...bot],
+        });
+      }
+      case "connect": {
+        const solo = !state.team && state.soloConnections !== undefined;
+        const connections = state.team?.connections ?? (solo ? state.soloConnections : undefined);
+        if (!connections || method !== "POST")
+          return json(404, { ok: false, error: "no connections in this mode" });
+        const [, , , , server = "", scope = "", flow = ""] = url.pathname.split("/");
+        // As P2-38 answers: the role as an AccessError, an unknown server as an ApiError
+        if (!can(scope === "team" ? "connections.manage" : "work_items.create"))
+          return roleRequired([scope === "team" ? "admin" : "requester"]);
+        if (!connections.has(server)) return json(404, { ok: false, error: "unknown MCP server" });
+        const request = {
+          server,
+          scope: scope as "own" | "team",
+          flow: flow as "browser" | "device",
+        };
+        // Wave 3b: the browser flow only on the coordinator host (P2-F47's refusal)
+        if (!connections.allows(request.flow))
+          return json(403, {
+            ok: false,
+            error: "the browser sign-in works only on the factory's own machine; use device",
+          });
+        const lines =
+          state.team?.connectLines ?? connections.script(request).map((e) => JSON.stringify(e));
+        const encoder = new TextEncoder();
+        const hang = state.team?.connectHang === true;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            if (hang) {
+              controller.enqueue(encoder.encode(`${lines[0]}\n`));
+              init?.signal?.addEventListener("abort", () =>
+                controller.error(new DOMException("aborted", "AbortError")),
+              );
+              return;
+            }
+            for (const line of lines) controller.enqueue(encoder.encode(`${line}\n`));
+            // Solo: one grant, the bot's, whichever scope was named
+            if (!state.team?.connectLines)
+              connections.grant(solo ? { ...request, scope: "team" } : request, state.me.id);
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "application/x-ndjson" },
+        });
+      }
+      case "pushKey":
+        return state.team?.pushKey
+          ? json(200, { publicKey: state.team.pushKey })
+          : json(404, { ok: false, error: "web push is off" });
+      case "pushSubscriptions": {
+        if (!state.team?.pushKey || method !== "POST")
+          return json(404, { ok: false, error: "no such route" });
+        const req = body as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } };
+        if (
+          typeof req?.endpoint !== "string" ||
+          !req.endpoint.startsWith("https:") ||
+          typeof req.keys?.p256dh !== "string" ||
+          typeof req.keys?.auth !== "string"
+        )
+          return json(400, { ok: false, error: "not a push subscription" });
+        // As P2-38's store: one registration per endpoint; a new one replaces it
+        for (const [id, p] of pushes) if (p.endpoint === req.endpoint) pushes.delete(id);
+        const registrationId = `reg_${nextPush++}`;
+        pushes.set(registrationId, { user: state.me.id, endpoint: req.endpoint });
+        return json(201, { registrationId });
+      }
+      case "pushSubscription": {
+        if (method !== "DELETE") return json(405, { ok: false, error: "DELETE only" });
+        const reg = decodeURIComponent(url.pathname.split("/")[5] ?? "");
+        const p = pushes.get(reg);
+        if (!p || p.user !== state.me.id)
+          return json(404, { ok: false, error: "no such registration" });
+        pushes.delete(reg);
+        return new Response(null, { status: 204 });
+      }
+      case "context": {
+        const context = state.team?.context;
+        if (!context) return json(404, { ok: false, error: "no such route" });
+        if (method === "GET") return json(200, context.search(parseContextQuery(url.searchParams)));
+        const req = body as { kind?: unknown; content?: unknown };
+        if (typeof req?.kind !== "string" || typeof req.content !== "object")
+          return json(400, { ok: false, error: "not a context record" });
+        const need = kindAccess(req.kind as never);
+        if (!can(need))
+          return roleRequired(need === "work_items.create" ? ["requester"] : ["maintainer"]);
+        const w = context.create(body as never, `user:${state.me.id}`);
+        return w.ok
+          ? json(201, w.value)
+          : json(w.status, { ok: false, error: w.error, code: w.code });
+      }
+      case "contextRecord": {
+        const context = state.team?.context;
+        if (!context) return json(404, { ok: false, error: "no such route" });
+        if (method === "GET") {
+          const r = context.record(id);
+          return r ? json(200, r) : json(404, { ok: false, error: `no record ${id}` });
+        }
+        const kind = context.kindOf(id);
+        if (!kind) return json(404, { ok: false, error: `no record ${id}` });
+        const need = kindAccess(kind);
+        if (!can(need))
+          return roleRequired(need === "work_items.create" ? ["requester"] : ["maintainer"]);
+        const w = context.change(id, body as never, `user:${state.me.id}`);
+        return w.ok
+          ? json(200, w.value)
+          : json(w.status, {
+              ok: false,
+              error: w.error,
+              code: w.code,
+              ...(w.current ? { current: w.current } : {}),
+            });
+      }
       case "runActions": {
         if (method !== "POST") return json(405, { ok: false, error: "POST only" });
         const req = body as RunActionRequest;
@@ -177,7 +338,7 @@ export function fakeFetch(
         return json(404, { ok: false, error: "no such route" });
     }
   };
-  return { fetch, hits, actions };
+  return { fetch, hits, actions, pushes };
 }
 
 /** An EventSource the test drives: open it, push events, drop it the two ways a browser does. */

@@ -18,10 +18,13 @@ const MAX_RESTARTS = 3;
 const RESTART_DELAY_MS = 250;
 const DOCKER_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 
+export type GatewayHostPin = { readonly hostname: string; readonly address: string };
+
 export interface DockerGatewayLaunch {
   readonly image: typeof PINNED_GATEWAY_IMAGE;
   readonly name: string;
   readonly network: string;
+  readonly hostPins?: readonly GatewayHostPin[];
   readonly command: readonly ["-f", typeof GATEWAY_CONFIG_PATH];
   readonly publish: {
     readonly host: "127.0.0.1";
@@ -46,7 +49,10 @@ export interface DockerGatewayLaunch {
 }
 
 export interface GatewayDockerRunner {
-  /** Return the immutable container ID. If startup fails, clean up any partial launch. */
+  /**
+   * Return the immutable container ID. If startup fails, clean up any partial launch.
+   * Throw RetryableGatewayStartError to use the supervisor's restart budget.
+   */
   start(launch: DockerGatewayLaunch): Promise<string>;
   /** Resolve when the container exits, for any exit status. Honor cancellation of the wait. */
   wait(id: string, signal: AbortSignal): Promise<void>;
@@ -54,10 +60,13 @@ export interface GatewayDockerRunner {
   remove(id: string): Promise<void>;
 }
 
+export class RetryableGatewayStartError extends Error {}
+
 export interface GatewaySupervisorOptions {
   readonly deployment: GatewayDeployment;
   readonly name: string;
   readonly network: string;
+  readonly hostPins?: readonly GatewayHostPin[];
   /** Host path to the gateway client's broker signing key, provided by the coordinator. */
   readonly signingKeyFile: string;
   /** Fixed loopback port shared by every supervised launch. */
@@ -132,6 +141,7 @@ export async function superviseGateway(
     image: PINNED_GATEWAY_IMAGE,
     name: options.name,
     network: options.network,
+    ...(options.hostPins && { hostPins: options.hostPins }),
     command: ["-f", GATEWAY_CONFIG_PATH],
     publish: { host: "127.0.0.1", port: hostPort, containerPort: options.deployment.port },
     config: { contents: generated.value, target: GATEWAY_CONFIG_PATH, readOnly: true },
@@ -146,11 +156,21 @@ export async function superviseGateway(
     securityOpt: ["no-new-privileges:true"],
   };
 
-  for (let exits = 0; !signal.aborted; exits += 1) {
+  for (let restarts = 0; restarts <= MAX_RESTARTS && !signal.aborted; restarts += 1) {
+    if (restarts > 0) {
+      try {
+        await setTimeout(RESTART_DELAY_MS, undefined, { signal });
+      } catch {
+        // Cancellation during the restart delay leaves no container to remove.
+        break;
+      }
+    }
+
     let id: string;
     try {
       id = await docker.start(launch);
-    } catch {
+    } catch (error) {
+      if (error instanceof RetryableGatewayStartError) continue;
       return { ok: false, error: { code: "start_failed" } };
     }
 
@@ -161,21 +181,15 @@ export async function superviseGateway(
     } catch {
       waitFailed = !signal.aborted;
     }
-    if (now() - started >= 60_000) exits = 0;
+    if (now() - started >= 60_000) restarts = 0;
     try {
       await docker.remove(id);
     } catch {
       return { ok: false, error: { code: "remove_failed" } };
     }
     if (waitFailed) return { ok: false, error: { code: "wait_failed" } };
-    if (signal.aborted) break;
-    if (exits === MAX_RESTARTS) return { ok: false, error: { code: "restart_limit" } };
-    try {
-      await setTimeout(RESTART_DELAY_MS, undefined, { signal });
-    } catch {
-      // Cancellation during the restart delay leaves no container to remove.
-      break;
-    }
   }
-  return { ok: true, value: undefined };
+  return signal.aborted
+    ? { ok: true, value: undefined }
+    : { ok: false, error: { code: "restart_limit" } };
 }

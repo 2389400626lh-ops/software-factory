@@ -38,14 +38,17 @@ import type {
   Result,
 } from "./contract.ts";
 import {
+  ConfigUnavailable,
   connectionNeeds,
   type Decision,
   type DomainDeps,
   decideRun,
   type EngineApprovalPolicies,
+  LeaseLapsed,
   type RunCommand,
 } from "./decide.ts";
 import { type RunViews, runDomain, SYSTEM } from "./domain.ts";
+import { branchAgent, isBranchLease, runStreamOfLease } from "./fanout.ts";
 import {
   checkConnections,
   isPreflightJob,
@@ -53,7 +56,20 @@ import {
   type PreflightJob,
   type PreflightOptions,
 } from "./preflight.ts";
-import { currentChange, type RunView, TERMINAL } from "./state.ts";
+import {
+  type ArtifactRecord,
+  currentChange,
+  type RunView,
+  recordedStats,
+  TERMINAL,
+} from "./state.ts";
+
+/** A fanout branch's artifact by hash (its outputs aren't the run's versions). */
+function branchArtifact(view: RunView, hash: string): ArtifactRecord | undefined {
+  for (const b of view.fanout?.branches ?? [])
+    for (const a of Object.values(b.artifacts)) if (a.hash === hash) return a;
+  return undefined;
+}
 
 export * from "./preflight.ts";
 
@@ -99,6 +115,17 @@ export type WorkflowEngineOptions = {
     view(views: Readonly<Record<string, unknown>>): DirectoryView | undefined;
     approvals?(directory: DirectoryView): ApprovalPolicies;
   };
+  /**
+   * Phase 2 Wave 3 (P2-38): more domains in this engine, each taking the streams under its
+   * `prefix` (the context domain under `context:`), composed beside the run domain and the
+   * directory (`composeDomains`). Their deciders read the directory's row in the same
+   * transaction. Absent or empty: the engine runs only the run domain and the directory.
+   */
+  domains?: readonly {
+    prefix: string;
+    // biome-ignore lint/suspicious/noExplicitAny: each domain has its own command and view types.
+    domain: Domain<any, any>;
+  }[];
 };
 
 /** Whether the run is in its connection check: checking, or blocked on a missing connection. */
@@ -126,8 +153,14 @@ export function userActor(p: Principal): Actor {
 export function gitChangeOf(
   view: RunView,
   hash?: string,
+  /** The artifact itself, when it isn't one of the run's versions (a fanout branch's). */
+  record?: ArtifactRecord,
 ): (ProducedArtifact & { git: GitChange }) | undefined {
-  const a = hash === undefined ? currentChange(view) : view.versions.find((v) => v.hash === hash);
+  const a =
+    record ??
+    (hash === undefined
+      ? currentChange(view)
+      : (view.versions.find((v) => v.hash === hash) ?? branchArtifact(view, hash)));
   if (!a?.git) return undefined;
   return {
     name: a.name,
@@ -189,12 +222,22 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   const runs = runDomain(deps);
   // With a directory, one engine runs both domains, so a run command's transaction reads the
   // directory's row. The composed domain erases the member types; the run views are still there.
-  const domain = options.directory
-    ? (composeDomains([
-        { prefix: "", domain: runs },
-        { prefix: options.directory.prefix ?? "directory", domain: options.directory.domain },
-      ]) as unknown as Domain<Json, RunViews>)
-    : runs;
+  const extra = options.domains ?? [];
+  const domain =
+    options.directory || extra.length > 0
+      ? (composeDomains([
+          { prefix: "", domain: runs },
+          ...(options.directory
+            ? [
+                {
+                  prefix: options.directory.prefix ?? "directory",
+                  domain: options.directory.domain,
+                },
+              ]
+            : []),
+          ...extra,
+        ]) as unknown as Domain<Json, RunViews>)
+      : runs;
   const raw = engine(options.store, options.node, domain, clock, options.core);
   /**
    * The core engine, with one difference: a connection check's outbox row is delivered here, by
@@ -267,13 +310,23 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     return found;
   }
 
-  /** Makes sure the decider has what this run's next decision reads. */
+  /**
+   * Makes sure the decider has what this run's next decision reads. A change whose statistics the
+   * log records (a merge's, P2-R3d M1) is read from there, so it isn't described here; one the log
+   * records as `unknown` is, for a person's retry, which reads it again.
+   */
   async function prepare(runId: string): Promise<RunView | null> {
     const v = await view(runId);
     if (!v) return v;
     await loadConfig(v.configDigest);
     await learn(Object.values(v.artifacts));
-    await describe(gitChangeOf(v));
+    const head = gitChangeOf(v);
+    const recorded = head ? recordedStats(v, head.hash) : undefined;
+    if (recorded === undefined || recorded === "unknown") await describe(head);
+    // A fanout's branches' changes: selection and the partitions' paths read their stats.
+    for (const b of v.fanout?.branches ?? [])
+      for (const a of Object.values(b.artifacts))
+        if (a.type === "git/change") await describe(gitChangeOf(v, a.hash, a));
     return v;
   }
 
@@ -301,8 +354,11 @@ export function workflowEngine(options: WorkflowEngineOptions) {
         },
       };
     const config = configs.get(v.configDigest);
-    const stage = config?.definition.spec.stages.find((s) => s.id === p.stage.id);
-    if (!config || stage?.kind !== "agent")
+    const def = config?.definition.spec.stages.find((s) => s.id === p.stage.id);
+    // A fanout checks its branches' connections once, before its branches start (P2-37).
+    const stage =
+      def?.kind === "agent" ? def : def?.kind === "fanout" ? branchAgent(def) : undefined;
+    if (!config || stage === undefined)
       return {
         ok: false,
         error: { code: "no_configuration", message: "the run's configuration isn't loaded" },
@@ -338,7 +394,59 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       return { ok: false, error: "stale-fence" } as const;
     const runId = runIdOfStream(command.stream);
     if (runId !== undefined) await prepare(runId);
-    return fence ? core.handleWorker(command, fence, request) : core.handle(command);
+    return lapsed(() =>
+      fence ? core.handleWorker(command, fence, request) : core.handle(command, undefined, request),
+    );
+  }
+
+  /**
+   * A fanout branch's command its branch no longer held the lease for by the time its transaction
+   * decided it (P2-R3a H9, P2-R3d H3): the run domain undid that transaction (`LeaseLapsed`), and
+   * it is answered as a stale fence, as core answers one. A worker's report or note this process
+   * couldn't decide for want of the run's pinned configuration (R3f M2) was undone the same way
+   * (`ConfigUnavailable`), and is answered `config-unavailable`: nothing recorded, no receipt, to
+   * be retried once the configuration loads.
+   */
+  async function lapsed<T>(work: () => Promise<T>) {
+    try {
+      return await work();
+    } catch (error) {
+      if (error instanceof LeaseLapsed) return { ok: false, error: "stale-fence" } as const;
+      if (error instanceof ConfigUnavailable)
+        return { ok: false, error: "config-unavailable" } as const;
+      throw error;
+    }
+  }
+
+  /**
+   * A fanout branch's outcome or blackboard note (P2-37), under the branch's own lease (P2-R3d
+   * H3). It is admitted in the transaction that records it, as a run's own lease admits its
+   * outcome: core reads the receipt first (an identical retry gets its first answer, even after
+   * the lease ended), then the branch lease's row (its exact fence, and its current expiry, which
+   * a renewal made meanwhile moved later), and the decider records it only while the run's branch
+   * still names that lease. Anything else is `stale-fence`, with nothing recorded and no receipt.
+   * Refused unless the fence is a branch lease of the command's run that names the command's
+   * branch, and the command's lease id names the fence's generation and epoch. `request`: as for
+   * `handle`.
+   */
+  async function handleBranch(command: Command<Json>, fence: Fence, request?: { digest: Sha256 }) {
+    const body = command.body as {
+      type?: unknown;
+      leaseId?: unknown;
+      stage?: { branch?: unknown };
+    };
+    if (
+      (body.type !== "agent_outcome" && body.type !== "blackboard_append") ||
+      !isBranchLease(fence.stream) ||
+      runStreamOfLease(fence.stream) !== command.stream ||
+      fence.stream !== `${command.stream}/${String(body.stage?.branch)}` ||
+      typeof body.leaseId !== "string" ||
+      !body.leaseId.endsWith(`:g${fence.generation}e${fence.epoch}`)
+    )
+      return { ok: false, error: "stale-fence" } as const;
+    const runId = runIdOfStream(command.stream);
+    if (runId !== undefined) await prepare(runId);
+    return lapsed(() => core.handleWorker(command, fence, request));
   }
 
   return {
@@ -353,6 +461,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     describe,
     prepare,
     handle,
+    handleBranch,
     config: (digest: string) => configs.get(digest),
     async active(): Promise<string[]> {
       return ((await core.projections("")).active as string[] | null) ?? [];

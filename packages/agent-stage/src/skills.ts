@@ -1,14 +1,17 @@
 /**
- * Text skills from a git catalog (architecture plan §5.7): each agent skill is
- * `<https repository URL>#<directory>@<full commit>`. Skills are fetched
- * outside the sandbox, before it starts, and rendered into the run's own
- * harness config directory (never the developer's).
+ * Skills for an agent stage (architecture plan §5.7), from two places:
+ *
+ * - the agent's own `skills`, each `<https repository URL>#<directory>@<full commit>`, fetched
+ *   with the host's git (`createGitSkillFetcher`);
+ * - the skills a `ResourceResolver` (`@agentrail/resources`) resolved for the run's profile: its
+ *   pinned bundle's skills and extra text skills from search, already checked against their
+ *   digests (`fromResolved`).
+ *
+ * Both are fetched outside the sandbox, before it starts, and rendered into the run's own harness
+ * config directory (never the developer's), one directory per skill name (`combineSkills`).
  */
-import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { ErrorInfo } from "@agentrail/contracts";
+import { type GitReaderOptions, openGitTree, type ResolvedSkill } from "@agentrail/resources";
 import type { Sandbox } from "@agentrail/sandbox";
 import type { Result } from "@agentrail/workflow";
 import { fail, messageOf, ok, type Step } from "./errors.ts";
@@ -32,7 +35,18 @@ export interface SkillFetcher {
   fetch(skill: SkillRef, signal: AbortSignal): Promise<Result<SkillFile[], ErrorInfo>>;
 }
 
-export type FetchedSkill = { skill: SkillRef; files: SkillFile[] };
+/** A skill a resolver resolved from a profile's catalog: pinned by its digest, not a commit. */
+export type CatalogSkillRef = {
+  /** `<namespace>/<name>@<version>`. */
+  ref: string;
+  id: string;
+  version: string;
+  digest: string;
+  /** The id's last segment: where the skill is rendered. */
+  name: string;
+};
+
+export type FetchedSkill = { skill: SkillRef | CatalogSkillRef; files: SkillFile[] };
 
 const REF = /^(https:\/\/\S+)#([^@\s]+)@([a-f0-9]{40}|[a-f0-9]{64})$/;
 export const MAX_SKILL_FILES = 200;
@@ -139,12 +153,62 @@ export async function renderSkills(
   }
 }
 
+// ─── Skills from a profile's resources ──────────────────────────────────────────────────────
+
+/**
+ * Skills a `ResourceResolver` resolved (a profile's bundle, extra text skills), as skills to
+ * render. The resolver has already checked their digests and paths; executables keep no mode in
+ * the sandbox, as with the agent's own skills.
+ */
+export function fromResolved(skills: readonly ResolvedSkill[]): FetchedSkill[] {
+  return skills.map((s) => ({
+    skill: {
+      ref: `${s.id}@${s.version}`,
+      id: s.id,
+      version: s.version,
+      digest: s.digest,
+      name: s.name,
+    },
+    files: s.files.map((f) => ({ path: f.path, content: f.content })),
+  }));
+}
+
+/**
+ * The skills to render, in order: the agent's own, then its profile's bundle, then extras. Each
+ * renders into a directory named after it, so two with one name are refused, never merged or
+ * overwritten.
+ */
+export function combineSkills(
+  ...groups: readonly (readonly FetchedSkill[])[]
+): Step<FetchedSkill[]> {
+  const out: FetchedSkill[] = [];
+  const by = new Map<string, string>();
+  for (const group of groups) {
+    for (const one of group) {
+      const earlier = by.get(one.skill.name);
+      if (earlier !== undefined) {
+        return fail(
+          "skill_invalid",
+          `two skills are named ${one.skill.name} (${earlier} and ${one.skill.ref}); rename one`,
+          false,
+        );
+      }
+      by.set(one.skill.name, one.skill.ref);
+      out.push(one);
+    }
+  }
+  return ok(out);
+}
+
 // ─── A fetcher over the host's git ────────────────────────────────────────────────────────────
 
 export type GitSkillFetcherOptions = {
   /** Default: `git` on PATH. */
   git?: string;
-  /** Rewrites a skill's URL before fetching, for mirrors and tests. */
+  /**
+   * Rewrites a skill's URL before fetching. Tests only: a profile's catalog and the offline
+   * mirror are `@agentrail/resources`' job, which checks digests.
+   */
   rewriteUrl?: (url: string) => string;
   /** Allow `file:` URLs after rewriting. Tests only. */
   allowFileUrls?: boolean;
@@ -152,131 +216,51 @@ export type GitSkillFetcherOptions = {
 };
 
 /**
- * Fetches a skill with the host's `git`: a bare repository in a temporary
- * directory, the one pinned commit, and the blobs under the directory read
- * with `cat-file`. Nothing from the repository is checked out or run, and
- * symlinks and submodules in the skill are refused.
+ * Fetches a skill with the host's `git`, through `@agentrail/resources`' reader: a bare
+ * repository in a temporary directory, the one pinned commit, and the blobs under the directory
+ * read with `cat-file`. Nothing from the repository is checked out or run, and symlinks and
+ * submodules in the skill are refused. Only https URLs are fetched (and `file:` when a test
+ * allows it): a local path is never read in place.
  */
 export function createGitSkillFetcher(options: GitSkillFetcherOptions = {}): SkillFetcher {
-  const gitBin = options.git ?? "git";
-  const env = {
-    PATH: process.env.PATH ?? "/usr/bin:/bin",
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_PROTOCOL_FROM_USER: "0",
+  const reader: GitReaderOptions = {
+    ...(options.git ? { git: options.git } : {}),
+    ...(options.allowFileUrls ? { allowFileUrls: true } : {}),
+    ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
   };
-  const run = (cwd: string, args: string[], signal: AbortSignal) =>
-    new Promise<{ code: number; stdout: Buffer; stderr: string }>((resolve) => {
-      execFile(
-        gitBin,
-        args,
-        {
-          cwd,
-          env,
-          signal,
-          encoding: "buffer",
-          maxBuffer: MAX_SKILL_BYTES * 2,
-          timeout: options.timeoutMs ?? 120_000,
-          killSignal: "SIGKILL",
-        },
-        (error, stdout, stderr) => {
-          const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
-          resolve({ code, stdout, stderr: stderr.toString("utf8") });
-        },
-      );
-    });
   return {
     async fetch(skill, signal) {
       const url = options.rewriteUrl ? options.rewriteUrl(skill.url) : skill.url;
-      const scheme = url.startsWith("https://")
-        ? "https"
-        : url.startsWith("file://") && options.allowFileUrls
-          ? "file"
-          : undefined;
-      if (!scheme) {
+      // The reader also reads absolute paths in place; a skill URL is never one.
+      if (!url.startsWith("https://") && !(url.startsWith("file://") && options.allowFileUrls)) {
         return {
           ok: false,
           error: { code: "skill_invalid", message: "only https skill URLs are fetched" },
         };
       }
-      const dir = await mkdtemp(join(tmpdir(), "agentrail-skill-"));
+      const opened = await openGitTree(url, skill.commit, reader, signal);
+      if (!opened.ok) return { ok: false, error: skillError(opened.error) };
       try {
-        const protocol = [
-          "-c",
-          "protocol.allow=never",
-          "-c",
-          `protocol.${scheme}.allow=always`,
-          "-c",
-          "http.followRedirects=false",
-        ];
-        const format = skill.commit.length === 64 ? "sha256" : "sha1";
-        const init = await run(
-          dir,
-          ["init", "-q", "--bare", "--template=", `--object-format=${format}`, "."],
-          signal,
-        );
-        if (init.code !== 0)
-          return { ok: false, error: { code: "skill_fetch_failed", message: "git init failed" } };
-        const fetched = await run(
-          dir,
-          [...protocol, "fetch", "-q", "--depth=1", "--no-tags", url, skill.commit],
-          signal,
-        );
-        if (fetched.code !== 0) {
-          return {
-            ok: false,
-            error: { code: "skill_fetch_failed", message: `can't fetch ${skill.commit}` },
-          };
-        }
-        const listed = await run(
-          dir,
-          ["ls-tree", "-r", "-z", "--full-tree", skill.commit, "--", `${skill.directory}/`],
-          signal,
-        );
-        if (listed.code !== 0)
-          return {
-            ok: false,
-            error: { code: "skill_invalid", message: `no directory ${skill.directory}` },
-          };
-        const files: SkillFile[] = [];
-        for (const entry of listed.stdout.toString("utf8").split("\0").filter(Boolean)) {
-          const tab = entry.indexOf("\t");
-          const [mode, type, object] = entry.slice(0, tab).split(" ") as [string, string, string];
-          const path = entry.slice(tab + 1).slice(skill.directory.length + 1);
-          if (type !== "blob" || mode === "120000") {
-            return {
-              ok: false,
-              error: {
-                code: "skill_invalid",
-                message: `${path} is a ${mode === "120000" ? "symlink" : type}; skills hold plain files only`,
-              },
-            };
-          }
-          if (files.length >= MAX_SKILL_FILES) {
-            return {
-              ok: false,
-              error: { code: "skill_invalid", message: `more than ${MAX_SKILL_FILES} files` },
-            };
-          }
-          const blob = await run(dir, ["cat-file", "blob", object], signal);
-          if (blob.code !== 0)
-            return {
-              ok: false,
-              error: { code: "skill_fetch_failed", message: `can't read ${path}` },
-            };
-          files.push({ path, content: new Uint8Array(blob.stdout) });
-        }
-        if (files.length === 0) {
+        const files = await opened.value.files(skill.directory, signal);
+        if (!files.ok) return { ok: false, error: skillError(files.error) };
+        if (files.value.length === 0) {
           return {
             ok: false,
             error: { code: "skill_invalid", message: `no files under ${skill.directory}` },
           };
         }
-        return { ok: true, value: files };
+        return { ok: true, value: files.value.map((f) => ({ path: f.path, content: f.content })) };
       } finally {
-        await rm(dir, { recursive: true, force: true });
+        await opened.value.close();
       }
     },
+  };
+}
+
+/** The reader's errors as a skill fetch's: unreachable is retryable, the rest is the skill's. */
+function skillError(error: { code: string; message: string }): ErrorInfo {
+  return {
+    code: error.code === "resource_unavailable" ? "skill_fetch_failed" : "skill_invalid",
+    message: error.message,
   };
 }

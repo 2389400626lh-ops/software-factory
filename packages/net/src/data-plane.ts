@@ -8,6 +8,12 @@ export interface DataPlaneRequest {
   modelTarget: string;
   /** Stable coordinator and store identity, required again when reclaiming the plane. */
   owner?: string;
+  /**
+   * The MCP gateway's loopback TLS front (P2-F48): a worker's `/mcp` goes there, its certificate
+   * pinned, under the lease grant that names its bearer. Absent: `/mcp` is 404. An older
+   * factory-net refuses the field.
+   */
+  mcp?: { port: number; serverName: string; caPem: string };
 }
 
 /** One lease's relay access, bound to the stable node ID returned by WhoIs. */
@@ -20,6 +26,8 @@ export interface DataPlaneGrant {
   maxExpiresAt?: number;
   gitSessionId?: string;
   modelToken?: string;
+  /** The lease's MCP run token (P2-F48): `/mcp` is forwarded only with exactly this bearer. */
+  mcpToken?: string;
 }
 
 /** Readiness line emitted by factory-net relay on stdout. */

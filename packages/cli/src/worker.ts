@@ -8,6 +8,16 @@
  * | its outbox | `fileOutbox` in the state directory: a report waits there while the coordinator is unreachable, and is sent again byte for byte |
  * | agent stages | the same lane executor as `factory up --agents` (up-executor.ts), with the lease's model token from the assignment, and the lease's git session through the runner |
  * | sandboxes | Docker through the egress gateway, SSH pools, or the local provider behind `--dev-unsafe-local-sandbox` (up-sandboxes.ts) |
+ * | MCP | worker-mcp.ts (P2-F48): each lease's run token for the coordinator's MCP gateway, from its assignment, added outside the Docker sandbox by this host's front, which forwards through the relay (or, on the coordinator's host, to the gateway's own front) |
+ *
+ * **Per-lease access** (Wave 3c, P2-R3d H2 and M5). With several slots, a fanout's sibling branches
+ * can run here at once under one stage id and attempt number. Each lease's model token and MCP hold
+ * are kept by the exact lease id and fence its claim returned, and an attempt reaches them only
+ * through the lease the runner assigned it (`AgentStageHooks.lease`), so one branch never gets
+ * another's, and one ending or renewing leaves the others alone. Their deadline is the runner's own
+ * (`leaseDeadline`, worker-deadline.ts): from each claim's and renewal's send time, less the
+ * margin, on both of the clocks the runner is given, so neither outlives the lease the runner
+ * works under. An MCP lane also ends with its attempt's signal.
  *
  * It holds no forge credential and no model key: each lease's git session and model token are
  * minted by the coordinator and lapse with the lease, on the clocks of the processes that enforce
@@ -36,16 +46,21 @@ import {
   type PeerTransport,
   tailnetTransport,
   unixTransport,
+  type WorkerAttemptAccess,
   workerClient,
 } from "@agentrail/sync";
 import { directoryBlobStore } from "@agentrail/verify";
 import {
   type AgentStageExecutor,
+  type AgentStageHooks,
   type AgentStageRequest,
   type BlobStore,
   createWorkerRunner,
   fileOutbox,
   type GitProxy,
+  instant,
+  type LeaseDeadline,
+  leaseDeadline,
   type WorkerClocks,
   type WorkerRunner,
   type WorkerService,
@@ -58,6 +73,16 @@ import { laneExecutor } from "./up-executor.ts";
 import { type AgentSandboxes, agentSandboxes } from "./up-sandboxes.ts";
 import { showAddress } from "./up-serve-workers.ts";
 import type { WorkerArgs } from "./worker-args.ts";
+import {
+  leaseKey,
+  openWorkerMcp,
+  type WorkerMcp,
+  type WorkerMcpLane,
+  type WorkerMcpRoute,
+} from "./worker-mcp.ts";
+
+/** The lease the runner assigned an attempt (`AgentStageHooks.lease`). */
+export type WorkerLease = AgentStageHooks["lease"];
 
 /** What the executor is built from, for a runtime that replaces it (tests). */
 export type WorkerExecutorContext = {
@@ -66,10 +91,19 @@ export type WorkerExecutorContext = {
   git: GitProxy;
   /** Local first, then the coordinator, under the lease whose request names the blob. */
   blobs: BlobStore;
-  /** The lease's model token, from its assignment. */
-  token(request: AgentStageRequest): string | undefined;
+  /**
+   * The model token of exactly `lease` (the attempt's `hooks.lease`), from its assignment, while
+   * the lease is live on this host; undefined without one.
+   */
+  token(lease: WorkerLease): string | undefined;
   /** The model proxy as this host reaches it, when an attempt starts. */
   modelProxyUrl(): string | undefined;
+  /**
+   * The MCP lane of exactly `lease` (P2-F48), when this worker offers MCP: the binding its
+   * sandbox gets on this host's front, closed when `signal` (the attempt's) aborts. Throws when
+   * the lease holds no MCP access, or no longer. Close it when the attempt ends.
+   */
+  mcp?(lease: WorkerLease, signal: AbortSignal): WorkerMcpLane;
 };
 
 /** What tests replace. Everything has a production default. */
@@ -84,6 +118,12 @@ export type WorkerRuntime = {
   executor?: (context: WorkerExecutorContext) => AgentStageExecutor;
   /** The sandbox providers this worker offers, when `executor` replaces the agent stage. */
   providers?: string[];
+  /**
+   * Whether this worker offers MCP (P2-F48). Default: when its Docker egress gateway's sandboxes
+   * are among its providers (`AgentSandboxes.useMcp`), with a route to the coordinator's gateway
+   * (its Unix socket, or `--relay`). Tests with a scripted executor pass `true`.
+   */
+  mcp?: boolean;
   /** The Docker egress gateway's sandboxes (bin.ts passes `dockerGatewaySandboxes()`). */
   gateway?: AgentSandboxes;
   localProvider?: SandboxProvider;
@@ -93,6 +133,10 @@ export type WorkerRuntime = {
   transport?: PeerTransport;
   /** factory-net's API (tests). Default: a client on `--tailnet-socket`. */
   net?: Pick<NetClient, "fetch" | "status">;
+  /**
+   * The clocks the runner times each lease on, and this host's per-lease access with it (its model
+   * token and MCP front). Default `Date.now` and `performance.now`.
+   */
   clocks?: WorkerClocks;
   /** How long a claim waits at the coordinator (default 25 s). */
   claimWaitMs?: number;
@@ -143,8 +187,15 @@ function unixNode(stateDir: string, node: string | undefined, host: () => string
   return chosen;
 }
 
-const attemptKey = (r: { runId: string; stage: { id: string; attempt: number } }) =>
-  `${r.runId}\u0000${r.stage.id}\u0000${r.stage.attempt}`;
+/** What this host keeps for one lease, by its exact id and fence, until the lease ends here. */
+type LeaseHeld = {
+  leaseId: string;
+  fence: Fence;
+  /** The runner's deadline for it, from its claim's send and its renewals'. */
+  deadline: LeaseDeadline;
+  model?: string;
+};
+
 const sameFence = (a: Fence, b: Fence) =>
   a.stream === b.stream &&
   a.holder === b.holder &&
@@ -199,12 +250,29 @@ export async function startWorker(
       message: "a worker reaches its coordinator over a Unix socket or the tailnet",
     };
 
-  // The worker protocol, with the lease's model token kept for its attempt.
+  // The worker protocol, with each lease's access kept for its attempt, by the exact lease.
   const client = workerClient({ transport, coordinator });
-  const tokens = new Map<string, { token: string; fence: Fence }>();
+  // The runner's clocks, which this host's lease deadlines are on too.
+  const clocks: WorkerClocks = rt.clocks ?? {
+    wall: () => Date.now(),
+    monotonic: () => performance.now(),
+  };
+  const at = () => instant(clocks);
+  const leases = new Map<string, LeaseHeld>();
+  const heldBy = (fence: Fence) => [...leases.values()].filter((h) => sameFence(h.fence, fence));
+  /** The lease the runner assigned, while it is live on this host. */
+  const liveLease = (lease: WorkerLease) => {
+    const held = lease ? leases.get(leaseKey(lease)) : undefined;
+    return held && !held.deadline.passed(at()) ? held : undefined;
+  };
   let welcomed: WorkerWelcome | undefined;
+  /** The runner (built below, once its executor is). */
+  let runner: WorkerRunner | undefined;
+  /** This host's MCP front, when it offers MCP (opened below, before the first hello). */
+  let mcp: WorkerMcp | undefined;
   const forget = (fence: Fence) => {
-    for (const [key, held] of tokens) if (sameFence(held.fence, fence)) tokens.delete(key);
+    for (const held of heldBy(fence)) leases.delete(leaseKey(held));
+    mcp?.forget(fence);
   };
   const service: WorkerService = {
     async hello(worker, hello) {
@@ -215,7 +283,7 @@ export async function startWorker(
         if (first) {
           if (args.readyJson)
             rt.out(
-              `${JSON.stringify({ event: "ready", node, coordinator: r.value.coordinator, pools: r.value.pools, version: VERSION })}\n`,
+              `${JSON.stringify({ event: "ready", node, coordinator: r.value.coordinator, pools: r.value.pools, version: VERSION, ...(mcp ? { mcp: true } : {}) })}\n`,
             );
           rt.out(
             `factory worker: ${node} follows ${r.value.coordinator} at ${showAddress(coordinator)}, serving ${r.value.pools.join(", ")}${r.value.tags.length ? ` (tags ${r.value.tags.join(", ")})` : ""}\n`,
@@ -225,20 +293,51 @@ export async function startWorker(
       return r;
     },
     async claim(worker, claim, signal) {
+      // The runner reads its clocks just before it calls this, in the same synchronous step: this
+      // reading is its send time to within microseconds, so the deadline below is the runner's.
+      const sent = at();
       const r = await client.claim(worker, claim, signal);
+      // A lease that lapsed here and runs no attempt (a claim never confirmed) is of no use any
+      // more. One still running keeps its record until its report, so it says it lapsed.
+      const running = new Set(runner?.running().map((a) => a.leaseId));
+      for (const [key, held] of leases)
+        if (!running.has(held.leaseId) && held.deadline.passed(sent)) leases.delete(key);
       if (r.ok && r.value) {
-        const { request, access, lease } = r.value;
-        if (access.model)
-          tokens.set(attemptKey(request), { token: access.model.token, fence: lease.fence });
+        const { request, lease } = r.value;
+        const access: WorkerAttemptAccess = r.value.access;
+        // The runner's deadline for this assignment: the send plus the smaller of what the lease
+        // has and its TTL, less the margin, on both clocks. A replayed claim (its first reply came
+        // late) replaces it, as the runner's does.
+        const deadline = leaseDeadline(lease, sent, sent);
+        const held: LeaseHeld = {
+          leaseId: lease.leaseId,
+          fence: { ...lease.fence },
+          deadline,
+          ...(access.model ? { model: access.model.token } : {}),
+        };
+        leases.set(leaseKey(held), held);
+        if (access.mcp) mcp?.hold(held, access.mcp, deadline);
         rt.out(
           `factory worker: running ${request.runId} ${request.stage.id} attempt ${request.stage.attempt} (lease ${lease.leaseId})\n`,
         );
       }
       return r;
     },
-    renew: (worker, fence) => client.renew(worker, fence),
+    async renew(worker, fence) {
+      // As the runner does: a reply to this renewal moves the deadline from its send time.
+      const sentAt = at();
+      const sent = heldBy(fence).map((held) => ({ held, n: held.deadline.sent(sentAt) }));
+      const r = await client.renew(worker, fence);
+      if (r.ok) {
+        const answered = at();
+        for (const { held, n } of sent) held.deadline.renewed(n, answered, r.value.ttlMs);
+      } else if (r.error.code === "stale_fence" || r.error.code === "not_allowed") forget(fence);
+      return r;
+    },
     pushes: (worker, fence) => client.pushes(worker, fence),
     async report(worker, fence, report) {
+      // The attempt is over: its MCP token isn't needed for its report, or ever again.
+      mcp?.forget(fence);
       const r = await client.report(worker, fence, report);
       if (r.ok || r.error.code !== "unavailable") forget(fence);
       if (r.ok)
@@ -265,7 +364,6 @@ export async function startWorker(
 
   const local = directoryBlobStore(join(stateDir, "blobs"));
   const remote = leaseBlobs({ transport, coordinator });
-  let runner: WorkerRunner | undefined;
   const runnerOf = () => {
     if (!runner) throw new Error("the worker runner isn't built yet");
     return runner;
@@ -280,27 +378,36 @@ export async function startWorker(
     put: (content, mediaType) => (runnerOf().blobs() ?? local).put(content, mediaType),
     get: (hash) => (runnerOf().blobs() ?? local).get(hash),
   };
-  const context: WorkerExecutorContext = {
-    node,
-    git,
-    blobs,
-    token: (request) => tokens.get(attemptKey(request))?.token,
-    modelProxyUrl,
-  };
-
   const sandboxes = agentSandboxes({
     devLocal: args.devUnsafeLocalSandbox === true,
     ...(rt.gateway ? { gateway: rt.gateway } : {}),
     env,
     ...(rt.localProvider ? { localProvider: rt.localProvider } : {}),
   });
-  const executor: AgentStageExecutor =
-    rt.executor?.(context) ??
+  const context: WorkerExecutorContext = {
+    node,
+    git,
+    blobs,
+    token: (lease) => liveLease(lease)?.model,
+    modelProxyUrl,
+    mcp(lease, signal) {
+      if (!mcp) throw new Error("this worker doesn't offer MCP");
+      if (!lease) throw new Error("the attempt names no lease");
+      if (!liveLease(lease)) {
+        if (leases.has(leaseKey(lease)))
+          throw new Error("the lease's MCP access has lapsed on this host");
+        throw new Error("the coordinator granted this lease no MCP access");
+      }
+      return mcp.lane(lease, signal);
+    },
+  };
+  /** The production executor for one attempt, its access bound to the lease the runner assigned. */
+  const leaseExecutor = (lease: WorkerLease): AgentStageExecutor =>
     laneExecutor({
       sandboxes,
       modelProxyUrl,
-      async token(request) {
-        const token = context.token(request);
+      async token() {
+        const token = context.token(lease);
         if (!token) throw new Error("the coordinator granted this lease no model token");
         return token;
       },
@@ -315,7 +422,23 @@ export async function startWorker(
         skills: rt.skills ?? createGitSkillFetcher(),
       } satisfies Omit<AgentStageDeps, "sandboxes" | "modelProxyUrl" | "egress" | "harnesses">,
       ...(rt.harnesses ? { harnesses: rt.harnesses } : {}),
+      // An attempt whose profile names MCP servers gets its lease's lane, or fails: it never runs
+      // without the tools its profile names (P2-R3a H1). The lane ends with the attempt's signal.
+      async mcp(request, laneSandboxes, signal) {
+        if (!request.profile?.spec.mcp?.length) return undefined;
+        const lane = context.mcp?.(lease, signal);
+        if (!lane) return undefined;
+        try {
+          return { deps: lane.sandboxDeps(laneSandboxes), close: () => lane.close() };
+        } catch (error) {
+          lane.close();
+          throw error;
+        }
+      },
     });
+  const executor: AgentStageExecutor = rt.executor?.(context) ?? {
+    run: (request, hooks) => leaseExecutor(hooks.lease).run(request, hooks),
+  };
   const providers = [...(rt.executor ? (rt.providers ?? sandboxes.types) : sandboxes.types)];
   if (providers.length === 0) {
     await sandboxes.close?.();
@@ -330,6 +453,24 @@ export async function startWorker(
       "factory worker: --dev-unsafe-local-sandbox: agents run on this machine without isolation, as you, with your files and network. Use it only for development.\n",
     );
 
+  // MCP (P2-F48): this host's front, before the first hello, which says so, and before any lane.
+  const route: WorkerMcpRoute | undefined =
+    coordinator.transport === "unix"
+      ? { loopback: true }
+      : args.relay
+        ? { relay: args.relay }
+        : undefined;
+  if (route && (rt.mcp ?? sandboxes.useMcp !== undefined))
+    try {
+      mcp = await openWorkerMcp({ stateDir, route, clocks });
+      sandboxes.useMcp?.({ gateway: mcp.gateway, resolveSecret: mcp.resolveSecret });
+    } catch (error) {
+      mcp = undefined;
+      rt.err(
+        `factory worker: MCP is off on this worker: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
+
   runner = createWorkerRunner({
     service,
     worker: node,
@@ -341,20 +482,23 @@ export async function startWorker(
       providers,
       harnesses: HARNESSES,
       capacity: { agents: args.capacity },
+      ...(mcp ? { mcp: true } : {}),
     },
     outbox: fileOutbox(join(stateDir, "outbox")),
     leaseBlobs: { local, remote },
     ...(args.relay
       ? { gitRemote: (url: string) => relayGitRemote(url, args.relay as string) }
       : {}),
-    ...(rt.clocks ? { clocks: rt.clocks } : {}),
+    clocks,
     ...(rt.claimWaitMs === undefined ? {} : { claimWaitMs: rt.claimWaitMs }),
     ...(rt.retryMs === undefined ? {} : { retryMs: rt.retryMs }),
     onError: (error) =>
       rt.err(`factory worker: ${error instanceof Error ? error.message : String(error)}\n`),
   });
   const stop = new AbortController();
-  const done = runner.run(stop.signal).finally(() => sandboxes.close?.());
+  const done = runner
+    .run(stop.signal)
+    .finally(() => Promise.allSettled([sandboxes.close?.(), mcp?.close()]));
   let closing: Promise<void> | undefined;
   return {
     ok: true,

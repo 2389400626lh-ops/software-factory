@@ -9,12 +9,24 @@
 import type {
   ActionRefusal,
   Binding,
+  ConnectionsResponse,
+  ContextRecordChange,
+  ContextRecordCreate,
+  ContextRecordKind,
+  ContextRecordResponse,
+  ContextScope,
+  ContextSearchResponse,
+  ContextWriteResponse,
   CostEstimate,
   DirectoryResponse,
   LedgerEntry,
   NodeSummary,
   NodeView,
   PlanComment,
+  PushKeyResponse,
+  PushRegistrationResponse,
+  PushSubscriptionRequest,
+  Sha256,
   WorkflowsResponse,
   WorkItem,
   WorkItemCreateRequest,
@@ -215,7 +227,96 @@ export interface FactoryClient {
   getDirectory(): Promise<Result<DirectoryResponse>>;
   /** Team mode, maintainers: the workers and replicas the coordinator knows, live */
   listNodes(): Promise<Result<NodeSummary[]>>;
+
+  // Phase 2 Wave 3: connections, web push and context records. Push and context are team mode
+  // only: solo mode answers `NO_TEAM` and shows none of them. Connections work in solo mode too
+  // (Wave 3b, P2-F57), where the owner on loopback connects for this machine's runs.
+
+  /**
+   * The MCP servers this factory can connect, and the viewer's and the team's connections.
+   * `NO_MCP` when the factory has none configured (404).
+   */
+  listConnections(): Promise<Result<ConnectionsResponse>>;
+  /**
+   * Connects `server` for the viewer (`own`) or the team (`team`), in the browser or with a
+   * device code. `onPrompt` gets the link to open (and the code to enter) as soon as the server
+   * sends it; the promise settles when the flow ends: connected, refused, failed or aborted.
+   */
+  connect(
+    request: ConnectRequest,
+    onPrompt: (prompt: ConnectPrompt) => void,
+    signal?: AbortSignal,
+  ): Promise<Result>;
+  /** The coordinator's VAPID public key; fails with `PUSH_OFF` when web push is off */
+  pushKey(): Promise<Result<PushKeyResponse>>;
+  /** Registers this browser's push subscription for the viewer */
+  registerPush(subscription: PushSubscriptionRequest): Promise<Result<PushRegistrationResponse>>;
+  /** Removes one of the viewer's push registrations; one already gone counts as removed */
+  unregisterPush(registrationId: string): Promise<Result>;
+  searchContext(query: ContextQuery): Promise<Result<ContextSearchResponse>>;
+  /** One record with its revisions; `ok: false` with `NOT_FOUND` when there is none */
+  getContextRecord(id: string): Promise<Result<ContextRecordResponse>>;
+  createContextRecord(request: ContextRecordCreate): Promise<ContextWrite>;
+  /** Revise or retire, naming the digest the person read; `stale` when it is no longer current */
+  changeContextRecord(id: string, change: ContextRecordChange): Promise<ContextWrite>;
 }
+
+/** What a connect call asks for (`TEAM_API_ROUTES.connect`'s `:server`, `:scope` and `:flow`). */
+export type ConnectRequest = {
+  server: string;
+  /** The viewer's own connection, or the team's (`connections.manage`) */
+  scope: "own" | "team";
+  /** A link to open here, or a code to enter on any device */
+  flow: "browser" | "device";
+};
+
+/** Open `url`; with the device flow, enter `userCode` there. */
+export type ConnectPrompt = { url: string; userCode?: string };
+
+/** A context search (`TEAM_API_ROUTES.context`'s query). */
+export type ContextQuery = {
+  kind?: ContextRecordKind[];
+  path?: string[];
+  tag?: string[];
+  repo?: string;
+  level?: ContextScope["level"];
+  run?: string;
+  /** Words */
+  q?: string;
+  /** Include retired records */
+  retired?: boolean;
+  /** Include superseded records */
+  superseded?: boolean;
+  limit?: number;
+  cursor?: string;
+};
+
+/**
+ * A context write's answer. `stale` carries the current digest when the record changed since the
+ * person read it (409 `stale_revision`): nothing was written.
+ */
+export type ContextWrite =
+  | { ok: true; value: ContextWriteResponse }
+  | { ok: false; error: string; stale?: { current: Sha256 } };
+
+/**
+ * Why a browser sign-in was refused (403 on `connect`'s `browser` flow, Wave 3b): the sign-in
+ * returns to the coordinator's own loopback, so only a caller on the factory's machine may use it.
+ * Everyone else uses the device flow.
+ */
+export const BROWSER_FLOW_REFUSED =
+  "Signing in in this browser works only on the factory's own machine: the sign-in returns to an address only that machine can reach. Use a code instead: open the link on any device and enter the code.";
+
+/** Why there is no web push here: the server has it off (404 on `pushKey`). */
+export const PUSH_OFF = "Web push is off on this factory: its operator hasn't given it a VAPID key";
+
+export const NOT_FOUND = "Not found";
+
+/**
+ * Why there are no connections here: the factory has no MCP servers configured (404 on
+ * `connections`), so its broker isn't running.
+ */
+export const NO_MCP = "This factory has no MCP servers configured";
 
 /** What the team calls answer in solo mode, where there is no team. */
 export const NO_TEAM = "This factory runs solo: it has no team. `factory team init` starts one.";

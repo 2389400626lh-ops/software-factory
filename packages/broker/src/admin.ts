@@ -16,7 +16,7 @@ export type AdminCommand =
         /** That token's `exp`, epoch seconds. */
         readonly exp: number;
         readonly lease?: BrokerLease;
-        /** The subject whose connections the run uses: `bot:<team>`. */
+        /** The run's default grant subject: `bot:<team>`. */
         readonly actor: string;
         /**
          * The upstream connections the run needs, each with the scopes its
@@ -42,6 +42,8 @@ export interface RequiredConnection {
   /** The upstream MCP server's canonical URI. */
   readonly resource: string;
   readonly scopes: readonly string[];
+  /** The grant to check for this resource. Absent means the run's actor. */
+  readonly subject?: string;
 }
 
 /** What a run token's `allowed` claim needs connected: the `resources` of its `run.start`. */
@@ -51,6 +53,7 @@ export function requiredConnections(
   return Object.values(allowed).map((server) => ({
     resource: server.resource,
     scopes: [...server.scopes],
+    ...(server.subject !== undefined && { subject: server.subject }),
   }));
 }
 
@@ -157,10 +160,11 @@ function parseCommand(payload: JWTPayload): AdminCommand | undefined {
   const required: RequiredConnection[] = [];
   for (const entry of resources) {
     if (typeof entry !== "object" || entry === null) return undefined;
-    const { resource, scopes } = entry as Record<string, unknown>;
+    const { resource, scopes, subject } = entry as Record<string, unknown>;
     if (!isAbsoluteUri(resource)) return undefined;
     if (!Array.isArray(scopes) || !scopes.every(isScopeToken)) return undefined;
-    required.push({ resource, scopes });
+    if (subject !== undefined && (typeof subject !== "string" || subject === "")) return undefined;
+    required.push({ resource, scopes, ...(subject !== undefined && { subject }) });
   }
   let lease: BrokerLease | undefined;
   if (fields.lease !== undefined) {

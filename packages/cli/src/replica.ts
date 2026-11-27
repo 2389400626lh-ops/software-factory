@@ -7,8 +7,8 @@
  * | the copy | `replicaLog` over `sqliteReplicaStore` (@agentrail/sync): each commit ingested in one transaction, its chain and writer checked; a store holding anything else is refused, never adopted |
  * | following | `replicator`: hello, then the commits after the last one held, long-polled; it binds the authority it first sees and stops on a fork or `ahead` until `--rebuild` |
  * | blobs | `replicaBlobs`: the local cache, then the coordinator's sync route, each checked against its hash; a pinned run's blobs are fetched as their commits arrive |
- * | the domain | the run and directory domains in one engine (`composeDomains`), so the replica holds the directory's projection beside the runs' |
- * | serving | the replica's server (P2-21, `packages/server`): the owner socket in the state directory and `factory login` sessions, read-only, 503 `replica_syncing` until the baseline. Passed in as `ReplicaRuntime.serve`; without it the replica copies and serves nothing |
+ * | the domain | the run, directory and context domains in one engine (`composeDomains`), so the replica holds the directory's projection beside the runs', and ingests the team's context records (P2-38) |
+ * | serving | the replica's server (P2-21, `packages/server`): the owner socket in the state directory and `factory login` sessions, read-only, 503 `replica_syncing` until the baseline, with context reads over the copy (P2-38). Passed in as `ReplicaRuntime.serve`; without it the replica copies and serves nothing |
  *
  * **A cold start offline** (P2-R2a M9). A tailnet replica's node id is its factory-net host name,
  * which factory-net reports only while it is on the tailnet. The replica keeps the name it joined
@@ -64,15 +64,23 @@ import { VERSION } from "./main.ts";
 import { readDeviceProfile } from "./node.ts";
 import type { ReplicaArgs } from "./replica-args.ts";
 import { defaultStateDir } from "./up.ts";
+import { replicaContext, replicaContextDomain } from "./up-context.ts";
 import { showAddress } from "./up-serve-workers.ts";
 
 /**
  * The domains a team's log is made of, for a replica's engine: the run domain (every catalog
- * event, as the coordinator's run engine accepts them) and the directory (`directory` stream).
+ * event, as the coordinator's run engine accepts them), the directory (`directory` stream) and
+ * the team's context records (`context:` streams; without it a replica refuses them as
+ * `invalid-event`).
  * A replica decides nothing, so the run domain's policies are never consulted; its projections
  * fold what it ingests.
  */
 export function replicaDomain(): Domain<Json, Views> {
+  return composeDomains(replicaRoutes());
+}
+
+/** `replicaDomain`'s members, by stream prefix. */
+export function replicaRoutes() {
   const nobody = { kind: "system", id: "replica", displayName: "replica" } as never;
   const run = runDomain({
     configs: new Map(),
@@ -82,10 +90,11 @@ export function replicaDomain(): Domain<Json, Views> {
     effectors: { requiresApproval: () => undefined },
     identity: { owner: nobody, agent: nobody },
   });
-  return composeDomains([
+  return [
     { prefix: "", domain: run },
     { prefix: "directory", domain: directoryDomain() },
-  ]);
+    replicaContextDomain(),
+  ];
 }
 
 /** What the replica's server is given (P2-21's replica mode). */
@@ -205,6 +214,8 @@ export function replicaServer(options: {
         webDir: options.webDir,
         blobs: input.blobs,
         ownerSocket: input.ownerSocket,
+        // One context reader for the process, over the store the server reads.
+        context: { service: replicaContext(input.store) },
         team: {
           node: input.node,
           directory: async () => (await views.projections("directory")).directory ?? null,

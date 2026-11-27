@@ -98,7 +98,9 @@ type Attempt = {
   done: Promise<void>;
 };
 
-const same = (a: StageInstance, b: StageInstance) => a.id === b.id && a.attempt === b.attempt;
+/** The same attempt: a fanout's branches share a stage id and may share an attempt number. */
+const same = (a: StageInstance, b: StageInstance) =>
+  a.id === b.id && a.attempt === b.attempt && a.branch === b.branch;
 const RETRY_CAP_MS = 30_000;
 
 export function createWorkerRunner(options: WorkerRunnerOptions) {
@@ -285,6 +287,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
         signal: attempt.controller.signal,
         heartbeatMs: lease.heartbeatMs,
         heartbeat: () => renew(attempt),
+        lease: { leaseId: lease.leaseId, fence: lease.fence },
       });
     } catch (error) {
       outcome = {
@@ -544,9 +547,14 @@ export function createWorkerRunner(options: WorkerRunnerOptions) {
     },
     /** Stops every attempt and hands its lease back (shutdown). */
     stop,
-    /** Stops one attempt that is no longer its run's (a cancel); it reports what it has. */
+    /**
+     * Stops one attempt that is no longer its run's (a cancel); it reports what it has. Its lease
+     * is no longer the run's, so a refusal of that report is expected, as after a refused renewal:
+     * a canceled branch's report is refused, since its branch holds no lease (P2-R3d H3).
+     */
     abort(leaseId: string) {
-      attempts.get(leaseId)?.controller.abort();
+      const attempt = attempts.get(leaseId);
+      if (attempt) lose(attempt);
     },
     /** The attempts running here. */
     running(): { leaseId: string; runId: string; stage: StageInstance; aborted: boolean }[] {

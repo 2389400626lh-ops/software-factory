@@ -4,6 +4,8 @@ import { type ConnectRuntime, connectOAuth } from "./oauth-onboarding.ts";
 
 export interface ConnectionHost extends Omit<ConnectRuntime, "prompt" | "signal"> {
   servers: ReadonlyMap<string, Provider>;
+  /** On the solo owner's loopback listener, both scopes use the team bot. */
+  solo?: boolean;
   /** Resolve from the authenticated request at the coordinator. Refuse with undefined.
    * For a personal connection return the caller's own user subject. For a team
    * connection return its configured bot subject. Re-read privileges at commit. */
@@ -13,19 +15,24 @@ export interface ConnectionHost extends Omit<ConnectRuntime, "prompt" | "signal"
   ): Promise<string | undefined>;
 }
 
-/** Mount POST connections on the authenticated owner socket. Publish GET metadata at clientUrl. */
+/** Where the coordinator's API serves `connectionHandler`: `TEAM_API_ROUTES.connect`. */
+export const CONNECT_ROUTE =
+  /^\/api\/v0\/connections\/([a-z][a-z0-9-]{0,62})\/(own|team)\/(browser|device)$/;
+
+/**
+ * POST `TEAM_API_ROUTES.connect` (`/api/v0/connections/:server/:scope/:flow`), mounted by the
+ * coordinator's server behind its authentication (P2-38). Publish GET metadata at clientUrl.
+ */
 export function connectionHandler(host: ConnectionHost) {
   return async (req: Request): Promise<Response> => {
     if (req.method === "GET" && req.url === host.clientUrl)
       return jsonResponse(200, clientMetadataDocument(host.clientUrl, host.key));
-    const match = /^\/api\/connections\/([a-z][a-z0-9-]{0,62})\/(own|team)\/(browser|device)$/.exec(
-      new URL(req.url).pathname,
-    );
+    const match = CONNECT_ROUTE.exec(new URL(req.url).pathname);
     if (req.method !== "POST" || !match) return jsonResponse(404, { error: "not_found" });
     const team = match[2] === "team";
     const permission = team ? "connections.manage" : "work_items.create";
     const subject = await host.authorize(req, permission);
-    if (!subject?.startsWith(team ? "bot:" : "user:"))
+    if (!subject?.startsWith(team || host.solo ? "bot:" : "user:"))
       return jsonResponse(403, { error: "forbidden" });
     const config = host.servers.get(match[1] as string);
     if (!config) return jsonResponse(404, { error: "unknown_server" });

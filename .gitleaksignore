@@ -5,3 +5,11 @@
 # inputs to the error scrubber's test, which checks they are redacted (P1-F4, APP-01).
 5cd7ac57c00b7ec926191bdfaec10c62df19a8a1:packages/github-app/test/diagnostics.test.ts:jwt:59
 5cd7ac57c00b7ec926191bdfaec10c62df19a8a1:packages/github-app/test/diagnostics.test.ts:private-key:60
+# Base64 of "test-token-vault": a fake vault key in the credential store's tests (P2-39).
+2262dd532ab9dc0430836efeb04003ecf789debf:packages/cli/test/up-integrations.test.ts:generic-api-key:31
+2262dd532ab9dc0430836efeb04003ecf789debf:packages/cli/test/up-integrations.test.ts:generic-api-key:64
+# A forged unsigned JWT ({"alg":"none"}.{"sub":"attacker"}.signature) that the red team's MCP
+# attack sends as its own bearer, to check the gateway ignores it (P2-35).
+921dafe77b3ff46ac4ffae1750fea580b3f8c758:packages/redteam/test/attacks/mcp_lane.py:jwt:136
+# RFC 8292's published example VAPID public key, shown by the web app's demo data (P2-33).
+d2335bf1c0e0c29ab99def8953633a8e3f244b4c:apps/web/src/data/fixture-team.ts:generic-api-key:21

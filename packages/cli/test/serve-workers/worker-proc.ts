@@ -42,6 +42,8 @@ const config = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
   lane?: boolean;
   /** Over the tailnet: factory-net's socket, the coordinator's host and port, and the relay. */
   tailnet?: { socket: string; host: string; port: number; relay: string };
+  /** Offer MCP (P2-F48): the hello says so, and this host's MCP front opens. */
+  mcp?: boolean;
 };
 
 const parent = process.ppid;
@@ -126,7 +128,7 @@ function scripted(ctx: WorkerExecutorContext): AgentStageExecutor {
       const beat = setInterval(() => void hooks.heartbeat(), Math.max(200, hooks.heartbeatMs));
       const work = await mkdtemp(join(tmpdir(), "sf-p2-20-agent-"));
       try {
-        const token = ctx.token(request);
+        const token = ctx.token(hooks.lease);
         let model: Model = () => modelCall(ctx.modelProxyUrl(), token);
         if (config.lane) {
           // One lane for the attempt, opened now: the production local lane's key-swapping
@@ -251,7 +253,9 @@ process.exitCode = await worker(
     err: (text) => process.stderr.write(text),
     stop,
     executor: scripted,
-    providers: ["local"],
+    // MCP runs only in a Docker sandbox behind the egress gateway (P2-R3d M6).
+    providers: config.mcp ? ["docker"] : ["local"],
+    ...(config.mcp ? { mcp: true } : {}),
     claimWaitMs: 2000,
     retryMs: 200,
   },

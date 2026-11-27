@@ -32,6 +32,7 @@ import { decisionFromGitHubReview, type GitHubReview } from "@agentrail/approval
 import type { PlanComment, Principal, RunActionRequest } from "@agentrail/contracts";
 import type { reader as intakeReader } from "@agentrail/intake";
 import {
+  type DirectoryView,
   type ForgeObserver,
   feedbackText,
   gitChangeOf,
@@ -53,6 +54,7 @@ export type ReviewBridgeOptions = {
   coordinator: Pick<WorkflowCoordinator, "act" | "finishReviews">;
   /** GitHub login (lowercased) → factory principal. Default: `user:<login>`. */
   identities?: Record<string, Principal>;
+  directory?: () => DirectoryView | Promise<DirectoryView>;
   now?: () => number;
   onWarning(message: string): void;
 };
@@ -214,6 +216,7 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
       if (kind === "vote" && needsRetry) break;
       const guidance = kind === "guidance" || kind === "inline";
       // Validate a comment-only review's author and exact head through the same mapping.
+      const directory = await options.directory?.();
       const mapped = decisionFromGitHubReview(
         guidance ? { ...review, state: "CHANGES_REQUESTED" } : review,
         {
@@ -221,6 +224,7 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
           bindsTo: approval.bindsTo,
           change: { headSha: change.git.headSha },
           ...(options.identities ? { identities: options.identities } : {}),
+          ...(directory && { directory }),
           receivedAt: now(),
         },
       );
@@ -263,6 +267,7 @@ export function createReviewBridge(options: ReviewBridgeOptions) {
       }
       const via: ReviewDelivery = {
         channel: "github_review",
+        ...(d.authenticatedBy && { authenticatedBy: d.authenticatedBy }),
         ...(collect ? { reviewApprovalId: approval.approvalId } : {}),
       };
       const result = await options.coordinator.act(runId, action, d.actor, key, via);

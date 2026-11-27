@@ -1,7 +1,8 @@
 /**
- * The worker's side of `WORKER_ROUTES` (ADR-0014): a `WorkerService` over a `PeerTransport`, and
- * `LeaseBlobs`. `factory worker` hands the client to the worker runner (`createWorkerRunner` in
- * `@agentrail/workflow`), so the runner is the same code in-process and across machines.
+ * The worker's side of `WORKER_ROUTES` (ADR-0014): a `WorkerService` over a `PeerTransport`, with
+ * a fanout branch's blackboard (`blackboard`, P2-32b), and `LeaseBlobs`. `factory worker` hands
+ * the client to the worker runner (`createWorkerRunner` in `@agentrail/workflow`), so the runner
+ * is the same code in-process and across machines.
  *
  * The client never retries on its own and never throws for network trouble: a request that got
  * no answer is `unavailable` (the runner keeps a claim's id and a report's bytes, and sends them
@@ -20,6 +21,7 @@ import {
   type PeerTransport,
   type SyncError,
   WORKER_ROUTES,
+  type WorkerBlackboard,
 } from "./contract.ts";
 
 export type WorkerClientOptions = {
@@ -68,7 +70,9 @@ const REFUSALS = new Set<string>([
   "unavailable",
 ]);
 
-export function workerClient(options: WorkerClientOptions): WorkerService {
+export function workerClient(
+  options: WorkerClientOptions,
+): WorkerService & { blackboard: WorkerBlackboard } {
   const timeoutMs = options.timeoutMs ?? 15_000;
   async function call<T>(
     route: string,
@@ -125,6 +129,11 @@ export function workerClient(options: WorkerClientOptions): WorkerService {
     pushes: (_worker, fence) => call(WORKER_ROUTES.pushes, { fence }),
     report: (_worker, fence, report) => call(WORKER_ROUTES.report, { fence, report }),
     release: (_worker, fence, reason) => call(WORKER_ROUTES.release, { fence, reason }),
+    /** The run's blackboard under a branch's lease; a retried note lands once. */
+    blackboard: {
+      read: (_worker, fence, page = {}) => call(WORKER_ROUTES.blackboardRead, { fence, ...page }),
+      append: (_worker, fence, note) => call(WORKER_ROUTES.blackboardAppend, { fence, note }),
+    },
   };
 }
 

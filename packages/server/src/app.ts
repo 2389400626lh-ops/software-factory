@@ -5,6 +5,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import {
+  type AccessAction,
   type ActionRefusal,
   API_PREFIX,
   API_ROUTES,
@@ -29,8 +30,11 @@ import { type Context, Hono } from "hono";
 import type { TeamCommand } from "../../directory/src/index.ts";
 import { BlobUnavailable } from "../../sync/src/blobs.ts";
 import type { BlobStore, Coordinator, WorkItemRequest } from "../../workflow/src/contract.ts";
+import { type ConnectionsOptions, connectionRoutes } from "./connection-routes.ts";
+import { type ContextRoutesOptions, contextRoutes } from "./context-routes.ts";
 import { directoryCommand } from "./directory-request.ts";
 import { blobPolicies } from "./policies.ts";
+import { type PushOptions, pushRoutes } from "./push-routes.ts";
 import { isRecord, isRefusal, parseAction, parseWorkItem, SHA256 } from "./requests.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
 import { type SseOptions, sseHub } from "./sse.ts";
@@ -38,6 +42,7 @@ import { notBuiltPage, serveStatic, signInPage } from "./static.ts";
 import {
   actionRefusal,
   authenticate,
+  type Caller,
   denied,
   directoryResponse,
   eventAccess,
@@ -76,7 +81,38 @@ export interface AppOptions {
   workflows?: () => WorkflowsResponse | Promise<WorkflowsResponse>;
   blobs?: Pick<BlobStore, "get">;
   sse?: SseOptions;
+  /**
+   * Phase 2 Wave 3 (P2-38): the team's context records (`TEAM_API_ROUTES.context` and
+   * `contextRecord`) over P2-28's service. Served in team mode, and read-only on a replica.
+   */
+  context?: ContextRoutesOptions;
+  /** P2-38: `TEAM_API_ROUTES.connect` and `connections`, over the running broker (P2-30). */
+  connections?: ConnectionsOptions;
+  /** P2-38: web push registrations (`pushKey`, `pushSubscriptions`, `pushSubscription`; P2-31). */
+  push?: PushOptions;
+  /**
+   * P2-39: P2-31's Slack link page, GET and POST `LINK_ROUTE`, on a coordinator's tailnet listener
+   * only, for a caller the directory knows (WhoIs). It gets the caller the server authenticated.
+   */
+  link?: (
+    request: Request,
+    caller: { actor: Principal; proof: DirectoryAuthentication },
+  ) => Promise<Response>;
+  /**
+   * P2-39: the factory MCP (P2-32) at `MCP_ROUTE`, on the loopback listener only. Its handler
+   * checks the origin and its own bearer session on every request, so it is answered before the
+   * browser checks (Host, Origin, the directory), which no MCP client passes.
+   */
+  mcp?: (request: Request) => Promise<Response>;
+  /** Issue a run-scoped bearer for the owner on the coordinator host. */
+  factoryMcpSessions?: (body: unknown) => Promise<Response>;
+  factoryMcpSessionRevoke?: (body: unknown) => Promise<Response>;
 }
+
+/** Where the Slack link page is (P2-31): `<web app>/link`. */
+export const LINK_ROUTE = "/link";
+/** Where the factory MCP is (P2-32). */
+export const MCP_ROUTE = "/mcp";
 
 /** Content Security Policy for the built web app. React 19 hoists `<style>` elements, so styles
  * need 'unsafe-inline'; scripts never do. */
@@ -145,7 +181,7 @@ export async function readLimited(request: Request, max: number): Promise<string
 }
 const SAFE = new Set(["GET", "HEAD", "OPTIONS"]);
 
-function error(
+export function error(
   c: Context,
   status: number,
   message: string,
@@ -221,6 +257,18 @@ export function createApp(options: AppOptions) {
       c.res.headers.set("cache-control", "no-store");
   });
 
+  // The factory MCP authenticates every request itself (a bearer per session), on loopback only.
+  if (options.mcp) {
+    const mcp = options.mcp;
+    app.all(MCP_ROUTE, async (c, next) => {
+      if ((c.env?.listener ?? "loopback") !== "loopback") return next();
+      const response = await mcp(c.req.raw);
+      const headers = new Headers(response.headers);
+      if (!headers.has("cache-control")) headers.set("cache-control", "no-store");
+      return new Response(response.body, { status: response.status, headers });
+    });
+  }
+
   // Check Host and Origin against the listener that actually accepted the connection.
   app.use("*", async (c, next) => {
     const host = c.req.header("host");
@@ -241,6 +289,25 @@ export function createApp(options: AppOptions) {
     }
     await next();
   });
+
+  for (const [route, handle] of [
+    [TEAM_API_ROUTES.factoryMcpSessions, options.factoryMcpSessions],
+    [TEAM_API_ROUTES.factoryMcpSessionRevoke, options.factoryMcpSessionRevoke],
+  ] as const) {
+    app.post(route, async (c) => {
+      const listener = c.env?.listener ?? "loopback";
+      if (team?.replica) return denied(c, "read_only_replica");
+      const allowed = async () =>
+        listener === ((await team?.directory()) ? "owner_socket" : "loopback");
+      if (listener === "tailnet" || !(await allowed())) return denied(c, "role_required");
+      if (!handle) return error(c, 404, "Factory MCP is unavailable");
+      const body = await jsonBody(c);
+      if (!body.ok) return body.response;
+      // A solo coordinator can initialize its team while a loopback request is uploading.
+      if (team && !(await allowed())) return denied(c, "role_required");
+      return handle(body.value);
+    });
+  }
 
   if (team) {
     async function changeDirectory(
@@ -308,9 +375,15 @@ export function createApp(options: AppOptions) {
       const read = c.req.method === "GET" || c.req.method === "HEAD";
       const api = c.req.path === "/api" || c.req.path.startsWith("/api/");
       const session = sessions.valid(c.req.header("cookie") ?? "");
+      // The Slack link page is a person's own, on the tailnet: authenticated like the API.
+      const link =
+        options.link !== undefined &&
+        !team.replica &&
+        listener === "tailnet" &&
+        c.req.path === LINK_ROUTE;
       // The web app's files hold no factory data. Each is answered here, never routed onward
       // without a caller.
-      if (read && !api) {
+      if (read && !api && !link) {
         // On a coordinator they need nothing, so a browser without a session loads the app, asks
         // health and is told to run `factory login`.
         if (!team.replica) return webApp(c);
@@ -609,6 +682,49 @@ export function createApp(options: AppOptions) {
     return new Response(new Uint8Array(blob.content), { headers });
   });
 
+  // Phase 2 Wave 3 (P2-38): context, connections and push. Each answers 404 without a team
+  // caller: in solo mode, and before the directory exists.
+  /** The caller in team mode: a coordinator with a directory, or a replica's owner. */
+  function teamCaller(c: Context<ServerEnv>): Caller | undefined {
+    const caller = c.get("caller");
+    return caller && (caller.snapshot || team?.replica) ? caller : undefined;
+  }
+  /** The caller on a team's coordinator: what holds grants and push registrations. */
+  const coordinatorCaller = (c: Context<ServerEnv>) => (team?.replica ? undefined : teamCaller(c));
+  /** Whether the caller, against the directory as it stands now, may still do `action`. */
+  async function stillMay(c: Context<ServerEnv>, caller: Caller, action: AccessAction) {
+    if (!team) return false;
+    if (caller.via === "owner_session" && !sessions.valid(c.req.header("cookie") ?? ""))
+      return false;
+    const snapshot = await team.directory();
+    if (!snapshot) return false;
+    const now = resolveCaller(team, snapshot, caller.proof, caller.via);
+    return Boolean(
+      now &&
+        now.actor.kind === caller.actor.kind &&
+        now.actor.id === caller.actor.id &&
+        now.view.can(now.actor, "read") &&
+        now.view.can(now.actor, action),
+    );
+  }
+  contextRoutes(app, options.context, { error, jsonBody, caller: teamCaller });
+  connectionRoutes(app, options.connections, {
+    error,
+    caller: coordinatorCaller,
+    solo: (c) => !team && (c.env?.listener ?? "loopback") === "loopback",
+    stillMay,
+  });
+  pushRoutes(app, options.push, { error, jsonBody, caller: coordinatorCaller });
+
+  if (options.link) {
+    const link = options.link;
+    app.on(["GET", "POST"], LINK_ROUTE, async (c, next) => {
+      const caller = coordinatorCaller(c);
+      if (!caller || c.env?.listener !== "tailnet") return next();
+      return link(c.req.raw, { actor: caller.actor, proof: caller.proof });
+    });
+  }
+
   // Known API paths with the wrong method.
   const allowed: [string, string][] = [
     [API_ROUTES.health, "GET, HEAD"],
@@ -631,6 +747,13 @@ export function createApp(options: AppOptions) {
       [TEAM_API_ROUTES.nodes, "GET, HEAD"],
       [TEAM_API_ROUTES.loginCode, "POST"],
       [TEAM_API_ROUTES.login, "GET"],
+      [TEAM_API_ROUTES.context, "GET, HEAD, POST"],
+      [TEAM_API_ROUTES.contextRecord, "GET, HEAD, POST"],
+      [TEAM_API_ROUTES.connections, "GET, HEAD"],
+      [TEAM_API_ROUTES.connect, "POST"],
+      [TEAM_API_ROUTES.pushKey, "GET, HEAD"],
+      [TEAM_API_ROUTES.pushSubscriptions, "POST"],
+      [TEAM_API_ROUTES.pushSubscription, "DELETE"],
     );
   for (const [route, allow] of allowed)
     app.all(route, (c) => error(c, 405, `method not allowed: ${c.req.method}`, { allow }));
@@ -674,13 +797,14 @@ function blobMediaType(mediaType: string): string {
   return BLOB_MEDIA_TYPE.test(mediaType) ? mediaType : "text/plain; charset=utf-8";
 }
 
-async function jsonBody(
+export async function jsonBody(
   c: Context,
+  max = MAX_JSON_BYTES,
 ): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
   const type = c.req.header("content-type") ?? "";
   if (!/^application\/json(?:\s*;|\s*$)/i.test(type))
     return { ok: false, response: error(c, 415, "content-type must be application/json") };
-  const text = await readLimited(c.req.raw, MAX_JSON_BYTES);
+  const text = await readLimited(c.req.raw, max);
   if (text === undefined) return { ok: false, response: error(c, 413, "request body too large") };
   try {
     return { ok: true, value: JSON.parse(text) };

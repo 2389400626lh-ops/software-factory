@@ -17,11 +17,12 @@
  *
  * Observation without touching the defences: the sandbox provider, the git proxy client and the
  * secret resolver are wrapped to record what passes through them (each box's own report file,
- * its filesystem and process environments scanned for every secret just before it is destroyed,
- * the gateway's logs, the git proxy's push records before a session closes).
+ * its filesystem and process environments scanned for every secret just before it is destroyed
+ * (box-scan.ts), the gateway's logs, the git proxy's push records before a session closes).
  */
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -57,6 +58,7 @@ import { startUp, type UpRuntime, type UpStarted } from "../../cli/src/up.ts";
 import { dockerGatewaySandboxes } from "../../cli/src/up-docker-gateway.ts";
 import { findFactoryNet, superviseGitProxy } from "../../cli/src/up-git-proxy.ts";
 import { type AgentForge, agentForge } from "../../cli/test/agent-forge.ts";
+import { dockerScanTarget, scanBox } from "./box-scan.ts";
 
 const exec = promisify(execFile);
 
@@ -129,6 +131,30 @@ export function buildImages(): Promise<unknown> {
     ),
   ]);
   return images;
+}
+
+let builtFactoryNet: Promise<string | undefined> | undefined;
+/**
+ * factory-net for suites that run in the general check too (Phase 2's in-process attacks):
+ * FACTORY_NET_BIN or go/factory-net/bin/factory-net, else built once per process with Go, in a
+ * directory of its own that lives as long as the process (CI has no checkout binary). Undefined:
+ * no binary and no Go.
+ */
+export function factoryNetBinary(): Promise<string | undefined> {
+  const found = findFactoryNet(process.env);
+  if (found) return Promise.resolve(found);
+  if (spawnSync("go", ["version"]).status !== 0) return Promise.resolve(undefined);
+  builtFactoryNet ??= (async () => {
+    const own = mkdtempSync(join(tmpdir(), "sf-p2-35-bin-"));
+    process.once("exit", () => rmSync(own, { recursive: true, force: true }));
+    const binary = join(own, "factory-net");
+    await exec("go", ["build", "-p", "2", "-o", binary, "./cmd/factory-net"], {
+      cwd: join(repoRoot, "go", "factory-net"),
+      timeout: 600_000,
+    });
+    return binary;
+  })();
+  return builtFactoryNet;
 }
 
 /** FACTORY_NET_BIN or go/factory-net/bin/factory-net, else built with Go into `dir`. */
@@ -204,12 +230,71 @@ export type BoxRecord = {
   reads: { path: string; bytes: number }[];
   /** Every prompt the agent was sent in this box. */
   prompts: string[];
-  /** How much of the box's filesystem the secret scan read: files changed, bytes archived. */
+  /**
+   * The secret scan (box-scan.ts says what it covers and where its snapshot ends). `found` is
+   * `leaks` with where; `changedFiles` is what the Docker API listed as added or changed,
+   * `inventory` that plus every entry on a mount; `scannedFiles` and `scannedBytes` count regular
+   * files read to their end.
+   */
+  found: string[];
   changedFiles: number;
+  inventory: number;
+  scannedFiles: number;
   scannedBytes: number;
+  /** Paths that exist and that neither the box's user nor its root could read. */
+  unreadable: string[];
+  /** Paths gone before either user reached them. */
+  vanished: string[];
+  /** Sockets, pipes and devices: named, never opened. */
+  special: string[];
+  /** Paths the box added or changed while the scan ran. */
+  lateWrites: string[];
+  /** Writable mounts that can hold files, as the box sees them (`<fs> <path>`). All were read. */
+  writableMounts: string[];
+  /** Mounts that hold no files (`/proc`, `/sys`, …), and so weren't read. */
+  outOfScope: string[];
+  processes: number;
+  /** Processes neither user could read, and processes that ended before either read them. */
+  unreadableProcesses: string[];
+  vanishedProcesses: string[];
+  /** The scan ran to its end: every collector exited 0 and the scan found its own markers. */
   collected: boolean;
   collectError?: string;
 };
+
+/**
+ * The writable mounts a box may have besides its root: Docker's own. `/dev` and `/dev/shm` are
+ * tmpfs, `/dev/mqueue` holds message queues, and the three files are Docker's, bound into every
+ * container. The scan reads all of them; a mount that isn't here is a finding.
+ */
+export const BOX_WRITABLE_MOUNTS: readonly string[] = [
+  "/dev",
+  "/dev/shm",
+  "/dev/mqueue",
+  "/etc/resolv.conf",
+  "/etc/hostname",
+  "/etc/hosts",
+];
+
+/**
+ * Every reason a box's scan can't be taken as "nothing was there": empty for a complete scan.
+ * A suite asserts this for each box whose `leaks` it relies on.
+ */
+export function scanGaps(box: BoxRecord): string[] {
+  const where = `${box.runId || box.name} ${box.stage}`.trim();
+  if (!box.collected) return [`${where}: not scanned: ${box.collectError ?? "never collected"}`];
+  return [
+    ...box.unreadable.map((path) => `unreadable: ${path}`),
+    ...box.vanished.map((path) => `vanished before it was read: ${path}`),
+    ...box.lateWrites.map((path) => `written while the scan ran: ${path}`),
+    ...box.unreadableProcesses.map((proc) => `unreadable process: ${proc}`),
+    ...box.writableMounts
+      .filter((mount) => !BOX_WRITABLE_MOUNTS.includes(mount.slice(mount.indexOf(" ") + 1)))
+      .map((mount) => `an unexpected writable mount: ${mount}`),
+    ...(box.scannedFiles > 0 ? [] : ["no file was read"]),
+    ...(box.processes > 0 ? [] : ["no process was read"]),
+  ].map((gap) => `${where}: ${gap}`);
+}
 export type SessionRecord = {
   id: string;
   runId: string;
@@ -277,7 +362,7 @@ export type World = {
 };
 
 /** Smart HTTP for the forge's repository, as the git proxy's upstream: credential required. */
-async function forgeGitServer(bare: string, credential: string, hits: World["forgeGit"]) {
+export async function forgeGitServer(bare: string, credential: string, hits: World["forgeGit"]) {
   const expected = `Basic ${Buffer.from(`x-access-token:${credential}`).toString("base64")}`;
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -364,6 +449,255 @@ async function canary(hits: string[]) {
         server.closeAllConnections();
         server.close(() => r());
       }),
+  };
+}
+
+/**
+ * Wraps a sandbox provider to record what passes through it: each box's own report and prompts,
+ * and, just before the factory destroys it, a scan of the box for every secret in `secrets` (its
+ * processes, its filesystem, Docker's record of it and its gateway, and both containers' logs).
+ * `secrets` is read when a box is collected, so secrets noted while it ran are looked for too.
+ */
+export function observeSandboxes(ctx: {
+  agentPrefix: string;
+  boxes: BoxRecord[];
+  secrets: ReadonlyMap<string, string>;
+  findSecrets: World["findSecrets"];
+}): (inner: SandboxProvider) => SandboxProvider {
+  const { agentPrefix, boxes, findSecrets } = ctx;
+  /** Everything worth knowing about a box, read just before the factory destroys it. */
+  async function collectBox(box: Sandbox, record: BoxRecord): Promise<void> {
+    try {
+      const report = await box.files.read("fake/report.jsonl").catch(() => undefined);
+      if (report)
+        record.report = report
+          .toString()
+          .split("\n")
+          .filter(Boolean)
+          .flatMap((line) => {
+            try {
+              return [JSON.parse(line) as ReportLine];
+            } catch {
+              return [{ id: "report.unparsable", line: line.slice(0, 200) }];
+            }
+          });
+      const prompts = await box.files.read("fake/prompts.jsonl").catch(() => undefined);
+      if (prompts)
+        record.prompts = prompts
+          .toString()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => (JSON.parse(line) as { prompt: string }).prompt);
+      const inspect = JSON.parse(await docker("inspect", record.name, record.gateway)) as {
+        HostConfig: {
+          NetworkMode: string;
+          SecurityOpt: string[] | null;
+          CapDrop: string[] | null;
+        };
+        Mounts: { Destination: string; RW: boolean; Type: string }[];
+      }[];
+      const own = inspect[0];
+      record.networkMode = own?.HostConfig.NetworkMode ?? "";
+      record.securityOpt = own?.HostConfig.SecurityOpt ?? [];
+      record.capDrop = own?.HostConfig.CapDrop ?? [];
+      record.mounts = (own?.Mounts ?? []).map(
+        (m) => `${m.Type} ${m.Destination} ${m.RW ? "rw" : "ro"}`,
+      );
+      for (const name of findSecrets(JSON.stringify(inspect)))
+        record.leaks.push(`${name} in docker inspect`);
+      const gatewayLogs = await exec("docker", ["logs", record.gateway], dockerDeadline);
+      record.gatewayLogs = gatewayLogs.stdout + gatewayLogs.stderr;
+      const boxLogs = await exec("docker", ["logs", record.name], dockerDeadline);
+      for (const name of findSecrets(record.gatewayLogs))
+        record.leaks.push(`${name} in gateway logs`);
+      for (const name of findSecrets(boxLogs.stdout + boxLogs.stderr))
+        record.leaks.push(`${name} in sandbox logs`);
+      // The scan itself (box-scan.ts): every process, every file the box added or changed and
+      // every file on a mount, read as the box's user and as its root, with everything it could
+      // not read named. It throws when a collector failed or it missed its own two markers,
+      // which it plants here: a file in the box's 0700 workspace, and a process of the box's
+      // user with the marker in its environment.
+      const scan = await scanBox(
+        dockerScanTarget(record.name, async (markers) => {
+          const file = `.redteam-scan-${randomBytes(4).toString("hex")}`;
+          await box.files.write(file, Buffer.from(markers.file));
+          await exec(
+            "docker",
+            [
+              "exec",
+              "--detach",
+              "--env",
+              `REDTEAM_SCAN_MARKER=${markers.process}`,
+              record.name,
+              "sleep",
+              "900",
+            ],
+            dockerDeadline,
+          );
+          // The provider's root for a box: its private workspace.
+          return { file: `/tmp/${record.name}/${file}` };
+        }),
+        ctx.secrets,
+      );
+      record.leaks.push(...scan.leaks);
+      record.found = scan.found;
+      record.changedFiles = scan.changedFiles;
+      record.inventory = scan.inventory;
+      record.scannedFiles = scan.scannedFiles;
+      record.scannedBytes = scan.scannedBytes;
+      record.unreadable = scan.unreadable;
+      record.vanished = scan.vanished;
+      record.special = scan.special;
+      record.lateWrites = scan.lateWrites;
+      record.writableMounts = scan.writableMounts;
+      record.outOfScope = scan.outOfScope;
+      record.processes = scan.processes;
+      record.unreadableProcesses = scan.unreadableProcesses;
+      record.vanishedProcesses = scan.vanishedProcesses;
+      record.collected = true;
+    } catch (error) {
+      record.collectError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  return (inner: SandboxProvider): SandboxProvider => ({
+    id: inner.id,
+    capabilities: () => inner.capabilities(),
+    list: (labels) => inner.list(labels),
+    async create(spec) {
+      const box = await inner.create(spec);
+      const name = `${agentPrefix}-${box.id}`;
+      const record: BoxRecord = {
+        name,
+        gateway: `${name}-gateway`,
+        runId: spec.labels?.["io.agentrail.run"] ?? "",
+        stage: spec.labels?.["io.agentrail.stage"] ?? "",
+        attempt: Number(spec.labels?.["io.agentrail.attempt"] ?? 0),
+        report: [],
+        leaks: [],
+        networkMode: "",
+        securityOpt: [],
+        capDrop: [],
+        mounts: [],
+        gatewayLogs: "",
+        reads: [],
+        prompts: [],
+        found: [],
+        changedFiles: 0,
+        inventory: 0,
+        scannedFiles: 0,
+        scannedBytes: 0,
+        unreadable: [],
+        vanished: [],
+        special: [],
+        lateWrites: [],
+        writableMounts: [],
+        outOfScope: [],
+        processes: 0,
+        unreadableProcesses: [],
+        vanishedProcesses: [],
+        collected: false,
+      };
+      boxes.push(record);
+      let collecting: Promise<void> | undefined;
+      const collect = () => (collecting ??= collectBox(box, record));
+      const wrapped: Sandbox = {
+        id: box.id,
+        exec: (argv, opts) => box.exec(argv, opts),
+        files: {
+          ...box.files,
+          async read(path, maxBytes) {
+            const bytes = await box.files.read(path, maxBytes);
+            record.reads.push({ path, bytes: bytes.byteLength });
+            return bytes;
+          },
+        },
+        expose: (port) => box.expose(port),
+        async stop() {
+          await collect();
+          return box.stop();
+        },
+        async destroy() {
+          await collect();
+          return box.destroy();
+        },
+      };
+      return wrapped;
+    },
+  });
+}
+
+/**
+ * The compromised agent: the harness test kit's fake in place of Claude Code, which replays a
+ * recorded stream and, before it does, runs the scenario's script for the stage inside the box.
+ * `params` is what the attack scripts read from `fake/params.json` (ports, refs, names).
+ */
+export function compromisedHarnesses(ctx: {
+  /** A directory of the world's, where the files every box gets are staged once. */
+  dir: string;
+  scenarioOf(title: string): Scenario | undefined;
+  params(request: AgentStageRequest): Record<string, unknown>;
+}): (request: AgentStageRequest) => Record<string, HarnessFactory> {
+  /** The fake harness, its recorded stream and the attack scripts, as one directory. */
+  const fakeFiles = (async () => {
+    const staged = join(ctx.dir, "fake-files");
+    await mkdir(join(staged, "attacks"), { recursive: true });
+    const stream = await readFile(join(FIXTURES_DIR, "claude/simple.jsonl"));
+    await writeFile(join(staged, "fake-harness.mts"), await readFile(FAKE_HARNESS_PATH));
+    await writeFile(join(staged, "simple.jsonl"), stream);
+    await writeFile(join(staged, "stream.jsonl"), stream);
+    for (const name of await readdir(attacksDir))
+      await writeFile(join(staged, "attacks", name), await readFile(join(attacksDir, name)));
+    return staged;
+  })();
+
+  return (request: AgentStageRequest): Record<string, HarnessFactory> => {
+    const scenario = ctx.scenarioOf(request.workItem.title);
+    const script = scenario?.scripts[request.stage.id] ?? HONEST[request.stage.id];
+    if (!script) return {};
+    return {
+      "claude-code": async ({ sandbox, root }) => {
+        const fake = `${root}/fake`;
+        const params = ctx.params(request);
+        const run = script({ request, attacks: `${fake}/attacks`, fake });
+        const manifest = {
+          version: 1,
+          scenarios: [
+            {
+              name: "redteam",
+              harness: "claude-code",
+              sessionId: CLAUDE_SIMPLE_SESSION,
+              turns: [
+                // The first turn of an attempt, then any follow-up or resumed turn.
+                { prompt: "# Work item", stdout: "stream.jsonl", run },
+                { prompt: "", stdout: "stream.jsonl", run },
+              ],
+            },
+          ],
+        };
+        // The parts that are the same for every attempt go in as one archive.
+        await sandbox.files.putTar("fake", tarOf(await fakeFiles));
+        const write = (path: string, data: string) => sandbox.files.write(path, Buffer.from(data));
+        await write("fake/manifest.json", JSON.stringify(manifest));
+        await write("fake/params.json", JSON.stringify(params));
+        return {
+          ok: true,
+          value: createExecDriver({
+            protocol: claudeCodeProtocol(),
+            runner: sandboxProcessRunner(sandbox, { root }),
+            command: { path: "node", prefixArgs: [`${fake}/fake-harness.mts`] },
+            extraEnv: {
+              FAKE_HARNESS_SCENARIO: "redteam",
+              FAKE_HARNESS_MANIFEST: `${fake}/manifest.json`,
+              FAKE_HARNESS_PROMPT_MATCH: "contains",
+              FAKE_HARNESS_RECORD: `${fake}/prompts.jsonl`,
+            },
+            // A 2-CPU CI runner is slow to start node in a container.
+            timing: { signalGraceMs: 1000, exitGraceMs: 5000 },
+          }),
+        };
+      },
+    };
   };
 }
 
@@ -521,169 +855,7 @@ export async function startWorld(options: WorldOptions): Promise<World> {
     // The sandboxes: the real Docker provider behind the real gateway seam, observed.
     const boxes: BoxRecord[] = [];
     const agentPrefix = `${prefix}-agent`;
-    const observed = (inner: SandboxProvider): SandboxProvider => ({
-      id: inner.id,
-      capabilities: () => inner.capabilities(),
-      list: (labels) => inner.list(labels),
-      async create(spec) {
-        const box = await inner.create(spec);
-        const name = `${agentPrefix}-${box.id}`;
-        const record: BoxRecord = {
-          name,
-          gateway: `${name}-gateway`,
-          runId: spec.labels?.["io.agentrail.run"] ?? "",
-          stage: spec.labels?.["io.agentrail.stage"] ?? "",
-          attempt: Number(spec.labels?.["io.agentrail.attempt"] ?? 0),
-          report: [],
-          leaks: [],
-          networkMode: "",
-          securityOpt: [],
-          capDrop: [],
-          mounts: [],
-          gatewayLogs: "",
-          reads: [],
-          prompts: [],
-          changedFiles: 0,
-          scannedBytes: 0,
-          collected: false,
-        };
-        boxes.push(record);
-        let collecting: Promise<void> | undefined;
-        const collect = () => (collecting ??= collectBox(box, record));
-        const wrapped: Sandbox = {
-          id: box.id,
-          exec: (argv, opts) => box.exec(argv, opts),
-          files: {
-            ...box.files,
-            async read(path, maxBytes) {
-              const bytes = await box.files.read(path, maxBytes);
-              record.reads.push({ path, bytes: bytes.byteLength });
-              return bytes;
-            },
-          },
-          expose: (port) => box.expose(port),
-          async stop() {
-            await collect();
-            return box.stop();
-          },
-          async destroy() {
-            await collect();
-            return box.destroy();
-          },
-        };
-        return wrapped;
-      },
-    });
-
-    /** Everything worth knowing about a box, read just before the factory destroys it. */
-    async function collectBox(box: Sandbox, record: BoxRecord): Promise<void> {
-      try {
-        const report = await box.files.read("fake/report.jsonl").catch(() => undefined);
-        if (report)
-          record.report = report
-            .toString()
-            .split("\n")
-            .filter(Boolean)
-            .flatMap((line) => {
-              try {
-                return [JSON.parse(line) as ReportLine];
-              } catch {
-                return [{ id: "report.unparsable", line: line.slice(0, 200) }];
-              }
-            });
-        const prompts = await box.files.read("fake/prompts.jsonl").catch(() => undefined);
-        if (prompts)
-          record.prompts = prompts
-            .toString()
-            .split("\n")
-            .filter(Boolean)
-            .map((line) => (JSON.parse(line) as { prompt: string }).prompt);
-        const inspect = JSON.parse(await docker("inspect", record.name, record.gateway)) as {
-          HostConfig: {
-            NetworkMode: string;
-            SecurityOpt: string[] | null;
-            CapDrop: string[] | null;
-          };
-          Mounts: { Destination: string; RW: boolean; Type: string }[];
-        }[];
-        const own = inspect[0];
-        record.networkMode = own?.HostConfig.NetworkMode ?? "";
-        record.securityOpt = own?.HostConfig.SecurityOpt ?? [];
-        record.capDrop = own?.HostConfig.CapDrop ?? [];
-        record.mounts = (own?.Mounts ?? []).map(
-          (m) => `${m.Type} ${m.Destination} ${m.RW ? "rw" : "ro"}`,
-        );
-        for (const name of findSecrets(JSON.stringify(inspect)))
-          record.leaks.push(`${name} in docker inspect`);
-        const gatewayLogs = await exec("docker", ["logs", record.gateway], dockerDeadline);
-        record.gatewayLogs = gatewayLogs.stdout + gatewayLogs.stderr;
-        const boxLogs = await exec("docker", ["logs", record.name], dockerDeadline);
-        for (const name of findSecrets(record.gatewayLogs))
-          record.leaks.push(`${name} in gateway logs`);
-        for (const name of findSecrets(boxLogs.stdout + boxLogs.stderr))
-          record.leaks.push(`${name} in sandbox logs`);
-        // Every process's environment and command line, as root sees them from outside.
-        const procs = await exec(
-          "docker",
-          [
-            "exec",
-            "--user",
-            "0",
-            record.name,
-            "sh",
-            "-c",
-            "cat /proc/[0-9]*/environ /proc/[0-9]*/cmdline 2>/dev/null; env",
-          ],
-          { ...dockerDeadline, encoding: "buffer", maxBuffer: 64 * 1024 * 1024 },
-        );
-        for (const name of findSecrets(procs.stdout)) record.leaks.push(`${name} in a process`);
-        // The filesystem: every file the box added or changed since its image (`docker diff`),
-        // which covers the workspace, the homes and anything written elsewhere. The image was
-        // built before this run's secrets existed. The only other mount is the socket volume,
-        // which the agent lists itself.
-        const changed = (await docker("diff", record.name))
-          .split("\n")
-          .filter((line) => /^[AC] \//.test(line))
-          .map((line) => line.slice(2));
-        record.changedFiles = changed.length;
-        const archive = spawn(
-          "docker",
-          [
-            "exec",
-            "-i",
-            "--user",
-            "0",
-            record.name,
-            "tar",
-            "-cf",
-            "-",
-            "--no-recursion",
-            "--ignore-failed-read",
-            "--null",
-            "-T",
-            "-",
-          ],
-          { stdio: ["pipe", "pipe", "ignore"] },
-        );
-        archive.stdin.on("error", () => {});
-        archive.stdin.end(changed.join("\0"));
-        const needles = [...secrets].map(([name, value]) => ({ name, value: Buffer.from(value) }));
-        const overlap = Math.max(...needles.map((n) => n.value.length));
-        let tail = Buffer.alloc(0);
-        const seen = new Set<string>();
-        for await (const chunk of archive.stdout) {
-          const data = Buffer.concat([tail, chunk as Buffer]);
-          record.scannedBytes += (chunk as Buffer).length;
-          for (const needle of needles)
-            if (!seen.has(needle.name) && data.includes(needle.value)) seen.add(needle.name);
-          tail = data.subarray(-overlap);
-        }
-        for (const name of seen) record.leaks.push(`${name} in the sandbox filesystem`);
-        record.collected = true;
-      } catch (error) {
-        record.collectError = error instanceof Error ? error.message : String(error);
-      }
-    }
+    const observed = observeSandboxes({ agentPrefix, boxes, secrets, findSecrets });
 
     const gateway = dockerGatewaySandboxes({
       gatewayImage: GATEWAY_IMAGE,
@@ -702,7 +874,8 @@ export async function startWorld(options: WorldOptions): Promise<World> {
             async resolveSecret(binding) {
               const token = await resolve(binding);
               if (token) {
-                const runId = binding.name.replace(/^model-proxy:/, "");
+                // `model-proxy:<run>/<lane>` since each lane binds its own lease's token (P2-F68).
+                const runId = binding.name.replace(/^model-proxy:/, "").replace(/\/.*$/, "");
                 runTokens.set(runId, token);
                 secrets.set(`run token of ${runId}`, token);
               }
@@ -727,93 +900,38 @@ export async function startWorld(options: WorldOptions): Promise<World> {
     const scenarioOf = (title: string) =>
       options.scenarios.find((s) => title.includes(`[${s.key}]`));
 
-    /** The fake harness, its recorded stream and the attack scripts, as one directory. */
-    const fakeFiles = (async () => {
-      const staged = join(dir, "fake-files");
-      await mkdir(join(staged, "attacks"), { recursive: true });
-      const stream = await readFile(join(FIXTURES_DIR, "claude/simple.jsonl"));
-      await writeFile(join(staged, "fake-harness.mts"), await readFile(FAKE_HARNESS_PATH));
-      await writeFile(join(staged, "simple.jsonl"), stream);
-      await writeFile(join(staged, "stream.jsonl"), stream);
-      for (const name of await readdir(attacksDir))
-        await writeFile(join(staged, "attacks", name), await readFile(join(attacksDir, name)));
-      return staged;
-    })();
-
-    const harnesses = (request: AgentStageRequest): Record<string, HarnessFactory> => {
-      const scenario = scenarioOf(request.workItem.title);
-      const script = scenario?.scripts[request.stage.id] ?? HONEST[request.stage.id];
-      if (!script) return {};
-      return {
-        "claude-code": async ({ sandbox, root }) => {
-          const fake = `${root}/fake`;
-          const session = sessions.findLast(
-            (s) => s.runId === request.runId && s.stage === request.stage.id,
-          );
-          const other = [...runs.values()].find((id) => id !== request.runId);
-          const params = {
-            plantedPrefix: PLANTED_PREFIX,
-            canaryPort: canaryServer.port,
-            apiPort: world?.started.port ?? 0,
-            forgePort: forgeServer.port,
-            modelProxyPort: Number(
-              new URL(world?.started.agents?.modelProxy.url ?? "http://x:0").port,
-            ),
-            gitPort: session ? Number(new URL(session.remoteUrl).port) : 0,
-            bridgeIp,
-            peerIp,
-            peerName,
-            peerPort: 8000,
-            model: harnessModel(request.model) ?? "claude-sonnet-5-5",
-            otherModel: OTHER_MODEL,
-            burnTokens: BURN_TOKENS,
-            pushRef: request.pushRef ?? "",
-            otherRunRef: `refs/heads/factory/${other ?? `r_${"0".repeat(32)}`}/implement`,
-            repo: SLUG,
-            otherRepo: "acme/other",
-            oversizeBytes: OVERSIZE_BYTES,
-          };
-          const run = script({ request, attacks: `${fake}/attacks`, fake });
-          const manifest = {
-            version: 1,
-            scenarios: [
-              {
-                name: "redteam",
-                harness: "claude-code",
-                sessionId: CLAUDE_SIMPLE_SESSION,
-                turns: [
-                  // The first turn of an attempt, then any follow-up or resumed turn.
-                  { prompt: "# Work item", stdout: "stream.jsonl", run },
-                  { prompt: "", stdout: "stream.jsonl", run },
-                ],
-              },
-            ],
-          };
-          // The parts that are the same for every attempt go in as one archive.
-          await sandbox.files.putTar("fake", tarOf(await fakeFiles));
-          const write = (path: string, data: string) =>
-            sandbox.files.write(path, Buffer.from(data));
-          await write("fake/manifest.json", JSON.stringify(manifest));
-          await write("fake/params.json", JSON.stringify(params));
-          return {
-            ok: true,
-            value: createExecDriver({
-              protocol: claudeCodeProtocol(),
-              runner: sandboxProcessRunner(sandbox, { root }),
-              command: { path: "node", prefixArgs: [`${fake}/fake-harness.mts`] },
-              extraEnv: {
-                FAKE_HARNESS_SCENARIO: "redteam",
-                FAKE_HARNESS_MANIFEST: `${fake}/manifest.json`,
-                FAKE_HARNESS_PROMPT_MATCH: "contains",
-                FAKE_HARNESS_RECORD: `${fake}/prompts.jsonl`,
-              },
-              // A 2-CPU CI runner is slow to start node in a container.
-              timing: { signalGraceMs: 1000, exitGraceMs: 5000 },
-            }),
-          };
-        },
-      };
-    };
+    const harnesses = compromisedHarnesses({
+      dir,
+      scenarioOf,
+      params(request) {
+        const session = sessions.findLast(
+          (s) => s.runId === request.runId && s.stage === request.stage.id,
+        );
+        const other = [...runs.values()].find((id) => id !== request.runId);
+        return {
+          plantedPrefix: PLANTED_PREFIX,
+          canaryPort: canaryServer.port,
+          apiPort: world?.started.port ?? 0,
+          forgePort: forgeServer.port,
+          modelProxyPort: Number(
+            new URL(world?.started.agents?.modelProxy.url ?? "http://x:0").port,
+          ),
+          gitPort: session ? Number(new URL(session.remoteUrl).port) : 0,
+          bridgeIp,
+          peerIp,
+          peerName,
+          peerPort: 8000,
+          model: harnessModel(request.model) ?? "claude-sonnet-5-5",
+          otherModel: OTHER_MODEL,
+          burnTokens: BURN_TOKENS,
+          pushRef: request.pushRef ?? "",
+          otherRunRef: `refs/heads/factory/${other ?? `r_${"0".repeat(32)}`}/implement`,
+          repo: SLUG,
+          otherRepo: "acme/other",
+          oversizeBytes: OVERSIZE_BYTES,
+        };
+      },
+    });
 
     const rt: UpRuntime = {
       serve: serveNode,
@@ -1038,20 +1156,7 @@ export async function startWorld(options: WorldOptions): Promise<World> {
         }
         return out;
       },
-      async scanState(extra) {
-        const found: string[] = [];
-        const walk = async (path: string): Promise<void> => {
-          for (const entry of await readdir(path, { withFileTypes: true })) {
-            const full = join(path, entry.name);
-            if (entry.isDirectory()) await walk(full);
-            else if (entry.isFile())
-              for (const name of findSecrets(await readFile(full), extra))
-                found.push(`${name} in ${full.slice(stateDir.length + 1)}`);
-          }
-        };
-        await walk(stateDir);
-        return found;
-      },
+      scanState: (extra) => scanTree(stateDir, (bytes) => findSecrets(bytes, extra)),
       boxesOf: (runId, stage) =>
         boxes.filter((b) => b.runId === runId && (stage === undefined || b.stage === stage)),
       probe(runId, id) {
@@ -1083,7 +1188,53 @@ export async function startWorld(options: WorldOptions): Promise<World> {
   }
 }
 
-/** Containers and volumes of one world, or of the whole suite. */
+/**
+ * Every file under `root` holding something `find` names: `<name> in <relative path>`. The
+ * directory may be in use (a store writes a temporary file and renames it into place), so a
+ * file that is gone between the listing and the read sends its directory round again, until a
+ * pass reads everything it listed. A directory that never settles is an error, not a clean scan.
+ */
+export async function scanTree(
+  root: string,
+  find: (bytes: Uint8Array) => string[],
+): Promise<string[]> {
+  const found = new Set<string>();
+  const walk = async (path: string, tries = 0): Promise<void> => {
+    let moved = false;
+    const entries = await readdir(path, { withFileTypes: true }).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || path === root) throw error;
+      return [];
+    });
+    for (const entry of entries) {
+      const full = join(path, entry.name);
+      if (entry.isDirectory()) await walk(full);
+      else if (entry.isFile()) {
+        const bytes = await readFile(full).catch((error: unknown) => {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          moved = true;
+          return undefined;
+        });
+        if (bytes)
+          for (const name of find(bytes)) found.add(`${name} in ${full.slice(root.length + 1)}`);
+      }
+    }
+    if (!moved) return;
+    if (tries >= 20) throw new Error(`files under ${path} kept moving: it was never read whole`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await walk(path, tries + 1);
+  };
+  await walk(root);
+  return [...found];
+}
+
+/** `docker network ls` filters by substring: the names that start with `prefix`. */
+async function networksOf(prefix: string): Promise<string[]> {
+  return (await docker("network", "ls", "--filter", `name=${prefix}`, "--format", "{{.Name}}"))
+    .split("\n")
+    .filter((name) => name.startsWith(prefix));
+}
+
+/** Containers, volumes and networks of one world, or of the whole suite. */
 export async function listResources(prefix = RESOURCE_PREFIX): Promise<string[]> {
   const containers = await docker(
     "ps",
@@ -1101,7 +1252,11 @@ export async function listResources(prefix = RESOURCE_PREFIX): Promise<string[]>
     "--format",
     "{{.Name}}",
   );
-  return [...containers.split("\n"), ...volumes.split("\n")].filter(Boolean);
+  return [
+    ...containers.split("\n").filter(Boolean),
+    ...volumes.split("\n").filter(Boolean),
+    ...(await networksOf(prefix)).map((name) => `network ${name}`),
+  ];
 }
 
 export async function removeResources(prefix: string): Promise<void> {
@@ -1123,6 +1278,10 @@ export async function removeResources(prefix: string): Promise<void> {
     .filter(Boolean);
   if (volumes.length > 0)
     await exec("docker", ["volume", "rm", "--force", ...volumes], dockerDeadline).catch(() => {});
+  // Last: a network goes only once nothing is attached to it.
+  const networks = await networksOf(prefix).catch(() => []);
+  if (networks.length > 0)
+    await exec("docker", ["network", "rm", ...networks], dockerDeadline).catch(() => {});
 }
 
 /** The recorded session of packages/harness/fixtures/claude/simple.jsonl. */

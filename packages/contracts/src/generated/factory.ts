@@ -6,6 +6,7 @@ import type {
   Cel,
   Defaults,
   Duration,
+  Identifier,
   IntakeSourceFields,
   Metadata,
   Name,
@@ -69,6 +70,118 @@ export type WorkflowBudget = {
   };
 };
 
+/**
+ * The coordinator's connections to outside services, by name and address only. Every secret
+ * (tokens, signing secrets, keys) lives in the coordinator's credential store, never here: factory
+ * up names each one it needs and can't find.
+ */
+export type Integrations = {
+  /**
+   * The Slack app (one Socket Mode connection): cards, the link flow, commands and mentions. Its
+   * app-level and bot tokens are the secrets slack.app_token and slack.bot_token.
+   */
+  slack?: {
+    /** The workspace's (or Enterprise Grid organization's) id. */
+    team: string;
+  };
+  /**
+   * The Linear app installation behind a Linear intake source. Its OAuth app actor token is the
+   * secret linear.token.
+   */
+  linear?: {
+    /** The id of the intake source its agent sessions arrive on. */
+    source: Identifier;
+    organization: LinearId;
+    /** The app's own user id in the organization. */
+    app_user: LinearId;
+    /** Also poll Linear for agent sessions (no webhook needed). Default false. */
+    poll?: boolean;
+  };
+  /**
+   * The webhook relay (ADR-0017) for Sentry and PagerDuty sources that can't reach this machine.
+   * Each endpoint's private key is the secret relay.<source>.private_key.
+   */
+  relay?: {
+    origin: string;
+    /** The relay endpoint id of each source, by source id. */
+    endpoints: { [key: string]: string };
+  };
+  /**
+   * The MCP servers task profiles may name, behind the coordinator's gateway and broker
+   * (ADR-0006). The factory's OAuth client key, and the key of its encrypted grant vault, are made
+   * on first use and kept in the credential store.
+   */
+  mcp?: {
+    /** The factory's Client ID Metadata Document, when the servers' authorization servers take one. */
+    client_id_url?: string;
+    servers: { [key: string]: McpServer };
+  };
+  /** Web push notifications. The VAPID key is made on first use and kept in the credential store. */
+  push?: {
+    /** Who push services may contact: a mailto: or https: URI. */
+    subject: string;
+  };
+  /**
+   * Outbound webhooks for every run state change, signed as Standard Webhooks and delivered at
+   * least once, by destination id.
+   */
+  webhooks?: { [key: string]: WebhookDestination };
+  /** The coordinator's web app on the tailnet. Web push on phones needs it served over HTTPS. */
+  web?: {
+    /**
+     * Where its certificate comes from: the tailnet's own (tailscale: Tailscale's HTTPS
+     * certificates, whose names appear in public Certificate Transparency logs), or a PEM
+     * certificate chain and key you provide (files).
+     */
+    https: 
+      | "tailscale"
+      | {
+        cert_file: string;
+        key_file: string;
+      };
+  };
+};
+
+export type LinearId = string;
+
+/**
+ * One MCP server: its resource, and the OAuth authorization server the broker gets its tokens
+ * from.
+ */
+export type McpServer = {
+  /** The server's resource URI (RFC 8707), its MCP endpoint unless endpoint says otherwise. */
+  resource: string;
+  endpoint?: string;
+  issuer: string;
+  token_endpoint: string;
+  revocation_endpoint?: string;
+  /**
+   * The factory's client id at the authorization server: the Client ID Metadata Document's URL, or
+   * a registered id.
+   */
+  client_id: string;
+  scopes: string[];
+  /**
+   * Whether revoking an access token also ends the refresh grant it came from. Default true, which
+   * protects the shared grant until the provider's behaviour is known.
+   */
+  revocation_cascades?: boolean;
+  /**
+   * Whose grant a run uses on this server (architecture plan 5.6): the team's (team, the default),
+   * or the requester's own (requester) when the directory knows them. A run whose requester isn't
+   * a directory user uses the team's.
+   */
+  grant?: "team" | "requester";
+};
+
+/**
+ * One outbound webhook: where run state changes go. Its signing secret is the secret
+ * webhook.<id>.secret in the credential store.
+ */
+export type WebhookDestination = {
+  url: string;
+};
+
 export type FactorySpec = {
   /** Domain packs this factory uses. Their digests are pinned in factory.lock. */
   packs?: Pack[];
@@ -86,6 +199,7 @@ export type FactorySpec = {
   routing: RoutingEntry[];
   defaults?: Defaults;
   budgets?: Budgets;
+  integrations?: Integrations;
   /**
    * How long artifact bytes are kept, by artifact type or '<pack>/*'. Deleting bytes leaves a
    * tombstone.

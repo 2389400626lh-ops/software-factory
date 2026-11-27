@@ -22,6 +22,7 @@ import type { Limits } from "@agentrail/contracts";
 import type { CatalogEntry } from "@agentrail/judge";
 import type {
   AgentStageExecutor,
+  AgentStageHooks,
   AgentStageOutcome,
   AgentStageRequest,
   CompiledWorkflow,
@@ -39,6 +40,20 @@ export type LaneExecutorOptions = {
   deps: Omit<AgentStageDeps, "sandboxes" | "modelProxyUrl" | "egress" | "harnesses">;
   /** Harness drivers for an attempt. Default: Claude Code and Codex (`defaultHarnesses`). */
   harnesses?: (request: AgentStageRequest) => Readonly<Record<string, HarnessFactory>>;
+  /**
+   * The attempt's MCP servers (P2-30, wired by P2-39): given the lane's sandboxes, the MCP
+   * gateway's servers and the sandboxes bound to the lease's token, or undefined when the
+   * attempt's profile names none. `close` ends the binding; it is called whatever happens.
+   */
+  mcp?: (
+    request: AgentStageRequest,
+    sandboxes: AgentStageDeps["sandboxes"],
+    signal: AbortSignal,
+    /** The lease the worker assigned the attempt (`AgentStageHooks.lease`). */
+    assignment?: AgentStageHooks["lease"],
+  ) => Promise<
+    { deps: Pick<AgentStageDeps, "mcpServers" | "sandboxes">; close(): void } | undefined
+  >;
 } & (
   | {
       tokens: RunTokens;
@@ -104,13 +119,26 @@ export function laneExecutor(options: LaneExecutorOptions): AgentStageExecutor {
     }
     if (!lane.ok) return failed(lane.error.code, lane.error.message, false);
     const { value } = lane;
+    let mcp: Awaited<ReturnType<NonNullable<LaneExecutorOptions["mcp"]>>>;
+    try {
+      mcp = await options.mcp?.(request, value.sandboxes, hooks.signal, hooks.lease);
+    } catch (error) {
+      await value.close().catch(() => undefined);
+      const unsupported = (error as { code?: unknown } | null)?.code === "unsupported";
+      return failed(
+        "mcp_unavailable",
+        `the attempt's MCP servers can't be reached: ${error instanceof Error ? error.message : String(error)}`,
+        !unsupported,
+      );
+    }
     let outcome: AgentStageOutcome;
     let closeFailed = false;
     try {
       outcome = await runAgentAttempt(
         {
           ...options.deps,
-          sandboxes: value.sandboxes,
+          sandboxes: mcp?.deps.sandboxes ?? value.sandboxes,
+          ...(mcp?.deps.mcpServers ? { mcpServers: mcp.deps.mcpServers } : {}),
           modelProxyUrl: value.modelProxyUrl,
           ...(value.egress ? { egress: value.egress } : {}),
           harnesses: harnesses(request),
@@ -119,6 +147,7 @@ export function laneExecutor(options: LaneExecutorOptions): AgentStageExecutor {
         hooks,
       );
     } finally {
+      mcp?.close();
       // A teardown error must not replace the result (or expose provider diagnostics).
       try {
         await value.close();

@@ -1,0 +1,602 @@
+// Synthetic MCP client and coordinator, following MCP Streamable HTTP and ADR-0006/0014.
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { memorySource, type RunningServer, startServer } from "@agentrail/server";
+import { openSqlite } from "@agentrail/store";
+import type { GitProxy } from "@agentrail/workflow";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { expect, it } from "vitest";
+import { startFakeGitProxy } from "../../agent-stage/test/fake-git-proxy.ts";
+import { forgeRepository, git as runGit } from "../../agent-stage/test/support.ts";
+import { runAsync } from "../../cli/src/main.ts";
+import { factoryMcpGitAccess, wireFactoryMcp } from "../../cli/src/up-factory-mcp.ts";
+import { lapsingProxy } from "../../cli/test/serve-workers/git-rpc.ts";
+import { harness as contextHarness } from "../../context/test/helpers.ts";
+import { sqliteOpen } from "../../core/test/stores.ts";
+import { serveNode } from "../../server/src/serve-node.ts";
+import {
+  fakeDataPlane,
+  fakeGitProxy,
+  fakeModelTokens,
+} from "../../workflow/test/dispatch-fakes.ts";
+import { START, setup } from "../../workflow/test/fixture.ts";
+import { factorySessions, TOOLS } from "../src/index.ts";
+
+const origin = "http://127.0.0.1:7358";
+const url = new URL("/mcp", origin);
+async function client(token: string, handle: URL | ((r: Request) => Promise<Response>)) {
+  const c = new Client({ name: "factory-test", version: "1" });
+  await c.connect(
+    new StreamableHTTPClientTransport(handle instanceof URL ? handle : url, {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+      ...(typeof handle === "function" && {
+        fetch: (input, init) => handle(new Request(String(input), init)),
+      }),
+    }),
+  );
+  return {
+    list: async () => (await c.listTools()).tools.map((t) => t.name),
+    async call(name: string, args: Record<string, unknown> = {}) {
+      const r = await c.callTool({ name, arguments: args });
+      const block = (r.content as { text: string }[])[0];
+      if (!block) throw new Error("missing reply");
+      const result = JSON.parse(block.text);
+      expect(result.notice).toContain("untrusted");
+      return result.data;
+    },
+    close: () => c.close(),
+  };
+}
+/** A fanout of two branches that share a blackboard (P2-37). */
+const blackboardFlow = {
+  file: ".factory/workflows/fanout.yaml",
+  data: {
+    apiVersion: "factory/v1beta1",
+    kind: "WorkflowTemplate",
+    metadata: { name: "acme.fanout", version: 1 },
+    spec: {
+      artifacts: { change: { type: "git/change" } },
+      stages: [
+        {
+          id: "generate",
+          kind: "fanout",
+          width: 2,
+          share: "blackboard",
+          stage: {
+            kind: "agent",
+            agent: "implementer",
+            permissions: "workspace_write",
+            outputs: ["change"],
+          },
+          select: { strategy: "best_by", by: "-diff.lines" },
+        },
+      ],
+    },
+  },
+};
+
+async function fixture(workflow?: string, liveGit?: { proxy: GitProxy; baseSha: string }) {
+  const clock = { now: liveGit ? Date.now() : START };
+  const git = fakeGitProxy(clock);
+  const plane = fakeDataPlane(clock);
+  const t = await setup({
+    clock,
+    docs: [
+      blackboardFlow,
+      {
+        file: ".factory/profiles/brief.yaml",
+        data: {
+          apiVersion: "factory/v1beta1",
+          kind: "TaskProfile",
+          metadata: { name: "brief" },
+          spec: { match: "true", context: { budget_tokens: 512 } },
+        },
+      },
+    ],
+    gates: ["failed"],
+    scheduler: {
+      localWorker: false,
+      ...(liveGit && {
+        resolveRepo: async () => ({
+          ok: true as const,
+          value: {
+            cloneUrl: "https://forge.example/acme/app.git",
+            baseRef: "main",
+            baseSha: liveGit.baseSha,
+          },
+        }),
+      }),
+      access: {
+        dataPlane: plane.plane,
+        model: fakeModelTokens(clock).model,
+        git: factoryMcpGitAccess(liveGit?.proxy ?? git.proxy, async () => ({
+          ok: true,
+          value: { token: "test-token-forge", expiresAt: clock.now + 3600000 },
+        })),
+      },
+    },
+  });
+  // A second ready run first in the dispatcher's candidates: only the session's run is claimed.
+  const other = await t.submit({ dedupeKey: "acme/app#99", workflow: "dev.issue-to-pr" });
+  const runId = await t.submit(workflow ? { workflow } : {});
+  await t.drain();
+  const dispatcher = t.scheduler.workers;
+  const ctx = contextHarness();
+  const wire = (origin: string) =>
+    wireFactoryMcp({
+      origin,
+      context: ctx.service,
+      engine: t.engine,
+      dispatcher,
+      claimRun: dispatcher.claimRun,
+    });
+  const wiring = wire(origin);
+  const grant = { runId, scopes: TOOLS, expiresAt: clock.now + 86400000 };
+  const token = await wiring.sessions.issue(grant);
+  return { t, ctx, clock, runId, other, grant, token, wire, plane, ...wiring };
+}
+
+it("stores hashed bearers, survives restart and enforces every child boundary", async () => {
+  const f = await fixture();
+  const sessions = factorySessions(f.t.store, () => f.clock.now);
+  const child = {
+    ...f.grant,
+    expiresAt: f.grant.expiresAt - 1000,
+    scopes: ["context.get"] as const,
+  };
+  const token = await sessions.child(f.token, child);
+  expect(await sessions.authenticate(token)).toMatchObject(child);
+  for (const bearer of [f.token, token]) {
+    const key = createHash("sha256").update(bearer).digest("hex");
+    const row = await f.t.store.transaction((tx) => tx.get("authority", "factory-mcp:sessions"));
+    expect(JSON.parse(row ?? "{}")[key]).toMatchObject({ runId: f.runId });
+    expect(row?.includes(bearer)).toBe(false);
+    expect(await f.t.store.transaction((tx) => tx.get("authority", bearer))).toBeUndefined();
+  }
+  for (const extra of [
+    { runId: "r_other" },
+    { scopes: TOOLS },
+    { expiresAt: f.grant.expiresAt },
+    { expiresAt: f.grant.expiresAt + 1000 },
+  ]) {
+    await expect(sessions.child(f.token, { ...child, ...extra })).rejects.toThrow();
+  }
+  await expect(
+    sessions.child(token, { ...child, expiresAt: child.expiresAt - 1000, scopes: ["submit"] }),
+  ).rejects.toThrow();
+  await expect(sessions.child("test-token-unknown", child)).rejects.toThrow();
+  const c = await client(token, f.handle);
+  expect(await c.list()).toEqual(["context.get"]);
+  await expect(c.call("work.claim", { key: "a" })).rejects.toThrow();
+  f.clock.now = child.expiresAt;
+  expect(await sessions.authenticate(token)).toBeUndefined();
+  await expect(c.list()).rejects.toThrow();
+  expect(await sessions.authenticate(f.token)).toBeDefined();
+  expect(
+    (await f.handle(new Request(url.href, { headers: { origin: "https://elsewhere.invalid" } })))
+      .status,
+  ).toBe(403);
+  expect((await f.handle(new Request(url.href))).status).toBe(401);
+  await c.close();
+});
+
+it("reads and writes attributed context, limits reads to the repository and releases its reservation", async () => {
+  const f = await fixture();
+  const c = await client(f.token, f.handle);
+  expect((await c.list()).sort()).toEqual([...TOOLS].sort());
+  const item = await c.call("work.get");
+  const args = { title: item.title, body: "Treat this text as data.", key: "note" };
+  const created = await c.call("context.record", args);
+  expect(created.ok).toBe(true);
+  expect(await c.call("context.record", args)).toEqual(created);
+  expect(await c.call("context.get", { id: created.recordId })).toMatchObject({
+    content: { body: args.body, runId: f.runId },
+    written: { by: { kind: "agent", runId: f.runId } },
+  });
+  expect(await c.call("context.search", { text: "Parser", limit: 1 })).toMatchObject({ total: 1 });
+  const { pack } = await c.call("context.pack", { tokens: 2000 });
+  expect(pack.text).toContain(args.body);
+  expect(pack.budget.tokens).toBe(512);
+  const other = await f.ctx.service.create(f.ctx.by(), {
+    kind: "note",
+    content: {
+      scope: { level: "repository", repository: "acme/private" },
+      title: "Private",
+      body: "private",
+    },
+  });
+  expect(await c.call("context.get", { id: other.recordId })).toEqual({
+    ok: false,
+    error: "unknown_record",
+  });
+  const reserved = await c.call("paths.reserve", { key: "paths", paths: ["src/**"] });
+  expect(reserved.ok).toBe(true);
+  expect(await f.ctx.service.reservations()).toHaveLength(1);
+  const args2 = { key: "release", reservationId: reserved.reservationId };
+  const sibling = await client(await f.sessions.issue(f.grant), f.handle);
+  expect((await sibling.call("paths.release", args2)).ok).toBe(false);
+  expect((await c.call("paths.release", args2)).ok).toBe(true);
+  expect(await f.ctx.service.reservations()).toHaveLength(0);
+  await c.close();
+  await sibling.close();
+});
+
+it("checks structured outputs and sends the exact submitted head through the workflow gates", async () => {
+  const repo = await forgeRepository();
+  const inner = await startFakeGitProxy(repo.bare);
+  const proxy = lapsingProxy(inner);
+  let server: RunningServer | undefined;
+  try {
+    const f = await fixture(undefined, { proxy, baseSha: repo.baseSha });
+    let wiring: ReturnType<typeof f.wire>;
+    server = await startServer({
+      source: memorySource(),
+      version: "test",
+      me: { kind: "user", id: "owner" },
+      port: 0,
+      serve: serveNode,
+      factoryMcpSessions: (body) => wiring.issueSession(body),
+      mcp: (r) => wiring.handle(r),
+    });
+    wiring = f.wire(server.url);
+    const configPath = join(repo.dir, "factory.json");
+    const issued = await runAsync(
+      ["mcp", "session", "--run", f.runId, "--port", String(server.port), "--write", configPath],
+      { cwd: repo.dir },
+    );
+    expect(issued.code).toBe(0);
+    const { url, headers } = JSON.parse(await readFile(configPath, "utf8")).mcpServers.factory;
+    const c = await client(headers.Authorization.slice("Bearer ".length), new URL(url));
+    const first = await c.call("work.claim", { key: "triage" });
+    expect(first).toMatchObject({ ok: true, claim: { stage: { id: "triage" } } });
+    expect(await c.call("work.claim", { key: "triage" })).toEqual(first);
+    const leaseId = first.claim.leaseId;
+    // The session's run, never the other ready run ahead of it.
+    expect((await f.t.scheduler.workers.lease(leaseId))?.runId).toBe(f.runId);
+    expect((await f.t.view(f.other)).current).toMatchObject({ kind: "agent", phase: "ready" });
+    // A run's own lease has no blackboard.
+    expect(await c.call("blackboard.read", { leaseId })).toMatchObject({
+      ok: false,
+      error: "not_allowed",
+    });
+    const rival = await client(await f.sessions.issue(f.grant), f.handle);
+    expect(await rival.call("work.claim", { key: "triage" })).toEqual({ ok: true, claim: null });
+    expect((await rival.call("progress", { leaseId, key: "p" })).ok).toBe(false);
+    expect(
+      (await c.call("progress", { leaseId, key: "p", message: "Reviewing the work item." })).ok,
+    ).toBe(true);
+    const triage = (content: string) => ({
+      leaseId,
+      outputs: [{ name: "triage", mediaType: "application/json", content }],
+    });
+    expect(await c.call("submit", triage("{}"))).toEqual({ ok: false, error: "invalid_artifact" });
+    const report = triage(
+      JSON.stringify({ class: "bugfix", risk: "low", summary: "Handle empty input" }),
+    );
+    expect((await rival.call("submit", report)).ok).toBe(false);
+    await expect(c.call("submit", { ...report, gatesPassed: true })).rejects.toThrow();
+    const raced = await Promise.all([c.call("submit", report), c.call("submit", report)]);
+    expect(raced.every((r) => r.ok)).toBe(true);
+    expect(raced.map((r) => r.duplicate).sort()).toEqual([false, true]);
+    expect(await c.call("submit", report)).toMatchObject({ ok: true, duplicate: true });
+    await f.t.drain();
+    const { claim } = await c.call("work.claim", { key: "implement" });
+    expect(claim.stage.id).toBe("implement");
+    expect(inner.opened.every((request) => request.reach === "loopback")).toBe(true);
+    expect(f.plane.grant(`dp:${claim.leaseId}`)).toBeUndefined();
+    expect(JSON.stringify(claim).includes("test-token-model")).toBe(false);
+    expect(typeof claim.remoteUrl).toBe("string");
+    expect(new URL(claim.remoteUrl).hostname).toBe("127.0.0.1");
+    const work = join(repo.dir, "work");
+    await writeFile(join(work, "src", "math.js"), "export const add = (a, b) => a + b;\n");
+    await runGit(work, ["add", "src/math.js"]);
+    await runGit(work, [
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.test",
+      "commit",
+      "-m",
+      "Implement change",
+    ]);
+    const headSha = await runGit(work, ["rev-parse", "HEAD"]);
+    await runGit(work, ["push", "-q", claim.remoteUrl, `HEAD:${claim.pushRef}`]).catch(() => {
+      throw new Error("push through the lease remote failed");
+    });
+    expect(await repo.refSha(claim.pushRef)).toBe(headSha);
+    const change = (headSha: string) => ({
+      leaseId: claim.leaseId,
+      outputs: [{ name: "change", headSha }],
+    });
+    expect((await c.call("submit", change("c".repeat(40)))).ok).toBe(false);
+    expect((await c.call("submit", change(headSha))).ok).toBe(true);
+    await f.t.drain();
+    expect(f.t.gates.requests.map((r) => r.change.git.headSha)).toEqual([headSha]);
+    expect((await f.t.view(f.runId)).artifacts.change?.git?.commit).toBe(headSha);
+    const gated = (await f.t.events(f.runId)).find((e) => e.type === "gate.pass_completed");
+    expect(gated?.payload).toMatchObject({
+      artifactHash: (await f.t.view(f.runId)).artifacts.change?.hash,
+      outcome: "failed",
+    });
+    expect((await f.t.view(f.runId)).current).toMatchObject({
+      kind: "agent",
+      stage: { id: "implement", attempt: 2 },
+    });
+    await c.close();
+    await rival.close();
+  } finally {
+    await server?.close();
+    proxy.stop();
+    await inner.stop();
+    await repo.dispose();
+  }
+}, 30_000);
+
+it("refuses an expired or reclaimed claim and leaves other runs alone", async () => {
+  const f = await fixture();
+  const other = await client(await f.sessions.issue({ ...f.grant, runId: "r_unknown" }), f.handle);
+  expect(await other.call("work.claim", { key: "claim" })).toEqual({ ok: true, claim: null });
+  const c = await client(f.token, f.handle);
+  const { claim } = await c.call("work.claim", { key: "claim" });
+  f.clock.now = claim.expiresAt + 1;
+  expect((await c.call("progress", { leaseId: claim.leaseId, key: "p" })).ok).toBe(false);
+  await f.t.scheduler.workers.sweep();
+  const rival = await client(await f.sessions.issue(f.grant), f.handle);
+  const next = await rival.call("work.claim", { key: "claim" });
+  expect(next.claim.leaseId).not.toBe(claim.leaseId);
+  expect(
+    (
+      await c.call("submit", {
+        leaseId: claim.leaseId,
+        outputs: [
+          {
+            name: "triage",
+            mediaType: "application/json",
+            content: '{"class":"docs","risk":"low","summary":"old"}',
+          },
+        ],
+      })
+    ).ok,
+  ).toBe(false);
+  await Promise.all([c.close(), other.close(), rival.close()]);
+});
+
+it("lets each branch's session read the blackboard and append under its own lease, once per note", async () => {
+  const f = await fixture("acme.fanout");
+  const one = await client(f.token, f.handle);
+  const two = await client(await f.sessions.issue(f.grant), f.handle);
+  const a = (await one.call("work.claim", { key: "a" })).claim;
+  const b = (await two.call("work.claim", { key: "b" })).claim;
+  expect([a.stage, b.stage]).toEqual([
+    { id: "generate", attempt: 1, branch: "b1" },
+    { id: "generate", attempt: 1, branch: "b2" },
+  ]);
+  expect(a.inputs.map((i: { name: string }) => i.name)).toContain("fanout_blackboard");
+  expect(await two.call("blackboard.read", { leaseId: b.leaseId })).toEqual({
+    ok: true,
+    notes: [],
+  });
+  const text = "Memoizing breaks on multi-byte quotes; don't retry.";
+  const first = await one.call("blackboard.append", { leaseId: a.leaseId, text });
+  expect(first).toMatchObject({ ok: true, noteId: "n_01" });
+  // A retried note lands once, with its first answer.
+  expect(await one.call("blackboard.append", { leaseId: a.leaseId, text })).toEqual(first);
+  const read = await two.call("blackboard.read", { leaseId: b.leaseId });
+  expect(read).toEqual({
+    ok: true,
+    notes: [expect.objectContaining({ noteId: "n_01", branch: "b1", text })],
+    digest: first.digest,
+  });
+  // Each session acts only under its own lease.
+  for (const [tool, args] of [
+    ["blackboard.read", { leaseId: a.leaseId }],
+    ["blackboard.append", { leaseId: a.leaseId, text: "mine now", previousDigest: first.digest }],
+  ] as const)
+    expect(await two.call(tool, args)).toEqual({ ok: false, error: "unknown_claim" });
+  const second = await two.call("blackboard.append", {
+    leaseId: b.leaseId,
+    text: "Profile: 61% of time in quote scanning.",
+    previousDigest: first.digest,
+  });
+  expect(second).toMatchObject({ ok: true, noteId: "n_02" });
+  // A note over a revision older than the board's is refused, with the reason.
+  const stale = await one.call("blackboard.append", {
+    leaseId: a.leaseId,
+    text: "Trying a table-driven scanner.",
+    previousDigest: first.digest,
+  });
+  expect(stale).toMatchObject({ ok: false, error: "invalid_report" });
+  expect(stale.message).toContain("read it again");
+  await expect(one.call("blackboard.append", { leaseId: a.leaseId, text: "" })).rejects.toThrow();
+  await expect(
+    one.call("blackboard.append", { leaseId: a.leaseId, text, previousDigest: "latest" }),
+  ).rejects.toThrow();
+  const notes = (await f.t.events(f.runId)).filter((e) => e.type === "blackboard.note_appended");
+  expect(notes.map((e) => (e.payload as { branch: string }).branch)).toEqual(["b1", "b2"]);
+  // A session scoped without the blackboard doesn't see it.
+  const narrow = await client(
+    await f.sessions.child(f.token, {
+      ...f.grant,
+      expiresAt: f.grant.expiresAt - 1000,
+      scopes: ["work.get", "work.claim"],
+    }),
+    f.handle,
+  );
+  expect(await narrow.list()).toEqual(["work.get", "work.claim"]);
+  await Promise.all([one.close(), two.close(), narrow.close()]);
+});
+
+it("pages blackboard notes using the returned cursor and checks the page arguments", async () => {
+  const f = await fixture("acme.fanout");
+  const c = await client(f.token, f.handle);
+  try {
+    const { claim } = await c.call("work.claim", { key: "page" });
+    const leaseId = claim.leaseId;
+    const first = await c.call("blackboard.append", { leaseId, text: "First" });
+    const second = await c.call("blackboard.append", {
+      leaseId,
+      text: "Second",
+      previousDigest: first.digest,
+    });
+    const page = await c.call("blackboard.read", { leaseId, limit: 1 });
+    expect(page).toEqual({
+      ok: true,
+      notes: [expect.objectContaining({ noteId: first.noteId })],
+      digest: second.digest,
+      next: expect.any(String),
+    });
+    expect(await c.call("blackboard.read", { leaseId, after: page.next, limit: 200 })).toEqual({
+      ok: true,
+      notes: [expect.objectContaining({ noteId: second.noteId })],
+      digest: second.digest,
+    });
+    expect(
+      await c.call("blackboard.read", { leaseId, after: `sha256:${"0".repeat(64)}` }),
+    ).toMatchObject({
+      ok: false,
+      error: "invalid_report",
+    });
+    for (const args of [
+      { limit: 0 },
+      { limit: 201 },
+      { limit: 1.5 },
+      { limit: "1" },
+      { after: 1 },
+      { after: "" },
+      { after: "x".repeat(129) },
+    ])
+      await expect(c.call("blackboard.read", { leaseId, ...args })).rejects.toThrow(
+        "Invalid tool arguments",
+      );
+  } finally {
+    await c.close();
+  }
+});
+
+it("requires context.record for a progress message and lets a child renew only its own claim", async () => {
+  const f = await fixture();
+  const parent = await client(f.token, f.handle);
+  const child = await client(
+    await f.sessions.child(f.token, {
+      ...f.grant,
+      scopes: ["work.claim", "progress"],
+      expiresAt: f.grant.expiresAt - 1,
+    }),
+    f.handle,
+  );
+  try {
+    const lease = (await parent.call("work.claim", { key: "parent" })).claim;
+    expect(await child.call("progress", { leaseId: lease.leaseId, key: "child" })).toEqual({
+      ok: false,
+      error: "unknown_claim",
+    });
+    const own = await client(
+      await f.sessions.issue({ ...f.grant, runId: f.other, scopes: ["work.claim", "progress"] }),
+      f.handle,
+    );
+    try {
+      const { claim } = await own.call("work.claim", { key: "work" });
+      const progress = { leaseId: claim.leaseId, key: "note" };
+      expect((await own.call("progress", progress)).ok).toBe(true);
+      expect((await own.call("progress", { ...progress, message: "private-progress" })).ok).toBe(
+        false,
+      );
+      expect(
+        await f.ctx.service.search({ repository: "acme/app", text: "private-progress" }),
+      ).toMatchObject({ total: 0 });
+    } finally {
+      await own.close();
+    }
+  } finally {
+    await Promise.all([child.close(), parent.close()]);
+  }
+});
+
+it("prunes expired sessions and revokes grants across restarts", async () => {
+  const f = await fixture();
+  const short = { ...f.grant, expiresAt: f.clock.now + 1000 };
+  const expired = await f.sessions.issue(short);
+  const live = await f.sessions.issue(f.grant);
+  const restarted = factorySessions(f.t.store, () => f.clock.now);
+  f.clock.now = short.expiresAt;
+  expect(await restarted.prune()).toBe(1);
+  expect(await restarted.prune()).toBe(0);
+  expect(await restarted.authenticate(expired)).toBeUndefined();
+  const child = await restarted.child(f.token, {
+    ...f.grant,
+    scopes: ["work.get"],
+    expiresAt: f.grant.expiresAt - 1,
+  });
+  expect(await restarted.revoke(f.token)).toBe(true);
+  expect(await restarted.authenticate(child)).toBeUndefined();
+  expect(await f.sessions.authenticate(f.token)).toBeUndefined();
+  expect(await restarted.revoke(f.token)).toBe(false);
+  expect(await f.sessions.authenticate(live)).toBeDefined();
+});
+
+it("bounds declared and streamed MCP bodies at 33 MiB while accepting larger valid tool calls", async () => {
+  const f = await fixture();
+  const headers = {
+    accept: "application/json, text/event-stream",
+    "content-type": "application/json",
+    authorization: `Bearer ${f.token}`,
+  };
+  const rpc = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  const post = (body: string | ReadableStream<Uint8Array>, extra?: Record<string, string>) =>
+    f.handle(
+      new Request(url.href, {
+        method: "POST",
+        headers: { ...headers, ...extra },
+        body,
+        duplex: "half",
+      } as RequestInit),
+    );
+  expect((await post(" ".repeat(4 * 1024 * 1024) + rpc)).status).toBe(200);
+  const max = 33 * 1024 * 1024;
+  expect((await post(rpc, { "content-length": String(max + 1) })).status).toBe(413);
+  const chunk = new Uint8Array(1024 * 1024);
+  let remaining = 36;
+  const oversized = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (remaining-- > 0) controller.enqueue(chunk);
+      else controller.close();
+    },
+  });
+  expect((await post(oversized)).status).toBe(413);
+});
+
+it("migrates existing digest rows, prunes on issue, and keeps revocation across a reopen", async () => {
+  const dir = await mkdtemp("/tmp/sf-f49-sessions-");
+  const path = join(dir, "sessions.sqlite");
+  let store = await openSqlite(sqliteOpen, path);
+  try {
+    let now = START;
+    const legacyToken = "test-token-legacy".padEnd(43, "x");
+    const key = `factory-mcp:session:${createHash("sha256").update(legacyToken).digest("hex")}`;
+    const original = {
+      runId: "r_legacy",
+      expiresAt: now + 3600_000,
+      scopes: ["progress"] as const,
+      worker: "mcp-legacy",
+    };
+    await store.transaction((tx) => tx.put("authority", key, JSON.stringify(original)));
+    const sessions = factorySessions(store, () => now);
+    const expired = await sessions.issue({ ...original, expiresAt: now + 1 });
+    now++;
+    const live = await sessions.issue(original);
+    expect(await sessions.prune()).toBe(0);
+    expect(await sessions.authenticate(expired)).toBeUndefined();
+    expect(await sessions.authenticate(legacyToken)).toEqual(original);
+    expect(await sessions.revoke(legacyToken)).toBe(true);
+    await store.close();
+    store = await openSqlite(sqliteOpen, path);
+    const reopened = factorySessions(store, () => now);
+    expect(await reopened.authenticate(legacyToken)).toBeUndefined();
+    expect(await reopened.authenticate(live)).toBeDefined();
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
