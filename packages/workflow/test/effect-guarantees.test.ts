@@ -260,15 +260,18 @@ describe("lookup effects wait on the delivering process's own clock (ADR-0018)",
       ).length;
     expect(forge.written("github.comment", key)).toBe(1);
     expect((await t.view(runId)).effects[key]).toMatchObject({ status: "failed", retryable: true });
-    // The retry is requested 30 s later: a new row, which was never attempted itself. The first
-    // row's call may have landed, so it waits two minutes from that call before it looks. At
-    // 30 s its lookup would find nothing and post a second comment.
+    // The first call may have landed, so its retry is requested only two minutes after the
+    // failure (P2-24), whatever the 30 s backoff says: a new row, which was never attempted
+    // itself, and which core holds for two minutes from the first row's call as well. At 30 s
+    // its lookup would find nothing and post a second comment.
     await advance(30_000);
-    expect(await requests()).toBe(2);
+    expect(await requests()).toBe(1);
     expect(calls()).toBe(1);
     await advance(89_999);
+    expect(await requests()).toBe(1);
     expect(calls()).toBe(1);
     await advance(1);
+    expect(await requests()).toBe(2);
     expect(calls()).toBe(2);
     expect(forge.written("github.comment", key)).toBe(1);
     expect((await t.view(runId)).effects[key]?.status).toBe("succeeded");
@@ -283,7 +286,7 @@ describe("lookup effects wait on the delivering process's own clock (ADR-0018)",
     await t.drain();
     const key = `${runId}:note:1:github.comment`;
     const calls = () => forge.calls.filter((c) => c.key === key).length;
-    // The retry is requested, then the coordinator restarts before its row is taken.
+    // The coordinator restarts while the retry waits out the two minutes after the failure.
     await advance(30_000);
     expect(calls()).toBe(1);
     const next = await restart(first);
@@ -327,8 +330,8 @@ describe("an outcome a lookup can't settle goes to a person (ADR-0018)", () => {
     forge.failLookups("github.open_pull_request", 3);
     const runId = await t.submit();
     await t.drain();
-    // Each retry is requested after its backoff (30 s, then 60 s) and looks two minutes after
-    // the try before it: at 120 s and at 240 s.
+    // Each retry is requested two minutes after the failure before it (the 30 s and 60 s
+    // backoffs are shorter than the ambiguity window), and looks then: at 120 s and at 240 s.
     for (const ms of [30_000, 90_000, 60_000, 60_000]) await first.advance(ms);
     const key = `${runId}:open_pr:1:github.open_pull_request`;
     expect(forge.calls.filter((c) => c.key === key)).toHaveLength(3);
@@ -386,7 +389,7 @@ describe("an outcome a lookup can't settle goes to a person (ADR-0018)", () => {
     forge.failLookups("github.open_pull_request", 3);
     const runId = await t.submit();
     await t.drain();
-    // The tries' backoffs, each after the two-minute hold since the try before (P2-F16).
+    // Each try comes two minutes after the failure before it (P2-F16, P2-24).
     for (const ms of [30_000, 90_000, 60_000, 60_000]) await first.advance(ms);
     const key = `${runId}:open_pr:1:github.open_pull_request`;
     expect((await t.view(runId)).current).toMatchObject({ reason: "outcome_unknown", effect: key });
