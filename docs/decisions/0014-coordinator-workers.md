@@ -196,6 +196,11 @@ Between a claim and the assignment the coordinator holds a lease it hasn't hande
   - at startup the coordinator reclaims its data plane on the same port, keeping every grant under its original deadline and cap, and takes over exposures whose target no longer answers;
   - the model proxy binds the port it had (kept in its lease file), so a sandbox lane opened before the restart keeps working, and each run's spend account (settled usage, with reservations in flight charged in full) comes back before its lease tokens do, so a restart never refills a budget;
   - a coordinator's own git proxy (one machine) outlives it while any session lives, and the next start takes it over;
+  - the model proxy's spend file is validated whole before anything is restored, with a marker beside it telling first use from a lost file; a damaged or lost file is kept as it is, and no lease token is minted or accepted until an operator restores it or deliberately starts the accounts over (P2-F41);
+  - each restored run's requests wait until its account has been checked against its recorded spend, and a failed check refuses them retryably;
+  - an orderly stop refuses new model requests, drains those in flight for up to 5 s, and keeps the lease records, so the original tokens work after the restart;
+  - if the saved model port is taken while restored lease tokens are live, startup is refused, naming the port; with no live lease token it listens elsewhere;
+  - a renewal writes the new expiry before it answers: a model token or git session whose renewal couldn't be made durable is refused to the worker retryably (`unavailable`), and the next renewal tries again;
   - a renewal that finds a lease's git session, data-plane grant or model token gone is answered `stale_fence` (`released`), and the attempt is offered again at once.
 - **A session's upstream credential** is refreshed only by the process that opened the session: one that outlives a restart keeps its current credential until it expires.
 - **Outbox rows are redelivered** under ADR-0018's effect rules, lookups after the ambiguity wait from this start.

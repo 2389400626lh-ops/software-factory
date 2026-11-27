@@ -96,10 +96,16 @@ import {
 import { wireDeviceCoordinator } from "./node-admin.ts";
 import { DEFAULT_DATA_PLANE_PORT, DEFAULT_SYNC_PORT, type UpArgs } from "./up-args.ts";
 import { GIT_PROXY_PERSISTENCE } from "./up-git-proxy.ts";
+import { MODEL_TOKEN_PERSISTENCE } from "./up-model-proxy.ts";
 
 // The dispatcher logs adapter failures after extending its lease. Keep this failure scoped to
 // the renewal that observed it, so the worker can retry without releasing the lease.
-const renewalAccess = new AsyncLocalStorage<{ gitPersistenceError?: string }>();
+/**
+ * What a renewal's access adapters couldn't make durable (P2-F41, P2-F43): the git keeper's
+ * metadata or the model token's expiry. The worker is then refused retryably.
+ */
+type RenewalAccess = { gitPersistenceError?: string; modelPersistenceError?: string };
+const renewalAccess = new AsyncLocalStorage<RenewalAccess>();
 
 /** factory-net's data plane, as the coordinator drives it (`createDataPlaneClient`). */
 export type DataPlane = Pick<
@@ -327,8 +333,13 @@ export function serveWorkersAccess(input: {
       },
       ...(renewToken
         ? {
-            renew: async (id: string, expiresAt: number) =>
-              noted(id, await renewToken(id, expiresAt), ["model_token"]),
+            renew: async (id: string, expiresAt: number) => {
+              const result = await renewToken(id, expiresAt);
+              const renewal = renewalAccess.getStore();
+              if (!result.ok && result.error.code === MODEL_TOKEN_PERSISTENCE && renewal)
+                renewal.modelPersistenceError = result.error.message;
+              return noted(id, result, ["model_token"]);
+            },
           }
         : {}),
     },
@@ -362,7 +373,7 @@ export function surfaceLostAccess(
   return {
     ...service,
     async renew(worker, fence) {
-      const access: { gitPersistenceError?: string } = {};
+      const access: RenewalAccess = {};
       const renewed = await renewalAccess.run(access, () => service.renew(worker, fence));
       if (renewed.ok && access.gitPersistenceError !== undefined)
         return {
@@ -370,6 +381,14 @@ export function surfaceLostAccess(
           error: {
             code: "unavailable",
             message: `The Git session could not be renewed: ${access.gitPersistenceError}`,
+          },
+        };
+      if (renewed.ok && access.modelPersistenceError !== undefined)
+        return {
+          ok: false,
+          error: {
+            code: "unavailable",
+            message: `The model token could not be renewed: ${access.modelPersistenceError}`,
           },
         };
       if (!renewed.ok || lost.size === 0) return renewed;
