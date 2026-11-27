@@ -8,6 +8,9 @@
  *   decides what follows the merge as the first process would have.
  * - M3: a recheck that finds the same server missing under a different grant updates the block's
  *   `connectionScope`, so the run summary and the Inbox name the grant to connect now.
+ * - R3f M3 (Wave 3d, P2-F67): a merge's statistics are bounded by their encoded size as well as
+ *   their paths before the merge's answer is serialized, so a merge whose statistics would make
+ *   that answer too large to record is still merged, with `unknown` statistics, after a replay too.
  */
 import type { FactoryEvent } from "@agentrail/contracts";
 import { createProjection } from "@agentrail/server";
@@ -20,6 +23,8 @@ import {
   type FactoryDocument,
   type GatePassRunner,
   type GitChange,
+  MERGE_STATS_BYTES,
+  MERGE_STATS_PATHS,
   type MissingConnection,
   scriptedIntegrator,
   UNKNOWN_CHANGE,
@@ -229,6 +234,110 @@ describe("R3d M1: a merge's statistics are in the log, and later decisions read 
     });
     await checked(b);
   });
+});
+
+/** The statistics' size as `fanout.integrated` carries them: JSON, in UTF-8. */
+const encoded = (stats: ChangeStats) => new TextEncoder().encode(JSON.stringify(stats)).byteLength;
+
+/** A valid path of exactly `length` characters under `web/`: directories of 199, a file `f<i>.ts`. */
+function pathOf(i: number, length: number) {
+  const name = `f${i}.ts`;
+  let path = "web/";
+  while (path.length + 200 + name.length <= length) path += `${"d".repeat(199)}/`;
+  return `${path}${"e".repeat(length - path.length - name.length)}${name}`;
+}
+
+const statsOf = (paths: string[]): ChangeStats => ({
+  paths,
+  linesChanged: paths.length,
+  filesChanged: paths.length,
+});
+
+/** `n` short paths. */
+const shortPaths = (n: number) => statsOf(Array.from({ length: n }, (_, i) => `web/f${i}.ts`));
+
+/** Paths of about 3,000 characters whose statistics take exactly `bytes`. */
+function longPaths(bytes: number): ChangeStats {
+  const paths: string[] = [];
+  while (encoded(statsOf([...paths, pathOf(paths.length, 3_000), pathOf(-1, 20)])) <= bytes)
+    paths.push(pathOf(paths.length, 3_000));
+  const rest = bytes - encoded(statsOf([...paths, pathOf(-1, 20)]));
+  const stats = statsOf([...paths, pathOf(-1, 20 + rest)]);
+  expect(encoded(stats)).toBe(bytes);
+  expect(Math.max(...stats.paths.map((p) => p.length))).toBeLessThan(4_096);
+  return stats;
+}
+
+describe("R3f M3: a merge's statistics are bounded by bytes and paths before its answer is serialized", () => {
+  for (const [said, merge, recorded] of [
+    [`${MERGE_STATS_PATHS} short paths`, () => shortPaths(MERGE_STATS_PATHS), true],
+    [`${MERGE_STATS_PATHS + 1} short paths`, () => shortPaths(MERGE_STATS_PATHS + 1), false],
+    [`long paths taking ${MERGE_STATS_BYTES} bytes`, () => longPaths(MERGE_STATS_BYTES), true],
+    [
+      `long paths taking ${MERGE_STATS_BYTES + 1} bytes`,
+      () => longPaths(MERGE_STATS_BYTES + 1),
+      false,
+    ],
+    // Past the 4 MiB an effect's result may be: the merge's answer was dropped before R3f M3.
+    [
+      `${MERGE_STATS_PATHS} paths of 520 characters`,
+      () => statsOf(Array.from({ length: MERGE_STATS_PATHS }, (_, i) => pathOf(i, 520))),
+      false,
+    ],
+  ] as const)
+    it(`merges ${said}, recording ${recorded ? "them" : "unknown"}, after a replay too`, async () => {
+      const stats = merge();
+      const factory = await fanoutFactory();
+      const a = await setup({
+        factory,
+        specsFrom: NAME,
+        scheduler: { integrator: scriptedIntegrator() },
+        engine: { describeChange: describeBy(stats) },
+      });
+      const runId = await a.submit({ workflow: NAME });
+      await a.drain();
+      const expected = recorded ? stats : UNKNOWN_CHANGE;
+      const integrated = ofType(await a.events(runId), "fanout.integrated");
+      expect(integrated.map((e) => [e.payload.outcome, e.payload.stats])).toEqual([
+        ["merged", expected],
+      ]);
+      // Merged once, its gates run on it: no failed merge.
+      const failed = ofType(await a.events(runId), "stage.completed").filter(
+        (e) => e.payload.stage.id === "generate" && e.payload.outcome === "failed",
+      );
+      expect(failed).toEqual([]);
+      const v = await a.view(runId);
+      expect(v.mergeStats?.[integrated[0]?.payload.artifactHash ?? ""]).toEqual(expected);
+      // Past the merge and its gates, to the stage guarded on it: an unknown size fails that
+      // guard closed. (So does CEL's own 256 KiB request limit, for statistics past it.)
+      const next =
+        v.status === "succeeded"
+          ? "summarize"
+          : (v.current as { stage?: { id: string } }).stage?.id;
+      expect(next).toBe("summarize");
+      if (!recorded) expect(v.current).toMatchObject({ kind: "blocked", reason: "policy_denied" });
+      if (recorded && encoded(stats) < 200 * 1024) expect(v.status).toBe("succeeded");
+      await checked(a);
+      // A new process on the same store, with nothing cached: the log says what the merge was.
+      const b = await setup({
+        factory,
+        specsFrom: NAME,
+        store: a.store,
+        blobs: a.blobs,
+        clock: a.clock,
+        scheduler: { integrator: scriptedIntegrator() },
+        engine: { describeChange: describeBy(undefined) },
+      });
+      await b.drain();
+      expect(
+        ofType(await b.events(runId), "fanout.integrated").map((e) => [
+          e.payload.outcome,
+          e.payload.stats,
+        ]),
+      ).toEqual([["merged", expected]]);
+      expect((await b.view(runId)).mergeStats).toEqual(v.mergeStats);
+      await checked(b);
+    });
 });
 
 // ─── M3 ──────────────────────────────────────────────────────────────────────────────────────
