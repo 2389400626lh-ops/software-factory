@@ -451,5 +451,15 @@ describe("a claim and the grant as it stands now (R1a-H8)", () => {
     };
     expect(await again(unix, callOf(unix, request))).toEqual({ ok: true, value: unix });
     expect(seen).toHaveLength(1);
+    // An HTTPS peer keeps no cached grant either: it is proved again by the authenticator, with
+    // its key, and only the authenticator decides (the tailnet one refuses it: see auth.test.ts,
+    // "refuses a caller the transport can't vouch for").
+    const https: PeerIdentity = { ...tailnet, transport: "https" };
+    await again(https, callOf(https, request));
+    expect(seen.at(-1)).toEqual({
+      transport: "https",
+      declaredNode: "alice-mbp",
+      key: "stable-alice-mbp",
+    });
   });
 });
