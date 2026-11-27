@@ -3,7 +3,10 @@ import {
   gitChangeHash,
   hashBytes,
   type ProducedArtifact,
+  type RunView,
   type WorkClaim,
+  type WorkerGrant,
+  type WorkerHello,
   type WorkerRefusal,
   type WorkerService,
   type WorkflowEngine,
@@ -35,6 +38,27 @@ export const output = z.union([
   z.strictObject({ name, headSha: z.string().regex(/^[a-f0-9]{40}$/) }),
 ]);
 
+const SESSION_HELLO: WorkerHello = {
+  protocol: 1,
+  version: "factory-mcp",
+  pools: ["*"],
+  providers: ["docker", "ssh"],
+  harnesses: ["*"],
+  capacity: { agents: 1 },
+};
+
+const SESSION_GRANT = {
+  pools: "*",
+  tags: [],
+  trusted: false,
+  relay: false,
+  person: true,
+} satisfies Omit<WorkerGrant, "key">;
+
+export function sessionMismatch(d: Dispatcher, view: RunView) {
+  return d.ineligibleFor(view, SESSION_GRANT, SESSION_HELLO);
+}
+
 export function sessionWork(d: Dispatcher, claimRun: ClaimRun, s: Session, engine: WorkflowEngine) {
   async function owned(id: string) {
     const rec = await d.lease(id);
@@ -45,30 +69,21 @@ export function sessionWork(d: Dispatcher, claimRun: ClaimRun, s: Session, engin
   const refused = (e: WorkerRefusal) => ({ ok: false, error: e.code, message: e.message }) as const;
   return {
     async claim(key: string, signal: AbortSignal) {
-      const grant = {
-        key: s.worker,
-        pools: "*" as const,
-        tags: [],
-        trusted: false,
-        relay: false,
-        person: true,
-      };
+      const grant = { ...SESSION_GRANT, key: s.worker };
       d.admit(s.worker, grant, {
         proof: s.expiresAt,
         ask: async (expiry) => (engine.clock() < expiry ? grant : undefined),
       });
-      const welcome = await d.hello(s.worker, {
-        protocol: 1,
-        version: "factory-mcp",
-        pools: ["*"],
-        providers: ["docker", "ssh"],
-        harnesses: ["*"],
-        capacity: { agents: 1 },
-      });
-      if (!welcome.ok) return { ok: false, error: welcome.error.code };
+      const welcome = await d.hello(s.worker, SESSION_HELLO);
+      if (!welcome.ok) return refused(welcome.error);
       const r = await claimRun(s.runId, s.worker, { claimId: key, free: 1, waitMs: 0 }, signal);
-      if (!r.ok) return { ok: false, error: r.error.code };
-      if (!r.value) return { ok: true, claim: null };
+      if (!r.ok) return refused(r.error);
+      if (!r.value) {
+        const view = s.holdsRun && (await engine.view(s.runId));
+        const message = view && (await sessionMismatch(d, view));
+        if (message) return { ok: false, error: "ineligible", message };
+        return { ok: true, claim: null };
+      }
       const { lease, request, access } = r.value;
       if (
         request.runId !== s.runId ||

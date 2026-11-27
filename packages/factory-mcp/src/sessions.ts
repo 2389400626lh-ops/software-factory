@@ -19,13 +19,13 @@ export const TOOLS = [
 ] as const;
 export type Scope = (typeof TOOLS)[number];
 export type SessionGrant = { runId: string; scopes: readonly Scope[]; expiresAt: number };
-export type Session = SessionGrant & { worker: string };
+export type Session = SessionGrant & { worker: string; holdsRun?: true };
 const bucket = "authority";
 const registryKey = "factory-mcp:sessions";
 const legacyPrefix = "factory-mcp:session:";
 const digest = (token: string) => createHash("sha256").update(token).digest("hex");
 const bearer = /^[A-Za-z0-9_-]{43}$/;
-type Entry = Session & { ancestors?: string[]; holdsRun?: true };
+type Entry = Session & { ancestors?: string[] };
 type Registry = Record<string, Entry>;
 
 // A single authority row can shed expired entries on every issue. StoreTransaction has
@@ -69,12 +69,17 @@ async function runView(tx: StoreTransaction, runId: string): Promise<RunView | n
 }
 
 function holder(entries: Registry, runId: string, time: number): string | undefined {
-  return Object.values(entries).find((s) => s.holdsRun && s.runId === runId && s.expiresAt > time)
-    ?.worker;
+  return Object.values(entries).find(
+    (s) => s.holdsRun && s.scopes.includes("work.claim") && s.runId === runId && s.expiresAt > time,
+  )?.worker;
 }
 
 /** Issuance is a coordinator operation. Only the returned bearer leaves this function. */
-export function factorySessions(store: EventStore, now = Date.now) {
+export function factorySessions(
+  store: EventStore,
+  now = Date.now,
+  mismatch?: (view: RunView) => Promise<string | undefined>,
+) {
   async function issueIn(
     tx: StoreTransaction,
     entries: Registry,
@@ -119,7 +124,7 @@ export function factorySessions(store: EventStore, now = Date.now) {
     const worker = holder(await registry(tx), runId, now());
     if (!worker) return;
     const run = await runView(tx, runId);
-    if (run && !isTerminal(run)) return worker;
+    if (run && !isTerminal(run) && !(await mismatch?.(run))) return worker;
   }
   return {
     issue: (grant: SessionGrant) =>
@@ -137,9 +142,14 @@ export function factorySessions(store: EventStore, now = Date.now) {
         const run = await runView(tx, grant.runId);
         if (!run || isTerminal(run)) return { ok: false, error: "unknown_run" } as const;
         const entries = await registry(tx);
-        if (holder(entries, grant.runId, now()))
+        const hold = grant.scopes.includes("work.claim");
+        if (hold) {
+          const message = mismatch ? await mismatch(run) : "Worker eligibility is unavailable.";
+          if (message) return { ok: false, error: "ineligible", message } as const;
+        }
+        if (hold && holder(entries, grant.runId, now()))
           return { ok: false, error: "already_held" } as const;
-        const token = await issueIn(tx, entries, grant, { holdsRun: true });
+        const token = await issueIn(tx, entries, grant, hold ? { holdsRun: true } : {});
         return { ok: true, token } as const;
       }),
     /** Pass the caller's transaction for a hold check during lease admission. */
