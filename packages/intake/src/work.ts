@@ -251,7 +251,12 @@ export function workIntake(deps: WorkIntakeDeps) {
     const directory = await options.requesterDirectory?.();
     if (!directory) return undefined;
     const principal = directory.resolve({ kind: "github", login, id });
-    return principal.kind === "user" && directory.user(principal.id) ? principal : undefined;
+    if (principal.kind !== "user") return undefined;
+    // The directory can resolve login-only bindings, but requester attribution needs the account ID.
+    const user = directory.user(principal.id);
+    return user?.identities.some((binding) => binding.kind === "github" && binding.id === id)
+      ? principal
+      : undefined;
   }
 
   /** Decides one observation and records it. Throws on a failure worth retrying. */
