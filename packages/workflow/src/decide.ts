@@ -161,6 +161,7 @@ import {
   REVIEW_RESPONSE,
   REVIEW_RESPONSE_BYTES,
   type RunView,
+  recordedStats,
   revertKeyOf,
   sameStageInstance,
   TERMINAL,
@@ -440,10 +441,12 @@ type M = {
   /** The approval policies for this command: over `directory` in team mode. */
   approvals: ApprovalPolicies;
   /**
-   * A change's paths and size this command carries itself (a merge's, P2-R3a H8): what the CEL
-   * scope sees of that change for the rest of the decision, whatever the cache holds.
+   * A person's `retry` of a block (P2-R3d M1): a merge's statistics the log records as `unknown`
+   * are read again for this decision, from this process's description of the change made while
+   * preparing it. That is the person's ask to read them again; any other decision reads what the
+   * log records, never a process's cache.
    */
-  known?: { hash: string; stats: ChangeStats | typeof UNKNOWN_CHANGE };
+  reread?: boolean;
   facts: Fact[];
 };
 
@@ -648,24 +651,40 @@ export function runScope(
 }
 
 /**
- * What CEL sees of the run's change (P2-R3a H8): its paths and size, an empty change when the run
- * has none yet, and `unknown` when it has one whose statistics aren't known, which is never an
- * empty change: an expression that reads it fails, and the risk rules fail closed.
+ * A change's paths and size as a decision reads them (P2-R3d M1): what the run's log records
+ * (a merge's, `fanout.integrated.stats`), else this process's description of it (an agent's
+ * change, whose statistics the log doesn't keep). Undefined: neither has them. `reread`: a
+ * person's retry, which reads a recorded `unknown` again.
  */
-function changeStatsOf(view: RunView, deps: DomainDeps): ChangeStats | typeof UNKNOWN_CHANGE {
-  const head = currentChange(view);
-  if (!head) return NO_CHANGE;
-  return deps.contents.stats(head.hash) ?? UNKNOWN_CHANGE;
+export function changeStats(
+  view: RunView,
+  deps: DomainDeps,
+  hash: string,
+  reread = false,
+): ChangeStats | typeof UNKNOWN_CHANGE | undefined {
+  const recorded = recordedStats(view, hash);
+  if (recorded !== undefined && !(reread && recorded === UNKNOWN_CHANGE)) return recorded;
+  return deps.contents.stats(hash) ?? recorded;
 }
 
-/** The run's change as this decision sees it: what the command carried, else the cache's. */
-function headChange(m: M): ChangeStats | typeof UNKNOWN_CHANGE | undefined {
-  const head = currentChange(m.s);
-  if (head && m.known?.hash === head.hash) return m.known.stats;
-  return undefined;
+/**
+ * What CEL sees of the run's change (P2-R3a H8): its paths and size, an empty change when the run
+ * has none yet, and `unknown` when it has one whose statistics aren't known, which is never an
+ * empty change: an expression that reads it fails, and the risk rules fail closed. A merge's are
+ * the log's (P2-R3d M1).
+ */
+function changeStatsOf(
+  view: RunView,
+  deps: DomainDeps,
+  reread = false,
+): ChangeStats | typeof UNKNOWN_CHANGE {
+  const head = currentChange(view);
+  if (!head) return NO_CHANGE;
+  return changeStats(view, deps, head.hash, reread) ?? UNKNOWN_CHANGE;
 }
+
 const scope = (m: M, change?: ChangeStats | typeof UNKNOWN_CHANGE) =>
-  runScope(m.s, m.config, m.deps, change ?? headChange(m));
+  runScope(m.s, m.config, m.deps, change ?? changeStatsOf(m.s, m.deps, m.reread));
 
 // ─── Status, waits and blocks ─────────────────────────────────────────────────────────────────
 
@@ -758,14 +777,23 @@ function block(
   reason: string,
   detail: string,
   extra: { stage?: StageInstance; blocked?: BlockedDetail } = {},
+  /** The block's deadline, when it keeps one it already has (P2-R3d M3). Default: a new wait. */
+  deadline?: number,
 ) {
   const owner = OWNER_OF[reason] === "requester" ? m.s.workItem.requester : ownerOf(m);
-  wait(m, "blocked", owner, {
-    reason,
-    detail,
-    ...(extra.stage ? { stage: extra.stage } : {}),
-    blocked: extra.blocked ?? {},
-  });
+  wait(
+    m,
+    "blocked",
+    owner,
+    {
+      reason,
+      detail,
+      ...(extra.stage ? { stage: extra.stage } : {}),
+      blocked: extra.blocked ?? {},
+    },
+    true,
+    deadline,
+  );
 }
 
 // ─── Advancing through the stage graph ────────────────────────────────────────────────────────
@@ -837,7 +865,7 @@ function enter(
     if (!holds.ok) {
       // A change whose statistics couldn't be read is no empty change (P2-R3a H8): a guard that
       // reads it waits for a person's retry, which reads them again.
-      const unread = (headChange(m) ?? changeStatsOf(m.s, m.deps)) === UNKNOWN_CHANGE;
+      const unread = changeStatsOf(m.s, m.deps, m.reread) === UNKNOWN_CHANGE;
       const detail = unread
         ? `Stage ${stage.id}'s when reads the run's change, whose paths and size couldn't be read (${holds.error}). Retry once they can be.`
         : `Stage ${stage.id}'s when could not be evaluated: ${holds.error}`;
@@ -1003,8 +1031,14 @@ function requestCheck(m: M, stage: AgentStage, instance: StageInstance) {
   scheduleCheck(m, instance, 0);
 }
 
-/** The run's place in its connection check, when it is in one: checking, or blocked on it. */
-function preflightAt(m: M): { stage: StageInstance; blockedOn?: string } | undefined {
+/**
+ * The run's place in its connection check, when it is in one: checking, or blocked on it. A block
+ * names its server (`blockedOn`), and whose grant it needs (`scope`: the team's when a block from
+ * before Wave 3b names none).
+ */
+function preflightAt(
+  m: M,
+): { stage: StageInstance; blockedOn?: string; scope?: "own" | "team" } | undefined {
   const cur = m.s.current;
   const p = m.s.preflight;
   if (!p || TERMINAL.has(m.s.status)) return undefined;
@@ -1015,7 +1049,11 @@ function preflightAt(m: M): { stage: StageInstance; blockedOn?: string } | undef
     cur.stage !== undefined &&
     sameStage(cur.stage, p.stage)
   )
-    return { stage: p.stage, blockedOn: cur.connection ?? "" };
+    return {
+      stage: p.stage,
+      blockedOn: cur.connection ?? "",
+      scope: cur.connectionScope ?? "team",
+    };
   return undefined;
 }
 
@@ -1085,14 +1123,25 @@ function onPreflight(m: M, cmd: Extract<RunCommand, { type: "preflight_result" }
   const needs = connectionNeeds(m.s, m.config, m.deps, stage);
   const name =
     needs.find((n) => n.resource === first.resource)?.server ?? connectionName(first.resource);
-  // Blocked once per missing server: a recheck that finds the same one leaves the block, its
-  // owner and its deadline as they are. The block says whose grant the server needs (Wave 3b):
-  // the first missing connection's scope, the team's when it names none.
-  if (at.blockedOn !== name)
-    block(m, "needs_connection", missingDetail(stage.id, name, first, missing.length - 1), {
-      stage: at.stage,
-      blocked: { connection: name, connectionScope: first.scope ?? "team" },
-    });
+  // Blocked once per missing server and grant. The block says whose grant the server needs (Wave
+  // 3b): the first missing connection's scope, the team's when it names none. A recheck that finds
+  // the same server under the same grant leaves the block, its owner and its deadline as they
+  // are. One that finds it under the other grant (the requester's grant no longer eligible, say)
+  // blocks again with that grant and the guidance for it, keeping the block's deadline, so the
+  // Inbox and the run's summary never show the wrong Connect (P2-R3d M3).
+  const scopeNow = first.scope ?? "team";
+  if (at.blockedOn !== name || at.scope !== scopeNow) {
+    const waiting = m.s.waitTimer === undefined ? undefined : m.s.timers[m.s.waitTimer];
+    const kept =
+      at.blockedOn === name && waiting?.open === true ? Date.parse(waiting.fireAt) : undefined;
+    block(
+      m,
+      "needs_connection",
+      missingDetail(stage.id, name, first, missing.length - 1),
+      { stage: at.stage, blocked: { connection: name, connectionScope: scopeNow } },
+      kept,
+    );
+  }
   scheduleCheck(m, at.stage, rules?.recheckMs ?? PREFLIGHT_RECHECK_MS);
 }
 
@@ -3226,13 +3275,29 @@ function statsOf(value: unknown): ChangeStats | undefined {
   };
 }
 
+/** The most paths a merge's recorded statistics name (`fanout.integrated.stats`). */
+export const MERGE_STATS_PATHS = 10_000;
+
+/**
+ * A merge's statistics as `fanout.integrated` records them: `unknown` for a merge touching more
+ * than `MERGE_STATS_PATHS` paths, or naming an empty one, which the event can't carry.
+ */
+function recordable(
+  stats: ChangeStats | typeof UNKNOWN_CHANGE,
+): ChangeStats | typeof UNKNOWN_CHANGE {
+  if (stats === UNKNOWN_CHANGE) return stats;
+  if (stats.paths.length > MERGE_STATS_PATHS || stats.paths.some((p) => p === ""))
+    return UNKNOWN_CHANGE;
+  return stats;
+}
+
 /**
  * The risk rules over a change that became the run's: they can raise the tier, never lower it.
- * `known`: its paths and size as the command carried them (a merge's), else the cache's.
+ * Its paths and size as the log records them (a merge's), else this process's description.
  */
-function classifyChange(m: M, hash: string, known?: ChangeStats | typeof UNKNOWN_CHANGE) {
+function classifyChange(m: M, hash: string) {
   const floor = m.s.risk?.tier;
-  const stats = known ?? m.deps.contents.stats(hash);
+  const stats = changeStats(m.s, m.deps, hash, m.reread);
   const c = classify(
     m.config.definition.spec.risk,
     scope(m, stats ?? UNKNOWN_CHANGE),
@@ -3367,12 +3432,21 @@ function onIntegrated(m: M, cmd: Extract<RunCommand, { type: "integrate_result" 
             : undefined;
   if (wrong !== undefined)
     return stop("integrate_invalid", `The integrator's merge of ${def.id} was refused: ${wrong}.`);
+  // The merge's paths and size as the scheduler read them before this decision (P2-R3a H8), or
+  // `unknown` when they couldn't be read, never an empty change. Recorded with the merge (P2-R3d
+  // M1): the risk rules and any `when` decided below see them, and so does every later decision,
+  // in this process or after a restart, whatever a cache holds. A row delivered before Wave 3b
+  // carries none: they are read from the cache once, here, and recorded.
+  const stats = recordable(
+    statsOf(r.stats) ?? m.deps.contents.stats(change.hash) ?? UNKNOWN_CHANGE,
+  );
   emit(m, "fanout.integrated", {
     runId: m.s.runId,
     stage: f.stage,
     outcome: "merged",
     artifactHash: change.hash,
     branches,
+    stats,
   });
   recordArtifact(
     m,
@@ -3380,12 +3454,7 @@ function onIntegrated(m: M, cmd: Extract<RunCommand, { type: "integrate_result" 
     f.stage,
     changes.flatMap((c) => (c ? [c.hash] : [])),
   );
-  // The merge's paths and size as the scheduler read them before this decision (P2-R3a H8): the
-  // risk rules and any `when` decided below see them, and a merge whose statistics couldn't be
-  // read is unknown, never an empty change.
-  const stats = statsOf(r.stats) ?? m.deps.contents.stats(change.hash) ?? UNKNOWN_CHANGE;
-  m.known = { hash: change.hash, stats };
-  classifyChange(m, change.hash, stats);
+  classifyChange(m, change.hash);
   if (mergedGates(def).length > 0)
     return status(m, "verifying", { reason: "submitted", stage: f.stage });
   stageCompleted(m, f.stage, "succeeded");
@@ -3540,7 +3609,7 @@ function escalationTargets(m: M, a: ApprovalRecord): Principal[] | undefined {
   const policy = m.config.approvals[a.policy];
   if (!policy?.timeout?.escalate_to || !m.approvals.escalation) return undefined;
   const change = currentChange(m.s);
-  const stats = change ? m.deps.contents.stats(change.hash) : undefined;
+  const stats = change ? changeStats(m.s, m.deps, change.hash) : undefined;
   const p = parties(m);
   const resolved = m.approvals.escalation({
     runId: m.s.runId,
@@ -3553,7 +3622,7 @@ function escalationTargets(m: M, a: ApprovalRecord): Principal[] | undefined {
     resolverInputs: {
       owner: ownerOf(m),
       ...rolesOf(m),
-      ...(stats ? { changedPaths: stats.paths } : {}),
+      ...(stats && stats !== UNKNOWN_CHANGE ? { changedPaths: stats.paths } : {}),
     },
     now: m.now,
   });
@@ -3789,6 +3858,8 @@ function act(
     case "retry": {
       requireSteerer(m, actor);
       if (action.effect !== undefined) return retryEffect(m, action.effect);
+      // A person's retry reads a merge's unknown statistics again (P2-R3d M1).
+      m.reread = true;
       const cur = s.current;
       if (cur.kind !== "blocked") refuse("not_applicable", "Retry applies to a blocked run.");
       const b = cur as Extract<Current, { kind: "blocked" }>;

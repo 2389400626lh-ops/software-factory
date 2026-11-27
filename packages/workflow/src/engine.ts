@@ -55,7 +55,13 @@ import {
   type PreflightJob,
   type PreflightOptions,
 } from "./preflight.ts";
-import { type ArtifactRecord, currentChange, type RunView, TERMINAL } from "./state.ts";
+import {
+  type ArtifactRecord,
+  currentChange,
+  type RunView,
+  recordedStats,
+  TERMINAL,
+} from "./state.ts";
 
 /** A fanout branch's artifact by hash (its outputs aren't the run's versions). */
 function branchArtifact(view: RunView, hash: string): ArtifactRecord | undefined {
@@ -303,13 +309,19 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     return found;
   }
 
-  /** Makes sure the decider has what this run's next decision reads. */
+  /**
+   * Makes sure the decider has what this run's next decision reads. A change whose statistics the
+   * log records (a merge's, P2-R3d M1) is read from there, so it isn't described here; one the log
+   * records as `unknown` is, for a person's retry, which reads it again.
+   */
   async function prepare(runId: string): Promise<RunView | null> {
     const v = await view(runId);
     if (!v) return v;
     await loadConfig(v.configDigest);
     await learn(Object.values(v.artifacts));
-    await describe(gitChangeOf(v));
+    const head = gitChangeOf(v);
+    const recorded = head ? recordedStats(v, head.hash) : undefined;
+    if (recorded === undefined || recorded === "unknown") await describe(head);
     // A fanout's branches' changes: selection and the partitions' paths read their stats.
     for (const b of v.fanout?.branches ?? [])
       for (const a of Object.values(b.artifacts))

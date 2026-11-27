@@ -51,7 +51,7 @@ import type {
   IntegrationResult,
   Result,
 } from "./contract.ts";
-import { pullNumberOf } from "./decide.ts";
+import { changeStats, pullNumberOf } from "./decide.ts";
 import {
   createDispatcher,
   type DispatchTimers,
@@ -669,7 +669,9 @@ export function createScheduler(options: SchedulerOptions) {
     try {
       const extra = (await options.resolverInputs?.(v, stage)) ?? {};
       const change = currentChange(v);
-      const stats = change ? engine.deps.contents.stats(change.hash) : undefined;
+      // A merge's paths as the log records them (P2-R3d M1), else this process's description.
+      const stats = change ? changeStats(v, engine.deps, change.hash) : undefined;
+      const paths = stats && stats !== UNKNOWN_CHANGE ? { changedPaths: stats.paths } : {};
       await engine.handle({
         key: `open:${v.runId}:${stageKey(stage)}`,
         stream: runStream(v.runId),
@@ -677,7 +679,7 @@ export function createScheduler(options: SchedulerOptions) {
         body: {
           type: "open_approval",
           stage,
-          resolver: { ...extra, ...(stats ? { changedPaths: stats.paths } : {}) },
+          resolver: { ...extra, ...paths },
         } as unknown as Json,
       });
     } finally {
