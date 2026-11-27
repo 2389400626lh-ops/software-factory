@@ -11,7 +11,7 @@
  * fills the queue; if it stays full for `stallMs` the stream is dropped (the client can resume
  * with Last-Event-ID). The queue never holds more than the high-water mark plus one page.
  */
-import type { EventId } from "@agentrail/contracts";
+import type { EventId, FactoryEvent } from "@agentrail/contracts";
 import type { ReadModelSource } from "./source.ts";
 
 export interface SseOptions {
@@ -48,7 +48,15 @@ export function sseHub(source: ReadModelSource, defaults: SseOptions = {}) {
    * A stream from `query`. The caller must have checked that `query.after` is known; if it
    * disappears the stream ends.
    */
-  function stream(query: SseQuery, signal?: AbortSignal): ReadableStream<Uint8Array> {
+  function stream(
+    query: SseQuery,
+    signal?: AbortSignal,
+    access?: {
+      mayRead(): Promise<boolean>;
+      /** null closes the stream, undefined skips the event. */
+      disclose(event: FactoryEvent): Promise<FactoryEvent | null | undefined>;
+    },
+  ): ReadableStream<Uint8Array> {
     const keepaliveMs = defaults.keepaliveMs ?? 15_000;
     const stallMs = defaults.stallMs ?? 30_000;
     const pageSize = defaults.pageSize ?? 256;
@@ -118,32 +126,53 @@ export function sseHub(source: ReadModelSource, defaults: SseOptions = {}) {
           (keepalive as { unref?: () => void }).unref?.();
         },
         async pull(controller) {
-          fullSince = undefined;
-          while (!done) {
-            dirty = false;
-            const result = await source.events({
-              ...(cursor === undefined ? {} : { after: cursor }),
-              ...(query.runId === undefined ? {} : { runId: query.runId }),
-              limit: pageSize,
-            });
-            if (done) return;
-            if (!result.ok) {
-              finish();
-              return;
-            }
-            if (result.events.length > 0) {
-              for (const event of result.events) {
-                controller.enqueue(encoder.encode(frame(event.id, JSON.stringify(event))));
-                cursor = event.id;
-              }
-              return;
-            }
-            if (!dirty) {
-              await new Promise<void>((resolve) => {
-                wake = resolve;
+          try {
+            fullSince = undefined;
+            while (!done) {
+              dirty = false;
+              const result = await source.events({
+                ...(cursor === undefined ? {} : { after: cursor }),
+                ...(query.runId === undefined ? {} : { runId: query.runId }),
+                limit: pageSize,
               });
-              wake = undefined;
+              if (done) return;
+              if (!result.ok) {
+                finish();
+                return;
+              }
+              if (result.events.length > 0) {
+                let emitted = false;
+                for (const event of result.events) {
+                  cursor = event.id;
+                  const shown = access ? await access.disclose(event) : event;
+                  if (done) return;
+                  if (shown === null) {
+                    finish();
+                    return;
+                  }
+                  if (shown) {
+                    emitted = true;
+                    controller.enqueue(encoder.encode(frame(event.id, JSON.stringify(shown))));
+                  }
+                }
+                if (emitted) return;
+                continue;
+              }
+              // A directory change also wakes run-scoped streams with no new run events.
+              if (access && !(await access.mayRead())) {
+                finish();
+                return;
+              }
+              if (done) return;
+              if (!dirty) {
+                await new Promise<void>((resolve) => {
+                  wake = resolve;
+                });
+                wake = undefined;
+              }
             }
+          } catch {
+            finish(new Error("event stream unavailable"));
           }
         },
         cancel() {

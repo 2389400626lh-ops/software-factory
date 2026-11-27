@@ -9,6 +9,7 @@ import {
   API_PREFIX,
   API_ROUTES,
   type ApiError,
+  type DirectoryAuthentication,
   EVENT_HEAD_HEADER,
   type EventId,
   type HealthResponse,
@@ -20,25 +21,45 @@ import {
   type RunActionResponse,
   type RunDetailResponse,
   type RunsResponse,
+  TEAM_API_ROUTES,
   type WorkflowsResponse,
   type WorkItemCreated,
 } from "@agentrail/contracts";
 import { type Context, Hono } from "hono";
+import { BlobUnavailable } from "../../sync/src/blobs.ts";
 import type { BlobStore, Coordinator, WorkItemRequest } from "../../workflow/src/contract.ts";
+import { directoryCommand } from "./directory-request.ts";
 import { blobPolicies } from "./policies.ts";
 import { isRefusal, parseAction, parseWorkItem, SHA256 } from "./requests.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
 import { type SseOptions, sseHub } from "./sse.ts";
 import { notBuiltPage, serveStatic } from "./static.ts";
+import {
+  actionRefusal,
+  authenticate,
+  denied,
+  directoryResponse,
+  eventAccess,
+  type Listener,
+  loginSessions,
+  meResponse,
+  nodeView,
+  resolveCaller,
+  type ServerEnv,
+  type TeamOptions,
+  viewerRights,
+} from "./team.ts";
 
 export { parseAction } from "./requests.ts";
 
 export type ActionHandler = (
   runId: string,
   request: RunActionRequest,
-) => Promise<RunActionResponse | (ApiError & { status?: number })>;
+  caller?: { actor: Principal; authenticatedBy: DirectoryAuthentication },
+) => Promise<{ ok: true } | (ApiError & { status?: number })>;
 
 export interface AppOptions {
+  team?: TeamOptions;
   source: ReadModelSource;
   version: string;
   /** The local owner, returned by GET me. */
@@ -80,8 +101,9 @@ export const SECURITY_HEADERS: Record<string, string> = {
   "permissions-policy": "camera=(), microphone=(), geolocation=()",
 };
 
-/** The response header naming the newest event id at the time a read began. */
-/** The snapshot's last event id (api.ts, EVENT_HEAD_HEADER). */
+/** A transaction-consistent diagnostic snapshot, available on the owner socket. */
+export const OWNER_SNAPSHOT_ROUTE = `${API_PREFIX}/owner/snapshot`;
+
 export const HEAD_HEADER = EVENT_HEAD_HEADER;
 
 const RUN_ID = /^r_[A-Za-z0-9]{1,40}$/;
@@ -135,9 +157,18 @@ function error(
 export function createApp(options: AppOptions) {
   const { source } = options;
   // Approval policies come from the pinned configurations the engine stored as blobs.
-  if (options.blobs) source.usePolicies?.(blobPolicies(options.blobs));
+  const team = options.team;
+  const blobs = team?.replica?.blobs ?? options.blobs;
+  if (blobs) source.usePolicies?.(blobPolicies(blobs));
   const hub = sseHub(source, options.sse);
-  const app = new Hono();
+  const app = new Hono<ServerEnv>();
+  const sessions = loginSessions(team?.now);
+
+  function accessFor(c: Context<ServerEnv>) {
+    if (!team) return;
+    const cookie = c.req.header("cookie") ?? "";
+    return eventAccess(team, c.get("caller"), () => sessions.valid(cookie));
+  }
 
   app.use("*", async (c, next) => {
     await next();
@@ -148,19 +179,119 @@ export function createApp(options: AppOptions) {
       c.res.headers.set("cache-control", "no-store");
   });
 
-  // DNS rebinding: only our own loopback names, with our port.
+  // Check Host and Origin against the listener that actually accepted the connection.
   app.use("*", async (c, next) => {
     const host = c.req.header("host");
     const port = options.port();
-    if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`)
-      return error(c, 403, `host not allowed: ${host ?? "(none)"}`);
+    const listener = c.env?.listener ?? "loopback";
+    const allowed =
+      listener === "tailnet"
+        ? team?.tailnet?.hosts.includes(host ?? "")
+        : host === `127.0.0.1:${port}` ||
+          host === `localhost:${port}` ||
+          (listener === "owner_socket" && host === "localhost");
+    if (!allowed) return error(c, 403, `host not allowed: ${host ?? "(none)"}`);
     // CSRF: state-changing requests must come from our own origin.
     if (!SAFE.has(c.req.method)) {
       const origin = c.req.header("origin");
-      if (origin !== `http://${host}`)
+      const tls = listener === "tailnet" && team?.tailnet?.tls === "tailnet-cert";
+      if (origin !== `${tls ? "https" : "http"}://${host}`)
         return error(c, 403, `origin not allowed: ${origin ?? "(none)"}`);
     }
     await next();
+  });
+
+  if (team) {
+    app.use("*", async (c, next) => {
+      const listener = c.env?.listener ?? "loopback";
+      if (team.replica && listener === "tailnet") return denied(c, "unauthenticated");
+      const snapshot = team.replica ? undefined : await team.directory();
+      const teamMode = Boolean(team.replica || snapshot);
+      if (c.req.path === TEAM_API_ROUTES.loginCode && c.req.method === "POST") {
+        if (!teamMode) return error(c, 404, "no team directory");
+        if (listener !== "owner_socket") return denied(c, "role_required");
+        return c.json(sessions.issue(options.port()));
+      }
+      if (c.req.path === TEAM_API_ROUTES.login && c.req.method === "GET") {
+        if (!teamMode) return error(c, 404, "no team directory");
+        c.header("cache-control", "no-store");
+        const cookie = sessions.exchange(c.req.query("code") ?? "", listener === "tailnet");
+        if (!cookie) return denied(c, "unauthenticated");
+        c.header("set-cookie", cookie);
+        return c.redirect("/", 303);
+      }
+      if (!teamMode) {
+        if (listener === "tailnet") return denied(c, "unauthenticated");
+        return next();
+      }
+      const auth = await authenticate(c, team, sessions.valid(c.req.header("cookie") ?? ""));
+      if (auth instanceof Response) return auth;
+      if (team.replica && c.req.path === API_ROUTES.health) {
+        const node = await team.replica.reads.node();
+        c.set("node", node);
+        // The directory itself may still be missing while the baseline copies.
+        if (node.baseline === "copying") return next();
+      }
+      const current = await team.directory();
+      const caller = resolveCaller(team, current, auth.proof, auth.via);
+      if (!caller?.view.can(caller.actor, "read")) return denied(c, "unauthenticated");
+      c.set("caller", caller);
+      return next();
+    });
+
+    app.get(TEAM_API_ROUTES.users, async (c) => {
+      const caller = c.get("caller");
+      if (!caller?.snapshot) return error(c, 404, "no team directory");
+      const head = await source.head();
+      if (head) c.header(HEAD_HEADER, head);
+      return c.json(directoryResponse(caller, caller.snapshot));
+    });
+    app.post(TEAM_API_ROUTES.users, async (c) => {
+      const caller = c.get("caller");
+      if (!caller && c.env?.listener !== "owner_socket") return error(c, 404, "no team directory");
+      if (caller && !caller.view.can(caller.actor, "directory.manage"))
+        return denied(c, "role_required", "directory.manage");
+      const parsed = await jsonBody(c);
+      if (!parsed.ok) return parsed.response;
+      const command = directoryCommand(parsed.value);
+      if (!command) return error(c, 400, "invalid directory command");
+      if (command.kind === "initialize" && c.env?.listener !== "owner_socket")
+        return denied(c, "role_required");
+
+      if (!team.changeDirectory) return error(c, 501, "directory changes unavailable");
+      const actor =
+        command.kind === "initialize" ? { kind: "user" as const, id: command.id } : caller?.actor;
+      if (!actor) return error(c, 404, "no team directory");
+      const result = await team.changeDirectory(
+        { ...command, authenticatedBy: caller?.proof ?? { kind: "owner_socket" } },
+        actor,
+        c.req.header("idempotency-key") ?? randomUUID(),
+      );
+      if (!result.ok)
+        return result.error === "role_required"
+          ? denied(c, "role_required", "directory.manage")
+          : c.json({ ok: false, error: result.error, code: result.error }, 409);
+      return c.json({ ok: true }, 202);
+    });
+    app.get(TEAM_API_ROUTES.nodes, async (c) => {
+      const caller = c.get("caller");
+      if (!caller?.snapshot) return error(c, 404, "no team directory");
+      if (!caller.view.can(caller.actor, "read_restricted"))
+        return denied(c, "role_required", "read_restricted");
+      const head = await source.head();
+      if (head) c.header(HEAD_HEADER, head);
+      return c.json({ nodes: (await team.nodes?.()) ?? [] });
+    });
+  }
+
+  app.get(OWNER_SNAPSHOT_ROUTE, async (c) => {
+    if (c.env?.listener !== "owner_socket") return error(c, 404, "unknown route");
+    const caller = c.get("caller");
+    if (caller && !caller.view.can(caller.actor, "read_restricted")) return denied(c, "restricted");
+    if (!source.snapshot) return error(c, 501, "store snapshot unavailable");
+    const snapshot = await source.snapshot();
+    if (team && !(await viewerRights(team, caller))?.restricted) return denied(c, "restricted");
+    return c.json(snapshot);
   });
 
   app.get(API_ROUTES.health, async (c) => {
@@ -175,7 +306,10 @@ export function createApp(options: AppOptions) {
       ok: true,
       version: options.version,
       mode: "local",
-      capabilities,
+      capabilities: team?.replica ? [] : capabilities,
+      ...(team && (team.replica || c.get("caller"))
+        ? { node: c.get("node") ?? (await nodeView(team)) }
+        : {}),
     };
     return c.json(body);
   });
@@ -183,7 +317,10 @@ export function createApp(options: AppOptions) {
   app.get(API_ROUTES.me, async (c) => {
     const head = await source.head();
     if (head) c.header(HEAD_HEADER, head);
-    return c.json(options.me satisfies MeResponse);
+    const caller = c.get("caller");
+    return c.json(
+      caller ? meResponse(caller, Boolean(team?.replica)) : (options.me satisfies MeResponse),
+    );
   });
 
   app.get(API_ROUTES.runs, async (c) => {
@@ -199,17 +336,27 @@ export function createApp(options: AppOptions) {
     const id = c.req.param("id");
     const [head, body]: [EventId | undefined, RunDetailResponse | undefined] = await Promise.all([
       source.head(),
-      RUN_ID.test(id) ? source.getRun(id, options.me) : undefined,
+      RUN_ID.test(id) ? source.getRun(id, c.get("caller")?.actor ?? options.me) : undefined,
     ]);
     if (head) c.header(HEAD_HEADER, head);
     if (!body) return error(c, 404, `unknown run: ${id}`);
+    const access = accessFor(c);
+    if (access) {
+      const events = [];
+      for (const event of body.events) {
+        const shown = await access.disclose(event);
+        if (shown === null) return denied(c, "unauthenticated");
+        if (shown) events.push(shown);
+      }
+      return c.json({ ...body, events });
+    }
     return c.json(body);
   });
 
   app.get(API_ROUTES.inbox, async (c) => {
     const [head, body]: [EventId | undefined, InboxResponse] = await Promise.all([
       source.head(),
-      source.inbox(options.me),
+      source.inbox(c.get("caller")?.actor ?? options.me),
     ]);
     if (head) c.header(HEAD_HEADER, head);
     return c.json(body);
@@ -231,7 +378,7 @@ export function createApp(options: AppOptions) {
     return c.json(body);
   });
 
-  async function events(c: Context, runId?: string) {
+  async function events(c: Context<ServerEnv>, runId?: string) {
     const raw = c.req.header("last-event-id") ?? c.req.query("lastEventId");
     let after: EventId | undefined;
     if (raw !== undefined && raw !== "") {
@@ -243,6 +390,7 @@ export function createApp(options: AppOptions) {
     const body = hub.stream(
       { ...(after === undefined ? {} : { after }), ...(runId === undefined ? {} : { runId }) },
       c.req.raw.signal,
+      accessFor(c),
     );
     return new Response(body, {
       status: 200,
@@ -269,11 +417,27 @@ export function createApp(options: AppOptions) {
     if (!parsed.ok) return parsed.response;
     const request = parseAction(parsed.value);
     if (typeof request === "string") return error(c, 400, request);
+    const caller = c.get("caller");
+    if (caller) {
+      const run = await source.getRun(id, caller.actor);
+      const refused = actionRefusal(c, caller, request.kind, run?.run.requester);
+      if (refused) return refused;
+    }
     if (options.coordinator) {
       const key = c.req.header("idempotency-key") ?? randomUUID();
-      const result = await options.coordinator.act(id, request, options.me, key);
+      const result = caller
+        ? await options.coordinator.act(id, request, caller.actor, key, {
+            channel: "web",
+            authenticatedBy: caller.proof,
+          })
+        : await options.coordinator.act(id, request, options.me, key);
       if (!result.ok) {
         const code = result.error.code;
+        if (
+          caller &&
+          (code === "role_required" || code === "not_own_run" || code === "unauthenticated")
+        )
+          return denied(c, code);
         return error(
           c,
           isRefusal(code) ? 409 : 500,
@@ -285,21 +449,17 @@ export function createApp(options: AppOptions) {
     } else {
       if (!options.actions || request.kind !== "rerun_gate")
         return error(c, 501, "this run action is not available in this mode");
-      const result = await options.actions(id, request);
+      const result = caller
+        ? await options.actions(id, request, { actor: caller.actor, authenticatedBy: caller.proof })
+        : await options.actions(id, request);
       if (!result.ok)
-        return error(
-          c,
-          result.code ? 409 : (("status" in result ? result.status : undefined) ?? 409),
-          result.error,
-          {},
-          result.code,
-        );
+        return error(c, result.code ? 409 : (result.status ?? 409), result.error, {}, result.code);
     }
     return c.json({ ok: true } satisfies RunActionResponse, 202);
   });
 
   app.get(API_ROUTES.workItems, async (c) => {
-    if (!options.coordinator)
+    if (!options.coordinator && !team?.replica)
       return error(c, 501, "work item handling is not available in this mode");
     // Both projection reads run in the same turn before a writer can append.
     const [head, body] = await Promise.all([source.head(), source.listWorkItems()]);
@@ -307,7 +467,10 @@ export function createApp(options: AppOptions) {
     return c.json(body);
   });
 
-  async function workItem(c: Context, estimate: boolean) {
+  async function workItem(c: Context<ServerEnv>, estimate: boolean) {
+    const caller = c.get("caller");
+    if (caller && !caller.view.can(caller.actor, "work_items.create"))
+      return denied(c, "role_required", "work_items.create");
     const parsed = await jsonBody(c);
     if (!parsed.ok) return parsed.response;
     const form = parseWorkItem(parsed.value);
@@ -322,7 +485,7 @@ export function createApp(options: AppOptions) {
     const request: WorkItemRequest = {
       ...form,
       source: { type: "factory.web", deliveryId: randomUUID() },
-      requester: options.me,
+      requester: caller?.actor ?? options.me,
       dedupeKey: `web:${dedupeKey}`,
     };
     if (estimate) {
@@ -353,10 +516,22 @@ export function createApp(options: AppOptions) {
       SHA256.exec(hash)?.[0] === hash && source.referencesBlob(hash),
     ]);
     if (head) c.header(HEAD_HEADER, head);
-    if (!options.blobs) return error(c, 501, "blobs are not available in this mode");
+    if (!blobs) return error(c, 501, "blobs are not available in this mode");
     if (!referenced) return error(c, 404, "unknown blob");
-    const blob = await options.blobs.get(hash);
+    const caller = c.get("caller");
+    async function refusal() {
+      if (!team) return;
+      const rights = await viewerRights(team, caller);
+      if (!rights) return denied(c, "unauthenticated");
+      if (!rights.restricted && ((await source.restrictedBlob?.(hash)) ?? true))
+        return denied(c, "restricted");
+    }
+    const before = await refusal();
+    if (before) return before;
+    const blob = await blobs.get(hash);
     if (!blob || !(await source.referencesBlob(hash))) return error(c, 404, "unknown blob");
+    const after = await refusal();
+    if (after) return after;
     const headers = new Headers({
       "content-type": blobMediaType(blob.mediaType),
       "content-security-policy": "sandbox",
@@ -381,6 +556,13 @@ export function createApp(options: AppOptions) {
     [API_ROUTES.workflows, "GET, HEAD"],
     [API_ROUTES.blob, "GET, HEAD"],
   ];
+  if (team)
+    allowed.push(
+      [TEAM_API_ROUTES.users, "GET, HEAD, POST"],
+      [TEAM_API_ROUTES.nodes, "GET, HEAD"],
+      [TEAM_API_ROUTES.loginCode, "POST"],
+      [TEAM_API_ROUTES.login, "GET"],
+    );
   for (const [route, allow] of allowed)
     app.all(route, (c) => error(c, 405, `method not allowed: ${c.req.method}`, { allow }));
 
@@ -407,13 +589,15 @@ export function createApp(options: AppOptions) {
   app.all("*", (c) => error(c, 405, `method not allowed: ${c.req.method}`, { allow: "GET, HEAD" }));
 
   app.onError((err, c) => {
-    console.error("factory server: unhandled error", err);
+    if (err instanceof BlobUnavailable) return error(c, 503, "blob unavailable from coordinator");
+    console.error("factory server: unhandled error");
     return error(c, 500, "internal error");
   });
 
   return {
     app,
-    fetch: (request: Request) => app.fetch(request),
+    fetch: (request: Request) => app.fetch(request, { listener: "loopback" }),
+    fetchOn: (listener: Listener) => (request: Request) => app.fetch(request, { listener }),
     /** Open SSE streams. */
     streams: () => hub.size(),
     /** Ends every SSE stream; call before closing the socket. */
