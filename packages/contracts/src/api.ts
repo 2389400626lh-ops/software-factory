@@ -16,6 +16,11 @@
  * (`EventDisclosureRule`), and `retry`'s optional `effect`. Peer sync and workers don't use this
  * API: they speak `@agentrail/sync`'s protocol on its own listener.
  *
+ * Wave 4-0 (P2-00d; ADR-0019, ADR-0020) adds, again without changing anything that exists: the
+ * team policy, spend windows, a run's previews and live session, and the findings reports
+ * (`TEAM_API_ROUTES`); `guide`'s optional `live` and `retry`'s optional `overBudget`; and the
+ * ledger's `group` query parameter.
+ *
  * Rules every route follows:
  * - JSON bodies. Errors are `{ ok: false, error, code? }` with a 4xx/5xx status. A refused action
  *   is a 409 whose `code` says why (`ActionRefusal`).
@@ -42,18 +47,22 @@ import type {
   Directory,
   EvidenceCard,
   FactoryEvent,
+  FindingsReportInboxItem,
   GithubIdentity,
   Group,
   Identity,
   InboxItem,
   LedgerEntry,
+  PreviewView,
   Principal,
   PublicDirectory,
   Role,
   RunId,
   RunSummary,
   Sha256,
+  SpendScope,
   StageInstance,
+  TeamPolicy,
   Timestamp,
   User,
   WorkItem,
@@ -84,6 +93,8 @@ export const API_ROUTES = {
   /**
    * GET: one stored blob by `sha256:<hex>` (a plan, a triage result, a transcript, a log), with
    * its media type. Only blobs a run's events reference are served; anything else is a 404.
+   * Wave 4-0: also the two blobs a `findings.reported` event references (the report as Markdown
+   * and as JSON), to anyone who may `read`.
    */
   blob: `${API_PREFIX}/blobs/:hash`,
 } as const;
@@ -241,6 +252,11 @@ export type InboxResponse = InboxItem[];
  * GET ledger: every ledger entry, sorted by id (the same order `@agentrail/ledger` exports).
  * Optional `from` and `to` query parameters (RFC 3339) keep entries whose run finished in that
  * window. Insights are computed from these entries with `@agentrail/ledger`'s pure functions.
+ *
+ * Wave 4-0 (P2-44): an optional `group` query parameter (a directory group id, repeatable) keeps
+ * the entries whose `groups` name one of them, for Insights by group. Each entry's `groups` are the
+ * groups owning its repository when its run finished; solo mode has none, so `group` matches
+ * nothing there.
  */
 export type LedgerResponse = LedgerEntry[];
 
@@ -268,14 +284,30 @@ export type RunActionRequest =
     }
   /** Answer the question the agent asked. */
   | { kind: "answer"; questionId: string; text: string }
-  /** Send the agent back to work with guidance (does not use a gate retry). */
-  | { kind: "guide"; message: string }
+  /**
+   * Send the agent back to work with guidance (does not use a gate retry). Wave 4-0 (ADR-0020):
+   * with `live`, guidance for the agent attempt running now, recorded as `session.guidance_sent`
+   * and delivered into its session (`interrupt`: stop the running turn first; `next_turn`: when it
+   * ends). Live guidance needs a running attempt (otherwise 409 `not_applicable`), comes only from
+   * the run's steerers, and is at most 4,000 characters. Without `live`, as before.
+   */
+  | { kind: "guide"; message: string; live?: "interrupt" | "next_turn" }
   /**
    * Try again after a block or a failed stage. Phase 2 (ADR-0018): with `effect`, re-request that
    * effect under its own idempotency key, after its outcome was unknown (`outcome_unknown`): its
    * lookup runs first, so it finds the earlier result if the first call landed.
    */
-  | { kind: "retry"; effect?: string }
+  | {
+      kind: "retry";
+      effect?: string;
+      /**
+       * Wave 4-0 (ADR-0019): for a run refused at admission (`budget_exceeded` with
+       * `blocked.budget`), admit it past that one window, with a reason of at least 10 characters.
+       * Only the window's owner: `team_policy.manage` for a group or team window, `runs.act_any`
+       * for a workflow or repository window. Recorded on `budget.reserved` as `override`.
+       */
+      overBudget?: { reason: string };
+    }
   | { kind: "cancel"; reason?: string }
   /** Waive a failed gate on this version. Needs an override actor and a reason. */
   | { kind: "waive_gate"; gate: string; artifactHash: Sha256; reason: string }
@@ -419,7 +451,107 @@ export const TEAM_API_ROUTES = {
    * answers 409 `stale_revision` with the current digest, and the writer reads the record again.
    */
   contextRecord: `${API_PREFIX}/context/:id`,
+  /**
+   * Wave 4-0 (ADR-0019). GET (`read`): the team policy now (`TeamPolicyResponse`; `version` 0
+   * before the first). PUT a `TeamPolicyPut` (`team_policy.manage`): 200 `TeamPolicyResponse`;
+   * 409 `TeamPolicyRefusal` `stale_policy` when `expect` isn't the current version, with the
+   * current one; 422 `invalid_policy` with the schema errors. Solo mode answers 404: it has none.
+   */
+  teamPolicy: `${API_PREFIX}/team-policy`,
+  /**
+   * Wave 4-0 (ADR-0019). GET (`read`): every spend window with a limit, today's and this month's,
+   * with what is spent and held in it (`BudgetsResponse`).
+   */
+  budgets: `${API_PREFIX}/budgets`,
+  /** Wave 4-0 (ADR-0020). GET (`read`): the run's open previews (`RunPreviewsResponse`). */
+  runPreviews: `${API_PREFIX}/runs/:id/previews`,
+  /**
+   * Wave 4-0 (ADR-0020). GET (`read`), SSE: the running attempt's live harness events
+   * (`data: SessionEvent`), redacted by the executor. Live only and never stored: a new stream gets
+   * the last events the coordinator holds in memory (at most 1,000 per lease), then live ones; it
+   * has no `Last-Event-ID` resume, and it ends when the run has no running attempt. Guidance goes to
+   * `runActions` (`guide` with `live`).
+   */
+  runSession: `${API_PREFIX}/runs/:id/session`,
+  /**
+   * Wave 4-0 (P2-44). GET (`read`): the findings reports, newest first, at most 12
+   * (`FindingsReportsResponse`). The Inbox shows the newest beside the run rows; the report's bytes
+   * are `API_ROUTES.blob`.
+   */
+  findingsReports: `${API_PREFIX}/findings/reports`,
 } as const;
+
+// ─── Wave 4-0: team policy, budgets, previews, live sessions, findings (P2-00d) ─────────────────
+
+/** GET `TEAM_API_ROUTES.teamPolicy`. */
+export type TeamPolicyResponse = {
+  /** 0 before the first policy is set. */
+  version: number;
+  /** SHA-256 of the policy's canonical JSON, as runs pin it. Absent at version 0. */
+  digest?: Sha256;
+  policy?: TeamPolicy;
+  /** Who set it and when, from `team_policy.set`. */
+  setBy?: Principal;
+  setAt?: Timestamp;
+};
+
+/** PUT `TEAM_API_ROUTES.teamPolicy`. */
+export type TeamPolicyPut = {
+  policy: TeamPolicy;
+  /** The version the admin read (0 for the first). Any other current version is `stale_policy`. */
+  expect: number;
+  reason?: string;
+};
+
+/** Why a team policy change was refused. */
+export type TeamPolicyRefusal = {
+  ok: false;
+  error: string;
+  code: "stale_policy" | "invalid_policy";
+  /** For `stale_policy`: the policy as it stands. */
+  current?: TeamPolicyResponse;
+  /** For `invalid_policy`: what the schema or the policy's own rules refused (a gate kind twice). */
+  problems?: { pointer: string; message: string }[];
+};
+
+/** One spend window with a limit, as admission sees it now. */
+export type BudgetWindowView = {
+  scope: SpendScope;
+  window: "daily" | "monthly";
+  /** The window's bounds: start inclusive, end exclusive (UTC). */
+  from: Timestamp;
+  to: Timestamp;
+  limitUsd: number;
+  spentUsd: number;
+  /** What open runs still hold in it. */
+  reservedUsd: number;
+  /** The runs holding part of it now. */
+  holders: number;
+};
+
+/** GET `TEAM_API_ROUTES.budgets`. */
+export type BudgetsResponse = { at: Timestamp; windows: BudgetWindowView[] };
+
+/** GET `TEAM_API_ROUTES.runPreviews`. */
+export type RunPreviewsResponse = { previews: PreviewView[] };
+
+/**
+ * One SSE message of `TEAM_API_ROUTES.runSession`: a harness event of the running attempt, in the
+ * normalized form the Trace tab reads. `seq` counts within the lease, so a client sees a gap when
+ * the coordinator dropped events.
+ */
+export type SessionEvent = {
+  runId: RunId;
+  stage: StageInstance;
+  leaseId: string;
+  seq: number;
+  at: Timestamp;
+  /** A normalized harness event (`HarnessEvent` in @agentrail/harness), already redacted. */
+  event: { type: string } & Record<string, unknown>;
+};
+
+/** GET `TEAM_API_ROUTES.findingsReports`. */
+export type FindingsReportsResponse = FindingsReportInboxItem[];
 
 /** One line of `TEAM_API_ROUTES.connect`'s answer. The last one is `connected` or `error`. */
 export type ConnectEvent =

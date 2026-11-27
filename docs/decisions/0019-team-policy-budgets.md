@@ -196,13 +196,23 @@ Profile selection belongs to P2-40a with the floors, because the policy decides 
 - **Recorded** on `stage.started`: `profile` and `bundleDigest` (both exist; `bundleDigest` is the pin from the profile's `resources.arr`), and the new `profileBy` (`named` or `match`).
 - **Resolved at the coordinator** when the attempt's request is built (the dispatcher's request preparation, before the handover), through the new `ProfileResolution` port over P2-36's `ResourceResolver`. The pinned bundle and any extra text skills are checked against their digests there, stored as one blob (a `ProfileArchive`), and the request names it (`AgentStageRequest.resources`). The lease may read that blob, so a remote worker renders the same skills as the coordinator's own worker, and no worker needs the catalog or ARR. A `lock_mismatch` ends the attempt before any sandbox starts, as a non-retryable failure; `resource_unavailable` is retried like any infrastructure failure.
 
+### 8. What the coordinator builds for an attempt travels on its request
+
+A remote worker (`factory worker`) runs the same executor as the coordinator's own worker, with none of the coordinator's services: no catalog or ARR, and no team context service. So anything an attempt needs from them is built at the coordinator, when the dispatcher builds the attempt's request for its lease, and carried on `AgentStageRequest`:
+
+- **`resources`** (§7): the resolved profile's reference; its bytes are a blob the lease may read.
+- **`context`** (P2-42, decided with the lead during Wave 4-0): the attempt's context pack and intent briefing, as `AttemptContext`, the structural shape of P2-42's `PromptAttemptContext`. P2-42 had built them through a `ContextPromptProvider` in the executor's deps, which only the coordinator's own worker has, so a remote attempt's prompt would have had no context. Now the coordinator calls that provider when it builds the request, and the executor renders only what the request carries, wherever it runs.
+  - The pack's text is **untrusted data**: the prompt fences it and says it is data, not instructions, and marks what agents wrote.
+  - The briefing carries **only** paths, holder ids, expiries and the titles of runs the reader may see: never another run's content.
+- The worker protocol doesn't validate the request against a JSON Schema, so nothing else changes on the wire; the request stays within `SYNC_LIMITS.requestBytes` (a pack is at most the profile's token budget, tens of kilobytes).
+
 ## Consequences
 
 - **New contracts:**
   - `team-policy.schema.json` (`TeamPolicy`, `TeamPolicySpec`, `GateFloor`, `ApprovalFloors`, `NeverAuto`, `PolicyAllow`, `TeamBudgets`, `TeamPolicyPin`), a new `validate` kind;
   - events: `team_policy.set`, `budget.reserved`, `budget.released`;
   - `RunCreatedPayload.teamPolicy`, `BlockedDetail.budget` and `BlockedInfo.budget` (`BudgetBlock`, with `BudgetScope` as a schema type), `StageStartedPayload.profileBy`, `WorkflowSpec.profiles`;
-  - in the workflow contract: `TeamPolicyView`, `BudgetBook`, `BudgetScope`'s `team` member, `BudgetAdmissionInput.team`, `ProfileResolution`, `ProfileArchive`, `ResolvedProfileRef` and `AgentStageRequest.resources`;
+  - in the workflow contract: `TeamPolicyView`, `BudgetBook`, `BudgetScope`'s `team` member, `BudgetAdmissionInput.team` and `overridden`, `ProfileResolution`, `ProfileArchive`, `ResolvedProfileRef`, `AgentStageRequest.resources`, and `AgentStageRequest.context` (`AttemptContext`, §8);
   - in `api.ts`: `TEAM_API_ROUTES.teamPolicy` and `budgets`, `TeamPolicyResponse`, `TeamPolicyPut`, `TeamPolicyRefusal`, `BudgetsResponse`, and `retry`'s `overBudget`.
 - **The engine lane** (P2-40a): floors in `compile.ts` and `overlay.ts`, admission and profile selection in `decide.ts`, the pin check and the estimate in `coordinator.ts`, the budget book, `validate --team-policy` in `packages/cli/src/checks`.
 - **The directory package** gains the policy domain (P2-47).

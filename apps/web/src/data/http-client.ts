@@ -118,6 +118,11 @@ export const TEAM_ROUTES = {
   pushSubscription: "/api/v0/push/subscriptions/:id",
   context: "/api/v0/context",
   contextRecord: "/api/v0/context/:id",
+  teamPolicy: "/api/v0/team-policy",
+  budgets: "/api/v0/budgets",
+  runPreviews: "/api/v0/runs/:id/previews",
+  runSession: "/api/v0/runs/:id/session",
+  findingsReports: "/api/v0/findings/reports",
 } as const;
 
 const withId = (route: string, id: string) => route.replace(":id", encodeURIComponent(id));
