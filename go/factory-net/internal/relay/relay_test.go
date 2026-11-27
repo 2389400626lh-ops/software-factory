@@ -43,7 +43,7 @@ func TestGoldenPathsAtBothHops(t *testing.T) {
 	_, target := upstream(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, r.RequestURI)
 	})
-	plane := DataPlane(target, target, func(*http.Request) context.Context { return context.Background() })
+	plane := DataPlane(target, target, Upstream{}, func(*http.Request) context.Context { return context.Background() })
 	_, next := upstream(t, plane.ServeHTTP)
 	worker := Worker(next)
 	for i, row := range golden.Cases {
@@ -79,7 +79,7 @@ func TestStreamsBeforeUpstreamCompletes(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, "second\n")
 	})
-	plane := DataPlane(model, model, func(*http.Request) context.Context { return context.Background() })
+	plane := DataPlane(model, model, Upstream{}, func(*http.Request) context.Context { return context.Background() })
 	_, next := upstream(t, plane.ServeHTTP)
 	worker, _ := upstream(t, Worker(next).ServeHTTP)
 	defer close(nextChunk)
