@@ -19,7 +19,9 @@
  *    - something missing: the run is blocked `needs_connection`, with `blocked.connection` naming
  *      the first missing server, and a recheck timer is set;
  *    - the check couldn't run: a retry timer is set, with a backoff. The attempt doesn't start
- *      and the run isn't blocked.
+ *      and the run isn't blocked (a blocked run stays blocked, and checks again at its recheck).
+ *      A process started without the checker answers so too (`preflight_unavailable`, P2-F38):
+ *      a requirement the log holds is never dropped because nothing is there to check it.
  *
  * What triggers a recheck of a blocked run, all through the same timer:
  * - time: every `recheckMs` (default one minute) while the run is blocked;

@@ -9,7 +9,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { engine } from "../src/index.ts";
 import { backends, withStores } from "./stores.ts";
-import { toy } from "./toy.ts";
+import { command, toy } from "./toy.ts";
 
 for (const backend of backends) {
   describe(`leases on ${backend}`, () => {
@@ -117,6 +117,133 @@ for (const backend of backends) {
           // Released, it confirms no more.
           expect((await app.leases.release(fence)).ok).toBe(true);
           expect(await app.leases.confirm(fence)).toEqual({ ok: false, error: "stale-fence" });
+        } finally {
+          await db.close();
+        }
+      });
+    });
+
+    it("never moves a lease past the absolute deadline its renewals name, and ends it there (P2-F38)", async () => {
+      await withStores(backend, async (open) => {
+        const db = await open();
+        try {
+          let now = 0;
+          let sequence = 0;
+          const app = engine(db, "local", toy, () => now);
+          await fc.assert(
+            fc.asyncProperty(
+              fc.integer({ min: 1, max: 400 }),
+              fc.array(fc.tuple(fc.nat(40), fc.integer({ min: 1, max: 120 })), {
+                minLength: 1,
+                maxLength: 24,
+              }),
+              async (cap, steps) => {
+                const stream = `capped-${sequence++}`;
+                now = 100;
+                const until = now + cap;
+                const first = await app.leases.claim(stream, "worker", 60);
+                if (!first.ok) throw new Error("claim failed");
+                let expires = first.lease.expires;
+                for (const [wait, ttl] of steps) {
+                  now += wait;
+                  const r = await app.leases.renew(first.lease, ttl, undefined, { until });
+                  if (now >= Math.min(expires, until)) {
+                    expect(r.ok).toBe(false);
+                    break;
+                  }
+                  if (!r.ok) throw new Error(`renewal refused: ${r.error}`);
+                  // Never shorter, except to the deadline; never past it.
+                  expect(r.lease.expires).toBe(Math.min(Math.max(expires, now + ttl), until));
+                  expires = r.lease.expires;
+                  // The deadline is the row's now: a confirmation that names none still keeps it.
+                  expect(await app.leases.confirm(first.lease)).toEqual({
+                    ok: true,
+                    lease: { ...first.lease, expires },
+                  });
+                }
+                now = until;
+                expect(await app.leases.confirm(first.lease)).toEqual({
+                  ok: false,
+                  error: "stale-fence",
+                });
+              },
+            ),
+            { numRuns: 32 },
+          );
+        } finally {
+          await db.close();
+        }
+      });
+    });
+
+    it("bounds a lease granted for longer than its deadline as soon as the deadline is named", async () => {
+      await withStores(backend, async (open) => {
+        const db = await open();
+        try {
+          let now = 0;
+          const app = engine(db, "local", toy, () => now);
+          const claimed = await app.leases.claim("counter", "alice", 3_600_000);
+          if (!claimed.ok) throw new Error("claim failed");
+          const fence = claimed.lease;
+          // The attempt's hard cap is known after the claim: ten minutes in, the hour is cut.
+          now = 1_000;
+          expect(await app.leases.confirm(fence, undefined, { until: 600_000 })).toEqual({
+            ok: true,
+            lease: { ...fence, expires: 600_000 },
+          });
+          const row = await db.transaction((tx) => tx.get("lease", "counter"));
+          expect(JSON.parse(row ?? "{}")).toMatchObject({ expires: 600_000, until: 600_000 });
+          // A renewal that names no deadline, or a later one, keeps the stored one.
+          now = 100_000;
+          expect(await app.leases.renew(fence, 3_600_000)).toMatchObject({
+            ok: true,
+            lease: { expires: 600_000 },
+          });
+          expect(
+            await app.leases.renew(fence, 60_000, undefined, { until: 900_000 }),
+          ).toMatchObject({ ok: true, lease: { expires: 600_000 } });
+          // The fence admits a worker's command until the deadline and not at it.
+          now = 599_999;
+          expect((await app.handleWorker(command("w-1", 1), fence)).ok).toBe(true);
+          now = 600_000;
+          expect(await app.handleWorker(command("w-2", 1), fence)).toEqual({
+            ok: false,
+            error: "stale-fence",
+          });
+          // At the deadline a confirmation says the lease is over, and a renewal can't revive it.
+          expect(await app.leases.confirm(fence)).toEqual({ ok: false, error: "stale-fence" });
+          expect(await app.leases.renew(fence, 60_000)).toEqual({
+            ok: false,
+            error: "stale-fence",
+          });
+        } finally {
+          await db.close();
+        }
+      });
+    });
+
+    it("measures the deadline on the clock read inside the transaction, however late it runs", async () => {
+      await withStores(backend, async (open) => {
+        const db = await open();
+        try {
+          // Each reading is 13 ms after the last: the time a caller sampled is stale by the time
+          // the store runs its transaction.
+          let now = 0;
+          const app = engine(db, "local", toy, () => (now += 13));
+          const claimed = await app.leases.claim("run:r", "alice", 60_000);
+          if (!claimed.ok) throw new Error("claim failed");
+          const until = 50_000;
+          now = until - 30_000;
+          const r = await app.leases.renew(claimed.lease, until - now, undefined, { until });
+          expect(r).toMatchObject({ ok: true, lease: { expires: until } });
+          const row = await db.transaction((tx) => tx.get("lease", "run:r"));
+          expect(JSON.parse(row ?? "{}")).toMatchObject({ expires: until });
+          // Sampled 5 ms before the deadline, decided after it: over.
+          now = until - 5;
+          expect(await app.leases.renew(claimed.lease, 5, undefined, { until })).toEqual({
+            ok: false,
+            error: "stale-fence",
+          });
         } finally {
           await db.close();
         }

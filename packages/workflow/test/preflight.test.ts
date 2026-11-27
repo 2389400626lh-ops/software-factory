@@ -581,18 +581,116 @@ describe("a check and the rest of the run", () => {
     expect((await t.view(runId)).status).toBe("awaiting_approval");
   });
 
-  it("lets a run left mid-check go on when the preflight is no longer configured", async () => {
-    const first = await world();
-    const runId = await first.t.submit();
-    const t = await setup({
+  /** A new engine on the first's store, blobs and clock: with a checker, or none (P2-F38, M5). */
+  const restart = (
+    first: Awaited<ReturnType<typeof world>>,
+    check?: ReturnType<typeof fakePreflight>,
+  ) =>
+    setup({
       docs: [profile()],
       store: first.t.store,
       blobs: first.t.blobs,
       clock: first.t.clock,
+      ...(check
+        ? {
+            engine: {
+              preflight: { check: check.check, server: (name) => SERVERS[name], actor: BOT },
+            },
+          }
+        : {}),
     });
+  const leasesOf = async (t: Awaited<ReturnType<typeof setup>>, runId: string) =>
+    (await t.events(runId)).filter((e) => e.type === "lease.granted").length;
+
+  it("keeps a check that was pending when the engine restarts without its checker (P2-F38, M5)", async () => {
+    const first = await world();
+    const runId = await first.t.submit();
+    // The first process stops before it ran the check; the next starts without a checker.
+    const bare = await restart(first);
+    await bare.drain();
+    let v = await bare.view(runId);
+    expect(v.current).toEqual({ kind: "preflight", stage: { id: "triage", attempt: 1 } });
+    expect(v.status).toBe("queued");
+    expect(v.reason).toBe("checking_connections");
+    const said = (await bare.events(runId)).filter((e) => e.type === "run.status_changed").at(-1);
+    expect((said?.payload as { detail?: string } | undefined)?.detail).toContain(
+      "started without its connection check",
+    );
+    bare.clock.now += 300_000;
+    await bare.drain();
+    expect((await bare.view(runId)).current.kind).toBe("preflight");
+    expect(await leasesOf(bare, runId)).toBe(0);
+    // The checker is back, and finds the connection: only now does the attempt start.
+    const back = fakePreflight();
+    back.connect(SENTRY, ["event:read"]);
+    const t = await restart(first, back);
+    t.clock.now += 300_000;
+    await t.drain();
+    expect(back.calls.map((c) => c.stage.id)).toEqual(["triage", "implement"]);
+    v = await t.view(runId);
+    expect(v.status).toBe("awaiting_approval");
+    expect(await leasesOf(t, runId)).toBe(2);
+    expect((await t.checkLog()).matches).toBe(true);
+  });
+
+  it("keeps a run blocked on a connection when the engine restarts without its checker (P2-F38, M5)", async () => {
+    const first = await world();
+    const runId = await first.t.submit();
+    await first.t.drain();
+    expect((await first.t.view(runId)).current).toMatchObject({
+      kind: "blocked",
+      reason: "needs_connection",
+      connection: "sentry",
+    });
+    // Restarted without the checker, past the recheck: still blocked on the same connection, and
+    // no lease is granted, however long it waits.
+    const bare = await restart(first);
+    for (let i = 0; i < 3; i++) {
+      bare.clock.now += 60_000;
+      await bare.drain();
+    }
+    let v = await bare.view(runId);
+    expect(v.status).toBe("blocked");
+    expect(v.current).toMatchObject({ reason: "needs_connection", connection: "sentry" });
+    expect(await leasesOf(bare, runId)).toBe(0);
+    // The checker is back, and the connection is still missing: still blocked.
+    const back = fakePreflight();
+    const t = await restart(first, back);
+    t.clock.now += 60_000;
+    await t.drain();
+    expect(back.calls).toHaveLength(1);
+    expect((await t.view(runId)).status).toBe("blocked");
+    expect(await leasesOf(t, runId)).toBe(0);
+    // Connected: the next check finds it, and the attempt starts.
+    back.connect(SENTRY, ["event:read"]);
+    t.clock.now += 60_000;
+    await t.drain();
+    v = await t.view(runId);
+    expect(v.status).toBe("awaiting_approval");
+    expect(await leasesOf(t, runId)).toBe(2);
+    expect(
+      (await t.events(runId)).filter(
+        (e) =>
+          e.type === "run.status_changed" &&
+          (e.payload as { reason?: string }).reason === "needs_connection",
+      ),
+    ).toHaveLength(1);
+    expect((await t.checkLog()).matches).toBe(true);
+  });
+
+  it("never checks a run that entered no preflight, with or without a checker configured", async () => {
+    // A profile with an MCP grant, but no checker: nothing waits for one, as in Phase 1.
+    const t = await setup({ docs: [profile()] });
+    const runId = await t.submit();
     await t.drain();
     expect((await t.view(runId)).status).toBe("awaiting_approval");
-    expect(first.broker.calls).toHaveLength(0);
+    expect(
+      (await t.events(runId)).some(
+        (e) =>
+          e.type === "run.status_changed" &&
+          (e.payload as { reason?: string }).reason === "checking_connections",
+      ),
+    ).toBe(false);
   });
 
   it("uses the agent identity as the actor when none is configured", async () => {

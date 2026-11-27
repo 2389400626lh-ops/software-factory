@@ -13,6 +13,15 @@
  * - 8: a grant that lands after a refused release (`clock-ahead`) is revoked only with the lease.
  * - Renewal never moves a lease past its attempt's hard cap.
  * - Push evidence past 256 records is refused, never truncated silently.
+ *
+ * And review P2-R2a's (P2-F38):
+ * - H5: a close interrupted after the freeze, after its evidence was kept, after its head was
+ *   written or after core's lease was released, with factory-net's session gone on restart, takes
+ *   the head from the evidence it kept, exactly once; evidence cut short never gives one.
+ * - H7: core enforces the hard cap in the transaction that renews or confirms the fence, so a
+ *   slow store or a TTL longer than the attempt can't move the lease, its renewal's answer or
+ *   report admission past it.
+ * - M1: a sweep waits one heartbeat in all, however many of its closes stall.
  */
 import { describe, expect, it } from "vitest";
 import { gitSessionIdOf, PUSH_RECORDS } from "../src/index.ts";
@@ -27,6 +36,12 @@ import {
 } from "./dispatch-harness.ts";
 
 const sha = (n: number) => n.toString(16).padStart(40, "0");
+
+/** Core's lease row for a run's stream, as stored. */
+async function leaseRow(c: Coordinator, stream: string) {
+  const raw = await c.t.store.transaction((tx) => tx.get("lease", stream));
+  return JSON.parse(raw ?? "{}") as { expires: number; until?: number };
+}
 
 /** Waits (on real time, briefly) until `done` holds. */
 async function until(done: () => boolean | Promise<boolean>) {
@@ -236,6 +251,122 @@ describe("a live lease's close and its head (P2-20 blockers 3 and 7)", () => {
     await settle();
     expect(await c.dispatcher.acceptedHead(runId, ref)).toBeUndefined();
   });
+
+  it("waits one heartbeat in all for a sweep whose close's freeze never answers (P2-F38, M1)", async () => {
+    const { c, alice, runId } = await setup();
+    const a = await alice.assigned("c-1");
+    const ref = a.request.pushRef ?? "";
+    const session = a.access.git?.id ?? "";
+    c.git.push(session, ref, sha(5));
+    const requester = (await c.t.view(runId)).workItem.requester;
+    expect((await c.t.act(runId, { kind: "cancel" }, requester)).ok).toBe(true);
+    c.git.hooks.freezing = () => new Promise(() => {});
+    expect(c.leaseTimers.pending()).toBe(0);
+    const swept = c.dispatcher.sweep();
+    // The sweep closes the canceled lease and retries what is owed: one wait for all of it.
+    await until(() => c.leaseTimers.pending() > 0);
+    c.leaseTimers.fire();
+    expect(await within(swept, 1_000)).toBe("done");
+    // What the stalled freeze holds up stays owed: the head, core's lease, then the session.
+    const owed = await c.dispatcher.lease(a.lease.leaseId);
+    expect(owed?.closed?.why).toBe("canceled");
+    expect(owed?.closing).toEqual({ release: true });
+    expect(owed?.unrevoked).toContain("git");
+    expect((await c.t.engine.core.leases.confirm(a.lease.fence)).ok).toBe(true);
+    expect(c.git.works(session)).toBe(true);
+  });
+});
+
+describe("a live lease's close interrupted, with its session gone on restart (P2-F38, H5)", () => {
+  type Point = "frozen" | "kept" | "head" | "released";
+  /** Each place the old process stops: just after the transaction that made this write. */
+  const stopsAfter = (point: Point, leaseId: string, stream: string) => {
+    const access = `access:${leaseId}`;
+    return (bucket: string, key: string, value: string) => {
+      if (bucket !== "lease") return false;
+      const v = JSON.parse(value) as {
+        git?: { frozen?: boolean };
+        snapshot?: unknown;
+        expires?: number;
+        holder?: string;
+      };
+      switch (point) {
+        case "frozen":
+          return key === access && v.git?.frozen === true;
+        case "kept":
+          return key === access && v.snapshot !== undefined;
+        case "head":
+          return key.startsWith("head:");
+        case "released":
+          return key === stream && v.holder === "alice-mbp" && v.expires === 0;
+      }
+    };
+  };
+
+  for (const point of ["frozen", "kept", "head", "released"] as const)
+    it(`keeps the head the close's evidence holds when it stops after ${point === "kept" ? "its evidence was kept" : point === "frozen" ? "the freeze" : point === "head" ? "the head was written" : "core's lease was released"}`, async () => {
+      const { c, alice, runId } = await setup();
+      const a = await alice.assigned("c-1");
+      const ref = a.request.pushRef ?? "";
+      const session = a.access.git?.id ?? "";
+      expect(c.git.push(session, ref, sha(7))).toMatchObject({ value: { accepted: true } });
+      let stopped = false;
+      c.hooked.afterWrite(stopsAfter(point, a.lease.leaseId, a.lease.fence.stream), async () => {
+        stopped = true;
+        await new Promise(() => {});
+      });
+      void alice.release(a.lease.fence);
+      await until(() => stopped);
+      // factory-net restarted too: the session and its records are gone.
+      c.git.remove(session);
+      await c.restart();
+      const heads = c.hooked.writes.filter((key) => key.startsWith("head:"));
+      if (point === "frozen") {
+        // Nothing of the evidence was kept before the stop, and nothing is left to read.
+        expect(await c.dispatcher.acceptedHead(runId, ref)).toBeUndefined();
+        expect(heads).toHaveLength(0);
+      } else {
+        expect(await c.dispatcher.acceptedHead(runId, ref)).toMatchObject({
+          sha: sha(7),
+          leaseId: a.lease.leaseId,
+          sessionId: session,
+        });
+        // Written once: the close resumed after it doesn't take it again.
+        expect(heads).toHaveLength(1);
+      }
+      const after = await c.dispatcher.lease(a.lease.leaseId);
+      expect(after?.closing).toBeUndefined();
+      expect(after?.unrevoked).toBeUndefined();
+      expect(c.git.closes).toContain(session);
+      expect((await c.t.engine.core.leases.confirm(a.lease.fence)).ok).toBe(false);
+    });
+
+  it("never takes a head from kept evidence that stops at the record limit", async () => {
+    const { c, alice, runId } = await setup();
+    const a = await alice.assigned("c-1");
+    const ref = a.request.pushRef ?? "";
+    const session = a.access.git?.id ?? "";
+    for (let i = 0; i < LIMIT; i++) c.git.push(session, ref, sha(i + 1));
+    expect(c.git.push(session, ref, sha(999))).toMatchObject({
+      value: { accepted: false, reason: "record_limit" },
+    });
+    let stopped = false;
+    c.hooked.afterWrite(stopsAfter("kept", a.lease.leaseId, a.lease.fence.stream), async () => {
+      stopped = true;
+      await new Promise(() => {});
+    });
+    void alice.release(a.lease.fence);
+    await until(() => stopped);
+    expect((await c.dispatcher.lease(a.lease.leaseId))?.snapshot?.pushes.at(-1)?.reason).toMatch(
+      /^record_limit/,
+    );
+    c.git.remove(session);
+    await c.restart();
+    expect(await c.dispatcher.acceptedHead(runId, ref)).toBeUndefined();
+    expect(c.hooked.writes.filter((key) => key.startsWith("head:"))).toHaveLength(0);
+    expect((await c.dispatcher.lease(a.lease.leaseId))?.closing).toBeUndefined();
+    expect((await c.t.engine.core.leases.confirm(a.lease.fence)).ok).toBe(false);
+  });
 });
 
 describe("a git close that rejects (P2-20 blocker 4, the caller's half)", () => {
@@ -406,6 +537,73 @@ describe("lease renewal and the hard cap (ADR-0018)", () => {
     expect(c.git.session(a.access.git?.id ?? "")?.expiresAt).toBeLessThanOrEqual(cap);
     expect(c.plane.grant(`dp:${a.lease.leaseId}`)?.expiresAt).toBeLessThanOrEqual(cap);
     c.clock.now = cap;
+    expect(await alice.renew(a.lease.fence)).toMatchObject({
+      ok: false,
+      error: { code: "stale_fence" },
+    });
+  });
+
+  it("ends the lease, its renewal's answer and report admission at the cap however busy the store is (P2-F38, H7)", async () => {
+    const { c, alice, runId } = await setup({ limits: { max_minutes: 2 } });
+    const a = await alice.assigned("c-1");
+    const { record } = await c.granted(runId);
+    const cap = record.cap;
+    // The worker heartbeats every 20 s up to the cap's last half minute.
+    while (c.clock.now + 20_000 <= cap - 30_000) {
+      c.clock.now += 20_000;
+      expect(await alice.renew(a.lease.fence)).toMatchObject({ ok: true });
+    }
+    // The store is busy: each transaction runs 13 ms after it was asked for, so the time left
+    // that the dispatcher saw is less by the time core renews the lease.
+    c.clock.now = cap - 30_000;
+    c.hooked.beforeEach(() => {
+      c.clock.now += 13;
+    });
+    const near = await alice.renew(a.lease.fence);
+    if (!near.ok) throw new Error(JSON.stringify(near));
+    expect(near.value.expiresAt).toBeLessThanOrEqual(cap);
+    expect((await leaseRow(c, a.lease.fence.stream)).expires).toBeLessThanOrEqual(cap);
+    // Asked for 5 ms before the cap, run after it: the lease is over.
+    c.clock.now = cap - 5;
+    const late = await alice.renew(a.lease.fence);
+    c.hooked.beforeEach(undefined);
+    expect(late).toMatchObject({ ok: false, error: { code: "stale_fence", reason: "expired" } });
+    expect((await leaseRow(c, a.lease.fence.stream)).expires).toBeLessThanOrEqual(cap);
+    expect(await alice.report(a.lease.fence, alice.change(a.request, sha(1)))).toMatchObject({
+      ok: false,
+      error: { code: "stale_fence" },
+    });
+    expect(await c.t.engine.core.receipt(`outcome:${a.lease.leaseId}`)).toBeUndefined();
+  });
+
+  it("bounds a lease granted for longer than its attempt may run at the attempt's cap (P2-F38, H7)", async () => {
+    const { c, alice, runId } = await setup({ ttlMs: 60 * 60_000, limits: { max_minutes: 1 } });
+    const a = await alice.assigned("c-1");
+    const { record } = await c.granted(runId);
+    const cap = record.cap;
+    expect(cap - record.grantedAt).toBe(11 * 60_000);
+    // The claim's hour is cut to the cap as soon as the cap is known: the stored fence and the
+    // assignment end there. It is still handed out: a quarter of the lease's term is left, and
+    // the term is the attempt's 11 minutes, not the hour.
+    expect(a.lease.expiresAt).toBe(cap);
+    expect(a.lease.remainingMs).toBeLessThanOrEqual(cap - c.clock.now);
+    expect(await leaseRow(c, a.lease.fence.stream)).toMatchObject({ expires: cap, until: cap });
+    c.clock.now = cap - 1_000;
+    expect(await alice.renew(a.lease.fence)).toMatchObject({
+      ok: true,
+      value: { expiresAt: cap, ttlMs: 1_000 },
+    });
+    // A report sent before the cap whose evidence is read after it is not admitted.
+    c.git.hooks.freezing = () => {
+      c.clock.now = cap;
+    };
+    expect(await alice.report(a.lease.fence, alice.change(a.request, sha(1)))).toMatchObject({
+      ok: false,
+      error: { code: "stale_fence" },
+    });
+    expect(await c.t.engine.core.receipt(`outcome:${a.lease.leaseId}`)).toBeUndefined();
+    // At the cap a confirmation says the lease is over.
+    expect((await c.t.engine.core.leases.confirm(a.lease.fence)).ok).toBe(false);
     expect(await alice.renew(a.lease.fence)).toMatchObject({
       ok: false,
       error: { code: "stale_fence" },

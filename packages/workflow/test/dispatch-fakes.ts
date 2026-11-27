@@ -2,9 +2,10 @@
  * Fakes for the dispatcher's tests (P2-F28): a git proxy that honours caller-chosen session ids
  * (the Wave 2-0 contract, `GitSessionRequest.id`), keeps closed ids, can reject a close (the
  * contract's `close` rejects when the proxy can't confirm) and can stall an open, a freeze or a
- * close; factory-net's data plane; model tokens; the broker; timers a test fires by hand; and a
- * store that runs a hook after the transaction that writes a lease row. Nothing here is a real
- * credential: tokens are `test-token-…`.
+ * close, and can lose a session (factory-net restarted); factory-net's data plane; model tokens;
+ * the broker; timers a test fires by hand; and a store that runs a hook after the transaction that
+ * makes a chosen write (a lease row, a lease's record, a head). Nothing here is a real credential:
+ * tokens are `test-token-…`.
  */
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import {
@@ -50,9 +51,9 @@ export function gate<T = void>() {
  * `record_limit` marker, as factory-net does. `unbounded: true` keeps every record with no
  * marker (a proxy without factory-net's limit).
  *
- * Faults: `failCloses(n)` makes the next `n` closes reject (the proxy unreachable); `hooks`
- * run once inside the next open (after the session exists: an answer that is lost or late),
- * freeze or close, and may stall it.
+ * Faults: `failCloses(n)` makes the next `n` closes reject (the proxy unreachable); `remove(id)`
+ * forgets a session (factory-net restarted); `hooks` run once inside the next open (after the
+ * session exists: an answer that is lost or late), freeze or close, and may stall it.
  */
 export function fakeGitProxy(
   clock: { now: number },
@@ -168,6 +169,10 @@ export function fakeGitProxy(
     },
     failCloses(k = 1) {
       closeFailures = k;
+    },
+    /** factory-net lost the session (it restarted): every call about it is `not_found` now. */
+    remove(id: string) {
+      sessions.delete(id);
     },
     /** The sandbox pushes `sha` to `ref` through the session. */
     push(id: string, ref: string, sha: string): Result<GitPushRecord> {
@@ -314,28 +319,30 @@ export function manualTimers() {
 }
 
 /**
- * A store that runs `after` once, after the next transaction that writes a run's lease row with
- * `holder` (a claim, a renewal, a release), and before its caller hears of it: what another call
- * does then lands between that transaction and the caller's next one.
+ * A store that runs `after` once, after the next transaction with a write `match` accepts (a
+ * claim, a renewal or a release of a holder's lease row: `afterLease`), and before its caller
+ * hears of it: what another call does then lands between that transaction and the caller's next
+ * one, and an `after` that never settles stops that caller there for good (a process killed just
+ * after the write). `writes` keeps every key written to the `lease` bucket, in order.
+ * `beforeEach(fn)` runs `fn` as each transaction is about to start (a busy store: the time a
+ * caller read is stale by the time its transaction runs).
  */
 export function hookedStore() {
   const inner = memoryStore();
-  const hook: { holder?: string; after?: () => Promise<void> } = {};
+  type Match = (bucket: string, key: string, value: string) => boolean;
+  const hook: { match?: Match; after?: () => Promise<void>; before?: () => void } = {};
+  const writes: string[] = [];
   const store: EventStore = {
     close: () => inner.close(),
     async transaction<T>(work: (tx: StoreTransaction) => Promise<T>) {
+      hook.before?.();
       let wrote = false;
       const out = await inner.transaction((tx) =>
         work({
           ...tx,
           put(bucket, key, value) {
-            if (
-              bucket === "lease" &&
-              key.startsWith("run:") &&
-              hook.holder !== undefined &&
-              (JSON.parse(value) as { holder?: string }).holder === hook.holder
-            )
-              wrote = true;
+            if (bucket === "lease") writes.push(key);
+            if (hook.match?.(bucket, key, value)) wrote = true;
             return tx.put(bucket, key, value);
           },
         }),
@@ -343,18 +350,33 @@ export function hookedStore() {
       if (wrote && hook.after) {
         const after = hook.after;
         delete hook.after;
-        delete hook.holder;
+        delete hook.match;
         await after();
       }
       return out;
     },
   };
+  const afterWrite = (match: Match, after: () => Promise<void>) => {
+    hook.match = match;
+    hook.after = after;
+  };
   return {
     store,
+    writes,
+    afterWrite,
+    beforeEach(before: (() => void) | undefined) {
+      if (before) hook.before = before;
+      else delete hook.before;
+    },
     /** Runs `after` once, after the next transaction that writes `holder`'s lease row. */
     afterLease(holder: string, after: () => Promise<void>) {
-      hook.holder = holder;
-      hook.after = after;
+      afterWrite(
+        (bucket, key, value) =>
+          bucket === "lease" &&
+          key.startsWith("run:") &&
+          (JSON.parse(value) as { holder?: string }).holder === holder,
+        after,
+      );
     },
   };
 }

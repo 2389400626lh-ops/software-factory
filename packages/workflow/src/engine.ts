@@ -279,15 +279,27 @@ export function workflowEngine(options: WorkflowEngineOptions) {
 
   /**
    * One connection check: asks the `ConnectionPreflight` about the attempt the row's timer names.
-   * A row the run has moved past checks nothing. Without a configured check (a store that an
-   * earlier configuration left mid-check) nothing is required, so the attempt goes on.
+   * A row the run has moved past checks nothing. A run the log has in its check (checking, or
+   * blocked on a connection) keeps that requirement when this process was started without the
+   * checker (P2-F38, M5): the absent checker is a check that couldn't run, never an empty one, so
+   * the decider tries again (a pending check with its back-off, a blocked run at its recheck) and
+   * the attempt starts only once a check that did run finds nothing missing. A run that never
+   * entered a check has no such row: nothing waits for one without a checker.
    */
   async function deliverPreflight(job: PreflightJob): Promise<Json> {
     const v = await prepare(job.runId);
     const p = v?.preflight;
     if (!v || !p || p.timer !== job.timerId || !awaitingConnections(v)) return { skipped: true };
     const preflight = options.preflight;
-    if (!preflight) return { ok: true, missing: [] };
+    if (!preflight)
+      return {
+        ok: false,
+        error: {
+          code: "preflight_unavailable",
+          message:
+            "this factory was started without its connection check, so the connections can't be checked",
+        },
+      };
     const config = configs.get(v.configDigest);
     const stage = config?.definition.spec.stages.find((s) => s.id === p.stage.id);
     if (!config || stage?.kind !== "agent")

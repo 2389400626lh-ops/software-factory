@@ -2514,6 +2514,13 @@ export const guaranteeOf = (deps: Pick<DomainDeps, "effectors">, effect: string)
  * current effect (and a rollback's revert) blocks the run, naming the effect's key; any other is
  * recorded for the Inbox. A person's `retry` with `effect` re-requests it under the same key, and
  * its tries count again from there. Returns whether it decided the result.
+ *
+ * A failure that isn't retryable settles nothing either once an earlier try may have landed
+ * (P2-F38): a lookup effect is requested again only after a try that ended so (a retryable
+ * failure, or `outcome_unknown` and a person's retry), so any try after the first follows one.
+ * A refusal then (a read refused before it could look, P2-F33's `linear_refused`) says nothing
+ * about that earlier call, so the effect is `outcome_unknown`, never retried on its own, and a
+ * person checks and retries it. A first try's refusal fails as before.
  */
 function unsettled(
   m: M,
@@ -2523,13 +2530,14 @@ function unsettled(
 ): boolean {
   if (guaranteeOf(m.deps, fx.effect) !== "lookup") return false;
   const said = r.error.code === OUTCOME_UNKNOWN;
-  if (!r.retryable && !said) return false;
+  const earlier = fx.tries > 1;
+  if (!r.retryable && !said && !earlier) return false;
   const revert = fx.stage.id === "revert";
   const retried = current || revert || isReviewResponse(fx, m.s.runId);
   const tries = fx.tries - (fx.unknownAfter ?? 0);
   const policy = m.deps.effectRetries ?? { max: 3, backoffMs: 30_000 };
   const base = { runId: m.s.runId, idempotencyKey: fx.key, effect: fx.effect, kind: fx.kind };
-  if (!said && retried && tries < policy.max) {
+  if (r.retryable && !said && retried && tries < policy.max) {
     emit(m, "effect.failed", { ...base, error: r.error, retryable: true });
     // The call may have landed (a timeout, a 5xx, a reset connection), and may still be landing
     // now, after the failure came back. So the retry, which looks first, waits at least the
