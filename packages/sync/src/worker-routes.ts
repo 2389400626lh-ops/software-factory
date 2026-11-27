@@ -125,19 +125,17 @@ export type WorkerRoutesOptions = {
  * `reauthenticate` for the sync server's own authenticator: a tailnet caller is proved again from
  * the transport fields its call carried (its `Factory-Net-Remote-Addr`, resolved with WhoIs, and
  * the directory as it stands now). A Unix socket's peer keeps its grant: it is the listener's
- * configuration. Any other transport can't be proved again here, so it holds no grant now.
+ * configuration. An HTTPS peer's verified node and key are checked against the current directory.
  */
 export function reauthenticateWith(authenticator: PeerAuthenticator): Reauthenticate {
   return async (peer, call) => {
     if (peer.transport === "unix") return { ok: true, value: peer };
-    if (peer.transport !== "tailnet")
-      return {
-        ok: false,
-        error: {
-          code: "forbidden",
-          message: `A peer over ${peer.transport} can't be proved again here.`,
-        },
-      };
+    if (peer.transport === "https")
+      return authenticator.authenticate({
+        transport: "https",
+        declaredNode: peer.node,
+        key: peer.key,
+      });
     return authenticator.authenticate({
       transport: "tailnet",
       declaredNode: call.declaredNode,
