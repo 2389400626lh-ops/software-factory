@@ -3,30 +3,59 @@
  * while deciding (a run's pinned configuration, the JSON content of its artifacts, the stats of
  * its change), loaded from the blob store before each command. Everything else in the package
  * (the scheduler, the coordinator, simulate) talks to the log through this.
+ *
+ * Phase 2 (P2-24):
+ * - `preflight`: the connection check before an attempt starts (preflight.ts). The engine
+ *   delivers a check's outbox row itself, inside `core.dispatch`, so whoever drives the outbox
+ *   (the scheduler) needs to know nothing about it.
+ * - `directory`: the directory's domain, composed into this engine beside the run domain
+ *   (`composeDomains`), so the run decider reads the directory's projection in the transaction
+ *   that decides each command (ADR-0015).
  */
 import type { Actor, Principal, Sha256 } from "@agentrail/contracts";
-import { type Command, type EngineOptions, engine, type Fence, type Json } from "@agentrail/core";
+import {
+  type Command,
+  composeDomains,
+  type Delivered,
+  type Domain,
+  type EngineOptions,
+  engine,
+  type Fence,
+  type Json,
+} from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
 import { canonical } from "./canonical.ts";
 import type { ChangeStats } from "./cel.ts";
 import { type CompiledWorkflow, configBytes, parseConfig } from "./compile.ts";
 import type {
+  ApprovalPolicies,
   BlobStore,
   BudgetPolicy,
+  DirectoryView,
   Effector,
   GitChange,
   ProducedArtifact,
   Result,
 } from "./contract.ts";
 import {
+  connectionNeeds,
   type Decision,
   type DomainDeps,
   decideRun,
   type EngineApprovalPolicies,
   type RunCommand,
 } from "./decide.ts";
-import { runDomain, SYSTEM } from "./domain.ts";
-import { currentChange, type RunView } from "./state.ts";
+import { type RunViews, runDomain, SYSTEM } from "./domain.ts";
+import {
+  checkConnections,
+  isPreflightJob,
+  PREFLIGHT_TIMEOUT_MS,
+  type PreflightJob,
+  type PreflightOptions,
+} from "./preflight.ts";
+import { currentChange, type RunView, TERMINAL } from "./state.ts";
+
+export * from "./preflight.ts";
 
 export type WorkflowEngineOptions = {
   store: EventStore;
@@ -51,7 +80,35 @@ export type WorkflowEngineOptions = {
    * wait is measured on (default `performance.now`), and the team-mode identity and role.
    */
   core?: EngineOptions;
+  /**
+   * Phase 2 (P2-24): the connection check an attempt waits for before it starts, and the table
+   * of upstream servers its MCP grants name. Absent: no attempt waits for a check.
+   */
+  preflight?: PreflightOptions;
+  /**
+   * Phase 2 (ADR-0015, P2-24): the team's directory. Its domain takes the commands and events of
+   * the streams under `prefix` (default `directory`) in this engine, and the run decider is given
+   * `view` of the projections its command's transaction read: the `DirectoryView` over the
+   * directory's row, or undefined while there is no directory (solo mode). `approvals` builds
+   * the approval policies over that same view. Absent: solo mode, exactly as in Phase 1.
+   */
+  directory?: {
+    // biome-ignore lint/suspicious/noExplicitAny: the directory's domain has its own command and view types.
+    domain: Domain<any, any>;
+    prefix?: string;
+    view(views: Readonly<Record<string, unknown>>): DirectoryView | undefined;
+    approvals?(directory: DirectoryView): ApprovalPolicies;
+  };
 };
+
+/** Whether the run is in its connection check: checking, or blocked on a missing connection. */
+function awaitingConnections(v: RunView): boolean {
+  const cur = v.current;
+  return (
+    !TERMINAL.has(v.status) &&
+    (cur.kind === "preflight" || (cur.kind === "blocked" && cur.reason === "needs_connection"))
+  );
+}
 
 const MAX_JSON_BYTES = 256 * 1024;
 
@@ -104,9 +161,54 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     identity: options.identity,
     ...(options.waitMs === undefined ? {} : { waitMs: options.waitMs }),
     ...(options.effectRetries === undefined ? {} : { effectRetries: options.effectRetries }),
+    ...(options.preflight
+      ? {
+          preflight: {
+            server: options.preflight.server,
+            ...(options.preflight.recheckMs === undefined
+              ? {}
+              : { recheckMs: options.preflight.recheckMs }),
+            ...(options.preflight.retryMs === undefined
+              ? {}
+              : { retryMs: options.preflight.retryMs }),
+            ...(options.preflight.maxRetryMs === undefined
+              ? {}
+              : { maxRetryMs: options.preflight.maxRetryMs }),
+          },
+        }
+      : {}),
+    ...(options.directory
+      ? {
+          directory: {
+            view: options.directory.view,
+            ...(options.directory.approvals ? { approvals: options.directory.approvals } : {}),
+          },
+        }
+      : {}),
   };
-  const domain = runDomain(deps);
-  const core = engine(options.store, options.node, domain, clock, options.core);
+  const runs = runDomain(deps);
+  // With a directory, one engine runs both domains, so a run command's transaction reads the
+  // directory's row. The composed domain erases the member types; the run views are still there.
+  const domain = options.directory
+    ? (composeDomains([
+        { prefix: "", domain: runs },
+        { prefix: options.directory.prefix ?? "directory", domain: options.directory.domain },
+      ]) as unknown as Domain<Json, RunViews>)
+    : runs;
+  const raw = engine(options.store, options.node, domain, clock, options.core);
+  /**
+   * The core engine, with one difference: a connection check's outbox row is delivered here, by
+   * the engine, and never reaches the caller's `deliver`.
+   */
+  const core: typeof raw = {
+    ...raw,
+    dispatch: (deliver, visibilityMs) =>
+      raw.dispatch(
+        (effect: Delivered) =>
+          isPreflightJob(effect.request) ? deliverPreflight(effect.request) : deliver(effect),
+        visibilityMs,
+      ),
+  };
 
   async function view(runId: string): Promise<RunView | null> {
     return (await core.projections(runStream(runId))).run as unknown as RunView | null;
@@ -176,6 +278,56 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   }
 
   /**
+   * One connection check: asks the `ConnectionPreflight` about the attempt the row's timer names.
+   * A row the run has moved past checks nothing. A run the log has in its check (checking, or
+   * blocked on a connection) keeps that requirement when this process was started without the
+   * checker (P2-F38, M5): the absent checker is a check that couldn't run, never an empty one, so
+   * the decider tries again (a pending check with its back-off, a blocked run at its recheck) and
+   * the attempt starts only once a check that did run finds nothing missing. A run that never
+   * entered a check has no such row: nothing waits for one without a checker.
+   */
+  async function deliverPreflight(job: PreflightJob): Promise<Json> {
+    const v = await prepare(job.runId);
+    const p = v?.preflight;
+    if (!v || !p || p.timer !== job.timerId || !awaitingConnections(v)) return { skipped: true };
+    const preflight = options.preflight;
+    if (!preflight)
+      return {
+        ok: false,
+        error: {
+          code: "preflight_unavailable",
+          message:
+            "this factory was started without its connection check, so the connections can't be checked",
+        },
+      };
+    const config = configs.get(v.configDigest);
+    const stage = config?.definition.spec.stages.find((s) => s.id === p.stage.id);
+    if (!config || stage?.kind !== "agent")
+      return {
+        ok: false,
+        error: { code: "no_configuration", message: "the run's configuration isn't loaded" },
+      };
+    const needs = connectionNeeds(v, config, deps, stage);
+    if (needs.length === 0) return { ok: true, missing: [] };
+    const agent = options.identity.agent;
+    const actor =
+      typeof preflight.actor === "function"
+        ? preflight.actor(v)
+        : (preflight.actor ?? `${agent.kind}:${agent.id}`);
+    const result = await checkConnections(
+      preflight.check,
+      {
+        runId: v.runId,
+        stage: p.stage,
+        actor,
+        needs: needs.map(({ resource, scopes }) => ({ resource, scopes: [...scopes] })),
+      },
+      preflight.timeoutMs ?? PREFLIGHT_TIMEOUT_MS,
+    );
+    return JSON.parse(JSON.stringify(result)) as Json;
+  }
+
+  /**
    * `request`: for a worker's report, the digest of what the worker sent (`{ worker, fence,
    * report }`, ADR-0014). The receipt keeps it, so a retry of the same bytes gets the first
    * answer even after the lease ended, whatever command it would be built into now.
@@ -207,8 +359,38 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     },
     /** What the decider would do with `body` now, without recording anything. */
     async preview(runId: string, body: RunCommand, actor: Actor): Promise<Decision> {
-      const v = await prepare(runId);
-      return decideRun(body, v, runStream(runId), actor, clock(), deps);
+      await prepare(runId);
+      const views = (await core.projections(runStream(runId))) as Record<string, unknown>;
+      return decideRun(
+        body,
+        views.run as RunView | null,
+        runStream(runId),
+        actor,
+        clock(),
+        deps,
+        deps.directory?.view(views),
+      );
+    },
+    /**
+     * A connection observation (P2-24): a grant was stored or changed, or may have been. Every
+     * run waiting on a connection check has it pulled forward to now, instead of at its next
+     * recheck. Whoever stores a grant calls it (`factory connect`, the broker's `connect`); it is
+     * safe to call at any time and for no reason. Returns how many runs check again.
+     */
+    async connectionsChanged(): Promise<number> {
+      let asked = 0;
+      for (const runId of ((await core.projections("")).active as string[] | null) ?? []) {
+        const v = await view(runId);
+        if (!v?.preflight || !awaitingConnections(v)) continue;
+        const result = await handle({
+          key: `preflight-recheck:${v.preflight.timer}`,
+          stream: runStream(runId),
+          actor: SYSTEM.connections,
+          body: { type: "preflight_recheck" },
+        });
+        if (result.ok && result.ids.length > 0) asked++;
+      }
+      return asked;
     },
     /** Records gate.* events for a pass, as the gate pass runner reports them. */
     async recordGateEvents(

@@ -11,7 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useFactory, useMe, useNow, usePeople, useRun } from "@/data/react";
+import { useCaps, useMe, useNow, usePeople, useRun } from "@/data/react";
 import { minutes, money, relative } from "@/lib/format";
 import { currentEvidence, quorumStatus } from "@/model/approval";
 import { approvalAvailability, openApprovalOf, quorumOf } from "@/model/decisions";
@@ -70,7 +70,7 @@ export function RunDetailScreen() {
   const { data: run, loading, error } = useRun(runId);
   const people = usePeople();
   const me = useMe();
-  const { client } = useFactory();
+  const caps = useCaps(run?.requesterId);
   const now = useNow(30_000);
 
   if (loading) {
@@ -129,7 +129,7 @@ export function RunDetailScreen() {
       )
     : null;
   const waitingOn = openApproval
-    ? `awaiting ${approvalAvailability(openApproval, client.capabilities).enabled ? "you" : "approvers"} (${openApproval.policy.replace(/_/g, " ")})`
+    ? `awaiting ${approvalAvailability(openApproval, caps).enabled ? "you" : "approvers"} (${openApproval.policy.replace(/_/g, " ")})`
     : run.policy && run.state === "awaiting_approval"
       ? `awaiting ${run.policy.eligible.includes(me.id) && run.requesterId !== me.id ? "you" : "approvers"} (${run.policy.groupLabel})`
       : null;

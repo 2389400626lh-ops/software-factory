@@ -27,6 +27,7 @@ function fakeForge(clock: { now: number }) {
   const items: Item[] = [];
   const calls: { effect: string; key: string }[] = [];
   const failures = new Map<string, number>();
+  const refusals = new Map<string, number>();
   let crash: ((request: EffectRequest) => boolean) | undefined;
   let lost: { when: (request: EffectRequest) => boolean; visibleInMs: number } | undefined;
   let next = 100;
@@ -49,6 +50,17 @@ function fakeForge(clock: { now: number }) {
       guarantee,
       async apply(request) {
         calls.push({ effect: name, key: request.idempotencyKey });
+        // Refused before it reads anything (a token revoked, a 403): a plain refusal, which
+        // says nothing about an earlier call (P2-F33's `linear_refused`, as GitHub would).
+        const refusing = refusals.get(name) ?? 0;
+        if (refusing > 0) {
+          refusals.set(name, refusing - 1);
+          return {
+            ok: false,
+            error: { code: "github_refused", message: "403 from the forge: the token can't read" },
+            retryable: false,
+          };
+        }
         const failing = failures.get(name) ?? 0;
         if (failing > 0) {
           failures.set(name, failing - 1);
@@ -106,6 +118,10 @@ function fakeForge(clock: { now: number }) {
     /** The next `n` calls of `effect` fail before they write anything, as a failed lookup. */
     failLookups(effect: string, n: number) {
       failures.set(effect, n);
+    },
+    /** The next `n` calls of `effect` are refused before they read or write anything. */
+    refuseNext(effect: string, n: number) {
+      refusals.set(effect, n);
     },
     crashOn(predicate: (request: EffectRequest) => boolean) {
       crash = predicate;
@@ -260,15 +276,18 @@ describe("lookup effects wait on the delivering process's own clock (ADR-0018)",
       ).length;
     expect(forge.written("github.comment", key)).toBe(1);
     expect((await t.view(runId)).effects[key]).toMatchObject({ status: "failed", retryable: true });
-    // The retry is requested 30 s later: a new row, which was never attempted itself. The first
-    // row's call may have landed, so it waits two minutes from that call before it looks. At
-    // 30 s its lookup would find nothing and post a second comment.
+    // The first call may have landed, so its retry is requested only two minutes after the
+    // failure (P2-24), whatever the 30 s backoff says: a new row, which was never attempted
+    // itself, and which core holds for two minutes from the first row's call as well. At 30 s
+    // its lookup would find nothing and post a second comment.
     await advance(30_000);
-    expect(await requests()).toBe(2);
+    expect(await requests()).toBe(1);
     expect(calls()).toBe(1);
     await advance(89_999);
+    expect(await requests()).toBe(1);
     expect(calls()).toBe(1);
     await advance(1);
+    expect(await requests()).toBe(2);
     expect(calls()).toBe(2);
     expect(forge.written("github.comment", key)).toBe(1);
     expect((await t.view(runId)).effects[key]?.status).toBe("succeeded");
@@ -283,7 +302,7 @@ describe("lookup effects wait on the delivering process's own clock (ADR-0018)",
     await t.drain();
     const key = `${runId}:note:1:github.comment`;
     const calls = () => forge.calls.filter((c) => c.key === key).length;
-    // The retry is requested, then the coordinator restarts before its row is taken.
+    // The coordinator restarts while the retry waits out the two minutes after the failure.
     await advance(30_000);
     expect(calls()).toBe(1);
     const next = await restart(first);
@@ -327,8 +346,8 @@ describe("an outcome a lookup can't settle goes to a person (ADR-0018)", () => {
     forge.failLookups("github.open_pull_request", 3);
     const runId = await t.submit();
     await t.drain();
-    // Each retry is requested after its backoff (30 s, then 60 s) and looks two minutes after
-    // the try before it: at 120 s and at 240 s.
+    // Each retry is requested two minutes after the failure before it (the 30 s and 60 s
+    // backoffs are shorter than the ambiguity window), and looks then: at 120 s and at 240 s.
     for (const ms of [30_000, 90_000, 60_000, 60_000]) await first.advance(ms);
     const key = `${runId}:open_pr:1:github.open_pull_request`;
     expect(forge.calls.filter((c) => c.key === key)).toHaveLength(3);
@@ -386,7 +405,7 @@ describe("an outcome a lookup can't settle goes to a person (ADR-0018)", () => {
     forge.failLookups("github.open_pull_request", 3);
     const runId = await t.submit();
     await t.drain();
-    // The tries' backoffs, each after the two-minute hold since the try before (P2-F16).
+    // Each try comes two minutes after the failure before it (P2-F16, P2-24).
     for (const ms of [30_000, 90_000, 60_000, 60_000]) await first.advance(ms);
     const key = `${runId}:open_pr:1:github.open_pull_request`;
     expect((await t.view(runId)).current).toMatchObject({ reason: "outcome_unknown", effect: key });
@@ -451,6 +470,132 @@ describe("an outcome a lookup can't settle goes to a person (ADR-0018)", () => {
     expect((await t.view(runId)).effects[key]?.status).toBe("requested");
     await advance(120_000);
     expect((await t.view(runId)).effects[key]?.status).toBe("succeeded");
+  });
+
+  it("blocks outcome_unknown when a lookup is refused after an earlier try may have landed (P2-F38)", async () => {
+    const first = await firstProcess();
+    const { t, forge } = first;
+    // The first try lands at the forge, and its answer is lost: it may have landed.
+    forge.loseReplyOn((r) => r.effect === "github.open_pull_request", 0);
+    const runId = await t.submit();
+    await t.drain();
+    const key = `${runId}:open_pr:1:github.open_pull_request`;
+    expect(forge.written("github.open_pull_request", key)).toBe(1);
+    // The retry is refused before it can look: that says nothing about the first try.
+    forge.refuseNext("github.open_pull_request", 1);
+    await first.advance(120_000);
+    expect(forge.calls.filter((c) => c.key === key)).toHaveLength(2);
+    let v = await t.view(runId);
+    expect(v.status).toBe("blocked");
+    expect(v.current).toMatchObject({ kind: "blocked", reason: "outcome_unknown", effect: key });
+    const blocked = (await t.events(runId)).filter((e) => e.type === "run.status_changed").at(-1)
+      ?.payload as { reason?: string; blocked?: { effect?: string } };
+    expect(blocked).toMatchObject({ reason: "outcome_unknown", blocked: { effect: key } });
+    const failed = (await t.events(runId)).filter((e) => e.type === "effect.failed");
+    expect(failed.map((e) => (e.payload as { error: { code: string } }).error.code)).toEqual([
+      "github_unavailable",
+      "outcome_unknown",
+    ]);
+    expect(
+      (failed.at(-1)?.payload as { error: { message: string } } | undefined)?.error.message,
+    ).toContain("403 from the forge");
+    // A person checks and retries: its lookup finds the first try's pull request.
+    expect((await t.act(runId, { kind: "retry", effect: key }, owner)).ok).toBe(true);
+    await first.advance(120_000);
+    v = await t.view(runId);
+    expect(v.effects[key]?.status).toBe("succeeded");
+    expect(v.current).toMatchObject({ kind: "approval", stage: { id: "review" } });
+    expect(forge.written("github.open_pull_request", key)).toBe(1);
+    expect((await t.checkLog()).matches).toBe(true);
+  });
+
+  it("blocks outcome_unknown when a redelivery of the same try is refused after a crash", async () => {
+    const first = await firstProcess();
+    const { t, forge } = first;
+    // The forge takes the first delivery of the pull request, and the process dies before it
+    // records the answer. The new process redelivers the same try, and that delivery is refused
+    // before it can look: the first may have landed, so it is no plain failure.
+    forge.crashOn((r) => r.effect === "github.open_pull_request");
+    const runId = await t.submit();
+    const key = `${runId}:open_pr:1:github.open_pull_request`;
+    void t.scheduler.tick().catch(() => {});
+    for (let i = 0; i < 50 && forge.written("github.open_pull_request", key) === 0; i++) {
+      void t.scheduler.tick().catch(() => {});
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    expect(forge.written("github.open_pull_request", key)).toBe(1);
+    first.clock.now += 300_001;
+    forge.refuseNext("github.open_pull_request", 1);
+    const next = await restart(first);
+    await next.t.drain();
+    next.advance(120_000);
+    await next.t.drain();
+    const events = await next.t.events(runId);
+    const ofKey = (type: string) =>
+      events.filter(
+        (e) => e.type === type && (e.payload as { idempotencyKey?: string }).idempotencyKey === key,
+      );
+    expect(ofKey("effect.started").length).toBeGreaterThanOrEqual(2);
+    const v = await next.t.view(runId);
+    expect(v.status).toBe("blocked");
+    expect(v.current).toMatchObject({ kind: "blocked", reason: "outcome_unknown", effect: key });
+    expect(forge.written("github.open_pull_request", key)).toBe(1);
+    expect((await next.t.checkLog()).matches).toBe(true);
+  });
+
+  it("fails the run when a lookup's first try is refused, as before (P2-F38)", async () => {
+    const first = await firstProcess();
+    const { t, forge } = first;
+    forge.refuseNext("github.open_pull_request", 1);
+    const runId = await t.submit();
+    await t.drain();
+    const v = await t.view(runId);
+    expect(v.status).toBe("failed");
+    const failed = (await t.events(runId)).filter((e) => e.type === "effect.failed");
+    expect(failed.map((e) => e.payload)).toEqual([
+      expect.objectContaining({ error: expect.objectContaining({ code: "github_refused" }) }),
+    ]);
+    expect(
+      (await t.events(runId)).some(
+        (e) =>
+          e.type === "run.status_changed" &&
+          (e.payload as { reason?: string }).reason === "outcome_unknown",
+      ),
+    ).toBe(false);
+    expect(forge.written("github.open_pull_request")).toBe(0);
+  });
+
+  it("fails the run when an idempotent effect is refused after a failed try, as before (P2-F38)", async () => {
+    const readyFlow: FactoryDocument = {
+      file: ".factory/workflows/ready.yaml",
+      data: {
+        apiVersion: "factory/v1beta1",
+        kind: "WorkflowTemplate",
+        metadata: { name: "acme.ready", version: 1 },
+        spec: {
+          artifacts: { triage: { type: "factory/triage" } },
+          stages: [
+            { id: "triage", kind: "agent", agent: "triager", outputs: ["triage"] },
+            { id: "ready", kind: "effect", effector: "github.mark_ready", with: {} },
+          ],
+        },
+      },
+    };
+    const first = await firstProcess([readyFlow]);
+    const { t, forge } = first;
+    forge.failLookups("github.mark_ready", 1);
+    const runId = await t.submit({ workflow: "acme.ready", dedupeKey: "ready-1" });
+    await t.drain();
+    expect(forge.calls.filter((c) => c.effect === "github.mark_ready")).toHaveLength(1);
+    forge.refuseNext("github.mark_ready", 1);
+    await first.advance(30_000);
+    expect(forge.calls.filter((c) => c.effect === "github.mark_ready")).toHaveLength(2);
+    expect((await t.view(runId)).status).toBe("failed");
+    const failed = (await t.events(runId)).filter((e) => e.type === "effect.failed");
+    expect(failed.map((e) => (e.payload as { error: { code: string } }).error.code)).toEqual([
+      "github_unavailable",
+      "github_refused",
+    ]);
   });
 
   it("refuses a retry of an effect whose outcome is known", async () => {

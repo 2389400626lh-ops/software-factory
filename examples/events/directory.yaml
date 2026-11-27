@@ -182,3 +182,33 @@ actor:
 occurredAt: 2026-11-23T09:00:05.000Z
 payload:
   role: viewer
+---
+id: team:12
+node: team
+seq: 12
+hlc: 001795424405000:0012:team
+type: node.joined
+typeVersion: 1
+stream: directory
+actor: { kind: user, id: alice.chen }
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  node: laptop
+  key: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  role: worker
+  pools: [dev]
+  tags: [linux]
+---
+id: team:13
+node: team
+seq: 13
+hlc: 001795424405000:0013:team
+type: node.retired
+typeVersion: 1
+stream: directory
+actor: { kind: user, id: alice.chen }
+occurredAt: 2026-11-23T09:00:05.000Z
+payload:
+  node: laptop
+  key: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  reason: forgotten

@@ -178,6 +178,19 @@ export function notBuiltPage(webDir: string | undefined) {
 `;
 }
 
+/** What a replica shows a browser without its owner's session (ADR-0013 problem 9). It holds no
+ * factory data, and needs no script, so it reaches the browser whatever the app would do. */
+export function signInPage() {
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Factory: sign in</title></head>
+<body>
+<h1>Sign in to this factory</h1>
+<p>This is a read replica, and it answers only its owner. On this machine, run
+<code>factory login</code>: it opens this page signed in.</p>
+</body></html>
+`;
+}
+
 function escapeHtml(text: string) {
   return text.replace(
     /[&<>"']/g,

@@ -1678,6 +1678,177 @@ export function demoRuns(now: number, log: Log = { next: 1 }): AgentRun[] {
   return out;
 }
 
+/** The idempotency key of the demo run whose pull request may or may not have been opened. */
+export const UNKNOWN_EFFECT_KEY = "r_a18:open_pr:1:github.open_pull_request";
+
+/**
+ * Phase 2 (ADR-0018): opening the pull request failed three times on a transport error, and its
+ * lookup couldn't tell whether the first call landed, so the run is blocked as `outcome_unknown`
+ * with the effect's key. `retry` with that key looks it up again first, then re-requests it under
+ * the same key: it can't open a second pull request. Not part of `demoRuns`, so the Milestone 1b
+ * demo stays as it is; the team-mode demo adds it.
+ */
+export function outcomeUnknownRun(now: number, log: Log): AgentRun {
+  const d = draft(log, now, {
+    n: "a18",
+    title: "Show the build number in the footer",
+    body: "Support asks which build a customer is on. Show it in the footer.",
+    issue: 1071,
+    cls: "feature",
+    risk: "low",
+    age: 38,
+    triage: "triageReadme",
+  });
+  const id = d.run.id;
+  triaged(d);
+  d.start("implement", 1, 2);
+  change(d, {
+    attempt: 1,
+    min: 9,
+    readiness: { state: "ready", headline: "Ready: 7 of 7 required checks passed" },
+    claim: "The footer shows the build number from the release manifest.",
+    files: [
+      { path: "src/layout/footer.tsx", added: 6, removed: 1, status: "modified" },
+      { path: "test/layout/footer.test.tsx", added: 14, removed: 0, status: "modified" },
+    ],
+  });
+  d.done("implement", 1, 10, 0.51);
+  const stage = { id: "open_pr", attempt: 1 };
+  const opener: Actor = { kind: "system", component: "coordinator" };
+  d.emit("effect.requested", 14, opener, {
+    runId: id,
+    stage,
+    idempotencyKey: UNKNOWN_EFFECT_KEY,
+    effect: "github.open_pull_request",
+    kind: "outbox",
+  });
+  for (const [n, min] of [
+    [1, 14],
+    [2, 16],
+    [3, 18],
+  ] as const)
+    d.emit("effect.failed", min, opener, {
+      runId: id,
+      idempotencyKey: UNKNOWN_EFFECT_KEY,
+      effect: "github.open_pull_request",
+      kind: "outbox",
+      error:
+        n < 3
+          ? { code: "transport", message: "The connection to GitHub dropped before an answer" }
+          : {
+              code: "outcome_unknown",
+              message: "Three lookups couldn't tell whether the pull request was opened",
+            },
+      retryable: n < 3,
+    });
+  const detail =
+    "Opening the pull request timed out three times, and GitHub couldn't say whether the first try landed. Check, then retry: the factory looks it up first, so it never opens two.";
+  d.status("running", "blocked", 18, {
+    reason: "outcome_unknown",
+    detail,
+    stage,
+    waiting: { owner: OWNER, deadline: iso(d.t0 + (18 + 7 * 24 * 60) * MIN) },
+    blocked: { effect: UNKNOWN_EFFECT_KEY },
+  });
+  d.run.status = "blocked";
+  d.run.reason = "outcome_unknown";
+  d.run.detail = detail;
+  d.run.blocked = { reason: "outcome_unknown" };
+  d.run.waiting = waiting(OWNER, d.t0 + 18 * MIN);
+  d.run.stages = rail("open_pr", "failed", { skipPlan: true });
+  d.run.currentStage = "open_pr";
+  spend(d, 0.6, 9);
+  return finish(d);
+}
+
+/** The MCP server the demo's blocked investigation needs (P2-24, `blocked.connection`). */
+export const MISSING_CONNECTION = "sentry";
+
+/**
+ * Phase 2 (P2-24): the attempt's connection check couldn't run yet, so the run waits `queued`
+ * with reason `checking_connections`, and `detail` says why; it is tried again until it can.
+ */
+export function checkingConnectionsRun(now: number, log: Log): AgentRun {
+  const d = draft(log, now, {
+    n: "a19",
+    title: "Summarize last week's checkout errors",
+    body: "Pull the top checkout errors from Sentry and group them by cause.",
+    issue: 1074,
+    cls: "feature",
+    risk: "low",
+    age: 6,
+    triage: "triageLocale",
+  });
+  triaged(d);
+  const stage = { id: "implement", attempt: 1 };
+  d.status("running", "queued", 2, {
+    reason: "checking_connections",
+    detail: "Checking the connections implement needs.",
+    stage,
+  });
+  const detail =
+    "The connection check for implement couldn't run (the broker didn't answer); it is tried again until it can.";
+  d.status("queued", "queued", 3, { reason: "checking_connections", detail, stage });
+  d.run.status = "queued";
+  d.run.reason = "checking_connections";
+  d.run.detail = detail;
+  d.run.stages = rail("implement", "pending", { skipPlan: true });
+  d.run.currentStage = "implement";
+  spend(d, 0.09, 1);
+  return finish(d);
+}
+
+/**
+ * Phase 2 (P2-24): the attempt needs an MCP server nobody connected, so the run is blocked
+ * `needs_connection` with `blocked.connection` naming it. Connecting it (`factory connect`) and
+ * a recheck, every minute or at once when a connection changes, let the run continue.
+ */
+export function needsConnectionRun(now: number, log: Log): AgentRun {
+  const d = draft(log, now, {
+    n: "a20",
+    title: "Find why checkout p99 latency doubled",
+    body: "Checkout p99 went from 400 ms to 900 ms after Tuesday's deploy.",
+    issue: 1075,
+    cls: "bugfix",
+    risk: "low",
+    age: 25,
+    triage: "triageReadme",
+  });
+  triaged(d);
+  const stage = { id: "implement", attempt: 1 };
+  d.status("running", "queued", 2, {
+    reason: "checking_connections",
+    detail: "Checking the connections implement needs.",
+    stage,
+  });
+  const detail = `implement needs a connection to ${MISSING_CONNECTION} for bot:acme. Connect it, and the run continues.`;
+  d.status("queued", "blocked", 2, {
+    reason: "needs_connection",
+    detail,
+    stage,
+    waiting: { owner: OWNER, deadline: iso(d.t0 + (2 + 7 * 24 * 60) * MIN) },
+    blocked: { connection: MISSING_CONNECTION },
+  });
+  d.run.status = "blocked";
+  d.run.reason = "needs_connection";
+  d.run.detail = detail;
+  d.run.blocked = { reason: "needs_connection", connection: MISSING_CONNECTION };
+  d.run.waiting = waiting(OWNER, d.t0 + 2 * MIN);
+  d.run.stages = rail("implement", "pending", { skipPlan: true });
+  d.run.currentStage = "implement";
+  spend(d, 0.09, 1);
+  return finish(d);
+}
+
+/** Every Phase 2 demo run: the team demo adds them; the solo demo stays as it was. */
+export function phase2Runs(now: number, log: Log): AgentRun[] {
+  return [
+    outcomeUnknownRun(now, log),
+    checkingConnectionsRun(now, log),
+    needsConnectionRun(now, log),
+  ];
+}
+
 /** The effective workflows of the demo factory, as GET workflows serves them. */
 export const DEMO_WORKFLOWS: WorkflowsResponse = [
   {

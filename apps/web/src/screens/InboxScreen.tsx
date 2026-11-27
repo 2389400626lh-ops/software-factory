@@ -5,6 +5,7 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ReasonInput } from "@/components/agent/ReasonInput";
+import { RetryEffectBody, RetryEffectFooter } from "@/components/agent/RetryEffect";
 import { GateSummary, RiskBadge, RunStateBadge, StageRail } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -16,6 +17,7 @@ import { TextArea } from "@/components/ui/text-area";
 import { toast } from "@/components/ui/toaster";
 import { type ConnectionState, NOT_AVAILABLE, type RunAction } from "@/data/client";
 import {
+  useCapsFor,
   useConnection,
   useFactory,
   useInbox,
@@ -45,7 +47,7 @@ import {
   toggleSelected,
   triageOrder,
 } from "@/model/inbox";
-import { phaseOf } from "@/model/phase";
+import { connectionHelp, type EffectKey, effectKeyOf, phaseOf } from "@/model/phase";
 import { BLOCKED } from "@/model/states";
 import type { InboxItem, Principal, RunSummary, SemanticState } from "@/model/types";
 import { usePrefs } from "@/theme/prefs";
@@ -53,6 +55,8 @@ import { usePrefs } from "@/theme/prefs";
 type Prompt =
   | { kind: "answer" | "guide"; item: InboxItem }
   | { kind: "request_changes" | "reject"; item: InboxItem }
+  | { kind: "retry_effect"; item: InboxItem }
+  | { kind: "connect"; item: InboxItem }
   | null;
 
 /** Typing in a field or working in a dialog must never trigger triage keys. */
@@ -128,6 +132,17 @@ export function InboxScreen() {
 
   const byId = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
 
+  // What this viewer may do on each row's run: their role (team mode) and this node (a replica
+  // takes no action). Solo mode: the client's capabilities, unchanged.
+  const capsFor = useCapsFor();
+  const requesters = useMemo(
+    () => new Map((runs.data ?? []).map((r) => [r.id, r.requesterId])),
+    [runs.data],
+  );
+  const rowCaps = useCallback(
+    (item: InboxItem) => capsFor(requesters.get(item.runId)),
+    [capsFor, requesters],
+  );
   const caps = client.capabilities;
   const open = useCallback(
     (item: InboxItem) =>
@@ -148,13 +163,16 @@ export function InboxScreen() {
         open(item);
         return;
       }
-      if (!caps.decide) {
-        toast.info("Approving isn't available yet", { description: NOT_AVAILABLE });
+      const mayDecide = rowCaps(item);
+      if (!mayDecide.decide) {
+        toast.info("You can't approve this here", {
+          description: mayDecide.why?.decide ?? NOT_AVAILABLE,
+        });
         return;
       }
       if (item.approval) {
         // An agent run's approval: the server said whether this viewer may decide, and why not
-        const can = rowDecision(item, "approve", caps);
+        const can = rowDecision(item, "approve", mayDecide);
         if (!can.enabled) {
           toast.info("You can't approve this", { description: can.reason });
           return;
@@ -197,7 +215,7 @@ export function InboxScreen() {
         });
       else toast.error("Can't approve", { description: r.error });
     },
-    [client, open, caps],
+    [client, open, rowCaps],
   );
 
   const runAction = useCallback(
@@ -216,15 +234,11 @@ export function InboxScreen() {
       if (item.section !== "blocked" || !item.blocked) return open(item);
       const action = BLOCKED[item.blocked.reason].action.id;
       if (action === "guide") return setPrompt({ kind: "guide", item });
-      if (action === "connect") {
-        const r = await client.act(item.runId, { kind: "connect", connection: "sentry" });
-        if (r.ok)
-          toast.success("Sentry connected", {
-            description: "The investigation resumes with the new grant.",
-          });
-        else toast.error(r.error);
-        return;
-      }
+      // ADR-0018: the effect's own key, looked up first; the dialog sends only the key it showed
+      if (action === "retry" && item.blocked.reason === "outcome_unknown")
+        return setPrompt({ kind: "retry_effect", item });
+      // P2-24: say how to connect the server the run names, then offer a check now (retry)
+      if (action === "connect") return setPrompt({ kind: "connect", item });
       if (action === "rerun_gate" || action === "reroute") {
         const r = await client.act(
           item.runId,
@@ -386,18 +400,23 @@ export function InboxScreen() {
                   decisions={
                     item.approval
                       ? {
-                          approve: rowDecision(item, "approve", caps),
-                          request_changes: rowDecision(item, "request_changes", caps),
-                          reject: rowDecision(item, "reject", caps),
+                          approve: rowDecision(item, "approve", rowCaps(item)),
+                          request_changes: rowDecision(item, "request_changes", rowCaps(item)),
+                          reject: rowDecision(item, "reject", rowCaps(item)),
                         }
                       : undefined
                   }
                   answer={
                     item.section === "questions" && item.actions
-                      ? rowAnswer(item, caps, { id: me.id, ownerId: client.ownerId })
+                      ? rowAnswer(item, rowCaps(item), { id: me.id, ownerId: client.ownerId })
                       : undefined
                   }
-                  canAct={actionAllowed(item, caps.actions, caps.decide)}
+                  canAct={actionAllowed(item, rowCaps(item).actions, rowCaps(item).decide)}
+                  // The client could, but this viewer's role or this node can't: no button
+                  hideAction={
+                    actionAllowed(item, caps.actions, caps.decide) &&
+                    !actionAllowed(item, rowCaps(item).actions, rowCaps(item).decide)
+                  }
                 />
               ))}
             </ul>
@@ -429,7 +448,39 @@ export function InboxScreen() {
         </span>
       </footer>
 
-      {prompt && (
+      {prompt?.kind === "retry_effect" && (
+        <RetryEffectDialog
+          item={prompt.item}
+          onClose={() => setPrompt(null)}
+          onSend={async (effect) => {
+            const r = await client.act(prompt.item.runId, { kind: "retry", effect });
+            if (r.ok) {
+              toast.success("Checking first, then retrying", {
+                description: `Under the same key: ${effect}`,
+              });
+              setPrompt(null);
+            } else toast.error("Not retried", { description: r.error });
+          }}
+        />
+      )}
+
+      {prompt?.kind === "connect" && (
+        <ConnectDialog
+          item={prompt.item}
+          onClose={() => setPrompt(null)}
+          onCheck={async () => {
+            const r = await client.act(prompt.item.runId, { kind: "retry" });
+            if (r.ok) {
+              toast.success("Checking the connections again", {
+                description: "The run continues once every connection it needs is there.",
+              });
+              setPrompt(null);
+            } else toast.error("Not checked", { description: r.error });
+          }}
+        />
+      )}
+
+      {prompt && prompt.kind !== "retry_effect" && prompt.kind !== "connect" && (
         <PromptDialog
           prompt={prompt}
           onClose={() => setPrompt(null)}
@@ -483,6 +534,8 @@ type RowProps = {
   onAction: () => void;
   /** The client can carry out the row's main action */
   canAct: boolean;
+  /** The client could, but not for this viewer's role or on this node: the button isn't shown */
+  hideAction?: boolean;
   /** Agent-run approvals: request changes or reject from the row, with a comment */
   onSendBack: (kind: "request_changes" | "reject") => void;
   /** Agent-run approvals: what the server lets this viewer do, each with its reason when not */
@@ -508,7 +561,7 @@ const CONNECTION: Record<ConnectionState, string> = {
   offline: "offline",
 };
 
-const RUN_HERE: ReadonlySet<string> = new Set(["guide", "connect", "rerun_gate", "reroute"]);
+const RUN_HERE: ReadonlySet<string> = new Set(["guide", "rerun_gate", "reroute", "retry"]);
 
 /** Gate asks open on the Gates tab; everything else on the decision view. */
 function tabFor(item: InboxItem): "gates" | "decision" {
@@ -535,8 +588,10 @@ function actionAllowed(
       return actions.has("rerun_gate");
     case "blocked": {
       if (!item.blocked) return false;
-      // guide, connect, rerun_gate and reroute run here; any other action opens the run
-      const id = BLOCKED[item.blocked.reason].action.id;
+      // guide, rerun_gate, reroute and retry run here, and connect is a retry once the server is
+      // connected (P2-24); any other action opens the run
+      const action = BLOCKED[item.blocked.reason].action.id;
+      const id = action === "connect" ? "retry" : action;
       return !RUN_HERE.has(id) || actions.has(id as RunAction["kind"]);
     }
   }
@@ -555,6 +610,7 @@ function InboxRow({
   onOpen,
   onAction,
   canAct,
+  hideAction = false,
   onSendBack,
   decisions,
   answer,
@@ -685,17 +741,20 @@ function InboxRow({
         </div>
       </div>
       <div className="sf-row__actions">
-        {item.section === "approvals" && !channel && (!decisions || hasAction("approve")) && (
-          <Button
-            size="sm"
-            variant={oneClick && mine && canAct ? "primary" : "secondary"}
-            onClick={onApprove}
-            disabled={(decisions ? !decisions.approve.enabled : !mine) || !canAct}
-            title={canAct ? undefined : NOT_AVAILABLE}
-          >
-            {item.approval?.plan ? "Review plan" : oneClick ? "Approve" : "Decide"} <Kbd>A</Kbd>
-          </Button>
-        )}
+        {item.section === "approvals" &&
+          !channel &&
+          !hideAction &&
+          (!decisions || hasAction("approve")) && (
+            <Button
+              size="sm"
+              variant={oneClick && mine && canAct ? "primary" : "secondary"}
+              onClick={onApprove}
+              disabled={(decisions ? !decisions.approve.enabled : !mine) || !canAct}
+              title={canAct ? undefined : NOT_AVAILABLE}
+            >
+              {item.approval?.plan ? "Review plan" : oneClick ? "Approve" : "Decide"} <Kbd>A</Kbd>
+            </Button>
+          )}
         {item.section === "approvals" &&
           decisions &&
           !channel &&
@@ -730,12 +789,12 @@ function InboxRow({
             Answer
           </Button>
         )}
-        {(item.section === "inconclusive" || item.section === "overrides") && (
+        {(item.section === "inconclusive" || item.section === "overrides") && !hideAction && (
           <Button size="sm" variant="secondary" onClick={onAction} disabled={!canAct}>
             Re-run gate
           </Button>
         )}
-        {item.section === "blocked" && item.blocked && (
+        {item.section === "blocked" && item.blocked && !hideAction && (
           <Button size="sm" variant="secondary" onClick={onAction} disabled={!mine || !canAct}>
             {BLOCKED[item.blocked.reason].action.label}
           </Button>
@@ -752,8 +811,91 @@ function InboxRow({
   );
 }
 
+/**
+ * Retry an effect whose outcome is unknown (ADR-0018): what happened, the effect's key, what the
+ * retry does and the duplicate it can't rule out. The key isn't on the Inbox row; it comes from
+ * the run, fetched when the dialog opens, and the dialog sends exactly that key. If the run can't
+ * be fetched, or has moved off this block, there is no key and the button stays disabled.
+ */
+function RetryEffectDialog({
+  item,
+  onClose,
+  onSend,
+}: {
+  item: InboxItem;
+  onClose: () => void;
+  onSend: (effect: string) => void;
+}) {
+  const { client } = useFactory();
+  const [effect, setEffect] = useState<EffectKey>({ state: "loading" });
+  useEffect(() => {
+    let alive = true;
+    client.getRun(item.runId).then(
+      (run) => alive && setEffect(effectKeyOf(run)),
+      () => alive && setEffect(effectKeyOf(undefined, true)),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [client, item.runId]);
+  return (
+    <Dialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title="Check, then retry"
+      description={`${item.title}: ${item.blocked?.detail ?? ""}`}
+      footer={<RetryEffectFooter effect={effect} onClose={onClose} onSend={onSend} />}
+    >
+      <RetryEffectBody effect={effect} />
+    </Dialog>
+  );
+}
+
+/**
+ * A run blocked `needs_connection` (P2-24): which server, how to connect it (`factory connect`;
+ * the web Connect flow comes in Wave 3), and that the engine checks again every minute and as
+ * soon as a connection changes. "Check again" sends `retry`, which checks now.
+ */
+function ConnectDialog({
+  item,
+  onClose,
+  onCheck,
+}: {
+  item: InboxItem;
+  onClose: () => void;
+  onCheck: () => void;
+}) {
+  const help = connectionHelp(item);
+  return (
+    <Dialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={help?.server ? `Connect ${help.server}` : "Connect the server this run needs"}
+      description={`${item.title}: ${item.blocked?.detail ?? ""}`}
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            Close
+          </Button>
+          <Button variant="primary" onClick={onCheck} data-check-connections>
+            Check again
+          </Button>
+        </>
+      }
+    >
+      <div className="sf-stack" data-needs-connection={help?.server ?? ""}>
+        <p>On the factory's machine, run:</p>
+        <pre className="sf-mono">{help?.command}</pre>
+        <p className="sf-muted">{help?.text}</p>
+      </div>
+    </Dialog>
+  );
+}
+
+type TextPrompt = Exclude<NonNullable<Prompt>, { kind: "retry_effect" | "connect" }>;
+
 const PROMPT: Record<
-  NonNullable<Prompt>["kind"],
+  TextPrompt["kind"],
   { title: string; label: string; hint: string; send: string; min: number }
 > = {
   answer: {
@@ -791,7 +933,7 @@ function PromptDialog({
   onClose,
   onSend,
 }: {
-  prompt: NonNullable<Prompt>;
+  prompt: TextPrompt;
   onClose: () => void;
   onSend: (text: string) => void;
 }) {

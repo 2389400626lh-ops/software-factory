@@ -121,9 +121,15 @@ func (p *Proxy) address(reach string) (string, error) {
 }
 
 func (p *Proxy) Close() {
+	p.cancel()
+	p.mu.Lock()
+	for id, timer := range p.revoked {
+		timer.Stop()
+		delete(p.revoked, id)
+	}
+	p.mu.Unlock()
 	p.listenMu.Lock()
 	defer p.listenMu.Unlock()
-	p.cancel()
 	p.server.Close()
 	if p.bridge != nil {
 		p.bridge.Close()

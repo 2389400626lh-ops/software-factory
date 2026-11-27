@@ -3,7 +3,9 @@
  * DevTools protocol (no dependencies) through plan review, approvals, a refusal, a question, a
  * revert, the New work item form, every run tab and the Wave 8 states (stalled, merge queued,
  * verifying live, rolling back, a gate failure without retry, the owner's answer, per-attempt
- * transcripts, limits), and fails on any console error.
+ * transcripts, limits), and Phase 2's team mode (the Team and Nodes screens, identities only for
+ * those who may see them, buttons by role, the replica banner, and the run blocked as
+ * `outcome_unknown` retried from the Inbox under its effect's key), and fails on any console error.
  *
  * Not part of `bun run check` (it needs Chrome and a running dev server):
  *
@@ -217,12 +219,13 @@ await step("refusal: the requester sees why and can't decide", async () => {
     "refused",
     "document.querySelector('[data-can-decide=false]')?.innerText.includes('Separation of duties')",
   );
+  // The requester can't approve their own run, nor reject it: they may only withdraw it (ADR-0015).
   if (
     !(await js(
-      `__btn('Approve').disabled && __btn('Request changes').disabled && __btn('Reject').disabled`,
+      `__btn('Approve').disabled && __btn('Request changes').disabled && !__btn('Reject') && !__btn('Withdraw request').disabled`,
     ))
   )
-    throw new Error("buttons not disabled");
+    throw new Error("the requester's decision buttons are wrong");
 });
 
 await step("question: a suggested answer fills the box; sending resumes the run", async () => {
@@ -379,6 +382,127 @@ await step(
     await until("work items", "document.querySelectorAll('.sf-witem').length > 9");
   },
 );
+
+const actAs = (id: string) =>
+  js(
+    `(() => { const s = document.querySelector('.sf-actas select'); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, ${JSON.stringify(id)}); s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`,
+  );
+const navHas = (label: string) =>
+  `[...document.querySelectorAll('.sf-nav__link')].some((a) => a.innerText.trim().startsWith(${JSON.stringify(label)}))`;
+
+await step("solo mode shows nothing of Phase 2: no Team, no Nodes, no banner", async () => {
+  await go("/?data=fixtures");
+  await until("inbox", "document.querySelectorAll('.sf-row').length > 3");
+  if (await js(navHas("Team"))) throw new Error("Team in the solo nav");
+  if (await js(navHas("Nodes"))) throw new Error("Nodes in the solo nav");
+  if (await js("!!document.querySelector('.sf-replica, .sf-signedin')"))
+    throw new Error("team chrome in solo mode");
+  if (await js("document.body.innerText.includes('Show the build number')"))
+    throw new Error("the Phase 2 demo run in solo mode");
+});
+
+await step(
+  "team: identities for the admin, not for an approver; nodes for maintainers",
+  async () => {
+    await go("/team?data=fixtures&team=1");
+    await until("full directory", "!!document.querySelector('[data-directory-view=full]')");
+    await until("identities", "document.body.innerText.includes('avery-demo')");
+    if (!(await js(navHas("Nodes")))) throw new Error("no Nodes for the admin");
+    if (!(await js("!!document.querySelector('[data-signed-in=u_avery]')")))
+      throw new Error("not signed in as Avery");
+    await actAs("u_priya");
+    await until("public directory", "!!document.querySelector('[data-directory-view=public]')");
+    if (await js("document.body.innerText.includes('avery-demo')"))
+      throw new Error("an approver sees identities");
+    await until("no Nodes for an approver", `!(${navHas("Nodes")})`);
+    await actAs("u_jun");
+    await go("/nodes?data=fixtures&team=1");
+    await actAs("u_jun");
+    await until("nodes", "!!document.querySelector('[data-node=mini-1][data-state=connected]')");
+  },
+);
+
+await step("team: a viewer gets no action buttons on a blocked run", async () => {
+  await go("/runs/r_a07?data=fixtures&team=1");
+  await until("blocked", "!!document.querySelector('[data-blocked-reason=budget_exceeded]')");
+  await js(HELPERS);
+  if (!(await js("!!__btn('Try again')"))) throw new Error("the admin has no Try again");
+  await actAs("u_sam");
+  await until("no buttons", "!document.querySelector('[data-blocked-reason] button')");
+});
+
+await step(
+  "outcome_unknown: Check, then retry from the Inbox, under the effect's key",
+  async () => {
+    await go("/?data=fixtures&team=1");
+    await until(
+      "the row",
+      "document.body.innerText.includes('Show the build number in the footer')",
+    );
+    await js(HELPERS);
+    await js(
+      `__click('Check, then retry', [...document.querySelectorAll('.sf-row')].find((r) => r.innerText.includes('Show the build number')))`,
+    );
+    await until(
+      "dialog with the key",
+      "!!document.querySelector('dialog[open] [data-retry-effect=\"r_a18:open_pr:1:github.open_pull_request\"]')",
+    );
+    await js(
+      `__click('Check, then retry', document.querySelector('dialog[open] footer') ?? document.querySelector('dialog[open]').querySelector('[data-retry-effect]').parentElement)`,
+    );
+    await until(
+      "unblocked",
+      "!document.body.innerText.includes('Show the build number in the footer')",
+    );
+  },
+);
+
+await step("needs_connection: factory connect for the named server, then Check again", async () => {
+  await go("/?data=fixtures&team=1");
+  await until(
+    "the row",
+    "document.body.innerText.includes('Find why checkout p99 latency doubled')",
+  );
+  await js(HELPERS);
+  await js(
+    `__click('Connect, then check', [...document.querySelectorAll('.sf-row')].find((r) => r.innerText.includes('Find why checkout p99')))`,
+  );
+  await until(
+    "dialog",
+    "document.querySelector('dialog[open] [data-needs-connection=sentry]')?.innerText.includes('factory connect sentry')",
+  );
+  await js(`document.querySelector('dialog[open] [data-check-connections]').click()`);
+  // No longer blocked: it moves on its own, checking its connections
+  await until(
+    "checking",
+    "document.querySelector('[data-phase-row=checking_connections]')?.innerText.includes('Find why checkout p99') && ![...document.querySelectorAll('.sf-inbox__list .sf-row:not([data-phase-row])')].some((r) => r.innerText.includes('Find why checkout p99'))",
+  );
+});
+
+await step("checking_connections: a queued run says what it waits for", async () => {
+  await go("/runs/r_a19?data=fixtures&team=1");
+  await until(
+    "label and detail",
+    "document.body.innerText.includes('checking connections') && document.body.innerText.includes(\"couldn't run (the broker didn't answer)\")",
+  );
+});
+
+await step("replica banner: stale, and still copying history", async () => {
+  await go("/?data=fixtures&node=replica");
+  await until(
+    "stale",
+    "document.querySelector('[data-replica=stale]')?.innerText.includes('12 commits behind')",
+  );
+  await go("/runs/r_a07?data=fixtures&node=replica");
+  await until("blocked", "!!document.querySelector('[data-blocked-reason=budget_exceeded]')");
+  if (await js("!!document.querySelector('[data-blocked-reason] button')"))
+    throw new Error("a replica offers actions");
+  await go("/?data=fixtures&node=copying");
+  await until(
+    "copying",
+    "document.querySelector('[data-replica=copying]')?.innerText.includes('Still copying history')",
+  );
+});
 
 console.log(results.join("\n"));
 console.log(

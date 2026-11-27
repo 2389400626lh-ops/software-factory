@@ -48,6 +48,7 @@ P2-00b answered the first review with a standby that could be promoted: a planne
   - It is a `NodeId`, so every event id and commit reference built from it passes the envelope's validator (`packages/contracts/src/envelope.ts:54`: at most 63 characters, then `:` and the sequence number).
   - It is never derived. The first design's `<node>.e<epoch>` could overflow the validator for a long node id, and could equal another node's id (`mini.e2`). Phase 2 derives nothing, and the log has no other writer to collide with.
 - **Every node persists one `CoordinatorAuthority`** (`packages/workflow/src/contract.ts`): epoch 1, the coordinator's node id and stable transport key, the writer id, and `how: "initial"`. Core writes it once, in the transaction that migrates the store and writes the log's first commit (`AuthorityChange` `start`, below).
+- **The coordinator's key names its installation** (P2-F37). It is `install:` and the SHA-256 of an installation id: 256 random bits, made on first use, kept 0600 in the user's configuration directory (`$XDG_CONFIG_HOME/agentrail`, else `~/Library/Application Support/agentrail` on macOS and `~/.config/agentrail` elsewhere), never in the state directory. The store and the log record only the digest, so a copied state directory carries nothing that produces the key. `factory up --serve-workers` fails when the id can't be read or made. A store bound to another identity is refused with both named, and is never rebound. The installation id may not sit inside the state directory, nor the state directory inside the id's (resolved after symlinks), or a copy of one would carry the other; `factory up` refuses before it makes or reads an id (P2-F42). `coordinator.json` is written only after the store has admitted the coordinator, and `--node` takes precedence over a kept one: the store's binding is the only judge.
 - **Core gates on it** (P2-01a):
 
 | State | Commands, timers, lease grants | Effect dispatch |
@@ -73,9 +74,10 @@ Not supported in Phase 2. It is a recovery, and recovery is Phase 3. What Phase 
 - **Durable across a restart:** the log, receipts, the outbox and its delivery attempts, timers, the lease table, the access records (session and token ids, never secrets), upload receipts, accepted heads and push snapshots.
 - **Lost on a restart:** in-memory claim replies, which hold the assignment's secrets (ADR-0014 says what a retried claim gets), and the process's monotonic clock. A new **incarnation id** is chosen at every start.
 - **Startup order:**
+  0. read the store's authority record before replaying, verifying against or serving it (P2-F37): a replica's copy is refused by every start, and a store bound to a team's coordinator by every start but `--agents --serve-workers`;
   1. migrate the store if it is a Phase 1 store (below);
   2. sweep the lease table: revoke the git session, the data-plane grant and the model token of every lease that expired while the coordinator was down;
-  3. open the data plane and the sync and worker listeners;
+  3. open the data plane and the sync and worker listeners, reclaiming the data plane and any exposure factory-net still holds for this coordinator (ADR-0014, "What a restart keeps"); worker calls are served on the Unix socket and the tailnet only, never on the HTTPS listener, which serves replica sync and device enrollment;
   4. start the outbox, under the ambiguity wait (below).
 - **Leases still within their TTL** renew as soon as the coordinator is back. The default TTL of 60 s covers a process restart, not a reboot.
 - **Timers fire late, never twice:** a timer row is finished in the transaction that appends its event.
@@ -145,6 +147,7 @@ A store that never ran Phase 1 writes only the `start` commit, with a zero basel
    - Any other effect (a revert, an issue comment) raises an Inbox item naming it.
    - The person's action is `retry` with `effect` set (`RunActionRequest` in `api.ts`). It re-requests the effect under **the same idempotency key**, so its lookup runs first and finds the earlier result if the first call landed.
    - The block, the Inbox item and the retry are commands with their own keys, so a restart neither loses nor repeats them.
+   - A non-retryable failure of a `lookup` effect after a try, or a delivery, that may have landed is `outcome_unknown` too: a later try's refused read, or a redelivery's after the delivering process died, says nothing about the earlier call (P2-F38).
    - The schema addition (`outcome_unknown` in `BlockedReason`, `effect` in `BlockedDetail`) and its web app entry are listed in the plan's contract changes. They land with P2-02's brief, because the web app keeps one entry per blocked reason.
 6. **An effector that requires approval must be `idempotent`.** Today that is the merge. A `lookup` effector can still duplicate when the provider commits the first call after the wait, so it may never carry an approval. The scheduler refuses at startup an effector declared `lookup` with `requiresApproval` (P2-02).
 
@@ -165,14 +168,16 @@ ADR-0014 has the worker side. The coordinator's side:
 | A broker run token (2c) | the broker (P2-07, built: `renewLease`, `leaseDeadline`) | at the lease deadline the broker holds, moved later on every renewal, within the cap |
 | The model-proxy token | the model proxy, in the coordinator's process (P2-20) | checked against the live lease table on every request; a stopped coordinator serves nothing |
 
-- **The hard cap** is the attempt's time limit plus ten minutes, or six hours when it has none. No renewal moves a grant past it.
+- **The hard cap** is the attempt's time limit plus ten minutes, or six hours when it has none. No renewal moves a grant, or the lease itself, past it: near the cap a renewal gives less than the TTL, and at the cap the lease runs out (P2-F28). Core enforces the cap in the transaction that renews or confirms the fence, and a lease claimed for longer is cut to the cap when its grant is recorded (P2-F38).
 - **The coordinator also revokes all four:**
   - on release, reclaim and cancel;
   - within one heartbeat of the lease's expiry;
   - at startup, before the data plane opens.
+
+  A revocation the adapter doesn't confirm stays owed, and the sweep retries it. That includes a `GitProxy.close` that rejects because the proxy can't confirm (P2-20 blocker 4). factory-net keeps a revoked data-plane id until its cap, so a delayed install with it is refused (blocker 6). It keeps them across its own restart: in its `--state-dir`, or, for a node started with `--socket` alone (the system Tailscale backend), in `factory-net-state` beside the socket (P2-F34, P2-R2c M2).
 - **The coordinator keeps what it needs to check a report** in its store, keyed by lease id:
   - the request it built;
-  - the session, grant and token ids (never the secrets);
+  - the session, grant and token ids (never the secrets), every one of them the coordinator's own and recorded before its grant is asked for (`gs:`, `mt:` and `dp:` with the lease id);
   - the frozen snapshot of the session's push records (ADR-0014);
   - the run's `AcceptedHead` per push ref, with its provenance.
 

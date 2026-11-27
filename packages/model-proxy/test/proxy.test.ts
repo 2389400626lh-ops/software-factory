@@ -517,6 +517,35 @@ describe("usage log and budget", () => {
   });
 });
 
+// P2-R2d N3: a stop cut every request in flight at once.
+describe("stopping", () => {
+  it("lets a request in flight finish, and lets nothing new in", async () => {
+    let release = () => {};
+    upstream.respond(async (_req, res) => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ usage: { input_tokens: 1, output_tokens: 2 } }));
+    });
+    const token = await registry.issue(grant());
+    const first = messages(token);
+    for (let i = 0; i < 100 && upstream.requests.length === 0; i += 1)
+      await new Promise((r) => setTimeout(r, 10));
+    const draining = proxy.drain(5000);
+    const late = await messages(token).then(
+      (r) => r.status,
+      () => 0,
+    );
+    expect([0, 503]).toContain(late);
+    expect(upstream.requests).toHaveLength(1);
+    release();
+    expect((await first).status).toBe(200);
+    expect(await draining).toBe(true);
+    expect(registry.summary("run-1")?.tokens).toBe(3);
+  });
+});
+
 describe("registry", () => {
   it("hands each run exactly one token", async () => {
     const token = await registry.issue(grant());

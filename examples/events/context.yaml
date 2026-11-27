@@ -1,0 +1,267 @@
+# Synthetic context history following docs/architecture-plan.md §5.8 and packages/context/README.md.
+id: team:1
+node: team
+seq: 1
+hlc: 0001795770000000-0000000001-team
+type: context.record_created
+typeVersion: 1
+stream: context:record:conv_money_cents
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-27T09:00:00.000Z
+payload:
+  recordId: conv_money_cents
+  kind: convention
+  revision: 1
+  digest: sha256:3555a6af2a5e3210223df0e26d1c7d02c5df2b3f47492cd8cd7fc109f3d48802
+  content:
+    scope:
+      level: paths
+      repository: acme/web
+      paths:
+        - billing/**
+    title: Money is integer cents
+    body: Amounts are integers in the currency's minor unit. Never a float, never a
+      decimal string.
+    tags:
+      - billing
+      - money
+---
+id: team:2
+node: team
+seq: 2
+hlc: 0001795770060000-0000000000-team
+type: context.record_created
+typeVersion: 1
+stream: context:record:dec_ledger_sqlite
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-27T09:01:00.000Z
+payload:
+  recordId: dec_ledger_sqlite
+  kind: decision
+  revision: 1
+  digest: sha256:748d2641568e125a16050a02cf4b9350cb5a96434171789b1fc5fd6baf39cae6
+  content:
+    scope:
+      level: repository
+      repository: acme/web
+    title: Keep the billing ledger in SQLite
+    body: One file per tenant, opened by the billing worker only.
+    tags:
+      - billing
+      - storage
+---
+id: team:3
+node: team
+seq: 3
+hlc: 0001795770120000-0000000000-team
+type: context.record_created
+typeVersion: 1
+stream: context:record:dec_ledger_postgres
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-27T09:02:00.000Z
+payload:
+  recordId: dec_ledger_postgres
+  kind: decision
+  revision: 1
+  digest: sha256:875b1f127596d8df0c0c9ebe4f298ad0231d38deaf8c2101c0b37fca122a0183
+  content:
+    scope:
+      level: repository
+      repository: acme/web
+    title: Keep the billing ledger in Postgres
+    body: Tenants share one database. Rows carry the tenant id.
+    tags:
+      - billing
+      - storage
+    relations:
+      - type: depends_on
+        target: conv_money_cents
+      - type: supersedes
+        target: dec_ledger_sqlite
+---
+id: team:4
+node: team
+seq: 4
+hlc: 0001795770180000-0000000000-team
+type: context.record_revised
+typeVersion: 1
+stream: context:record:dec_ledger_postgres
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-27T09:03:00.000Z
+payload:
+  recordId: dec_ledger_postgres
+  kind: decision
+  revision: 2
+  previousDigest: sha256:875b1f127596d8df0c0c9ebe4f298ad0231d38deaf8c2101c0b37fca122a0183
+  digest: sha256:1fee1aeee582c4aff7edf464d2da8c9a209b718ec32aec92f86cef0bdc008fe5
+  content:
+    scope:
+      level: repository
+      repository: acme/web
+    title: Keep the billing ledger in Postgres
+    body: Tenants share one database. Rows carry the tenant id. Every query filters
+      by tenant id; row-level security enforces it.
+    tags:
+      - billing
+      - storage
+    relations:
+      - type: depends_on
+        target: conv_money_cents
+      - type: supersedes
+        target: dec_ledger_sqlite
+---
+id: team:5
+node: team
+seq: 5
+hlc: 0001795770240000-0000000000-team
+type: context.record_retired
+typeVersion: 1
+stream: context:record:dec_ledger_sqlite
+actor:
+  kind: user
+  id: alice.chen
+occurredAt: 2026-11-27T09:04:00.000Z
+payload:
+  recordId: dec_ledger_sqlite
+  kind: decision
+  revision: 2
+  digest: sha256:748d2641568e125a16050a02cf4b9350cb5a96434171789b1fc5fd6baf39cae6
+  reason: Replaced by dec_ledger_postgres
+---
+id: team:6
+node: team
+seq: 6
+hlc: 0001795770300000-0000000000-team
+type: context.paths_reserved
+typeVersion: 1
+stream: context:paths:acme/web
+actor:
+  kind: system
+  component: coordinator
+occurredAt: 2026-11-27T09:05:00.000Z
+payload:
+  reservationId: rsv_r8f2c_billing
+  repository: acme/web
+  paths:
+    - billing/**
+  holder:
+    kind: run
+    runId: r_8f2c
+  ttlMs: 300000
+  expiresAt: 2026-11-27T09:10:00.000Z
+  purpose: Rounding fix for invoices
+---
+id: team:7
+node: team
+seq: 7
+hlc: 0001795770301000-0000000000-team
+type: context.paths_reserved
+typeVersion: 1
+stream: context:paths:acme/web
+actor:
+  kind: system
+  component: coordinator
+occurredAt: 2026-11-27T09:05:01.000Z
+payload:
+  reservationId: rsv_r91aa_docs
+  repository: acme/web
+  paths:
+    - docs/**
+  holder:
+    kind: run
+    runId: r_91aa
+    branch: b2
+  ttlMs: 120000
+  expiresAt: 2026-11-27T09:07:01.000Z
+---
+id: team:8
+node: team
+seq: 8
+hlc: 0001795770420000-0000000000-team
+type: context.reservation_renewed
+typeVersion: 1
+stream: context:paths:acme/web
+actor:
+  kind: system
+  component: coordinator
+occurredAt: 2026-11-27T09:07:00.000Z
+payload:
+  reservationId: rsv_r8f2c_billing
+  repository: acme/web
+  previousExpiresAt: 2026-11-27T09:10:00.000Z
+  expiresAt: 2026-11-27T09:12:00.000Z
+---
+id: team:9
+node: team
+seq: 9
+hlc: 0001795770450000-0000000000-team
+type: context.reservation_expired
+typeVersion: 1
+stream: context:paths:acme/web
+actor:
+  kind: system
+  component: coordinator
+occurredAt: 2026-11-27T09:07:30.000Z
+causationId: team:7
+payload:
+  reservationId: rsv_r91aa_docs
+  repository: acme/web
+  expiresAt: 2026-11-27T09:07:01.000Z
+---
+id: team:10
+node: team
+seq: 10
+hlc: 0001795770510000-0000000000-team
+type: context.record_created
+typeVersion: 1
+stream: context:record:sum_r_8f2c
+actor:
+  kind: agent
+  runId: r_8f2c
+  harness: claude-code
+occurredAt: 2026-11-27T09:08:30.000Z
+payload:
+  recordId: sum_r_8f2c
+  kind: run_summary
+  revision: 1
+  digest: sha256:c74ed65b79af57071d318f37675229ede0332b19975da3ebf0dce0f2b1fa2146
+  content:
+    scope:
+      level: paths
+      repository: acme/web
+      paths:
+        - billing/**
+    title: Invoice totals rounded per line instead of per invoice
+    body: Totals were summed from rounded lines. The fix sums cents first and rounds
+      once; the property test in billing/invoice.test.ts holds it.
+    tags:
+      - billing
+    relations:
+      - type: derived_from
+        target: dec_ledger_postgres
+    runId: r_8f2c
+---
+id: team:11
+node: team
+seq: 11
+hlc: 0001795770515000-0000000000-team
+type: context.reservation_released
+typeVersion: 1
+stream: context:paths:acme/web
+actor:
+  kind: system
+  component: coordinator
+occurredAt: 2026-11-27T09:08:35.000Z
+payload:
+  reservationId: rsv_r8f2c_billing
+  repository: acme/web
+  expiresAt: 2026-11-27T09:12:00.000Z
+  reason: The run finished

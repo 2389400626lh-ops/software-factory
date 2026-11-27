@@ -32,6 +32,9 @@ Which data the app shows:
 | `bun run --cwd apps/web dev` with `factory up` running | API v0 through the dev proxy: `/api` goes to `127.0.0.1:$FACTORY_PORT` (default 7347, the `factory up` default; or set `FACTORY_API` to an origin). The proxy rewrites Host, and Origin only for requests from the dev page itself, so the server's DNS-rebinding and CSRF checks still hold |
 | Nothing answers `/api/v0/health` within 1.5 s | Demo fixtures, with a **demo data** badge in the nav (hover it for the reason) |
 | `?data=fixtures` in the URL | Demo fixtures, always |
+| `?data=fixtures&team=1` | The demo as a team (Phase 2): roles, the directory, nodes, and runs blocked as `outcome_unknown` and `needs_connection`, and one queued while its connection check can't run |
+| `?data=fixtures&node=replica` or `&node=copying` | The team demo answered by a read replica: 12 commits behind, or still copying history |
+| A server that answers but refuses who we are (401 without a `factory login` session, 503 `replica_syncing`) | A page that says so and what to do, never the demo data in its place; a replica still copying reloads once it holds the history |
 
 Over the API, the nav shows `local · v<version> · live` (or `reconnecting…`, `offline, retrying`;
 a verify-only server adds `· verify-only`). `client.capabilities` is the switch for everything a
@@ -129,6 +132,46 @@ The older demo runs:
 - **Rebases and approvals** (§5.5): approve `#482`, then ⌘K → "Simulate: #482 rebased onto main,
   applied cleanly" (the approval carries over; gates re-run) or "… with conflicts" (struck out,
   even though the patch-id is the same).
+
+### Team mode, nodes and replicas (Phase 2, P2-22)
+
+Solo mode is Phase 1 exactly: `GET me` sends no `mode`, every capability stays as the server
+offers it, and none of what follows shows. In team mode (`MeResponse.mode: "team"`):
+
+- **Buttons by role.** `model/access.ts` narrows the client's capabilities by `MeResponse.can`
+  (or the roles, expanded with ADR-0015's table, when a server sends no `can`): a requester
+  steers only their own runs (compared exactly with the run's recorded requester), approvers
+  decide and revert, maintainers operate gates and act on anyone's run. A button the role lacks
+  isn't shown; where a reason is shown it names the role, not "this server only verifies". The
+  server checks every request again; a 401/403/503 `AccessError` reads as a sentence.
+- **Team** (`/team`): people, their roles and what they amount to, groups with their repositories
+  and budgets. Identities only in the `full` view (`read_restricted`: maintainers and admins).
+  Admins are pointed to `factory team`.
+- **Nodes** (`/nodes`, maintainers): workers and replicas, connected first, with pools, free agent
+  slots and the leases they hold; read again every 10 s.
+- **The replica banner**: on a read replica, when it last synced and how many commits behind,
+  "still copying history" while `baseline` is `copying`, and a link to the coordinator. A replica
+  offers no action at all (every POST answers 403 `read_only_replica`). `GET health` is asked again
+  every 15 s on a coordinator or replica, once on a solo server.
+- **`outcome_unknown`** (ADR-0018): the run is blocked with the effect's idempotency key, which only
+  the block's `run.status_changed` carries (`blocked.effect`). "Check, then retry", from the Inbox
+  or the run, sends `retry` with that key: the factory looks it up first and can't do it twice.
+
+- **`needs_connection`** (P2-24): the run names the MCP server (`blocked.connection`). The Inbox's
+  "Connect, then check" and the run say to run `factory connect <server>` on the factory's machine
+  (the web Connect flow is P2-33), that the engine checks again every 60 s and as soon as a
+  connection changes, and offer "Check again", which sends `retry`. No `connect` request is sent:
+  it isn't a `RunActionRequest`.
+- **`checking_connections`**: a `queued` run whose attempt waits for its connection check reads
+  "checking connections" wherever the state is shown, with the server's `detail` (for instance a
+  check that can't run yet), and lists under "Moving on its own" in the Inbox.
+
+To try it: `?data=fixtures&team=1`, then switch "Acting as" between Avery (admin), Jun
+(maintainer), Priya (approver and requester), Marco (requester) and Sam (viewer); "Show the build
+number in the footer" is the `outcome_unknown` run, "Find why checkout p99 latency doubled" the
+`needs_connection` one, and "Summarize last week's checkout errors" is checking connections. Add `&node=replica` or `&node=copying` for
+the banner. The new routes are read from `TEAM_API_ROUTES` (`TEAM_ROUTES` in
+`data/http-client.ts`, held equal by a test), not `API_ROUTES`, until the server serves them.
 
 ### Insights and verify-only runs on real data (P1-14)
 

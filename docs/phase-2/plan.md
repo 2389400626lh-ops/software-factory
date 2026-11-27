@@ -565,18 +565,39 @@ P2-00c changed these contracts while P2-01a, P2-03, P2-04, P2-05, P2-06 and P2-0
 
 | ID | Task | Lane | Model | Deliverable |
 | --- | --- | --- | --- | --- |
-| P2-20 | 2a assembly | `packages/cli` (`up*`, `worker*`, `replica*`, `coordinator*`, `team*`, `login*`), `packages/model-proxy` | Opus 5.5 | `factory up --serve-workers` with ADR-0018's startup order, `factory worker --coordinator <addr>`, `factory replica --coordinator <addr> [--rebuild]`, `factory team init/add/role/bind/group`, `factory login`; model-proxy tokens per lease, checked against the live lease table on every request; the ADR-0014 and ADR-0018 cross-process tests on recorded data, a coordinator restart with an effect in flight among them |
-| P2-21 | Server: identity, roles, replica mode | `packages/server` | GPT-6.2 Astra | The owner socket and `factory login` sessions; the tailnet listener as a Unix socket behind `expose`, and `Factory-Net-Remote-Addr` ignored on loopback; WhoIs → directory user, with the tailnet user id; `authenticatedBy` on every action and decision; a Host allowlist for tailnet names; every route checked against the permission table (`AccessError`); the event disclosure table on every event route and SSE, per event as sent; `me` with roles; `users` (`full` and `public`) and `nodes`; replica mode for its owner only, on the owner socket and `factory login` sessions (read-only, `ReplicaBlobs`, `HealthResponse.node`, 503 `replica_syncing` until the baseline) |
+| P2-F28 | The dispatcher's P2-20 blockers | `packages/workflow/src/{dispatch,dispatch-records,dispatch-request,worker,worker-deadline,worker-outbox,coordinator,scheduler}.ts` and their tests | Opus 5.5 | Blockers 1, 3, 7 and 8, and the caller's half of 4 (a rejected `close` stays pending) and 5 (session ids `gs:<leaseId>`, closed by id after a restart); lease renewal never past the hard cap; the 256-record push-evidence limit |
+| P2-F29 | The access adapters' P2-20 blockers | `packages/broker/src/runs.ts`, `packages/net/src/git-proxy.ts`, `go/factory-net/internal/{gitproxy,api}` and the data plane, and their tests | GPT-6.2 Sol | Blocker 2 (terminal status from the stored lease), 4 (`close` rejects on a transport error), 5 (caller-chosen session ids, idempotent open, closed ids kept until the cap) and 6 (revoked data-plane ids kept until their cap); the broker's `no_token` for a fresh lease; data-plane grants capped (P2-R1b L4); `Freeze` honours the request context (L5) |
+| P2-20 | 2a assembly | `packages/cli` (`up*`, `worker*`, `replica*`, `coordinator*`), `packages/model-proxy`, `packages/agent-stage/src/harnesses.ts` (resume support, P2-R1b L15) | Opus 5.5 | `factory up --serve-workers` with ADR-0018's startup order, `factory worker --coordinator <addr>`, `factory replica --coordinator <addr> [--rebuild]`; `composeDomains` (run and directory) in one engine; the replicator and `WORKER_ROUTES` behind flags, with `reauthenticateWith`; `PromotedStore` reported at startup; model-proxy tokens per lease, checked against the live lease table on every request; the ADR-0014 and ADR-0018 cross-process tests on recorded data, a coordinator restart with an effect in flight among them |
+| P2-20b | Team and login commands | `packages/cli/src/{team,login}*` | Sonnet 5.5 | `factory team init/add/role/bind/group` over `TEAM_API_ROUTES.users` and `factory login` over `loginCode`, both on the owner socket (ADR-0015's command table); clear errors for solo mode, a stopped `factory up` and refusals |
+| P2-21 | Server: identity, roles, replica mode | `packages/server` | GPT-6.2 Astra | The owner socket and `factory login` sessions; the tailnet listener as a Unix socket behind `expose`, and `Factory-Net-Remote-Addr` ignored on loopback; WhoIs → directory user, with the tailnet user id; `authenticatedBy` on every action and decision; a Host allowlist for tailnet names; every route checked against the permission table (`AccessError`); the event disclosure table on every event route and SSE, per event as sent; `me` with roles; `users` (`full` and `public`) and `nodes`; `loginCode` and `login` (Wave 2-0); the second local engine in `core-source.ts` with the workflow engine's core identity; `owner_socket` on a replica (P2-R1b L16); replica mode for its owner only, on the owner socket and `factory login` sessions (read-only, `ReplicaBlobs`, `HealthResponse.node`, 503 `replica_syncing` until the baseline) |
 | P2-22 | Web app: team, nodes, replica | `apps/web` | Sonnet 5.5 | The Team screen (users, roles, identities for those who may see them, groups), the node list, the replica banner (stale, and "still copying history" while `baseline` is `copying`), the `outcome_unknown` Inbox item and its retry, buttons by role (`MeResponse.can`), solo mode unchanged |
-| P2-23 | HTTPS transport with device keys; joining a node | `packages/sync/src/https*`, `packages/cli/src/node*` | GPT-6.2 Astra | §5.9's baseline without a tailnet: Ed25519 device keys, signed requests with a replay window, join tokens, `factory node join`, `forget` and `retire` |
-| P2-24 | Preflight, `needs_connection`, the decider's directory checks (engine lane 2) | `packages/workflow` (not `contract.ts`) | Fable 5.2 | A preflight at attempt start over `ConnectionPreflight`; `blocked: needs_connection` with the connection named; resume when connected; the Inbox item. The decider's `isSteerer`, `requireOverride` and escalation through `DirectoryView`, read in the command's transaction, and `canActAs` on every action's `via.authenticatedBy` |
-| P2-25 | Notifications and outbound webhooks | `packages/notify` (new) | GPT-6.2 Sol | Who to notify for each Inbox item; web push (VAPID, RFC 8291 encryption); outbound webhooks for every state change, signed, retried, with an idempotency key, declared `at_least_once` |
+| P2-23 | HTTPS transport with device keys; joining a node | `packages/sync/src/{https,device}*`, `packages/cli/src/node*`, `packages/directory/src/nodes*` (new) with the least registration in `domain.ts` and `view.ts`, and the `node.joined` and `node.retired` events (schema, generated types, example, `CHANGELOG.md`, their sentences in `apps/web/src/data/contract-map.ts`) | GPT-6.2 Astra | §5.9's baseline without a tailnet: Ed25519 device keys, signed requests with a replay window, join tokens, `factory node join`, `forget` and `retire` |
+| P2-24 | Preflight, `needs_connection`, the decider's directory checks (engine lane 2) | `packages/workflow/src/{decide,domain,engine,state}.ts` and new `preflight*.ts` (not `contract.ts`, not `dispatch*` or `worker*`) | Fable 5.2 | A preflight at attempt start over `ConnectionPreflight`; `blocked: needs_connection` with the connection named; resume when connected; the Inbox item. The decider's `isSteerer`, `requireOverride` and escalation through `DirectoryView`, read in the command's transaction, and `canActAs` on every action's `via.authenticatedBy`; lookup effects back off at least `EffectAmbiguityMs` after a transport failure (timeouts and 5xx) |
+| P2-25 | Notifications and outbound webhooks | `packages/notify` (new), including its `contract.ts` (`Notifier`, `NotificationRoute`; the lead reviews it) | GPT-6.2 Sol | Who to notify for each Inbox item; web push (VAPID, RFC 8291 encryption); outbound webhooks for every state change, signed, retried, with an idempotency key, declared `at_least_once` |
 | P2-26 | Slack app | `packages/slack` (new) | Sonnet 5.5 (Astra reviews) | A Socket Mode client (ack within 3 s, after intake records; reconnects) that builds `VerifiedDelivery` with `auth: "connection"`; Block Kit approval cards for low tier (high tier links to the web); interactions resolved through `DirectoryView` and sent to `Coordinator.act(…, via: slack)`; slash commands as observations; `/factory link` |
 | P2-27 | Linear app (`actor=app`) | `packages/linear` (new), its effector | GPT-6.2 Sol | Agent-session handling, comments and activity back, an effector that finds earlier comments (`lookup`), a polling fallback |
-| P2-28 | Team context service v1 | `packages/context` (new) | Fable 5.2 | Records (Decision, Spec, Convention, Runbook, Note, RunSummary), relations, scopes, revision digests, point-in-time reads, bounded search, the pack assembler, path reservations as leases with heartbeats |
+| P2-28 | Team context service v1 | `packages/context` (new), and the context-record events (schema, generated types, example, `CHANGELOG.md`, their sentences in `apps/web/src/data/contract-map.ts`) | Fable 5.2 | Records (Decision, Spec, Convention, Runbook, Note, RunSummary), relations, scopes, revision digests, point-in-time reads, bounded search, the pack assembler, path reservations as leases with heartbeats |
 | P2-29 | Connections: CIMD and PKCE onboarding | `packages/broker/src/oauth*`, `packages/cli/src/connect*` | GPT-6.2 Astra | The client-metadata document, loopback redirects, device flow, a DCR fallback, `factory connect <server>`; tested against a fake authorization server |
 
+**Lanes shared in Wave 2 (lead).**
+- **`packages/workflow`:** P2-F28 owns the dispatcher and the worker files; P2-24 owns the decider, the engine and the domain. Neither edits the other's files; ask the lead.
+- **`schemas/v1beta1/events.schema.json`:** two tasks add events this wave, P2-23 (nodes) and P2-28 (context records). Both changes are additive; the lead merges them and regenerates the types.
+- **The CLI's shared files** (`args.ts`, `main.ts`, `bin.ts`, `index.ts`): P2-20, P2-20b, P2-23 and P2-29 each add only their own commands' cases. The lead resolves the merges.
+- **Wave 2-0 contracts (lead, `phase-2/wave-2`):** `GitSessionRequest.id` and `GitProxy.close` rejecting on a transport error (blockers 4 and 5); `ConnectionPreflight`, `RequiredConnection` and `MissingConnection` (P2-24); `TEAM_API_ROUTES.loginCode`, `login` and `LoginCodeResponse` (P2-20b, P2-21). `Notifier` and `NotificationRoute` are P2-25's, and the node and context events P2-23's and P2-28's, under the lead's review.
+
 **2a checkpoint (lead, needs the owner):** the five checks in the milestones table, over the owner's tailnet.
+
+**How to run the 2a checkpoint.** `factory up` and `factory worker` don't start factory-net; the operator starts `factory-net node` (and, on a worker, `factory-net relay`) first. `<sock>` is that machine's factory-net API socket (`<factory-net state dir>/factory-net.sock` by default), and `<pool>` a pool the workflows name. Run `factory <command> --help` for every flag.
+- **Coordinator** (the always-on machine, here `mini`):
+  - `factory team init --id <your.id> --github <login>:<id>` once, while `factory up` runs in solo mode; the id is GitHub's numeric one (`gh api user --jq .id`); then `factory team add` for the others;
+  - `factory up --agents --serve-workers --tailnet-socket <sock> --web-port <n> --repo <owner>/<name>`, which serves workers and replicas on the tailnet (sync port 7350, data plane 7351) and the web app on `<n>`;
+  - `factory login` on the same host, for a browser session there (check 5).
+- **Worker** (a laptop with Docker):
+  - `factory-net relay --socket <sock> --coordinator http://mini:7351 --port <relay port>`;
+  - `factory worker --coordinator mini --pool <pool> --tailnet-socket <sock> --relay http://127.0.0.1:<relay port>`.
+- **Replica** (a maintainer's laptop): `factory replica --coordinator mini --tailnet-socket <sock> --owner <directory user id>`, then browse it through its owner socket or `factory login --state-dir <its state dir>` (check 4).
+- **On one machine, with no tailnet:** `factory worker --coordinator unix:<state dir>/sync.sock --pool <pool>` and `factory replica --coordinator unix:<state dir>/sync.sock`.
+- **Before check 1:** rebuild the egress gateway image, which P2-F36 changed.
 
 ### Wave 3: 2b and 2c assembled; `fanout`
 
@@ -683,15 +704,15 @@ P2-R1g, the last re-check, found nothing open on the solo path.
 - the flaky SSE test, the gateway mutation check, and the sync exports;
 - ADR-0014 and ADR-0018 amended for every fix round.
 
-**Blockers on P2-20,** to fix before remote workers, team mode or access adapters are wired in. Each one comes from P2-R1g or P2-F27:
-1. **A replay timeout can reassign a running attempt.** Record the first heartbeat and its `renewed` marker atomically, and make replay cleanup conditional on the assignment still being unclaimed, in that transaction. (`dispatch.ts`, replay timeout and heartbeat marker.)
-2. **The broker can report a live lease as `ended`** when an older renewal asks for an earlier expiry. Decide terminal status from the stored lease, and return its effective deadline for a superseded request. (`packages/broker/src/runs.ts`.)
-3. **A restart during close can lose an accepted git head.** Persist a pending head-capture step alongside `closed`, and resume it under the live fence before revoking git.
-4. **The git client returns success from `close(id)`** when the management socket is unreachable, so the dispatcher clears the revocation. Pass the transport error on, so the sweep retries. (`packages/net/src/git-proxy.ts`.)
-5. **Git session ids are generated by the proxy,** so losing an open reply leaves the next writer unable to close the session. Fix: a caller-chosen id in `GitSessionRequest` (a contract change).
-6. **No tombstones for revoked ids.** factory-net's data plane acknowledges a revoke for an unknown id without remembering it, so a delayed install can land afterwards. Keep revoked ids until their cap.
-7. **A stalled freeze while taking a live lease's head** holds the release caller or the sweep. Bound it.
-8. **A late install callback after a refused release** (`clock-ahead`) revoked the grant with zero release events (P2-R1g on R1f-M2). Re-check the release state when a late callback arrives.
+**Blockers on P2-20,** to fix before remote workers, team mode or access adapters are wired in. Each one comes from P2-R1g or P2-F27. **All eight are fixed** in Wave 2, by P2-F28 (merge `6a9540a`) and P2-F29 (merge `60e67c1`):
+1. **A replay timeout can reassign a running attempt.** Record the first heartbeat and its `renewed` marker atomically, and make replay cleanup conditional on the assignment still being unclaimed, in that transaction. (`dispatch.ts`, replay timeout and heartbeat marker.) **Fixed:** P2-F28 (`6a9540a`).
+2. **The broker can report a live lease as `ended`** when an older renewal asks for an earlier expiry. Decide terminal status from the stored lease, and return its effective deadline for a superseded request. (`packages/broker/src/runs.ts`.) **Fixed:** P2-F29 (`60e67c1`).
+3. **A restart during close can lose an accepted git head.** Persist a pending head-capture step alongside `closed`, and resume it under the live fence before revoking git. **Fixed:** P2-F28 (`6a9540a`). P2-R2a H5 found recovery could still drop the head; P2-F38 (`a1d5c1d`) closed it.
+4. **The git client returns success from `close(id)`** when the management socket is unreachable, so the dispatcher clears the revocation. Pass the transport error on, so the sweep retries. (`packages/net/src/git-proxy.ts`.) **Fixed:** P2-F29 (`60e67c1`), the client; P2-F28 (`6a9540a`), the caller keeps a rejected `close` pending.
+5. **Git session ids are generated by the proxy,** so losing an open reply leaves the next writer unable to close the session. Fix: a caller-chosen id in `GitSessionRequest` (a contract change). **Fixed:** P2-F29 (`60e67c1`), the proxy; P2-F28 (`6a9540a`), the caller (`gs:<leaseId>`).
+6. **No tombstones for revoked ids.** factory-net's data plane acknowledges a revoke for an unknown id without remembering it, so a delayed install can land afterwards. Keep revoked ids until their cap. **Fixed:** P2-F29 (`60e67c1`). P2-F34 (`2f865c8`) then bounded and persisted them (P2-R2b M1–M3).
+7. **A stalled freeze while taking a live lease's head** holds the release caller or the sweep. Bound it. **Fixed:** P2-F28 (`6a9540a`), bounded to one heartbeat.
+8. **A late install callback after a refused release** (`clock-ahead`) revoked the grant with zero release events (P2-R1g on R1f-M2). Re-check the release state when a late callback arrives. **Fixed:** P2-F28 (`6a9540a`).
 
 **Other notes for later tasks:**
 - **P2-20:**
@@ -710,3 +731,124 @@ P2-R1g, the last re-check, found nothing open on the solo path.
 - **Watch:**
   - `apps/mac/test/inbox.test.ts` failed once under load;
   - one scan of the Phase 1 history per process start, whose cost on a large store hasn't been measured.
+
+### Wave 2 (integrated into `phase-2/wave-2`, 2026-11-27)
+
+**Every Wave 2 task is merged:** P2-F28, P2-F29, P2-20, P2-20b, P2-21 to P2-29, and a follow-up, P2-22b. So are three fix rounds, P2-F30 to P2-F44 (with P2-F37b). The contracts came first, in Wave 2-0 (`c5e4615`).
+
+| Task | Model | Merge | What it built |
+|---|---|---|---|
+| P2-F29 | GPT-6.2 Sol | `60e67c1` | P2-20 blockers 2, 4 (client), 5 (proxy), 6; capped data-plane grants (P2-R1b L4); `Freeze` honours its context (L5) |
+| P2-26 | Sonnet 5.5 | `c2b1f3e` | `@agentrail/slack`: Socket Mode, approval cards, `/factory link` |
+| P2-20b | Sonnet 5.5 | `c235907` | `factory team` and `factory login` over the owner socket |
+| P2-25 | GPT-6.2 Sol | `76bd42d` | `@agentrail/notify`: routing, web push (VAPID, RFC 8291), signed webhooks (5 attempts, 5-minute replay window) |
+| P2-27 | GPT-6.2 Sol | `e82a126` | `@agentrail/linear`: agent sessions, polling, comment and activity effectors that declare `lookup` |
+| P2-29 | GPT-6.2 Astra | `63941e3` | `factory connect <server>`: discovery, S256 PKCE with a loopback callback, device flow, DCR fallback |
+| P2-23 | GPT-6.2 Astra | `1ba0671` | HTTPS with Ed25519 device keys; `factory node token/join/forget/retire`; `node.joined` and `node.retired` |
+| P2-24 | Fable 5.2 | `2bc3105` | Preflight (`checking_connections`, `needs_connection`), the decider's directory checks, `canActAs` on every action, lookup back-off |
+| P2-22 | Sonnet 5.5 | `b55804b` | Web: buttons by role, Team and Nodes screens, replica banner, refused page, `outcome_unknown` retry |
+| P2-21 | GPT-6.2 Astra | `a89c054` | Server: owner socket, login sessions, WhoIs, the permission table on every route, disclosure per event, replica mode |
+| P2-28 | Fable 5.2 | `80cfae8` | `@agentrail/context`: records, point-in-time reads, search, packs, path reservations |
+| P2-F28 | Opus 5.5 | `6a9540a` | P2-20 blockers 1, 3, 4 (caller), 5 (caller, `gs:<leaseId>`), 7, 8; renewal within the hard cap; 256 push records with a `record_limit` marker |
+| P2-22b | Sonnet 5.5 | `a5099a6` | Web: the "Connect, then check" dialog and the `checking_connections` label |
+| P2-20 | Opus 5.5 | `b361b5e` | The 2a assembly: `factory up --agents --serve-workers`, `factory worker`, `factory replica`, model-proxy tokens per lease (`mt:<leaseId>`), the cross-process suite |
+
+**Shared lanes and exceptions.**
+- **Contract exception:** P2-23 added `https` members to `PeerAddress` and `TransportCaller` in `packages/sync/src/contract.ts`, and exports to the package's index. Both are additive.
+- **The lead's contract edits:** `TeamInitCommand` in `api.ts` (`37f0138`, for P2-20b), and `LeaseRenewal.ttlMs` and the 256-record limit (`e23a73b`, `b492177`). P2-25's own `contract.ts` (`Notifier`, `NotificationRoute`) was reviewed by the lead.
+- **`events.schema.json`:** the lead merged P2-23's and P2-28's events structurally and regenerated the types.
+- **The CLI's shared files:** the lead resolved the merges of P2-20b, P2-23 and P2-29, and added `@agentrail/sync` and `@agentrail/directory` to the CLI's dependencies.
+- **Steering across lanes:**
+  - P2-21 accepts `initialize` on the owner socket in solo mode (for P2-20b);
+  - P2-24's patch to `coordinator.ts` (pass `via.authenticatedBy`) was applied by the lead, in P2-F28's lane;
+  - P2-F33 steered P2-F38's `decide.ts` (a refused lookup after a possible delivery blocks `outcome_unknown`);
+  - P2-F36 steered P2-F35 (`gitReach` is `loopback` for Unix Docker workers);
+  - P2-F30 took R2a M3's server side (a public shell, or a server-rendered refusal).
+
+**Lead changes during integration:**
+- `b246d22`: the agent image's `.dockerignore` admits the new manifests. Regenerate it after every merge that adds a package; `scripts/release/packaging.test.ts` checks it, outside `bun run check`.
+- `e23a73b`: `coordinator.ts` passes `via.authenticatedBy`, with a test that fails without it; contract and ADR notes for P2-F28.
+- `5c94f89`: the Mac inbox watcher's `stop()` cancels its reader. The "stops" test had failed every time under Vitest, on `main` too, and was long taken for a load flake. Also the gateway mutation anchors (MP-02) after P2-20.
+- `08b42e3`: `factory-net node` passes `--state-dir` to its API, so data-plane revocations persist.
+- `edff964`: the browser check's requester step expects "Withdraw request", not a disabled Reject (ADR-0015). It failed on `main` too; all 19 steps now pass.
+- `42041c2`: `EffectRecord.starts`. A second start counts as an earlier delivery, so a refused redelivery blocks `outcome_unknown`.
+- `b89d348`, `39c7d28`: `--serve-workers` keeps its git proxy across a restart (`keepFor`); private Unix listeners fall back to the temp directory past macOS's socket path limit.
+- `a350dbf`, `f5d4b4f`: two timing tests given room under load (the laptop-worker lease 3 s → 6 s, the agent-stage wall clock 2.4 s → 6 s).
+- `566c322`, `ba2cfb4`, `fbc7496`, `f950eb7`: P2-R2c's N1, N2, N7 and M2 (see the review). `ba2cfb4` reverts `bfac5dd`, which had let an approver's web `guide` through.
+- `36c99f6`: the coordinator answers `model_token_persistence` to a worker as `unavailable`.
+- ADRs: `b492177`, `0d8c236` and `ddfe8bc` carried every fix round into ADR-0013, ADR-0014 and ADR-0018.
+
+**Reviews and fix rounds.**
+- **P2-R2b** (Gemini 4 Neon, at `a5099a6`), on the GPT-written tasks: 8 high, 9 medium, 11 low; no-go for 2a until H1–H4 and M1–M4.
+  - Fix round 1: P2-F30 (server), P2-F31 (HTTPS, devices, nodes), P2-F32 (outbound URLs, notify, OAuth), P2-F33 (Linear, intake adapters), P2-F34 (factory-net tombstones).
+  - Re-check P2-R2c (Claude Opus 5.5): **go for 2a** on R2b's findings, 16 of 17 high and medium closed. The lead fixed its N1, N2, N7 and the rest of M2.
+  - Details: [`docs/reviews/p2-r2b-wave-2.md`](../reviews/p2-r2b-wave-2.md).
+- **P2-R2a** (GPT-6.2 Astra, at `b361b5e`), on the Claude-written tasks and the lead's commits: 7 high, 11 medium, 2 low; hold 2a.
+  - Fix round 2: P2-F35 (coordinator restart), P2-F36 (Docker worker routes), P2-F37 and P2-F37b (startup gate, installation id), P2-F38 (dispatcher and engine), P2-F39 (web), P2-F40 (Slack, context).
+  - Re-check P2-R2d (Astra): hold. 12 closed, 6 partly closed, none open; 13 new (N1–N13).
+  - Fix round 3: P2-F41 (model proxy), P2-F42 (installation id, sidecar, replica sync time), P2-F43 (factory-net takeover, git proxy keepers), P2-F44 (fractional limits, Slack outcomes).
+  - Final re-check P2-R2e (Astra, at `36c99f6`): see the review.
+  - Details: [`docs/reviews/p2-r2a-wave-2.md`](../reviews/p2-r2a-wave-2.md).
+
+| Fix | Model | Merge | Findings |
+|---|---|---|---|
+| P2-F30 | Opus 5.5 | `17f4fda` | R2b H1–H3, L2–L4; R2a M3 (server) |
+| P2-F31 | GPT-6.2 Sol | `dd59b05` | R2b H4, M5, M6, L5, L6 |
+| P2-F32 | GPT-6.2 Astra | `6ae8bfd` | R2b H5, H6, H8, M8, M9, L7, L8, L10, L11 |
+| P2-F33 | Sonnet 5.5 | `01e3f6a` | R2b H7, M7, L9 |
+| P2-F34 | GPT-6.2 Sol | `2f865c8` | R2b M1–M4, L1 |
+| P2-F35 | Opus 5.5 | `892321c` | R2a H3, H4, H6, M2 |
+| P2-F36 | GPT-6.2 Sol | `d147547` | R2a H1 |
+| P2-F37, P2-F37b | Fable 5.2 | `4578f6e`, `aee1680` | R2a H2, M9, M10, L1 |
+| P2-F38 | Opus 5.5 | `a1d5c1d` | R2a H5, H7, M1, M5 |
+| P2-F39 | Sonnet 5.5 | `8514e9a` | R2a M3 (client), M4 |
+| P2-F40 | Sonnet 5.5 | `327f75f` | R2a M6–M8, M11, L2 |
+| P2-F41 | Opus 5.5 | `45b5e61` | R2d N1–N4, N8 (model) |
+| P2-F42 | Fable 5.2 | `4f947cd` | R2d N6, N10, N13 |
+| P2-F43 | GPT-6.2 Sol | `344dfeb` | R2d N5, N9, N11, N8 (git) |
+| P2-F44 | Sonnet 5.5 | `bbfa4e2` | R2d N7, N12 |
+
+**Serial runs.** The full checks and the Docker suites ran serially at `b361b5e` and `0d8c236`, and a third run is going at `36c99f6`.
+- At `b361b5e`, three failures: the Mac inbox test (a real bug, fixed in `5c94f89`), a core-source reopen test over its 5 s limit under load (1.1 s alone), and the gateway stack's stale mutation anchor. The rerun at `5c94f89` passed the gateway stack (35 of 35 mutations killed) and the Bun suite.
+- At `0d8c236`, most failures came from a full disk (132 MB free), which the lead cleared. The rest were the laptop-worker cross-process test: its 3 s lease lapsed under load and was rightly granted again. It now uses 6 s (`a350dbf`).
+
+**Deferred to Wave 3:**
+- **Move `TEAM_API_ROUTES.users` and `nodes` into `API_ROUTES`, and drop `TEAM_ROUTES` in `apps/web/src/data/http-client.ts`: P2-33.** The web test holds the solo client to every `API_ROUTES` entry, and about 15 call sites across the server, CLI and web would have moved while two reviews read the code.
+- **P2-30:**
+  - mount P2-29's `connectionHandler` on the owner socket, with the directory's authorization and the running broker;
+  - align `/api/connections/...` with `/api/v0/...`;
+  - call `engine.connectionsChanged()` after `broker.connect` and `factory connect`;
+  - a transport that checks DNS results, for the broker's refresh and revocation;
+  - record per upstream whether revoking an access token cascades to its refresh token, and skip it at teardown where it does (ADR-0006).
+- **P2-31:**
+  - `factory up` wires notify, with a durable outbox and the DNS-checked transport;
+  - Slack: pass `outcomes` to `createSlackApp`; keep link codes across a restart; limit failed redeem attempts; every Slack delivery is offered to every Socket Mode source.
+- **P2-34:** Linear's two session events through one intake source, poll cursor persistence and admission replay; the Linear effectors registered in `factory up`.
+- **P2-32 and P2-33:** context API routes and MCP tools (they need types in `api.ts`). Composing context into `factory up` needs the context domain in the replica's engine too, or `ingestCommit` refuses `context:` events.
+- **P2-42 (Wave 4):** agent-written context notes and run summaries reach prompts; treat them as untrusted.
+
+**Known limits.**
+- **HTTPS workers have no data plane,** so the HTTPS listener serves replica sync and enrolment only, and refuses worker calls. Whether a later wave adds one is the owner's call. Until then, R2c's N3 and N4 wait.
+- **`factory up` and `factory worker` don't start `factory-net node` or `factory-net relay`;** the operator does.
+- **A stage hard cap over 6 h 10 min** (a time limit over 6 h) outlives an unknown-id tombstone. Reachable only with remote workers, a long stage and a revoke racing a delayed install. Fix later by passing the lease's cap with the revocation, or with a coordinator maximum.
+- **A kept git session's forge credential isn't refreshed** after a coordinator restart (ADR-0014).
+- **Context supersession is enforced at read time:** a requester's note naming a convention as superseded is accepted but ignored.
+- **When the model proxy refuses to start** (P2-F41's taken port), the git proxy started just before it is left running. With `keepFor` that's intended: sessions outlive the coordinator.
+- **Not built:** `update_user`, `reactivate_user` and `set_default_role` (not in ADR-0015's table); node tokens and `forget` by admins other than the directory's owner (they need server API routes).
+- **Open lows from P2-R2c, unassigned:** N5 (rejoin after `forget`), N6 (the revocation file is written under the data plane's lock), N8 (the tailnet listener reads the body before WhoIs).
+- **Not verified:** anything live on a tailnet; Docker on a real worker; Linux for most of the restart paths (P2-F43's exposure and keeper smoke tests passed there); `--verify` with `--serve-workers`; macOS sleep; HTTPS across machines; live Slack, Linear and OAuth providers.
+- **Watch:** `packages/agent-stage/test/executor.test.ts`, "returns budget_exceeded at the wall-clock limit…", failed under load in four fix tasks (now 6 s, `f5d4b4f`); `packages/cli/test/gate.test.ts` failed once under load.
+- **Open with the lead:** whether the disclosure table belongs in `packages/directory` rather than the server; a CLI README for the new commands; optional exports (`acrossSandboxes` and `resumableHarness` from agent-stage, `PushAdapter` from intake).
+
+**Owner decisions and behaviour changes.**
+- **Team mode follows ADR-0015's table** (P2-24): `identity.overrideActors` is ignored (an override needs `gates.operate`); the initiator and the solo owner steer only as the run's requester or with `runs.act_any`; `rerun_gate` and `revert` follow their own rows; infrastructure waits belong to the directory's owner.
+- **A requester withdraws, and doesn't reject,** in the web app. An approver's web `guide` is refused: the decider takes review guidance only through `github_review` (`ba2cfb4`).
+- **`factory team init --github login:id`** needs the numeric GitHub id (`gh api user --jq .id`).
+- **The coordinator's key is an installation id** (P2-F37): 256 random bits, 0600, in `$XDG_CONFIG_HOME/agentrail`, else `~/Library/Application Support/agentrail` on macOS or `~/.config/agentrail`, never in or around the state directory. **Back it up:** losing it locks the coordinator out of its store, and there is no rebind command, by design. The store records only its digest.
+- **Leases:** solo attempts' leases stop extending at the hard cap (the stage limit plus 10 minutes, or 6 h); a close whose freeze stalls can delay re-offering the attempt by up to one TTL (P2-F28). The handover's minimum is a quarter of `min(TTL, cap − grant)` (P2-F38).
+- **The model proxy** (P2-F41): a damaged or lost `model-leases.json` stops lease tokens being minted or accepted (503 with the reason) until it is recovered by hand. A taken saved port with live lease tokens refuses startup and names the port.
+- **Replicas:** after an offline cold start the banner shows the last whole-page sync time. A copy made before P2-F42 shows "never synced" until its first page.
+- **`factory findings`, `replay` and `ledger`** still read a bound store directly (local, read-only, a 0700 directory).
+- **Bulk Retry leaves out `outcome_unknown` runs;** each needs the reviewed key (P2-F39).
+- **Context:** ADR-0015 has no context rows. `accessFor` proposes read, `work_items.create`, `runs.act_any` and `workflows.propose`, not enforced by default. There are no restricted records: bodies are in event payloads.
+- **For the owner's live checks:** rebuild the egress gateway image (P2-F36); P2-29 needs a public HTTPS client-metadata URL; confirm Linear returns `agentSessions` and `agentActivities` newest first for `orderBy: createdAt`, and its OAuth permissions and ack timing.

@@ -39,6 +39,7 @@ import type {
   Directory,
   EvidenceCard,
   FactoryEvent,
+  GithubIdentity,
   Group,
   Identity,
   InboxItem,
@@ -337,12 +338,36 @@ export const TEAM_API_ROUTES = {
   /**
    * GET: the directory (`DirectoryResponse`): `view: "full"`, with identities, for callers who
    * may `read_restricted`; `view: "public"` for everyone else. POST: one change
-   * (`DirectoryCommand`), admins only, 202 when accepted. Solo mode answers 404: it has none.
+   * (`DirectoryCommand`), admins only, 202 when accepted. Solo mode answers 404: it has none,
+   * except to `TeamInitCommand` on the owner socket, which is how a solo factory gets one.
    */
   users: `${API_PREFIX}/users`,
   /** GET: the workers and replicas the coordinator knows, live (`NodesResponse`). Maintainers. */
   nodes: `${API_PREFIX}/nodes`,
+  /**
+   * POST, on the owner's 0600 socket only (`factory login`): a one-time code for a browser session
+   * as the owner (`LoginCodeResponse`). Any other channel answers 403 `AccessError`. On a
+   * coordinator and on a replica alike (ADR-0013 problem 9, ADR-0015).
+   */
+  loginCode: `${API_PREFIX}/login/code`,
+  /**
+   * GET `?code=…`, from the browser: exchanges a code from `loginCode` for a session cookie
+   * (`HttpOnly`, `SameSite=Strict`, and `Secure` unless the page is on loopback) and redirects to
+   * `/`. The session's channel is `owner_session`. A used, expired or unknown code answers 401
+   * `AccessError` and opens nothing. Not under `API_PREFIX`: the browser opens it as a page.
+   */
+  login: "/login",
 } as const;
+
+/** POST `TEAM_API_ROUTES.loginCode`. */
+export type LoginCodeResponse = {
+  /** Single use; at least 128 bits of randomness; never logged. */
+  code: string;
+  /** The page to open: this server's `login` route with the code, e.g. `http://127.0.0.1:4100/login?code=…`. */
+  url: string;
+  /** RFC 3339. At most 120 s after it was issued. */
+  expiresAt: string;
+};
 
 /**
  * Something a person may do, as ADR-0015's table names it. The server checks each request against
@@ -498,6 +523,23 @@ export type DirectoryCommand =
   | { kind: "put_group"; group: Group }
   | { kind: "remove_group"; id: string }
   | { kind: "set_default_role"; role: "viewer" | null };
+
+/**
+ * POST `TEAM_API_ROUTES.users` from `factory team init` (ADR-0015): creates the directory, so a
+ * solo factory becomes a team, with the caller as its first admin and owner. Accepted only on the
+ * owner's 0600 socket (any other channel: 403 `AccessError`), and only while there is no
+ * directory: solo mode accepts it (202) although it answers every other `users` request with 404.
+ * Once a directory exists, it is refused as the directory refuses it (409, `duplicate`). The
+ * directory domain decides it as its `initialize` command (`TeamCommand` in `@agentrail/directory`).
+ */
+export type TeamInitCommand = {
+  kind: "initialize";
+  /** The new admin's directory user id. */
+  id: string;
+  /** Their GitHub login and numeric user id (a stable subject, ADR-0015). */
+  github: GithubIdentity & { id: number };
+  displayName?: string;
+};
 
 /**
  * What the server proved about a caller, in the form the directory checks (ADR-0015): an identity

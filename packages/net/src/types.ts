@@ -84,6 +84,8 @@ export interface ExposeRequest {
   tls?: TlsMode;
   /** Require a 0600 Unix socket in a 0700 directory owned by factory-net’s user. */
   private?: boolean;
+  /** Stable owner of a managed exposure. Reconciliation requires the same owner. */
+  owner?: string;
 }
 
 export interface Exposure {

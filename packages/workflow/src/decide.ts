@@ -17,8 +17,19 @@
  * - an effector that requires approval runs only with a satisfied approval bound to the current
  *   hash of the artifact it applies, and only the effector presenting that approval starts it;
  * - `applying` can't be canceled, and nothing changes a final run except recording effects.
+ *
+ * Phase 2 (P2-24):
+ * - An attempt whose profile grants MCP servers waits for its connection check before it is
+ *   offered to a worker (preflight.ts): missing connections block the run `needs_connection`,
+ *   and a check that couldn't run is retried.
+ * - In team mode (ADR-0015) the identity checks go through the `DirectoryView` the engine read
+ *   in the command's own transaction: every action's `authenticatedBy` must still name its actor
+ *   and the actor's role must allow the action (`canActAs`); steering is `runs.act_own` on one's
+ *   own run or `runs.act_any`; overriding a gate is `gates.operate`; and every exclusion compares
+ *   people by `samePerson`. Without a team directory, everything is as in Phase 1.
  */
 import type {
+  AccessAction,
   Actor,
   AgentStage,
   ApprovalChannel,
@@ -28,6 +39,7 @@ import type {
   ApprovalStage,
   Binding,
   BlockedDetail,
+  DirectoryAuthentication,
   EffectStage,
   ErrorInfo,
   EventEnvelope,
@@ -39,6 +51,7 @@ import type {
   Limits,
   Principal,
   RiskTier,
+  Role,
   RunActionRequest,
   RunStatus,
   Stage,
@@ -70,14 +83,30 @@ import type {
   ApprovalState,
   BudgetPolicy,
   BudgetStatus,
+  DirectoryView,
   EffectAmbiguityMs,
   EffectGuarantee,
+  MissingConnection,
   OutcomeUnknown,
   ProducedArtifact,
   TriageResult,
 } from "./contract.ts";
 import { issueStatus } from "./issue-status.ts";
 import type { PullState, RevertFound } from "./observe.ts";
+import {
+  CHECKING_CONNECTIONS,
+  type ConnectionNeed,
+  connectionName,
+  missingOf,
+  needsOf,
+  PREFLIGHT_MAX_RETRY_MS,
+  PREFLIGHT_RECHECK_MS,
+  PREFLIGHT_RETRY_MS,
+  type PreflightResultBody,
+  type PreflightRules,
+  parsePreflightTimer,
+  preflightTimerId,
+} from "./preflight.ts";
 import { durationMs } from "./simple.ts";
 import {
   type ApprovalRecord,
@@ -222,6 +251,13 @@ export type RunCommand =
   | { type: "effect_started"; key: string }
   | { type: "effect_result"; key: string; result: EffectResultBody | { skipped: true } | null }
   | { type: "timer_fired"; timerId: string; purpose: TimerPurpose }
+  /**
+   * A connection check's result (preflight.ts), through the outbox when its timer fired. `null`:
+   * the check returned something JSON can't carry, which counts as a check that couldn't run.
+   */
+  | { type: "preflight_result"; timerId: string; result: PreflightResultBody | null }
+  /** A connection changed (or may have): a run waiting on one checks again now. */
+  | { type: "preflight_recheck" }
   | {
       type: "action";
       action: RunActionRequest;
@@ -229,6 +265,12 @@ export type RunCommand =
       /** Where a decision was made, when not the web app (a GitHub review). Set only by trusted code. */
       channel?: ApprovalChannel;
       reviewApprovalId?: string;
+      /**
+       * Phase 2 (ADR-0015): the proof the edge authenticated (`Coordinator.act`'s
+       * `via.authenticatedBy`), set only by trusted code. In team mode the action is refused
+       * unless it still names `actor` in the directory this command's transaction read.
+       */
+      authenticatedBy?: DirectoryAuthentication;
     };
 
 export type DomainDeps = {
@@ -266,6 +308,23 @@ export type DomainDeps = {
   mergeChecksPollMs?: number;
   /** How long after the merge the revert watch looks for a revert. Default 14 days. */
   revertWatchMs?: number;
+  /**
+   * Phase 2 (P2-24): the connection preflight's rules. Absent: no attempt waits for a check,
+   * exactly as before.
+   */
+  preflight?: PreflightRules;
+  /**
+   * Phase 2 (ADR-0015, P2-24): the directory, read from the projections of the transaction that
+   * decides the command (the run domain and the directory domain run in one engine,
+   * `composeDomains`). `view` returns undefined while the team has no directory, and then, as
+   * when this is absent or the view's mode is `solo`, every identity check is Phase 1's.
+   * `approvals` builds the approval policies over that same view, so eligibility, exclusions and
+   * the proof are checked against it too; absent, `approvals` above is used as it is.
+   */
+  directory?: {
+    view(views: Readonly<Record<string, unknown>>): DirectoryView | undefined;
+    approvals?(directory: DirectoryView): ApprovalPolicies;
+  };
 };
 
 /**
@@ -289,6 +348,10 @@ type M = {
   actor: Actor;
   config: CompiledWorkflow;
   deps: DomainDeps;
+  /** The team's directory as this command's transaction read it. Undefined in solo mode. */
+  directory?: DirectoryView;
+  /** The approval policies for this command: over `directory` in team mode. */
+  approvals: ApprovalPolicies;
   facts: Fact[];
 };
 
@@ -417,6 +480,37 @@ const budgetOf = (m: M) => runBudget(m.s, runLimits(m), m.deps.budget, m.now);
 function maxGateRetries(m: M, stage: Stage | undefined): number {
   const own = stage && "limits" in stage ? stage.limits?.max_gate_retries : undefined;
   return own ?? runLimits(m).max_gate_retries ?? 2;
+}
+
+/**
+ * Whether two principals are one party, for exclusions. Team mode: one person by every alias
+ * they have ever had (`samePerson`, ADR-0015), so a rebinding can only add exclusions. Solo
+ * mode: Phase 1's account comparison.
+ */
+function sameParty(m: M, a: Principal | undefined, b: Principal | undefined): boolean {
+  if (a === undefined || b === undefined) return false;
+  return m.directory ? m.directory.samePerson(a, b) : sameAccount(a, b);
+}
+
+/**
+ * The factory's owner: the last-resort approver and the owner of infrastructure waits. In team
+ * mode it is the directory's owner as it stands now, which the owner socket's proof names.
+ */
+function ownerOf(m: M): Principal {
+  return m.directory?.authenticatedPrincipal?.({ kind: "owner_socket" }) ?? m.deps.identity.owner;
+}
+
+const ROLES: readonly Role[] = ["viewer", "requester", "approver", "maintainer", "admin"];
+
+/** Team mode: who holds each role now, for `role:` references (`resolverInputs.roles`). */
+function rolesOf(m: M): { roles?: Partial<Record<Role, Principal[]>> } {
+  if (!m.directory) return {};
+  const roles: Partial<Record<Role, Principal[]>> = {};
+  for (const role of ROLES) {
+    const holders = m.directory.expand(`role:${role}`);
+    if (holders) roles[role] = holders;
+  }
+  return { roles };
 }
 
 function lastPusher(m: M): Principal | undefined {
@@ -555,7 +649,7 @@ function block(
   detail: string,
   extra: { stage?: StageInstance; blocked?: BlockedDetail } = {},
 ) {
-  const owner = OWNER_OF[reason] === "requester" ? m.s.workItem.requester : m.deps.identity.owner;
+  const owner = OWNER_OF[reason] === "requester" ? m.s.workItem.requester : ownerOf(m);
   wait(m, "blocked", owner, {
     reason,
     detail,
@@ -743,12 +837,155 @@ function startAgent(m: M, stage: AgentStage, attempt: number): "started" | "bloc
     );
     return "blocked";
   }
+  // Phase 2: an attempt that needs connections is offered only once its check finds them all.
+  if (connectionNeeds(m.s, m.config, m.deps, stage).length > 0) {
+    requestCheck(m, stage, instance);
+    return "started";
+  }
+  offerAttempt(m, instance);
+  return "started";
+}
+
+/** The attempt is ready for a worker to claim. */
+function offerAttempt(m: M, instance: StageInstance, detail = "Waiting for a free agent slot.") {
+  status(m, "queued", { reason: "waiting_for_agent_slot", detail, stage: instance });
+}
+
+// ─── The connection preflight ─────────────────────────────────────────────────────────────────
+
+/**
+ * The connections an agent stage's attempt needs: its profile's MCP grants, each resolved through
+ * the preflight's server table. Empty without a preflight, and for a profile that grants none.
+ */
+export function connectionNeeds(
+  view: RunView,
+  config: CompiledWorkflow,
+  deps: DomainDeps,
+  stage: AgentStage,
+): ConnectionNeed[] {
+  if (!deps.preflight) return [];
+  const { profile } = resolveAgent(view, config, deps, stage);
+  return needsOf(profile === undefined ? undefined : config.profiles[profile]?.mcp, deps.preflight);
+}
+
+/** Asks for the attempt's next connection check, `inMs` from now, replacing one still pending. */
+function scheduleCheck(m: M, instance: StageInstance, inMs: number) {
+  const before = m.s.preflight;
+  const same = before !== undefined && sameStage(before.stage, instance);
+  if (before && m.s.timers[before.timer]?.open)
+    emit(m, "timer.canceled", { timerId: before.timer, reason: "superseded" });
+  const n = (same ? before.checks : 0) + 1;
+  setTimer(m, preflightTimerId(m.s.runId, instance, n), "wait", m.now + inMs, { stage: instance });
+}
+
+function requestCheck(m: M, stage: AgentStage, instance: StageInstance) {
   status(m, "queued", {
-    reason: "waiting_for_agent_slot",
-    detail: "Waiting for a free agent slot.",
+    reason: CHECKING_CONNECTIONS,
+    detail: `Checking the connections ${stage.id} needs.`,
     stage: instance,
   });
-  return "started";
+  scheduleCheck(m, instance, 0);
+}
+
+/** The run's place in its connection check, when it is in one: checking, or blocked on it. */
+function preflightAt(m: M): { stage: StageInstance; blockedOn?: string } | undefined {
+  const cur = m.s.current;
+  const p = m.s.preflight;
+  if (!p || TERMINAL.has(m.s.status)) return undefined;
+  if (cur.kind === "preflight" && sameStage(cur.stage, p.stage)) return { stage: p.stage };
+  if (
+    cur.kind === "blocked" &&
+    cur.reason === "needs_connection" &&
+    cur.stage !== undefined &&
+    sameStage(cur.stage, p.stage)
+  )
+    return { stage: p.stage, blockedOn: cur.connection ?? "" };
+  return undefined;
+}
+
+/** One sentence for the person who can fix it: what is missing, and that the run goes on after. */
+function missingDetail(stageId: string, name: string, first: MissingConnection, more: number) {
+  const whose = first.subject === "" ? "" : ` for ${first.subject}`;
+  const rest = more === 0 ? "" : ` (and ${more} more ${more === 1 ? "connection" : "connections"})`;
+  const what =
+    first.reason === "unknown_resource"
+      ? `${stageId} needs the MCP server ${name}, which the broker doesn't have configured${rest}. The run continues once it is configured and connected.`
+      : first.reason === "insufficient_scope"
+        ? `${stageId} needs ${name} connected${whose} with ${(first.missingScopes ?? []).join(", ") || "more scopes"}${rest}. Reconnect it with ${(first.missingScopes?.length ?? 0) === 1 ? "that scope" : "those scopes"}, and the run continues.`
+        : `${stageId} needs a connection to ${name}${whose}${rest}. Connect it, and the run continues.`;
+  return what.slice(0, 500);
+}
+
+function onPreflight(m: M, cmd: Extract<RunCommand, { type: "preflight_result" }>) {
+  const at = preflightAt(m);
+  // Only the latest check counts: an older one answered a question nobody is asking any more.
+  if (!at || m.s.preflight?.timer !== cmd.timerId) return;
+  const r = cmd.result;
+  if (r !== null && "skipped" in r) return;
+  const stage = stageDef(m, at.stage.id);
+  if (stage?.kind !== "agent") return;
+  const rules = m.deps.preflight;
+  // An answer that isn't a list of missing connections is no answer.
+  const missing = r?.ok === true ? missingOf(r.missing) : undefined;
+  if (missing === undefined) {
+    // The check couldn't run. That says nothing about the connections, so the attempt doesn't
+    // start and the run isn't blocked: the check is tried again. A blocked run keeps its pace.
+    if (at.blockedOn !== undefined)
+      return scheduleCheck(m, at.stage, rules?.recheckMs ?? PREFLIGHT_RECHECK_MS);
+    const first = rules?.retryMs ?? PREFLIGHT_RETRY_MS;
+    const waited = m.s.preflight?.delayMs ?? 0;
+    const said = r?.ok === false ? r.error?.message : undefined;
+    const error = typeof said === "string" && said !== "" ? said : "its answer couldn't be read";
+    // Said once per run of failures; the retries after it are only timers.
+    if (waited === 0)
+      status(m, "queued", {
+        reason: CHECKING_CONNECTIONS,
+        detail:
+          `The connection check for ${stage.id} couldn't run (${error}); it is tried again until it can.`.slice(
+            0,
+            500,
+          ),
+        stage: at.stage,
+      });
+    return scheduleCheck(
+      m,
+      at.stage,
+      Math.min(Math.max(first, waited * 2), rules?.maxRetryMs ?? PREFLIGHT_MAX_RETRY_MS),
+    );
+  }
+  const first = missing[0];
+  if (first === undefined) {
+    return offerAttempt(
+      m,
+      at.stage,
+      at.blockedOn === undefined
+        ? "Waiting for a free agent slot."
+        : `${at.blockedOn || "The connection"} is connected. Waiting for a free agent slot.`,
+    );
+  }
+  const needs = connectionNeeds(m.s, m.config, m.deps, stage);
+  const name =
+    needs.find((n) => n.resource === first.resource)?.server ?? connectionName(first.resource);
+  // Blocked once per missing server: a recheck that finds the same one leaves the block, its
+  // owner and its deadline as they are.
+  if (at.blockedOn !== name)
+    block(m, "needs_connection", missingDetail(stage.id, name, first, missing.length - 1), {
+      stage: at.stage,
+      blocked: { connection: name },
+    });
+  scheduleCheck(m, at.stage, rules?.recheckMs ?? PREFLIGHT_RECHECK_MS);
+}
+
+/**
+ * A connection changed: a waiting run checks again now. A check that is pending for later is
+ * pulled in; one in flight may have looked before the change, so a new one replaces it (its
+ * result is then the older one, and dropped). One already due sees the change by itself.
+ */
+function recheckConnections(m: M) {
+  const at = preflightAt(m);
+  const latest = m.s.preflight === undefined ? undefined : m.s.timers[m.s.preflight.timer];
+  if (!at || !latest || (latest.open && Date.parse(latest.fireAt) <= m.now)) return;
+  scheduleCheck(m, at.stage, 0);
 }
 
 function retryAgent(
@@ -1335,7 +1572,7 @@ function onPassFinished(m: M, cmd: Extract<RunCommand, { type: "gate_pass_finish
     }
     case "inconclusive": {
       const gate = firstGate(m, pass, ["inconclusive"]);
-      return wait(m, "awaiting_input", m.deps.identity.owner, {
+      return wait(m, "awaiting_input", ownerOf(m), {
         reason: "gate_inconclusive",
         detail: `${gate ?? "A gate"} could not decide; a person settles it.`,
         stage: pass.stage,
@@ -1754,7 +1991,7 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
   }
   const approvalId = `${m.s.runId}:${stage.id}:${cmd.stage.attempt}:approval`;
   const autonomy = m.config.definition.spec.autonomy;
-  const opened = m.deps.approvals.open({
+  const opened = m.approvals.open({
     runId: m.s.runId,
     stage: cmd.stage,
     approvalId,
@@ -1775,7 +2012,7 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
             },
           },
         }),
-    resolverInputs: { ...cmd.resolver, owner: m.deps.identity.owner },
+    resolverInputs: { ...cmd.resolver, ...rolesOf(m), owner: ownerOf(m) },
     now: m.now,
   });
   if (!opened.ok)
@@ -1819,7 +2056,7 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
     });
     return closeApproval(m, approval, "satisfied");
   }
-  const owner = quorum[0]?.eligible[0] ?? m.deps.identity.owner;
+  const owner = quorum[0]?.eligible[0] ?? ownerOf(m);
   const hasExpiry = o.timers.some((t) => t.purpose === "approval_expiry");
   wait(
     m,
@@ -1972,13 +2209,13 @@ function excludedReviewer(m: M, a: ApprovalRecord, actor: Principal): boolean {
   const p = parties(m);
   const declared = m.config.approvals[a.policy]?.exclude ?? DEFAULT_EXCLUDE;
   return (
-    a.excluded.some((x) => sameAccount(x, actor)) ||
-    sameAccount(actor, p.agent) ||
-    (declared.includes("requester") && sameAccount(actor, p.requester)) ||
-    (declared.includes("run_initiator") && sameAccount(actor, p.initiator)) ||
+    a.excluded.some((x) => sameParty(m, x, actor)) ||
+    sameParty(m, actor, p.agent) ||
+    (declared.includes("requester") && sameParty(m, actor, p.requester)) ||
+    (declared.includes("run_initiator") && sameParty(m, actor, p.initiator)) ||
     ((declared.includes("last_pusher") ||
       a.bindsTo.some((b) => m.s.artifacts[b.name]?.type === "git/change")) &&
-      sameAccount(actor, p.lastPusher))
+      sameParty(m, actor, p.lastPusher))
   );
 }
 
@@ -1988,6 +2225,7 @@ function decideApproval(
   actor: Principal,
   via: ApprovalChannel = "web",
   collect = false,
+  proof?: DirectoryAuthentication,
 ) {
   const a = m.s.approvals[action.approvalId];
   if (!a) refuse("not_applicable", `This run has no approval ${action.approvalId}.`);
@@ -2028,7 +2266,10 @@ function decideApproval(
   const p = parties(m);
   // The requester may withdraw their own request (reject) even where separation of duties keeps
   // them from approving: a rejection can't satisfy anything. @agentrail/approvals has the same rule.
-  const withdrawing = action.decision === "reject" && sameAccount(actor, p.requester);
+  // In team mode the requester is exactly the principal recorded on the run, never an alias.
+  const withdrawing =
+    action.decision === "reject" &&
+    (m.directory ? samePrincipal(actor, p.requester) : sameAccount(actor, p.requester));
   // The workflow's own exclusions are a floor, whatever the policy implementation returned. The
   // agent (the factory's own forge account, under any kind) is always excluded.
   if (!withdrawing && excludedReviewer(m, approval, actor))
@@ -2056,13 +2297,14 @@ function decideApproval(
     status: "open",
   };
   const channel: ApprovalChannel = via;
-  const verdict = m.deps.approvals.decide(
+  const verdict = m.approvals.decide(
     state,
     {
       approvalId: approval.approvalId,
       actor,
       decision: action.decision,
       channel,
+      ...(proof === undefined ? {} : { authenticatedBy: proof }),
       bindsTo: action.bindsTo,
       ...(said === "" ? {} : { comment: said }),
       at: m.now,
@@ -2266,12 +2508,19 @@ export const guaranteeOf = (deps: Pick<DomainDeps, "effectors">, effect: string)
 
 /**
  * A `lookup` effect's failure that may have left its call landed (ADR-0018, problem 5): a
- * retryable one, or the effector's own `outcome_unknown`. While tries are left it is retried as
- * Phase 1 retries it, and every retry looks first. Once they are spent nobody knows whether the
+ * retryable one, or the effector's own `outcome_unknown`. While tries are left it is retried, no
+ * sooner than `EffectAmbiguityMs` after the failure, and every retry looks first. Once they are spent nobody knows whether the
  * first call landed, so the effect fails with `outcome_unknown` instead of failing the run: a
  * current effect (and a rollback's revert) blocks the run, naming the effect's key; any other is
  * recorded for the Inbox. A person's `retry` with `effect` re-requests it under the same key, and
  * its tries count again from there. Returns whether it decided the result.
+ *
+ * A failure that isn't retryable settles nothing either once an earlier try may have landed
+ * (P2-F38): a lookup effect is requested again only after a try that ended so (a retryable
+ * failure, or `outcome_unknown` and a person's retry), so any try after the first follows one.
+ * A refusal then (a read refused before it could look, P2-F33's `linear_refused`) says nothing
+ * about that earlier call, so the effect is `outcome_unknown`, never retried on its own, and a
+ * person checks and retries it. A first try's refusal fails as before.
  */
 function unsettled(
   m: M,
@@ -2281,19 +2530,26 @@ function unsettled(
 ): boolean {
   if (guaranteeOf(m.deps, fx.effect) !== "lookup") return false;
   const said = r.error.code === OUTCOME_UNKNOWN;
-  if (!r.retryable && !said) return false;
+  // An earlier try (a retry follows one), or an earlier delivery of this try (redelivered after
+  // the delivering process died), may have landed.
+  const earlier = fx.tries > 1 || (fx.starts ?? 0) > 1;
+  if (!r.retryable && !said && !earlier) return false;
   const revert = fx.stage.id === "revert";
   const retried = current || revert || isReviewResponse(fx, m.s.runId);
   const tries = fx.tries - (fx.unknownAfter ?? 0);
   const policy = m.deps.effectRetries ?? { max: 3, backoffMs: 30_000 };
   const base = { runId: m.s.runId, idempotencyKey: fx.key, effect: fx.effect, kind: fx.kind };
-  if (!said && retried && tries < policy.max) {
+  if (r.retryable && !said && retried && tries < policy.max) {
     emit(m, "effect.failed", { ...base, error: r.error, retryable: true });
+    // The call may have landed (a timeout, a 5xx, a reset connection), and may still be landing
+    // now, after the failure came back. So the retry, which looks first, waits at least the
+    // ambiguity window from the failure itself, whatever the configured backoff. Core's hold
+    // counts from the start of the call (ADR-0018), which a slow failure has mostly used up.
     setTimer(
       m,
       `${fx.key}:retry:${fx.tries}`,
       "wait",
-      m.now + policy.backoffMs * 2 ** (tries - 1),
+      m.now + Math.max(policy.backoffMs * 2 ** (tries - 1), EFFECT_AMBIGUITY_MS),
       { stage: fx.stage },
     );
     return true;
@@ -2348,6 +2604,9 @@ function retryEffect(m: M, key: string) {
 function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
   const t = m.s.timers[cmd.timerId];
   if (!t) return;
+  // A connection check's timer: the check itself goes through the outbox (domain.ts), and its
+  // result is decided on its own.
+  if (parsePreflightTimer(cmd.timerId)) return;
   const retry = /^(.*):retry:(?:checks:-?\d+:)?\d+$/.exec(cmd.timerId);
   if (retry) {
     const fx = m.s.effects[retry[1] as string];
@@ -2375,7 +2634,7 @@ function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
     const a = m.s.approvals[t.approvalId];
     if (a?.status !== "open") return;
     const eligible = a.quorum.flatMap((q) => q.eligible ?? []);
-    const to = eligible.length > 0 ? eligible : [m.deps.identity.owner];
+    const to = eligible.length > 0 ? eligible : [ownerOf(m)];
     if (t.purpose === "approval_reminder")
       emit(m, "approval.reminder_sent", { runId: m.s.runId, approvalId: a.approvalId, to });
     else if (t.purpose === "approval_escalation")
@@ -2415,15 +2674,16 @@ function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
  * Who an escalation goes to: the pinned policy's `timeout.escalate_to`, resolved by the policy
  * implementation with the same exclusions, never the factory's own account. Undefined (the
  * current roster is reminded instead) when the policy names nobody, the implementation can't
- * resolve it, or it resolves to nobody who may decide.
+ * resolve it, or it resolves to nobody who may decide. In team mode the exclusions compare
+ * people (`samePerson`), and only someone who may decide approvals now is added.
  */
 function escalationTargets(m: M, a: ApprovalRecord): Principal[] | undefined {
   const policy = m.config.approvals[a.policy];
-  if (!policy?.timeout?.escalate_to || !m.deps.approvals.escalation) return undefined;
+  if (!policy?.timeout?.escalate_to || !m.approvals.escalation) return undefined;
   const change = currentChange(m.s);
   const stats = change ? m.deps.contents.stats(change.hash) : undefined;
   const p = parties(m);
-  const resolved = m.deps.approvals.escalation({
+  const resolved = m.approvals.escalation({
     runId: m.s.runId,
     stage: a.stage,
     approvalId: a.approvalId,
@@ -2432,7 +2692,8 @@ function escalationTargets(m: M, a: ApprovalRecord): Principal[] | undefined {
     bindsTo: a.bindsTo,
     parties: p,
     resolverInputs: {
-      owner: m.deps.identity.owner,
+      owner: ownerOf(m),
+      ...rolesOf(m),
       ...(stats ? { changedPaths: stats.paths } : {}),
     },
     now: m.now,
@@ -2441,16 +2702,27 @@ function escalationTargets(m: M, a: ApprovalRecord): Principal[] | undefined {
   const to = resolved.value.filter(
     (x) =>
       x.kind === "user" &&
-      !a.excluded.some((e) => sameAccount(e, x)) &&
-      !sameAccount(x, p.agent) &&
-      !sameAccount(x, p.lastPusher),
+      !a.excluded.some((e) => sameParty(m, e, x)) &&
+      !sameParty(m, x, p.agent) &&
+      !sameParty(m, x, p.lastPusher) &&
+      (!m.directory || m.directory.can(x, "approvals.decide")),
   );
   return to.length > 0 ? to : undefined;
 }
 
 // ─── Actions ──────────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Who may steer a run (answer, guide, retry, cancel). Solo mode: the requester, whoever started
+ * the run, or the factory's owner. Team mode (ADR-0015): `runs.act_own` for exactly the requester
+ * recorded on the run, never an alias of theirs, or `runs.act_any`.
+ */
 function isSteerer(m: M, actor: Principal) {
+  if (m.directory)
+    return (
+      m.directory.can(actor, "runs.act_own", { requester: m.s.workItem.requester }) ||
+      m.directory.can(actor, "runs.act_any")
+    );
   return [m.s.workItem.requester, m.s.initiator, m.deps.identity.owner].some((p) =>
     samePrincipal(p, actor),
   );
@@ -2459,20 +2731,90 @@ function requireSteerer(m: M, actor: Principal) {
   if (!isSteerer(m, actor))
     refuse(
       "not_eligible",
-      "Only the requester, whoever started the run, or the factory's owner can do this.",
+      m.directory
+        ? "Only the run's requester or a maintainer can do this."
+        : "Only the requester, whoever started the run, or the factory's owner can do this.",
     );
 }
-/** Waivers and resolutions: an override actor independent of the work. */
+/**
+ * Waivers and resolutions: an override actor independent of the work. In team mode the override
+ * actor is whoever may operate gates now (a maintainer or an admin), and independence compares
+ * people by every alias they have had.
+ */
 function requireOverride(m: M, actor: Principal) {
   const p = parties(m);
-  if ([p.requester, p.initiator, p.agent, p.lastPusher].some((x) => sameAccount(x, actor)))
+  if ([p.requester, p.initiator, p.agent, p.lastPusher].some((x) => sameParty(m, x, actor)))
     refuse(
       "separation_of_duties",
       "Separation of duties: the requester, the initiator, the agent and the last pusher can't override a gate.",
     );
+  if (m.directory) {
+    if (!m.directory.can(actor, "gates.operate"))
+      refuse("not_eligible", "You don't have override rights.");
+    return;
+  }
   const overriders = m.deps.identity.overrideActors ?? [m.deps.identity.owner];
   if (!overriders.some((x) => samePrincipal(x, actor)))
     refuse("not_eligible", "You don't have override rights.");
+}
+
+/** What each action needs (ADR-0015's table); any one of them is enough. */
+function accessFor(
+  action: RunActionRequest,
+  review: boolean,
+): { action: AccessAction; own?: boolean }[] {
+  switch (action.kind) {
+    case "decide":
+      // The requester may still withdraw their own request: a rejection satisfies nothing.
+      return action.decision === "reject"
+        ? [{ action: "approvals.decide" }, { action: "runs.act_own", own: true }]
+        : [{ action: "approvals.decide" }];
+    case "guide":
+      // Review guidance comes from a reviewer; any other guidance from whoever steers the run.
+      if (review) return [{ action: "approvals.decide" }];
+      return [{ action: "runs.act_own", own: true }, { action: "runs.act_any" }];
+    case "answer":
+    case "retry":
+    case "cancel":
+      return [{ action: "runs.act_own", own: true }, { action: "runs.act_any" }];
+    case "rerun_gate":
+    case "waive_gate":
+    case "resolve_gate":
+      return [{ action: "gates.operate" }];
+    case "revert":
+      return [{ action: "runs.revert" }];
+  }
+}
+
+/**
+ * Team mode (ADR-0015): the proof the edge authenticated must still name the actor, and the
+ * actor's role must allow the action, both against the directory this command's transaction
+ * read. A binding that moved or a role revoked since authentication grants nothing.
+ */
+function authorize(
+  m: M,
+  action: RunActionRequest,
+  actor: Principal,
+  proof: DirectoryAuthentication | undefined,
+  review: boolean,
+) {
+  const directory = m.directory;
+  if (!directory) return;
+  const canActAs = directory.canActAs;
+  if (proof === undefined || !canActAs)
+    refuse("not_eligible", "This action carries no authenticated identity.");
+  const run = { requester: m.s.workItem.requester };
+  const allowed = accessFor(action, review).some((need) =>
+    canActAs?.(proof as DirectoryAuthentication, actor, need.action, need.own ? run : undefined),
+  );
+  if (allowed) return;
+  const now = directory.authenticatedPrincipal?.(proof as DirectoryAuthentication);
+  refuse(
+    "not_eligible",
+    now !== undefined && !samePrincipal(now, actor)
+      ? "The authenticated identity no longer names this actor."
+      : "Your role doesn't allow this action on this run.",
+  );
 }
 
 function startPassAgain(m: M, reason: string) {
@@ -2487,8 +2829,10 @@ function act(
   actor: Principal,
   channel?: ApprovalChannel,
   reviewApprovalId?: string,
+  proof?: DirectoryAuthentication,
 ) {
   const s = m.s;
+  authorize(m, action, actor, proof, channel === "github_review" && reviewApprovalId !== undefined);
   // A retried effect decides for itself what an ended run may still do (`retryEffect`).
   const effectRetry = action.kind === "retry" && action.effect !== undefined;
   if (TERMINAL.has(s.status) && action.kind !== "revert" && !effectRetry)
@@ -2504,6 +2848,7 @@ function act(
         actor,
         channel,
         collect && action.decision === "request_changes",
+        proof,
       );
     case "answer": {
       requireSteerer(m, actor);
@@ -2539,7 +2884,11 @@ function act(
         const approval = a as ApprovalRecord;
         if (
           actor.kind !== "user" ||
-          !approval.quorum.some((q) => q.eligible?.some((who) => sameAccount(who, actor))) ||
+          !approval.quorum.some((q) =>
+            q.eligible?.some((who) =>
+              m.directory ? samePrincipal(who, actor) : sameAccount(who, actor),
+            ),
+          ) ||
           excludedReviewer(m, approval, actor)
         )
           refuse("not_eligible", "Only an eligible reviewer can send review guidance.");
@@ -2627,7 +2976,8 @@ function act(
       return;
     }
     case "rerun_gate": {
-      requireSteerer(m, actor);
+      // Team mode: `gates.operate`, which `authorize` checked; steering a run is another right.
+      if (!m.directory) requireSteerer(m, actor);
       const cur = s.current;
       if (cur.kind !== "blocked" && cur.kind !== "inconclusive")
         refuse("not_applicable", "Gates are re-run on a blocked run or an inconclusive result.");
@@ -2745,7 +3095,8 @@ function act(
       return reconsider(m, after);
     }
     case "revert": {
-      requireSteerer(m, actor);
+      // Team mode: `runs.revert` (approvers and up), which `authorize` checked.
+      if (!m.directory) requireSteerer(m, actor);
       if (action.reason.trim().length < 10)
         refuse("reason_required", "A revert needs a reason of at least 10 characters.");
       if (!s.merged) refuse("not_applicable", "Nothing this run merged can be reverted.");
@@ -2788,6 +3139,11 @@ export function decideRun(
   actor: Actor,
   now: number,
   deps: DomainDeps,
+  /**
+   * The directory the command's transaction read (`deps.directory.view`). Only a `team` view
+   * changes anything; absent or `solo`, every check is Phase 1's.
+   */
+  directory?: DirectoryView,
 ): Decision {
   if (body.type === "intake")
     return {
@@ -2812,6 +3168,11 @@ export function decideRun(
     actor,
     config,
     deps,
+    ...(directory?.mode === "team" ? { directory } : {}),
+    approvals:
+      directory?.mode === "team" && deps.directory?.approvals
+        ? deps.directory.approvals(directory)
+        : deps.approvals,
     facts: [],
   };
   try {
@@ -2895,7 +3256,7 @@ export function decideRun(
           epoch: cur.lease.epoch,
         });
         // The worker is gone: infrastructure, so the factory's owner owns the wait.
-        wait(m, "stalled", m.deps.identity.owner, {
+        wait(m, "stalled", ownerOf(m), {
           reason: "lease_expired",
           detail: `The worker running ${body.stage.id} (${cur.lease.worker}) stopped renewing its lease; the attempt runs again when a worker is free.`,
           stage: body.stage,
@@ -2987,9 +3348,15 @@ export function decideRun(
       case "timer_fired":
         if (m.s) timerFired(m, body);
         break;
+      case "preflight_result":
+        if (m.s) onPreflight(m, body);
+        break;
+      case "preflight_recheck":
+        if (m.s) recheckConnections(m);
+        break;
       case "action":
         if (!m.s) return { refusal: { code: "not_applicable", message: "There is no such run." } };
-        act(m, body.action, body.actor, body.channel, body.reviewApprovalId);
+        act(m, body.action, body.actor, body.channel, body.reviewApprovalId, body.authenticatedBy);
         break;
     }
   } catch (error) {

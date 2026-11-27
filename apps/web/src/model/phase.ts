@@ -19,7 +19,21 @@ import type { GateEvidence, RunDetail, RunSummary, SemanticState } from "./types
  */
 export const MERGE_QUEUED_REASON = "merge_queued";
 
-export type PhaseKind = "stalled" | "rolling_back" | "verifying_live" | "merge_queued";
+/**
+ * The reason of a `queued` run whose next attempt waits for its connection check (P2-24,
+ * `packages/workflow/src/preflight.ts`). The server's `detail` says when a check can't run yet.
+ */
+export const CHECKING_CONNECTIONS_REASON = "checking_connections";
+
+/** How often the engine checks a run blocked `needs_connection` again, by default (P2-24). */
+export const CONNECTION_RECHECK_S = 60;
+
+export type PhaseKind =
+  | "stalled"
+  | "rolling_back"
+  | "verifying_live"
+  | "merge_queued"
+  | "checking_connections";
 
 export type RunPhase = {
   kind: PhaseKind;
@@ -45,9 +59,18 @@ export function isMergeQueued(run: PhaseInput): boolean {
   return run.mergeQueued !== undefined || run.statusReason === MERGE_QUEUED_REASON;
 }
 
-/** The state's label, with "merge queued" for an `applying` run the queue holds. */
+/** Is the run's next attempt waiting for its connection check? */
+export const isCheckingConnections = (run: PhaseInput): boolean =>
+  run.state === "queued" && run.statusReason === CHECKING_CONNECTIONS_REASON;
+
+/**
+ * The state's label: "merge queued" for an `applying` run the queue holds, "checking connections"
+ * for a `queued` run whose attempt waits for its connection check.
+ */
 export function runStateLabel(run: PhaseInput): string {
-  return isMergeQueued(run) ? "merge queued" : RUN_STATE_LABEL[run.state];
+  if (isMergeQueued(run)) return "merge queued";
+  if (isCheckingConnections(run)) return "checking connections";
+  return RUN_STATE_LABEL[run.state];
 }
 
 const list = (xs: readonly string[]) =>
@@ -105,7 +128,33 @@ export function phaseOf(run: PhaseInput): RunPhase | undefined {
       ...(url ? { link: { label: pr ? `PR #${pr}` : "The pull request", url } } : {}),
     };
   }
+  if (isCheckingConnections(run))
+    return {
+      kind: "checking_connections",
+      label: "checking connections",
+      s: "running",
+      headline:
+        "Checking that the connections this attempt needs are in place. It starts on its own once they are; a missing one blocks the run and says which.",
+      ...detail,
+    };
   return undefined;
+}
+
+/**
+ * How to clear a `needs_connection` block (P2-24): connect the server on the factory's machine,
+ * then the engine checks again: every minute, at once when a connection changes, or now on retry.
+ * The web Connect flow comes in Wave 3 (P2-33).
+ */
+export function connectionHelp(
+  run: Pick<RunSummary, "blocked">,
+): { server?: string; command: string; text: string } | undefined {
+  if (run.blocked?.reason !== "needs_connection") return undefined;
+  const server = run.blocked.connection;
+  return {
+    ...(server ? { server } : {}),
+    command: `factory connect ${server ?? "<server>"}`,
+    text: `Connect ${server ?? "the server"} on the factory's machine. The factory checks again every ${CONNECTION_RECHECK_S} seconds, and as soon as a connection changes; "Check again" checks now.`,
+  };
 }
 
 /** The semantic state of a run's badge, taking a queued merge into account. */
@@ -122,12 +171,78 @@ export type BlockedAction = { id: BlockedActionId; label: string; hint: string }
 type BlockedInput = Pick<RunSummary, "state" | "blocked" | "stages">;
 
 /**
+ * The retry a blocked run takes. For `outcome_unknown` (ADR-0018) it is always the effect's own
+ * key, the one the person sees, so the factory looks that effect up first and the server refuses
+ * the retry if the run has since moved to another block. Undefined when the block names no key:
+ * a plain retry would be resolved against whatever the run is blocked on when it arrives, which
+ * isn't what the person reviewed.
+ */
+export function retryActionOf(
+  run: Pick<RunSummary, "blocked">,
+): { kind: "retry"; effect?: string } | undefined {
+  if (run.blocked?.reason !== "outcome_unknown") return { kind: "retry" };
+  return run.blocked.effect ? { kind: "retry", effect: run.blocked.effect } : undefined;
+}
+
+/**
+ * What a retry of an effect whose outcome is unknown does, in plain words (ADR-0018 rule 5), and
+ * what it can't promise: a provider that records the first call only after the factory stopped
+ * waiting for it is missed by the lookup, so the effect can happen twice.
+ */
+export function effectRetryText(key: string | undefined): { does: string; gap: string } {
+  return {
+    does: `Looks up whether ${key ?? "the effect"} already happened, under the same idempotency key, and asks for it again only if the lookup finds nothing.`,
+    gap: "The lookup can miss a first request the provider records late, after the factory stopped waiting for its answer: then the effect happens twice. If a duplicate would matter, check the provider first.",
+  };
+}
+
+/** Why an `outcome_unknown` retry can't be sent from here, or the key it is sent under. */
+export type EffectKey =
+  | { state: "loading" }
+  | { state: "ready"; key: string }
+  | { state: "unavailable"; why: string };
+
+/**
+ * The effect key a retry dialog may send, from the run as it was fetched when the dialog opened
+ * (`failed`: the fetch failed). Never a retry without a key: a fetch that failed, a run that
+ * moved off this block, or a block that names no key leave nothing to send.
+ */
+export function effectKeyOf(
+  run: Pick<RunSummary, "state" | "blocked"> | null | undefined,
+  failed = false,
+): EffectKey {
+  if (failed || run === undefined)
+    return {
+      state: "unavailable",
+      why: "The run couldn't be loaded, so the effect's key isn't known and nothing is sent. Close this and try again.",
+    };
+  if (run === null)
+    return {
+      state: "unavailable",
+      why: "This run isn't stored any more, so there is nothing to retry.",
+    };
+  if (run.state !== "blocked" || run.blocked?.reason !== "outcome_unknown")
+    return {
+      state: "unavailable",
+      why: "The run has moved on: it is no longer blocked on an effect whose outcome is unknown. Open it to see where it is.",
+    };
+  if (!run.blocked.effect)
+    return {
+      state: "unavailable",
+      why: "The run's history doesn't name the effect's key, so it can't be retried from here.",
+    };
+  return { state: "ready", key: run.blocked.effect };
+}
+
+/**
  * Does `retry` apply? The engine refuses it on a gate failure ("Gate failures need guidance, a
  * waiver or a rejection, not a retry"), except on a blocked `verify_live`, where it watches the
  * live checks again with a new window.
  */
 export function retryApplies(run: BlockedInput): boolean {
   if (run.state !== "blocked" || !run.blocked) return false;
+  // Only by the effect's key (ADR-0018): without one there is nothing to retry from here
+  if (run.blocked.reason === "outcome_unknown") return run.blocked.effect !== undefined;
   if (run.blocked.reason !== "gate_failed") return true;
   return run.stages.some((s) => s.kind === "verify_live" && s.state === "failed");
 }
@@ -151,14 +266,28 @@ export function blockedActions(
   if (run.state !== "blocked" || !run.blocked) return [];
   const out: BlockedAction[] = [];
   if (actions.has("retry") && retryApplies(run))
-    out.push({
-      id: "retry",
-      label: "Try again",
-      hint:
-        run.blocked.reason === "gate_failed"
-          ? "Watches the checks on the merge commit again, with a new window."
-          : "Picks up where the run stopped, once what blocked it is fixed.",
-    });
+    out.push(
+      run.blocked.reason === "needs_connection"
+        ? {
+            id: "retry",
+            label: "Check again",
+            hint: `Checks the connections now. The factory also checks every ${CONNECTION_RECHECK_S} seconds, and as soon as a connection changes.`,
+          }
+        : run.blocked.reason === "outcome_unknown"
+          ? {
+              id: "retry",
+              label: "Check, then retry",
+              hint: Object.values(effectRetryText(run.blocked.effect)).join(" "),
+            }
+          : {
+              id: "retry",
+              label: "Try again",
+              hint:
+                run.blocked.reason === "gate_failed"
+                  ? "Watches the checks on the merge commit again, with a new window."
+                  : "Picks up where the run stopped, once what blocked it is fixed.",
+            },
+    );
   if (actions.has("guide") && run.blocked.reason !== "needs_connection")
     out.push({
       id: "guide",
@@ -186,11 +315,17 @@ export function blockedActions(
 
 /** Why a blocked run offers no retry, when it doesn't: in the engine's terms. */
 export function noRetryReason(run: BlockedInput): string | undefined {
-  if (run.state !== "blocked" || !run.blocked || retryApplies(run)) return undefined;
+  if (run.state !== "blocked" || !run.blocked) return undefined;
+  if (run.blocked.reason === "outcome_unknown" && !run.blocked.effect)
+    return "The run's history doesn't name the effect whose outcome is unknown, so it can't be retried from here: a retry without its key could land on another block.";
+  if (retryApplies(run)) return undefined;
   return "Trying again would fail the same way: a gate failure needs guidance for the agent, a waiver, or ending the run.";
 }
 
-/** Runs a bulk retry may include: the others would only be refused. */
+/**
+ * Runs a bulk retry may include: the others would only be refused. A run blocked as
+ * `outcome_unknown` is retried on its own, by the key the person reviewed, never in bulk.
+ */
 export function retryable<T extends BlockedInput>(runs: readonly T[]): T[] {
-  return runs.filter(retryApplies);
+  return runs.filter((r) => r.blocked?.reason !== "outcome_unknown" && retryApplies(r));
 }

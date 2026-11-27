@@ -38,6 +38,8 @@ var ErrPeerNotFound = errors.New("no tailnet node has that address")
 // Config configures a Server.
 type Config struct {
 	GitProxy *gitproxy.Proxy
+	// StateDir holds durable data-plane revocations. Empty uses memory only.
+	StateDir string
 	// GitDataPort is the fixed loopback TCP port used by the embedded Git proxy.
 	GitDataPort int
 	Tailnet     Tailnet
@@ -60,27 +62,31 @@ type Server struct {
 	dialTimeout time.Duration
 	proxy       *outboundProxy
 
-	mu        sync.Mutex
-	exposed   map[int]*exposure
-	dataPlane *exposure
-	grants    map[string]*dataGrant
-	grantKeys map[dataGrantKey]*dataGrant
-	closing   bool
+	mu                sync.Mutex
+	exposed           map[int]*exposure
+	dataPlane         *exposure
+	grants            map[string]*dataGrant
+	grantKeys         map[dataGrantKey]*dataGrant
+	revokedGrants     map[string]*grantRevocation
+	revocationPath    string
+	revocationLoadErr error
+	closing           bool
 }
 
 // New returns a Server. Call Handler for its routes and Close on shutdown.
 func New(c Config) *Server {
 	s := &Server{
-		gitProxy:    c.GitProxy,
-		gitDataPort: c.GitDataPort,
-		tn:          c.Tailnet,
-		controlURL:  c.ControlURL,
-		build:       c.Build,
-		logf:        c.Logf,
-		dialTimeout: c.DialTimeout,
-		exposed:     map[int]*exposure{},
-		grants:      map[string]*dataGrant{},
-		grantKeys:   map[dataGrantKey]*dataGrant{},
+		gitProxy:      c.GitProxy,
+		gitDataPort:   c.GitDataPort,
+		tn:            c.Tailnet,
+		controlURL:    c.ControlURL,
+		build:         c.Build,
+		logf:          c.Logf,
+		dialTimeout:   c.DialTimeout,
+		exposed:       map[int]*exposure{},
+		grants:        map[string]*dataGrant{},
+		grantKeys:     map[dataGrantKey]*dataGrant{},
+		revokedGrants: map[string]*grantRevocation{},
 	}
 	if s.logf == nil {
 		s.logf = func(string, ...any) {}
@@ -89,6 +95,15 @@ func New(c Config) *Server {
 		s.dialTimeout = 5 * time.Second
 	}
 	s.proxy = newOutboundProxy(s)
+	// Load before constructing the handler, so no install can race recovery.
+	if c.StateDir != "" {
+		s.mu.Lock()
+		s.revocationLoadErr = s.loadGrantRevocations(c.StateDir)
+		s.mu.Unlock()
+		if s.revocationLoadErr != nil {
+			s.logf("load data-plane revocations: %v", s.revocationLoadErr)
+		}
+	}
 	return s
 }
 

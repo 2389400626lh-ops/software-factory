@@ -3,11 +3,13 @@ import { gated } from "@/screens/Gated";
 import { InboxScreen } from "@/screens/InboxScreen";
 import { InsightsScreen } from "@/screens/InsightsScreen";
 import { NewWorkItemScreen } from "@/screens/NewWorkItemScreen";
+import { NodesScreen } from "@/screens/NodesScreen";
 import { PlanReviewScreen } from "@/screens/PlanReviewScreen";
 import { ReviewQueueScreen } from "@/screens/ReviewQueueScreen";
 import { RUN_TABS, RunDetailScreen, type RunTab } from "@/screens/RunDetailScreen";
 import { RunsScreen } from "@/screens/RunsScreen";
 import { ConnectionsScreen, RunnersScreen } from "@/screens/SettingsScreens";
+import { TeamScreen } from "@/screens/TeamScreen";
 import { WorkflowsScreen } from "@/screens/WorkflowsScreen";
 import { WorkItemsScreen } from "@/screens/WorkItemsScreen";
 import { Shell } from "@/shell/Shell";
@@ -61,6 +63,9 @@ const routeTree = rootRoute.addChildren([
   page("/insights", gated(InsightsScreen, "ledger", "Insights")),
   page("/runners", gated(RunnersScreen, "catalog", "Runners")),
   page("/connections", gated(ConnectionsScreen, "catalog", "Connections")),
+  // Phase 2, team mode (each screen says so in solo mode)
+  page("/team", TeamScreen),
+  page("/nodes", NodesScreen),
 ]);
 
 export const router = createRouter({ routeTree, defaultPreload: false });

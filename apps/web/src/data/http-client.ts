@@ -14,13 +14,18 @@
  * fetch and EventSource are injected; nothing here touches a global except through them.
  */
 import type {
+  AccessError,
   ApiError,
+  DirectoryResponse,
   EstimateResponse,
   FactoryEvent,
   HealthResponse,
   InboxResponse,
   LedgerResponse,
   MeResponse,
+  NodeSummary,
+  NodesResponse,
+  NodeView,
   RunActionRequest,
   RunActionResponse,
   RunDetailResponse,
@@ -29,6 +34,7 @@ import type {
   WorkItemCreated,
   WorkItemsResponse,
 } from "@agentrail/contracts";
+import { accessMessage, isAccessError, viewerOf } from "../model/access.ts";
 import type { RunEvent } from "../model/events.ts";
 import type { Principal, RunDetail } from "../model/types.ts";
 import {
@@ -48,7 +54,7 @@ import type {
   RunAction,
   Unsubscribe,
 } from "./client.ts";
-import { NOT_AVAILABLE } from "./client.ts";
+import { NO_TEAM, NOT_AVAILABLE } from "./client.ts";
 import {
   principalsOf,
   principalsOfDetail,
@@ -90,6 +96,18 @@ export const ROUTES = {
   estimate: "/api/v0/estimate",
   workflows: "/api/v0/workflows",
   blob: "/api/v0/blobs/:hash",
+} as const;
+
+/**
+ * Phase 2's routes, as `TEAM_API_ROUTES` in the contract has them (kept apart from `ROUTES`
+ * until the server serves them; a test checks the two stay equal). The web app reads `users` and
+ * `nodes`; `loginCode` is the owner socket's and `login` the browser's page.
+ */
+export const TEAM_ROUTES = {
+  users: "/api/v0/users",
+  nodes: "/api/v0/nodes",
+  loginCode: "/api/v0/login/code",
+  login: "/login",
 } as const;
 
 const withId = (route: string, id: string) => route.replace(":id", encodeURIComponent(id));
@@ -149,8 +167,10 @@ export type HttpClientOptions = {
   baseUrl?: string;
   fetch: FetchLike;
   EventSource: EventSourceFactory;
-  /** The signed-in person, from GET me */
+  /** The signed-in person, from GET me (Phase 2: with their mode, roles and permitted actions) */
   me: MeResponse;
+  /** GET health's answer at connection time: the node that answered, until `node()` asks again */
+  health?: HealthResponse;
   /** What the server can do (`connectHttpClient` finds out). Default: a verify-only server */
   capabilities?: Capabilities;
   /** A fresh `Idempotency-Key` per action. Default: a random UUID */
@@ -162,14 +182,24 @@ export type HttpClientOptions = {
 export type HttpClient = FactoryClient & {
   /** Closes every open stream */
   close(): void;
+  /**
+   * The refusal that ended this browser's access, once a request got one (`refusalOf`): the
+   * session was lost, or the node stopped serving. Undefined while access holds. The app shows
+   * the refused page in place of everything it showed, and the client closes its streams.
+   */
+  refusal(): AccessError | undefined;
+  subscribeRefusal(listener: (access: AccessError) => void): Unsubscribe;
 };
 
 /** A non-2xx answer or a body of the wrong shape. */
 export class ApiFailure extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  /** The error body, when the server sent JSON (an `AccessError` on 401, 403 and 503) */
+  readonly body: unknown;
+  constructor(status: number, message: string, body?: unknown) {
     super(message);
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -185,6 +215,38 @@ async function readJson(res: Response): Promise<unknown> {
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * A factory server refusing this browser (ADR-0015, ADR-0013), from a response's status and JSON
+ * body: an `AccessError` on 401, 403 or 503, or any 401 (HTTP's "who are you?": the server is
+ * there and wants a session). Undefined for anything else, so a server that is down, or a proxy
+ * with no server behind it, still isn't mistaken for one that refused.
+ */
+export function refusalOf(status: number, body: unknown): AccessError | undefined {
+  if ((status === 401 || status === 403 || status === 503) && isAccessError(body)) return body;
+  if (status === 401)
+    return {
+      ok: false,
+      code: "unauthenticated",
+      error: isObject(body) && typeof body.error === "string" ? body.error : "HTTP 401",
+    };
+  return undefined;
+}
+
+/**
+ * Refusals that end the browser's access to the whole app, not one request: no session (or a lost
+ * one), a request that isn't a person's, a replica that serves nothing yet. A role, a restricted
+ * record or a read-only replica refuses one request and the app goes on.
+ */
+const ENDS_ACCESS: ReadonlySet<AccessError["code"]> = new Set<AccessError["code"]>([
+  "unauthenticated",
+  "not_a_person",
+  "replica_syncing",
+]);
+
+/** The refusal in an `ApiFailure`, if it is one. */
+const refusalIn = (e: unknown): AccessError | undefined =>
+  e instanceof ApiFailure ? refusalOf(e.status, e.body) : undefined;
 
 const errorText = (body: unknown, status: number): string =>
   isObject(body) && body.ok === false && typeof body.error === "string"
@@ -263,6 +325,28 @@ const isWorkflowsResponse = (v: unknown): v is WorkflowsResponse =>
       Array.isArray(w.stages) &&
       Array.isArray(w.intake),
   );
+const isNodeView = (v: unknown): v is NodeView =>
+  isObject(v) &&
+  typeof v.id === "string" &&
+  (v.role === "solo" || v.role === "coordinator" || v.role === "replica");
+const isDirectoryResponse = (v: unknown): v is DirectoryResponse =>
+  isObject(v) &&
+  (v.view === "full" || v.view === "public") &&
+  typeof v.owner === "string" &&
+  Array.isArray(v.users) &&
+  v.users.every((u) => isObject(u) && typeof u.id === "string" && Array.isArray(u.roles)) &&
+  Array.isArray(v.groups);
+const isNodesResponse = (v: unknown): v is NodesResponse =>
+  isObject(v) &&
+  Array.isArray(v.nodes) &&
+  v.nodes.every(
+    (n) =>
+      isObject(n) &&
+      typeof n.id === "string" &&
+      Array.isArray(n.roles) &&
+      typeof n.state === "string" &&
+      typeof n.lastSeenAt === "string",
+  );
 const isFactoryEvent = (v: unknown): v is FactoryEvent =>
   isObject(v) &&
   typeof v.id === "string" &&
@@ -281,7 +365,12 @@ async function getSnapshot<T>(
 ): Promise<Snapshot<T>> {
   const res = await fetchFn(url, { headers: { accept: "application/json" }, ...init });
   const body = await readJson(res);
-  if (!res.ok) throw new ApiFailure(res.status, errorText(body, res.status));
+  if (!res.ok)
+    throw new ApiFailure(
+      res.status,
+      isAccessError(body) ? accessMessage(body) : errorText(body, res.status),
+      body,
+    );
   if (!guard(body)) throw new ApiFailure(res.status, `Unexpected response from ${url}`);
   const head = res.headers.get(EVENT_HEAD) ?? undefined;
   return { body, head: head === "" ? undefined : head };
@@ -318,7 +407,37 @@ const RANK: Record<StreamState, number> = { live: 0, connecting: 1, reconnecting
 export function createHttpClient(opts: HttpClientOptions): HttpClient {
   const base = opts.baseUrl ?? "";
   const url = (path: string) => `${base}${path}`;
+  /**
+   * Every request goes through `fetchFn`, which watches for a refusal that ends access (a session
+   * lost while the app is open, ADR-0015): the first one closes the streams and tells the app,
+   * which shows the refused page instead of anything it read before.
+   */
+  let lost: AccessError | undefined;
+  const refusalListeners = new Set<(access: AccessError) => void>();
+  const notice = (status: number, body: unknown) => {
+    if (lost) return;
+    const access = refusalOf(status, body);
+    if (!access || !ENDS_ACCESS.has(access.code)) return;
+    lost = access;
+    closeFeeds();
+    for (const l of [...refusalListeners]) l(access);
+  };
+  const fetchFn: FetchLike = async (input, init) => {
+    const res = await opts.fetch(input, init);
+    if (!lost && (res.status === 401 || res.status === 403 || res.status === 503)) {
+      let body: unknown;
+      try {
+        body = await readJson(res.clone());
+      } catch {
+        body = undefined;
+      }
+      notice(res.status, body);
+    }
+    return res;
+  };
   const me = toPrincipal(opts.me);
+  const viewer = viewerOf(opts.me);
+  let lastNode: NodeView | undefined = isNodeView(opts.health?.node) ? opts.health.node : undefined;
   const people = new Map<string, Principal>([[me.id, me]]);
   const learn = (list: readonly { id: string; kind: string }[]) => {
     for (const p of list) {
@@ -359,12 +478,17 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
   }
   /** A fresh head for a feed whose cursor the server no longer accepts: its snapshot's head. */
   const refreshCursor = (snapshotRoute: string) => async () => {
-    const res = await opts.fetch(url(snapshotRoute), { headers: { accept: "application/json" } });
+    const res = await fetchFn(url(snapshotRoute), { headers: { accept: "application/json" } });
     await res.body?.cancel().catch(() => {});
     return res.ok ? (res.headers.get(EVENT_HEAD) ?? undefined) : undefined;
   };
   const connectionListeners = new Set<(s: ConnectionState) => void>();
   let lastConnection: ConnectionState = "live";
+  function closeFeeds() {
+    for (const f of feeds.values()) f.stream?.close();
+    feeds.clear();
+    announce();
+  }
 
   const connection = (): ConnectionState => {
     let worst: StreamState = "live";
@@ -396,7 +520,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       };
       const created: Feed = { stream: undefined, listeners, runId };
       const open = (lastEventId: string | undefined) => {
-        if (feeds.get(path) !== created) return;
+        if (feeds.get(path) !== created || lost) return;
         created.stream = openEventStream({
           url: url(path),
           EventSource: opts.EventSource,
@@ -460,7 +584,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     body: unknown,
     headers: Record<string, string> = {},
   ): Promise<{ status: number; ok: boolean; body: unknown }> {
-    const res = await opts.fetch(url(path), {
+    const res = await fetchFn(url(path), {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json", ...headers },
       body: JSON.stringify(body),
@@ -487,6 +611,8 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     }
     const parsed: RunActionResponse | unknown = res.body;
     if (res.ok && isObject(parsed) && parsed.ok === true) return { ok: true, value: undefined };
+    // 401, 403 or 503 before any action rule ran: a role, a replica, no session (ADR-0015)
+    if (isAccessError(parsed)) return { ok: false, error: accessMessage(parsed) };
     const text = errorText(parsed, res.status);
     if (isObject(parsed) && isRefusal(parsed.code)) return refused(parsed.code, text);
     if (res.status === 501) return { ok: false, error: NOT_AVAILABLE };
@@ -509,7 +635,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     async listInbox() {
       const items = await snapshot(
         ROUTES.events,
-        getSnapshot(opts.fetch, url(ROUTES.inbox), isInboxResponse),
+        getSnapshot(fetchFn, url(ROUTES.inbox), isInboxResponse),
       );
       for (const i of items) learn([i.owner, ...(i.assignees ?? [])]);
       return items.map(toInboxItem);
@@ -517,7 +643,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     async listRuns() {
       const runs = await snapshot(
         ROUTES.events,
-        getSnapshot(opts.fetch, url(ROUTES.runs), isRunsResponse),
+        getSnapshot(fetchFn, url(ROUTES.runs), isRunsResponse),
       );
       for (const r of runs) learn(principalsOf(r));
       return runs.map(toRunSummary);
@@ -526,7 +652,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       try {
         const res = await snapshot(
           withId(ROUTES.runEvents, id),
-          getSnapshot(opts.fetch, url(withId(ROUTES.run, id)), isRunDetailResponse),
+          getSnapshot(fetchFn, url(withId(ROUTES.run, id)), isRunDetailResponse),
         );
         learn(principalsOfDetail(res));
         return toRunDetail(res, people);
@@ -536,7 +662,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       }
     },
     listLedger: () =>
-      snapshot(ROUTES.events, getSnapshot(opts.fetch, url(ROUTES.ledger), isLedgerResponse)),
+      snapshot(ROUTES.events, getSnapshot(fetchFn, url(ROUTES.ledger), isLedgerResponse)),
     subscribe: (listener) => follow(ROUTES.events, "", ROUTES.runs, listener),
     subscribeRun: (runId, listener) =>
       follow(withId(ROUTES.runEvents, runId), runId, withId(ROUTES.run, runId), listener),
@@ -572,7 +698,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       if (!capabilities.workItems) return [];
       const rows = await snapshot(
         ROUTES.events,
-        getSnapshot(opts.fetch, url(ROUTES.workItems), isWorkItemsResponse),
+        getSnapshot(fetchFn, url(ROUTES.workItems), isWorkItemsResponse),
       );
       learn(rows.map((r) => r.workItem.requester).filter((p) => isObject(p)));
       return rows;
@@ -612,7 +738,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     },
     async listWorkflows() {
       if (!capabilities.workflows) return [];
-      return getJson(opts.fetch, url(ROUTES.workflows), isWorkflowsResponse);
+      return getJson(fetchFn, url(ROUTES.workflows), isWorkflowsResponse);
     },
     async getBlob(hash): Promise<Result<BlobText>> {
       if (!capabilities.blobs) return { ok: false, error: NOT_AVAILABLE };
@@ -620,7 +746,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       const known = blobs.get(hash);
       if (known) return { ok: true, value: known };
       try {
-        const res = await opts.fetch(url(withHash(ROUTES.blob, hash)));
+        const res = await fetchFn(url(withHash(ROUTES.blob, hash)));
         if (!res.ok) {
           const body = await readJson(res).catch(() => undefined);
           return {
@@ -641,10 +767,42 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
         return failure(e);
       }
     },
-    close() {
-      for (const f of feeds.values()) f.stream?.close();
-      feeds.clear();
-      announce();
+    viewer: () => viewer,
+    async node() {
+      try {
+        const health = await getJson(fetchFn, url(ROUTES.health), isHealthResponse);
+        lastNode = isNodeView(health.node) ? health.node : undefined;
+      } catch {
+        // Keep the last answer: a replica that can't be asked is no fresher than it was
+      }
+      return lastNode;
+    },
+    async getDirectory(): Promise<Result<DirectoryResponse>> {
+      if (viewer.mode !== "team") return { ok: false, error: NO_TEAM };
+      try {
+        return {
+          ok: true,
+          value: await getJson(fetchFn, url(TEAM_ROUTES.users), isDirectoryResponse),
+        };
+      } catch (e) {
+        if (e instanceof ApiFailure && e.status === 404) return { ok: false, error: NO_TEAM };
+        return failure(e);
+      }
+    },
+    async listNodes(): Promise<Result<NodeSummary[]>> {
+      if (viewer.mode !== "team") return { ok: false, error: NO_TEAM };
+      try {
+        const body = await getJson(fetchFn, url(TEAM_ROUTES.nodes), isNodesResponse);
+        return { ok: true, value: body.nodes };
+      } catch (e) {
+        return failure(e);
+      }
+    },
+    close: closeFeeds,
+    refusal: () => lost,
+    subscribeRefusal(listener) {
+      refusalListeners.add(listener);
+      return () => refusalListeners.delete(listener);
     },
   };
 }
@@ -699,7 +857,16 @@ export type ConnectOptions = Omit<HttpClientOptions, "me" | "capabilities"> & {
 
 export type Connected =
   | { ok: true; client: HttpClient; health: HealthResponse }
-  | { ok: false; error: string };
+  | {
+      ok: false;
+      error: string;
+      /**
+       * The server is there but refused who we are (ADR-0015, ADR-0013): no session (401), a
+       * worker node (403), or a replica still copying its baseline (503 `replica_syncing`).
+       * `health` is absent when GET health itself was refused: the first request, not the second.
+       */
+      refused?: { health?: HealthResponse; access: AccessError };
+    };
 
 /**
  * Asks /health and /me, then builds the client. What the server can do comes from /health's
@@ -719,15 +886,52 @@ export async function connectHttpClient(opts: ConnectOptions): Promise<Connected
   }, timeoutMs);
   try {
     const init: RequestInit = controller ? { signal: controller.signal } : {};
-    const health = await getJson(opts.fetch, `${base}${ROUTES.health}`, isHealthResponse, init);
-    const me = await getJson(opts.fetch, `${base}${ROUTES.me}`, isPrincipal, init);
+    let health: HealthResponse;
+    try {
+      health = await getJson(opts.fetch, `${base}${ROUTES.health}`, isHealthResponse, init);
+    } catch (e) {
+      // Refused at the very first request: a server that wants a session before it says anything
+      const access = refusalIn(e);
+      if (access) return { ok: false, error: accessMessage(access), refused: { access } };
+      throw e;
+    }
+    let me: MeResponse;
+    try {
+      me = await getJson(opts.fetch, `${base}${ROUTES.me}`, isPrincipal, init);
+    } catch (e) {
+      const access = refusalIn(e);
+      if (access) return { ok: false, error: accessMessage(access), refused: { health, access } };
+      throw e;
+    }
     const capabilities =
       capabilitiesFromHealth(health) ?? (await probeCapabilities(opts.fetch, base, init));
-    return { ok: true, health, client: createHttpClient({ ...opts, me, capabilities }) };
+    return { ok: true, health, client: createHttpClient({ ...opts, me, health, capabilities }) };
   } catch (e) {
     if (timedOut) return { ok: false, error: `No answer from ${ROUTES.health} in ${timeoutMs} ms` };
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   } finally {
     clear(handle);
+  }
+}
+
+/**
+ * A page refused because a replica is still copying history asks this every few seconds: is it
+ * still copying? `true` while GET health says so (a copying node, or 503 `replica_syncing`);
+ * `false` once the answer changed (the baseline is complete, or the node now refuses for another
+ * reason, such as no session), so the page reloads and shows what is true now; `undefined` when
+ * nothing answered, to ask again later. Never throws.
+ */
+export async function stillCopying(fetchFn: FetchLike, base = ""): Promise<boolean | undefined> {
+  try {
+    const res = await fetchFn(`${base}${ROUTES.health}`, {
+      headers: { accept: "application/json" },
+    });
+    const body = await readJson(res).catch(() => undefined);
+    if (res.ok && isHealthResponse(body)) return body.node?.baseline === "copying";
+    const access = refusalOf(res.status, body);
+    if (access) return access.code === "replica_syncing";
+    return undefined;
+  } catch {
+    return undefined;
   }
 }

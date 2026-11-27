@@ -15,7 +15,7 @@ import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { CodeBlock } from "@/components/ui/code-block";
 import { Dialog } from "@/components/ui/dialog";
 import { toast } from "@/components/ui/toaster";
-import { useFactory, useMe } from "@/data/react";
+import { useCaps, useFactory, useMe } from "@/data/react";
 import { plural } from "@/lib/format";
 import { currentEvidence } from "@/model/approval";
 import { reasonCheck } from "@/model/decisions";
@@ -197,6 +197,7 @@ function EvidenceCardSummary({ run, current }: { run: RunDetail; current: GateEv
 export function GatesTab({ run }: { run: RunDetail }) {
   const { client } = useFactory();
   const me = useMe();
+  const caps = useCaps(run.requesterId);
   const [waiving, setWaiving] = useState<GateEvidence | null>(null);
   const hash = run.artifact?.hash;
   if (!hash) return <p className="sf-muted">No artifact, so no gates yet.</p>;
@@ -204,8 +205,8 @@ export function GatesTab({ run }: { run: RunDetail }) {
   const older = run.evidence.filter((e) => e.artifactHash !== hash);
   // A verify-only run that ended (its PR was merged or closed) has nothing left to re-verify.
   const ended = run.verifyOnly === true && ENDED.has(run.state);
-  const canRerun = client.capabilities.actions.has("rerun_gate") && !ended;
-  const canWaiveAtAll = client.capabilities.actions.has("waive");
+  const canRerun = caps.actions.has("rerun_gate") && !ended;
+  const canWaiveAtAll = caps.actions.has("waive");
   const showCard =
     run.verifyOnly === true || run.evidenceHash !== undefined || run.verifier !== undefined;
 

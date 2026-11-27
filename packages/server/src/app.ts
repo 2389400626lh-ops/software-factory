@@ -9,6 +9,7 @@ import {
   API_PREFIX,
   API_ROUTES,
   type ApiError,
+  type DirectoryAuthentication,
   EVENT_HEAD_HEADER,
   type EventId,
   type HealthResponse,
@@ -20,25 +21,47 @@ import {
   type RunActionResponse,
   type RunDetailResponse,
   type RunsResponse,
+  TEAM_API_ROUTES,
   type WorkflowsResponse,
   type WorkItemCreated,
 } from "@agentrail/contracts";
 import { type Context, Hono } from "hono";
+import type { TeamCommand } from "../../directory/src/index.ts";
+import { BlobUnavailable } from "../../sync/src/blobs.ts";
 import type { BlobStore, Coordinator, WorkItemRequest } from "../../workflow/src/contract.ts";
+import { directoryCommand } from "./directory-request.ts";
 import { blobPolicies } from "./policies.ts";
-import { isRefusal, parseAction, parseWorkItem, SHA256 } from "./requests.ts";
+import { isRecord, isRefusal, parseAction, parseWorkItem, SHA256 } from "./requests.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
 import { type SseOptions, sseHub } from "./sse.ts";
-import { notBuiltPage, serveStatic } from "./static.ts";
+import { notBuiltPage, serveStatic, signInPage } from "./static.ts";
+import {
+  actionRefusal,
+  authenticate,
+  denied,
+  directoryResponse,
+  eventAccess,
+  type Listener,
+  loginSessions,
+  meResponse,
+  nodeView,
+  resolveCaller,
+  type ServerEnv,
+  servesTls,
+  type TeamOptions,
+  viewerRights,
+} from "./team.ts";
 
 export { parseAction } from "./requests.ts";
 
 export type ActionHandler = (
   runId: string,
   request: RunActionRequest,
-) => Promise<RunActionResponse | (ApiError & { status?: number })>;
+  caller?: { actor: Principal; authenticatedBy: DirectoryAuthentication },
+) => Promise<{ ok: true } | (ApiError & { status?: number })>;
 
 export interface AppOptions {
+  team?: TeamOptions;
   source: ReadModelSource;
   version: string;
   /** The local owner, returned by GET me. */
@@ -80,8 +103,9 @@ export const SECURITY_HEADERS: Record<string, string> = {
   "permissions-policy": "camera=(), microphone=(), geolocation=()",
 };
 
-/** The response header naming the newest event id at the time a read began. */
-/** The snapshot's last event id (api.ts, EVENT_HEAD_HEADER). */
+/** A transaction-consistent diagnostic snapshot, available on the owner socket. */
+export const OWNER_SNAPSHOT_ROUTE = `${API_PREFIX}/owner/snapshot`;
+
 export const HEAD_HEADER = EVENT_HEAD_HEADER;
 
 const RUN_ID = /^r_[A-Za-z0-9]{1,40}$/;
@@ -135,9 +159,58 @@ function error(
 export function createApp(options: AppOptions) {
   const { source } = options;
   // Approval policies come from the pinned configurations the engine stored as blobs.
-  if (options.blobs) source.usePolicies?.(blobPolicies(options.blobs));
+  const team = options.team;
+  const blobs = team?.replica?.blobs ?? options.blobs;
+  if (blobs) source.usePolicies?.(blobPolicies(blobs));
   const hub = sseHub(source, options.sse);
-  const app = new Hono();
+  const app = new Hono<ServerEnv>();
+  const sessions = loginSessions(team?.now);
+
+  /** `disclosed` false: what the node is, and nothing about its log (ADR-0015's `GET health`). */
+  async function health(c: Context<ServerEnv>, disclosed = true) {
+    if (disclosed) {
+      const head = await source.head();
+      if (head) c.header(HEAD_HEADER, head);
+    }
+    // What this server handles beyond reading runs, so a client needn't probe the action routes.
+    const capabilities: NonNullable<HealthResponse["capabilities"]> = [
+      ...(options.actions ? (["verify"] as const) : []),
+      ...(options.coordinator ? (["agents"] as const) : []),
+    ];
+    const body: HealthResponse = {
+      ok: true,
+      version: options.version,
+      mode: "local",
+      capabilities: team?.replica ? [] : capabilities,
+      ...(team && (team.replica || !disclosed || c.get("caller"))
+        ? { node: c.get("node") ?? (await nodeView(team)) }
+        : {}),
+    };
+    return c.json(body);
+  }
+
+  /** The built web app's files. They hold no factory data. */
+  async function webApp(c: Context<ServerEnv>) {
+    if (!options.webDir)
+      return c.html(notBuiltPage(undefined), 404, { "cache-control": "no-cache" });
+    // The raw (still percent-encoded) path: serveStatic decodes it exactly once.
+    const result = await serveStatic(options.webDir, new URL(c.req.url).pathname);
+    if (result.status === 404 && c.req.path === "/")
+      return c.html(notBuiltPage(options.webDir), 404, { "cache-control": "no-cache" });
+    return new Response(
+      c.req.method === "HEAD" ? null : (result.body as Uint8Array<ArrayBuffer> | null),
+      {
+        status: result.status,
+        headers: result.headers,
+      },
+    );
+  }
+
+  function accessFor(c: Context<ServerEnv>) {
+    if (!team) return;
+    const cookie = c.req.header("cookie") ?? "";
+    return eventAccess(team, c.get("caller"), () => sessions.valid(cookie));
+  }
 
   app.use("*", async (c, next) => {
     await next();
@@ -148,42 +221,175 @@ export function createApp(options: AppOptions) {
       c.res.headers.set("cache-control", "no-store");
   });
 
-  // DNS rebinding: only our own loopback names, with our port.
+  // Check Host and Origin against the listener that actually accepted the connection.
   app.use("*", async (c, next) => {
     const host = c.req.header("host");
     const port = options.port();
-    if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`)
-      return error(c, 403, `host not allowed: ${host ?? "(none)"}`);
+    const listener = c.env?.listener ?? "loopback";
+    const allowed =
+      listener === "tailnet"
+        ? team?.tailnet?.hosts.includes(host ?? "")
+        : host === `127.0.0.1:${port}` ||
+          host === `localhost:${port}` ||
+          (listener === "owner_socket" && host === "localhost");
+    if (!allowed) return error(c, 403, `host not allowed: ${host ?? "(none)"}`);
     // CSRF: state-changing requests must come from our own origin.
     if (!SAFE.has(c.req.method)) {
       const origin = c.req.header("origin");
-      if (origin !== `http://${host}`)
+      if (origin !== `${servesTls(team, listener) ? "https" : "http"}://${host}`)
         return error(c, 403, `origin not allowed: ${origin ?? "(none)"}`);
     }
     await next();
   });
 
-  app.get(API_ROUTES.health, async (c) => {
-    const head = await source.head();
-    if (head) c.header(HEAD_HEADER, head);
-    // What this server handles beyond reading runs, so a client needn't probe the action routes.
-    const capabilities: NonNullable<HealthResponse["capabilities"]> = [
-      ...(options.actions ? (["verify"] as const) : []),
-      ...(options.coordinator ? (["agents"] as const) : []),
-    ];
-    const body: HealthResponse = {
-      ok: true,
-      version: options.version,
-      mode: "local",
-      capabilities,
-    };
-    return c.json(body);
+  if (team) {
+    async function changeDirectory(
+      c: Context,
+      command: TeamCommand,
+      actor: Principal,
+      authenticatedBy: DirectoryAuthentication,
+    ) {
+      if (!team?.changeDirectory) return error(c, 501, "directory changes unavailable");
+      const result = await team.changeDirectory(
+        { ...command, authenticatedBy },
+        actor,
+        c.req.header("idempotency-key") ?? randomUUID(),
+      );
+      if (!result.ok)
+        return result.error === "role_required"
+          ? denied(c, "role_required", "directory.manage")
+          : c.json({ ok: false, error: result.error, code: result.error }, 409);
+      return c.json({ ok: true }, 202);
+    }
+    app.use("*", async (c, next) => {
+      const listener = c.env?.listener ?? "loopback";
+      const directoryPost = c.req.path === TEAM_API_ROUTES.users && c.req.method === "POST";
+      const input = directoryPost ? await jsonBody(c) : undefined;
+      const initializing = input?.ok && isRecord(input.value) && input.value.kind === "initialize";
+      if (team.replica && listener === "tailnet") return denied(c, "unauthenticated");
+      const snapshot = team.replica ? undefined : await team.directory();
+      const teamMode = Boolean(team.replica || snapshot);
+      // Only the coordinator host's owner creates the directory. Once it exists, a caller is
+      // authenticated first like any other (401 without an identity) and then told it exists.
+      if (initializing && !teamMode) {
+        if (listener !== "owner_socket") return denied(c, "role_required");
+        const command = directoryCommand(input.value);
+        if (command?.kind !== "initialize")
+          return error(c, 400, "invalid directory initialization");
+        return changeDirectory(
+          c,
+          command,
+          { kind: "user", id: command.id },
+          { kind: "owner_socket" },
+        );
+      }
+      if (directoryPost && !teamMode) return error(c, 404, "no team directory");
+      if (c.req.path === TEAM_API_ROUTES.loginCode && c.req.method === "POST") {
+        if (!teamMode) return error(c, 404, "no team directory");
+        if (listener !== "owner_socket") return denied(c, "role_required");
+        return c.json(sessions.issue(options.port()));
+      }
+      if (c.req.path === TEAM_API_ROUTES.login && c.req.method === "GET") {
+        if (!teamMode) return error(c, 404, "no team directory");
+        c.header("cache-control", "no-store");
+        // ADR-0015: a `factory login` session is for a browser on this host. Over the tailnet
+        // WhoIs is the only proof, so the code isn't even looked at there.
+        if (listener !== "loopback")
+          return error(c, 404, "factory login opens a session only in a browser on this host");
+        const cookie = sessions.exchange(c.req.query("code") ?? "", servesTls(team, listener));
+        if (!cookie) return denied(c, "unauthenticated");
+        c.header("set-cookie", cookie);
+        return c.redirect("/", 303);
+      }
+      if (!teamMode) {
+        if (listener === "tailnet") return denied(c, "unauthenticated");
+        return next();
+      }
+      const read = c.req.method === "GET" || c.req.method === "HEAD";
+      const api = c.req.path === "/api" || c.req.path.startsWith("/api/");
+      const session = sessions.valid(c.req.header("cookie") ?? "");
+      // The web app's files hold no factory data. Each is answered here, never routed onward
+      // without a caller.
+      if (read && !api) {
+        // On a coordinator they need nothing, so a browser without a session loads the app, asks
+        // health and is told to run `factory login`.
+        if (!team.replica) return webApp(c);
+        // A replica answers only its owner (ADR-0013 problem 9). Anyone else gets a page saying
+        // how to sign in; the owner gets the app even while history still copies, so it can say so.
+        const owner = await authenticate(c, team, session, false);
+        return owner instanceof Response
+          ? c.html(signInPage(), 401, { "cache-control": "no-store" })
+          : webApp(c);
+      }
+      // On a coordinator, health needs nothing (ADR-0015): it says only what the node is.
+      const openHealth = !team.replica && read && c.req.path === API_ROUTES.health;
+      const auth = await authenticate(c, team, session);
+      if (auth instanceof Response) return openHealth ? health(c, false) : auth;
+      if (team.replica && c.req.path === API_ROUTES.health) {
+        const node = await team.replica.reads.node();
+        c.set("node", node);
+        // The directory itself may still be missing while the baseline copies.
+        if (node.baseline === "copying") return next();
+      }
+      const current = await team.directory();
+      const caller = resolveCaller(team, current, auth.proof, auth.via);
+      if (!caller?.view.can(caller.actor, "read"))
+        return openHealth ? health(c, false) : denied(c, "unauthenticated");
+      if (input) {
+        if (!caller.view.can(caller.actor, "directory.manage"))
+          return denied(c, "role_required", "directory.manage");
+        if (initializing)
+          return c.json(
+            { ok: false, error: "directory already initialized", code: "duplicate" },
+            409,
+          );
+        if (!input.ok) return input.response;
+        const command = directoryCommand(input.value);
+        if (!command || command.kind === "initialize")
+          return error(c, 400, "invalid directory command");
+        return changeDirectory(c, command, caller.actor, caller.proof);
+      }
+      c.set("caller", caller);
+      return next();
+    });
+
+    app.get(TEAM_API_ROUTES.users, async (c) => {
+      const caller = c.get("caller");
+      if (!caller?.snapshot) return error(c, 404, "no team directory");
+      const head = await source.head();
+      if (head) c.header(HEAD_HEADER, head);
+      return c.json(directoryResponse(caller, caller.snapshot));
+    });
+    app.get(TEAM_API_ROUTES.nodes, async (c) => {
+      const caller = c.get("caller");
+      if (!caller?.snapshot) return error(c, 404, "no team directory");
+      if (!caller.view.can(caller.actor, "runs.act_any"))
+        return denied(c, "role_required", "runs.act_any");
+      const head = await source.head();
+      if (head) c.header(HEAD_HEADER, head);
+      return c.json({ nodes: (await team.nodes?.()) ?? [] });
+    });
+  }
+
+  app.get(OWNER_SNAPSHOT_ROUTE, async (c) => {
+    if (c.env?.listener !== "owner_socket") return error(c, 404, "unknown route");
+    const caller = c.get("caller");
+    if (caller && !caller.view.can(caller.actor, "read_restricted")) return denied(c, "restricted");
+    if (!source.snapshot) return error(c, 501, "store snapshot unavailable");
+    const snapshot = await source.snapshot();
+    if (team && !(await viewerRights(team, caller))?.restricted) return denied(c, "restricted");
+    return c.json(snapshot);
   });
+
+  app.get(API_ROUTES.health, (c) => health(c));
 
   app.get(API_ROUTES.me, async (c) => {
     const head = await source.head();
     if (head) c.header(HEAD_HEADER, head);
-    return c.json(options.me satisfies MeResponse);
+    const caller = c.get("caller");
+    return c.json(
+      caller ? meResponse(caller, Boolean(team?.replica)) : (options.me satisfies MeResponse),
+    );
   });
 
   app.get(API_ROUTES.runs, async (c) => {
@@ -199,17 +405,27 @@ export function createApp(options: AppOptions) {
     const id = c.req.param("id");
     const [head, body]: [EventId | undefined, RunDetailResponse | undefined] = await Promise.all([
       source.head(),
-      RUN_ID.test(id) ? source.getRun(id, options.me) : undefined,
+      RUN_ID.test(id) ? source.getRun(id, c.get("caller")?.actor ?? options.me) : undefined,
     ]);
     if (head) c.header(HEAD_HEADER, head);
     if (!body) return error(c, 404, `unknown run: ${id}`);
+    const access = accessFor(c);
+    if (access) {
+      const events = [];
+      for (const event of body.events) {
+        const shown = await access.disclose(event);
+        if (shown === null) return denied(c, "unauthenticated");
+        if (shown) events.push(shown);
+      }
+      return c.json({ ...body, events });
+    }
     return c.json(body);
   });
 
   app.get(API_ROUTES.inbox, async (c) => {
     const [head, body]: [EventId | undefined, InboxResponse] = await Promise.all([
       source.head(),
-      source.inbox(options.me),
+      source.inbox(c.get("caller")?.actor ?? options.me),
     ]);
     if (head) c.header(HEAD_HEADER, head);
     return c.json(body);
@@ -231,7 +447,7 @@ export function createApp(options: AppOptions) {
     return c.json(body);
   });
 
-  async function events(c: Context, runId?: string) {
+  async function events(c: Context<ServerEnv>, runId?: string) {
     const raw = c.req.header("last-event-id") ?? c.req.query("lastEventId");
     let after: EventId | undefined;
     if (raw !== undefined && raw !== "") {
@@ -243,6 +459,7 @@ export function createApp(options: AppOptions) {
     const body = hub.stream(
       { ...(after === undefined ? {} : { after }), ...(runId === undefined ? {} : { runId }) },
       c.req.raw.signal,
+      accessFor(c),
     );
     return new Response(body, {
       status: 200,
@@ -269,11 +486,27 @@ export function createApp(options: AppOptions) {
     if (!parsed.ok) return parsed.response;
     const request = parseAction(parsed.value);
     if (typeof request === "string") return error(c, 400, request);
+    const caller = c.get("caller");
+    if (caller) {
+      const run = await source.getRun(id, caller.actor);
+      const refused = actionRefusal(c, caller, request, run?.run.requester);
+      if (refused) return refused;
+    }
     if (options.coordinator) {
       const key = c.req.header("idempotency-key") ?? randomUUID();
-      const result = await options.coordinator.act(id, request, options.me, key);
+      const result = caller
+        ? await options.coordinator.act(id, request, caller.actor, key, {
+            channel: "web",
+            authenticatedBy: caller.proof,
+          })
+        : await options.coordinator.act(id, request, options.me, key);
       if (!result.ok) {
         const code = result.error.code;
+        if (
+          caller &&
+          (code === "role_required" || code === "not_own_run" || code === "unauthenticated")
+        )
+          return denied(c, code);
         return error(
           c,
           isRefusal(code) ? 409 : 500,
@@ -285,21 +518,17 @@ export function createApp(options: AppOptions) {
     } else {
       if (!options.actions || request.kind !== "rerun_gate")
         return error(c, 501, "this run action is not available in this mode");
-      const result = await options.actions(id, request);
+      const result = caller
+        ? await options.actions(id, request, { actor: caller.actor, authenticatedBy: caller.proof })
+        : await options.actions(id, request);
       if (!result.ok)
-        return error(
-          c,
-          result.code ? 409 : (("status" in result ? result.status : undefined) ?? 409),
-          result.error,
-          {},
-          result.code,
-        );
+        return error(c, result.code ? 409 : (result.status ?? 409), result.error, {}, result.code);
     }
     return c.json({ ok: true } satisfies RunActionResponse, 202);
   });
 
   app.get(API_ROUTES.workItems, async (c) => {
-    if (!options.coordinator)
+    if (!options.coordinator && !team?.replica)
       return error(c, 501, "work item handling is not available in this mode");
     // Both projection reads run in the same turn before a writer can append.
     const [head, body] = await Promise.all([source.head(), source.listWorkItems()]);
@@ -307,7 +536,10 @@ export function createApp(options: AppOptions) {
     return c.json(body);
   });
 
-  async function workItem(c: Context, estimate: boolean) {
+  async function workItem(c: Context<ServerEnv>, estimate: boolean) {
+    const caller = c.get("caller");
+    if (caller && !caller.view.can(caller.actor, "work_items.create"))
+      return denied(c, "role_required", "work_items.create");
     const parsed = await jsonBody(c);
     if (!parsed.ok) return parsed.response;
     const form = parseWorkItem(parsed.value);
@@ -322,7 +554,7 @@ export function createApp(options: AppOptions) {
     const request: WorkItemRequest = {
       ...form,
       source: { type: "factory.web", deliveryId: randomUUID() },
-      requester: options.me,
+      requester: caller?.actor ?? options.me,
       dedupeKey: `web:${dedupeKey}`,
     };
     if (estimate) {
@@ -353,10 +585,22 @@ export function createApp(options: AppOptions) {
       SHA256.exec(hash)?.[0] === hash && source.referencesBlob(hash),
     ]);
     if (head) c.header(HEAD_HEADER, head);
-    if (!options.blobs) return error(c, 501, "blobs are not available in this mode");
+    if (!blobs) return error(c, 501, "blobs are not available in this mode");
     if (!referenced) return error(c, 404, "unknown blob");
-    const blob = await options.blobs.get(hash);
+    const caller = c.get("caller");
+    async function refusal() {
+      if (!team) return;
+      const rights = await viewerRights(team, caller);
+      if (!rights) return denied(c, "unauthenticated");
+      if (!rights.restricted && ((await source.restrictedBlob?.(hash)) ?? true))
+        return denied(c, "restricted");
+    }
+    const before = await refusal();
+    if (before) return before;
+    const blob = await blobs.get(hash);
     if (!blob || !(await source.referencesBlob(hash))) return error(c, 404, "unknown blob");
+    const after = await refusal();
+    if (after) return after;
     const headers = new Headers({
       "content-type": blobMediaType(blob.mediaType),
       "content-security-policy": "sandbox",
@@ -381,6 +625,13 @@ export function createApp(options: AppOptions) {
     [API_ROUTES.workflows, "GET, HEAD"],
     [API_ROUTES.blob, "GET, HEAD"],
   ];
+  if (team)
+    allowed.push(
+      [TEAM_API_ROUTES.users, "GET, HEAD, POST"],
+      [TEAM_API_ROUTES.nodes, "GET, HEAD"],
+      [TEAM_API_ROUTES.loginCode, "POST"],
+      [TEAM_API_ROUTES.login, "GET"],
+    );
   for (const [route, allow] of allowed)
     app.all(route, (c) => error(c, 405, `method not allowed: ${c.req.method}`, { allow }));
 
@@ -388,32 +639,20 @@ export function createApp(options: AppOptions) {
   app.all(`${API_PREFIX}/*`, (c) => error(c, 404, `no such route: ${c.req.method} ${c.req.path}`));
   app.all("/api/*", (c) => error(c, 404, `no such route: ${c.req.method} ${c.req.path}`));
 
-  app.on(["GET", "HEAD"], "*", async (c) => {
-    if (!options.webDir)
-      return c.html(notBuiltPage(undefined), 404, { "cache-control": "no-cache" });
-    // The raw (still percent-encoded) path: serveStatic decodes it exactly once.
-    const result = await serveStatic(options.webDir, new URL(c.req.url).pathname);
-    if (result.status === 404 && c.req.path === "/")
-      return c.html(notBuiltPage(options.webDir), 404, { "cache-control": "no-cache" });
-    return new Response(
-      c.req.method === "HEAD" ? null : (result.body as Uint8Array<ArrayBuffer> | null),
-      {
-        status: result.status,
-        headers: result.headers,
-      },
-    );
-  });
+  app.on(["GET", "HEAD"], "*", (c) => webApp(c));
 
   app.all("*", (c) => error(c, 405, `method not allowed: ${c.req.method}`, { allow: "GET, HEAD" }));
 
   app.onError((err, c) => {
-    console.error("factory server: unhandled error", err);
+    if (err instanceof BlobUnavailable) return error(c, 503, "blob unavailable from coordinator");
+    console.error("factory server: unhandled error");
     return error(c, 500, "internal error");
   });
 
   return {
     app,
-    fetch: (request: Request) => app.fetch(request),
+    fetch: (request: Request) => app.fetch(request, { listener: "loopback" }),
+    fetchOn: (listener: Listener) => (request: Request) => app.fetch(request, { listener }),
     /** Open SSE streams. */
     streams: () => hub.size(),
     /** Ends every SSE stream; call before closing the socket. */

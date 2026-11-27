@@ -130,6 +130,16 @@ export function maySteer(r: AgentRun, actor: Principal): boolean {
   return [r.workItem.requester, r.run.initiator, OWNER].some((p) => p?.id === actor.id);
 }
 
+/** The key of the effect a run blocked as `outcome_unknown` waits on, from its last block. */
+export function unknownEffect(r: AgentRun): string | undefined {
+  for (let i = r.events.length - 1; i >= 0; i--) {
+    const e = r.events[i];
+    if (e?.type === "run.status_changed" && e.payload.to === "blocked")
+      return e.payload.blocked?.effect;
+  }
+  return undefined;
+}
+
 /** The engine refuses `retry` on a gate failure, except after the merge (`verify_live`). */
 export function retryRefusal(r: AgentRun): string | undefined {
   if (r.run.blocked?.reason !== "gate_failed") return undefined;
@@ -359,6 +369,30 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
           return refuse("not_applicable", "Only a blocked run can be tried again");
         const no = retryRefusal(r);
         if (no) return refuse("not_applicable", no);
+        if (r.run.blocked?.reason === "needs_connection") {
+          // P2-24: a retry rechecks the connections now; the attempt starts once they are there
+          const stage = r.run.currentStage ?? "implement";
+          setStatus(r, "queued", {
+            reason: "checking_connections",
+            detail: `Checking the connections ${stage} needs.`,
+            stage: { id: stage, attempt: 1 },
+          });
+          r.run.reason = "checking_connections";
+          r.run.detail = `Checking the connections ${stage} needs.`;
+          return { ok: true };
+        }
+        if (r.run.blocked?.reason === "outcome_unknown") {
+          // ADR-0018: the stored effect again, under its own key, after a lookup
+          const key = unknownEffect(r);
+          if (q.effect !== undefined && q.effect !== key)
+            return refuse("not_applicable", "That isn't the effect this run is blocked on");
+          setStatus(r, "queued");
+          r.run.detail = `Looking up ${key ?? "the effect"} first, then trying it again under the same key`;
+          r.run.stages = rail(r.run.currentStage ?? "open_pr", "pending", {
+            skipPlan: r.run.riskTier === "low",
+          });
+          return { ok: true };
+        }
         setStatus(r, "queued");
         r.run.detail = "Queued to try again";
         r.run.stages = rail(r.run.currentStage ?? "implement", "pending", {
@@ -597,20 +631,35 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
           mine: owner.id === viewer.id,
           why: r.run.detail ?? r.run.blocked.reason,
           since: r.run.waiting?.since ?? r.run.updatedAt,
-          // Only what the engine accepts: a gate failure takes guidance or a waiver, not a retry
-          actions: retryRefusal(r)
-            ? [
-                { id: "guide", label: "Guide", primary: true },
-                { id: "waive", label: "Waive" },
-                { id: "cancel", label: "Cancel" },
-                { id: "open", label: "Open" },
-              ]
-            : [
-                { id: "retry", label: "Try again", primary: true },
-                { id: "guide", label: "Guide" },
-                { id: "cancel", label: "Cancel" },
-                { id: "open", label: "Open" },
-              ],
+          // Only what the engine accepts: a gate failure takes guidance or a waiver, not a retry;
+          // a missing connection is connected (`factory connect`), then checked again
+          actions:
+            r.run.blocked.reason === "needs_connection"
+              ? [
+                  { id: "retry", label: "Check again", primary: true },
+                  { id: "cancel", label: "Cancel" },
+                  { id: "open", label: "Open" },
+                ]
+              : retryRefusal(r)
+                ? [
+                    { id: "guide", label: "Guide", primary: true },
+                    { id: "waive", label: "Waive" },
+                    { id: "cancel", label: "Cancel" },
+                    { id: "open", label: "Open" },
+                  ]
+                : [
+                    {
+                      id: "retry",
+                      label:
+                        r.run.blocked.reason === "outcome_unknown"
+                          ? "Check, then retry"
+                          : "Try again",
+                      primary: true,
+                    },
+                    { id: "guide", label: "Guide" },
+                    { id: "cancel", label: "Cancel" },
+                    { id: "open", label: "Open" },
+                  ],
           blocked: r.run.blocked,
         };
         out.push(item);

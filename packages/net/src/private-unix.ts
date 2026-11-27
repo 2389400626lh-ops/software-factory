@@ -1,6 +1,26 @@
 import { chmod, mkdtemp, rm } from "node:fs/promises";
 import { createServer, type RequestListener } from "node:http";
+import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
+
+/**
+ * The longest socket path this places: macOS caps a Unix socket's path at 104 bytes (Linux at
+ * 108), counting the terminating NUL.
+ */
+const MAX_SOCKET_PATH = 100;
+/** `fn-` and `mkdtemp`'s six characters, the separator, and `http.sock`. */
+const SUFFIX = "/fn-XXXXXX/http.sock".length;
+
+/**
+ * Where the listener's private directory goes: in the state directory, or, when that would make
+ * the socket's path too long, under the system's temp directory (then `/tmp`). The directory is
+ * still made with a random name and mode 0700, so only its owner reaches the socket.
+ */
+function base(stateDir: string): string {
+  for (const dir of [stateDir, tmpdir(), "/tmp"])
+    if (Buffer.byteLength(dir) + SUFFIX <= MAX_SOCKET_PATH) return dir;
+  throw new Error(`no directory gives a socket path under ${MAX_SOCKET_PATH} bytes`);
+}
 
 export interface PrivateUnixListener {
   target: `unix:/${string}`;
@@ -14,7 +34,7 @@ export async function listenPrivateUnix(
 ): Promise<PrivateUnixListener> {
   if (!isAbsolute(stateDir))
     throw new Error("private Unix listener requires an absolute state dir");
-  const dir = await mkdtemp(join(stateDir, "fn-"));
+  const dir = await mkdtemp(join(base(stateDir), "fn-"));
   const socket = join(dir, "http.sock");
   const server = createServer(handle);
   let closing: Promise<void> | undefined;

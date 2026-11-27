@@ -53,7 +53,9 @@ export type Outcome =
   | "refused_model"
   | "refused_budget"
   | "refused_body"
-  | "refused_unconfigured";
+  | "refused_unconfigured"
+  /** For now: the run's spend can't be recorded or checked, or the proxy is stopping (503). */
+  | "refused_unavailable";
 
 /**
  * Where a charged usage figure came from.

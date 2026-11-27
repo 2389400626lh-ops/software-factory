@@ -37,6 +37,11 @@ describe("worker data plane", () => {
     expect(providers).toEqual(new Set(DATA_PLANE.modelProviders));
     expect(services).toEqual(new Set(DATA_PLANE.gitServices));
     expect(fixture.cases).toContainEqual({ method: "GET", path: "/git/sessions", target: null });
+    expect(fixture.cases).toContainEqual({
+      method: "GET",
+      path: "/git/gs:run-1.implement:1/test-secret/info/refs?service=git-upload-pack",
+      target: "/gs:run-1.implement:1/test-secret/info/refs?service=git-upload-pack",
+    });
   });
 
   it("rewrites the Git origin and adds the relay's git prefix", () => {

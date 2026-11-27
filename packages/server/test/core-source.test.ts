@@ -169,3 +169,31 @@ describe("coreSource over a SQLite event log", () => {
     }
   });
 });
+
+it("the server writer shares the workflow coordinator's bound core identity", async () => {
+  const store = await openSqlite(sqliteOpen, ":memory:");
+  try {
+    const identity = { coordinator: "factory", key: "test-key-factory" };
+    const options = { node: "local", identity };
+    const writer = await coreSource(store, options);
+    await writer.append(keyed(demo().seed.slice(0, 1), "first"));
+    const same = await coreSource(store, options);
+    await same.append(keyed(demo().seed.slice(1, 2), "second"));
+    const other = await coreSource(store, {
+      ...options,
+      identity: { ...identity, key: "test-key-other" },
+    });
+    await expect(other.append(keyed(demo().seed.slice(2, 3), "other"))).rejects.toThrow(
+      "not-authority",
+    );
+    const app = createApp({ source: same, me: OWNER, port: () => PORT, version: "test" });
+    const req = new Request(`http://localhost:${PORT}/api/v0/owner/snapshot`, {
+      headers: { host: `localhost:${PORT}` },
+    });
+    expect((await app.fetch(req)).status).toBe(404);
+    expect(await (await app.fetchOn("owner_socket")(req)).json()).toEqual(await same.snapshot());
+    expect((await same.snapshot()).events).toHaveLength(2);
+  } finally {
+    await store.close();
+  }
+});

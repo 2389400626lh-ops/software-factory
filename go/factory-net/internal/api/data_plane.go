@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/agentrail-co/software-factory/go/factory-net/internal/relay"
@@ -21,6 +22,7 @@ const factoryCapability = "agentrail.dev/cap/factory"
 type DataPlaneRequest struct {
 	Port        int    `json:"port"`
 	ModelTarget string `json:"modelTarget"`
+	Owner       string `json:"owner,omitempty"`
 }
 
 func (s *Server) handleDataPlane(w http.ResponseWriter, r *http.Request) {
@@ -44,32 +46,77 @@ func (s *Server) handleDataPlane(w http.ResponseWriter, r *http.Request) {
 	if !s.running(w, r.Context()) {
 		return
 	}
-	if err := s.startDataPlane(req, model); err != nil {
+	created, err := s.startDataPlane(req, model)
+	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, req)
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, req)
 }
 
-func (s *Server) startDataPlane(req DataPlaneRequest, model *target) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closing || s.dataPlane != nil || s.exposed[req.Port] != nil {
-		return &apiError{http.StatusConflict, CodeConflict, "data plane is already active, port is in use, or server is closing"}
-	}
-	ln, err := s.tn.Listen(":" + strconv.Itoa(req.Port))
-	if err != nil {
-		return &apiError{http.StatusConflict, CodeConflict, "could not bind data-plane tailnet port: " + err.Error()}
-	}
-	h := relay.DataPlane(
+// planeHandler serves the data plane's current routes, so a coordinator that starts the data
+// plane again (after a restart, with factory-net still running) can point it at its model proxy
+// without dropping the listener or a grant.
+type planeHandler struct{ h atomic.Pointer[http.Handler] }
+
+func (p *planeHandler) set(h http.Handler) { p.h.Store(&h) }
+
+func (p *planeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	(*p.h.Load()).ServeHTTP(w, r)
+}
+
+// Caller holds s.mu.
+func (s *Server) dataPlaneRoutes(model *target) http.Handler {
+	return relay.DataPlane(
 		relay.Upstream{Origin: model.origin, Socket: model.unix},
 		relay.Upstream{Origin: &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(s.gitDataPort))}},
 		s.dataGrantFor,
 	)
+}
+
+// startDataPlane opens the data plane, or reconciles the one already open: the data plane is the
+// coordinator's, and a coordinator that restarted while factory-net kept running asks for it
+// again (P2-R2a H3). On the same port its model target is replaced in place; on another port the
+// new one is bound before the old one closes. Either way the grants stay, on their own deadlines,
+// for the workers whose leases outlived the restart. It reports whether it opened a new one.
+func (s *Server) startDataPlane(req DataPlaneRequest, model *target) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.revocationLoadErr != nil {
+		return false, &apiError{http.StatusServiceUnavailable, CodeUnavailable, "data-plane revocations are unavailable"}
+	}
+	if s.closing {
+		return false, &apiError{http.StatusConflict, CodeConflict, "server is closing"}
+	}
+	old := s.dataPlane
+	if old != nil && old.owner != req.Owner {
+		return false, &apiError{http.StatusConflict, CodeConflict, "the data plane belongs to another coordinator"}
+	}
+	if old != nil && old.info.Port == req.Port {
+		old.plane.set(s.dataPlaneRoutes(model))
+		old.info.Target = req.ModelTarget
+		s.logf("data plane: tailnet port %d kept, model target replaced", req.Port)
+		return false, nil
+	}
+	if s.exposed[req.Port] != nil {
+		return false, &apiError{http.StatusConflict, CodeConflict, "data-plane port is exposed already"}
+	}
+	ln, err := s.tn.Listen(":" + strconv.Itoa(req.Port))
+	if err != nil {
+		return false, &apiError{http.StatusConflict, CodeConflict, "could not bind data-plane tailnet port: " + err.Error()}
+	}
+	plane := &planeHandler{}
+	plane.set(s.dataPlaneRoutes(model))
 	e := &exposure{
-		info: Exposure{Port: req.Port},
-		ln:   ln,
-		srv:  &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, ErrorLog: log.New(io.Discard, "", 0)},
+		info:  Exposure{Port: req.Port, Target: req.ModelTarget},
+		ln:    ln,
+		srv:   &http.Server{Handler: plane, ReadHeaderTimeout: 10 * time.Second, ErrorLog: log.New(io.Discard, "", 0)},
+		plane: plane,
+		owner: req.Owner,
 	}
 	s.dataPlane = e
 	go func() {
@@ -77,7 +124,13 @@ func (s *Server) startDataPlane(req DataPlaneRequest, model *target) error {
 			s.logf("data-plane listener stopped: %v", err)
 		}
 	}()
-	return nil
+	if old != nil {
+		_ = old.srv.Close()
+		_ = old.ln.Close()
+		s.logf("data plane: moved from tailnet port %d to %d", old.info.Port, req.Port)
+		return false, nil
+	}
+	return true, nil
 }
 
 func (s *Server) workerPeerID(r *http.Request) string {
@@ -100,12 +153,12 @@ func (s *Server) workerPeerID(r *http.Request) string {
 	return ""
 }
 
-func (s *Server) stopDataPlane() bool {
+func (s *Server) stopDataPlane() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.dataPlane
 	if e == nil {
-		return false
+		return &apiError{http.StatusNotFound, CodeNotFound, "data plane is not active"}
 	}
 	_ = e.srv.Close()
 	_ = e.ln.Close()
@@ -113,12 +166,18 @@ func (s *Server) stopDataPlane() bool {
 	for _, g := range s.grants {
 		s.removeDataGrant(g)
 	}
-	return true
+	if !s.closing {
+		if err := s.saveGrantRevocations(); err != nil {
+			s.logf("save data-plane revocations: %v", err)
+			return &apiError{http.StatusServiceUnavailable, CodeUnavailable, "could not persist data-plane revocations"}
+		}
+	}
+	return nil
 }
 
 func (s *Server) handleStopDataPlane(w http.ResponseWriter, _ *http.Request) {
-	if !s.stopDataPlane() {
-		writeError(w, http.StatusNotFound, CodeNotFound, "data plane is not active")
+	if err := s.stopDataPlane(); err != nil {
+		writeAPIError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

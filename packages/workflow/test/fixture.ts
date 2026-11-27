@@ -34,6 +34,7 @@ import {
   simpleApprovalPolicies,
   simpleBudgetPolicy,
   type TriageResult,
+  type WorkflowEngineOptions,
   type WorkItemRequest,
   workflowEngine,
 } from "../src/index.ts";
@@ -130,6 +131,8 @@ export type SetupOptions = {
   effectRetries?: { max: number; backoffMs: number };
   /** Phase 2 scheduler options (the dispatcher's access, an in-process worker or none). */
   scheduler?: Partial<SchedulerOptions>;
+  /** Phase 2 engine options (the connection preflight, the team's directory). */
+  engine?: Partial<WorkflowEngineOptions>;
 };
 
 export async function setup(options: SetupOptions = {}) {
@@ -155,6 +158,7 @@ export async function setup(options: SetupOptions = {}) {
         ? options.describeChange(clock)
         : (options.change ?? { paths: ["src/parser.ts"], linesChanged: 12, filesChanged: 1 }),
     clock: () => clock.now,
+    ...options.engine,
   });
   const executor = scriptedExecutor({
     blobs,

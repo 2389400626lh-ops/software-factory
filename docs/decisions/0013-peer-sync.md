@@ -190,6 +190,7 @@ HTTP/1.1. Bodies are JSON (UTF-8), except blob bytes and a stub's commit bytes. 
 
 | What happens | What the protocol does |
 | --- | --- |
+| A tailnet replica starts while factory-net can't name this node | It serves a whole copy to its owner under the name it joined with, and sends nothing until factory-net is back under that name. A first or partial copy, and `--rebuild`, wait for the tailnet (P2-F37). The copy keeps the time of its last whole page in its store, so the banner shows its real age after an offline start; `--rebuild` clears it (P2-F42) |
 | A maintainer's laptop replica goes offline or sleeps | It keeps serving reads to its owner from its log; the banner shows `syncedAt`. On reconnect it resumes from its last commit, whatever the gap |
 | A laptop worker goes offline mid-run | ADR-0014: it stops at its local lease deadline; its grants lapse on their own clocks; the coordinator reclaims the attempt after the TTL; a late report is refused and recorded as a conflict if another lease ran |
 | The coordinator restarts | Commits are durable, so every replica's last commit stays valid. Long-polls fail and retry with backoff. Nothing is lost: replicas only read |

@@ -20,11 +20,12 @@ import (
 )
 
 var (
-	ErrInvalid  = errors.New("invalid session scope, upstream, credential or expiry")
-	ErrMissing  = errors.New("git session not found or expired")
-	ErrConflict = errors.New("this stage attempt already has a different git session")
-	ErrDocker   = errors.New("docker bridge gateway unavailable")
-	ErrExpiry   = errors.New("git session expiry must stay between its current expiry and its original cap")
+	ErrInvalid            = errors.New("invalid session scope, upstream, credential or expiry")
+	ErrMissing            = errors.New("git session not found or expired")
+	ErrConflict           = errors.New("git session id or stage attempt conflicts with an existing session")
+	ErrDocker             = errors.New("docker bridge gateway unavailable")
+	ErrExpiry             = errors.New("git session expiry must stay between its current expiry and its original cap")
+	ErrRevocationCapacity = errors.New("git session revocation capacity reached")
 )
 
 type Stage struct {
@@ -38,6 +39,7 @@ type Credential struct {
 	ExpiresAt int64  `json:"expiresAt"`
 }
 type Request struct {
+	ID        *string  `json:"id,omitempty"`
 	RunID     string   `json:"runId"`
 	Stage     Stage    `json:"stage"`
 	Repo      string   `json:"repo"`
@@ -75,6 +77,8 @@ type session struct {
 	receiveMu     sync.Mutex
 	ctx           context.Context
 	cancel        context.CancelFunc
+	attempt       attempt
+	repo          string
 	upstream      string
 	refs          []string
 	reach         string
@@ -95,9 +99,21 @@ type registry struct {
 	mu       sync.Mutex
 	sessions map[string]*session
 	attempts map[attempt]*session
+	revoked  map[string]*time.Timer
 }
 
+const (
+	// Six-hour lease cap plus the coordinator's ten-minute slack.
+	unknownSessionRevocationTTL = 6*time.Hour + 10*time.Minute
+	maxSessionRevocations       = 4096
+)
+
 var component = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]*$`)
+var sessionID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
+func ValidSessionID(id string) bool {
+	return id != "." && id != ".." && sessionID.MatchString(id)
+}
 
 func validRef(ref string) bool {
 	if !utf8.ValidString(ref) || !strings.HasPrefix(ref, "refs/") || len(ref) > 1024 || strings.ContainsAny(ref, " ~^:?*[\\") || strings.Contains(ref, "..") || strings.Contains(ref, "@{") || strings.HasSuffix(ref, ".") {
@@ -123,7 +139,7 @@ func validCredential(c Credential) bool {
 func validRequest(r Request) bool {
 	owner, repo, ok := strings.Cut(r.Repo, "/")
 	if !ok || !component.MatchString(owner) || !component.MatchString(repo) || !component.MatchString(r.RunID) || !component.MatchString(r.Stage.ID) || r.Stage.Attempt < 1 || r.Stage.Iteration < 0 ||
-		r.ExpiresAt <= time.Now().UnixMilli() || !validCredential(r.Credential) || (r.Reach != "docker" && r.Reach != "loopback") {
+		(r.Reach != "docker" && r.Reach != "loopback") {
 		return false
 	}
 	u, err := url.Parse(r.Upstream)
@@ -149,6 +165,13 @@ func randomKey(n int) string {
 }
 
 func (p *Proxy) Open(r Request) (Remote, error) {
+	id := ""
+	if r.ID != nil {
+		id = *r.ID
+		if !ValidSessionID(id) {
+			return Remote{}, ErrInvalid
+		}
+	}
 	if r.MaxExpiresAt == 0 {
 		r.MaxExpiresAt = r.ExpiresAt
 	}
@@ -158,36 +181,57 @@ func (p *Proxy) Open(r Request) (Remote, error) {
 	if !validRequest(r) {
 		return Remote{}, ErrInvalid
 	}
-	addr, err := p.address(r.Reach)
-	if err != nil {
-		return Remote{}, err
-	}
+
+	key := attempt{r.RunID, r.Stage}
+	refs := slices.Clone(r.PushRefs)
+	slices.Sort(refs)
+	refs = slices.Compact(refs)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.ctx.Err() != nil {
 		return Remote{}, ErrMissing
 	}
-	key := attempt{r.RunID, r.Stage}
-	refs := slices.Clone(r.PushRefs)
-	slices.Sort(refs)
-	refs = slices.Compact(refs)
 	now := time.Now()
-	if now.UnixMilli() >= r.ExpiresAt {
-		return Remote{}, ErrInvalid
+	existing := p.sessions[id]
+	if p.revoked[id] != nil || existing != nil && !existing.live(now) {
+		return Remote{}, ErrConflict
 	}
-	if s := p.attempts[key]; s != nil && s.live(now) {
-		if s.upstream != r.Upstream || s.reach != r.Reach || !slices.Equal(s.refs, refs) || s.initialExpiry != r.ExpiresAt || s.maxExpiresAt != r.MaxExpiresAt {
+	if existing == nil {
+		existing = p.attempts[key]
+		if existing != nil && !existing.live(now) {
+			existing = nil
+		}
+	}
+	if existing != nil {
+		if (id != "" && id != existing.remote.ID) || existing.attempt != key || existing.repo != r.Repo ||
+			existing.upstream != r.Upstream || existing.reach != r.Reach || !slices.Equal(existing.refs, refs) ||
+			existing.initialExpiry != r.ExpiresAt || existing.maxExpiresAt != r.MaxExpiresAt {
 			return Remote{}, ErrConflict
 		}
-		if r.Credential.ExpiresAt >= s.credential.ExpiresAt {
-			s.credential = r.Credential
+		if !validCredential(r.Credential) {
+			return Remote{}, ErrInvalid
 		}
-		return s.remote, nil
+		if r.Credential.ExpiresAt >= existing.credential.ExpiresAt {
+			existing.credential = r.Credential
+		}
+		return existing.remote, nil
 	}
-	id, secret := randomKey(16), randomKey(32)
+	if now.UnixMilli() >= r.ExpiresAt || !validCredential(r.Credential) {
+		return Remote{}, ErrInvalid
+	}
+	addr, err := p.address(r.Reach)
+	if err != nil {
+		return Remote{}, err
+	}
+	if id == "" {
+		for id == "" || p.sessions[id] != nil || p.revoked[id] != nil {
+			id = randomKey(16)
+		}
+	}
+	secret := randomKey(32)
 	ctx, cancel := context.WithCancel(p.ctx)
 	remote := Remote{id, "http://" + addr + "/" + id + "/" + secret, r.ExpiresAt}
-	s := &session{ctx: ctx, cancel: cancel, upstream: r.Upstream, refs: refs, reach: r.Reach, secret: secret, remote: remote, credential: r.Credential,
+	s := &session{ctx: ctx, cancel: cancel, attempt: key, repo: r.Repo, upstream: r.Upstream, refs: refs, reach: r.Reach, secret: secret, remote: remote, credential: r.Credential,
 		initialExpiry: r.ExpiresAt, maxExpiresAt: r.MaxExpiresAt, deadline: now.Add(time.UnixMilli(r.ExpiresAt).Sub(now))}
 	p.sessions[id], p.attempts[key] = s, s
 	s.timer = time.AfterFunc(time.Until(s.deadline), func() {
@@ -199,8 +243,7 @@ func (p *Proxy) Open(r Request) (Remote, error) {
 			s.cancel()
 		}
 	})
-	// Keep evidence from expired or revoked sessions on the management
-	// socket for up to one hour.
+	// Preserve evidence for one hour and reserve named IDs through their cap.
 	context.AfterFunc(ctx, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -212,7 +255,13 @@ func (p *Proxy) Open(r Request) (Remote, error) {
 			delete(p.attempts, key)
 		}
 		if p.ctx.Err() == nil && p.sessions[id] == s {
-			time.AfterFunc(time.Hour, func() { p.mu.Lock(); delete(p.sessions, id); p.mu.Unlock() })
+			time.AfterFunc(max(time.Hour, time.Until(time.UnixMilli(s.maxExpiresAt))), func() {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				if p.sessions[id] == s {
+					delete(p.sessions, id)
+				}
+			})
 		}
 	})
 	return remote, nil
@@ -247,6 +296,10 @@ func (p *Proxy) Freeze(ctx context.Context, id string) error {
 	if s == nil {
 		p.mu.Unlock()
 		return ErrMissing
+	}
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return err
 	}
 	s.frozen = true
 	inFlight := s.pushInFlight
@@ -311,12 +364,34 @@ func (p *Proxy) Pushes(id string) ([]Push, error) {
 	return records, nil
 }
 
-func (p *Proxy) Revoke(id string) {
+func (p *Proxy) Revoke(id string) error {
+	if !ValidSessionID(id) {
+		return ErrInvalid
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if s := p.sessions[id]; s != nil {
 		s.cancel()
+		return nil
 	}
+	if p.ctx.Err() != nil {
+		return ErrMissing
+	}
+	if p.revoked[id] != nil {
+		return nil
+	}
+	if len(p.revoked) >= maxSessionRevocations {
+		return ErrRevocationCapacity
+	}
+	if p.revoked == nil {
+		p.revoked = make(map[string]*time.Timer)
+	}
+	p.revoked[id] = time.AfterFunc(unknownSessionRevocationTTL, func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		delete(p.revoked, id)
+	})
+	return nil
 }
 
 func (p *Proxy) authenticate(id, secret string, bridge bool) *session {

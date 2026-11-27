@@ -15,7 +15,7 @@ import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/components/ui/toaster";
 import { NOT_AVAILABLE } from "@/data/client";
-import { useFactory, useMe, useNow, useRuns } from "@/data/react";
+import { useCaps, useFactory, useMe, useNow, useRuns } from "@/data/react";
 import { minutes, money, plural, relative } from "@/lib/format";
 import { checkBulkApprove } from "@/model/bulk";
 import { phaseOf, retryable, runStateLabel } from "@/model/phase";
@@ -192,7 +192,8 @@ function Table({ runs, now }: { runs: RunSummary[]; now: number }) {
   useEffect(() => setSelected([]), [version]);
 
   const chosen = runs.filter((r) => selected.includes(r.id));
-  const caps = client.capabilities;
+  // Bulk actions: what this viewer may do on runs in general; the server re-checks each run
+  const caps = useCaps();
   const bulk = caps.bulkApprove
     ? checkBulkApprove(chosen, me)
     : { ok: false as const, reasons: [NOT_AVAILABLE], rowProblems: {} };

@@ -25,6 +25,23 @@ export interface ProxyOptions {
   defaultMaxOutputTokens?: number;
   /** Rough size of a token in request bytes, used to reserve input budget. Default 3. */
   bytesPerToken?: number;
+  /**
+   * Whether a lease token's lease is still live (ADR-0018): asked on every request a lease token
+   * makes, after its lookup, from the coordinator's lease table. False refuses the request as an
+   * expired token would be (401). A token's own revocation and expiry are checked again,
+   * synchronously, just before the request is sent.
+   */
+  live?: (lease: { runId: string; leaseId: string }) => boolean | Promise<boolean>;
+  /**
+   * Whether a token's run must wait to spend: asked after its lookup (and `live`), before anything
+   * is read or set aside. A reason refuses the request with a 503, which clients retry; undefined
+   * lets it on. Asked with no run for a token the registry doesn't know, where a reason is what
+   * the caller is told instead of a 401. `factory up --serve-workers` holds a run it restored after
+   * a restart here until its account has been checked against its recorded spend (P2-R2d N2), and
+   * every lease token while its spend ledger is damaged (N1). The registry refuses a held run's
+   * reservation too (`holdRun`), synchronously, just before the request is sent.
+   */
+  held?: (runId: string | undefined) => string | undefined | Promise<string | undefined>;
 }
 
 interface Route {
@@ -190,7 +207,9 @@ function chargeFor(
  * and Bun. `serveProxy` in server.ts wraps it in an HTTP listener.
  *
  * What it does for each request:
- * 1. Reads the run token from `x-api-key` or `Authorization: Bearer` and looks it up.
+ * 1. Reads the run token from `x-api-key` or `Authorization: Bearer` and looks it up. A lease's
+ *    token is also checked against the live lease table (`live`), and a run its caller holds
+ *    (`held`) waits, or is refused with a 503.
  * 2. Checks the provider, the path and the model against the run's grant.
  * 3. Reserves budget for the worst case, or refuses. The reservation re-checks that the run is
  *    still alive, and nothing is awaited between it and sending the request.
@@ -205,6 +224,15 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
   const maxBody = opts.maxBodyBytes ?? 32 * 1024 * 1024;
   const defaultOut = opts.defaultMaxOutputTokens ?? 16_384;
   const bytesPerToken = opts.bytesPerToken ?? 3;
+  /** `held`'s answer. One that can't be had holds the run: nothing is spent unchecked. */
+  const heldFor = async (runId: string | undefined): Promise<string | undefined> => {
+    if (!opts.held) return undefined;
+    try {
+      return await opts.held(runId);
+    } catch (error) {
+      return `the proxy can't tell whether this run may spend: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  };
 
   return async function handle(req: Request): Promise<Response> {
     const started = now();
@@ -242,11 +270,34 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     }
     const found = await opts.registry.lookup(token);
     if (!found.ok) {
+      const held = found.reason === "unknown" ? await heldFor(undefined) : undefined;
+      if (held !== undefined) {
+        record({ status: 503, outcome: "refused_unavailable", provider });
+        return jsonError(503, "api_error", held);
+      }
       record({ runId: found.runId ?? null, status: 401, outcome: "refused_auth", provider });
       return jsonError(401, "authentication_error", "invalid or expired run token");
     }
     const { runId, grant } = found;
     const base = { runId, provider };
+    if (found.lease) {
+      let live = false;
+      try {
+        live = opts.live ? await opts.live({ runId, leaseId: found.lease.leaseId }) : true;
+      } catch {
+        // A lease table that can't be read vouches for nothing.
+        live = false;
+      }
+      if (!live) {
+        record({ ...base, status: 401, outcome: "refused_auth" });
+        return jsonError(401, "authentication_error", "invalid or expired run token");
+      }
+    }
+    const held = await heldFor(runId);
+    if (held !== undefined) {
+      record({ ...base, status: 503, outcome: "refused_unavailable" });
+      return jsonError(503, "api_error", held);
+    }
 
     if (!grant.providers.includes(provider)) {
       record({ ...base, status: 403, outcome: "refused_provider" });
@@ -300,8 +351,14 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
           Math.ceil(raw.byteLength / bytesPerToken),
           requestedOutput(parsed, defaultOut),
           provider,
+          found.lease?.id,
         );
         if (!reserved.ok) {
+          if (reserved.code === "unavailable") {
+            // Nothing is sent that the run's account couldn't record (H6), or while it is held.
+            record({ ...base, model, status: 503, outcome: "refused_unavailable" });
+            return jsonError(503, "api_error", reserved.reason);
+          }
           if (reserved.code !== "budget") {
             // Revoked or expired while the body was being read: same answer as at the door.
             record({ ...base, model, status: 401, outcome: "refused_auth" });

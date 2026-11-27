@@ -57,6 +57,7 @@ if (!hasGo)
         const maxExpiresAt = expiresAt + 60_000;
         let credentialCalls = 0;
         const req = {
+          id: "gs:run-binary:implement.1",
           runId: "run-binary",
           stage: { id: "implement", attempt: 1 },
           repo: "owner/project",
@@ -82,6 +83,7 @@ if (!hasGo)
         const session = await client.open(req);
         if (!session.ok) throw new Error(session.error.message);
         const { id, remoteUrl } = session.value;
+        expect(id).toBe(req.id);
         const url = `${remoteUrl}/info/refs?service=git-upload-pack`;
         const res = await fetch(url, { headers: { authorization: "Bearer test-token-override" } });
         expect(res.status).toBe(200);
@@ -130,21 +132,38 @@ if (!hasGo)
           authorization ===
             `Basic ${Buffer.from("x-access-token:test-token-renewed").toString("base64")}`,
         ).toBe(true);
+        const reopened = await client.open(req);
+        expect(
+          reopened.ok &&
+            reopened.value.id === id &&
+            reopened.value.remoteUrl === remoteUrl &&
+            reopened.value.expiresAt === renewedExpiry,
+        ).toBe(true);
         await client.close(id);
         expect((await fetch(url)).status).toBe(404);
         expect(await client.pushes(id)).toEqual(pushes);
-        const unfrozen = await client.open({
+        expect(await client.open(req)).toMatchObject({
+          ok: false,
+          error: { code: "conflict", status: 409 },
+        });
+        await client.close("gs:unknown");
+        const delayed = {
           ...req,
+          id: "gs:unknown",
           stage: { ...req.stage, attempt: 2 },
           expiresAt: renewedExpiry,
+        };
+        expect(await client.open(delayed)).toMatchObject({
+          ok: false,
+          error: { code: "conflict", status: 409 },
         });
-        if (!unfrozen.ok) throw new Error(unfrozen.error.message);
-        await client.close(unfrozen.value.id);
-        expect(await client.freeze(unfrozen.value.id)).toEqual({
-          ok: true,
-          value: { frozen: true },
-        });
-        expect(await client.pushes(unfrozen.value.id)).toEqual({ ok: true, value: [] });
+        for (const invalid of [".", ".."]) {
+          expect(await client.open({ ...delayed, id: invalid })).toMatchObject({
+            ok: false,
+            error: { code: "bad_request" },
+          });
+          await expect(client.close(invalid)).rejects.toThrow(TypeError);
+        }
         expect(
           logs.includes("test-token") || logs.includes(remoteUrl.split("/").at(-1) ?? remoteUrl),
         ).toBe(false);

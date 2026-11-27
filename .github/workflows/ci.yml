@@ -147,7 +147,8 @@ jobs:
   test-node:
     name: Tests (Node 24, Vitest)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Phase 2 Wave 2 took the suite past 15 minutes on a 2-CPU runner (Node ~16, Bun ~13).
+    timeout-minutes: 25
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -164,7 +165,8 @@ jobs:
   test-bun:
     name: Tests (Bun runner)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Phase 2 Wave 2 took the suite past 15 minutes on a 2-CPU runner (Node ~16, Bun ~13).
+    timeout-minutes: 25
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

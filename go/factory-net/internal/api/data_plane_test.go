@@ -58,7 +58,7 @@ func TestDataPlaneRequiresWhoIsGrant(t *testing.T) {
 				t.Fatalf("setup got %d: %s", setup.Code, setup.Body)
 			}
 			grant := httptest.NewRecorder()
-			reqBody, err := json.Marshal(dataGrantRequest{ID: "test-lease", PeerID: "real", GitSessionID: "s_1", ExpiresAt: time.Now().Add(time.Minute).UnixMilli()})
+			reqBody, err := json.Marshal(dataGrantRequest{ID: "test-lease", PeerID: "real", GitSessionID: "gs:run.1", ExpiresAt: time.Now().Add(time.Minute).UnixMilli()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -67,7 +67,7 @@ func TestDataPlaneRequiresWhoIsGrant(t *testing.T) {
 				t.Fatalf("install grant: %d %s", grant.Code, grant.Body)
 			}
 			addr := tn.loopbackAddr(":8765")
-			req, err := http.NewRequest("POST", "http://"+addr+"/git/s_1/test-secret/git-upload-pack", nil)
+			req, err := http.NewRequest("POST", "http://"+addr+"/git/gs:run.1/test-secret/git-upload-pack", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -142,4 +142,120 @@ func TestPrivateExposureRejectsTCPAndPublicSockets(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("unix:"+sock, 201)
+}
+
+// P2-R2a H3: a coordinator restarted while factory-net kept running asks for the data plane
+// again. It keeps the port and every grant, and serves the model target the new start names.
+func TestDataPlaneStartedAgainKeepsItsPortAndGrants(t *testing.T) {
+	upstream := func(name string) *httptest.Server {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, name+" "+r.URL.Path)
+		}))
+		t.Cleanup(s.Close)
+		return s
+	}
+	before, after := upstream("before"), upstream("after")
+	tn := newFake(runningStatus())
+	const cap = "agentrail.dev/cap/factory"
+	tn.whois["127.0.0.1"] = &apitype.WhoIsResponse{Node: &tailcfg.Node{StableID: "worker"}, CapMap: tailcfg.PeerCapMap{cap: {`{"role":"worker"}`}}}
+	server := New(Config{Tailnet: tn, GitDataPort: 1})
+	t.Cleanup(func() { server.Close(t.Context()) })
+	h := server.Handler()
+	start := func(port int, target, owner string) int {
+		t.Helper()
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, httptest.NewRequest("POST", "/data-plane", strings.NewReader(`{"port":`+strconv.Itoa(port)+`,"modelTarget":`+jsonString(target)+`,"owner":`+jsonString(owner)+`}`)))
+		return res.Code
+	}
+	ask := func(port string) (int, string) {
+		t.Helper()
+		addr := tn.loopbackAddr(port)
+		if addr == "" {
+			return 0, ""
+		}
+		req, _ := http.NewRequest("POST", "http://"+addr+"/model/anthropic/v1/messages", strings.NewReader("{}"))
+		req.Header.Set("X-Api-Key", "test-token-model")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(body)
+	}
+	if got := start(8765, before.URL, "store-one"); got != http.StatusCreated {
+		t.Fatalf("first start: %d", got)
+	}
+	expires := time.Now().Add(time.Minute).UnixMilli()
+	body, _ := json.Marshal(dataGrantRequest{ID: "dp:lease-1", PeerID: "worker", ModelToken: "test-token-model", ExpiresAt: expires, MaxExpiresAt: expires + 60_000})
+	install := httptest.NewRecorder()
+	h.ServeHTTP(install, httptest.NewRequest("POST", "/data-plane/grants", strings.NewReader(string(body))))
+	if install.Code != http.StatusNoContent {
+		t.Fatalf("install: %d %s", install.Code, install.Body)
+	}
+	listener := tn.loopbackAddr(":8765")
+	if code, got := ask(":8765"); code != 200 || !strings.HasPrefix(got, "before ") {
+		t.Fatalf("before the restart: %d %q", code, got)
+	}
+
+	for _, port := range []int{8765, 8766} {
+		if got := start(port, after.URL, "store-two"); got != http.StatusConflict {
+			t.Fatalf("another store starting on %d got %d", port, got)
+		}
+	}
+	busy, err := tn.Listen(":8766")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	if got := start(8766, after.URL, "store-one"); got != http.StatusConflict {
+		t.Fatalf("move to occupied port: %d", got)
+	}
+	if code, got := ask(":8765"); code != 200 || !strings.HasPrefix(got, "before ") {
+		t.Fatalf("after refused starts: %d %q", code, got)
+	}
+	_ = busy.Close()
+
+	// The coordinator comes back with its model proxy elsewhere: same port, same listener.
+	if got := start(8765, after.URL, "store-one"); got != http.StatusOK {
+		t.Fatalf("start again: %d", got)
+	}
+	if tn.loopbackAddr(":8765") != listener {
+		t.Fatal("the data plane's listener was replaced")
+	}
+	if code, got := ask(":8765"); code != 200 || got != "after /anthropic/v1/messages" {
+		t.Fatalf("after the restart: %d %q", code, got)
+	}
+	// The grant kept its deadline and cap: renewed within them, never past the cap.
+	renew := func(at int64) int {
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, httptest.NewRequest("PUT", "/data-plane/grants/dp:lease-1", strings.NewReader(`{"expiresAt":`+strconv.FormatInt(at, 10)+`}`)))
+		return res.Code
+	}
+	if got := renew(expires + 30_000); got != http.StatusNoContent {
+		t.Fatalf("renew: %d", got)
+	}
+	if got := renew(expires + 120_000); got != http.StatusBadRequest {
+		t.Fatalf("renew past the cap: %d", got)
+	}
+
+	// Started on another port: the new one opens first, the old one closes, the grant stays.
+	if got := start(8766, after.URL, "store-one"); got != http.StatusOK {
+		t.Fatalf("move: %d", got)
+	}
+	if tn.loopbackAddr(":8765") != "" {
+		t.Error("the old port is still open")
+	}
+	if code, got := ask(":8766"); code != 200 || got != "after /anthropic/v1/messages" {
+		t.Fatalf("after the move: %d %q", code, got)
+	}
+	// A stop still ends it, grants and all.
+	stop := httptest.NewRecorder()
+	h.ServeHTTP(stop, httptest.NewRequest("DELETE", "/data-plane", nil))
+	if stop.Code != http.StatusNoContent || tn.loopbackAddr(":8766") != "" {
+		t.Fatalf("stop: %d", stop.Code)
+	}
+	if got := renew(expires + 30_000); got != http.StatusNotFound {
+		t.Fatalf("renew after stop: %d", got)
+	}
 }

@@ -6,22 +6,27 @@ import { Link } from "@tanstack/react-router";
 import { RiskBadge, RunStateBadge } from "@/components/bits";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useNow, useRuns, useWorkItems } from "@/data/react";
+import { useNode, useNow, useRuns, useViewer, useWorkItems } from "@/data/react";
 import { relative } from "@/lib/format";
+import { mayCreateWork } from "@/model/access";
 
 export function WorkItemsScreen() {
   const items = useWorkItems();
   const runs = useRuns();
   const now = useNow(30_000);
+  // Team mode: starting work needs the requester role, and a replica starts nothing
+  const canCreate = mayCreateWork(useViewer(), useNode());
   const runById = new Map((runs.data ?? []).map((r) => [r.id, r]));
   return (
     <div className="sf-page">
       <header className="sf-page__head">
         <h1>Work items</h1>
         <span className="sf-muted">Requests from issues, schedules and this form</span>
-        <Link to="/work-items/new" className="sf-linkbutton" data-new-work-item>
-          New work item
-        </Link>
+        {canCreate && (
+          <Link to="/work-items/new" className="sf-linkbutton" data-new-work-item>
+            New work item
+          </Link>
+        )}
       </header>
       {items.error && !items.data ? (
         <EmptyState title="Couldn't load the work items" text={items.error} tall />
@@ -34,7 +39,7 @@ export function WorkItemsScreen() {
         <EmptyState
           title="No work items yet"
           text="Label an issue for the factory, or describe what you want here."
-          action={<Link to="/work-items/new">New work item</Link>}
+          action={canCreate ? <Link to="/work-items/new">New work item</Link> : undefined}
           tall
         />
       ) : (

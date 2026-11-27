@@ -1023,9 +1023,11 @@ describe("budgets, leases and cancel", () => {
       knobs: { FAKE_HARNESS_HANG_AFTER: "2" },
     });
     const started = Date.now();
+    // 6 s of wall clock, setup included: on a loaded machine the sandbox and the harness can take
+    // longer than 2.4 s to start, and the limit then fires before the session id is known.
     const outcome = kind(
       await createAgentStageExecutor(deps(fake.factory)).run(
-        implementRequest({ limits: { maxMinutes: 0.04 } }),
+        implementRequest({ limits: { maxMinutes: 0.1 } }),
         hooks(),
       ),
       "budget_exceeded",

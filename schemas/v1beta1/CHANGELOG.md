@@ -2,6 +2,42 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (P2-23, device-key nodes)
+
+The directory stream records `node.joined` with the node id, key fingerprint, role, pools and tags. `node.retired` identifies the binding revoked by the device or forgotten by an administrator. Both events use version 1.
+
+## Unreleased (P2-28, the context service's events)
+
+Additive: seven event types in `events.schema.json`, each at `typeVersion` 1, for the team context
+service (architecture plan §5.8, `packages/context`):
+
+- in the stream `context:record:<recordId>`, a record's revisions:
+  - `context.record_created` (`recordId`, `kind`, `revision` 1, `digest`, `content`);
+  - `context.record_revised` (`recordId`, `kind`, `revision`, `previousDigest`, `digest`,
+    `content`);
+  - `context.record_retired` (`recordId`, `kind`, `revision`, `digest`, `reason?`);
+- in the stream `context:paths:<repository>`, a repository's path reservations:
+  - `context.paths_reserved` (`reservationId`, `repository`, `paths`, `holder`, `ttlMs`,
+    `expiresAt`, `purpose?`);
+  - `context.reservation_renewed` (`reservationId`, `repository`, `previousExpiresAt`,
+    `expiresAt`);
+  - `context.reservation_released` (`reservationId`, `repository`, `expiresAt`, `reason?`);
+  - `context.reservation_expired` (`reservationId`, `repository`, `expiresAt`), by a `system`
+    actor: the coordinator's timer.
+
+New definitions beside them: `ContextRecordKind` (`decision`, `spec`, `convention`, `runbook`,
+`note`, `run_summary`), `ContextRecordContent` (`scope`, `title`, `body`, `tags?`, `relations?`,
+`runId?`), `ContextScope` (a union on `level`: `team`, `repository`, `paths`), `ContextRelation`
+(`supersedes`, `depends_on`, `blocks`, `derived_from`, to a `target` record id),
+`ContextRepository`, `ContextPaths` and `ContextReservationHolder` (a union on `kind`: `run`, with
+an optional fanout `branch`, or `user`).
+
+A revision's `digest` is the SHA-256 of the canonical JSON of `{ recordId, kind, content }`, with
+the content's tags, paths and relations sorted.
+
+Their examples are `examples/events/context.yaml`, and their Timeline sentences are in
+`apps/web/src/data/contract-map.ts`.
+
 ## Unreleased (lead, for P2-02: an effect whose outcome is unknown)
 
 Additive (ADR-0018 rule 5):

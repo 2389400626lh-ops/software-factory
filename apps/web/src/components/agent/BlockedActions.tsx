@@ -13,6 +13,8 @@ export function BlockedActions({
   actions,
   noRetry,
   busy = false,
+  none = "Nothing here can clear this block from this client.",
+  connect,
   onAction,
 }: {
   reason: string;
@@ -24,6 +26,10 @@ export function BlockedActions({
   /** Why there is no "Try again", when there isn't */
   noRetry?: string;
   busy?: boolean;
+  /** Why there is no action at all (Phase 2: the viewer's role, or a read-only replica) */
+  none?: string;
+  /** `needs_connection` (P2-24): the command that connects the server, and what happens next */
+  connect?: { command: string; text: string };
   onAction: (id: BlockedActionId) => void;
 }) {
   return (
@@ -34,6 +40,11 @@ export function BlockedActions({
         </span>{" "}
         {detail}
       </p>
+      {connect && (
+        <p className="sf-blocked__line" data-connect={connect.command}>
+          Run <code>{connect.command}</code>. {connect.text}
+        </p>
+      )}
       {noRetry && (
         <p className="sf-blocked__line sf-muted" data-no-retry>
           {noRetry}
@@ -64,7 +75,7 @@ export function BlockedActions({
           </ul>
         </>
       ) : (
-        <p className="sf-muted">Nothing here can clear this block from this client.</p>
+        <p className="sf-muted">{none}</p>
       )}
     </div>
   );

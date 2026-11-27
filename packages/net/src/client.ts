@@ -50,7 +50,7 @@ export interface NetClient {
   listExposed(): Promise<Result<Exposure[]>>;
   /** Serve a local HTTP server on a tailnet port. */
   expose(req: ExposeRequest): Promise<Result<Exposure>>;
-  unexpose(port: number): Promise<Result<void>>;
+  unexpose(port: number, owner?: string): Promise<Result<void>>;
   /**
    * Call a tailnet peer through this node, e.g. `http://worker-1/runs`.
    * The host is a MagicDNS name, short hostname or tailnet IP. Any HTTP
@@ -80,8 +80,9 @@ export function createNetClient(opts: NetClientOptions): NetClient {
 
     expose: (req) => json("POST", "/expose", isExposure, JSON.stringify(req)),
 
-    async unexpose(port) {
-      const r = await call("DELETE", `/expose/${port}`);
+    async unexpose(port, owner) {
+      const query = owner === undefined ? "" : `?owner=${encodeURIComponent(owner)}`;
+      const r = await call("DELETE", `/expose/${port}${query}`);
       return r.ok ? { ok: true, value: undefined } : r;
     },
 

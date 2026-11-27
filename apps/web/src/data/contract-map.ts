@@ -125,6 +125,7 @@ const BLOCKED_REASONS: ReadonlySet<string> = new Set<BlockedReason>([
   "waiting_on_dependency",
   "policy_denied",
   "conflict",
+  "outcome_unknown",
 ]);
 
 const isBlockedReason = (r: string | undefined): r is BlockedReason =>
@@ -146,6 +147,7 @@ function blockedOf(run: ContractRunSummary): BlockedInfo | undefined {
     reason: b.reason,
     ownerId: run.waiting?.owner.id ?? "",
     detail: parts.join(" · ") || b.reason,
+    ...(b.connection ? { connection: b.connection } : {}),
   };
 }
 
@@ -505,6 +507,27 @@ const hashShort = (h: string) => {
   return hex.slice(0, 7);
 };
 
+/** A context event reads as its writer's: a person's, an agent's or the factory's own. */
+const contextKind = (e: FactoryEvent): TimelineKind =>
+  e.actor.kind === "user" ? "human" : e.actor.kind === "agent" ? "agent" : "system";
+const recordKind = (kind: string) => kind.replace("_", " ");
+const contextScope = (
+  scope:
+    | { level: "team" }
+    | { level: "repository" | "paths"; repository: string; paths?: string[] },
+) =>
+  scope.level === "team"
+    ? "the whole team"
+    : scope.paths
+      ? `${scope.paths.join(", ")} in ${scope.repository}`
+      : scope.repository;
+const reservationHolder = (
+  holder: { kind: "run"; runId: string; branch?: string } | { kind: "user"; id: string },
+) =>
+  holder.kind === "run"
+    ? `Run ${holder.runId}${holder.branch ? ` (branch ${holder.branch})` : ""}`
+    : holder.id;
+
 /** Every catalog event type `narrate` has a sentence for; a test checks it against the schema. */
 export const NARRATED_EVENT_TYPES = [
   "intake.event_received",
@@ -558,6 +581,8 @@ export const NARRATED_EVENT_TYPES = [
   "blackboard.note_appended",
   "change.resolved",
   "change.reverted",
+  "node.joined",
+  "node.retired",
   "directory.initialized",
   "user.added",
   "user.updated",
@@ -569,6 +594,13 @@ export const NARRATED_EVENT_TYPES = [
   "group.put",
   "group.removed",
   "directory.default_role_set",
+  "context.record_created",
+  "context.record_revised",
+  "context.record_retired",
+  "context.paths_reserved",
+  "context.reservation_renewed",
+  "context.reservation_released",
+  "context.reservation_expired",
   "ledger.entry_imported",
 ] as const satisfies readonly EventType[];
 
@@ -775,6 +807,10 @@ export function narrate(e: FactoryEvent): Narrative {
         text: `Change reverted${e.payload.revertSha ? ` in ${e.payload.revertSha.slice(0, 7)}` : ""}`,
         detail: `Detected by ${e.payload.detectedBy.replace("_", " ")}${e.payload.reason ? `: ${e.payload.reason}` : ""}`,
       };
+    case "node.joined":
+      return { kind: "system", text: `Node ${e.payload.node} joined as a ${e.payload.role}` };
+    case "node.retired":
+      return { kind: "system", text: `Node ${e.payload.node} was ${e.payload.reason}` };
     case "directory.initialized":
       return { kind: "human", text: `Initialized the directory with owner ${e.payload.owner}` };
     case "user.added":
@@ -808,6 +844,48 @@ export function narrate(e: FactoryEvent): Narrative {
       return {
         kind: "human",
         text: `${e.payload.role ? "Set the default role to viewer" : "Cleared the default role"}`,
+      };
+    case "context.record_created":
+      return {
+        kind: contextKind(e),
+        text: `Wrote the ${recordKind(e.payload.kind)} "${e.payload.content.title}"`,
+        detail: `${e.payload.recordId}, for ${contextScope(e.payload.content.scope)}`,
+      };
+    case "context.record_revised":
+      return {
+        kind: contextKind(e),
+        text: `Revised the ${recordKind(e.payload.kind)} "${e.payload.content.title}" (revision ${e.payload.revision})`,
+        detail: `${e.payload.recordId}, replacing ${hashShort(e.payload.previousDigest)} with ${hashShort(e.payload.digest)}`,
+      };
+    case "context.record_retired":
+      return {
+        kind: contextKind(e),
+        text: `Retired the ${recordKind(e.payload.kind)} ${e.payload.recordId}`,
+        ...(e.payload.reason ? { detail: e.payload.reason } : {}),
+      };
+    case "context.paths_reserved":
+      return {
+        kind: contextKind(e),
+        text: `${reservationHolder(e.payload.holder)} reserved ${e.payload.paths.join(", ")} in ${e.payload.repository}`,
+        detail: `${e.payload.purpose ? `${e.payload.purpose}. ` : ""}Held until ${e.payload.expiresAt} unless renewed`,
+      };
+    case "context.reservation_renewed":
+      return {
+        kind: "system",
+        text: `Path reservation ${e.payload.reservationId} in ${e.payload.repository} renewed`,
+        detail: `Now held until ${e.payload.expiresAt}`,
+      };
+    case "context.reservation_released":
+      return {
+        kind: contextKind(e),
+        text: `Path reservation ${e.payload.reservationId} in ${e.payload.repository} released`,
+        ...(e.payload.reason ? { detail: e.payload.reason } : {}),
+      };
+    case "context.reservation_expired":
+      return {
+        kind: "system",
+        text: `Path reservation ${e.payload.reservationId} in ${e.payload.repository} expired`,
+        detail: `No heartbeat arrived before ${e.payload.expiresAt}`,
       };
     case "ledger.entry_imported":
       return {
@@ -864,7 +942,13 @@ export function toRunEvent(e: FactoryEvent, people?: ReadonlyMap<string, Princip
     const p = e.payload;
     const blocked: BlockedInfo | undefined =
       p.to === "blocked" && isBlockedReason(p.reason)
-        ? { reason: p.reason, ownerId: p.waiting?.owner.id ?? "", detail: p.detail ?? p.reason }
+        ? {
+            reason: p.reason,
+            ownerId: p.waiting?.owner.id ?? "",
+            detail: p.detail ?? p.reason,
+            ...(p.blocked?.effect ? { effect: p.blocked.effect } : {}),
+            ...(p.blocked?.connection ? { connection: p.blocked.connection } : {}),
+          }
         : undefined;
     return { type: "run.state_changed", runId, at, state: p.to, ...(blocked ? { blocked } : {}) };
   }
@@ -1081,11 +1165,27 @@ export function revertOf(events: readonly FactoryEvent[]): RevertRequest | undef
   return out;
 }
 
+/**
+ * The idempotency key of the effect a run blocked as `outcome_unknown` waits on (ADR-0018). The
+ * run summary doesn't carry it; the block's `run.status_changed` does (`blocked.effect`).
+ */
+export function blockedEffectOf(events: readonly FactoryEvent[]): string | undefined {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e?.type === "run.status_changed" && e.payload.to === "blocked")
+      return e.payload.reason === "outcome_unknown" ? e.payload.blocked?.effect : undefined;
+  }
+  return undefined;
+}
+
 export function toRunDetail(
   res: RunDetailResponse,
   people?: ReadonlyMap<string, Principal>,
 ): RunDetail {
   const summary = toRunSummary(res.run);
+  const effect =
+    summary.blocked?.reason === "outcome_unknown" ? blockedEffectOf(res.events) : undefined;
+  if (summary.blocked && effect) summary.blocked = { ...summary.blocked, effect };
   const card = res.evidence[0];
   const bound =
     res.run.artifact ??
@@ -1292,7 +1392,12 @@ export function toInboxItem(item: ContractInboxItem): InboxItem {
     out.artifactHash = item.gate.artifactHash;
   } else if ("blocked" in item) {
     const b = item.blocked;
-    out.blocked = { reason: b.reason, ownerId: item.owner.id, detail: item.why };
+    out.blocked = {
+      reason: b.reason,
+      ownerId: item.owner.id,
+      detail: item.why,
+      ...(b.connection ? { connection: b.connection } : {}),
+    };
   } else if ("returned" in item) {
     out.artifactHash = item.returned.currentHash;
   }

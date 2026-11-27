@@ -16,16 +16,32 @@ import {
 } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
 import {
+  admitCoordinator,
+  installationApart,
+  installationDir,
+  installationKey,
+  keepCoordinatorNode,
+  ownerSocketPath,
+  type StoreBinding,
+  storeBinding,
+} from "./coordinator-identity.ts";
+import {
   checkoutRoot,
   type InstallPathOptions,
   installPrefix,
   isCompiled,
 } from "./install-paths.ts";
 import { VERSION } from "./main.ts";
-import { type AgentsRuntime, type AgentsStarted, prepareAgents } from "./up-agents.ts";
+import {
+  type AgentsRuntime,
+  type AgentsStarted,
+  prepareAgents,
+  WORKFLOW_NODE,
+} from "./up-agents.ts";
 import type { UpArgs } from "./up-args.ts";
 import { gatewayBuild } from "./up-docker-gateway.ts";
 import { findFactoryNet } from "./up-git-proxy.ts";
+import { planServeWorkers, type ServeWorkersPlan, showAddress } from "./up-serve-workers.ts";
 import { prepareVerify, type VerifyRuntime } from "./up-verify.ts";
 
 export interface UpRuntime {
@@ -51,6 +67,11 @@ export interface UpRuntime {
   /** Gap between the demo's live events (default 4 s). */
   demoLiveMs?: number;
   now?: () => number;
+  /**
+   * A team coordinator's installation id (coordinator-identity.ts): the directory that holds it
+   * (default `installationDir()`).
+   */
+  installation?: { dir?: string };
 }
 
 export interface UpStarted {
@@ -111,6 +132,25 @@ function prepareStateDir(dir: string) {
     writeFileSync(ignore, "# Local factory state (event store). Never commit it.\n*\n");
 }
 
+/**
+ * Why `factory up` with these flags may not start a store that is bound already (ADR-0018,
+ * P2-R2a H2), or undefined when it may. Asked of every start, before the store is replayed,
+ * verified against or served: without `--agents --serve-workers` the server has no team checks,
+ * so a team's history (a coordinator's store, or a replica's copy of one) is never served by it.
+ * A store that was never bound, promoted in solo mode or not, starts as it always has.
+ */
+export function boundStoreRefusal(
+  binding: StoreBinding,
+  args: Pick<UpArgs, "agents" | "serveWorkers" | "verify">,
+): string | undefined {
+  if (binding.kind === "unbound") return undefined;
+  if (binding.kind === "replica")
+    return `this store is a replica's copy of ${binding.following ? `${binding.following}'s` : "a team coordinator's"} log. factory up never serves or writes one: its owner reads it with \`factory replica\`. Start factory up on its own state directory (--state-dir <dir>). Nothing was read or served.`;
+  if (args.agents && args.serveWorkers) return undefined;
+  const how = args.agents ? "--agents without --serve-workers" : args.verify ? "--verify" : "plain";
+  return `this store is bound to the team coordinator ${binding.identity.coordinator}, and factory up (${how}) has no team checks: a team's history is served only by its coordinator. Start it with \`factory up --agents --serve-workers\` on its own machine. A copy of a team's store can't be run as a solo factory. Nothing was read or served.`;
+}
+
 /** Starts everything. Errors that the user can fix come back as `{ ok: false }`. */
 export async function startUp(
   args: UpArgs,
@@ -157,6 +197,23 @@ export async function startUp(
     };
   }
 
+  // What the store already is, before anything replays, verifies against or serves it.
+  let binding: StoreBinding;
+  try {
+    binding = await storeBinding(store);
+  } catch (error) {
+    await store.close().catch(() => undefined);
+    return {
+      ok: false,
+      message: `cannot start on the event store ${storePath}: ${String((error as Error)?.message ?? error)}`,
+    };
+  }
+  const refusal = boundStoreRefusal(binding, args);
+  if (refusal) {
+    await store.close().catch(() => undefined);
+    return { ok: false, message: refusal };
+  }
+
   let source: CoreSource | undefined;
   let server: RunningServer | undefined;
   let liveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -174,8 +231,56 @@ export async function startUp(
   };
 
   try {
-    source = await coreSource(store, { node: args.demo ? "demo" : "local", owner });
+    // A team's coordinator: its identity first, so every engine on the store carries it (the
+    // server's own engine writes as the workflow engine's node, under the same identity).
     const warn = (message: string) => rt.err(`factory up: ${message}\n`);
+    let plan: ServeWorkersPlan | undefined;
+    if (args.agents && args.serveWorkers) {
+      // The key is this installation's (never derived from the machine's name or id). A store
+      // that is bound already is never given a new id to be compared with: if this machine's
+      // id is missing, that is said, and nothing is made.
+      const bound = binding.kind === "coordinator" ? binding.identity : undefined;
+      const installed = () => {
+        const key = installationKey({
+          ...(rt.installation?.dir ? { dir: rt.installation.dir } : {}),
+          create: !bound,
+        });
+        if (key.ok) return key.value.key;
+        throw new Error(
+          bound
+            ? `this store is bound to coordinator ${bound.coordinator}, installation ${bound.key}, and ${key.error}. Only the installation that started a team's store runs it: restore that id file on this machine, or start this coordinator on a new store (--state-dir <dir>). No new id was made, and nothing was rebound or written.`
+            : `${key.error}. A team's coordinator is bound to its installation's id, so factory up --serve-workers doesn't start without one.`,
+        );
+      };
+      const stateDir = dirname(storePath);
+      try {
+        // Where the id is kept, before one is made or read: never with the store it proves
+        // (P2-R2d N6). A key a test supplies has no id file to place.
+        if (!rt.agents?.serveWorkers?.machineKey) {
+          const apart = installationApart(rt.installation?.dir ?? installationDir(), stateDir);
+          if (!apart.ok) throw new Error(apart.error);
+        }
+        // The candidate is only derived here. The store says whether it is this coordinator's,
+        // and only a name it admits is kept in coordinator.json: a refused start leaves no name
+        // behind to refuse the corrected one (P2-R2d N10).
+        plan = planServeWorkers(args, stateDir, rt.cwd, {
+          ...rt.agents?.serveWorkers,
+          machineKey: rt.agents?.serveWorkers?.machineKey ?? installed,
+        });
+        const admitted = await admitCoordinator(store, plan.identity);
+        if (!admitted.ok) throw new Error(admitted.error);
+        keepCoordinatorNode(stateDir, plan.identity.coordinator);
+      } catch (error) {
+        await cleanup();
+        return { ok: false, message: String((error as Error)?.message ?? error) };
+      }
+    }
+    source = await coreSource(
+      store,
+      plan
+        ? { node: WORKFLOW_NODE, owner, identity: plan.identity }
+        : { node: args.demo ? "demo" : "local", owner },
+    );
     if (args.agents) {
       const root = dirname(defaultStateDir(rt.cwd));
       if (!isDir(join(root, ".factory"))) {
@@ -201,6 +306,7 @@ export async function startUp(
           version: VERSION,
           rt: rt.agents ?? {},
           warn,
+          ...(plan ? { plan } : {}),
         });
       } catch (error) {
         await cleanup();
@@ -258,6 +364,10 @@ export async function startUp(
           : {}),
         serve: rt.serve,
         source,
+        // A team's coordinator: the owner's socket, and the directory, its changes and the nodes.
+        ...(agents?.team
+          ? { ownerSocket: ownerSocketPath(dirname(storePath)), team: agents.team }
+          : {}),
         version: VERSION,
         me: owner,
         port: args.port,
@@ -373,6 +483,11 @@ export async function up(args: UpArgs, rt: UpRuntime): Promise<number> {
     ...(s.agents
       ? [
           `  agents:  ${s.agents.factory.workflows.map((w) => `${w.pin.name}@${w.pin.version}`).join(", ")}; model proxy ${s.agents.modelProxy.url} (${s.agents.modelProxy.providers.join(", ") || "no keys"})`,
+        ]
+      : []),
+    ...(s.agents?.serving
+      ? [
+          `  workers: coordinator ${s.agents.serving.identity.coordinator}, serving ${s.agents.serving.addresses.map(showAddress).join(" and ")}; agents run only on workers: factory worker --coordinator ${showAddress(s.agents.serving.addresses[0] as Parameters<typeof showAddress>[0])} --pool <name>`,
         ]
       : []),
     s.webDir

@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/agentrail-co/software-factory/go/factory-net/internal/gitproxy"
 )
 
 type dataGrantRequest struct {
@@ -39,20 +41,23 @@ type dataGrant struct {
 }
 
 var grantID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,256}$`)
-var gitSessionID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+func validGrantID(id string) bool {
+	return id != "." && id != ".." && grantID.MatchString(id)
+}
 
 func dataKey(peer, kind, value string) dataGrantKey {
 	return dataGrantKey{peer: peer, kind: kind, hash: sha256.Sum256([]byte(value))}
 }
 
 func (q dataGrantRequest) keys() ([]dataGrantKey, bool) {
-	if q.ID == "." || q.ID == ".." || !grantID.MatchString(q.ID) || !grantID.MatchString(q.PeerID) ||
+	if !validGrantID(q.ID) || !grantID.MatchString(q.PeerID) ||
 		(q.ModelToken == "" && q.GitSessionID == "") {
 		return nil, false
 	}
 	keys := make([]dataGrantKey, 0, 2)
 	if q.GitSessionID != "" {
-		if !gitSessionID.MatchString(q.GitSessionID) {
+		if !gitproxy.ValidSessionID(q.GitSessionID) {
 			return nil, false
 		}
 		keys = append(keys, dataKey(q.PeerID, "git", q.GitSessionID))
@@ -83,17 +88,25 @@ func (s *Server) handleInstallDataGrant(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusServiceUnavailable, CodeUnavailable, "data plane is not active")
 		return
 	}
-	now := time.Now()
-	delay := time.UnixMilli(q.ExpiresAt).Sub(now)
-	if delay <= 0 {
-		writeError(w, http.StatusBadRequest, CodeBadRequest, "data-plane expiry must be in the future")
+	if s.revocationLoadErr != nil {
+		writeError(w, http.StatusServiceUnavailable, CodeUnavailable, "data-plane revocations are unavailable")
 		return
 	}
+	now := time.Now()
 	if q.MaxExpiresAt == 0 {
 		q.MaxExpiresAt = q.ExpiresAt
 	}
 	if q.MaxExpiresAt < q.ExpiresAt {
 		writeError(w, http.StatusBadRequest, CodeBadRequest, "data-plane expiry exceeds grant cap")
+		return
+	}
+	if s.revokedGrants[q.ID] != nil {
+		writeError(w, http.StatusConflict, CodeConflict, "data-plane grant was revoked")
+		return
+	}
+	delay := time.UnixMilli(q.ExpiresAt).Sub(now)
+	if delay <= 0 {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "data-plane expiry must be in the future")
 		return
 	}
 	if s.grants[q.ID] != nil {
@@ -106,6 +119,11 @@ func (s *Server) handleInstallDataGrant(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	// Reserve space for every live grant's eventual revocation.
+	if len(s.grants)+len(s.revokedGrants) >= maxGrantRevocations {
+		writeError(w, http.StatusServiceUnavailable, CodeUnavailable, "data-plane revocation capacity reached")
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	g := &dataGrant{id: q.ID, keys: keys, expiresAt: q.ExpiresAt, maxExpiresAt: q.MaxExpiresAt, deadline: now.Add(delay), ctx: ctx, cancel: cancel}
 	s.grants[q.ID] = g
@@ -116,7 +134,7 @@ func (s *Server) handleInstallDataGrant(w http.ResponseWriter, r *http.Request) 
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.grants[g.id] == g && !g.live(time.Now()) {
-			s.removeDataGrant(g)
+			s.expireDataGrant(g)
 		}
 	})
 	w.WriteHeader(http.StatusNoContent)
@@ -155,22 +173,52 @@ func (s *Server) handleRenewDataGrant(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRevokeDataGrant(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validGrantID(id) {
+		writeError(w, http.StatusBadRequest, CodeBadRequest, "invalid data-plane grant ID")
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if g := s.grants[r.PathValue("id")]; g != nil {
+	if s.closing || s.revocationLoadErr != nil {
+		writeError(w, http.StatusServiceUnavailable, CodeUnavailable, "data-plane revocations are unavailable")
+		return
+	}
+	if g := s.grants[id]; g != nil {
 		s.removeDataGrant(g)
+	} else if s.revokedGrants[id] == nil {
+		if len(s.grants)+len(s.revokedGrants) >= maxGrantRevocations {
+			writeError(w, http.StatusServiceUnavailable, CodeUnavailable, "data-plane revocation capacity reached")
+			return
+		}
+		s.rememberRevokedGrant(id, time.Now().Add(unknownGrantRevocationTTL).UnixMilli())
+	}
+	if err := s.saveGrantRevocations(); err != nil {
+		s.logf("save data-plane revocations: %v", err)
+		writeError(w, http.StatusServiceUnavailable, CodeUnavailable, "could not persist data-plane revocation")
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // Caller holds s.mu.
-func (s *Server) removeDataGrant(g *dataGrant) {
+func (s *Server) removeDataGrant(g *dataGrant) bool {
 	delete(s.grants, g.id)
 	for _, k := range g.keys {
 		delete(s.grantKeys, k)
 	}
 	g.timer.Stop()
 	g.cancel()
+	return !s.closing && s.rememberRevokedGrant(g.id, g.maxExpiresAt)
+}
+
+// Caller holds s.mu.
+func (s *Server) expireDataGrant(g *dataGrant) {
+	if s.removeDataGrant(g) {
+		if err := s.saveGrantRevocations(); err != nil {
+			s.logf("save expired data-plane grant revocation: %v", err)
+		}
+	}
 }
 
 func (s *Server) dataGrantFor(r *http.Request) context.Context {
@@ -189,7 +237,7 @@ func (s *Server) dataGrantFor(r *http.Request) context.Context {
 		return nil
 	}
 	if !g.live(time.Now()) {
-		s.removeDataGrant(g)
+		s.expireDataGrant(g)
 		return nil
 	}
 	return g.ctx

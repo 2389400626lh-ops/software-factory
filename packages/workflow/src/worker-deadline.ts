@@ -10,8 +10,10 @@
  *   less the margin. The coordinator started the lease after the first send, so the worker's
  *   deadline is never later than the coordinator's.
  * - A renewal reply that arrives before the deadline moves it to that renewal's send time plus
- *   `ttlMs`, less the margin. Only replies to the latest-sent renewal count, so replies arriving
- *   out of order can't move it back, and one arriving after the deadline revives nothing.
+ *   `ttlMs`, less the margin, or plus the reply's own `ttlMs` when that is less: near the
+ *   attempt's hard cap a renewal gives less than the TTL (ADR-0018), and the worker's deadline
+ *   stays within it. Only replies to the latest-sent renewal count, so replies arriving out of
+ *   order can't move it back, and one arriving after the deadline revives nothing.
  */
 
 /** A moment on both clocks: the wall clock and this process's monotonic clock, in ms. */
@@ -58,11 +60,15 @@ export function leaseDeadline(
       for (const n of sent.keys()) if (n < latest) sent.delete(n);
       return latest;
     },
-    /** A renewal reply arrived at `at`. Returns whether it moved the deadline. */
-    renewed(n: number, at: Instant): boolean {
+    /**
+     * A renewal reply arrived at `at`, giving `grantedMs` (the reply's `ttlMs`; default the
+     * TTL). Returns whether it moved the deadline.
+     */
+    renewed(n: number, at: Instant, grantedMs = ttl): boolean {
       const sentAt = sent.get(n);
       if (n !== latest || sentAt === undefined || passed(at)) return false;
-      deadline = { wall: sentAt.wall + ttl - marginMs, mono: sentAt.mono + ttl - marginMs };
+      const gives = Number.isFinite(grantedMs) ? Math.min(ttl, Math.max(0, grantedMs)) : ttl;
+      deadline = { wall: sentAt.wall + gives - marginMs, mono: sentAt.mono + gives - marginMs };
       return true;
     },
     get deadline(): Instant {
