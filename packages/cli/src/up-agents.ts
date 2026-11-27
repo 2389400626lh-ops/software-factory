@@ -87,6 +87,7 @@ import {
   buildEvaluators,
   createAgentCheckPublisher,
   createGatePassRunner,
+  createGitBranchIntegrator,
   directoryBlobStore,
   type GitAuth,
   gitChangeSource,
@@ -947,6 +948,13 @@ export async function prepareAgents(input: {
     ...(rt.heartbeatMs === undefined ? {} : { heartbeatMs: Math.max(1000, rt.heartbeatMs) }),
     maxConcurrent: args.maxAgents ?? rt.maxConcurrent ?? 2,
     pollMs: rt.pollMs ?? 1000,
+    // A partitioned fanout's branches merge on the coordinator, through a loopback git session
+    // that may push only the stage's integration ref (P2-37b).
+    integrator: createGitBranchIntegrator({
+      proxy: gitProxy as GitProxy,
+      cloneUrl,
+      gitCredential,
+    }),
     onError: (error) =>
       warn(`scheduler: ${error instanceof Error ? error.message : String(error)}`),
   });
