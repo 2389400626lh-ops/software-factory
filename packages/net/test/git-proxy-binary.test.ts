@@ -147,25 +147,23 @@ if (!hasGo)
           error: { code: "conflict", status: 409 },
         });
         await client.close("gs:unknown");
-        const unfrozen = await client.open({
+        const delayed = {
           ...req,
-          id: "..",
+          id: "gs:unknown",
           stage: { ...req.stage, attempt: 2 },
           expiresAt: renewedExpiry,
+        };
+        expect(await client.open(delayed)).toMatchObject({
+          ok: false,
+          error: { code: "conflict", status: 409 },
         });
-        if (!unfrozen.ok) throw new Error(unfrozen.error.message);
-        expect(unfrozen.value.id).toBe("..");
-        const dotIdFetch = await fetch(
-          `${unfrozen.value.remoteUrl}/info/refs?service=git-upload-pack`,
-        );
-        expect(dotIdFetch.status).toBe(200);
-        await dotIdFetch.text();
-        await client.close(unfrozen.value.id);
-        expect(await client.freeze(unfrozen.value.id)).toEqual({
-          ok: true,
-          value: { frozen: true },
-        });
-        expect(await client.pushes(unfrozen.value.id)).toEqual({ ok: true, value: [] });
+        for (const invalid of [".", ".."]) {
+          expect(await client.open({ ...delayed, id: invalid })).toMatchObject({
+            ok: false,
+            error: { code: "bad_request" },
+          });
+          await expect(client.close(invalid)).rejects.toThrow(TypeError);
+        }
         expect(
           logs.includes("test-token") || logs.includes(remoteUrl.split("/").at(-1) ?? remoteUrl),
         ).toBe(false);

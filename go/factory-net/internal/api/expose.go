@@ -100,6 +100,10 @@ func (s *Server) Unexpose(ctx context.Context, port int) bool {
 func (s *Server) Close(ctx context.Context) {
 	s.mu.Lock()
 	s.closing = true
+	for id, revoked := range s.revokedGrants {
+		revoked.timer.Stop()
+		delete(s.revokedGrants, id)
+	}
 	ports := make([]int, 0, len(s.exposed))
 	for p := range s.exposed {
 		ports = append(ports, p)
