@@ -163,11 +163,21 @@ export type WorkerAttemptAssignment = Omit<AttemptAssignment, "access"> & {
   access: WorkerAttemptAccess;
 };
 
-/** `WORKER_ROUTES.blackboardRead`'s body. */
-export type BlackboardReadRequest = { fence: Fence };
+/**
+ * `WORKER_ROUTES.blackboardRead`'s body: under which lease, and which page (Wave 3b, P2-R3a L1):
+ * the notes after the note id `after` (from the start without it), at most `limit` of them (50 by
+ * default, at most 200).
+ */
+export type BlackboardReadRequest = { fence: Fence; after?: string; limit?: number };
 
-/** The run's blackboard: its notes in order, and its revision (none before the first note). */
-export type BlackboardView = { notes: BlackboardNote[]; digest?: string };
+/** A page of the run's blackboard request: where it starts, and how long it is. */
+export type BlackboardPage = { after?: string; limit?: number };
+
+/**
+ * A page of the run's blackboard: its notes in order, the board's revision (none before the first
+ * note), and `next`, the `after` of the following page, when there is one.
+ */
+export type BlackboardView = { notes: BlackboardNote[]; digest?: string; next?: string };
 
 /** A note to append: at most `BLACKBOARD_NOTE_CHARS` characters, and the revision read. */
 export type BlackboardAppend = { text: string; previousDigest?: string };
@@ -184,7 +194,11 @@ export type BlackboardAppended = { noteId: string; digest: string };
  * the transport proved, never one taken from a body.
  */
 export type WorkerBlackboard = {
-  read(worker: NodeId, fence: Fence): Promise<Result<BlackboardView, WorkerRefusal>>;
+  read(
+    worker: NodeId,
+    fence: Fence,
+    page?: BlackboardPage,
+  ): Promise<Result<BlackboardView, WorkerRefusal>>;
   append(
     worker: NodeId,
     fence: Fence,
