@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -243,15 +244,23 @@ func runNode(args []string) int {
 		return 1
 	}
 	defer git.Close()
+	revocationDir := *stateDir
+	if revocationDir == "" {
+		revocationDir = filepath.Join(filepath.Dir(*socket), "factory-net-state")
+		if err := os.MkdirAll(revocationDir, 0o700); err != nil {
+			log.Error("create the revocation directory", "dir", revocationDir, "err", err)
+			return 1
+		}
+	}
 	apiSrv := api.New(api.Config{
 		GitProxy:    git,
 		GitDataPort: gitConfig.Port,
 		Tailnet:     n,
 		ControlURL:  *controlURL,
 		Build:       build,
-		// Data-plane revocations survive a restart of this node (P2-F34). A socket-only node
-		// without a state directory keeps them in memory only.
-		StateDir: *stateDir,
+		// Data-plane revocations survive a restart of this node (P2-F34, P2-R2c M2), in its state
+		// directory, or, for a socket-only node, beside its socket.
+		StateDir: revocationDir,
 		Logf:     func(f string, a ...any) { log.Info(fmt.Sprintf(f, a...)) },
 	})
 	httpSrv := &http.Server{Handler: apiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}

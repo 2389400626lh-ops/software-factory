@@ -174,7 +174,7 @@ ADR-0014 has the worker side. The coordinator's side:
   - within one heartbeat of the lease's expiry;
   - at startup, before the data plane opens.
 
-  A revocation the adapter doesn't confirm stays owed, and the sweep retries it. That includes a `GitProxy.close` that rejects because the proxy can't confirm (P2-20 blocker 4). factory-net keeps a revoked data-plane id until its cap, so a delayed install with it is refused (blocker 6).
+  A revocation the adapter doesn't confirm stays owed, and the sweep retries it. That includes a `GitProxy.close` that rejects because the proxy can't confirm (P2-20 blocker 4). factory-net keeps a revoked data-plane id until its cap, so a delayed install with it is refused (blocker 6). It keeps them across its own restart: in its `--state-dir`, or, for a node started with `--socket` alone (the system Tailscale backend), in `factory-net-state` beside the socket (P2-F34, P2-R2c M2).
 - **The coordinator keeps what it needs to check a report** in its store, keyed by lease id:
   - the request it built;
   - the session, grant and token ids (never the secrets), every one of them the coordinator's own and recorded before its grant is asked for (`gs:`, `mt:` and `dp:` with the lease id);
