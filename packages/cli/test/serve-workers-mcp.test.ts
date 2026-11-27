@@ -240,9 +240,11 @@ async function listsCallsAndIsRefused(tailnet: boolean) {
     (l) => l.event === "upstream" && l.tool === "list_issues",
     "the MCP server's call",
   );
-  expect(coordinator.lines.filter((l) => l.event === "upstream").map((l) => l.tool)).toEqual([
-    "list_issues",
-  ]);
+  // Only the allowed tool ever reached the MCP server. (The worker's probes, below, start while
+  // the lease is still live, so they may add more calls to it before the lease ends.)
+  expect(
+    new Set(coordinator.lines.filter((l) => l.event === "upstream").map((l) => l.tool)),
+  ).toEqual(new Set(["list_issues"]));
   expect(coordinator.lines).toContainEqual({
     event: "gateway",
     method: "tools/call",
@@ -279,9 +281,15 @@ async function listsCallsAndIsRefused(tailnet: boolean) {
     method: "tools/call",
     outcome: "exchange_refused",
   });
-  expect(coordinator.lines.filter((l) => l.event === "upstream").map((l) => l.tool)).toEqual([
-    "list_issues",
-  ]);
+  // Nothing reached the MCP server once the broker refused the lease's exchange: a probe may be
+  // served while the lease is still live (it starts before the attempt reports), never after.
+  const refused = coordinator.lines.findIndex(
+    (l) => l.event === "gateway" && l.outcome === "exchange_refused",
+  );
+  const served = coordinator.lines.flatMap((l, i) => (l.event === "upstream" ? [i] : []));
+  expect(refused).toBeGreaterThan(-1);
+  expect(served.length).toBeGreaterThan(0);
+  expect(served.every((i) => i < refused)).toBe(true);
 }
 
 it(
