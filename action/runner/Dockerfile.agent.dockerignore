@@ -15,6 +15,7 @@
 !packages/core/package.json
 !packages/directory/package.json
 !packages/effectors/package.json
+!packages/factory-mcp/package.json
 !packages/gates/package.json
 !packages/github-app/package.json
 !packages/github/package.json
