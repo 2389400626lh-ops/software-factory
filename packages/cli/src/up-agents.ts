@@ -1162,6 +1162,13 @@ export async function prepareAgents(input: {
   // 11b. People (P2-31) and push intake (P2-34), once the coordinator and the team's listeners
   // exist. Slack's links point at the web app where teammates reach it: the tailnet's.
   const webBaseUrl = webOrigin ?? `http://127.0.0.1:${args.port}`;
+  // HTTPS is for the tailnet web app only: say so rather than leave mobile push off unexplained.
+  if (configured?.web?.https && !webTailnet)
+    warn(
+      plan?.tailnet
+        ? "integrations.web.https: no tailnet web app to serve over HTTPS; pass --web-port so phones can use web push"
+        : "integrations.web.https: only a team's coordinator on the tailnet (--serve-workers with --web-port) serves the web app over HTTPS; this factory's stays on loopback HTTP, so phones can't use web push",
+    );
   if (integrations.slack && !plan)
     warn(
       "Slack: a solo factory's Slack app knows nobody (only a team's directory links Slack accounts, after factory team init on a --serve-workers coordinator), so its cards, commands and mentions come from people it doesn't admit",
@@ -1184,7 +1191,9 @@ export async function prepareAgents(input: {
         source,
         policies: blobPolicies(blobs),
         directory,
-        coordinator,
+        // Through the input gate (P2-R3d M2): Slack's intake and taps are refused, to be retried,
+        // while factory up starts or drains, as the web's are.
+        coordinator: routed(coordinator, engine, gate),
         transport,
         ...(slack
           ? {
@@ -1218,7 +1227,13 @@ export async function prepareAgents(input: {
         onWarning: (message) => warn(`people: ${message}`),
       });
     }
-    if (pushWiring) pushIntake = await pushWiring.start({ coordinator, directory });
+    // Webhooks and the relay too: a delivery while factory up starts or drains is refused, and the
+    // sender retries it (P2-R3d M2).
+    if (pushWiring)
+      pushIntake = await pushWiring.start({
+        coordinator: routed(coordinator, engine, gate),
+        directory,
+      });
   } catch (error) {
     await people?.stop().catch(() => undefined);
     await serving?.close();
@@ -1606,12 +1621,12 @@ function gatedTeam(gate: InputGate, team: TeamOptions): TeamOptions {
   };
 }
 
-/** 503: starting or stopping. A request body nobody reads is cancelled. */
 /** A 503 while the factory MCP's origin isn't known yet, or input is closed. */
 function notReady(): Promise<Response> {
   return Promise.resolve(new Response(null, { status: 503, headers: { "retry-after": "1" } }));
 }
 
+/** 503: starting or stopping. A request body nobody reads is cancelled. */
 async function unavailable(request: Request): Promise<Response> {
   await request.body?.cancel().catch(() => undefined);
   return new Response(null, { status: 503, headers: { "retry-after": "1" } });

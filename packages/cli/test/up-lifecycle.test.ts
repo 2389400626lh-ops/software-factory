@@ -331,7 +331,8 @@ describe("shutdown", () => {
   it("lets an authenticated request in flight finish before it closes what that request uses", async () => {
     const w = await world();
     const watched = watchedGateway();
-    const s = await start(w, {}, { gateway: watched.gateway, drainMs: 30_000 });
+    const hooksPort = await freePort();
+    const s = await start(w, { hooksPort }, { gateway: watched.gateway, drainMs: 30_000 });
     const agents = s.agents;
     if (!agents) throw new Error("no agents");
     const token = await agents.factoryMcp()?.sessions.issue({
@@ -372,6 +373,9 @@ describe("shutdown", () => {
     expect(await stillPending(closing, 500)).toBe(pending);
     expect(agents.input.state).toBe("draining");
     expect(watched.closes).toEqual([]);
+    // While it drains, a signed webhook delivery is not admitted (P2-R3d M2): the listener is still
+    // open, and answers so that the sender retries.
+    expect(await statusOf(deliver(hooksPort))).not.toBe(200);
     inFlight?.end(MCP_BODY.slice(10));
     const done = await answer;
     expect(done.status).toBe(200);
