@@ -60,27 +60,29 @@ type Server struct {
 	dialTimeout time.Duration
 	proxy       *outboundProxy
 
-	mu        sync.Mutex
-	exposed   map[int]*exposure
-	dataPlane *exposure
-	grants    map[string]*dataGrant
-	grantKeys map[dataGrantKey]*dataGrant
-	closing   bool
+	mu            sync.Mutex
+	exposed       map[int]*exposure
+	dataPlane     *exposure
+	grants        map[string]*dataGrant
+	grantKeys     map[dataGrantKey]*dataGrant
+	revokedGrants map[string]int64
+	closing       bool
 }
 
 // New returns a Server. Call Handler for its routes and Close on shutdown.
 func New(c Config) *Server {
 	s := &Server{
-		gitProxy:    c.GitProxy,
-		gitDataPort: c.GitDataPort,
-		tn:          c.Tailnet,
-		controlURL:  c.ControlURL,
-		build:       c.Build,
-		logf:        c.Logf,
-		dialTimeout: c.DialTimeout,
-		exposed:     map[int]*exposure{},
-		grants:      map[string]*dataGrant{},
-		grantKeys:   map[dataGrantKey]*dataGrant{},
+		gitProxy:      c.GitProxy,
+		gitDataPort:   c.GitDataPort,
+		tn:            c.Tailnet,
+		controlURL:    c.ControlURL,
+		build:         c.Build,
+		logf:          c.Logf,
+		dialTimeout:   c.DialTimeout,
+		exposed:       map[int]*exposure{},
+		grants:        map[string]*dataGrant{},
+		grantKeys:     map[dataGrantKey]*dataGrant{},
+		revokedGrants: map[string]int64{},
 	}
 	if s.logf == nil {
 		s.logf = func(string, ...any) {}

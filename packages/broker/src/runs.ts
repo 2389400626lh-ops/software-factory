@@ -113,7 +113,7 @@ export function createRunRegistry(store: RunStore = new Map<string, RunRecord>()
       if (entry.ended) return { status: "ended" };
       const lease = entry.leases.find((item) => item.id === id);
       if (!lease) return { status: "no_token" };
-      if (lease.revoked || now >= lease.expiresAt || expiresAt <= now) return { status: "ended" };
+      if (lease.revoked || now >= lease.expiresAt) return { status: "ended" };
       lease.expiresAt = Math.min(lease.cap, Math.max(lease.expiresAt, expiresAt));
       store.set(runId, entry);
       return { status: "renewed", expiresAt: lease.expiresAt };

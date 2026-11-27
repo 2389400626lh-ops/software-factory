@@ -4,6 +4,8 @@
     {"method":"POST","path":"/model/openai/v1/chat/completions","target":"/openai/v1/chat/completions"},
     {"method":"GET","path":"/model/openai/","target":"/openai/"},
     {"method":"GET","path":"/git/s_1/test-secret/info/refs?service=git-upload-pack","target":"/s_1/test-secret/info/refs?service=git-upload-pack"},
+    {"method":"GET","path":"/git/gs:run-1.implement:1/test-secret/info/refs?service=git-upload-pack","target":"/gs:run-1.implement:1/test-secret/info/refs?service=git-upload-pack"},
+    {"method":"GET","path":"/git/~../test-secret/info/refs?service=git-upload-pack","target":"/~../test-secret/info/refs?service=git-upload-pack"},
     {"method":"GET","path":"/git/s_1/test-secret/info/refs?service=git-receive-pack","target":"/s_1/test-secret/info/refs?service=git-receive-pack"},
     {"method":"POST","path":"/git/s_1/test-secret/git-upload-pack","target":"/s_1/test-secret/git-upload-pack"},
     {"method":"POST","path":"/git/s_1/test-secret/git-receive-pack","target":"/s_1/test-secret/git-receive-pack"},

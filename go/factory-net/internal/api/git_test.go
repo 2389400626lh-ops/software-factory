@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -179,4 +180,57 @@ func TestGitSessionFreezeAfterClose(t *testing.T) {
 	}
 	gitSessionCall(t, h, "POST", path+"/freeze", "", 200)
 	gitSessionCall(t, h, "GET", path+"/pushes", "", 200)
+}
+
+func TestGitSessionNamedOpen(t *testing.T) {
+	proxy, err := gitproxy.Start(gitproxy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	h := GitHandler(proxy)
+	now := time.Now()
+	open := func(id string, attempt int, expiry, cap time.Time, want int) []byte {
+		t.Helper()
+		body := fmt.Sprintf(`{
+			"id":%q,"runId":"run-1","stage":{"id":"implement","attempt":%d},
+			"repo":"owner/project","upstream":"https://example.invalid/owner/project.git",
+			"reach":"loopback","expiresAt":%d,"maxExpiresAt":%d,
+			"credential":{"token":"test-token-git","expiresAt":%d}
+		}`, id, attempt, expiry.UnixMilli(), cap.UnixMilli(), now.Add(time.Minute).UnixMilli())
+		return gitSessionCall(t, h, "POST", "/git/sessions", body, want).Body.Bytes()
+	}
+	cap := now.Add(time.Minute)
+	const id = "gs:run-1.implement"
+	for _, bad := range []string{"", "bad/id", strings.Repeat("a", 129)} {
+		open(bad, 1, cap, cap, 400)
+	}
+	first := open(id, 1, cap, cap, 201)
+	if again := open(id, 1, cap, cap, 201); string(first) != string(again) {
+		t.Fatal("retry returned a different session")
+	}
+	open(id, 2, cap, cap, 409)
+	open("gs:different", 1, cap, cap, 409)
+	gitSessionCall(t, h, "DELETE", "/git/sessions/"+id, "", 204)
+	open(id, 1, cap, cap, 409)
+}
+
+func TestGitSessionFreezeCanceledRequest(t *testing.T) {
+	proxy, err := gitproxy.Start(gitproxy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	h := GitHandler(proxy)
+	expiry := time.Now().Add(time.Minute).UnixMilli()
+	remote := openGitSession(t, h, "http://127.0.0.1", expiry, expiry)
+	path := "/git/sessions/" + remote.ID + "/freeze"
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequestWithContext(ctx, "POST", path, nil))
+	if w.Code != http.StatusRequestTimeout {
+		t.Fatalf("canceled freeze returned %d", w.Code)
+	}
+	gitSessionCall(t, h, "POST", path, "", 200)
 }

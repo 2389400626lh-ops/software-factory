@@ -58,7 +58,7 @@ func TestDataPlaneRequiresWhoIsGrant(t *testing.T) {
 				t.Fatalf("setup got %d: %s", setup.Code, setup.Body)
 			}
 			grant := httptest.NewRecorder()
-			reqBody, err := json.Marshal(dataGrantRequest{ID: "test-lease", PeerID: "real", GitSessionID: "s_1", ExpiresAt: time.Now().Add(time.Minute).UnixMilli()})
+			reqBody, err := json.Marshal(dataGrantRequest{ID: "test-lease", PeerID: "real", GitSessionID: "gs:run.1", ExpiresAt: time.Now().Add(time.Minute).UnixMilli()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -67,7 +67,7 @@ func TestDataPlaneRequiresWhoIsGrant(t *testing.T) {
 				t.Fatalf("install grant: %d %s", grant.Code, grant.Body)
 			}
 			addr := tn.loopbackAddr(":8765")
-			req, err := http.NewRequest("POST", "http://"+addr+"/git/s_1/test-secret/git-upload-pack", nil)
+			req, err := http.NewRequest("POST", "http://"+addr+"/git/gs:run.1/test-secret/git-upload-pack", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
