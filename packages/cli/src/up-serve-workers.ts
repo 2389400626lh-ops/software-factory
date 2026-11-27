@@ -338,23 +338,16 @@ export function surfaceLostAccess(
 ): WorkerRoutesService {
   return {
     ...service,
-    admit: (worker, grant, check) => service.admit(worker, grant, check),
-    hello: (worker, hello) => service.hello(worker, hello),
-    claim: (worker, claim, signal) => service.claim(worker, claim, signal),
-    pushes: (worker, fence) => service.pushes(worker, fence),
-    report: (worker, fence, report) => service.report(worker, fence, report),
-    release: (worker, fence, reason) => service.release(worker, fence, reason),
     async renew(worker, fence) {
       const renewed = await service.renew(worker, fence);
       if (!renewed.ok || lost.size === 0) return renewed;
       const record = await store.transaction((tx) => accessIn(tx, renewed.value.leaseId));
-      const gone = [
-        record?.git && { id: record.git.sessionId, what: "its git session" },
-        record?.dataPlane && { id: record.dataPlane.grantId, what: "its data-plane grant" },
-        record?.model && { id: record.model.id, what: "its model token" },
-      ].filter(
-        (g): g is { id: string; what: string } => Boolean(g) && lost.has((g as { id: string }).id),
-      );
+      const held: { id: string; what: string }[] = [];
+      if (record?.git) held.push({ id: record.git.sessionId, what: "its git session" });
+      if (record?.dataPlane)
+        held.push({ id: record.dataPlane.grantId, what: "its data-plane grant" });
+      if (record?.model) held.push({ id: record.model.id, what: "its model token" });
+      const gone = held.filter((g) => lost.has(g.id));
       if (gone.length === 0) return renewed;
       for (const g of gone) lost.delete(g.id);
       await service.release(worker, fence, "shutdown");
@@ -363,7 +356,7 @@ export function surfaceLostAccess(
         error: {
           code: "stale_fence",
           reason: "released",
-          message: `The lease can't keep its access: ${gone.map((g) => g.what).join(" and ")} is gone (factory-net or a proxy restarted, and access is never kept in a form that can be put back). The lease was handed back, and the attempt is offered again.`,
+          message: `The lease can't keep its access: ${gone.map((g) => g.what).join(" and ")} ${gone.length > 1 ? "are" : "is"} gone (factory-net or a proxy restarted, and access is never kept in a form that can be put back). The lease was handed back, and the attempt is offered again.`,
         },
       };
     },
