@@ -18,6 +18,7 @@ import {
   gitChangeHash,
   type LeaseAccess,
   memoryBlobStore,
+  type SchedulerOptions,
   type WorkerGrant,
   type WorkerHello,
 } from "../src/index.ts";
@@ -104,6 +105,8 @@ export async function coordinatorFor(
     /** Another factory, and the workflow `submit` starts in it (a fanout's, P2-37). */
     factory?: CompiledFactory;
     workflow?: string;
+    /** The worker a run is held for (R3e N1, `SchedulerOptions.heldFor`). */
+    heldFor?: SchedulerOptions["heldFor"];
   } = {},
 ) {
   const clock = { now: Date.parse("2026-11-27T10:00:00.000Z") };
@@ -147,6 +150,7 @@ export async function coordinatorFor(
         leaseTimers,
         leaseMonotonic: () => mono.now,
         onError: (e) => errors.push(e),
+        ...(options.heldFor ? { heldFor: options.heldFor } : {}),
       },
     });
   let t = await start(hooked.store);

@@ -383,6 +383,16 @@ export type DispatcherOptions = {
    * Default `performance.now`.
    */
   monotonic?: () => number;
+  /**
+   * R3e N1: the worker a run is held for, or undefined when it is held for none. A held run's
+   * attempts (its agent attempt, and each fanout branch) go only to that worker's `claimRun` for
+   * that run: never to another worker, never to the coordinator's own local worker, and never to
+   * an unrestricted `claim`, the held worker's included. Asked on every look at the run, so a
+   * hold that ends (its session expired or was revoked) frees the run at once. A lookup that
+   * throws holds the run for nobody: it is reported, and the run is skipped for every claim until
+   * the lookup answers. `factory up` passes the live Factory MCP sessions' lookup (P2-F60).
+   */
+  heldFor?(runId: string): NodeId | undefined | Promise<NodeId | undefined>;
   onError?(error: unknown): void;
 };
 
@@ -1864,6 +1874,10 @@ export function createDispatcher(options: DispatcherOptions) {
     let grant: WorkerGrant | undefined;
     const active = await engine.active();
     for (const runId of target === undefined ? active : active.filter((id) => id === target)) {
+      // A run held for a worker (R3e N1) is that worker's, through `claimRun` for it, alone.
+      const holder = await holderOf(runId);
+      if (holder !== undefined && (holder === null || target !== runId || worker !== holder))
+        continue;
       let v = await engine.view(runId);
       if (v && !engine.config(v.configDigest)) v = await engine.prepare(runId);
       if (!v || TERMINAL.has(v.status)) continue;
@@ -1895,6 +1909,20 @@ export function createDispatcher(options: DispatcherOptions) {
       }
     }
     return undefined;
+  }
+
+  /**
+   * The worker `runId` is held for (`heldFor`, R3e N1): undefined when none, `null` when the lookup
+   * failed, which holds it for nobody.
+   */
+  async function holderOf(runId: string): Promise<NodeId | null | undefined> {
+    if (!options.heldFor) return undefined;
+    try {
+      return (await options.heldFor(runId)) ?? undefined;
+    } catch (error) {
+      onError(error);
+      return null;
+    }
   }
 
   const notCoordinator = () => refuse("not_coordinator", "This node no longer grants leases.");

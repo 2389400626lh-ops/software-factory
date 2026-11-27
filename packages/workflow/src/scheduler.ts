@@ -146,6 +146,13 @@ export type SchedulerOptions = {
    * integrates blocks, saying no integrator is configured.
    */
   integrator?: BranchIntegrator;
+  /**
+   * R3e N1: the worker a run is held for, or undefined (`DispatcherOptions.heldFor`). A held
+   * run's attempts go only to that worker's `claimRun` for the run: the in-process worker and
+   * every other worker, and any unrestricted claim, pass it over. `factory up` passes the live
+   * Factory MCP sessions' lookup, so a session issued for a run claims its attempts.
+   */
+  heldFor?(runId: string): NodeId | undefined | Promise<NodeId | undefined>;
 };
 
 /**
@@ -209,6 +216,7 @@ export function createScheduler(options: SchedulerOptions) {
     ...(options.node ? { node: options.node } : {}),
     ...(options.leaseTimers ? { timers: options.leaseTimers } : {}),
     ...(options.leaseMonotonic ? { monotonic: options.leaseMonotonic } : {}),
+    ...(options.heldFor ? { heldFor: options.heldFor } : {}),
     onPreparing: (worker) => {
       if (worker === options.workerId) preparing?.();
     },

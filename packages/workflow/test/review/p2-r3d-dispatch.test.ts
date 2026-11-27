@@ -34,7 +34,7 @@ import {
   ofType,
   type Worker,
 } from "../dispatch-harness.ts";
-import { factoryYaml, loadAgent, runnerYaml } from "../fixture.ts";
+import { factoryYaml, loadAgent, runnerYaml, setup } from "../fixture.ts";
 
 const sha = (n: number) => n.toString(16).padStart(40, "0");
 const TTL = 6_000;
@@ -454,5 +454,139 @@ describe("R3d L1: a branch starts with the blackboard's newest page, and the cur
       `Note ${total - BLACKBOARD_PAGE + 1}.`,
     );
     expect(new TextEncoder().encode(text).byteLength).toBeLessThan(BLACKBOARD_PAGE * 200);
+  });
+});
+
+// ─── R3e N1 ──────────────────────────────────────────────────────────────────────────────────
+
+/** A Factory MCP session's worker, admitted and greeted as packages/factory-mcp's `work.claim`. */
+async function sessionWorker(dispatcher: Coordinator["dispatcher"], node: NodeId) {
+  const grant = { key: node, pools: "*" as const, tags: [], trusted: false, relay: false };
+  dispatcher.admit(node, grant, { proof: node, ask: async () => grant });
+  const welcome = await dispatcher.hello(node, {
+    protocol: 1,
+    version: "factory-mcp",
+    pools: ["*"],
+    providers: ["docker", "ssh"],
+    harnesses: ["*"],
+    capacity: { agents: 1 },
+  });
+  expect(welcome.ok).toBe(true);
+  const body = (claimId: string): WorkClaim => ({ claimId, free: 1, waitMs: 0 });
+  const signal = () => new AbortController().signal;
+  return {
+    claimRun: (runId: string, claimId: string) =>
+      dispatcher.claimRun(runId, node, body(claimId), signal()),
+    claim: (claimId: string) => dispatcher.claim(node, body(claimId), signal()),
+  };
+}
+
+const SESSION = "mcp-00000000-0000-4000-8000-000000000001";
+
+describe("R3e N1: a run held for a worker is claimed only by that worker's claimRun", () => {
+  it("passes a held run over with the local worker on, and gives it to the held worker's claimRun", async () => {
+    const held = new Map<string, NodeId>();
+    const t = await setup({
+      factory: await factory([plain]),
+      specsFrom: "acme.plain",
+      scheduler: { heldFor: (runId) => held.get(runId) },
+    });
+    const runId = await t.submit({ workflow: "acme.plain" });
+    held.set(runId, SESSION);
+    await t.drain();
+    // The in-process worker passed it over: the attempt waits, with no lease.
+    expect(t.executor.requests).toHaveLength(0);
+    expect(ofType(await t.events(runId), "lease.granted")).toHaveLength(0);
+    expect((await t.view(runId)).current).toMatchObject({ kind: "agent", phase: "ready" });
+    const session = await sessionWorker(t.scheduler.workers, SESSION);
+    // Not even the held worker gets it from an unrestricted claim.
+    expect(await session.claim("c-1")).toEqual({ ok: true, value: null });
+    const a = await session.claimRun(runId, "c-2");
+    expect(a.ok && a.value?.request.runId).toBe(runId);
+    expect(a.ok && a.value?.lease.fence.holder).toBe(SESSION);
+    const granted = ofType(await t.events(runId), "lease.granted").map(
+      (e) => (e.payload as { worker: string }).worker,
+    );
+    expect(granted).toEqual([SESSION]);
+    // A run held for nobody is the in-process worker's, as before.
+    const free = await t.submit({ workflow: "acme.plain", dedupeKey: "acme/app#free" });
+    await t.drain();
+    expect(t.executor.requests.map((r) => r.runId)).toEqual([free]);
+    expect((await t.view(free)).status).toBe("succeeded");
+  });
+
+  it("passes a held run over for a team worker whose pools match, and frees it when the hold ends", async () => {
+    const held = new Map<string, NodeId>();
+    const c = await coordinatorFor({
+      factory: await factory([plain]),
+      workflow: "acme.plain",
+      ttlMs: TTL,
+      heldFor: (runId) => held.get(runId),
+    });
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    const runId = await c.submit();
+    held.set(runId, SESSION);
+    await c.t.drain();
+    expect(await take(c, alice, "a-1")).toEqual({ ok: true, value: null });
+    // Her claim for that very run is refused the same way: the run is the session's.
+    const own = await c.dispatcher.claimRun(
+      runId,
+      alice.node,
+      { claimId: "a-2", free: 1, waitMs: 0 },
+      new AbortController().signal,
+    );
+    expect(own).toEqual({ ok: true, value: null });
+    const session = await sessionWorker(c.dispatcher, SESSION);
+    const other = await sessionWorker(c.dispatcher, "mcp-00000000-0000-4000-8000-000000000002");
+    expect(await other.claimRun(runId, "o-1")).toEqual({ ok: true, value: null });
+    // The hold ends (the session expired or was revoked): the run is anyone's again.
+    held.delete(runId);
+    const a = await take(c, alice, "a-3");
+    expect(a.ok && a.value?.request.runId).toBe(runId);
+    expect(await session.claimRun(runId, "s-1")).toEqual({ ok: true, value: null });
+  });
+
+  it("shares a held fanout's branches out to the held worker's claims only", async () => {
+    const held = new Map<string, NodeId>();
+    const c = await coordinatorFor({
+      factory: await factory(),
+      workflow: "acme.fanout",
+      ttlMs: TTL,
+      heldFor: (runId) => held.get(runId),
+    });
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    const runId = await c.submit();
+    held.set(runId, SESSION);
+    await c.t.drain();
+    expect(await take(c, alice, "a-1")).toEqual({ ok: true, value: null });
+    const session = await sessionWorker(c.dispatcher, SESSION);
+    const first = await session.claimRun(runId, "s-1");
+    const second = await session.claimRun(runId, "s-2");
+    expect([first, second].map((r) => r.ok && r.value?.request.stage.branch)).toEqual(["b1", "b2"]);
+    expect(await take(c, alice, "a-2")).toEqual({ ok: true, value: null });
+  });
+
+  it("holds a run for nobody while its lookup fails, and says so", async () => {
+    let failing = true;
+    const c = await coordinatorFor({
+      factory: await factory([plain]),
+      workflow: "acme.plain",
+      ttlMs: TTL,
+      heldFor: () => {
+        if (failing) throw new Error("the session table can't be read");
+        return undefined;
+      },
+    });
+    const alice = c.worker("alice-mbp");
+    await alice.hello();
+    const runId = await c.submit();
+    await c.t.drain();
+    expect(await take(c, alice, "a-1")).toEqual({ ok: true, value: null });
+    expect(c.errors.map((e) => String(e))).toContain("Error: the session table can't be read");
+    failing = false;
+    const a = await take(c, alice, "a-2");
+    expect(a.ok && a.value?.request.runId).toBe(runId);
   });
 });
