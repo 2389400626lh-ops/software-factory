@@ -222,8 +222,9 @@ it("never outlives the runner's deadline for the lease: its send, a renewal, and
   time.c.wall = sent.wall + 4_000 + 8_000 - 1;
   expect((await mcpCall(mcp.gateway, token, { method: "tools/list" })).status).toBe(200);
   time.advance(1);
-  expect((await mcpCall(mcp.gateway, token, { method: "tools/list" })).status).toBe(403);
+  // Before anything awaits: the sweep (every 50 ms here) would forget it soon after.
   expect(() => mcp.lane(one, running)).toThrow(/lapsed/);
+  expect((await mcpCall(mcp.gateway, token, { method: "tools/list" })).status).toBe(403);
   // The sweep forgets it.
   await new Promise((r) => setTimeout(r, 200));
   expect(mcp.held()).toBe(0);
