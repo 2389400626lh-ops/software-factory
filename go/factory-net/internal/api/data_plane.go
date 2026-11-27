@@ -54,6 +54,9 @@ func (s *Server) handleDataPlane(w http.ResponseWriter, r *http.Request) {
 func (s *Server) startDataPlane(req DataPlaneRequest, model *target) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.revocationLoadErr != nil {
+		return &apiError{http.StatusServiceUnavailable, CodeUnavailable, "data-plane revocations are unavailable"}
+	}
 	if s.closing || s.dataPlane != nil || s.exposed[req.Port] != nil {
 		return &apiError{http.StatusConflict, CodeConflict, "data plane is already active, port is in use, or server is closing"}
 	}
@@ -100,12 +103,12 @@ func (s *Server) workerPeerID(r *http.Request) string {
 	return ""
 }
 
-func (s *Server) stopDataPlane() bool {
+func (s *Server) stopDataPlane() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.dataPlane
 	if e == nil {
-		return false
+		return &apiError{http.StatusNotFound, CodeNotFound, "data plane is not active"}
 	}
 	_ = e.srv.Close()
 	_ = e.ln.Close()
@@ -113,12 +116,18 @@ func (s *Server) stopDataPlane() bool {
 	for _, g := range s.grants {
 		s.removeDataGrant(g)
 	}
-	return true
+	if !s.closing {
+		if err := s.saveGrantRevocations(); err != nil {
+			s.logf("save data-plane revocations: %v", err)
+			return &apiError{http.StatusServiceUnavailable, CodeUnavailable, "could not persist data-plane revocations"}
+		}
+	}
+	return nil
 }
 
 func (s *Server) handleStopDataPlane(w http.ResponseWriter, _ *http.Request) {
-	if !s.stopDataPlane() {
-		writeError(w, http.StatusNotFound, CodeNotFound, "data plane is not active")
+	if err := s.stopDataPlane(); err != nil {
+		writeAPIError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
