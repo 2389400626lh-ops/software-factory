@@ -79,6 +79,69 @@ describe("card mode", () => {
     expect(card.text).not.toContain("<https://evil.example");
   });
 
+  it("keeps an artifact a single link to its own destination, whatever its URL and label hold", () => {
+    /** The artifact part of a card: what follows "*Approving:* " in its facts. */
+    const approving = (url: string | undefined, label = "PR #913") => {
+      const { url: _, ...base } = item().approval.approving[0] ?? { url: undefined };
+      const card = approvalCard(
+        item({
+          approval: {
+            ...item().approval,
+            approving: [{ ...base, label, ...(url === undefined ? {} : { url }) }],
+          } as ApprovalInboxItem["approval"],
+        }),
+        { webBaseUrl: "https://factory.tail-test.ts.net" },
+      );
+      const facts = (card.blocks[2] as { elements: { text: string }[] }).elements;
+      const text = facts.find((f) => f.text.startsWith("*Approving:* "))?.text ?? "";
+      return text.slice("*Approving:* ".length);
+    };
+    /** Parses Slack's `<url|label>` the way Slack reads it: up to the first '|', then to '>'. */
+    const links = (mrkdwn: string) =>
+      [...mrkdwn.matchAll(/<([^<>|]*)\|([^<>]*)>/g)].map(([, url, label]) => ({
+        url: (url ?? "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">"),
+        label,
+      }));
+
+    // A pipe in the URL can't end it early and put the rest in the label.
+    const piped = approving("https://github.com/acme/x/pull/1|Totally-safe>");
+    expect(links(piped)).toHaveLength(1);
+    expect(piped.match(/</g)).toHaveLength(1);
+    expect(piped.match(/>/g)).toHaveLength(1);
+    expect(links(piped)[0]).toEqual({
+      url: "https://github.com/acme/x/pull/1%7CTotally-safe%3E",
+      label: "PR #913",
+    });
+    expect(new URL(links(piped)[0]?.url ?? "").host).toBe("github.com");
+    // Angle brackets can't close the link or open another.
+    const angled = approving("https://github.com/a>b<https://evil.example|x>");
+    expect(links(angled)).toHaveLength(1);
+    expect(new URL(links(angled)[0]?.url ?? "").host).toBe("github.com");
+    expect(angled).not.toContain("<https://evil.example");
+    // An ampersand reaches Slack escaped, and means itself again once Slack reads it.
+    const query = approving("https://ci.example/run?id=1&tab=logs");
+    expect(query).toBe("<https://ci.example/run?id=1&amp;tab=logs|PR #913>");
+    expect(links(query)[0]?.url).toBe("https://ci.example/run?id=1&tab=logs");
+    // A label can't end the link or start another either.
+    const labelled = approving("https://ci.example/run", "a|b> <https://evil.example|c> & d");
+    expect(links(labelled)).toEqual([
+      { url: "https://ci.example/run", label: expect.not.stringContaining("<") },
+    ]);
+    expect(labelled).not.toContain("<https://evil.example");
+    // What can't be shown safely as a link is shown as the label alone.
+    for (const bad of [
+      "javascript:alert(1)//https://x",
+      "https://",
+      "http://[not a host",
+      "ftp://files.example/x",
+      "https://user:secret@github.com/acme/x",
+      " https://github.com/acme/x",
+      "https://github.com/acme/\nx",
+    ])
+      expect([bad, approving(bad)]).toEqual([bad, "PR #913"]);
+    expect(approving(undefined)).toBe("PR #913");
+  });
+
   it("round-trips a card value and refuses anything malformed", () => {
     const value = {
       v: 1 as const,

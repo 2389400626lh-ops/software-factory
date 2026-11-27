@@ -116,9 +116,15 @@ const bindsTo: Binding[] = [{ name: "change", hash: HASH }];
 
 type Approval = { runId: string; state: ApprovalState; parties: ApprovalParties; tier: RiskTier };
 
-function openApproval(id: string, runId: string, requester: Principal, tier: RiskTier): Approval {
+function openApproval(
+  id: string,
+  runId: string,
+  requester: Principal,
+  tier: RiskTier,
+  required = 1,
+): Approval {
   const opened: DetailedApprovalOpened = {
-    quorum: [{ group: "default", required: 1, eligible: [priya, dev] }],
+    quorum: [{ group: "default", required, eligible: [priya, dev] }],
     excluded: [],
     timers: [],
     exclude: ["requester", "run_initiator", "agent"],
@@ -152,7 +158,10 @@ function inboxItem(a: Approval): ApprovalInboxItem {
       approvalId: a.state.approvalId,
       policy: "default",
       approving: a.state.bindsTo.map((b) => ({ ...b, type: "git_change", label: "PR #913" })),
-      quorum: { required: 1, received: a.state.decisions.length },
+      quorum: {
+        required: a.state.opened.quorum[0]?.required ?? 1,
+        received: a.state.decisions.filter((d) => d.decision === "approve").length,
+      },
       friction: { viewArtifact: false, reason: false, channels: [] },
     },
   } as ApprovalInboxItem;
@@ -172,7 +181,13 @@ function fakeCoordinator(view: () => TeamDirectoryView, now: () => number) {
   const acts: Act[] = [];
   const approvals = new Map<string, Approval>();
   const byKey = new Map<string, Result<void>>();
-  const control: { recordGate?: Promise<void>; failRecord?: boolean } = {};
+  const control: {
+    recordGate?: Promise<void>;
+    failRecord?: boolean;
+    /** Runs after the approval lookup has read the approval, before it answers. */
+    afterLookup?: (call: number) => Promise<void>;
+    lookups: number;
+  } = { lookups: 0 };
   const coordinator: Pick<Coordinator, "recordIntake" | "submitWorkItem" | "act"> = {
     async recordIntake(payload) {
       await control.recordGate;
@@ -260,7 +275,9 @@ async function world(options: { teams?: string[] } = {}) {
     directory: () => directoryView(snapshot),
     approvals: async (runId, approvalId) => {
       const a = fake.approvals.get(approvalId);
-      return a && a.runId === runId && a.state.status === "open" ? inboxItem(a) : undefined;
+      const item = a && a.runId === runId && a.state.status === "open" ? inboxItem(a) : undefined;
+      await fake.control.afterLookup?.(++fake.control.lookups);
+      return item;
     },
     links,
     web: api,
@@ -482,9 +499,9 @@ describe("/factory link", () => {
 // ─── Approval cards ──────────────────────────────────────────────────────────────────────────────
 
 describe("approval cards", () => {
-  async function withApproval(tier: RiskTier = "low", requester: Principal = sam) {
+  async function withApproval(tier: RiskTier = "low", requester: Principal = sam, required = 1) {
     const w = await world();
-    const approval = openApproval("apr_1", "run_1", requester, tier);
+    const approval = openApproval("apr_1", "run_1", requester, tier, required);
     w.approvals.set("apr_1", approval);
     const posted = await w.app.postApproval(CHANNEL, inboxItem(approval));
     if (!posted.ok) throw Error(posted.error);
@@ -521,6 +538,62 @@ describe("approval cards", () => {
       ts,
       text: expect.stringContaining(`<@${DEV}>`),
     });
+  });
+
+  type Update = { channel: string; ts: string; text: string; blocks: unknown[] };
+  const updates = (w: Awaited<ReturnType<typeof world>>) =>
+    w.web.callsTo("chat.update").map((c) => c.body as Update);
+  const actionable = (u: Update | undefined) =>
+    JSON.stringify(u?.blocks ?? []).includes('"action_id":"factory.approve"');
+
+  it("keeps a two-person approval's card open after the first vote, and closes it on the second", async () => {
+    const { w, approval, value, ts } = await withApproval("low", sam, 2);
+    const first = approveClick(DEV, value, { messageTs: ts, actionTs: "1795600001.000001" });
+    await w.deliver(first);
+    expect(approval.state.status).toBe("open");
+    const progress = updates(w)[0];
+    expect(progress).toMatchObject({ channel: CHANNEL, ts });
+    expect(actionable(progress)).toBe(true); // the button stays, so the second vote can be cast
+    expect(progress?.text).toContain("1 of 2");
+    expect(progress?.text).not.toMatch(/^Approved/);
+    expect(JSON.stringify(progress?.blocks)).toContain(`Approved by <@${DEV}>`);
+    expect(JSON.stringify(progress?.blocks)).toContain("1 of 2");
+
+    const second = approveClick(PRIYA, value, { messageTs: ts, actionTs: "1795600002.000001" });
+    await w.deliver(second);
+    expect(w.acts.map((a) => a.actor)).toEqual([dev, priya]);
+    expect(approval.state.status).toBe("satisfied");
+    const final = updates(w)[1];
+    expect(updates(w)).toHaveLength(2);
+    expect(actionable(final)).toBe(false);
+    expect(final?.text).toContain(`Approved by <@${PRIYA}>`);
+    expect(w.ephemerals()).toEqual([]);
+  });
+
+  it("never reopens a closed card when an earlier vote's read answers last", async () => {
+    const { w, approval, value, ts } = await withApproval("low", sam, 2);
+    const held = gate();
+    // Lookups: 1 and 2 are Dev's (before and after the vote). Hold Dev's second read, taken
+    // while one vote of two was in, until Priya's vote has closed the approval.
+    w.control.afterLookup = async (call) => {
+      if (call === 2) await held.promise;
+    };
+    const first = approveClick(DEV, value, { messageTs: ts, actionTs: "1795600001.000001" });
+    w.socket().send(first);
+    await until(() => w.control.lookups === 2, "Dev's read after the vote");
+    const second = approveClick(PRIYA, value, { messageTs: ts, actionTs: "1795600002.000001" });
+    // Not `deliver`: it waits for every envelope in flight, and Dev's is held.
+    w.socket().send(second);
+    await until(() => w.acked(second.envelope_id).length === 1, "Priya's ack");
+    await until(() => updates(w).length === 1, "the final card");
+    expect(approval.state.status).toBe("satisfied");
+    held.open();
+    await until(() => w.acked(first.envelope_id).length === 1, "Dev's ack");
+    await w.app.idle();
+    const sent = updates(w);
+    expect(sent.length).toBeGreaterThan(0);
+    expect(actionable(sent.at(-1))).toBe(false);
+    expect(sent.at(-1)?.text).toContain("Approved by");
   });
 
   it("lands a redelivered tap once", async () => {

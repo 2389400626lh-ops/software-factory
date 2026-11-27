@@ -18,6 +18,7 @@ A record is a Decision, Spec, Convention, Runbook, Note or RunSummary (`decision
 - **Revisions:** a revision replaces the whole content. Its digest is the SHA-256 of the canonical JSON of `{ recordId, kind, content }`, with tags, paths and relations sorted, so two writes that mean the same thing have one digest.
 - **The guard:** `revise` and `retire` name the digest the writer read (`expect`). A writer who read an older revision is refused with `stale_revision` and the current digest, so nobody overwrites a revision they never saw.
 - **Retiring:** a retired record stays readable. Search and packs leave it out, as they leave out a record that an active record supersedes. Retiring the replacement restores what it replaced.
+- **Who may replace what:** a supersession displaces its target from searches and packs, so it takes the authority to write the target. A `supersedes` relation counts only when the replacing record's kind takes at least the access the target's kind takes (`maySupersede`, ranked `work_items.create` < `runs.act_any` < `workflows.propose`): a note can replace a note, never a convention, decision, spec, runbook or run summary. The read model applies this to every revision, created or revised, because the decider sees only the record it writes and can't read the target. An agent names no record it replaces at all.
 
 ## Events and streams
 
@@ -35,6 +36,8 @@ The engine keeps one small row per stream: a record's kind, revision and digest,
 The model counts the context events it has folded. That count is a **position**, and it is the same on the coordinator and on every replica, because they hold the same log. `model.at(asOf)` takes a position or the id of any event of the log (the API's `x-factory-event-head`), and returns a view: `get`, `revision`, `history`, `records`, `outgoing`, `incoming`, `reservations`, `conflicts`.
 
 Nothing folded is changed afterwards, so a view of the past costs what a view of the head costs and never goes stale. A view as of a position holds exactly what folding the log up to that position gives.
+
+What a read returns is deep-frozen: a record's content (scope, tags, relations), its `supersededBy`, who wrote it, and a reservation's paths and holder. A reader that holds a result can't change what a later read, search or pack sees under the same position and digest.
 
 ## Search
 
@@ -71,14 +74,14 @@ A reservation is a lease on path globs of one repository, held by a run, one fan
 
 Reservations are advisory: they don't stop a file being written. The run domain decides what a conflict means for a run.
 
-Path globs take literal characters, `?`, `*` and a whole-segment `**`, so an overlap can be decided exactly. A glob that names a directory covers everything in it. Character classes and `{a,b}` are refused; list two globs.
+Path globs take literal characters, `?`, `*` and a whole-segment `**`, so an overlap can be decided exactly. A glob that names a directory covers everything in it. Character classes, `{a,b}` and NUL are refused; list two globs. Two globs overlap only where a path a repository can hold matches both, every segment a name other than empty, `.` and `..`: `src/.?` and `src/?.` meet only on `src/..`, so they don't overlap.
 
 ## Who may write
 
 `contextDomain({ mayWrite })` asks the policy it is given. Without one (solo mode):
 
 - a person or the system may write anything, except a reservation held in another person's name;
-- an agent may write notes and run summaries that name its own run, and hold reservations for its own run;
+- an agent may write notes and run summaries that name its own run, with no `supersedes` relation, and hold reservations for its own run;
 - an effector may write nothing.
 
 For team mode, `accessFor(command, head)` names the `AccessAction` (ADR-0015) a person needs: `work_items.create` for a note or a reservation, `runs.act_any` for a run summary, and `workflows.propose` for a convention, decision, spec or runbook, because those go into every agent's prompt. Reading is `read`. A command carries `authenticatedBy` for the policy to check with the directory's `canActAs`.

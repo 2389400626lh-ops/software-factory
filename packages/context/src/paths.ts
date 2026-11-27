@@ -12,6 +12,10 @@
  * Character classes, `{a,b}` and `\` are refused: list two globs instead. Matching is
  * case-sensitive. Globs can come from an agent, so nothing here builds a regular expression: an
  * overlap is decided in time bounded by the product of the two globs' lengths.
+ *
+ * Two globs overlap only where a path a repository can hold matches both: every segment of it a
+ * name that is not empty, "." or "..". `src/.?` and `src/?.` meet only on `src/..`, so they
+ * don't overlap.
  */
 
 export const PATH_LIMITS = {
@@ -32,6 +36,7 @@ export function parsePathGlob(pattern: string): PathGlobParse {
   if (pattern.length > PATH_LIMITS.globLength)
     return { ok: false, error: `a path glob has at most ${PATH_LIMITS.globLength} characters` };
   if (/\s/.test(pattern)) return { ok: false, error: "a path glob can't contain whitespace" };
+  if (pattern.includes("\0")) return { ok: false, error: "a path glob can't contain a NUL" };
   if (pattern.startsWith("/"))
     return { ok: false, error: "a path glob is relative to the repository root" };
   if (/[[\]{}\\]/.test(pattern))
@@ -70,26 +75,54 @@ export function parsePathGlobs(
   return { ok: true, globs };
 }
 
-/** Whether some text matches both segment patterns. */
+/**
+ * What the name read so far could still turn out to be: "" (0), "." (1), ".." (2), or a name a
+ * repository can hold (3). Only these three texts are not names: Git refuses an empty name, "."
+ * and ".." in a tree, and a pattern can't hold a "/" or a NUL.
+ */
+const NAMED = 3;
+const after = (t: number, c: string) => (t < 2 && c === "." ? t + 1 : NAMED);
+const literal = (c: string) => c !== "*" && c !== "?";
+
+/**
+ * Whether some name a repository can hold matches both segment patterns: not empty, not "." or
+ * "..". Searched over the pair of positions in the two patterns and what the name is so far;
+ * where both patterns take any character, a "." and one other character are the only choices
+ * that differ.
+ */
 function segmentsMeet(a: string, b: string): boolean {
   const width = b.length + 1;
-  const memo = new Int8Array((a.length + 1) * width);
-  const go = (i: number, j: number): boolean => {
-    if (i === a.length && j === b.length) return true;
-    const at = i * width + j;
-    if (memo[at] !== 0) return memo[at] === 1;
+  const seen = new Uint8Array((a.length + 1) * width * 4);
+  const stack: [number, number, number][] = [[0, 0, 0]];
+  const visit = (i: number, j: number, t: number) => {
+    const at = (i * width + j) * 4 + t;
+    if (seen[at] === 0) {
+      seen[at] = 1;
+      stack.push([i, j, t]);
+    }
+  };
+  for (let top = stack.pop(); top; top = stack.pop()) {
+    const [i, j, t] = top;
+    if (i === a.length && j === b.length && t === NAMED) return true;
     const x = a[i];
     const y = b[j];
-    let result: boolean;
-    // A star matches nothing, or takes whatever the other pattern has next.
-    if (x === "*") result = go(i + 1, j) || (j < b.length && go(i, j + 1));
-    else if (y === "*") result = go(i, j + 1) || (i < a.length && go(i + 1, j));
-    else if (x === undefined || y === undefined) result = false;
-    else result = (x === "?" || y === "?" || x === y) && go(i + 1, j + 1);
-    memo[at] = result ? 1 : -1;
-    return result;
-  };
-  return go(0, 0);
+    // A star may end here.
+    if (x === "*") visit(i + 1, j, t);
+    if (y === "*") visit(i, j + 1, t);
+    if (x === undefined || y === undefined) continue;
+    // Or both patterns take one more character: a star stays where it is.
+    const i2 = x === "*" ? i : i + 1;
+    const j2 = y === "*" ? j : j + 1;
+    if (literal(x) && literal(y)) {
+      if (x === y) visit(i2, j2, after(t, x));
+    } else if (literal(x)) visit(i2, j2, after(t, x));
+    else if (literal(y)) visit(i2, j2, after(t, y));
+    else {
+      visit(i2, j2, after(t, "."));
+      visit(i2, j2, after(t, "a"));
+    }
+  }
+  return false;
 }
 
 /** Whether some path is matched by both globs. */

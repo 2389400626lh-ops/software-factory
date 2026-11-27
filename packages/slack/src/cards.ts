@@ -84,6 +84,46 @@ export function escapeMrkdwn(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+const control = (c: string) => {
+  const code = c.charCodeAt(0);
+  return code < 0x20 || code === 0x7f;
+};
+
+/**
+ * A URL as it may stand in Slack's `<url|label>` link, or undefined when it can't be shown safely.
+ * It must be an absolute http(s) URL with a host and no credentials, written without whitespace or
+ * control characters. Slack's delimiters are then encoded: `|` (which would end the URL and start
+ * the label), `<` and `>` (which would end the link or start another) as percent escapes, and `&`
+ * as `&amp;`, which Slack reads back as `&`.
+ */
+export function slackLinkUrl(url: unknown): string | undefined {
+  if (typeof url !== "string" || url.length > 2000) return undefined;
+  if (!/^https?:\/\//i.test(url) || /\s/.test(url) || [...url].some(control)) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return undefined;
+  if (!parsed.hostname || parsed.username || parsed.password) return undefined;
+  return parsed.href
+    .replace(/\|/g, "%7C")
+    .replace(/</g, "%3C")
+    .replace(/>/g, "%3E")
+    .replace(/&/g, "&amp;");
+}
+
+/**
+ * A mrkdwn link, or the label alone when the URL can't be shown safely. The label is escaped and
+ * its `|` replaced, so it can't end the link or start another.
+ */
+export function mrkdwnLink(url: unknown, label: string): string {
+  const text = escapeMrkdwn(label);
+  const target = slackLinkUrl(url);
+  return target ? `<${target}|${text.replace(/\|/g, "\u2223")}>` : text;
+}
+
 function clip(text: string, max: number) {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
@@ -95,14 +135,22 @@ export function runUrl(webBaseUrl: string, runId: string): string {
 
 export type Card = { text: string; blocks: unknown[] };
 
-export function approvalCard(item: ApprovalInboxItem, options: { webBaseUrl: string }): Card {
+/**
+ * The card for an approval still waiting. `voted`: the Slack user whose vote was just accepted,
+ * while the quorum is still open; the card says so and how many votes are in, and keeps the
+ * button, so the next eligible person can vote from the same card.
+ */
+export function approvalCard(
+  item: ApprovalInboxItem,
+  options: { webBaseUrl: string; voted?: { slackUser: string } },
+): Card {
   const mode = cardMode(item);
   const url = runUrl(options.webBaseUrl, item.run.id);
   const title = clip(item.title, 140);
   const artifacts = item.approval.approving
     .map((a) => {
-      const label = escapeMrkdwn(clip(a.label ?? `${a.name} v${a.version ?? 1}`, 80));
-      return a.url && /^https?:\/\//.test(a.url) ? `<${a.url}|${label}>` : label;
+      const label = clip(a.label ?? `${a.name} v${a.version ?? 1}`, 80);
+      return mrkdwnLink(a.url, label);
     })
     .join(", ");
   const facts = [
@@ -110,8 +158,13 @@ export function approvalCard(item: ApprovalInboxItem, options: { webBaseUrl: str
     `*Quorum:* ${item.approval.quorum.received} of ${item.approval.quorum.required}`,
     ...(artifacts ? [`*Approving:* ${artifacts}`] : []),
   ];
+  const { received, required } = item.approval.quorum;
+  const progress = options.voted && {
+    text: `Approved by <@${options.voted.slackUser}>: ${received} of ${required} approvals in, waiting for more.`,
+  };
   const blocks: unknown[] = [
     { type: "header", text: { type: "plain_text", text: clip(`Approval: ${title}`, 150) } },
+    ...(progress ? [{ type: "section", text: { type: "mrkdwn", text: progress.text } }] : []),
     {
       type: "section",
       text: { type: "mrkdwn", text: clip(escapeMrkdwn(item.why), 2900) },
@@ -161,10 +214,16 @@ export function approvalCard(item: ApprovalInboxItem, options: { webBaseUrl: str
       },
     );
   }
-  return { text: `Approval needed: ${escapeMrkdwn(title)}`, blocks };
+  const text = progress
+    ? `Approval in progress (${received} of ${required}): ${escapeMrkdwn(title)}`
+    : `Approval needed: ${escapeMrkdwn(title)}`;
+  return { text, blocks };
 }
 
-/** What a card becomes once a Slack decision was accepted. */
+/**
+ * What a card becomes once the approval no longer waits, after a Slack vote that was accepted:
+ * the vote that closed it, or the last one before it closed.
+ */
 export function decidedCard(title: string, approver: { slackUser: string }, url: string): Card {
   const text = `Approved by <@${approver.slackUser}>`;
   return {
@@ -174,7 +233,7 @@ export function decidedCard(title: string, approver: { slackUser: string }, url:
         type: "section",
         text: {
           type: "mrkdwn",
-          text: `${text}: *${escapeMrkdwn(clip(title, 140))}*\n<${url}|Open in the factory>`,
+          text: `${text}: *${escapeMrkdwn(clip(title, 140))}*\n${mrkdwnLink(url, "Open in the factory")}`,
         },
       },
     ],

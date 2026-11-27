@@ -110,3 +110,71 @@ describe("path globs", () => {
     );
   });
 });
+
+describe("only names a repository can hold witness an overlap", () => {
+  it("doesn't let two segments meet only on '..', '.' or the empty name", () => {
+    // The middle components can coincide only on "..", which no Git tree can hold.
+    expect(overlap("src/.?/end", "src/?./end")).toBe(false);
+    expect(overlap("src/.*/end", "src/*./end")).toBe(true); // "..." and ".a." are real names
+    expect(overlap("src/.?*/end", "src/*?./end")).toBe(true);
+    // Positive controls: real dot-prefixed and dot-suffixed names.
+    expect(overlap("src/.?/end", "src/.a/end")).toBe(true);
+    expect(overlap("src/?./end", "src/a./end")).toBe(true);
+    expect(overlap("src/.env*", "src/.env.local")).toBe(true);
+    expect(overlap("src/*.", "src/x.")).toBe(true);
+    expect(overlap(".?", "?.")).toBe(false);
+    expect(overlap(".?/x", "?./**")).toBe(false);
+    // Different segments can still meet: ".a/b." is under ".a" and under "b." anywhere.
+    expect(overlap("**/.?", "**/?.")).toBe(true);
+  });
+
+  it("refuses a NUL in a glob", () => {
+    expect(parsePathGlob("src/a\u0000b").ok).toBe(false);
+  });
+
+  it("agrees with an independent matcher over a bounded alphabet that includes dots", () => {
+    // Every segment pattern of up to three symbols over '.', 'a', '?', '*', and every name of
+    // up to seven characters over '.', 'a', 'b'. Two patterns meet when some name other than
+    // "", "." and ".." matches both, by a regular expression built here.
+    const symbols = [".", "a", "?", "*"];
+    const patterns: string[] = [];
+    const grow = (prefix: string) => {
+      if (prefix) patterns.push(prefix);
+      if (prefix.length < 3) for (const s of symbols) grow(prefix + s);
+    };
+    grow("");
+    const names: string[] = [];
+    const spell = (prefix: string) => {
+      names.push(prefix);
+      if (prefix.length < 7) for (const c of [".", "a", "b"]) spell(prefix + c);
+    };
+    spell("");
+    const realizable = names.filter((n) => n !== "" && n !== "." && n !== "..");
+    const regex = (p: string) =>
+      new RegExp(
+        `^${[...p].map((c) => (c === "?" ? "[^/]" : c === "*" ? "[^/]*" : c === "." ? "\\." : c)).join("")}$`,
+      );
+    const matches = new Map(
+      patterns.map((p) => {
+        const r = regex(p);
+        return [p, new Set(realizable.filter((n) => r.test(n)))] as const;
+      }),
+    );
+    let disagreements = 0;
+    for (const a of patterns) {
+      // A pattern that is "." or ".." isn't a segment a glob can hold; parsing drops or refuses it.
+      if (a === "." || a === "..") continue;
+      for (const b of patterns) {
+        if (b === "." || b === "..") continue;
+        const left = matches.get(a) as Set<string>;
+        const expected = [...left].some((n) => (matches.get(b) as Set<string>).has(n));
+        const actual = overlap(`x/${a}/y`, `x/${b}/y`);
+        if (actual !== expected) {
+          disagreements++;
+          expect([a, b, actual]).toEqual([a, b, expected]);
+        }
+      }
+    }
+    expect(disagreements).toBe(0);
+  });
+});

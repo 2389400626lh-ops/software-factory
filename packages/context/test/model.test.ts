@@ -1,7 +1,7 @@
 import type { EventEnvelope } from "@agentrail/contracts";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { contextModel, isContextEvent } from "../src/index.ts";
+import { assemblePack, contextModel, isContextEvent, revisionDigest } from "../src/index.ts";
 import { folded, harness, play, snapshot, steps, WEB } from "./helpers.ts";
 
 const note = (title: string, extra: object = {}) =>
@@ -202,5 +202,110 @@ describe("relations", () => {
     expect(view.incoming("a")).toEqual([]);
     const before = await h.service.at(at);
     expect(before.ok && before.view.get("a")?.supersededBy).toEqual(["b"]);
+  });
+});
+
+describe("what a read returns", () => {
+  /** Tries a change; a frozen value refuses it, which is what this asks for. */
+  const attempt = (change: () => unknown) => {
+    try {
+      change();
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+    }
+  };
+
+  it("can't change the model: a later read, a pack and a digest match a fresh replay", async () => {
+    const h = harness();
+    await h.service.create(h.by(), {
+      recordId: "n_1",
+      kind: "note",
+      content: note("Ledger rows carry the tenant", {
+        scope: { level: "paths", repository: WEB, paths: ["billing/**"] },
+        tags: ["billing"],
+        relations: [{ type: "depends_on", target: "n_0" }],
+      }),
+    });
+    await h.service.create(h.by(), {
+      recordId: "n_2",
+      kind: "note",
+      content: note("Ledger rows, again", { relations: [{ type: "supersedes", target: "n_1" }] }),
+    });
+    await h.service.reserve(h.by(), {
+      reservationId: "rsv_1",
+      repository: WEB,
+      paths: ["billing"],
+      holder: { kind: "run", runId: "r_a" },
+    });
+    const request = { budget: { tokens: 4000 }, repository: WEB, seeds: ["n_1", "n_2"] };
+    const position = (await h.service.head()).position;
+
+    // A reader changes everything it was handed, at every depth.
+    const view = await h.service.view();
+    for (const record of [view.get("n_1"), view.revision("n_1", 1), ...view.records()]) {
+      if (!record) throw new Error("expected the record");
+      const { content } = record;
+      attempt(() => {
+        content.title = "Changed by a reader";
+      });
+      attempt(() => {
+        content.body = "Changed.";
+      });
+      attempt(() => content.tags?.push("changed"));
+      attempt(() => content.relations?.splice(0));
+      attempt(() => {
+        if (content.scope.level === "paths") content.scope.paths.push("auth/**");
+      });
+      attempt(() => {
+        (content.scope as { level: string }).level = "team";
+      });
+      attempt(() => record.supersededBy.splice(0));
+      attempt(() => {
+        (record.written.by as { id: string }).id = "mallory";
+      });
+      attempt(() => {
+        (record.created.by as { id: string }).id = "mallory";
+      });
+    }
+    for (const edge of view.incoming("n_1"))
+      attempt(() => {
+        edge.from = "changed";
+      });
+    for (const r of view.reservations({ now: h.clock.now })) {
+      attempt(() => r.paths.push("auth/**"));
+      attempt(() => {
+        (r.holder as { runId: string }).runId = "r_z";
+      });
+      attempt(() => {
+        r.acquired.position = 99;
+      });
+    }
+    const page = await h.service.search({ include: { superseded: true } });
+    for (const hit of page.ok ? page.hits : []) {
+      attempt(() => hit.record.tags.push("changed"));
+      attempt(() => hit.record.supersededBy.push("changed"));
+      attempt(() => {
+        if (hit.record.scope.level === "paths") hit.record.scope.paths.push("auth/**");
+      });
+    }
+    const packed = await h.service.pack(request);
+    for (const item of packed.ok ? packed.pack.items : [])
+      attempt(() => {
+        (item.by as { id: string }).id = "mallory";
+      });
+
+    // Folding the same log again says what the reads should say.
+    const fresh = folded(await h.history()).at(position);
+    if (!fresh.ok) throw new Error("expected the position");
+    const later = await h.service.view();
+    expect(later.position).toBe(position);
+    expect(snapshot(later, h.clock.now)).toEqual(snapshot(fresh.view, h.clock.now));
+    const again = await h.service.pack(request);
+    expect(again).toEqual(assemblePack(fresh.view, request));
+    const record = await h.service.get("n_1");
+    expect(record?.content.title).toBe("Ledger rows carry the tenant");
+    expect(record?.supersededBy).toEqual(["n_2"]);
+    expect(record && revisionDigest(record.id, record.kind, record.content)).toBe(record?.digest);
+    expect((await h.service.reservations())[0]?.paths).toEqual(["billing"]);
   });
 });
