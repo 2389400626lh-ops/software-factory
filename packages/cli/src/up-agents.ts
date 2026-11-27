@@ -111,6 +111,7 @@ import {
   type Effector,
   type FactoryDocument,
   type GitProxy,
+  isTerminal,
   leaseState,
   type PreflightOptions,
   passRunner,
@@ -951,7 +952,11 @@ export async function prepareAgents(input: {
   // The integrator's bare caches and scratch clones live under the state directory; a crash's
   // leftover scratch goes before anything integrates (P2-R3b L14).
   const integrateDir = join(input.stateDir, "integrate");
-  await sweepGitIntegrationScratch(integrateDir);
+  // Stale git locks go, and the cached refs of runs that have finished (P2-F63, R3e N4).
+  await sweepGitIntegrationScratch(integrateDir, async (runId) => {
+    const view = await engine.view(runId);
+    return view !== null && isTerminal(view);
+  });
   const scheduler = createScheduler({
     engine,
     executor,
