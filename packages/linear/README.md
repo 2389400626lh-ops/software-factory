@@ -8,7 +8,7 @@
 
 Both transports emit `linear.agent_session_created` or `linear.agent_session_prompted`. The work item's external ID is the session UUID. The delivery ID adds the configured source ID to the stable session or prompt activity UUID. Retransmission metadata and changes to the issue do not affect that key. `event.issueId`, `event.team`, `event.assignee`, and `event.action` are available for matching when present. A stop signal does not start work.
 
-`pollLinearSessions(client, window, signal)` reads a finite half-open time window, expressed in epoch milliseconds. It pages through new sessions and queries prompt activities by creation time, so a new prompt on an old session can still start work. It verifies the app actor and workspace on every page. A polled creation uses the issue description and the source comment or session thread when available. Linear supplies the richer `promptContext` only in its creation webhook.
+`pollLinearSessions(client, window, signal)` reads a finite half-open time window, expressed in epoch milliseconds. It pages through new sessions and queries prompt activities by creation time, so a new prompt on an old session can still start work. It verifies the app actor and workspace on every page, and skips sessions of other apps or with no app user. Paging stops at the first result older than the window, so it expects Linear's newest-first order for `orderBy: createdAt` and fails the poll (`linear_bad_response`) on results out of that order. That order still needs the owner's live check. A polled creation uses the issue description and the source comment or session thread when available. Linear supplies the richer `promptContext` only in its creation webhook.
 
 ## Progress effects
 

@@ -268,6 +268,69 @@ describe("Linear app session intake", () => {
   });
 });
 
+describe("Linear session polling", () => {
+  const otherApp = "20000000-0000-4000-8000-000000000002";
+  const session = (id: string, createdAt: string, appUser: unknown) => ({
+    ...graphqlSession,
+    id: `50000000-0000-4000-8000-${id.padStart(12, "0")}`,
+    createdAt,
+    appUser,
+  });
+  const at = (seconds: number) => new Date(start + seconds * 1000).toISOString();
+
+  async function poll(sessions: unknown[], prompts: unknown[] = []) {
+    const api = await fakeGraphql((operation) => {
+      if (operation === "PollSessions")
+        return { data: { ...appActor, agentSessions: page(sessions) } };
+      if (operation === "PollPrompts")
+        return { data: { ...appActor, agentActivities: page(prompts) } };
+      throw Error("Unexpected operation");
+    });
+    return pollLinearSessions(
+      api.client,
+      { ...installation, sourceId, since: start, through: start + 60_000 },
+      signal,
+    );
+  }
+
+  it("skips sessions of another app or with no app user instead of failing the poll", async () => {
+    const result = await poll(
+      [
+        session("3", at(3), { id: otherApp }),
+        session("2", at(2), null),
+        session("1", at(1), { id: appUserId }),
+      ],
+      [{ ...graphqlPrompt, agentSession: session("4", at(0), { id: otherApp }) }],
+    );
+    if (!result.ok) throw Error(result.error.message);
+    expect(result.value.map((event) => event.externalId)).toEqual([session("1", "", null).id]);
+  });
+
+  it("refuses a page that is not newest first, which would end paging early", async () => {
+    for (const [sessions, prompts] of [
+      [[session("1", at(1), { id: appUserId }), session("2", at(2), { id: appUserId })], []],
+      [
+        [],
+        [
+          { ...graphqlPrompt, createdAt: at(1) },
+          { ...graphqlPrompt, createdAt: at(2) },
+        ],
+      ],
+    ])
+      expect(await poll(sessions, prompts)).toEqual({
+        ok: false,
+        error: {
+          code: "linear_bad_response",
+          message: "Linear poll results are not newest first",
+          retryable: true,
+        },
+      });
+    expect(
+      await poll([session("2", at(2), { id: appUserId }), session("1", at(2), { id: appUserId })]),
+    ).toMatchObject({ ok: true, value: [{}, {}] });
+  });
+});
+
 describe("Linear app sessions through the push intake", () => {
   it("submits a session once, keyed by the session, whether a webhook or a poll sees it first", async () => {
     const api = await fakeGraphql((operation) => {
