@@ -5,7 +5,11 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { isIP, isIPv4 } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { GatewayDockerRunner, GatewayHostPin } from "../../mcp-gateway/src/index.ts";
+import {
+  type GatewayDockerRunner,
+  type GatewayHostPin,
+  RetryableGatewayStartError,
+} from "../../mcp-gateway/src/index.ts";
 import { allowedOutboundUrl } from "../../net/src/outbound.ts";
 import { emptyProxyEnvironment } from "../../sandbox/src/gateway.ts";
 
@@ -52,7 +56,13 @@ export async function pinGatewayHosts(
   const pins = await Promise.all(
     [...hosts].map(async (hostname) => {
       if (isIP(hostname) || hostname.startsWith("[")) return undefined;
-      const answers = await resolve(hostname).catch(() => []);
+      let answers: Awaited<ReturnType<GatewayLookup>>;
+      try {
+        answers = await resolve(hostname);
+      } catch {
+        // Defer the retry until all returned answers have passed the safety checks.
+        return null;
+      }
       const first = answers[0];
       if (
         !first ||
@@ -67,7 +77,8 @@ export async function pinGatewayHosts(
       return { hostname, address: first.address };
     }),
   );
-  return pins.filter((pin) => pin !== undefined);
+  if (pins.includes(null)) throw new RetryableGatewayStartError("MCP upstream DNS lookup failed");
+  return pins.filter((pin) => pin !== undefined && pin !== null);
 }
 
 /** The broker is reachable only via a host interface on the gateway's path. */
