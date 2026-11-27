@@ -568,9 +568,14 @@ export async function prepareAgents(input: {
     ...new Set(
       [
         ...(args.repos ?? []),
+        // An issue source's repositories, and the one a push source (Sentry, Linear) works on.
         ...intakeSources.flatMap((s) => {
           const listed = s.filter?.repos;
-          return Array.isArray(listed) ? listed : [];
+          const one = s.filter?.repo;
+          return [
+            ...(Array.isArray(listed) ? listed : []),
+            ...(typeof one === "string" ? [one] : []),
+          ];
         }),
       ].map(repository),
     ),
@@ -1094,6 +1099,10 @@ export async function prepareAgents(input: {
   // exist. Slack's links point at the web app where teammates reach it: the tailnet's.
   const webHost = webTailnet?.hosts.find((h) => h.includes(".")) ?? webTailnet?.hosts[0];
   const webBaseUrl = webHost ? `http://${webHost}` : `http://127.0.0.1:${args.port}`;
+  if (integrations.slack && !plan)
+    warn(
+      "Slack: a solo factory's Slack app knows nobody (only a team's directory links Slack accounts, after factory team init on a --serve-workers coordinator), so its cards, commands and mentions come from people it doesn't admit",
+    );
   if (integrations.slack && plan && !webTailnet)
     warn(
       "Slack: its cards and the link page point at this machine's loopback web app; pass --web-port so teammates can open them over the tailnet",

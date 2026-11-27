@@ -163,8 +163,14 @@ export async function loadIntegrations(input: {
       `intake sources ${slackSources.map((s) => s.id ?? s.type).join(", ")} need the Slack app (integrations.slack in factory.yaml); they receive nothing`,
     );
 
-  // Push intake: Sentry, PagerDuty and Linear sources with an id.
-  const push = input.sources.filter((s) => PUSH_TYPE.test(s.type));
+  // Push intake: Sentry, PagerDuty and Linear sources with an id. One without an id has no
+  // route to receive deliveries on, so it stays as it was before Wave 3: said, and ignored.
+  const unrouted = input.sources.filter((s) => PUSH_TYPE.test(s.type) && !s.id);
+  if (unrouted.length)
+    warnings.push(
+      `intake sources ${[...new Set(unrouted.map((s) => s.type))].join(", ")} have no id, so they have no webhook route and receive nothing: give each an id`,
+    );
+  const push = input.sources.filter((s) => PUSH_TYPE.test(s.type) && s.id);
   const linear = config.linear;
   if (linear && !push.some((s) => s.id === linear.source))
     throw new Error(

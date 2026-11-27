@@ -198,6 +198,12 @@ describe("loadIntegrations", () => {
     ).rejects.toThrow(/intake source linear, which factory.yaml doesn't define/);
   });
 
+  it("leaves a push source without an id unrouted, as before, and says so", async () => {
+    const loaded = await load(undefined, { sources: [{ type: "pagerduty.incident_triggered" }] });
+    expect(loaded.push).toBeUndefined();
+    expect(loaded.warnings).toEqual([expect.stringContaining("have no id")]);
+  });
+
   it("takes every line of a source's signing secret, for rotation", async () => {
     const secrets = memorySecretStore({
       "intake.alerts.signing_secret": "test-token-new\ntest-token-old\n",

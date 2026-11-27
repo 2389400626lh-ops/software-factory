@@ -385,6 +385,12 @@ export type CoordinatorOptions = {
    * holds the sessions, with the sync listener and the data plane on their tailnet ports.
    */
   tailnet?: boolean;
+  /**
+   * Wave 3's integrations (P2-39), faked in the coordinator process (wave3/support.ts): the
+   * credential store's secrets, where Slack's Web API is (a fake in the test process; its Socket
+   * Mode URL comes from there too), and the MCP gateway and authorization server, in process.
+   */
+  wave3?: { secrets: Record<string, string>; slackApi: string };
 };
 
 export type WorkerOptions = {
@@ -409,7 +415,13 @@ export type WorkerScript =
   /** Open the session, then never push (until killed). */
   | "hang";
 
-export async function crossProcessHarness(options: { shortPaths?: boolean } = {}) {
+export async function crossProcessHarness(
+  options: {
+    shortPaths?: boolean;
+    /** `.factory/` files in place of (or beside) the default ones, by path under `.factory/`. */
+    files?: Record<string, string>;
+  } = {},
+) {
   // The tailnet's private sync socket is made under the state directory (packages/sync), and a
   // Unix socket's path is short (104 bytes on macOS): `shortPaths` keeps it under /tmp.
   const dir = await mkdtemp(join(options.shortPaths ? "/tmp" : tmpdir(), "sf-p2-20-"));
@@ -433,6 +445,7 @@ export async function crossProcessHarness(options: { shortPaths?: boolean } = {}
     "factory.yaml": FACTORY_YAML,
     "runners/default.yaml": RUNNER_YAML,
     "workflows/acme.yaml": WORKFLOW_YAML,
+    ...options.files,
   })) {
     await mkdir(dirname(join(checkout, ".factory", path)), { recursive: true });
     await writeFile(join(checkout, ".factory", path), text);
