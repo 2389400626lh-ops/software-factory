@@ -34,7 +34,7 @@ import { blobPolicies } from "./policies.ts";
 import { isRecord, isRefusal, parseAction, parseWorkItem, SHA256 } from "./requests.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
 import { type SseOptions, sseHub } from "./sse.ts";
-import { notBuiltPage, serveStatic } from "./static.ts";
+import { notBuiltPage, serveStatic, signInPage } from "./static.ts";
 import {
   actionRefusal,
   authenticate,
@@ -47,6 +47,7 @@ import {
   nodeView,
   resolveCaller,
   type ServerEnv,
+  servesTls,
   type TeamOptions,
   viewerRights,
 } from "./team.ts";
@@ -165,6 +166,46 @@ export function createApp(options: AppOptions) {
   const app = new Hono<ServerEnv>();
   const sessions = loginSessions(team?.now);
 
+  /** `disclosed` false: what the node is, and nothing about its log (ADR-0015's `GET health`). */
+  async function health(c: Context<ServerEnv>, disclosed = true) {
+    if (disclosed) {
+      const head = await source.head();
+      if (head) c.header(HEAD_HEADER, head);
+    }
+    // What this server handles beyond reading runs, so a client needn't probe the action routes.
+    const capabilities: NonNullable<HealthResponse["capabilities"]> = [
+      ...(options.actions ? (["verify"] as const) : []),
+      ...(options.coordinator ? (["agents"] as const) : []),
+    ];
+    const body: HealthResponse = {
+      ok: true,
+      version: options.version,
+      mode: "local",
+      capabilities: team?.replica ? [] : capabilities,
+      ...(team && (team.replica || !disclosed || c.get("caller"))
+        ? { node: c.get("node") ?? (await nodeView(team)) }
+        : {}),
+    };
+    return c.json(body);
+  }
+
+  /** The built web app's files. They hold no factory data. */
+  async function webApp(c: Context<ServerEnv>) {
+    if (!options.webDir)
+      return c.html(notBuiltPage(undefined), 404, { "cache-control": "no-cache" });
+    // The raw (still percent-encoded) path: serveStatic decodes it exactly once.
+    const result = await serveStatic(options.webDir, new URL(c.req.url).pathname);
+    if (result.status === 404 && c.req.path === "/")
+      return c.html(notBuiltPage(options.webDir), 404, { "cache-control": "no-cache" });
+    return new Response(
+      c.req.method === "HEAD" ? null : (result.body as Uint8Array<ArrayBuffer> | null),
+      {
+        status: result.status,
+        headers: result.headers,
+      },
+    );
+  }
+
   function accessFor(c: Context<ServerEnv>) {
     if (!team) return;
     const cookie = c.req.header("cookie") ?? "";
@@ -195,8 +236,7 @@ export function createApp(options: AppOptions) {
     // CSRF: state-changing requests must come from our own origin.
     if (!SAFE.has(c.req.method)) {
       const origin = c.req.header("origin");
-      const tls = listener === "tailnet" && team?.tailnet?.tls === "tailnet-cert";
-      if (origin !== `${tls ? "https" : "http"}://${host}`)
+      if (origin !== `${servesTls(team, listener) ? "https" : "http"}://${host}`)
         return error(c, 403, `origin not allowed: ${origin ?? "(none)"}`);
     }
     await next();
@@ -226,16 +266,13 @@ export function createApp(options: AppOptions) {
       const directoryPost = c.req.path === TEAM_API_ROUTES.users && c.req.method === "POST";
       const input = directoryPost ? await jsonBody(c) : undefined;
       const initializing = input?.ok && isRecord(input.value) && input.value.kind === "initialize";
-      if (initializing && listener !== "owner_socket") return denied(c, "role_required");
       if (team.replica && listener === "tailnet") return denied(c, "unauthenticated");
       const snapshot = team.replica ? undefined : await team.directory();
       const teamMode = Boolean(team.replica || snapshot);
-      if (initializing && !team.replica) {
-        if (snapshot)
-          return c.json(
-            { ok: false, error: "directory already initialized", code: "duplicate" },
-            409,
-          );
+      // Only the coordinator host's owner creates the directory. Once it exists, a caller is
+      // authenticated first like any other (401 without an identity) and then told it exists.
+      if (initializing && !teamMode) {
+        if (listener !== "owner_socket") return denied(c, "role_required");
         const command = directoryCommand(input.value);
         if (command?.kind !== "initialize")
           return error(c, 400, "invalid directory initialization");
@@ -255,7 +292,11 @@ export function createApp(options: AppOptions) {
       if (c.req.path === TEAM_API_ROUTES.login && c.req.method === "GET") {
         if (!teamMode) return error(c, 404, "no team directory");
         c.header("cache-control", "no-store");
-        const cookie = sessions.exchange(c.req.query("code") ?? "", listener === "tailnet");
+        // ADR-0015: a `factory login` session is for a browser on this host. Over the tailnet
+        // WhoIs is the only proof, so the code isn't even looked at there.
+        if (listener !== "loopback")
+          return error(c, 404, "factory login opens a session only in a browser on this host");
+        const cookie = sessions.exchange(c.req.query("code") ?? "", servesTls(team, listener));
         if (!cookie) return denied(c, "unauthenticated");
         c.header("set-cookie", cookie);
         return c.redirect("/", 303);
@@ -264,8 +305,26 @@ export function createApp(options: AppOptions) {
         if (listener === "tailnet") return denied(c, "unauthenticated");
         return next();
       }
-      const auth = await authenticate(c, team, sessions.valid(c.req.header("cookie") ?? ""));
-      if (auth instanceof Response) return auth;
+      const read = c.req.method === "GET" || c.req.method === "HEAD";
+      const api = c.req.path === "/api" || c.req.path.startsWith("/api/");
+      const session = sessions.valid(c.req.header("cookie") ?? "");
+      // The web app's files hold no factory data. Each is answered here, never routed onward
+      // without a caller.
+      if (read && !api) {
+        // On a coordinator they need nothing, so a browser without a session loads the app, asks
+        // health and is told to run `factory login`.
+        if (!team.replica) return webApp(c);
+        // A replica answers only its owner (ADR-0013 problem 9). Anyone else gets a page saying
+        // how to sign in; the owner gets the app even while history still copies, so it can say so.
+        const owner = await authenticate(c, team, session, false);
+        return owner instanceof Response
+          ? c.html(signInPage(), 401, { "cache-control": "no-store" })
+          : webApp(c);
+      }
+      // On a coordinator, health needs nothing (ADR-0015): it says only what the node is.
+      const openHealth = !team.replica && read && c.req.path === API_ROUTES.health;
+      const auth = await authenticate(c, team, session);
+      if (auth instanceof Response) return openHealth ? health(c, false) : auth;
       if (team.replica && c.req.path === API_ROUTES.health) {
         const node = await team.replica.reads.node();
         c.set("node", node);
@@ -274,10 +333,16 @@ export function createApp(options: AppOptions) {
       }
       const current = await team.directory();
       const caller = resolveCaller(team, current, auth.proof, auth.via);
-      if (!caller?.view.can(caller.actor, "read")) return denied(c, "unauthenticated");
+      if (!caller?.view.can(caller.actor, "read"))
+        return openHealth ? health(c, false) : denied(c, "unauthenticated");
       if (input) {
         if (!caller.view.can(caller.actor, "directory.manage"))
           return denied(c, "role_required", "directory.manage");
+        if (initializing)
+          return c.json(
+            { ok: false, error: "directory already initialized", code: "duplicate" },
+            409,
+          );
         if (!input.ok) return input.response;
         const command = directoryCommand(input.value);
         if (!command || command.kind === "initialize")
@@ -298,8 +363,8 @@ export function createApp(options: AppOptions) {
     app.get(TEAM_API_ROUTES.nodes, async (c) => {
       const caller = c.get("caller");
       if (!caller?.snapshot) return error(c, 404, "no team directory");
-      if (!caller.view.can(caller.actor, "read_restricted"))
-        return denied(c, "role_required", "read_restricted");
+      if (!caller.view.can(caller.actor, "runs.act_any"))
+        return denied(c, "role_required", "runs.act_any");
       const head = await source.head();
       if (head) c.header(HEAD_HEADER, head);
       return c.json({ nodes: (await team.nodes?.()) ?? [] });
@@ -316,25 +381,7 @@ export function createApp(options: AppOptions) {
     return c.json(snapshot);
   });
 
-  app.get(API_ROUTES.health, async (c) => {
-    const head = await source.head();
-    if (head) c.header(HEAD_HEADER, head);
-    // What this server handles beyond reading runs, so a client needn't probe the action routes.
-    const capabilities: NonNullable<HealthResponse["capabilities"]> = [
-      ...(options.actions ? (["verify"] as const) : []),
-      ...(options.coordinator ? (["agents"] as const) : []),
-    ];
-    const body: HealthResponse = {
-      ok: true,
-      version: options.version,
-      mode: "local",
-      capabilities: team?.replica ? [] : capabilities,
-      ...(team && (team.replica || c.get("caller"))
-        ? { node: c.get("node") ?? (await nodeView(team)) }
-        : {}),
-    };
-    return c.json(body);
-  });
+  app.get(API_ROUTES.health, (c) => health(c));
 
   app.get(API_ROUTES.me, async (c) => {
     const head = await source.head();
@@ -442,7 +489,7 @@ export function createApp(options: AppOptions) {
     const caller = c.get("caller");
     if (caller) {
       const run = await source.getRun(id, caller.actor);
-      const refused = actionRefusal(c, caller, request.kind, run?.run.requester);
+      const refused = actionRefusal(c, caller, request, run?.run.requester);
       if (refused) return refused;
     }
     if (options.coordinator) {
@@ -592,21 +639,7 @@ export function createApp(options: AppOptions) {
   app.all(`${API_PREFIX}/*`, (c) => error(c, 404, `no such route: ${c.req.method} ${c.req.path}`));
   app.all("/api/*", (c) => error(c, 404, `no such route: ${c.req.method} ${c.req.path}`));
 
-  app.on(["GET", "HEAD"], "*", async (c) => {
-    if (!options.webDir)
-      return c.html(notBuiltPage(undefined), 404, { "cache-control": "no-cache" });
-    // The raw (still percent-encoded) path: serveStatic decodes it exactly once.
-    const result = await serveStatic(options.webDir, new URL(c.req.url).pathname);
-    if (result.status === 404 && c.req.path === "/")
-      return c.html(notBuiltPage(options.webDir), 404, { "cache-control": "no-cache" });
-    return new Response(
-      c.req.method === "HEAD" ? null : (result.body as Uint8Array<ArrayBuffer> | null),
-      {
-        status: result.status,
-        headers: result.headers,
-      },
-    );
-  });
+  app.on(["GET", "HEAD"], "*", (c) => webApp(c));
 
   app.all("*", (c) => error(c, 405, `method not allowed: ${c.req.method}`, { allow: "GET, HEAD" }));
 

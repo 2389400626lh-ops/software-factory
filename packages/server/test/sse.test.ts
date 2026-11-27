@@ -1,4 +1,4 @@
-import { API_ROUTES, type FactoryEvent } from "@agentrail/contracts";
+import { API_ROUTES, type EventId, type FactoryEvent } from "@agentrail/contracts";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { createApp, memorySource, sseHub } from "../src/index.ts";
@@ -233,5 +233,30 @@ describe("SSE through createApp", () => {
     const { events } = await readFrames(res.body as ReadableStream<Uint8Array>, 5);
     expect(events).toHaveLength(5);
     api.closeStreams();
+  });
+});
+
+describe("SSE: access on an idle stream", () => {
+  it("re-checks access on keepalive and closes once the viewer may no longer read", async () => {
+    const source = memorySource(all, { owner: OWNER });
+    const hub = sseHub(source, { keepaliveMs: 20, stallMs: 1000 });
+    let allowed = true;
+    let checks = 0;
+    const body = hub.stream({ after: all.at(-1)?.id as EventId }, undefined, {
+      mayRead: async () => {
+        checks++;
+        return allowed;
+      },
+      disclose: async (event) => (allowed ? event : null),
+    });
+    const open = await readFrames(body, 1, 100);
+    expect(open.done).toBe(false);
+    expect(open.comments).toContain("keepalive");
+    // A session expires with no events arriving: the next keepalive ends the stream.
+    allowed = false;
+    const before = checks;
+    expect((await readFrames(body, 1, 1000)).done).toBe(true);
+    expect(checks).toBeGreaterThan(before);
+    expect(hub.size()).toBe(0);
   });
 });
