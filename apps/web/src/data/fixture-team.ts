@@ -68,7 +68,7 @@ export function createFixtureTeam(o: FixtureTeamOptions): FixtureTeam {
       return {
         ok: false,
         error: staleText(),
-        ...(w.current ? { stale: { current: w.current } } : {}),
+        stale: { current: w.current ?? "" },
       };
     return { ok: false, error: w.error };
   };

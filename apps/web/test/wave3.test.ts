@@ -21,6 +21,7 @@ import { createFixtureClient } from "../src/data/fixture-client.ts";
 import { DEMO_VAPID_KEY } from "../src/data/fixture-team.ts";
 import { AGENT_CAPABILITIES, createHttpClient } from "../src/data/http-client.ts";
 import { FactoryProvider } from "../src/data/react.tsx";
+import { errorOf } from "../src/data/team-http.ts";
 import { actionsOf, type Viewer } from "../src/model/access.ts";
 import {
   ENDED_EARLY,
@@ -282,15 +283,20 @@ describe("connections over HTTP", () => {
     expect(prompts).toEqual([{ url: "https://auth.example.test/device", userCode: "WDJB-MJHT" }]);
   });
 
-  it("says the broker's refusals in words, and checks the server name before asking", async () => {
+  it("says the refusals in words, and checks the server name before asking", async () => {
     const { c, server } = client(state(REQUESTER));
     expect(await c.connect({ server: "sentry", scope: "team", flow: "browser" }, () => {})).toEqual(
-      { ok: false, error: "Your role doesn't allow this connection" },
+      { ok: false, error: "Your role doesn't allow this: it needs admin" },
     );
     expect(await c.connect({ server: "nope", scope: "own", flow: "browser" }, () => {})).toEqual({
       ok: false,
-      error: "This factory has no server by that name",
+      error: "unknown MCP server",
     });
+    // The broker's own bare refusals, should one reach the browser unwrapped
+    expect(errorOf(403, { error: "forbidden" })).toBe("Your role doesn't allow this connection");
+    expect(errorOf(404, { error: "unknown_server" })).toBe(
+      "This factory has no server by that name",
+    );
     const before = server.hits.length;
     const bad = await c.connect({ server: "../users", scope: "own", flow: "browser" }, () => {});
     expect(bad.ok).toBe(false);

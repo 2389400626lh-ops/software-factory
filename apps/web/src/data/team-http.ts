@@ -13,6 +13,7 @@ import type {
   ContextRecordCreate,
   ContextRecordResponse,
   ContextSearchResponse,
+  ContextStaleRevision,
   ContextWriteResponse,
   PushKeyResponse,
   PushRegistrationResponse,
@@ -146,6 +147,10 @@ const isRecord = (v: unknown): v is ContextRecordResponse =>
   Array.isArray(v.revisions) &&
   v.revisions.every((r) => isObject(r) && typeof r.revision === "number" && isWriteInfo(r.written));
 
+/** 409 `ContextStaleRevision`: the record changed since the writer read it. */
+const isStale = (v: unknown): v is ContextStaleRevision =>
+  isObject(v) && v.ok === false && v.code === "stale_revision";
+
 const isWrite = (v: unknown): v is ContextWriteResponse =>
   isObject(v) &&
   typeof v.recordId === "string" &&
@@ -192,15 +197,12 @@ export function createTeamHttp(o: TeamHttpOptions): TeamHttp {
       if (res.ok && isWrite(res.body)) return { ok: true, value: res.body };
       if (res.ok) return { ok: false, error: `Unexpected response from ${path}` };
       const b = res.body;
-      if (
-        res.status === 409 &&
-        isObject(b) &&
-        (b.code === "stale_revision" || b.error === "stale_revision")
-      )
+      if (res.status === 409 && isStale(b))
         return {
           ok: false,
           error: staleText(),
-          ...(typeof b.current === "string" ? { stale: { current: b.current } } : {}),
+          // Without `current`, the screen reloads and the next save names what it shows
+          stale: { current: typeof b.current === "string" ? b.current : "" },
         };
       return { ok: false, error: errorOf(res.status, b) };
     } catch (e) {

@@ -13,7 +13,7 @@
  * a browser without a session, a viewer's action, or a replica still copying history.
  *
  * Wave 3 (P2-38's routes, built in parallel): with `team.connections` it serves `connections` and
- * `connect` (an NDJSON stream; the broker's bare `{ error }` refusals), with `team.pushKey` the
+ * `connect` (an NDJSON stream; refusals as P2-38 sends them), with `team.pushKey` the
  * push routes, and with `team.context` the context routes (`stale_revision` with the current
  * digest). Writes are checked against `me.can` as the coordinator would.
  */
@@ -189,9 +189,10 @@ export function fakeFetch(
         const connections = state.team?.connections;
         if (!connections || method !== "POST") return json(404, { error: "not_found" });
         const [, , , , server = "", scope = "", flow = ""] = url.pathname.split("/");
+        // As P2-38 answers: the role as an AccessError, an unknown server as an ApiError
         if (!can(scope === "team" ? "connections.manage" : "work_items.create"))
-          return json(403, { error: "forbidden" });
-        if (!connections.has(server)) return json(404, { error: "unknown_server" });
+          return roleRequired([scope === "team" ? "admin" : "requester"]);
+        if (!connections.has(server)) return json(404, { ok: false, error: "unknown MCP server" });
         const request = {
           server,
           scope: scope as "own" | "team",
