@@ -88,6 +88,28 @@ describe("MCP connections", () => {
       }
     });
   }
+  it("keeps a working refresh token where revoking an access token revokes its refresh token too", async () => {
+    const f = await oauthFixture(cleanup, "cascade");
+    expect(await connectOAuth(f.config, subject, false, f.rt)).toEqual({
+      ok: true,
+      value: undefined,
+    });
+    expect(f.revoked).toEqual([]);
+    const source = createUpstreamTokenSource({
+      vault: f.vault,
+      fetch,
+      clientKey: f.rt.key,
+      now: () => Math.floor(Date.now() / 1000),
+    });
+    const refreshed = await source.get({
+      resource: f.upstream,
+      scopes: ["read"],
+      subject,
+      runId: "test-run",
+    });
+    expect(refreshed.ok).toBe(true);
+  });
+
   it("serves the configured public document and checks the caller's permission before discovery", async () => {
     const f = await oauthFixture(cleanup);
     const permissions: string[] = [];
@@ -170,9 +192,8 @@ describe("MCP connections", () => {
         { prompt: { url: `${f.config.issuer}/verify`, userCode: "TEST-CODE" } },
         revoke ? { error: "Connection permission revoked" } : { connected: true },
       ]);
-      expect(f.revoked.sort()).toEqual(
-        revoke ? ["access_token", "refresh_token"] : ["access_token"],
-      );
+      // A stored grant keeps both tokens (P2-R2c N1); a refused one revokes both.
+      expect(f.revoked.sort()).toEqual(revoke ? ["access_token", "refresh_token"] : []);
       expect(await f.broker.preflight(subject, [f.config])).toHaveLength(revoke ? 1 : 0);
     });
   }

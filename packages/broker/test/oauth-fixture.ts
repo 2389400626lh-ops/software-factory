@@ -36,6 +36,11 @@ export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "")
     registrations = 0,
     exchanges = 0;
   const revoked: string[] = [];
+  /**
+   * `fault === "cascade"`: revoking an access token revokes its refresh token too, as RFC 7009
+   * §2.1 allows and some providers do.
+   */
+  let cascaded = false;
   const callbackStatuses: number[] = [];
   let issuedRefresh = "";
   const replay = createReplayCache();
@@ -72,6 +77,7 @@ export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "")
           if (form.get("token") !== (hint === "access_token" ? "test-token-access" : issuedRefresh))
             return reply({}, 400);
           revoked.push(String(hint));
+          if (fault === "cascade" && hint === "access_token") cascaded = true;
           return reply({});
         }
         case "/tenant/register": {
@@ -107,6 +113,7 @@ export async function oauthFixture(cleanup: (() => Promise<void>)[], fault = "")
         case "/tenant/token": {
           const form = new URLSearchParams(await req.clone().text());
           const type = form.get("grant_type");
+          if (type === "refresh_token" && cascaded) return reply({ error: "invalid_grant" }, 400);
           if (type === "refresh_token")
             return as.fetch(
               new Request(new URL("/token", issuer).href, { method: "POST", body: form }),

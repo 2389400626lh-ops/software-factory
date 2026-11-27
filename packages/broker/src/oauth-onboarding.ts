@@ -277,7 +277,11 @@ export async function connectOAuth(
       stored = true;
       return ok(undefined);
     } finally {
-      await Promise.all([revoke("access_token"), stored ? undefined : revoke("refresh_token")]);
+      // A flow that failed keeps nothing, so both tokens go. One that stored its grant keeps the
+      // access token unrevoked: revoking it may revoke the refresh token just stored (RFC 7009
+      // §2.1 allows that, and some providers do), and it lapses on its own, within the upstream's
+      // access-token lifetime bound (ADR-0006). P2-R2c N1.
+      if (!stored) await Promise.all([revoke("access_token"), revoke("refresh_token")]);
     }
   } catch (error) {
     return err(
