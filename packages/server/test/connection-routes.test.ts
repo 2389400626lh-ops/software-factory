@@ -57,6 +57,19 @@ const lines = async (response: Response) =>
     .map((line) => JSON.parse(line));
 
 describe("connection routes", () => {
+  for (const [path, method, allow] of [
+    [TEAM_API_ROUTES.factoryMcpSessions, "GET", "POST"],
+    [TEAM_API_ROUTES.factoryMcpSessionRevoke, "GET", "POST"],
+    [TEAM_API_ROUTES.connections, "DELETE", "GET, HEAD"],
+    [connect("own"), "GET", "POST"],
+  ] as const) {
+    it(`returns 405 with Allow for solo ${method} ${path}`, async () => {
+      const response = await soloApp()(path, method);
+      expect(response.status).toBe(405);
+      expect(response.headers.get("allow")).toBe(allow);
+    });
+  }
+
   it("connects either scope to the team bot in solo mode and answers 404 without a broker", async () => {
     const f = await oauthFixture(cleanup);
     const solo = soloApp({

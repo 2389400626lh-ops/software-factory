@@ -739,6 +739,10 @@ export function createApp(options: AppOptions) {
 
   // Known API paths with the wrong method.
   const allowed: [string, string][] = [
+    [TEAM_API_ROUTES.connections, "GET, HEAD"],
+    [TEAM_API_ROUTES.connect, "POST"],
+    [TEAM_API_ROUTES.factoryMcpSessions, "POST"],
+    [TEAM_API_ROUTES.factoryMcpSessionRevoke, "POST"],
     [TEAM_API_ROUTES.teamPolicy, "GET, HEAD, PUT"],
     [TEAM_API_ROUTES.budgets, "GET, HEAD"],
     [TEAM_API_ROUTES.runPreviews, "GET, HEAD"],
@@ -766,8 +770,6 @@ export function createApp(options: AppOptions) {
       [TEAM_API_ROUTES.login, "GET"],
       [TEAM_API_ROUTES.context, "GET, HEAD, POST"],
       [TEAM_API_ROUTES.contextRecord, "GET, HEAD, POST"],
-      [TEAM_API_ROUTES.connections, "GET, HEAD"],
-      [TEAM_API_ROUTES.connect, "POST"],
       [TEAM_API_ROUTES.pushKey, "GET, HEAD"],
       [TEAM_API_ROUTES.pushSubscriptions, "POST"],
       [TEAM_API_ROUTES.pushSubscription, "DELETE"],
