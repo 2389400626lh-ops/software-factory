@@ -134,6 +134,7 @@ import { type OutboundTransport, outboundTransport } from "../../net/src/outboun
 import type { RelayConnection } from "../../relay/src/client.ts";
 import { agentLoader } from "./agent-loader.ts";
 import { gitAuthFor, judgeFrom } from "./gate.ts";
+import { wireAdmission } from "./up-admission.ts";
 import type { UpArgs } from "./up-args.ts";
 import { wireContext } from "./up-context.ts";
 import { wireContextPrompt } from "./up-context-prompt.ts";
@@ -182,6 +183,7 @@ import {
 } from "./up-serve-workers.ts";
 import { runTelemetry } from "./up-telemetry.ts";
 import { upConnection } from "./up-verify.ts";
+import { budgetSnapshot, factoryBudgets, teamPolicyView } from "./up-wave4-budgets.ts";
 import { mcpScoped, wireProfileResources } from "./up-wave4-resources.ts";
 import { type LiveSessions, liveSessions } from "./up-wave4-sessions.ts";
 import { wireWebTls } from "./up-web-tls.ts";
@@ -475,9 +477,10 @@ export async function prepareAgents(input: {
   const configured = factoryDoc?.spec?.integrations;
   // Linear's effectors exist only where Linear is configured (P2-34).
   const extraShapes = configured?.linear ? LINEAR_EFFECTOR_SHAPES : [];
+  const effectorNames = [...EFFECTOR_SHAPES, ...extraShapes].map((e) => e.name);
   const compiled = await compileFactory(documents, {
     loadAgent: agentLoader(factoryDir),
-    effectors: [...EFFECTOR_SHAPES, ...extraShapes].map((e) => e.name),
+    effectors: effectorNames,
   });
   if (!compiled.ok)
     return fail(
@@ -806,6 +809,9 @@ export async function prepareAgents(input: {
     describeChange: (git) => changes.stats(git),
     clock: now,
     domains: [...context.domains, ...policy.domains],
+    // A team's policy (ADR-0019 §3), read from the policy domain's projection: a run's pin is
+    // checked against it when it starts. Solo mode has none.
+    ...(plan ? { teamPolicy: { view: teamPolicyView } } : {}),
     ...(preflight ? { preflight } : {}),
     // A team's coordinator runs the directory in the same engine as the runs (P2-24), with the
     // Slack link command only trusted local code submits (P2-31).
@@ -1083,6 +1089,9 @@ export async function prepareAgents(input: {
     resolveRepo: rt.resolveRepo ?? repoResolver(github, host),
     ...(contextPrompt || profiles ? { requestOptions } : {}),
     ...(previews ? { previews: previews.publish } : {}),
+    // The one live-session ring (ADR-0020 §5): the dispatcher's `sessionEvents` writes it, and
+    // `runSession` reads it.
+    sessions: sessions.ring,
     resolverInputs: resolverInputs(changes),
     workerId: workerId(),
     // A team's coordinator leaves every attempt to its workers, each lease with its own access.
@@ -1138,6 +1147,10 @@ export async function prepareAgents(input: {
     estimator: costEstimator({ prices: modelProxy.prices }),
     history: () => source.ledger(),
     scheduler,
+    // P2-40a (ADR-0019 §3): `.factory/` compiled again under the team policy whenever it
+    // changes, as it was compiled at start. Wired with the engine's `teamPolicy`: without it, every
+    // submit after the first `team_policy.set` would be refused `stale_policy`.
+    ...wireAdmission({ documents, loadAgent: agentLoader(factoryDir), effectors: effectorNames }),
   });
 
   // The team's directory, as the store holds it now: intake's requester, reviews, Slack.
@@ -1471,8 +1484,18 @@ export async function prepareAgents(input: {
       context: { service: gated(gate, contextService) },
       wave4: {
         policy: gated(gate, policyService),
-        // TODO(P2-40a): `budgets: () => ({ book, repositories, groups, team })` over its BudgetBook.
-        // Without it the route answers 503 "budget book unavailable".
+        // The budget book and the configured limits now (ADR-0019 §6), for `TEAM_API_ROUTES.budgets`.
+        budgets: () =>
+          gate.run(
+            () =>
+              budgetSnapshot({
+                engine,
+                budgets: factoryBudgets(factory),
+                repos,
+                team: plan !== undefined,
+              }),
+            () => Promise.reject(new FactoryUnavailable()),
+          ),
         session: sessions.session,
         now,
       },
