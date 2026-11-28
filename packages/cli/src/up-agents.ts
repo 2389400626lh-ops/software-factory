@@ -133,6 +133,7 @@ import { wireContext } from "./up-context.ts";
 import { wireContextPrompt } from "./up-context-prompt.ts";
 import { laneExecutor } from "./up-executor.ts";
 import { factoryMcpGitAccess, wireFactoryMcp } from "./up-factory-mcp.ts";
+import { wireFindings } from "./up-findings.ts";
 import { FACTORY_NET_MISSING, findFactoryNet, superviseGitProxy } from "./up-git-proxy.ts";
 import {
   type BotIdentity,
@@ -1328,6 +1329,10 @@ export async function prepareAgents(input: {
   // Recovery is done and every listener this process opens is open: input is admitted from now
   // until shutdown begins (P2-R3a M7).
   gate.open();
+  // The weekly findings report (P2-44), on this coordinator only: it writes the store, which a
+  // replica never runs. Its first tick records the last whole week's report unless one is there.
+  const findings = wireFindings({ source, blobs, onWarning: warn, now });
+  await findings.start();
   const drainMs = rt.drainMs ?? DRAIN_MS;
   const stopInput = () =>
     (stopping ??= gate.drain(drainMs).then((all) => {
@@ -1453,6 +1458,7 @@ export async function prepareAgents(input: {
         for (const t of timers) clearTimeout(t);
         await intake.close().catch(() => undefined);
         await schedulerRun;
+        await findings.close();
         await watchRuns().catch(() => undefined);
         await sandboxes.close?.();
         await stopProxies();
