@@ -659,12 +659,15 @@ P2-00c changed these contracts while P2-01a, P2-03, P2-04, P2-05, P2-06 and P2-0
 | P2-40a | Floors, admission, profile selection (engine lane 4a) | `packages/workflow/src/{compile,overlay,decide,state,domain,engine,coordinator}.ts` and new `budget-book*.ts`, `floors*.ts` (not `contract.ts`, not `dispatch*`, not `worker*`); `packages/budgets` (the `team` scope, `overridden`); `packages/cli/src/checks/*` and the `--team-policy` flag of `validate` | Opus 5.5 | ADR-0019 §3–§7: compile under `TeamPolicyView` with the pin in `RunConfig`; every floor raised or refused as §4's table says, with `RunConfig.floors` for `factory explain`; `allow` checked statically and at stage start (`policy_denied`); `never_auto` at auto-approval; the `stale_policy` check in the start transaction and the coordinator's recompile; the estimate on `submit`; the `BudgetBook` projection; admission in the start transaction (`budget.reserved`, or `budget_exceeded` with `blocked.budget`); `budget.released` at every final status; re-admission on retry and at the window's end; `retry` with `overBudget`, by the scope's owner; `classify` over the eligible set (`WorkflowSpec.profiles` too) and `stage.started.profileBy`; `factory validate --team-policy` reporting every raise and refusal |
 | P2-40b | `spawn`, path reservations, the engine's half of sessions and previews (engine lane 4b, after P2-40a merges) | `packages/workflow/src/{compile,decide,state,domain,engine,dispatch,dispatch-records}.ts`, `packages/agent-stage/src/outputs.ts` (the `factory/tasks` output) | Fable 5.2 | Spawn: compile accepts it (and refuses spawn cycles across workflows), the task list checked whole (schema, unknown or cyclic `dependsOn`, `max_children`, `SpawnLimits.maxDepth`), `spawn.planned`, children through `WorkItemRequest.spawn` with the parent's requester, initiator and `riskFloor`, `waiting_on_dependency` until each dependency's `change.resolved` is `merged`. Path reservations: a partition's paths through `PathReservations` at attempt start, held with the lease, `blocked: conflict` with `paths` and `conflictsWith`, retried at the other reservation's expiry. Sessions: `guide` with `live` → `session.guidance_sent`; `LeaseRenewal.guidance`; `guidanceDelivered` → `session.guidance_delivered`, and `not_delivered` at lease end. Previews: `previewOpened`, `previewClosed`, `previewViewer` on the coordinator; `preview.closed` in the transaction that ends the lease |
 | P2-41 | Previews and joining, the worker's half | `packages/sandbox` (`exposedPorts` for Docker, SSH and local); `packages/workflow/src/worker.ts` and new `worker-preview*.ts`, `worker-session*.ts`; `packages/sync/src/worker-{client,routes}.ts` (the five routes); `packages/agent-stage/src/executor.ts` and new `session.ts`; `go/factory-net/internal/api` only if `expose` needs WebSocket upgrades fixed; `packages/cli/src/up-previews.ts` (`wirePreviews`, `--preview-ports`) | GPT-6.2 Sol | ADR-0020 §1–§5: each provider's host-side endpoint (§2's table); the preview gate (a private socket behind `expose`, WhoIs, `previewViewer` with a 60-second cache, the factory's cookie stripped both ways, `frame-ancestors 'none'`, WebSocket upgrades; loopback in solo mode); `RunnerSpec.preview.command` and `ready_path`; the executor's guidance turns (interrupt, or after the turn) and `LiveSession`; events forwarded in batches; the coordinator's in-memory ring of 1,000 events per lease, exported for the server. ADR-0020's conditions 1–3 |
-| P2-42 *(built, on `phase-2/p2-42`)* | Context in agent stages | `packages/agent-stage/src/{prompt,context}.ts`, `packages/cli/src/up-context-prompt.ts` | Gemini 4 Neon | The context pack and the intent briefing in the prompt, fenced, within the profile's budget. Follow-up in P2-46: the prompt renders `request.context`, and the provider is called at the coordinator |
+| P2-42 *(merged)* | Context in agent stages | `packages/agent-stage/src/{prompt,context}.ts`, `packages/cli/src/up-context-prompt.ts` | Gemini 4 Neon | The context pack and the intent briefing in the prompt, fenced, within the profile's budget. Follow-up in P2-46: the prompt renders `request.context`, and the provider is called at the coordinator |
 | P2-43 | Web app for 2d | `apps/web` | Sonnet 5.5 | The fanout view (branch events kept out of a run's current artifacts, carried from Wave 3); the Sandbox tab: the live session (`runSession`), `guide` with `live`, previews opened in a new tab; spawned children (`spawn.planned`, `childRunIds`) and `waiting_on_dependency`; the findings report beside the Inbox's run rows (`findingsReports`); budgets (`budgets`) and `blocked.budget` with "Start over budget" for the scope's owner; the team policy, read for everyone and edited by admins (`teamPolicy`, `stale_policy` handled); Insights by group |
 | P2-44 | Findings on a schedule; Insights by group | `packages/ledger` (the findings domain, `LedgerEntry.groups` at write time, `insightsByGroup`), `packages/cli/src/up-findings*` | Haiku 5.5 | A weekly `mineFindings` run on the coordinator's timer: the Markdown and JSON as blobs, `findings.reported` (stream `findings`, a report id from its window so a retried schedule records one), the newest as a `FindingsReportInboxItem`; `groups` on each ledger entry when its run finishes (`DirectoryView.owners`); Insights grouped by group; `wireFindings` |
-| P2-45 *(building)* | 2d(1) through `factory up`: fanout and integrate end to end | new tests under `packages/cli/test/` | GPT-6.2 Sol | Best-of-three with `best_by`; a partitioned fanout merged by the real git integrator with the gates re-run; a merge conflict; a coordinator restart before the merge |
+| P2-45 *(merged)* | 2d(1) through `factory up`: fanout and integrate end to end | new tests under `packages/cli/test/` | GPT-6.2 Sol | Best-of-three with `best_by`; a partitioned fanout merged by the real git integrator with the gates re-run; a merge conflict; a coordinator restart before the merge |
 | P2-46 | Profiles and resources in `factory up`; context on the request | `packages/workflow/src/dispatch-request.ts` (the request's `resources` and `context`), `packages/agent-stage/src/{skills,resources,prompt,context}.ts` (after P2-42 merges), `packages/cli/src/up-resources*` (`wireResources`) | GPT-6.2 Sol | `ProfileResolution` over P2-36's resolver (the git catalog, the mirror, the deployment's `mcpGateway`), the `ProfileArchive` blob and `AgentStageRequest.resources`; the executor renders the archive's skills (`fromResolved`, `combineSkills`) and the harness's MCP config from the resolved bundle; a `lock_mismatch` ends the attempt before any sandbox; P2-42's provider called when the request is built, and the prompt rendering `request.context` only; a remote worker's prompt identical to the local worker's on the same fixtures |
 | P2-47 | The team policy domain, its commands and the Wave 4 routes | `packages/directory/src/policy*` (the domain and `TeamPolicyView`), `packages/server` (new routes only), `packages/cli/src/team-policy*` (`factory team policy show/set`), `packages/cli/src/up-policy.ts` (`wirePolicy`) | GPT-6.2 Astra | `set_team_policy` with `expect`, `stale_policy`, `invalid_policy` (the schema, and a gate kind listed twice), checked with `canActAs(… "team_policy.manage")` in the command's transaction; `team_policy.set` as stored; `TEAM_API_ROUTES.teamPolicy` (404 in solo mode), `budgets` over P2-40a's book, `runPreviews`, `runSession` over P2-41's ring (SSE, live only), `findingsReports`, the ledger's `group` parameter, findings blobs on `GET blobs/:hash`; every route in the permission table |
+| P2-48 *(added)* | Wave 4 wiring, part 1 | `packages/cli/src/up-agents.ts` and new `up-wave4*.ts`, `up-args.ts`, `worker-args.ts`, `worker.ts`; the scheduler's preview option; the executor's `loadAttemptResources` call | Opus 5.5 | Findings on the writing coordinator; `--preview-ports`; profile resources; P2-47's policy domain, routes and `factory team policy`; P2-40a's admission and policy view; one live-session ring |
+| P2-49 *(added)* | Wave 4 wiring, part 2, and follow-ups | `up-agents.ts`, `explain.ts`, `packages/sync`'s tailnet names, the `factory/tasks` output, `scripted.ts`, the server projection and budgets route | Opus 5.5 | Path reservations, preview port ranges, tailnet names on worker grants, context paths, the `factory/tasks` JSON output, `blocked.paths` and `blocked.budget`, `childRunIds`, `explain` floors, one `budgetWindows` |
+| P2-50 *(added)* | The Wave 4 red team | `packages/redteam` | Opus 5.5 | 54 attacks on previews, guidance, budgets and policy, and spawn |
 | P2-R1 | Review of the Claude-written Wave 4 code: P2-40a, P2-40b, P2-43, P2-44 and the Wave 4-0 contracts | — | GPT-6.2 Astra | As Phase 1's reviews |
 | P2-R2 | Review of the GPT- and Gemini-written Wave 4 code: P2-41, P2-42, P2-45, P2-46, P2-47 | — | Fable 5.2 | As Phase 1's reviews |
 | P2-R3 | Review of the whole of Phase 2: every credential's path across machines; contracts against implementations; the "doesn't promise" list against the UI | — | Gemini 4 Neon | As Phase 1's reviews |
@@ -1037,3 +1040,130 @@ Every re-check was cross-vendor except on the red team: after OpenAI's safety fi
 **Deferred.**
 - **Wave 4:** P2-40 wires resources (the eligible profile set, `mcpGateway`, the harness's MCP from the resolved bundle); P2-43 keeps branch events out of a run's current artifacts; a `factory up` test of a partitioned fanout end to end, for 2d(1).
 - **Open, unassigned:** a route to the Factory MCP for a developer off the coordinator host (ADR-0014); a trust anchor for a private-CA MCP upstream; the red team's `trustingGatewayRunner` drift from the product's runner (test only); Linear clock skew over 5 minutes.
+
+### Wave 4 (integrated into `phase-2/wave-4`, 2026-11-28)
+
+**Every Wave 4 task is merged:** P2-40a, P2-40b and P2-41 to P2-47, three tasks added during the wave (P2-48 and P2-49, the wiring; P2-50, the red team), and the fix rounds P2-F73 to P2-F82. The design and contracts came first, in Wave 4-0 (P2-00d, `7d91495`): ADR-0019 and ADR-0020. Gemini 4 Neon was back in use: P2-42 and the whole-Phase-2 review ran on it. P2-46 moved to GPT-6.2 Sol after Neon's quota stopped it twice.
+
+| Task | Model | Merge | What it built |
+|---|---|---|---|
+| P2-00d | Opus 5.5 | `7d91495` | ADR-0019 (team policy, group budgets), ADR-0020 (previews, joining); the Wave 4-0 contracts, schemas and routes |
+| P2-42 | Gemini 4 Neon | `d94134a` | The context pack and intent briefing in the prompt, fenced, within the profile's budget |
+| P2-45 | GPT-6.2 Sol | `d8121c3` | 2d(1) end to end through `factory up`: best of three, partitions merged by the git integrator with the gates re-run, a conflict, a restart |
+| P2-44 | Haiku 5.5 | `66d3669`, `b2bba36` | The weekly findings report (one per window, blobs, `findings.reported`), Insights by group, `LedgerEntry.groups` from `run.created.groups` |
+| P2-46 | GPT-6.2 Sol | `4e8b702` | Profiles resolved at the coordinator (`ProfileArchive`, `AgentStageRequest.resources`); context carried on the request |
+| P2-41 | GPT-6.2 Sol | `232c5dc` | Preview ports for Docker, SSH and local; the preview gate; the five worker routes; guidance turns; the session ring |
+| P2-47 | GPT-6.2 Astra | `7d09cfd` | The team policy domain, `factory team policy`, the Wave 4 server routes |
+| P2-43 | Sonnet 5.5 | `f5fb17f` | The web app for 2d: fanout branches, the Sandbox tab, spawn, budgets, the findings report, team policy, Insights by group |
+| P2-40a | Opus 5.5 | `141d976` | Floors at compile, `validate --team-policy`, the budget book, admission in the start transaction, the stale-pin resubmit, profile selection, `allow` and `never_auto` at run time |
+| P2-48 | Opus 5.5 | `ddb3b18` | Wiring, part 1: findings, previews, profile resources, the policy domain and routes, admission, one live-session ring |
+| P2-40b | Fable 5.2 | `f67d77f` | Spawn, path reservations, live guidance and previews at the coordinator, the run-action parser |
+| P2-49 | Opus 5.5 | `1e9768d`, `a06d4b4` | Wiring, part 2: reservations, preview ranges, tailnet names, context paths, the `factory/tasks` JSON output, run-summary fields, `explain` floors |
+| P2-50 | Opus 5.5 | `644f8a0` | The Wave 4 red team: 54 attacks on previews, guidance, budgets and policy, and spawn |
+
+**The lead's commits.**
+- **Contracts and schemas:**
+  - `0111b0a`: `run.created.groups`;
+  - `93e597c`: `budget.reserved.override.passed`;
+  - `a2276bb`: the dispatcher's and scheduler's `sessions` option;
+  - `6e40feb`: harness and model are literal, spawn `inputs` reserved;
+  - `cb7bbdf`: `budget.reserved.groups`;
+  - `dae3063`: `LeaseRenewal.ttlMs`;
+  - `a06d4b4`: `BlockedInfo.paths`, P2-49's, taken.
+- **Wiring and fixes:**
+  - `2cbd412`: request options through the dispatcher, and `failRequest`'s `retryable`;
+  - `d01d4db`: the resource catalog isn't read as configuration;
+  - `5e2d33c`: `factory worker`'s Docker preflight;
+  - `7a203bb`: the request names the checked model; a policy write refuses an unmatchable `never_auto` path;
+  - `8fce595`: `factory up` logs a built-in left out under policy.
+- **Docs:** `d2f53bc` (the README for Phase 2); `62557f7` (ADR-0014 and ADR-0018: a lease ends at its reservation's deadline).
+- **Taken from P2-F77's proposal branch:** core's `Domain.leasesRead`, and the engine loading earlier task lists.
+
+**Reviews, re-checks and fix rounds.**
+- **P2-R2** (Fable 5.2, at `d01d4db`), on the GPT- and Gemini-written code: 2 high, 4 medium, 13 low; hold 2d(5). Details: [`docs/reviews/p2-r4b-wave-4.md`](../reviews/p2-r4b-wave-4.md).
+- **P2-R1** (GPT-6.2 Astra, at `f67d77f`), on the Claude-written code: 6 high, 8 medium, 5 low; hold 2d, (6) failing. Details: [`docs/reviews/p2-r4a-wave-4.md`](../reviews/p2-r4a-wave-4.md).
+- **P2-R3** (Gemini 4 Neon, at `f67d77f`), the whole of Phase 2 (credentials, contracts, promises): 3 high, 6 medium, 6 low. Details: [`docs/reviews/p2-r4c-wave-4.md`](../reviews/p2-r4c-wave-4.md).
+- **P2-50,** the red team: 3 of 54 attacks succeeded, RT4-01 to RT4-03 (`packages/redteam/README.md`, "Phase 2, Wave 4").
+
+| Fix | Model | Merge | Findings |
+|---|---|---|---|
+| P2-F73 | GPT-6.2 Sol | `aea65d1` | R2 H1, H2, M1, M3, L1–L5 |
+| P2-F74 | Sonnet 5.5 | `1032f4d` | R2 M2, M4, L6, L7 |
+| P2-F75 | GPT-6.2 Astra | `eaaf4d1` | R2 L8–L12 |
+| P2-F76 | Opus 5.5 | `4eb0bce` | R1 H1–H6, M1, M5, M8, L1, L3, L4 |
+| P2-F77 | Fable 5.2 | `381d523` | R1 M2, M3, M4, M7 |
+| P2-F78 | Sonnet 5.5 | `636440b` | R1 M6, L2 |
+| P2-F79 | GPT-6.2 Sol | `5e10e5c` | R3 M1, M3, M4, M6, L1–L4 |
+| P2-F80 | Opus 5.5 | `92e6042` | R1b 1, 4, 5 |
+| P2-F81 | Fable 5.2 | `a760254` | R1b 2, 3, 6 |
+| P2-F82 | Opus 5.5 | `e2801e5` | RT4-01 to RT4-03; a refused built-in left out under policy |
+
+| Re-check | At | Verdict |
+|---|---|---|
+| P2-R2b (Fable 5.2), the GPT-written fixes | `7a203bb` | Go for 2d: 22 of 22 fixed, no new High or Medium. The Linux cross-uid preview test runs only in CI |
+| P2-R1b (GPT-6.2 Astra), the Claude-written fixes | `7a203bb` | No-go: 28 checked, 2 new highs and 4 mediums. Fixed in P2-F80 and P2-F81 |
+| P2-R1c (GPT-6.2 Astra), the last round | `8fce595` | *(running)* |
+
+**Behaviour changes.**
+- **Budgets:**
+  - admission is on in every `factory up`, so `factory.yaml`'s budgets are enforced (`factory init`'s template sets $50 a day);
+  - a refused run is created and blocked `budget_exceeded`, with what to change; the window's owner can start it over budget with a reason;
+  - an upgraded store rebuilds its budget book from the log once (a versioned core projection).
+- **Team policy:**
+  - on a team coordinator only;
+  - `factory team policy set` needs `--expect <version>`;
+  - a built-in workflow the policy refuses is left out with a warning, and submits naming it are refused;
+  - a stage with no model is checked against its harness's default.
+- **Gates and approvals:**
+  - a required gate kind must have its own result on the exact change applied;
+  - a guarded effector needs a person's approval;
+  - `never_auto` paths are checked on every bound change.
+- **Leases:** a lease that holds path reservations ends in core at the reservation's last confirmed deadline (ADR-0014, ADR-0018).
+- **Previews:**
+  - served only while the attempt's lease lives;
+  - the gate checks `Host` and strips the factory's cookie;
+  - `local` previews in solo mode only;
+  - Docker previews run the pinned gateway image with `--pull never`;
+  - `factory worker` refuses non-loopback plain HTTP for `--relay` and `--model-proxy`, and refuses HTTPS worker tokens.
+- **Guidance:** only to an attempt with a live lease, and to every running branch of a fanout.
+- **Spawn:**
+  - a child is created only as its parent's plan gives it;
+  - a request whose dedupe key starts with `spawn:` needs `spawn`.
+- **Context:**
+  - agent-written records are marked line by line;
+  - seeds and related records follow scope and `include`;
+  - the `params.paths`, `params.seeds` and `params.contextSeeds` names are gone.
+- **The secret guard** redacts keys as well as values, and Slack, Linear and Tailscale shapes.
+
+**Needs the owner.**
+- **The 2d live checks:**
+  - a fanout of three with real harnesses;
+  - spawn with dependencies;
+  - a profile from the git catalog;
+  - a preview on two machines on a tailnet: the tailnet policy must let people reach the preview ports, 7400–7449. Docker Desktop needs the pinned preview gateway image pulled by hand. Vite needs `server.allowedHosts` to list the worker's name;
+  - group budgets under two concurrent starts;
+  - the weekly report.
+- **Decisions, with the defaults in use:**
+  - a team-wide budget total (built, off by default);
+  - a live kill switch for a withdrawn model (none: runs keep their policy);
+  - whether sending guidance excludes the sender from approving (it doesn't);
+  - previews during review (Phase 3);
+  - a per-branch guidance selector (guidance goes to every branch).
+- **Open questions:**
+  - built-ins compiled even when unused: P2-F82 leaves a refused one out rather than compiling built-ins only when used;
+  - an advisory or waived `error` doesn't satisfy a required gate kind (strict).
+
+**Accepted lows.**
+- R2b: an unread session stream can hold live events past the ring's 16 MiB cap; an interrupt waits a turn for each earlier queued item.
+- R3 L5: unused exports and reserved schema fields. The v1beta1 freeze marks them reserved or removes them.
+- A briefing capped at 10 holders can't say how many it left out.
+- An older retried reservation can't recover an owning group that had no limit then.
+- A run account already in the model proxy's ledger keeps the scope of its first mint.
+- The web session client may retry a 204 until the run detail shows the attempt ended.
+- Agent-stage `inputs` ignore a `<stage>.` qualifier. Effects refuse one at compile, so no policy check is skipped.
+
+**Deferred.**
+- `up-model-proxy`'s `workflowModels` restricted by policy as defence in depth.
+- `engine.prepare` describing every change an open approval binds (today one unknown after a restart goes to a person).
+- A structured key-conflict error from `coreSource.append`.
+- The `worker.ts` renewal refresh for cached preview viewers.
