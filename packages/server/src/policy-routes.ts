@@ -28,9 +28,16 @@ export interface PolicyRoutesOptions {
   policy?: PolicyService;
   budgets?: () => Promise<BudgetSnapshot>;
   /** Atomically subscribes to the retained tail and live events. Closes at lease end. */
-  session?: (runId: string, signal: AbortSignal) => ReadableStream<SessionEvent>;
+  session?: (runId: string, signal: AbortSignal) => ReadableStream<SessionEvent> | undefined;
+  /** Starts an interval and returns its cancellation function. */
+  heartbeat?: (tick: () => void, ms: number) => () => void;
   now?: () => number;
 }
+function heartbeat(tick: () => void, ms: number) {
+  const timer = setInterval(tick, ms);
+  return () => clearInterval(timer);
+}
+
 export const policyRoutePermissions = [
   ["GET", routes.teamPolicy, "read"],
   ["PUT", routes.teamPolicy, "team_policy.manage"],
@@ -131,19 +138,42 @@ export function policyRoutes(
     if (!(await source.hasRun(id))) return error(c, 404, "unknown run");
     if (helpers.replica || !opts.session) return error(c, 404, "live sessions unavailable");
     const signal = AbortSignal.any([c.req.raw.signal, shutdown.signal]);
-    const body = opts.session(id, signal).pipeThrough(
-      new TransformStream<SessionEvent, Uint8Array>({
+    const session = opts.session(id, signal);
+    if (!session) return c.body(null, 204);
+    const encoder = new TextEncoder();
+    const comment = encoder.encode(": keepalive\n\n");
+    let stop: (() => void) | undefined;
+    const frames = new TransformStream<SessionEvent, Uint8Array>(
+      {
+        start(controller) {
+          const abort = () => controller.error(signal.reason);
+          if (signal.aborted) {
+            abort();
+            return;
+          }
+          signal.addEventListener("abort", abort, { once: true });
+          const clearTimer = (opts.heartbeat ?? heartbeat)(() => {
+            if ((controller.desiredSize ?? 0) > 0) controller.enqueue(comment);
+          }, 15_000);
+          stop = () => {
+            clearTimer();
+            signal.removeEventListener("abort", abort);
+          };
+        },
         async transform(event, controller) {
           if (event.runId !== id || !(await helpers.mayRead(c))) {
             controller.terminate();
             return;
           }
-          controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
         },
-      }),
-      { signal },
+      },
+      undefined,
+      { highWaterMark: 1 },
     );
-    return new Response(body, {
+    const clear = () => stop?.();
+    void session.pipeTo(frames.writable, { signal }).then(clear, clear);
+    return new Response(frames.readable, {
       headers: {
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-store",

@@ -193,11 +193,13 @@ describe("the live-session ring", () => {
     const sessions = liveSessions(() => 0);
     expect(sessions.activeLease("r_1")).toBeUndefined();
     // No live lease: the stream ends at once.
-    expect(await read(sessions.session("r_1", new AbortController().signal))).toEqual([]);
+    expect(sessions.session("r_1", new AbortController().signal)).toBeUndefined();
     sessions.ring.open(lease);
     sessions.ring.append(lease, [{ type: "text", text: "one" } as never]);
     expect(sessions.activeLease("r_1")).toBe("l_1");
-    const stream = read(sessions.session("r_1", new AbortController().signal));
+    const active = sessions.session("r_1", new AbortController().signal);
+    if (!active) throw Error("missing live lease");
+    const stream = read(active);
     sessions.ring.append(lease, [{ type: "text", text: "two" } as never]);
     sessions.ring.end("l_1");
     expect((await stream).map((e) => (e as { seq: number }).seq)).toEqual([1, 2]);
