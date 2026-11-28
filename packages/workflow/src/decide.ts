@@ -184,6 +184,7 @@ import {
   spawnKey,
   spawnTimerId,
   TASKS_TYPE,
+  taskListOf,
 } from "./spawn.ts";
 import {
   type ApprovalRecord,
@@ -3572,6 +3573,10 @@ function requestChildren(m: M, instance: StageInstance, n: number, inMs: number)
  * (`spawn.planned`), with the ids each child's dedupe key gives it, and its children are asked
  * of the outbox. A stage entered again (a retry after its children couldn't be created) asks for
  * the same plan's children again: it never plans twice.
+ *
+ * The plan pins what its children are made from (P2-F77, M4): the list by its hash, read from the
+ * stage `from` names when it names one (`taskListOf`), and the child workflow by the version this
+ * run's configuration resolved.
  */
 function startSpawn(m: M, stage: SpawnStage, attempt: number): "started" | "blocked" {
   const instance = { id: stage.id, attempt };
@@ -3583,13 +3588,14 @@ function startSpawn(m: M, stage: SpawnStage, attempt: number): "started" | "bloc
     block(m, "policy_denied", message, { stage: instance });
     return "blocked";
   };
-  const name = stage.from?.split(".").pop();
-  const list = name === undefined ? undefined : m.s.artifacts[name];
+  // The list the stage names: for `<stage>.<output>`, the one that stage wrote, whatever a later
+  // stage wrote under the same name (P2-F77, M4).
+  const list = stage.from === undefined ? undefined : taskListOf(m.s, stage.from);
   const planned = m.s.spawned?.[stage.id];
   if (planned) {
     if (planned.tasks !== list?.hash)
       return refused(
-        `${stage.id} planned its children from another version of ${name ?? "its work item"}; a stage plans once.`,
+        `${stage.id} planned its children from another version of ${stage.from ?? "its work item"}; a stage plans once.`,
       );
     requestChildren(m, instance, 1, 0);
     return "started";
@@ -3603,10 +3609,10 @@ function startSpawn(m: M, stage: SpawnStage, attempt: number): "started" | "bloc
       `${stage.id} can't spawn: this run is ${depth} spawns deep, and a lineage goes at most ${SPAWN_LIMITS.maxDepth} deep.`,
     );
   let tasks: ReturnType<typeof singleTask>[];
-  if (name === undefined) tasks = [singleTask(m.s, stage)];
+  if (stage.from === undefined) tasks = [singleTask(m.s, stage)];
   else {
     if (!list || list.type !== TASKS_TYPE)
-      return refused(`${stage.id} spawns from ${name}, and the run has no such task list.`);
+      return refused(`${stage.id} spawns from ${stage.from}, and the run has no such task list.`);
     const checked = checkTaskList(
       m.deps.contents.get(list.hash),
       childCap(stage),
@@ -3621,7 +3627,10 @@ function startSpawn(m: M, stage: SpawnStage, attempt: number): "started" | "bloc
   emit(m, "spawn.planned", {
     runId: m.s.runId,
     stage: instance,
-    template: stage.template,
+    // The child workflow as this run's configuration resolved it (`name@version`, `RunConfig
+    // .spawns`), never the stage's selector: every child of the plan runs that version, whatever
+    // version is the latest when each is created (P2-F77, M4).
+    template: m.config.spawns?.[stage.id]?.workflow ?? stage.template,
     ...(list === undefined ? {} : { tasks: list.hash }),
     children: tasks.map((t) => ({
       task: t.id,

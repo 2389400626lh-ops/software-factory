@@ -42,7 +42,7 @@ import type {
   WorkItemAccepted,
   WorkItemRequest,
 } from "./contract.ts";
-import type { RunView, SpawnPlan } from "./state.ts";
+import type { ArtifactRecord, RunView, SpawnPlan } from "./state.ts";
 
 export const SPAWN_LIMITS: SpawnLimits = { maxChildren: 50, defaultChildren: 10, maxDepth: 3 };
 
@@ -73,6 +73,30 @@ export const childCap = (stage: Pick<SpawnStage, "max_children">) =>
   );
 
 // ─── The task list ────────────────────────────────────────────────────────────────────────────
+
+/**
+ * What a spawn stage's `from` names (`OutputRef`): the output, and the stage that writes it when
+ * the reference is qualified (`<stage>.<output>`). Compile checks the reference and the decider
+ * resolves it through this one reading, so the two can't differ.
+ */
+export function taskSource(from: string): { name: string; producer?: string } {
+  const [first, second] = from.split(".") as [string, string | undefined];
+  return second === undefined ? { name: first } : { name: second, producer: first };
+}
+
+/**
+ * The task list a spawn stage plans from (P2-F77, M4): the run's current version of the output
+ * or, for a qualified reference, the latest version the stage it names wrote, whatever another
+ * stage has written under that name since. Undefined: the run has none.
+ */
+export function taskListOf(
+  run: Pick<RunView, "artifacts" | "versions">,
+  from: string,
+): ArtifactRecord | undefined {
+  const { name, producer } = taskSource(from);
+  if (producer === undefined) return run.artifacts[name];
+  return run.versions.filter((a) => a.name === name && a.stage.id === producer).at(-1);
+}
 
 const jsonType = (v: unknown) => (Array.isArray(v) ? "array" : v === null ? "null" : typeof v);
 
