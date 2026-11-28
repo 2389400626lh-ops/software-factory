@@ -154,6 +154,47 @@ describe("factory worker and factory replica on the command line", () => {
     ).toMatchObject({ ok: false, message: expect.stringContaining("data plane") });
   });
 
+  for (const [flag, args] of [
+    ["--relay", ["--coordinator", "mini", "--tailnet-socket", "/fn"]],
+    ["--model-proxy", ["--coordinator", "unix:/s.sock"]],
+  ] as const) {
+    for (const url of [
+      "http://10.0.0.5:7400",
+      "http://coord.lan:7310",
+      "http://127.0.0.1",
+      "http://127.1:7310",
+      "http://user@127.0.0.1:7310",
+      "http://127.0.0.1:7310/path",
+      "http://localhost:0",
+      "http://localhost:65536",
+      "http://localhost:7310?",
+    ]) {
+      it(`refuses ${flag} ${url}`, () => {
+        expect(parseWorkerArgs([...args, "--pool", "laptop", flag, url])).toMatchObject({
+          ok: false,
+          message: expect.stringContaining(flag),
+        });
+      });
+    }
+
+    for (const host of ["127.0.0.1", "[::1]", "localhost"]) {
+      it(`accepts ${flag} on ${host}`, () => {
+        expect(
+          parseWorkerArgs([...args, "--pool", "laptop", flag, `http://${host}:7310/`]),
+        ).toMatchObject({
+          ok: true,
+        });
+      });
+    }
+  }
+
+  it("refuses HTTPS worker tokens on the command line", () => {
+    expect(parseArgs(["node", "token", "worker", "laptop"])).toMatchObject({
+      command: "error",
+      message: expect.stringContaining("HTTPS serves replicas only"),
+    });
+  });
+
   it("factory replica takes --rebuild and an owner", () => {
     expect(
       parseReplicaArgs(["--coordinator", "unix:/s.sock", "--rebuild", "--owner", "alice.chen"]),

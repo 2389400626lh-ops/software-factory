@@ -5,7 +5,9 @@ export type NodeArgs = { stateDir?: string } & (
   | { kind: "token"; role: "worker" | "replica"; pools: string[]; tags?: string[] }
 );
 export const NODE_USAGE =
-  "factory node join <https-origin> <token> | forget <node> | retire | token <worker|replica> [pool ...] [--tag <tag>]... [--state-dir <dir>]";
+  "factory node join <https-origin> <token> | forget <node> | retire | token replica [pool ...] [--tag <tag>]... [--state-dir <dir>]";
+export const HTTPS_WORKER_TOKEN_REFUSAL =
+  "HTTPS serves replicas only. Workers need the coordinator's data plane over the tailnet or a local Unix socket.";
 export function parseNodeArgs(
   argv: string[],
 ):
@@ -28,7 +30,9 @@ export function parseNodeArgs(
   if (kind === "forget" && first && args.length === 2)
     return { command: "node", args: { ...flags, kind, node: first } };
   if (kind === "retire" && args.length === 1) return { command: "node", args: { ...flags, kind } };
-  if (kind === "token" && (first === "worker" || first === "replica")) {
+  if (kind === "token" && first === "worker")
+    return { command: "error", message: HTTPS_WORKER_TOKEN_REFUSAL };
+  if (kind === "token" && first === "replica") {
     const pools: string[] = [];
     const tags: string[] = [];
     for (let i = 2; i < args.length; i++) {

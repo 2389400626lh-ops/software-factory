@@ -9,9 +9,6 @@
 import type { ConnectEvent, ConnectionsResponse, ConnectionView } from "@agentrail/contracts";
 import type { ConnectRequest } from "../client.ts";
 
-const DAY = 24 * 60 * 60_000;
-const iso = (t: number) => new Date(t).toISOString();
-
 /** Linear uses each requester's own grant; the others the team's (`grant` absent means `team`). */
 export const DEMO_SERVERS: ConnectionsResponse["servers"] = [
   { name: "github", resource: "https://mcp.github.example.test/", scopes: ["repo", "read:org"] },
@@ -45,11 +42,11 @@ export type DemoConnectionsOptions = {
 };
 
 export function createDemoConnections(
-  now: () => number,
+  _now: () => number,
   options: DemoConnectionsOptions = {},
 ): DemoConnections {
   const flows = options.flows ?? ["browser", "device"];
-  const start = now();
+  // Phase 2 omits connectedAt because the broker vault stores no grant timestamp.
   const team = new Map<string, ConnectionView>([
     [
       "github",
@@ -58,7 +55,6 @@ export function createDemoConnections(
         resource: "https://mcp.github.example.test/",
         scope: "team",
         scopes: ["repo", "read:org"],
-        connectedAt: iso(start - 21 * DAY),
       },
     ],
   ]);
@@ -73,7 +69,6 @@ export function createDemoConnections(
             resource: "https://mcp.linear.example.test/sse",
             scope: "own",
             scopes: ["read", "write"],
-            connectedAt: iso(start - 4 * DAY),
           },
         ],
       ]),
@@ -109,7 +104,6 @@ export function createDemoConnections(
         resource: s.resource,
         scope: request.scope,
         scopes: [...s.scopes],
-        connectedAt: iso(now()),
       };
       if (request.scope === "team") team.set(s.name, view);
       else {

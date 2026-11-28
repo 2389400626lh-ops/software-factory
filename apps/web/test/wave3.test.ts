@@ -187,6 +187,14 @@ describe("connections: who may connect what", () => {
     expect(mayConnect({ mode: "solo", id: "a", roles: [] }, undefined, "own")).toBe(false);
   });
 
+  it("omits connection dates for fixture grants, including newly connected servers", () => {
+    const demo = createDemoConnections(() => NOW);
+    demo.grant({ server: "sentry", scope: "team", flow: "device" }, "u_avery");
+    const { connections } = demo.list("u_avery");
+    expect(connections).toHaveLength(3);
+    for (const connection of connections) expect(connection).not.toHaveProperty("connectedAt");
+  });
+
   it("one row per server, with your grant and the team's", () => {
     const rows = serverRows(createDemoConnections(() => NOW).list("u_avery"));
     expect(rows.map((r) => [r.name, !!r.own, !!r.team])).toEqual([

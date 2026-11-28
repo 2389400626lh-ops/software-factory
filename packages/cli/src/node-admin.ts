@@ -16,6 +16,8 @@ import {
   unixListener,
 } from "@agentrail/sync";
 
+import { HTTPS_WORKER_TOKEN_REFUSAL } from "./node-args.ts";
+
 /** Mount beside the HTTPS listener in the coordinator. Only the owner can connect to this socket. */
 export async function listenNodeAdmin(
   stateDir: string,
@@ -40,10 +42,12 @@ export async function listenNodeAdmin(
         await directory.forget(admin, input.node);
         return okResponse(true);
       }
+      if (req.path === "/nodes/token" && "role" in input && input.role === "worker")
+        return errorResponse(syncError("forbidden", HTTPS_WORKER_TOKEN_REFUSAL));
       if (
         req.path === "/nodes/token" &&
         "role" in input &&
-        (input.role === "worker" || input.role === "replica") &&
+        input.role === "replica" &&
         "pools" in input &&
         Array.isArray(input.pools) &&
         input.pools.every((p) => typeof p === "string") &&
