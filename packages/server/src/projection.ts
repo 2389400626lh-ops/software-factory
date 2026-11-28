@@ -352,6 +352,9 @@ export function createProjection(options: ProjectionOptions) {
           if (b.pool !== undefined) info.pool = b.pool;
           if (b.dependsOn !== undefined) info.dependsOn = b.dependsOn;
           if (b.conflictsWith !== undefined) info.conflictsWith = b.conflictsWith;
+          // Where a conflict is (P2-40b, P2-49): Git's files for a fanout's merge, the overlapping
+          // partition paths for a branch another holder's reservation blocks.
+          if (b.paths !== undefined && b.paths.length > 0) info.paths = [...b.paths];
           // The spend window a run refused at admission didn't fit (P2-40a, P2-R3 H2): the Budgets
           // screen's "Refused at admission" and the run's "Start over budget" read it.
           if (b.budget !== undefined) info.budget = clone(b.budget);

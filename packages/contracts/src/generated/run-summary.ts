@@ -110,6 +110,12 @@ export type BlockedInfo = {
   pool?: Name;
   dependsOn?: WorkItemId;
   conflictsWith?: RunId;
+  /**
+   * For a conflict: the paths it is in. A fanout's merge of its own branches names Git's
+   * conflicting files; a branch blocked by another holder's path reservation names its partition's
+   * paths that overlap (P2-40b).
+   */
+  paths?: string[];
   /** For a run refused at admission (budget_exceeded): the window it didn't fit. */
   budget?: BudgetBlock;
 };

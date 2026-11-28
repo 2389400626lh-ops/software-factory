@@ -2,6 +2,10 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (Wave 4, P2-49: where a run's conflict is)
+
+Additive. `run-summary.schema.json`'s `BlockedInfo` gains `paths` (strings, at least one), as `run.status_changed`'s `blocked.paths` already has it: Git's conflicting files for a fanout's merge (P2-37), or a branch's partition paths that overlap another holder's path reservation (P2-40b). The server's projection copies it into `RunSummary.blocked` and the blocked Inbox item.
+
 ## Unreleased (Wave 4-0, P2-00d: team policy, budgets, previews, guidance, spawn, findings)
 
 All additive. ADR-0019 and ADR-0020 say why.

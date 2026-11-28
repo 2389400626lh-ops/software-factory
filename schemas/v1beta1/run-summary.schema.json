@@ -266,6 +266,15 @@
         "conflictsWith": {
           "$ref": "common.schema.json#/$defs/RunId"
         },
+        "paths": {
+          "description": "For a conflict: the paths it is in. A fanout's merge of its own branches names Git's conflicting files; a branch blocked by another holder's path reservation names its partition's paths that overlap (P2-40b).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        },
         "budget": {
           "description": "For a run refused at admission (budget_exceeded): the window it didn't fit.",
           "$ref": "user.schema.json#/$defs/BudgetBlock"

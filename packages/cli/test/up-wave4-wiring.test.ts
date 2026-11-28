@@ -286,6 +286,10 @@ describe("path reservations through factory up (P2-40b, P2-49)", () => {
       return d.run.status === "blocked" ? d : undefined;
     });
     expect(blocked.run.blocked).toMatchObject({ reason: "conflict", conflictsWith: first });
+    // The summary names the paths of the latest branch to find them taken.
+    expect(blocked.run.blocked?.paths?.length).toBeGreaterThan(0);
+    for (const path of blocked.run.blocked?.paths ?? [])
+      expect(["web/**", "api/**"]).toContain(path);
     const block = blocked.events.find(
       (e): e is Extract<FactoryEvent, { type: "run.status_changed" }> =>
         e.type === "run.status_changed" && e.payload.to === "blocked",

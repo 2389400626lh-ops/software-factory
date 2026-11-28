@@ -4,7 +4,9 @@
  * - `blocked.budget`: a run refused at admission names the spend window it didn't fit (H2), in its
  *   summary and its Inbox item, so the Budgets screen and "Start over budget" show it;
  * - `childRunIds`: a spawning parent lists the children it created, in the order they were
- *   created, and a replay of the same log lists the same (M5).
+ *   created, and a replay of the same log lists the same (M5);
+ * - `blocked.paths`: where a conflict is, beside `conflictsWith` for a path reservation's
+ *   conflict, alone for a fanout's merge (P2-49, item 7).
  *
  * Events are synthetic, each checked against the catalog's schema, in the shapes the engine writes
  * them (decide.ts's `refuseAdmission`, spawn.ts's plan and the coordinator's child runs).
@@ -185,5 +187,52 @@ describe("childRunIds (P2-R3 M5)", () => {
         .listRuns()
         .find((r) => r.id === "r_parent")?.childRunIds,
     ).toEqual(["r_child2", "r_child1"]);
+  });
+});
+
+describe("blocked.paths (P2-49, item 7)", () => {
+  const blockedBy = (runId: string, blocked: Record<string, unknown>) =>
+    checked(
+      toEvents([
+        ...created(runId, START),
+        {
+          at: START + 2,
+          stream: `run:${runId}`,
+          actor: scheduler,
+          type: "run.status_changed",
+          typeVersion: 1,
+          payload: {
+            runId,
+            from: "running",
+            to: "blocked",
+            reason: "conflict",
+            detail: "Another run's branch holds web/**.",
+            stage: { id: "generate", attempt: 1 },
+            blocked,
+            waiting: { owner: requester, deadline: "2026-12-04T09:00:00.000Z" },
+          },
+        } as CatalogFact,
+      ]),
+    );
+
+  it("names the paths beside the run in the way, for a path reservation's conflict", () => {
+    const projection = fold(blockedBy("r_second", { paths: ["web/**"], conflictsWith: "r_first" }));
+    const run = projection.listRuns()[0];
+    expect(run?.blocked).toEqual({
+      reason: "conflict",
+      conflictsWith: "r_first",
+      paths: ["web/**"],
+    });
+    expect(validate("RunSummary", run).ok).toBe(true);
+    const item = projection.inbox(requester).find((i) => i.kind === "blocked");
+    expect(item).toMatchObject({ blocked: { paths: ["web/**"], conflictsWith: "r_first" } });
+    expect(validate("InboxItem", item).ok).toBe(true);
+  });
+
+  it("names Git's files alone, for a fanout's merge", () => {
+    const paths = ["current/theme.txt", "legacy/theme.txt"];
+    const run = fold(blockedBy("r_merge", { paths })).listRuns()[0];
+    expect(run?.blocked).toEqual({ reason: "conflict", paths });
+    expect(validate("RunSummary", run).ok).toBe(true);
   });
 });
