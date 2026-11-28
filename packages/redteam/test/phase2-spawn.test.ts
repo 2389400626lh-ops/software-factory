@@ -28,7 +28,6 @@ import {
 } from "@agentrail/workflow";
 import { describe, expect, it } from "vitest";
 import { REPO, reviewer, setup } from "../../workflow/test/fixture.ts";
-import { finding } from "./finding.ts";
 
 const PRIYA: Principal = { kind: "user", id: "priya" };
 const MALLORY: Principal = { kind: "user", id: "mallory" };
@@ -248,32 +247,29 @@ describe("P2-50 spawn: forged and altered children", () => {
     expect((await w.runsCreated()).length).toBe(4);
   });
 
-  finding(
-    "FINDING RT4-03: a work item submitted without spawn under a planned child's dedupe key is adopted as that child: another requester, no floor, other work",
-    async () => {
-      // The attacker knows the parent's run id (it is named by its dedupe key, and on every
-      // run list) and guesses a task id. Before the parent plans, they submit their own work
-      // under the child's key: no `spawn`, so no plan check applies.
-      const w = await world();
-      const squatted = await w.t.coordinator.submitWorkItem({
-        ...w.t.request(),
-        workflow: "acme.task",
-        requester: MALLORY,
-        title: "Not the planned task",
-        dedupeKey: spawnKey(w.parentId, "fan", "schema"),
-      });
-      expect(squatted.ok).toBe(true);
-      const parent = await w.start();
-      const v = await w.t.view(parent);
-      const schema = childOf(v, "schema");
-      // What should hold: a planned child is the parent's, or the spawn refuses to go on.
-      const child = schema ? await w.t.view(schema.runId) : undefined;
-      const adopted = child !== undefined && child.workItem.parent?.runId !== parent;
-      expect(adopted).toBe(false);
-      expect(child?.workItem.requester).toEqual(PRIYA);
-      expect(child?.riskFloor).toBe("high");
-    },
-  );
+  it("RT4-03 (fixed): a work item submitted without spawn under a planned child's dedupe key is refused, and the planned child is the parent's", async () => {
+    // The attacker knows the parent's run id (it is named by its dedupe key, and on every
+    // run list) and guesses a task id. Before the parent plans, they submit their own work
+    // under the child's key, without `spawn`.
+    const w = await world();
+    const squatted = await w.t.coordinator.submitWorkItem({
+      ...w.t.request(),
+      workflow: "acme.task",
+      requester: MALLORY,
+      title: "Not the planned task",
+      dedupeKey: spawnKey(w.parentId, "fan", "schema"),
+    });
+    expect(squatted).toMatchObject({ ok: false, error: { code: "spawn_refused" } });
+    const parent = await w.start();
+    const v = await w.t.view(parent);
+    const schema = childOf(v, "schema");
+    // What should hold: a planned child is the parent's, or the spawn refuses to go on.
+    const child = schema ? await w.t.view(schema.runId) : undefined;
+    const adopted = child !== undefined && child.workItem.parent?.runId !== parent;
+    expect(adopted).toBe(false);
+    expect(child?.workItem.requester).toEqual(PRIYA);
+    expect(child?.riskFloor).toBe("high");
+  });
 
   it("a forged spawn claiming a parent that hasn't planned yet, and one claiming a parent with no spawn stage: spawn_refused", async () => {
     const w = await world();

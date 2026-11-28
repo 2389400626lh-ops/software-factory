@@ -56,7 +56,13 @@ import type {
 import type { RunCommand } from "./decide.ts";
 import { SYSTEM } from "./domain.ts";
 import { runStream, userActor, type WorkflowEngine } from "./engine.ts";
-import { loadLineage, plannedRequest, type SpawnedBy, spawnedBy } from "./spawn.ts";
+import {
+  loadLineage,
+  plannedRequest,
+  SPAWN_KEY_PREFIX,
+  type SpawnedBy,
+  spawnedBy,
+} from "./spawn.ts";
 
 export type CoordinatorOptions = {
   engine: WorkflowEngine;
@@ -233,6 +239,13 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
   async function submitOnce(
     request: WorkItemRequest,
   ): Promise<Result<WorkItemAccepted> | "stale-policy"> {
+    // A spawned child's key is the spawn's alone: a run under it without `spawn` would be taken
+    // for the planned child when its parent creates it (RT4-03).
+    if (request.spawn === undefined && request.dedupeKey.startsWith(SPAWN_KEY_PREFIX))
+      return fail(
+        "spawn_refused",
+        `A dedupe key that starts with "${SPAWN_KEY_PREFIX}" is a spawned child's; only its parent's spawn stage submits it.`,
+      );
     const factory = await factoryNow();
     if (!factory.ok) return factory;
     const workflow = workflowFor(request, factory.value);
