@@ -14,6 +14,7 @@ import type {
   ArtifactView,
   AutonomyMode,
   Binding,
+  BudgetBlock,
   BlockedReason as ContractBlockedReason,
   DiffStat as ContractDiffStat,
   Enforcement as ContractEnforcement,
@@ -32,6 +33,7 @@ import type {
   StageRailItem,
   WorkItem,
 } from "@agentrail/contracts";
+import type { SpawnedChild } from "./spawn.ts";
 
 export type RiskTier = ContractRiskTier;
 
@@ -245,6 +247,8 @@ export type Candidate = {
   diffLines: number;
   /** Where it is being measured right now */
   runner?: string;
+  /** What the branch reported, in its own words (unverified) */
+  summary?: string;
   costUsd: number;
   startMs?: number;
   endMs?: number;
@@ -253,6 +257,17 @@ export type Candidate = {
 export type BlackboardNote = { id: string; candidateId: string; text: string; at: number };
 
 export type FanoutState = {
+  /**
+   * `search`: a scored search over generations (perf.optimize, with a baseline and a score per
+   * candidate). `branches`: any other fanout (independent, blackboard or partitioned), shown
+   * branch by branch with what each produced.
+   */
+  kind?: "search" | "branches";
+  /** The fanout stage */
+  stageId?: string;
+  share?: "none" | "blackboard";
+  strategy?: "best_by" | "pareto" | "judge" | "human";
+  keep?: number;
   generation: number;
   maxGenerations: number;
   width: number;
@@ -286,6 +301,11 @@ export type Readiness = { state: "ready" | "not_ready" | "pending"; headline: st
 export type StageRun = {
   stageId: string;
   attempt: number;
+  /**
+   * The fanout branch this attempt ran for (`stage.branch`, `b<n>`). A branch's attempt is the
+   * branch's, not the run's: it never names the run's sandbox or current artifacts.
+   */
+  branch?: string;
   kind: string;
   state: "running" | "succeeded" | "failed" | "canceled";
   startedAt: number;
@@ -314,6 +334,8 @@ export type StageRun = {
 export type StageTranscript = {
   stageId: string;
   attempt: number;
+  /** A fanout branch's attempt (`stage.branch`, `b<n>`): not the run's own */
+  branch?: string;
   /** `sha256:<hex>` of the JSON lines of harness events, in the blob store */
   hash: string;
 };
@@ -359,6 +381,13 @@ export type BlockedInfo = {
    * the contract reads as the team's.
    */
   connectionScope?: "own" | "team";
+  /**
+   * `budget_exceeded` at admission (ADR-0019 §6): the window the run didn't fit, as the server
+   * says (`blocked.budget`). Absent when a run reached its own cost limit.
+   */
+  budget?: BudgetBlock;
+  /** `waiting_on_dependency`: the work item whose change must merge first (`blocked.dependsOn`) */
+  dependsOn?: string;
 };
 
 /**
@@ -386,6 +415,8 @@ export type RunSummary = {
   updatedAt: number;
   autonomy: AutonomyMode;
   parentRunId?: string;
+  /** Runs a spawn stage of this run created (`RunSummary.childRunIds`) */
+  childRunIds?: string[];
   /**
    * The run only verifies an existing change (a PR from any agent or person): no agent stage and
    * no approval stage. Gates, Artifact and Timeline apply; Decision, Approvals, Sandbox and Trace
@@ -465,8 +496,16 @@ export type RunDetail = RunSummary & {
   };
   /** Agent runs (Milestone 1b): the work item as it was requested */
   request?: WorkItem;
-  /** Every artifact the run produced, oldest first: triage results, plans, changes */
+  /**
+   * Every artifact the run itself produced, oldest first: triage results, plans, changes. A fanout
+   * branch's artifacts (`stage.branch`) are never among them: they are candidates, kept in
+   * `branchArtifacts` until selection and `integrate` make one the run's (Wave 3, P2-R3a).
+   */
   artifactViews?: ArtifactView[];
+  /** Artifacts the fanout's branches produced, oldest first, for the Fanout tab */
+  branchArtifacts?: ArtifactView[];
+  /** Children a spawn stage planned (`spawn.planned`), in order; states come from the runs list */
+  spawned?: SpawnedChild[];
   /** Every approval the run opened, oldest first, with what the viewer may do; the open one is last */
   approvalViews?: ApprovalView[];
   /** Reviewer IDs added by escalation, keyed by approval ID. */

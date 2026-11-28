@@ -4,6 +4,7 @@
  */
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FindingsReportRow } from "@/components/agent/FindingsReport";
 import { ReasonInput } from "@/components/agent/ReasonInput";
 import { RetryEffectBody, RetryEffectFooter } from "@/components/agent/RetryEffect";
 import { GateSummary, RiskBadge, RunStateBadge, StageRail } from "@/components/bits";
@@ -21,6 +22,7 @@ import {
   useCapsFor,
   useConnection,
   useFactory,
+  useFindingsReports,
   useInbox,
   useMe,
   useNow,
@@ -38,6 +40,7 @@ import {
   rowDecisionInput,
   webChannelRestriction,
 } from "@/model/decisions";
+import { newestReport, showsReport } from "@/model/findings";
 import {
   filterScope,
   groupInbox,
@@ -84,6 +87,9 @@ function reviewInRun(item: InboxItem) {
 
 export function InboxScreen() {
   const inbox = useInbox();
+  // The weekly findings report sits beside the run rows: it names no run (P2-44)
+  const reports = useFindingsReports();
+  const report = newestReport(reports.data ?? []);
   const runs = useRuns();
   const me = useMe();
   const people = usePeople();
@@ -331,6 +337,8 @@ export function InboxScreen() {
           {scope === "team" ? "Everything the team must decide" : "What you must decide"}
         </span>
       </header>
+
+      {report && showsReport(report, scope) && <FindingsReportRow item={report} now={now} />}
 
       {selected.size > 0 && (
         <section className="sf-bulkbar" aria-label="Selection">

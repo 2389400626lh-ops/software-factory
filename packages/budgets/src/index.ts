@@ -6,6 +6,7 @@ export {
   type RunStart,
   recordSpend,
   release,
+  sameScope,
 } from "./admission.ts";
 export {
   assumptionForStageKind,
@@ -36,3 +37,4 @@ export {
   utcDayWindow,
   utcMonthWindow,
 } from "./spend.ts";
+export { type BudgetWindowsInput, budgetWindows } from "./windows.ts";

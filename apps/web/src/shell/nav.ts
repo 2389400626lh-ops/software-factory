@@ -17,6 +17,8 @@ export type NavPath =
   | "/notifications"
   | "/context"
   | "/team"
+  | "/policy"
+  | "/budgets"
   | "/nodes";
 
 type NavItem = {
@@ -51,6 +53,10 @@ const NAV: NavItem[] = [
   },
   { to: "/notifications", label: "Notifications", section: "settings", team: "member" },
   { to: "/team", label: "Team", section: "team", team: "member" },
+  // Wave 4 (ADR-0019): read by every member; admins edit the policy, a window's owner starts a run
+  // over it
+  { to: "/policy", label: "Team policy", section: "team", team: "member" },
+  { to: "/budgets", label: "Budgets", section: "team", team: "member" },
   { to: "/nodes", label: "Nodes", section: "team", team: "nodes" },
 ];
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Hook (P0-02): store tests against Postgres.
 #
-# The store is exercised through the engine tests in packages/core, under
+# The store is exercised through the engine tests in packages/core, and budget
+# admission's concurrency tests in packages/workflow, under
 # Vitest (Node 24) and under `bun test`. It needs
 # SF_TEST_POSTGRES_URL. CI points it at a Postgres service container; locally
 # the hook is skipped unless you set the variable yourself.
@@ -23,7 +24,11 @@ if [ -z "${SF_TEST_POSTGRES_URL:-}" ]; then
   exit 0
 fi
 
+# ADR-0019 condition 3 (P2-40a): two runs starting at once never both pass one remaining
+# budget, on one engine and on two engines over one database.
+ADMISSION=packages/workflow/test/admission.test.ts
+
 echo "store-postgres: Vitest on Node"
-bun run test -- packages/core
+bun run test -- packages/core "$ADMISSION"
 echo "store-postgres: bun test"
-bun test packages/core
+bun test packages/core "$ADMISSION"

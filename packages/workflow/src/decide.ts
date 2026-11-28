@@ -33,6 +33,21 @@
  * branch's events name it in `stage.branch`. Once every branch has settled, selection keeps the
  * best candidates and makes the first one's outputs the run's, or `integrate` merges the
  * partitions' branches and the gates run again on the merge.
+ *
+ * Wave 4 (P2-40a, ADR-0019):
+ * - The transaction that starts a run reads the team policy (`deps.teamPolicy`) and refuses the
+ *   start when it is no longer the one the run's config was compiled under (`stale_policy`,
+ *   which undoes the transaction: the coordinator compiles again and resubmits under the key).
+ * - Admission: with a budget policy that admits, the start transaction admits the run under its
+ *   spend windows over the budget book read in the same transaction, and records
+ *   `budget.reserved`, or blocks it `budget_exceeded` with `blocked.budget`, owned by the
+ *   window's owner, until a retry, an over-budget retry by that owner, or the window's end. The
+ *   reservation is released in the transaction of the run's final status (`budget.released`).
+ * - Each agent stage's task profile is chosen from the eligible set (the pinned profiles, cut to
+ *   the workflow's `spec.profiles`): the one named, else the first whose `match` holds
+ *   (`stage.started.profileBy`); a named one outside it blocks `policy_denied`.
+ * - The pinned policy is checked again at run time: what it allows when a stage starts, what it
+ *   never auto-approves when an approval would be, and the effectors it wants approved.
  */
 import type {
   AccessAction,
@@ -45,6 +60,7 @@ import type {
   ApprovalStage,
   Binding,
   BlockedDetail,
+  BudgetBlock,
   DirectoryAuthentication,
   EffectStage,
   ErrorInfo,
@@ -54,6 +70,7 @@ import type {
   FactoryEvent,
   FanoutStage,
   GateStage,
+  Group,
   IntakeEventReceivedPayload,
   Limits,
   Principal,
@@ -70,6 +87,8 @@ import type {
   WorkItem,
 } from "@agentrail/contracts";
 import type { Fact, Json } from "@agentrail/core";
+import { parseGlobs } from "@agentrail/gates";
+import { budgetBookOf, dayWindow, monthWindow } from "./budget-book.ts";
 import { digestOf, gitChangeHash } from "./canonical.ts";
 import {
   type ChangeStats,
@@ -88,7 +107,10 @@ import type {
   ApprovalParties,
   ApprovalPolicies,
   ApprovalState,
+  BudgetAdmission,
+  BudgetBook,
   BudgetPolicy,
+  BudgetScope,
   BudgetStatus,
   DirectoryView,
   EffectAmbiguityMs,
@@ -97,6 +119,7 @@ import type {
   MissingConnection,
   OutcomeUnknown,
   ProducedArtifact,
+  TeamPolicyView,
   TriageResult,
 } from "./contract.ts";
 import {
@@ -125,6 +148,7 @@ import {
   selectionQuestionId,
   widthOf,
 } from "./fanout.ts";
+import { harnessRefusal, modelRefusal } from "./floors.ts";
 import { issueStatus } from "./issue-status.ts";
 import type { PullState, RevertFound } from "./observe.ts";
 import {
@@ -232,6 +256,12 @@ export type RunCommand =
       configDigest: string;
       params?: Record<string, unknown>;
       initiator: Principal;
+      /**
+       * Wave 4 (ADR-0019 §6): the run's expected cost, from the coordinator's estimate before it
+       * submitted (pure over the ledger). Admission reserves it, capped by the run's own cost
+       * limit. Absent when there is no estimate: the run's limit is reserved instead, or nothing.
+       */
+      estimateUsd?: number;
     }
   | { type: "intake"; payload: IntakeEventReceivedPayload }
   | {
@@ -395,6 +425,15 @@ export type DomainDeps = {
     view(views: Readonly<Record<string, unknown>>): DirectoryView | undefined;
     approvals?(directory: DirectoryView): ApprovalPolicies;
   };
+  /**
+   * Wave 4 (ADR-0019 §3): the team policy, read from the projections of the transaction that
+   * decides the command (P2-47's policy domain, composed into the same engine). `view` answers
+   * version 0 (or undefined) before the first policy. Absent (solo mode): no run's start checks
+   * its pin.
+   */
+  teamPolicy?: {
+    view(views: Readonly<Record<string, unknown>>): TeamPolicyView | undefined;
+  };
 };
 
 /**
@@ -444,6 +483,23 @@ export class ConfigUnavailable extends Error {
   }
 }
 
+/**
+ * A run's start whose config was compiled under a team policy that is no longer the
+ * coordinator's (ADR-0019 §3): a `team_policy.set` landed between compiling and starting. Not
+ * an `ActionRefusal`: the run domain undoes the transaction (`StalePolicy`), so no receipt is
+ * written and nothing is recorded, and the engine answers `stale-policy`: the coordinator
+ * compiles again under the policy it reads now and submits once more under the same key.
+ */
+export const STALE_POLICY = "stale_policy";
+
+/** Thrown by the run domain's `decide` for a `STALE_POLICY` refusal: its transaction is undone. */
+export class StalePolicy extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StalePolicy";
+  }
+}
+
 // ─── The working copy ─────────────────────────────────────────────────────────────────────────
 
 type M = {
@@ -458,6 +514,13 @@ type M = {
   directory?: DirectoryView;
   /** The approval policies for this command: over `directory` in team mode. */
   approvals: ApprovalPolicies;
+  /**
+   * Wave 4: the team policy this command's transaction read, when the engine has one (team
+   * mode); version 0 before the first. Undefined: no policy to check a start against.
+   */
+  teamPolicy?: TeamPolicyView;
+  /** Wave 4: the budget book this command's transaction read. */
+  book?: BudgetBook;
   /**
    * A person's `retry` of a block (P2-R3d M1): a merge's statistics the log records as `unknown`
    * are read again for this decision, from this process's description of the change made while
@@ -729,6 +792,8 @@ function status(m: M, to: RunStatus, extra: StatusExtra = {}) {
   // A wait's deadline (or a merge queue's, or a rollback's) ends with the status it bounds.
   if (m.s.waitTimer !== undefined)
     emit(m, "timer.canceled", { timerId: m.s.waitTimer, reason: "wait_ended" });
+  // A run's reservation ends in the transaction of its final status, and nowhere else.
+  if (TERMINAL.has(to)) releaseBudget(m);
   emit(m, "run.status_changed", { runId: m.s.runId, from, to, ...extra });
   if (TERMINAL.has(to)) {
     for (const t of Object.values(m.s.timers))
@@ -812,6 +877,283 @@ function block(
     true,
     deadline,
   );
+}
+
+// ─── Budget admission (ADR-0019 §6) ───────────────────────────────────────────────────────────
+
+/** Runs are admitted under their spend windows when the budget policy can admit (P2-08). */
+const admits = (m: M) => m.deps.budget.admit !== undefined;
+
+/** A number a catalog event can carry: NaN as 0, infinity as the largest double. */
+const finiteUsd = (n: number) =>
+  Number.isNaN(n) || n < 0 ? 0 : n === Number.POSITIVE_INFINITY ? Number.MAX_VALUE : n;
+
+type Hold = { usd: number; basis: "estimate" | "run_limit" | "none" };
+
+/**
+ * What a run reserves: its estimate, capped by its own cost limit; with no estimate, its limit;
+ * with neither, nothing (`basis: none`), though its spend still counts.
+ */
+function holdFor(m: M, estimateUsd: number | undefined): Hold {
+  const limit = runLimits(m).max_cost_usd;
+  const cap = typeof limit === "number" && Number.isFinite(limit) && limit >= 0 ? limit : undefined;
+  if (estimateUsd !== undefined && Number.isFinite(estimateUsd) && estimateUsd >= 0)
+    return { usd: cap === undefined ? estimateUsd : Math.min(estimateUsd, cap), basis: "estimate" };
+  if (cap !== undefined) return { usd: cap, basis: "run_limit" };
+  return { usd: 0, basis: "none" };
+}
+
+/**
+ * The hold a run refused at admission is admitted again with: the estimate it recorded
+ * (`blocked.budget.expectedUsd`). The block doesn't record its basis, so it is read back: the
+ * run's own limit, nothing, or an estimate.
+ */
+function heldBefore(m: M, budget: BudgetBlock): Hold {
+  const amount = budget.expectedUsd;
+  if (amount === 0) return { usd: amount, basis: "none" };
+  return runLimits(m).max_cost_usd === amount
+    ? { usd: amount, basis: "run_limit" }
+    : { usd: amount, basis: "estimate" };
+}
+
+/** `run.created.groups`: the groups owning the repository, unique; absent when none (solo). */
+function groupsField(m: M): { groups?: string[] } {
+  const ids = [...new Set(owningGroups(m).map((g) => g.id))];
+  return ids.length === 0 ? {} : { groups: ids };
+}
+
+/** The groups owning the run's repository, from the directory this transaction read. */
+function owningGroups(m: M): Group[] {
+  const repo = m.s.workItem.repo;
+  return repo !== undefined && m.directory ? m.directory.owners(repo) : [];
+}
+
+const dollars = (n: number) => `$${n.toFixed(2)}`;
+
+/** Who may start a run over a window: its scope's owner (ADR-0019 §6). */
+function windowOwner(scope: BudgetScope): { action: AccessAction; who: string } {
+  return scope.kind === "group" || scope.kind === "team"
+    ? { action: "team_policy.manage", who: "an admin" }
+    : { action: "runs.act_any", who: "a maintainer" };
+}
+
+function windowName(m: M, scope: BudgetScope, window: "daily" | "monthly"): string {
+  const repo = m.s.workItem.repo ?? "this repository";
+  switch (scope.kind) {
+    case "workflow":
+      return `The workflow ${scope.name}'s ${window} budget in ${repo}`;
+    case "group":
+      return `The group ${scope.id}'s ${window} budget`;
+    case "factory":
+      return `${repo}'s ${window} budget`;
+    case "team":
+      return `The team's ${window} budget`;
+  }
+}
+
+function whatToChange(scope: BudgetScope): string {
+  switch (scope.kind) {
+    case "workflow":
+    case "factory":
+      return "A maintainer can raise it in factory.yaml, or start the run over budget.";
+    case "group":
+      return "An admin can raise the group's budget, or start the run over budget.";
+    case "team":
+      return "An admin can raise it in the team policy, or start the run over budget.";
+  }
+}
+
+/** The sentence a refused admission shows: what is spent and held, and what to change. */
+function budgetSentence(m: M, b: BudgetBlock, hold: Hold): string {
+  const ask =
+    hold.basis === "run_limit"
+      ? `this run's cost limit of ${dollars(b.expectedUsd)}`
+      : hold.basis === "none" || b.expectedUsd === 0
+        ? "this run"
+        : `this run's estimate of ${dollars(b.expectedUsd)}`;
+  const held = b.reservedUsd > 0 ? ` and open runs hold ${dollars(b.reservedUsd)}` : "";
+  return `${windowName(m, b.scope, b.window)} is ${dollars(b.limitUsd)}: ${dollars(b.spentUsd)} is spent${held}, so ${ask} doesn't fit. ${whatToChange(b.scope)} It is admitted again on its own when the window ends (${b.endsAt}).`.slice(
+    0,
+    500,
+  );
+}
+
+type Window = { scope: BudgetScope; window: "daily" | "monthly" };
+/** An over-budget retry: the window its block named, its reason, and any further window it passed. */
+type Override = Window & { reason: string; passed?: Window[] };
+
+const sameWindow = (a: Window, b: Window) =>
+  a.window === b.window &&
+  a.scope.kind === b.scope.kind &&
+  (a.scope.kind === "workflow"
+    ? a.scope.name === (b.scope as { name: string }).name
+    : a.scope.kind === "group"
+      ? a.scope.id === (b.scope as { id: string }).id
+      : true);
+
+/** Admission over the book this transaction read: `admit`'s answer, recording nothing. */
+function admission(m: M, hold: Hold, overridden: readonly Window[]): BudgetAdmission {
+  const admit = m.deps.budget.admit;
+  if (!admit) return { ok: true, reservation: { usd: hold.usd, scopes: [] } };
+  const book = m.book ?? budgetBookOf(undefined);
+  const repo = m.s.workItem.repo;
+  return admit({
+    workflow: m.s.template.name,
+    ...(repo === undefined ? {} : { repo }),
+    ...(m.config.budgets === undefined ? {} : { factory: m.config.budgets }),
+    groups: owningGroups(m),
+    ...(m.config.policy?.budgets === undefined ? {} : { team: m.config.policy.budgets }),
+    ...(overridden.length === 0 ? {} : { overridden: overridden.map((o) => ({ ...o })) }),
+    spend: book.spend(monthWindow(m.now)),
+    reservations: book.reservations().filter((r) => r.runId !== m.s.runId),
+    expectedUsd: hold.usd,
+    now: m.now,
+  });
+}
+
+/** Records an admitted run's reservation (`budget.reserved`), by the command's actor. */
+function reserve(
+  m: M,
+  hold: Hold,
+  admitted: Extract<BudgetAdmission, { ok: true }>,
+  override?: Override,
+) {
+  emit(m, "budget.reserved", {
+    runId: m.s.runId,
+    usd: finiteUsd(hold.usd),
+    basis: hold.basis,
+    scopes: admitted.reservation.scopes,
+    ...(override ? { override } : {}),
+  });
+}
+
+/**
+ * Blocks a refused run `budget_exceeded`, naming the window: owned by the window's owner, and
+ * admitted again on its own by a timer at the window's end.
+ */
+function refuseAdmission(m: M, hold: Hold, refused: Extract<BudgetAdmission, { ok: false }>) {
+  const window = refused.window === "daily" ? dayWindow(m.now) : monthWindow(m.now);
+  const budget: BudgetBlock = {
+    scope: refused.scope,
+    window: refused.window,
+    limitUsd: finiteUsd(refused.limitUsd),
+    spentUsd: finiteUsd(refused.spentUsd),
+    reservedUsd: finiteUsd(refused.reservedUsd),
+    expectedUsd: finiteUsd(hold.usd),
+    endsAt: iso(window.end),
+  };
+  status(m, "blocked", {
+    reason: "budget_exceeded",
+    detail: budgetSentence(m, budget, hold),
+    blocked: { budget },
+    waiting: { owner: ownerOf(m), deadline: iso(window.end) },
+  });
+  setTimer(m, `${m.s.runId}:admit:${m.s.timerSeq + 1}`, "wait", window.end);
+}
+
+/**
+ * Admits the run in this transaction (`budget.reserved`), or blocks it `budget_exceeded` naming
+ * the first window it doesn't fit, until the window ends. Returns whether it was admitted.
+ */
+function admitRun(m: M, hold: Hold): boolean {
+  const result = admission(m, hold, []);
+  if (result.ok) reserve(m, hold, result);
+  else refuseAdmission(m, hold, result);
+  return result.ok;
+}
+
+/** Whether a timer is the end of a refused admission's window. */
+const isAdmitTimer = (timerId: string) => /:admit:\d+$/.test(timerId);
+
+/** The run's admission block, if it is blocked at admission now. */
+function admissionBlock(m: M): BudgetBlock | undefined {
+  const cur = m.s.current;
+  return cur.kind === "blocked" && cur.reason === "budget_exceeded" ? cur.budget : undefined;
+}
+
+/** Admits a run refused at admission again, by the same rule, then starts its first stage. */
+function readmit(m: M, budget: BudgetBlock) {
+  if (admitRun(m, heldBefore(m, budget))) advance(m, "");
+}
+
+/** Releases what the run reserved, once: in the transaction of its final status. */
+function releaseBudget(m: M) {
+  const held = m.s.budget;
+  if (held === undefined || held.released) return;
+  const spent = m.s.usage.reduce(
+    (sum, u) => sum + (Number.isFinite(u.costUsd) && u.costUsd > 0 ? u.costUsd : 0),
+    0,
+  );
+  emit(m, "budget.released", {
+    runId: m.s.runId,
+    usd: finiteUsd(held.usd),
+    spentUsd: finiteUsd(Math.round(spent * 1e6) / 1e6),
+  });
+}
+
+/** Whether `actor` owns a window: may start a run over it (ADR-0019 §6). */
+function ownsWindow(
+  m: M,
+  actor: Principal,
+  proof: DirectoryAuthentication | undefined,
+  scope: BudgetScope,
+): boolean {
+  if (!m.directory) return samePrincipal(actor, ownerOf(m));
+  const can = m.directory.canActAs;
+  return proof !== undefined && can?.(proof, actor, windowOwner(scope).action) === true;
+}
+
+/**
+ * An over-budget retry (ADR-0019 §6): by the refusing window's owner only, with a reason of at
+ * least 10 characters. It admits the run past the window the block names; the run still
+ * reserves its estimate against it. A further window that would refuse it still does, unless
+ * the same person owns it too: the retry passes each window its actor owns, in admission's
+ * order, and stops at the first one they don't, which blocks the run for that window's owner
+ * (an admin owns every window). Each window is passed only by someone who owns it, and a run
+ * over two windows of one owner needs one retry, not two that undo each other (the block
+ * records no earlier override). `budget.reserved` records the window the block named, and in `override.passed` each further one.
+ */
+function overBudget(
+  m: M,
+  actor: Principal,
+  proof: DirectoryAuthentication | undefined,
+  reason: string,
+) {
+  const budget = admissionBlock(m);
+  if (!budget)
+    refuse("not_applicable", "Only a run refused at admission can be started over budget.");
+  const b = budget as BudgetBlock;
+  if (reason.trim().length < MIN_REASON)
+    refuse(
+      "reason_required",
+      "Starting a run over budget needs a reason of at least 10 characters.",
+    );
+  if (!ownsWindow(m, actor, proof, b.scope))
+    refuse(
+      "not_eligible",
+      m.directory
+        ? `Only ${windowOwner(b.scope).who} can start a run over ${windowName(m, b.scope, b.window).replace(/^The /, "the ")}.`
+        : "Only the factory's owner can start a run over budget.",
+    );
+  const hold = heldBefore(m, b);
+  const named: Override = { scope: b.scope, window: b.window, reason: reason.trim() };
+  const passed: Window[] = [{ scope: b.scope, window: b.window }];
+  for (;;) {
+    const result = admission(m, hold, passed);
+    if (result.ok) {
+      // Every window the retry passed is recorded, not only the one the block named.
+      const further = passed.slice(1).map((w) => ({ scope: w.scope, window: w.window }));
+      reserve(m, hold, result, further.length === 0 ? named : { ...named, passed: further });
+      advance(m, "");
+      return;
+    }
+    const next = { scope: result.scope, window: result.window };
+    if (passed.some((w) => sameWindow(w, next)) || !ownsWindow(m, actor, proof, next.scope)) {
+      refuseAdmission(m, hold, result);
+      return;
+    }
+    passed.push(next);
+  }
 }
 
 // ─── Advancing through the stage graph ────────────────────────────────────────────────────────
@@ -948,24 +1290,8 @@ export function resolveAgent(
   const permissions =
     stage.permissions ?? agent?.meta.permissions ?? wf.permissions ?? fd.permissions ?? "read_only";
   const sc = runScope(view, config, deps);
-  let profile: string | undefined;
-  const named = stage.profile ?? agent?.meta.profile;
-  if (named !== undefined) {
-    if (isTemplate(named)) {
-      const r = renderTemplate(named, sc);
-      if (r.ok && typeof r.value === "string" && r.value !== "") profile = r.value;
-    } else profile = named;
-  } else {
-    for (const [name, p] of Object.entries(config.profiles)) {
-      if (p.match === undefined) continue;
-      const r = evalCondition(p.match, sc);
-      if (r.ok && r.value) {
-        profile = name;
-        break;
-      }
-    }
-  }
-  if (profile !== undefined && !(profile in config.profiles)) profile = undefined;
+  const choice = chooseProfile(view, config, stage, sc);
+  const profile = choice.profile;
   const runner =
     stage.runner ?? wf.runner ?? fd.runner ?? Object.keys(config.runners)[0] ?? "default";
   let pool = config.runners[runner]?.pool;
@@ -984,7 +1310,129 @@ export function resolveAgent(
   }
   pool ??= Object.keys(config.pools)[0] ?? "local";
   const isolation = config.pools[pool]?.providers[0]?.isolation;
-  return { agentName, harness, model, permissions, profile, runner, pool, isolation };
+  return {
+    agentName,
+    harness,
+    model,
+    permissions,
+    profile,
+    ...(choice.by === undefined ? {} : { profileBy: choice.by }),
+    ...(choice.error === undefined ? {} : { profileError: choice.error }),
+    runner,
+    pool,
+    isolation,
+  };
+}
+
+/** How an agent stage's task profile was chosen (ADR-0019 §7), or why it couldn't be. */
+export type ProfileChoice = { profile?: string; by?: "named" | "match"; error?: string };
+
+/**
+ * The profiles a stage may be given: the pinned config's (already cut to the team policy's
+ * `allow.profiles`), cut again to the workflow's `spec.profiles` when it lists them, in that
+ * list's order; otherwise by name, which is file-name order for `.factory/profiles/<name>.yaml`
+ * and the same before and after a restart (a stored config's keys are sorted).
+ */
+export function eligibleProfiles(config: CompiledWorkflow): string[] {
+  const listed = config.definition.spec.profiles;
+  return listed === undefined
+    ? Object.keys(config.profiles).sort()
+    : listed.filter((name) => name in config.profiles);
+}
+
+/**
+ * Picks a stage's task profile from the eligible set, with P2-36's rules
+ * (`ProfileCatalog.classify` in @agentrail/resources): the stage's or agent's `profile` when it
+ * names one, which must be eligible; else the first eligible profile whose `match` holds. A
+ * `match` that can't be evaluated, before any that holds, is an error: it might have won, so
+ * nothing after it is picked in its place. Before triage has classified the work item (no
+ * `work.class` yet, so a match reading it can't be evaluated), such a match ends the choice with
+ * no profile instead: the stage gets the fewest resources, and the next stage chooses with the
+ * class. Deterministic over the pinned config and the run, so every attempt agrees.
+ */
+export function chooseProfile(
+  view: RunView,
+  config: CompiledWorkflow,
+  stage: AgentStage,
+  /** The run's CEL scope (`runScope`). */
+  sc: ReturnType<typeof runScope>,
+): ProfileChoice {
+  const agent = config.agents[stage.agent ?? stage.id];
+  const eligible = eligibleProfiles(config);
+  let named = stage.profile ?? agent?.meta.profile;
+  if (named !== undefined && isTemplate(named)) {
+    const r = renderTemplate(named, sc);
+    named = r.ok && typeof r.value === "string" && r.value !== "" ? r.value : undefined;
+    if (named === undefined) return {};
+  }
+  if (named !== undefined) {
+    if (eligible.includes(named)) return { profile: named, by: "named" };
+    const policy = config.teamPolicy ? ` (team policy v${config.teamPolicy.version})` : "";
+    return {
+      error:
+        named in config.profiles
+          ? `Stage ${stage.id}'s task profile ${named} isn't one this run may be given: ${eligible.join(", ") || "none"}.`
+          : `Stage ${stage.id}'s task profile ${named} isn't defined, or isn't allowed${policy}.`,
+    };
+  }
+  for (const name of eligible) {
+    const p = config.profiles[name];
+    if (p?.match === undefined) continue;
+    const r = evalCondition(p.match, sc);
+    if (r.ok && r.value) return { profile: name, by: "match" };
+    if (r.ok) continue;
+    if (view.workItem.class === undefined) return {};
+    return {
+      error:
+        `Task profile ${name}'s match can't be evaluated for this work item (${r.error}); no profile after it is picked in its place.`.slice(
+          0,
+          500,
+        ),
+    };
+  }
+  return {};
+}
+
+/**
+ * Why the pinned team policy doesn't let an agent stage run as resolved (ADR-0019 §4): its
+ * harness or model isn't allowed, or its profile can't be chosen. Undefined: it may start.
+ */
+function stageDenied(m: M, stage: AgentStage): string | undefined {
+  const r = resolveAgent(m.s, m.config, m.deps, stage);
+  if (r.profileError !== undefined) return r.profileError;
+  const allow = m.config.policy?.allow;
+  if (allow === undefined) return undefined;
+  const label = `team policy v${m.config.teamPolicy?.version ?? 0}`;
+  const harness = harnessRefusal(allow, r.harness, label);
+  if (harness !== undefined) return `Stage ${stage.id}'s ${harness}.`;
+  const model = r.model === undefined ? undefined : modelRefusal(allow, r.model, label);
+  return model === undefined ? undefined : `Stage ${stage.id}'s ${model}.`;
+}
+
+/**
+ * Why the pinned team policy never lets this approval be automatic (`floors.never_auto`), or
+ * undefined. The run's tier and class, and the paths its change touches; a change whose paths
+ * couldn't be read is treated as touching them.
+ */
+function neverAuto(m: M): string | undefined {
+  const never = m.config.policy?.floors?.never_auto;
+  if (never === undefined) return undefined;
+  const label = `team policy v${m.config.teamPolicy?.version ?? 0}`;
+  const tier = m.s.risk?.tier;
+  if (tier !== undefined && never.tiers?.includes(tier))
+    return `${label} never auto-approves ${tier}-risk work`;
+  const cls = m.s.workClass;
+  if (cls !== undefined && never.classes?.includes(cls))
+    return `${label} never auto-approves work of class ${cls}`;
+  if (never.paths !== undefined && never.paths.length > 0 && currentChange(m.s)) {
+    const stats = changeStatsOf(m.s, m.deps, m.reread);
+    if (stats === UNKNOWN_CHANGE)
+      return `${label} never auto-approves a change touching ${never.paths.join(", ")}, and this change's paths couldn't be read`;
+    const globs = parseGlobs(never.paths).globs;
+    const hit = stats.paths.find((path) => globs.some((g) => g.matches(path)));
+    if (hit !== undefined) return `${label} never auto-approves a change touching ${hit}`;
+  }
+  return undefined;
 }
 
 /**
@@ -1031,6 +1479,11 @@ function startAgent(m: M, stage: AgentStage, attempt: number): "started" | "bloc
       `The run reached its ${spent.exceeded} budget before ${stage.id} could start.`,
       { stage: instance },
     );
+    return "blocked";
+  }
+  const denied = stageDenied(m, stage);
+  if (denied !== undefined) {
+    block(m, "policy_denied", denied.slice(0, 500), { stage: instance });
     return "blocked";
   }
   const misplaced = mcpOutOfPlace(m, stage);
@@ -1261,6 +1714,20 @@ function startEffect(m: M, stage: EffectStage, attempt: number): "started" | "bl
   const inputName = stage.input ?? lastApproval?.bindsTo[0]?.name ?? "change";
   const artifact = m.s.artifacts[inputName];
   let approval: ApprovalRecord | undefined;
+  // The pinned team policy wants a person's approval before this effector (ADR-0019 §4).
+  const guarded = m.config.policy?.floors?.approvals?.before_effectors?.includes(stage.effector);
+  if (guarded && !requires) {
+    const approved = artifact ? satisfiedFor(m, inputName, artifact.hash) : undefined;
+    if (!approved || !artifact) {
+      block(
+        m,
+        "policy_denied",
+        `Team policy v${m.config.teamPolicy?.version ?? 0} lets ${stage.effector} run only after an approval bound to the current ${inputName}${artifact ? ` (${artifact.hash.slice(0, 19)})` : ""}.`,
+        { stage: instance },
+      );
+      return "blocked";
+    }
+  }
   if (requires) {
     approval = artifact ? satisfiedFor(m, inputName, artifact.hash) : undefined;
     if (!approval || !artifact) {
@@ -2289,7 +2756,9 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
     });
   });
   const approval = m.s.approvals[approvalId] as ApprovalRecord;
-  if (o.autoApprove && advisoryClean(m)) {
+  // The pinned team policy's never_auto is checked again here: a person approves it.
+  const notAuto = o.autoApprove ? neverAuto(m) : undefined;
+  if (o.autoApprove && notAuto === undefined && advisoryClean(m)) {
     emit(m, "approval.auto_approved", {
       runId: m.s.runId,
       stage: cmd.stage,
@@ -2308,7 +2777,11 @@ function openApproval(m: M, cmd: Extract<RunCommand, { type: "open_approval" }>)
     owner,
     {
       reason: "approval_requested",
-      detail: `Waiting for ${name} on ${bindsTo.map((b) => b.name).join(", ")}.`,
+      detail:
+        `Waiting for ${name} on ${bindsTo.map((b) => b.name).join(", ")}.${notAuto === undefined ? "" : ` Autonomy would have approved it, but ${notAuto}.`}`.slice(
+          0,
+          500,
+        ),
       stage: cmd.stage,
     },
     !hasExpiry,
@@ -2884,6 +3357,12 @@ function startFanout(m: M, stage: FanoutStage, attempt: number): "started" | "bl
     );
     return "blocked";
   }
+  // The pinned team policy, and the profile its branches get (ADR-0019 §4, §7).
+  const denied = stageDenied(m, branchAgent(stage));
+  if (denied !== undefined) {
+    block(m, "policy_denied", denied.slice(0, 500), { stage: instance });
+    return "blocked";
+  }
   // Its branches run in one pool, with one profile (P2-R3d M6).
   const misplaced = mcpOutOfPlace(m, branchAgent(stage));
   if (misplaced) {
@@ -2945,6 +3424,7 @@ function branchLeaseGranted(m: M, body: Extract<RunCommand, { type: "lease_grant
       stage: body.stage,
       kind: "agent",
       ...(r.profile === undefined ? {} : { profile: r.profile }),
+      ...(r.profileBy === undefined ? {} : { profileBy: r.profileBy }),
       harness: r.harness,
       ...(r.model === undefined ? {} : { model: r.model }),
       pool,
@@ -3616,6 +4096,12 @@ function timerFired(m: M, cmd: Extract<RunCommand, { type: "timer_fired" }>) {
   if (parsePreflightTimer(cmd.timerId)) return;
   // A merge's timer: the merge goes through the outbox too (domain.ts, P2-37).
   if (parseIntegrateTimer(cmd.timerId)) return;
+  // The end of the window that refused the run's admission: admitted again by the same rule.
+  if (isAdmitTimer(cmd.timerId)) {
+    const refused = admissionBlock(m);
+    if (refused) readmit(m, refused);
+    return;
+  }
   const retry = /^(.*):retry:(?:checks:-?\d+:)?\d+$/.exec(cmd.timerId);
   if (retry) {
     const fx = m.s.effects[retry[1] as string];
@@ -3938,7 +4424,12 @@ function act(
     }
     case "retry": {
       requireSteerer(m, actor);
+      // A run refused at admission (ADR-0019 §6): past one window by its owner, or by the rule.
+      if (action.overBudget !== undefined)
+        return overBudget(m, actor, proof, action.overBudget.reason);
       if (action.effect !== undefined) return retryEffect(m, action.effect);
+      const refused = admissionBlock(m);
+      if (refused) return readmit(m, refused);
       // A person's retry reads a merge's unknown statistics again (P2-R3d M1).
       m.reread = true;
       const cur = s.current;
@@ -4160,6 +4651,11 @@ export function decideRun(
    * changes anything; absent or `solo`, every check is Phase 1's.
    */
   directory?: DirectoryView,
+  /**
+   * Wave 4 (ADR-0019): what else the command's transaction read: the team policy (when the engine
+   * has one) and the budget book.
+   */
+  extra: { teamPolicy?: TeamPolicyView; book?: BudgetBook } = {},
 ): Decision {
   if (body.type === "intake")
     return {
@@ -4195,12 +4691,26 @@ export function decideRun(
       directory?.mode === "team" && deps.directory?.approvals
         ? deps.directory.approvals(directory)
         : deps.approvals,
+    ...(extra.teamPolicy ? { teamPolicy: extra.teamPolicy } : {}),
+    ...(extra.book ? { book: extra.book } : {}),
     facts: [],
   };
   try {
     switch (body.type) {
       case "submit": {
         if (view !== null) return { facts: [] };
+        // The policy the config was compiled under must still be the coordinator's (ADR-0019 §3).
+        if (m.teamPolicy !== undefined) {
+          const live = m.teamPolicy.version > 0 ? m.teamPolicy.digest : undefined;
+          const pinned = config.teamPolicy?.digest;
+          if (live !== pinned)
+            return {
+              refusal: {
+                code: STALE_POLICY,
+                message: `The run was compiled under ${config.teamPolicy ? `team policy v${config.teamPolicy.version}` : "no team policy"}, and the coordinator's is now ${m.teamPolicy.version > 0 ? `v${m.teamPolicy.version}` : "none"}: compile again and resubmit.`,
+              },
+            };
+        }
         const workItem: WorkItem = { ...body.workItem, createdAt: m.iso };
         m.facts.push({
           type: "work_item.created",
@@ -4216,7 +4726,11 @@ export function decideRun(
           ...(body.params && Object.keys(body.params).length > 0 ? { params: body.params } : {}),
           ...(Object.keys(limitsOf(config)).length > 0 ? { limits: limitsOf(config) } : {}),
           initiator: body.initiator,
+          ...(config.teamPolicy === undefined ? {} : { teamPolicy: config.teamPolicy }),
+          // The groups owning the repository now: the same groups admission checks.
+          ...groupsField(m),
         });
+        if (admits(m) && !admitRun(m, holdFor(m, body.estimateUsd))) break;
         advance(m, "");
         break;
       }
@@ -4242,6 +4756,7 @@ export function decideRun(
             stage: body.stage,
             kind: "agent",
             ...(r.profile === undefined ? {} : { profile: r.profile }),
+            ...(r.profileBy === undefined ? {} : { profileBy: r.profileBy }),
             harness: r.harness,
             ...(r.model === undefined ? {} : { model: r.model }),
             pool,

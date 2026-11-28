@@ -2,8 +2,8 @@
  * The TypeScript side of src/styles/tokens.css: which affectUI Badge tone and glyph each semantic
  * state uses. Colors stay in the CSS file; this only names them.
  */
-import type { BadgeTone } from "@/components/ui/badge";
-import type { SemanticState } from "@/model/types";
+import type { BadgeTone } from "../components/ui/badge.tsx";
+import type { SemanticState } from "../model/types.ts";
 
 export const TONE: Record<SemanticState, BadgeTone> = {
   pass: "success",

@@ -1803,13 +1803,22 @@ export type BudgetReservedPayload = {
   /** The scopes that have a limit for this run. */
   scopes: SpendScope[];
   /**
-   * Set when a person admitted the run past one window with an over-budget retry. The event's
-   * actor is that person.
+   * Set when a person admitted the run past a window with an over-budget retry: the window the
+   * block named, and in 'passed' any further window the same retry passed because the same person
+   * owns it too. The event's actor is that person.
    */
   override?: {
     scope: SpendScope;
     window: "daily" | "monthly";
     reason: string;
+    /**
+     * Further windows this retry passed, in admission's order, each owned by the event's actor
+     * (ADR-0019 §6). Absent when the retry passed only the named window.
+     */
+    passed?: Array<{
+      scope: SpendScope;
+      window: "daily" | "monthly";
+    }>;
   };
 };
 

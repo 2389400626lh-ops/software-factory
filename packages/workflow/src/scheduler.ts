@@ -96,6 +96,8 @@ export type SchedulerOptions = {
   resolveRepo(slug: string, signal: AbortSignal): Promise<Result<RepoInfo>>;
   /** What the coordinator adds to each attempt's request: its resolved profile and context. */
   requestOptions?: DispatcherOptions["requestOptions"];
+  /** The live-session ring the dispatcher appends to and the server reads (ADR-0020 §5). */
+  sessions?: DispatcherOptions["sessions"];
   /** What approval resolvers look up (CODEOWNERS, teams). Changed paths are filled in here. */
   resolverInputs?(
     run: RunView,
@@ -221,6 +223,7 @@ export function createScheduler(options: SchedulerOptions) {
     engine,
     resolveRepo: options.resolveRepo,
     ...(options.requestOptions ? { requestOptions: options.requestOptions } : {}),
+    ...(options.sessions ? { sessions: options.sessions } : {}),
     leaseTtlMs: ttl,
     heartbeatMs,
     ...(options.requestPrepareMs === undefined

@@ -10,6 +10,16 @@
  *   `ActionRefusal` code), then records it under `act:<run>:<key>`; the decider checks again
  *   under the writer lock, so a race is refused the same way.
  * - `estimate` hands the workflow's shape and the ledger's history to the `CostEstimator`.
+ *
+ * Wave 4 (P2-40a, ADR-0019):
+ * - With `compile`, the workflows are compiled under the team policy the engine holds now
+ *   (`engine.teamPolicy()`): again whenever its digest isn't the one they were last compiled
+ *   under, so a `team_policy.set` reaches the next submit. A start the engine refuses
+ *   `stale-policy` (a policy set between compiling and starting) is compiled again and submitted
+ *   once more under the same key. A workflow the policy refuses can't start: the submit fails
+ *   with the places compile names.
+ * - When the engine's budget policy admits runs, the submit carries the run's estimate
+ *   (`estimateUsd`), which the start transaction reserves.
  */
 import {
   type ApprovalChannel,
@@ -24,12 +34,13 @@ import {
 } from "@agentrail/contracts";
 import type { Json } from "@agentrail/core";
 import { sha256Hex } from "./canonical.ts";
-import type { CompiledFactory, CompiledWorkflow } from "./compile.ts";
+import type { CompiledFactory, CompiledWorkflow, CompileError } from "./compile.ts";
 import type {
   Coordinator,
   CostEstimator,
   EstimateInput,
   Result,
+  TeamPolicyView,
   WorkItemAccepted,
   WorkItemRequest,
 } from "./contract.ts";
@@ -47,7 +58,35 @@ export type CoordinatorOptions = {
   scheduler?: { kick(): void; rerun(passId: string, gates: string[]): void };
   /** The workflow when neither the request nor the intake mapping names one. */
   defaultWorkflow?: string;
+  /**
+   * Wave 4 (ADR-0019 §3): compiles `.factory/` under a team policy (`compileFactory` with
+   * `teamPolicy`). With it, `factory` is what was compiled at start, used while the engine's
+   * policy is still version 0, and every other policy is compiled for when it is first needed.
+   * Absent: `factory` is used as it is, and a start refused `stale-policy` fails.
+   */
+  compile?(policy: TeamPolicyView): Promise<Result<CompiledFactory, CompileError[]>>;
 };
+
+/** How many times a submit is compiled again after a `stale-policy` refusal. */
+const STALE_RETRIES = 3;
+
+/** A workflow's stages as the estimate reads them: each agent stage's harness and model. */
+function stagesOf(config: CompiledWorkflow): EstimateInput["stages"] {
+  const defaults = config.definition.spec.defaults ?? {};
+  return config.definition.spec.stages.map((s) => {
+    if (s.kind !== "agent") return { id: s.id, kind: s.kind };
+    const agent = config.agents[s.agent ?? s.id];
+    const harness =
+      s.harness ?? agent?.meta.harness ?? defaults.harness ?? config.factoryDefaults.harness;
+    const model = s.model ?? agent?.meta.model ?? defaults.model ?? config.factoryDefaults.model;
+    return {
+      id: s.id,
+      kind: s.kind,
+      ...(harness === undefined ? {} : { harness }),
+      ...(model === undefined ? {} : { model }),
+    };
+  });
+}
 
 /** `w_<32 hex>` for a dedupe key. */
 export function workItemIdFor(dedupeKey: string) {
@@ -90,9 +129,67 @@ export type WorkflowCoordinator = Coordinator & {
 };
 
 export function createCoordinator(options: CoordinatorOptions): WorkflowCoordinator {
-  const { engine, factory } = options;
+  const { engine } = options;
+  /** The factory compiled under the policy with this digest (undefined: none; null: unknown). */
+  let compiled: { digest: string | undefined | null; result: Result<CompiledFactory> } = {
+    digest: undefined,
+    result: { ok: true, value: options.factory },
+  };
 
-  function workflowFor(request: WorkItemRequest): Result<CompiledWorkflow> {
+  /** The workflows under the team policy the engine holds now, compiled when it changed. */
+  async function factoryNow(): Promise<Result<CompiledFactory>> {
+    if (!options.compile) return { ok: true, value: options.factory };
+    const view = (await engine.teamPolicy()) ?? { version: 0 };
+    const digest = view.version > 0 ? view.digest : undefined;
+    if (compiled.digest === digest) return compiled.result;
+    const result = await options.compile(view);
+    compiled = {
+      digest,
+      result: result.ok
+        ? result
+        : fail(
+            "team_policy_refused",
+            `The workflows don't compile under team policy v${view.version}: ${result.error
+              .slice(0, 5)
+              .map((e) => `${e.file}${e.path ? ` ${e.path}` : ""}: ${e.message}`)
+              .join(
+                "; ",
+              )}${result.error.length > 5 ? `; and ${result.error.length - 5} more` : ""}`,
+          ),
+    };
+    return compiled.result;
+  }
+
+  /** What the start transaction reserves: the estimate, unless there is none to speak of. */
+  async function estimateFor(
+    config: CompiledWorkflow,
+    request: WorkItemRequest,
+  ): Promise<number | undefined> {
+    if (engine.deps.budget.admit === undefined) return undefined;
+    try {
+      const estimate = options.estimator.estimate({
+        workflow: config.pin,
+        stages: stagesOf(config),
+        workItem: {
+          ...(request.repo === undefined ? {} : { repo: request.repo }),
+          ...(request.labels === undefined ? {} : { labels: request.labels }),
+        },
+        history: (await options.history?.()) ?? [],
+      });
+      const expected = estimate.usd.expected;
+      // List prices with no price for any stage aren't an estimate: the run's limit is held.
+      if (!Number.isFinite(expected) || expected < 0) return undefined;
+      if (estimate.basis.kind === "prices" && expected === 0) return undefined;
+      return expected;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function workflowFor(
+    request: WorkItemRequest,
+    factory: CompiledFactory,
+  ): Result<CompiledWorkflow> {
     const named =
       request.workflow ??
       factory.intake.find((i) => i.type === request.source.type)?.workflow ??
@@ -122,60 +219,86 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
     return { ok: true, value: given ?? {} };
   }
 
+  /** One submit under the factory compiled now: its result, or `stale-policy`. */
+  async function submitOnce(
+    request: WorkItemRequest,
+  ): Promise<Result<WorkItemAccepted> | "stale-policy"> {
+    const factory = await factoryNow();
+    if (!factory.ok) return factory;
+    const workflow = workflowFor(request, factory.value);
+    if (!workflow.ok) return workflow;
+    const config = workflow.value;
+    const params = paramsFor(config, request.params);
+    if (!params.ok) return params;
+    const registered = await engine.register(config);
+    if (!registered.ok) return registered;
+    const workItemId = workItemIdFor(request.dedupeKey);
+    const runId = runIdFor(request.dedupeKey);
+    const workItem: Omit<WorkItem, "createdAt"> = {
+      id: workItemId,
+      title: request.title,
+      ...(request.body === undefined ? {} : { body: request.body }),
+      source: {
+        type: sourceType(request.source.type),
+        ...(request.source.externalId === undefined
+          ? {}
+          : { externalId: request.source.externalId }),
+        ...(request.source.url === undefined ? {} : { url: request.source.url }),
+      },
+      requester: request.requester,
+      domain: config.definition.metadata.domain ?? "software",
+      ...(request.repo === undefined ? {} : { repo: request.repo }),
+      ...(request.labels === undefined ? {} : { labels: request.labels }),
+      dedupeKey: request.dedupeKey,
+      ...(Object.keys(params.value).length === 0 ? {} : { params: params.value }),
+    };
+    const checked = validate("WorkItem", { ...workItem, createdAt: new Date(0).toISOString() });
+    if (!checked.ok)
+      return fail(
+        "invalid_work_item",
+        `${checked.errors[0]?.pointer || "/"} ${checked.errors[0]?.message ?? ""}`,
+      );
+    const estimateUsd = await estimateFor(config, request);
+    const body: RunCommand = {
+      type: "submit",
+      runId,
+      workItem,
+      template: config.pin,
+      configDigest: config.configDigest,
+      ...(Object.keys(params.value).length === 0 ? {} : { params: params.value }),
+      initiator: request.requester,
+      ...(estimateUsd === undefined ? {} : { estimateUsd }),
+    };
+    const result = await engine.handle({
+      key: `submit:${request.dedupeKey}:${request.source.deliveryId}`,
+      stream: runStream(runId),
+      actor: SYSTEM.intake,
+      body: body as unknown as Json,
+    });
+    if (!result.ok && result.error === "stale-policy") return "stale-policy";
+    // A delivery retried after the config was compiled again (a new team policy) is a new body
+    // under the key that started the run: it is that run.
+    if (!result.ok && result.error === "key-conflict" && (await engine.view(runId)) !== null)
+      return { ok: true, value: { workItemId, runId, duplicate: true } };
+    if (!result.ok) return fail("submit_failed", result.error);
+    options.scheduler?.kick();
+    return { ok: true, value: { workItemId, runId, duplicate: result.ids.length === 0 } };
+  }
+
   return {
     async submitWorkItem(request): Promise<Result<WorkItemAccepted>> {
       try {
-        const workflow = workflowFor(request);
-        if (!workflow.ok) return workflow;
-        const config = workflow.value;
-        const params = paramsFor(config, request.params);
-        if (!params.ok) return params;
-        const registered = await engine.register(config);
-        if (!registered.ok) return registered;
-        const workItemId = workItemIdFor(request.dedupeKey);
-        const runId = runIdFor(request.dedupeKey);
-        const workItem: Omit<WorkItem, "createdAt"> = {
-          id: workItemId,
-          title: request.title,
-          ...(request.body === undefined ? {} : { body: request.body }),
-          source: {
-            type: sourceType(request.source.type),
-            ...(request.source.externalId === undefined
-              ? {}
-              : { externalId: request.source.externalId }),
-            ...(request.source.url === undefined ? {} : { url: request.source.url }),
-          },
-          requester: request.requester,
-          domain: config.definition.metadata.domain ?? "software",
-          ...(request.repo === undefined ? {} : { repo: request.repo }),
-          ...(request.labels === undefined ? {} : { labels: request.labels }),
-          dedupeKey: request.dedupeKey,
-          ...(Object.keys(params.value).length === 0 ? {} : { params: params.value }),
-        };
-        const checked = validate("WorkItem", { ...workItem, createdAt: new Date(0).toISOString() });
-        if (!checked.ok)
-          return fail(
-            "invalid_work_item",
-            `${checked.errors[0]?.pointer || "/"} ${checked.errors[0]?.message ?? ""}`,
-          );
-        const body: RunCommand = {
-          type: "submit",
-          runId,
-          workItem,
-          template: config.pin,
-          configDigest: config.configDigest,
-          ...(Object.keys(params.value).length === 0 ? {} : { params: params.value }),
-          initiator: request.requester,
-        };
-        const result = await engine.handle({
-          key: `submit:${request.dedupeKey}:${request.source.deliveryId}`,
-          stream: runStream(runId),
-          actor: SYSTEM.intake,
-          body: body as unknown as Json,
-        });
-        if (!result.ok) return fail("submit_failed", result.error);
-        options.scheduler?.kick();
-        return { ok: true, value: { workItemId, runId, duplicate: result.ids.length === 0 } };
+        for (let tries = 0; ; tries++) {
+          const result = await submitOnce(request);
+          if (result !== "stale-policy") return result;
+          // The policy changed between compiling and starting: compile again, and resubmit.
+          compiled = { digest: null, result: compiled.result };
+          if (!options.compile || tries >= STALE_RETRIES)
+            return fail(
+              "stale_policy",
+              "The team policy changed while the run was starting; submit it again.",
+            );
+        }
       } catch (error) {
         return fail("submit_failed", errorText(error));
       }
@@ -281,28 +404,15 @@ export function createCoordinator(options: CoordinatorOptions): WorkflowCoordina
 
     async estimate(request) {
       try {
-        const workflow = workflowFor(request);
+        const factory = await factoryNow();
+        if (!factory.ok) return factory;
+        const workflow = workflowFor(request, factory.value);
         if (!workflow.ok) return workflow;
         const config = workflow.value;
-        const defaults = config.definition.spec.defaults ?? {};
-        const stages: EstimateInput["stages"] = config.definition.spec.stages.map((s) => {
-          if (s.kind !== "agent") return { id: s.id, kind: s.kind };
-          const agent = config.agents[s.agent ?? s.id];
-          const harness =
-            s.harness ?? agent?.meta.harness ?? defaults.harness ?? config.factoryDefaults.harness;
-          const model =
-            s.model ?? agent?.meta.model ?? defaults.model ?? config.factoryDefaults.model;
-          return {
-            id: s.id,
-            kind: s.kind,
-            ...(harness === undefined ? {} : { harness }),
-            ...(model === undefined ? {} : { model }),
-          };
-        });
         const history = (await options.history?.()) ?? [];
         const estimate = options.estimator.estimate({
           workflow: config.pin,
-          stages,
+          stages: stagesOf(config),
           workItem: {
             ...(request.repo === undefined ? {} : { repo: request.repo }),
             ...(request.labels === undefined ? {} : { labels: request.labels }),

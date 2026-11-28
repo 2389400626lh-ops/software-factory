@@ -13,6 +13,7 @@ import type {
   ApprovalRequestedPayload,
   ArtifactManifest,
   Binding,
+  BudgetBlock,
   Decision,
   EffectRequestedPayload,
   EventEnvelope,
@@ -301,6 +302,11 @@ export type Current =
       connection?: string;
       /** For `needs_connection`: whose grant it needs, the requester's (`own`) or the team's. */
       connectionScope?: "own" | "team";
+      /**
+       * Wave 4 (ADR-0019): for a run refused at admission (`budget_exceeded`), the window it
+       * didn't fit and the estimate it is admitted again with.
+       */
+      budget?: BudgetBlock;
     }
   | { kind: "none" };
 
@@ -316,6 +322,21 @@ export type RunView = {
   createdAt: string;
   /** The run's budgets as `run.created` recorded them. Absent in logs from before Wave 8. */
   limits?: Limits;
+  /**
+   * Wave 4 (ADR-0019): the directory groups owning the repository when the run was created
+   * (`run.created.groups`). Absent in solo mode.
+   */
+  groups?: string[];
+  /**
+   * Wave 4 (ADR-0019 §6): what the run reserved at admission (`budget.reserved`), and whether
+   * it was released (`budget.released`, in the transaction of its final status).
+   */
+  budget?: {
+    usd: number;
+    basis: "estimate" | "run_limit" | "none";
+    override?: { window: "daily" | "monthly"; reason: string };
+    released?: true;
+  };
   status: RunStatus;
   reason?: string;
   /** The timer that ends the current wait, if any. */
@@ -575,6 +596,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
           ...(p.blocked?.connectionScope === undefined
             ? {}
             : { connectionScope: p.blocked.connectionScope }),
+          ...(p.blocked?.budget === undefined ? {} : { budget: p.blocked.budget }),
         };
       } else if (p.to === "running" && p.reason === "effect_retried" && p.stage) {
         // A person retried the effect the run was blocked on: its stage is current again.
@@ -605,6 +627,18 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
     }
     case "run.risk_classified":
       s.risk = { tier: e.payload.tier, rule: e.payload.rule };
+      break;
+    case "budget.reserved":
+      s.budget = {
+        usd: e.payload.usd,
+        basis: e.payload.basis,
+        ...(e.payload.override === undefined
+          ? {}
+          : { override: { window: e.payload.override.window, reason: e.payload.override.reason } }),
+      };
+      break;
+    case "budget.released":
+      if (s.budget) s.budget.released = true;
       break;
     case "change.resolved": {
       const p = e.payload;
@@ -1230,6 +1264,7 @@ export function reduceRunCreated(view: RunView | null, envelope: EventEnvelope):
     initiator: e.payload.initiator,
     createdAt: e.occurredAt,
     ...(e.payload.limits === undefined ? {} : { limits: e.payload.limits }),
+    ...(e.payload.groups === undefined ? {} : { groups: [...e.payload.groups] }),
   };
 }
 

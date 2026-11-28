@@ -214,6 +214,7 @@ import {
   sameStageInstance,
   TERMINAL,
 } from "./state.ts";
+import type { SessionEventRing } from "./worker-session.ts";
 
 /**
  * What the transport proved about a worker (`PeerIdentity` in `@agentrail/sync`, cut down). The
@@ -368,6 +369,13 @@ export type DispatcherOptions = {
    * Absent: requests carry neither, as before Wave 4.
    */
   requestOptions?: AttemptRequestOptions;
+  /**
+   * The coordinator's in-memory ring of live harness events (ADR-0020 §5, P2-41): the dispatcher
+   * appends what `sessionEvents` reports under a live fence, and ends a lease's stream in every
+   * transaction that ends the lease (P2-40b). The server reads the same ring (P2-47). Absent: no
+   * live session is kept.
+   */
+  sessions?: SessionEventRing;
   /** This coordinator's node id, for the welcome. Default: the engine's. */
   node?: NodeId;
   leaseTtlMs?: number;

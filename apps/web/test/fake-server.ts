@@ -20,9 +20,17 @@
  * Solo mode with `soloConnections` (Wave 3b, P2-F47's routes): the owner on loopback, whose
  * `connections` lists the one grant (the team bot's) as both `own` and `team`, and whose `connect`
  * stores it whichever scope it names. Without it, solo answers both routes 404 (no MCP configured).
+ *
+ * Wave 4 (P2-47's routes, built in parallel): with `team.policy` it serves `teamPolicy` (GET, and
+ * PUT by admins with `stale_policy` and `invalid_policy` as P2-47 answers); `team.budgets` serves
+ * `budgets`; `team.findings` serves `findingsReports` and the report's blobs; `runPreviews` reads the
+ * demo run's `previews`; `ledger` keeps the entries of its `group` parameters. `runSession` is SSE,
+ * through `FakeEventSource` like the other streams. Live guidance (`guide` with `live`) and an
+ * over-budget retry are checked against `me.can` as the coordinator would (ADR-0020 §5, ADR-0019 §6).
  */
 import type {
   AccessError,
+  BudgetsResponse,
   DirectoryResponse,
   FactoryEvent,
   HealthResponse,
@@ -38,9 +46,12 @@ import { API_ROUTES, TEAM_API_ROUTES } from "@agentrail/contracts";
 import type { DemoBackend } from "../src/data/demo/backend.ts";
 import type { DemoConnections } from "../src/data/demo/connections.ts";
 import type { DemoContext } from "../src/data/demo/context.ts";
+import type { DemoFindings, DemoPolicy } from "../src/data/demo/wave4-team.ts";
 import type { EventSourceLike } from "../src/data/sse.ts";
 import { CLOSED, CONNECTING, OPEN, type Timers } from "../src/data/sse.ts";
+import { scopeOwner } from "../src/model/budgets.ts";
 import { kindAccess, parseContextQuery } from "../src/model/context.ts";
+import { entriesInGroups } from "../src/model/insights.ts";
 
 export type FakeState = {
   health: HealthResponse;
@@ -67,6 +78,12 @@ export type FakeState = {
     pushKey?: string;
     /** Wave 3: the context routes */
     context?: DemoContext;
+    /** Wave 4: the team policy */
+    policy?: DemoPolicy;
+    /** Wave 4: the spend windows */
+    budgets?: BudgetsResponse;
+    /** Wave 4: the findings reports and their blobs */
+    findings?: DemoFindings;
   };
   /** Solo mode with MCP configured: the connections routes, one grant for both scopes */
   soloConnections?: DemoConnections;
@@ -170,7 +187,7 @@ export function fakeFetch(
           ? json(200, agent.workflows())
           : json(404, { ok: false, error: "no such route" });
       case "blob": {
-        const blob = agent?.blob(id);
+        const blob = agent?.blob(id) ?? state.team?.findings?.blob(id);
         if (!blob) return json(404, { ok: false, error: `no blob ${id}` });
         return new Response(blob.text, {
           status: 200,
@@ -178,7 +195,44 @@ export function fakeFetch(
         });
       }
       case "ledger":
-        return json(200, state.ledger);
+        return json(200, entriesInGroups(state.ledger, url.searchParams.getAll("group")));
+      case "teamPolicy": {
+        const policy = state.team?.policy;
+        if (!policy) return json(404, { ok: false, error: "no team policy: solo mode" });
+        if (method === "GET") return json(200, policy.get());
+        if (method !== "PUT") return json(405, { ok: false, error: "GET or PUT" });
+        if (!can("team_policy.manage")) return roleRequired(["admin"]);
+        const req = body as { policy?: unknown; expect?: unknown };
+        if (typeof req?.expect !== "number" || typeof req.policy !== "object")
+          return json(400, { ok: false, error: "a TeamPolicyPut needs policy and expect" });
+        const r = policy.put(body as never, {
+          kind: "user",
+          id: state.me.id,
+          ...(state.me.displayName ? { displayName: state.me.displayName } : {}),
+        });
+        return r.ok
+          ? json(200, r.value)
+          : json(r.status, {
+              ok: false,
+              error: r.error,
+              code: r.code,
+              ...(r.current ? { current: r.current } : {}),
+              ...(r.problems ? { problems: r.problems } : {}),
+            });
+      }
+      case "budgets":
+        return state.team?.budgets
+          ? json(200, state.team.budgets)
+          : json(404, { ok: false, error: "no such route" });
+      case "runPreviews": {
+        const d = agent?.detail(id, state.me);
+        if (!d) return json(404, { ok: false, error: `no run ${id}` });
+        return json(200, { previews: d.run.previews ?? [] });
+      }
+      case "findingsReports":
+        return state.team?.findings
+          ? json(200, state.team.findings.reports)
+          : json(404, { ok: false, error: "no such route" });
       case "users":
         return state.team
           ? json(200, state.team.directory)
@@ -317,6 +371,21 @@ export function fakeFetch(
         const req = body as RunActionRequest;
         if (typeof req?.kind !== "string") return json(400, { ok: false, error: "unknown action" });
         if (agent?.has(id)) {
+          // Wave 4: who may steer a live attempt, and who may admit a run over budget
+          const d = agent.detail(id, state.me);
+          if (req.kind === "guide" && req.live) {
+            const own = d?.run.requester?.id === state.me.id;
+            if (!can("runs.act_any") && !(own && can("runs.act_own")))
+              return can("runs.act_own")
+                ? json(403, { ok: false, error: "not your run", code: "not_own_run" })
+                : roleRequired(["requester", "maintainer"]);
+          }
+          const budget = d?.run.blocked?.budget;
+          if (req.kind === "retry" && req.overBudget && budget) {
+            const need = scopeOwner(budget.scope);
+            if (!can(need))
+              return roleRequired([need === "team_policy.manage" ? "admin" : "maintainer"]);
+          }
           actions.push({ runId: id, body: req });
           const r = agent.act(id, req, state.me, headers["idempotency-key"]);
           if (drops > 0) {

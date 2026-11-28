@@ -26,3 +26,5 @@ export * from "./templates.ts";
 export * from "./worker.ts";
 export * from "./worker-deadline.ts";
 export * from "./worker-outbox.ts";
+export * from "./worker-preview.ts";
+export * from "./worker-session.ts";

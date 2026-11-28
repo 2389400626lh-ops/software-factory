@@ -248,10 +248,22 @@ export function parseTranscript(text: string): Transcript {
 
 /* ------------------------------------------------------------------ one per stage attempt */
 
+/**
+ * One stage attempt's key, and its name in words. A fanout's branches share their stage's id and
+ * attempt, so the branch is part of both.
+ */
+export const attemptKey = (s: { stageId: string; attempt: number; branch?: string }): string =>
+  `${s.stageId}#${s.attempt}${s.branch ? `@${s.branch}` : ""}`;
+
+export const attemptName = (s: { stageId: string; attempt: number; branch?: string }): string =>
+  `${s.stageId}${s.branch ? ` · branch ${s.branch}` : ""}${s.attempt > 1 ? ` · attempt ${s.attempt}` : ""}`;
+
 /** One agent stage attempt and its transcript, when it recorded one. */
 export type AttemptTranscript = {
   stageId: string;
   attempt: number;
+  /** A fanout branch's attempt */
+  branch?: string;
   /** The transcript blob; absent while the attempt runs, or when its worker died before writing it */
   hash?: string;
   harness?: string;
@@ -264,6 +276,7 @@ export type AttemptTranscript = {
 type Attempt = {
   stageId: string;
   attempt: number;
+  branch?: string;
   harness?: string;
   model?: string;
   state: "running" | "succeeded" | "failed" | "canceled";
@@ -276,10 +289,11 @@ type Attempt = {
  * server's order. A stage attempt holds at most one transcript: the first the server lists.
  */
 export function attemptTranscripts(
-  transcripts: readonly { stageId: string; attempt: number; hash: string }[],
+  transcripts: readonly { stageId: string; attempt: number; branch?: string; hash: string }[],
   attempts: readonly Attempt[] = [],
 ): AttemptTranscript[] {
-  const key = (s: { stageId: string; attempt: number }) => `${s.stageId}#${s.attempt}`;
+  // A fanout's branches share their stage's id and attempt: each has its own transcript
+  const key = attemptKey;
   const byAttempt = new Map<string, string>();
   for (const t of transcripts) if (!byAttempt.has(key(t))) byAttempt.set(key(t), t.hash);
   const out: AttemptTranscript[] = attempts.map((a) => {
@@ -287,6 +301,7 @@ export function attemptTranscripts(
     return {
       stageId: a.stageId,
       attempt: a.attempt,
+      ...(a.branch ? { branch: a.branch } : {}),
       state: a.state,
       ...(hash ? { hash } : {}),
       ...(a.harness ? { harness: a.harness } : {}),
@@ -298,7 +313,12 @@ export function attemptTranscripts(
   for (const t of transcripts)
     if (!seen.has(key(t))) {
       seen.add(key(t));
-      out.push({ stageId: t.stageId, attempt: t.attempt, hash: t.hash });
+      out.push({
+        stageId: t.stageId,
+        attempt: t.attempt,
+        ...(t.branch ? { branch: t.branch } : {}),
+        hash: t.hash,
+      });
     }
   return out;
 }

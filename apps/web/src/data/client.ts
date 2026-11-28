@@ -9,6 +9,7 @@
 import type {
   ActionRefusal,
   Binding,
+  BudgetsResponse,
   ConnectionsResponse,
   ContextRecordChange,
   ContextRecordCreate,
@@ -19,6 +20,7 @@ import type {
   ContextWriteResponse,
   CostEstimate,
   DirectoryResponse,
+  FindingsReportsResponse,
   LedgerEntry,
   NodeSummary,
   NodeView,
@@ -26,7 +28,11 @@ import type {
   PushKeyResponse,
   PushRegistrationResponse,
   PushSubscriptionRequest,
+  RunPreviewsResponse,
+  SessionEvent,
   Sha256,
+  TeamPolicyPut,
+  TeamPolicyResponse,
   WorkflowsResponse,
   WorkItem,
   WorkItemCreateRequest,
@@ -35,6 +41,7 @@ import type { Viewer } from "../model/access.ts";
 import type { ApprovalBlocker, Channel } from "../model/approval.ts";
 import type { RunEvent } from "../model/events.ts";
 import type { Decision, InboxItem, Principal, RunDetail, RunSummary } from "../model/types.ts";
+import type { StreamState } from "./sse.ts";
 
 export type Result<T = undefined> =
   | { ok: true; value: T }
@@ -68,7 +75,11 @@ export type DecideInput = {
 /** Actions on blocked runs and questions (§5.5 "Retries used up"). */
 export type RunAction =
   | { kind: "answer"; text: string; questionId?: string }
-  | { kind: "guide"; text: string }
+  /**
+   * Guidance for the agent. With `live` (ADR-0020), for the attempt running now: `interrupt` stops
+   * its turn first, `next_turn` waits for it to end. Without, as before (a blocked run's guidance).
+   */
+  | { kind: "guide"; text: string; live?: "interrupt" | "next_turn" }
   | { kind: "take_over" }
   | { kind: "rerun_gate"; gate?: string }
   | { kind: "reroute"; pool: string }
@@ -86,7 +97,15 @@ export type RunAction =
    * effect under its own idempotency key, after a lookup. A provider that records the first call
    * only after the factory stopped waiting is missed, so a duplicate stays possible.
    */
-  | { kind: "retry"; effect?: string };
+  | {
+      kind: "retry";
+      effect?: string;
+      /**
+       * ADR-0019: a run refused at admission (`budget_exceeded` with `blocked.budget`), admitted
+       * past that one window by its owner, with a reason of at least 10 characters.
+       */
+      overBudget?: { reason: string };
+    };
 
 /** Where the data comes from: the demo fixtures or a running `factory up`. */
 export type DataSource = "fixtures" | "api";
@@ -185,8 +204,11 @@ export interface FactoryClient {
   listInbox(): Promise<InboxItem[]>;
   listRuns(): Promise<RunSummary[]>;
   getRun(id: string): Promise<RunDetail | null>;
-  /** Run ledger entries, sorted by id, as GET /api/v0/ledger serves them */
-  listLedger(): Promise<LedgerEntry[]>;
+  /**
+   * Run ledger entries, sorted by id, as GET /api/v0/ledger serves them. Wave 4: with `group`, only
+   * the entries whose run's repository one of those directory groups owned when it finished.
+   */
+  listLedger(query?: LedgerQuery): Promise<LedgerEntry[]>;
   /** Every run event, for the Inbox, the board and the running-now pill */
   subscribe(listener: (event: RunEvent) => void): Unsubscribe;
   /** Events of one run, for the run detail screen */
@@ -259,7 +281,50 @@ export interface FactoryClient {
   createContextRecord(request: ContextRecordCreate): Promise<ContextWrite>;
   /** Revise or retire, naming the digest the person read; `stale` when it is no longer current */
   changeContextRecord(id: string, change: ContextRecordChange): Promise<ContextWrite>;
+
+  // Phase 2 Wave 4 (ADR-0019, ADR-0020, P2-44): the team policy, spend windows, a run's previews
+  // and live session, and the findings reports. The policy is team mode only (`NO_TEAM` in solo
+  // mode, where the server answers 404); the others ask the server in either mode.
+
+  /** The team policy now (`version` 0 before the first) */
+  getTeamPolicy(): Promise<Result<TeamPolicyResponse>>;
+  /** Sets the team policy (admins), naming the version read; `stale` when another replaced it */
+  putTeamPolicy(put: TeamPolicyPut): Promise<PolicyWrite>;
+  /** Every spend window with a limit, today's and this month's */
+  listBudgets(): Promise<Result<BudgetsResponse>>;
+  /** A run's open previews */
+  listPreviews(runId: string): Promise<Result<RunPreviewsResponse>>;
+  /**
+   * Watches a run's running attempt live (`runSession`, SSE): its harness events as they come,
+   * reconnecting as the run's event streams do. Close it when the attempt ends: the stream has no
+   * resume, so a reconnect sends the last events again (`model/session.ts` drops repeats).
+   */
+  watchSession(runId: string, handlers: SessionHandlers): Unsubscribe;
+  /** The findings reports, newest first */
+  listFindingsReports(): Promise<Result<FindingsReportsResponse>>;
 }
+
+/** The ledger's query (`group`: directory group ids, any of which owned the run's repository). */
+export type LedgerQuery = { group?: string[] };
+
+export type SessionHandlers = {
+  onEvent: (event: SessionEvent) => void;
+  onState?: (state: StreamState) => void;
+};
+
+/**
+ * A team policy write's answer. `stale` carries the policy as it stands when another admin set a
+ * version since (409 `stale_policy`); `problems` what the schema refused (422 `invalid_policy`).
+ * Nothing was saved in either case.
+ */
+export type PolicyWrite =
+  | { ok: true; value: TeamPolicyResponse }
+  | {
+      ok: false;
+      error: string;
+      stale?: TeamPolicyResponse;
+      problems?: { pointer: string; message: string }[];
+    };
 
 /** What a connect call asks for (`TEAM_API_ROUTES.connect`'s `:server`, `:scope` and `:flow`). */
 export type ConnectRequest = {
@@ -320,3 +385,6 @@ export const NO_MCP = "This factory has no MCP servers configured";
 
 /** What the team calls answer in solo mode, where there is no team. */
 export const NO_TEAM = "This factory runs solo: it has no team. `factory team init` starts one.";
+
+/** Why there is nothing here: the server doesn't serve this Wave 4 route (404). */
+export const NOT_SERVED = "This factory doesn't serve this yet";

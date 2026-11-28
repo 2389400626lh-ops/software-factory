@@ -11,8 +11,10 @@ import { AnswerForm } from "@/components/agent/AnswerForm";
 import { BlockedActions } from "@/components/agent/BlockedActions";
 import { DecisionControls } from "@/components/agent/DecisionControls";
 import { EstimateView } from "@/components/agent/EstimateView";
+import { OverBudget } from "@/components/agent/OverBudget";
 import { ReadinessHeadline } from "@/components/agent/Readiness";
 import { ReasonInput } from "@/components/agent/ReasonInput";
+import { SpawnedChildren, SpawnedFrom, withStates } from "@/components/agent/Spawned";
 import { Hash, Section } from "@/components/bits";
 import { ConnectHere } from "@/components/team/ConnectHere";
 import { Button } from "@/components/ui/button";
@@ -24,10 +26,12 @@ import {
   useBlob,
   useCaps,
   useFactory,
+  useGroupNames,
   useMe,
   useNode,
   useNow,
   usePeople,
+  useRuns,
   useViewer,
 } from "@/data/react";
 import { relative } from "@/lib/format";
@@ -50,6 +54,7 @@ import {
   phaseOf,
   retryActionOf,
 } from "@/model/phase";
+import { runningAttempt } from "@/model/session";
 import { BLOCKED, isFinal, semanticOfGate } from "@/model/states";
 import type { RunDetail } from "@/model/types";
 import type { RunTab } from "../RunDetailScreen";
@@ -101,6 +106,8 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
   const caps = useCaps(run.requesterId);
   const viewer = useViewer();
   const node = useNode();
+  const groups = useGroupNames();
+  const runs = useRuns();
   // P2-33 (and solo mode over the API, P2-F57): a run that needs a server connected links to the
   // Connect flow for it
   const connectServer =
@@ -150,8 +157,15 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
   const reverted = run.resolution?.reverted;
   const working = !isFinal(run.state) && run.state !== "applying";
 
+  // Spawn (2d): the children with where each stands, and on a child the run it waits for
+  const spawned = run.spawned ? withStates(run.spawned, runs.data ?? []) : [];
+  const dependsOn =
+    run.blocked?.reason === "waiting_on_dependency" ? run.blocked.dependsOn : undefined;
+  const waitingOn = dependsOn ? runs.data?.find((r) => r.workItem.id === dependsOn) : undefined;
+
   return (
     <div className="sf-stack sf-agentdecision">
+      {run.parentRunId && <SpawnedFrom parentRunId={run.parentRunId} waitingOn={waitingOn} />}
       {run.readiness && <ReadinessHeadline readiness={run.readiness} />}
 
       {approval && plan && (
@@ -277,6 +291,28 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
           {connectHere ? (
             <ConnectHere server={connectHere} scope={connectScope} solo={viewer.mode === "solo"} />
           ) : null}
+          {run.blocked.reason === "budget_exceeded" && run.blocked.budget && (
+            <OverBudget
+              block={run.blocked.budget}
+              sentence={run.blocked.detail === run.blocked.reason}
+              viewer={viewer}
+              node={node}
+              now={now}
+              busy={busy}
+              groups={groups}
+              onStart={async (reason) => {
+                setBusy(true);
+                const r = await client.act(run.id, { kind: "retry", overBudget: { reason } });
+                setBusy(false);
+                if (r.ok)
+                  toast.success("Started over budget", {
+                    description: "Recorded with your reason",
+                  });
+                else toast.error("Not started", { description: r.error });
+                return r.ok;
+              }}
+            />
+          )}
         </Section>
       )}
 
@@ -339,6 +375,8 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
           </p>
         </Section>
       )}
+
+      {spawned.length > 0 && <SpawnedChildren runs={spawned} />}
 
       {gates.length > 0 && (
         <Section
@@ -424,11 +462,18 @@ export function AgentDecisionTab({ run, onTab }: { run: RunDetail; onTab: (t: Ru
 
       {working && caps.actions.has("cancel") && (
         <div className="sf-row-actions">
-          {run.state === "running" && caps.actions.has("guide") && (
-            <Button variant="ghost" disabled={busy} onClick={() => setAsk(ASK.guide)}>
-              Guide the agent
-            </Button>
-          )}
+          {run.state === "running" &&
+            caps.actions.has("guide") &&
+            // An attempt running now takes guidance into its session (ADR-0020): on the Sandbox tab
+            (runningAttempt(run) ? (
+              <Button variant="ghost" onClick={() => onTab("sandbox")} data-guide-live>
+                Join and guide it live
+              </Button>
+            ) : (
+              <Button variant="ghost" disabled={busy} onClick={() => setAsk(ASK.guide)}>
+                Guide the agent
+              </Button>
+            ))}
           <Button variant="ghost" disabled={busy} onClick={() => setAsk(ASK.cancel)}>
             Cancel the run
           </Button>
