@@ -176,6 +176,7 @@ import {
   childCap,
   type Lineage,
   parseSpawnTimer,
+  producedBy,
   SPAWN_LIMITS,
   SPAWN_RETRY_MS,
   SPAWN_TRIES,
@@ -1514,9 +1515,10 @@ function enter(
 
 /**
  * The change a `gate` stage checks (P2-R1 H1): the current version of the `git/change` its `input`
- * names (`<output>`, or `<stage>.<output>`: that stage's latest version of it). Undefined when it
- * names none, or names an artifact that isn't a `git/change`: it checks the run's newest change,
- * as before. The input's name when it names a change no stage has produced.
+ * names (`<output>`, or `<stage>.<output>`: what that stage last produced, `producedBy`, even when
+ * it repeated a change another stage recorded first, P2-R1b 5). Undefined when it names none, or
+ * names an artifact that isn't a `git/change`: it checks the run's newest change, as before. The
+ * input's name when it names a change no stage has produced.
  */
 function gateStageInput(m: M, stage: GateStage): ArtifactRecord | string | undefined {
   if (stage.input === undefined) return undefined;
@@ -1524,10 +1526,7 @@ function gateStageInput(m: M, stage: GateStage): ArtifactRecord | string | undef
   const name = dot === -1 ? stage.input : stage.input.slice(dot + 1);
   const producer = dot === -1 ? undefined : stage.input.slice(0, dot);
   if (m.config.definition.spec.artifacts?.[name]?.type !== "git/change") return undefined;
-  const found =
-    producer === undefined
-      ? m.s.artifacts[name]
-      : m.s.versions.findLast((v) => v.name === name && v.stage.id === producer);
+  const found = producer === undefined ? m.s.artifacts[name] : producedBy(m.s, producer, name);
   return found?.git === undefined ? stage.input : found;
 }
 

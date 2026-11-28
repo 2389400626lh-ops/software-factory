@@ -450,6 +450,16 @@ export type RunView = {
    * from before: their passes bind to the run's newest change, as they did.
    */
   gateInputs?: Record<string, Binding>;
+  /**
+   * P2-F80 (P2-R1b 5): what each stage last produced under each output name, by stage id, then
+   * name, as a hash. Kept apart from `versions`, which hold one version per content: a stage whose
+   * output repeats the current version's content records no version of its own, and is still its
+   * producer here. From an agent stage's `stage.submitted` (every output it submitted), a fanout's
+   * `fanout.selected` (its kept branch's outputs) and every `artifact.recorded` (a merge's
+   * included). A qualified reference (`<stage>.<output>`) resolves through it (spawn.ts's `producedBy`).
+   * Absent in a view stored before it, whose lookups read `versions` as they did.
+   */
+  produced?: Record<string, Record<string, string>>;
   /** Every version, oldest first. */
   versions: ArtifactRecord[];
   /** The latest resume bundle per stage id, by blob hash. */
@@ -990,6 +1000,10 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       const input = p.artifacts[0];
       if (s.kinds[p.stage.id] === "gate" && input !== undefined)
         s.gateInputs = { ...s.gateInputs, [p.stage.id]: { name: input.name, hash: input.hash } };
+      // An agent stage's submission names every output it produced, including one whose content
+      // the run already had (no version recorded): it is that output's producer (P2-R1b 5).
+      else if (s.kinds[p.stage.id] === "agent")
+        for (const a of p.artifacts) bindProduced(s, p.stage.id, a.name, a.hash);
       break;
     }
     case "artifact.recorded": {
@@ -1017,6 +1031,7 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
       else if (m.type !== TRANSCRIPT_TYPE) {
         s.artifacts[m.name] = record;
         s.versions.push(record);
+        bindProduced(s, m.producedBy.stage.id, m.name, m.hash);
       }
       break;
     }
@@ -1366,6 +1381,11 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         const b = f.branches.find((x) => x.branch === k.branch);
         if (b) b.kept = true;
       }
+      // The first kept branch's outputs become the fanout's own, recorded under its stage, or
+      // not when the run already had that content (P2-R1b 5): either way the fanout produced them.
+      const best = f.branches.find((x) => x.branch === p.kept[0]?.branch);
+      for (const a of Object.values(best?.artifacts ?? {}))
+        bindProduced(s, p.stage.id, a.name, a.hash);
       for (const d of p.dropped) {
         const b = f.branches.find((x) => x.branch === d.branch);
         if (b) b.dropped = d.reason;
@@ -1552,6 +1572,11 @@ export function latestPull(view: RunView): { number: number; url?: string } | un
       number: result.number,
       ...(typeof result.url === "string" ? { url: result.url } : {}),
     };
+}
+
+/** Records that `stage` produced `hash` under `name` (`RunView.produced`). */
+function bindProduced(s: RunView, stage: string, name: string, hash: string) {
+  s.produced = { ...s.produced, [stage]: { ...s.produced?.[stage], [name]: hash } };
 }
 
 /**

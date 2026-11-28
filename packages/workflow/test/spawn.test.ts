@@ -854,6 +854,66 @@ describe("a list an earlier stage wrote, read after a restart (P2-F77, M4)", () 
   });
 });
 
+describe("a stage whose list repeats another's is still its producer (P2-R1b 5)", () => {
+  /** `plan` and then `revise` write `tasks`, the same list; the spawn reads `revise.tasks`. */
+  const samePlans = (spawn: Record<string, unknown> = {}): FactoryDocument => ({
+    file: ".factory/workflows/replan.yaml",
+    data: {
+      apiVersion: "factory/v1beta1",
+      kind: "WorkflowTemplate",
+      metadata: { name: "acme.replan", version: 1 },
+      spec: {
+        artifacts: { tasks: { type: "factory/tasks" } },
+        stages: [
+          { id: "plan", kind: "agent", agent: "planner", outputs: ["tasks"] },
+          { id: "revise", kind: "agent", agent: "planner", outputs: ["tasks"] },
+          { id: "fan", kind: "spawn", template: "acme.task", from: "revise.tasks", ...spawn },
+        ],
+      },
+    },
+  });
+
+  it("plans from the later stage's list when its content is the earlier one's", async () => {
+    const w = await world({ docs: [samePlans(), taskFlow], list: THREE });
+    const parent = await w.start({ workflow: "acme.replan" });
+    const v = await w.t.view(parent);
+    // One version: the content was recorded once, by the first stage that wrote it.
+    expect(v.versions.filter((a) => a.name === "tasks").map((a) => a.stage.id)).toEqual(["plan"]);
+    expect(v.produced?.revise?.tasks).toBe(v.artifacts.tasks?.hash);
+    const planned = payloads<{ tasks?: string; children: { task: string }[] }>(
+      await w.t.events(parent),
+      "spawn.planned",
+    );
+    expect(planned).toHaveLength(1);
+    expect(planned[0]?.tasks).toBe(v.artifacts.tasks?.hash);
+    expect(planned[0]?.children.map((c) => c.task)).toEqual(["schema", "api", "docs"]);
+    expect(await w.spawned()).toHaveLength(3);
+    expect((await w.t.checkLog()).matches).toBe(true);
+  });
+
+  it("reads that list in a new process too", async () => {
+    const blobs = memoryBlobStore();
+    const store = memoryStore();
+    const clock = { now: Date.parse("2026-11-27T12:00:00.000Z") };
+    // Three tasks and a cap of two: refused once the list is read, and retried below.
+    const docs = [samePlans({ max_children: 2 }), taskFlow];
+    const first = await world({ blobs, store, clock, docs, list: THREE });
+    const parent = await first.start({ workflow: "acme.replan" });
+    expect((await first.t.view(parent)).status).toBe("blocked");
+    const second = await world({ blobs, store, clock, docs, list: THREE });
+    expect((await second.t.act(parent, { kind: "retry" }, PRIYA)).ok).toBe(true);
+    await second.t.drain();
+    const detail = payloads<{ to: string; detail?: string }>(
+      await second.t.events(parent),
+      "run.status_changed",
+    ).at(-1)?.detail;
+    // Read in the new process: refused for its size, not as a list the run doesn't have.
+    expect(detail).toContain("the list has 3 tasks, and this stage creates at most 2");
+    expect(await second.spawned()).toEqual([]);
+    expect((await second.t.checkLog()).matches).toBe(true);
+  });
+});
+
 describe("a list that can't be planned creates nothing", () => {
   const nothingSpawned = async (w: World, parent: string) => {
     expect(ofType(await w.t.events(parent), "spawn.planned")).toEqual([]);
