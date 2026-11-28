@@ -139,7 +139,7 @@ import { wireContext } from "./up-context.ts";
 import { wireContextPrompt } from "./up-context-prompt.ts";
 import { laneExecutor } from "./up-executor.ts";
 import { factoryMcpGitAccess, wireFactoryMcp } from "./up-factory-mcp.ts";
-import { wireFindings } from "./up-findings.ts";
+import { type FindingsSchedule, wireFindings } from "./up-findings.ts";
 import { FACTORY_NET_MISSING, findFactoryNet, superviseGitProxy } from "./up-git-proxy.ts";
 import {
   type BotIdentity,
@@ -295,6 +295,11 @@ export type AgentsStarted = {
   server: AgentsServerOptions;
   /** The integrations as configured (P2-39). */
   integrations: IntegrationSettings;
+  /**
+   * The weekly findings schedule (P2-44), started by `start`. `tick()` waits for a tick in
+   * progress (ticks run one at a time), then looks again (tests).
+   */
+  findings: FindingsSchedule;
   /**
    * The coordinator's one ring of live harness events (ADR-0020 §5), which `runSession` reads.
    * P2-40b's `sessionEvents` handler appends to it.
@@ -1422,9 +1427,9 @@ export async function prepareAgents(input: {
   // until shutdown begins (P2-R3a M7).
   gate.open();
   // The weekly findings report (P2-44), on this coordinator only: it writes the store, which a
-  // replica never runs. Its first tick records the last whole week's report unless one is there.
+  // replica never runs. It starts with the loops (`start`): its first tick records the last whole
+  // week's report unless one is there, without holding up the listeners' startup.
   const findings = wireFindings({ source, blobs, onWarning: warn, now });
-  await findings.start();
   const drainMs = rt.drainMs ?? DRAIN_MS;
   const stopInput = () =>
     (stopping ??= gate.drain(drainMs).then((all) => {
@@ -1519,6 +1524,7 @@ export async function prepareAgents(input: {
         ),
     },
     integrations,
+    findings,
     sessions,
     hooks: pushIntake?.hooks ? { port: pushIntake.hooks.port } : undefined,
     factoryMcp: () => factoryMcp,
@@ -1534,6 +1540,8 @@ export async function prepareAgents(input: {
       schedulerRun = scheduler.run(stop.signal);
       every(rt.intervalMs ?? 30_000, pollAll);
       every(rt.pollMs ?? 1000, watchRuns);
+      // Its failures are warnings, and the next tick retries the window.
+      void findings.start();
       // Slack's Socket Mode connection and the notification outbox, now the server listens.
       void people
         ?.start()

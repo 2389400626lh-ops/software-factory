@@ -26,8 +26,25 @@ afterEach(async () => {
   for (const c of made.splice(0)) await c.dispose();
 });
 
-const reports = async (started: Parameters<typeof allEvents>[0]) =>
+type Started = Parameters<typeof allEvents>[0];
+const recorded = async (started: Started) =>
   (await allEvents(started)).filter((e) => e.type === "findings.reported");
+
+/** The reports in the store, once `start`'s schedule has recorded one: polled, not ticked. */
+async function reports(started: Started) {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const found = await recorded(started);
+    if (found.length > 0 || Date.now() > deadline) return found;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+/** The reports in the store after the schedule's ticks so far (one in progress is waited for). */
+async function settled(started: Started) {
+  await started.agents?.findings.tick();
+  return recorded(started);
+}
 
 describe("factory up's findings schedule", () => {
   it("records the week's report at a solo start, and none at a restart in the same week", async () => {
@@ -48,7 +65,7 @@ describe("factory up's findings schedule", () => {
 
     // A day later, same week: the store already has the window's report.
     const second = await c.start({ rt: { now: clockFrom(WEDNESDAY + 86_400_000) } });
-    expect(await reports(second)).toHaveLength(1);
+    expect(await settled(second)).toHaveLength(1);
     expect(c.warnings.filter((w) => /findings/.test(w))).toEqual([]);
   }, 90_000);
 
