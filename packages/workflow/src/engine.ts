@@ -614,7 +614,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
      * same transaction read it: what the dispatcher answers a preview's viewer from, and names a
      * guidance's sender by. Undefined directory: solo mode, or a team with no directory yet.
      */
-    async directoryAnd(
+    async runAndDirectory(
       runId: string,
     ): Promise<{ directory: DirectoryView | undefined; run: RunView | null }> {
       const views = (await core.projections(runStream(runId))) as Record<string, unknown>;

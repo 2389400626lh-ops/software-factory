@@ -3187,9 +3187,9 @@ export function createDispatcher(options: DispatcherOptions) {
   async function guidanceFor(v: RunView | null, rec: AccessRecord): Promise<LiveGuidance[]> {
     const waiting = pendingGuidance(v, rec.leaseId).slice(0, LIVE_GUIDANCE_PENDING);
     if (waiting.length === 0) return [];
-    let names: Awaited<ReturnType<WorkflowEngine["directoryAnd"]>>["directory"];
+    let names: Awaited<ReturnType<WorkflowEngine["runAndDirectory"]>>["directory"];
     try {
-      names = (await engine.directoryAnd(rec.runId)).directory;
+      names = (await engine.runAndDirectory(rec.runId)).directory;
     } catch (error) {
       onError(error);
     }
@@ -3668,7 +3668,7 @@ export function createDispatcher(options: DispatcherOptions) {
       };
       if (typeof previewId !== "string")
         return refuse("invalid_report", "A viewer check names the preview.");
-      const { directory, run } = await engine.directoryAnd(rec.runId);
+      const { directory, run } = await engine.runAndDirectory(rec.runId);
       if (!current(run, rec) || !(await live(fence)).live)
         return stale((await records.get(rec.leaseId)) ?? rec, "The lease has ended.");
       if (!openPreviews(run, rec.leaseId).some((p) => p.previewId === previewId))
