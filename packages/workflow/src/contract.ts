@@ -1115,8 +1115,11 @@ export type LeaseRenewal = {
   leaseId: LeaseId;
   expiresAt: number;
   /**
-   * The time this renewal gave: the lease's TTL, or less near the attempt's hard cap (P2-F28).
-   * At the cap the lease is over: a renewal is refused (`stale_fence`, `expired`). Core enforces
+   * The time this renewal gave: the lease's TTL, or less near the attempt's hard cap (P2-F28), or
+   * less when the attempt holds a path reservation the context domain confirmed for less (P2-F77:
+   * a lease never outlives its last confirmed reservation). At the cap, or past the reservation
+   * with nothing confirmed since, the lease is over: a renewal is refused (`stale_fence`,
+   * `expired`). Core enforces
    * the cap in the transaction that renews or confirms the fence (P2-F38). The worker's own
    * deadline uses the smaller of this and its TTL.
    */
