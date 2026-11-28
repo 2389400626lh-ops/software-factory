@@ -1427,17 +1427,31 @@ function enter(
       return "started";
     case "effect":
       return startEffect(m, stage, attempt);
-    case "gate":
+    case "gate": {
       status(m, "running", { reason: "stage_started", stage: instance });
       emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "gate" });
-      if (!currentChange(m.s)) {
-        block(m, "policy_denied", `Gate stage ${stage.id} has no change to check.`, {
-          stage: instance,
-        });
+      const input = gateStageInput(m, stage);
+      if (typeof input === "string" || (input === undefined && !currentChange(m.s))) {
+        block(
+          m,
+          "policy_denied",
+          typeof input === "string"
+            ? `Gate stage ${stage.id} checks ${input}, which no stage has produced.`
+            : `Gate stage ${stage.id} has no change to check.`,
+          { stage: instance },
+        );
         return "blocked";
       }
+      // The input it names is what its passes check (P2-R1 H1), not the run's newest change.
+      if (input !== undefined)
+        emit(m, "stage.submitted", {
+          runId: m.s.runId,
+          stage: instance,
+          artifacts: [{ name: input.name, hash: input.hash }],
+        });
       status(m, "verifying", { reason: "submitted", stage: instance });
       return "started";
+    }
     case "verify_live":
       return startLive(m, stage, attempt);
     case "fanout":
@@ -1450,6 +1464,25 @@ function enter(
       });
       return "blocked";
   }
+}
+
+/**
+ * The change a `gate` stage checks (P2-R1 H1): the current version of the `git/change` its `input`
+ * names (`<output>`, or `<stage>.<output>`: that stage's latest version of it). Undefined when it
+ * names none, or names an artifact that isn't a `git/change`: it checks the run's newest change,
+ * as before. The input's name when it names a change no stage has produced.
+ */
+function gateStageInput(m: M, stage: GateStage): ArtifactRecord | string | undefined {
+  if (stage.input === undefined) return undefined;
+  const dot = stage.input.lastIndexOf(".");
+  const name = dot === -1 ? stage.input : stage.input.slice(dot + 1);
+  const producer = dot === -1 ? undefined : stage.input.slice(0, dot);
+  if (m.config.definition.spec.artifacts?.[name]?.type !== "git/change") return undefined;
+  const found =
+    producer === undefined
+      ? m.s.artifacts[name]
+      : m.s.versions.findLast((v) => v.name === name && v.stage.id === producer);
+  return found?.git === undefined ? stage.input : found;
 }
 
 /** What an agent stage runs with, resolved by precedence: stage → agent → workflow → factory. */
@@ -1877,6 +1910,41 @@ function satisfiedFor(m: M, name: string, hash: string): ApprovalRecord | undefi
     .at(-1);
 }
 
+/**
+ * Whether a gate pass cleared, as the decider moves on from one: its outcome was `satisfied`, or a
+ * person's waiver or resolution left every mandatory gate passed or waived (`reconsider`).
+ */
+function passCleared(m: M, pass: PassRecord): boolean {
+  if (pass.outcome === "satisfied") return true;
+  if (pass.outcome === undefined) return false;
+  const blocking = (pass.gates ?? gatesOf(m, pass.stage)).filter((g) =>
+    mandatory(enforcementOf(m, pass, g)),
+  );
+  return blocking.every((g) => {
+    const r = pass.results[g]?.result;
+    return r === "pass" || r === "waived";
+  });
+}
+
+/**
+ * The first gate kind the pinned team policy requires (`floors.gates[].required`) that no cleared
+ * pass over the change at `hash` ran (P2-R1 H1), or undefined. Compile refuses a workflow where
+ * none could; this checks the change actually applied, whichever stage's pass checked it.
+ */
+function uncheckedKind(m: M, hash: string): string | undefined {
+  const required = (m.config.policy?.floors?.gates ?? []).filter((f) => f.required === true);
+  if (required.length === 0) return undefined;
+  const ran = new Set<string>();
+  for (const pass of Object.values(m.s.passes)) {
+    if (pass.artifactHash !== hash || !passCleared(m, pass)) continue;
+    for (const g of pass.gates ?? gatesOf(m, pass.stage)) {
+      const kind = pass.results[g]?.kind ?? m.config.gates[g]?.kind;
+      if (kind !== undefined) ran.add(kind);
+    }
+  }
+  return required.find((f) => !ran.has(f.kind))?.kind;
+}
+
 function startEffect(m: M, stage: EffectStage, attempt: number): "started" | "blocked" {
   const instance = { id: stage.id, attempt };
   const requires = m.deps.effectors.requiresApproval(stage.effector);
@@ -1891,6 +1959,17 @@ function startEffect(m: M, stage: EffectStage, attempt: number): "started" | "bl
     .at(-1);
   const inputName = stage.input ?? lastApproval?.bindsTo[0]?.name ?? "change";
   const artifact = m.s.artifacts[inputName];
+  // Every gate kind the pinned team policy requires passed on exactly this change (P2-R1 H1).
+  const unchecked = artifact?.type === "git/change" ? uncheckedKind(m, artifact.hash) : undefined;
+  if (unchecked !== undefined) {
+    block(
+      m,
+      "policy_denied",
+      `Team policy v${m.config.teamPolicy?.version ?? 0} requires a ${unchecked} gate to pass on the change ${stage.effector} applies (${inputName}, ${artifact?.hash.slice(0, 19)}), and no gate pass of that kind passed on it.`,
+      { stage: instance },
+    );
+    return "blocked";
+  }
   let approval: ApprovalRecord | undefined;
   // The pinned team policy wants a person's approval before this effector (ADR-0019 §4).
   const guarded = m.config.policy?.floors?.approvals?.before_effectors?.includes(stage.effector);

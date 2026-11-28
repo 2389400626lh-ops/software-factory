@@ -442,6 +442,14 @@ export type RunView = {
   kinds: Record<string, StageKind>;
   /** The current version of each named artifact. */
   artifacts: Record<string, ArtifactRecord>;
+  /**
+   * P2-F76 (P2-R1 H1): what each `gate` stage checks, by stage id: its declared input as the
+   * version that was current when the stage started, which the decider names in the stage's
+   * `stage.submitted`. The stage's passes (a rerun's and a waiver's too) bind to it, never to a
+   * newer change of another name. Absent for a gate stage with no declared input, and in logs
+   * from before: their passes bind to the run's newest change, as they did.
+   */
+  gateInputs?: Record<string, Binding>;
   /** Every version, oldest first. */
   versions: ArtifactRecord[];
   /** The latest resume bundle per stage id, by blob hash. */
@@ -685,11 +693,14 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         const n = (s.passCount[key] ?? 0) + 1;
         s.passCount[key] = n;
         const passId = passIdFor(s.runId, p.stage, n);
-        // The change the stage produced, or, for a `gate` stage, the run's current one.
+        // The change the stage produced; for a `gate` stage, the input it names (P2-R1 H1), or
+        // with none named, the run's current one.
         const change =
           Object.values(s.artifacts).find(
             (a) => a.type === "git/change" && a.stage.id === p.stage?.id,
-          ) ?? currentChange(s);
+          ) ??
+          gateInputOf(s, p.stage.id) ??
+          currentChange(s);
         s.passes[passId] = {
           passId,
           stage: p.stage,
@@ -975,6 +986,10 @@ export function reduceRun(view: RunView | null, envelope: EventEnvelope): RunVie
         break;
       }
       if (s.reviewFeedback) delete s.reviewFeedback[p.stage.id];
+      // A gate stage submits the input it checks (P2-R1 H1): its passes bind to that version.
+      const input = p.artifacts[0];
+      if (s.kinds[p.stage.id] === "gate" && input !== undefined)
+        s.gateInputs = { ...s.gateInputs, [p.stage.id]: { name: input.name, hash: input.hash } };
       break;
     }
     case "artifact.recorded": {
@@ -1537,6 +1552,17 @@ export function latestPull(view: RunView): { number: number; url?: string } | un
       number: result.number,
       ...(typeof result.url === "string" ? { url: result.url } : {}),
     };
+}
+
+/**
+ * The change a `gate` stage checks, as its `stage.submitted` named it (P2-R1 H1): the version of
+ * its declared input when it started. Undefined for a stage that named none.
+ */
+export function gateInputOf(view: RunView, stageId: string): ArtifactRecord | undefined {
+  const bound = view.gateInputs?.[stageId];
+  return bound === undefined
+    ? undefined
+    : view.versions.find((v) => v.hash === bound.hash && v.type === "git/change");
 }
 
 /** The current change artifact (the newest `git/change`), if any. */
