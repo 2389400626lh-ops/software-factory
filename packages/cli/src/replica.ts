@@ -99,6 +99,8 @@ export function replicaRoutes() {
   ];
 }
 
+type ReplicaViewCore = ReplicaCore & Pick<ReturnType<typeof engine>, "projections" | "handle">;
+
 /** What the replica's server is given (P2-21's replica mode). */
 export type ReplicaServeInput = {
   node: NodeId;
@@ -109,7 +111,7 @@ export type ReplicaServeInput = {
   ownerSocket: string;
   coordinator: PeerAddress;
   /** The local copy. `log.core()` is the engine on the current store (a rebuild replaces it). */
-  log: LocalReplicaLog<ReplicaCore>;
+  log: LocalReplicaLog<ReplicaViewCore>;
   blobs: LocalReplicaBlobs;
   /** The replicator's status: `copying` until the baseline, then how stale the copy is. */
   status(): ReplicaStatus;
@@ -146,7 +148,7 @@ export type ReplicaStarted = {
   coordinator: PeerAddress;
   storePath: string;
   replicator: LocalReplicator;
-  log: LocalReplicaLog<ReplicaCore>;
+  log: LocalReplicaLog<ReplicaViewCore>;
   /** What `--rebuild` exported, when it ran. */
   rebuilt?: { exported: number; path: string };
   done: Promise<void>;
@@ -203,9 +205,6 @@ export function replicaServer(options: {
       status: input.status,
       disclosure: eventDisclosure,
     });
-    const views = input.log.core() as unknown as {
-      projections(stream: string): Promise<{ directory?: DirectorySnapshot | null }>;
-    };
     try {
       const server = await startServer({
         serve: options.serve,
@@ -219,10 +218,17 @@ export function replicaServer(options: {
         // One context reader for the process, over the store the server reads.
         context: { service: replicaContext(input.store) },
         // The team policy, read from the copy (ADR-0019 §2); a write is refused by its engine.
-        wave4: { policy: wirePolicy().attach(input.log.core() as never) },
+        wave4: {
+          policy: wirePolicy().attach({
+            projections: (stream) => input.log.core().projections(stream),
+            handle: (command) => input.log.core().handle(command),
+          }),
+        },
         team: {
           node: input.node,
-          directory: async () => (await views.projections("directory")).directory ?? null,
+          directory: async () =>
+            ((await input.log.core().projections("directory"))
+              .directory as DirectorySnapshot | null) ?? null,
           replica: { owner: options.owner, reads, blobs: input.blobs },
         },
       });
@@ -486,7 +492,7 @@ export async function startReplica(
     node,
     domain: replicaDomain(),
   });
-  let log: LocalReplicaLog<ReplicaCore>;
+  let log: LocalReplicaLog<ReplicaViewCore>;
   try {
     log = await replicaLog({
       store: files,

@@ -10,7 +10,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { TEAM_API_ROUTES } from "@agentrail/contracts";
 import { send } from "@agentrail/net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseArgs, TEAM_POLICY_USAGE_LINES, USAGE } from "../src/args.ts";
 import { type ReplicaStarted, replicaServer, startReplica } from "../src/replica.ts";
 import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
@@ -178,6 +178,35 @@ describe("the team policy in factory up", () => {
       status: 403,
       json: { code: "read_only_replica" },
     });
+
+    // Model the log handing out a replacement engine after a rebuild.
+    const current = started.started.log.core();
+    const reads: string[] = [];
+    const replacement = {
+      ...current,
+      projections: async (stream: string) => {
+        reads.push(stream);
+        if (stream === "team_policy")
+          return {
+            teamPolicy: {
+              version: 2,
+              policy: { apiVersion: "factory/v1beta1", kind: "TeamPolicy", spec: {} },
+            },
+          };
+        return current.projections(stream);
+      },
+    };
+    const core = vi.spyOn(started.started.log, "core").mockReturnValue(replacement);
+    try {
+      expect(await onSocket(replicaSocket, "GET")).toMatchObject({
+        status: 200,
+        json: { version: 2 },
+      });
+      expect(reads).toContain("directory");
+      expect(reads).toContain("team_policy");
+    } finally {
+      core.mockRestore();
+    }
   }, 90_000);
 });
 
