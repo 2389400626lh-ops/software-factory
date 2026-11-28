@@ -17,6 +17,7 @@
  * const coordinator = createCoordinator({ engine, factory, estimator, history, scheduler, ...admission });
  * ```
  */
+import { defaultHarnessModel } from "@agentrail/agent-stage";
 import {
   type CompiledFactory,
   type CompileError,
@@ -41,7 +42,13 @@ export function wireAdmission(input: {
   const { documents, loadAgent, effectors } = input;
   return {
     compile(policy: TeamPolicyView): Promise<Result<CompiledFactory, CompileError[]>> {
-      return compileFactory(documents, { loadAgent, effectors, teamPolicy: policy });
+      return compileFactory(documents, {
+        loadAgent,
+        effectors,
+        teamPolicy: policy,
+        // The model a stage naming none runs, as the executor picks it (P2-R1 H4).
+        harnessModel: defaultHarnessModel,
+      });
     },
   };
 }

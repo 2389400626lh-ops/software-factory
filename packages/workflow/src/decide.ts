@@ -151,7 +151,7 @@ import {
   selectionQuestionId,
   widthOf,
 } from "./fanout.ts";
-import { harnessRefusal, modelRefusal } from "./floors.ts";
+import { allowedModels, harnessRefusal, modelRefusal, restrictsModels } from "./floors.ts";
 import { issueStatus } from "./issue-status.ts";
 import type { PullState, RevertFound } from "./observe.ts";
 import {
@@ -1616,8 +1616,20 @@ function stageDenied(m: M, stage: AgentStage): string | undefined {
   const label = `team policy v${m.config.teamPolicy?.version ?? 0}`;
   const harness = harnessRefusal(allow, r.harness, label);
   if (harness !== undefined) return `Stage ${stage.id}'s ${harness}.`;
-  const model = r.model === undefined ? undefined : modelRefusal(allow, r.model, label);
-  return model === undefined ? undefined : `Stage ${stage.id}'s ${model}.`;
+  if (r.model !== undefined) {
+    const model = modelRefusal(allow, r.model, label);
+    return model === undefined ? undefined : `Stage ${stage.id}'s ${model}.`;
+  }
+  // No layer names a model: the stage runs its harness's default, as compile pinned it
+  // (`RunConfig.harnessModels`), which the policy must allow too (P2-R1 H4).
+  if (!restrictsModels(allow)) return undefined;
+  const fallback = m.config.harnessModels?.[r.harness];
+  if (fallback === undefined)
+    return `Stage ${stage.id} names no model, and the default model of harness ${r.harness} isn't in its pinned config, so ${label}'s allowed models (${allowedModels(allow)}) can't be checked.`;
+  const model = modelRefusal(allow, fallback, label);
+  return model === undefined
+    ? undefined
+    : `Stage ${stage.id} names no model, so it runs harness ${r.harness}'s default: ${model}.`;
 }
 
 /**

@@ -3,6 +3,7 @@
  * `.factory/` again under the team policy the engine reads.
  */
 import { join } from "node:path";
+import { defaultHarnessModel } from "@agentrail/agent-stage";
 import { digestOf, readFactoryDir } from "@agentrail/workflow";
 import { afterEach, describe, expect, it } from "vitest";
 import { runAsync } from "../src/main.ts";
@@ -54,5 +55,40 @@ describe("wireAdmission", () => {
       policy: { ...policy, spec: { allow: { harnesses: ["codex"] } } },
     });
     expect(refused.ok).toBe(false);
+  });
+
+  it("checks the model a stage naming none runs: its harness's default, from the registry (P2-R1 H4)", async () => {
+    const repo = tempRepo(BUN_REPO);
+    repos.push(repo);
+    const out = await runAsync(["init", "--no-editor"], {
+      cwd: repo.dir,
+      remoteUrl: () => undefined,
+    });
+    if (out.code !== 0) throw new Error(out.stdout + out.stderr);
+    const dir = join(repo.dir, ".factory");
+    const docs = readFactoryDir(dir);
+    if (!docs.ok) throw new Error(JSON.stringify(docs.error));
+    const { compile } = wireAdmission({
+      documents: docs.value,
+      loadAgent: agentLoader(dir),
+      effectors: EFFECTOR_SHAPES.map((e) => e.name),
+    });
+    const under = (spec: Record<string, unknown>) => {
+      const policy = { apiVersion: "factory/v1beta1" as const, kind: "TeamPolicy" as const, spec };
+      return compile({ version: 2, digest: digestOf(policy), policy: policy as never });
+    };
+    // claude-code's default is an Anthropic model: an OpenAI-only policy refuses it.
+    const refused = await under({ allow: { providers: ["openai"] } });
+    expect(refused.ok).toBe(false);
+    if (!refused.ok)
+      expect(refused.error.map((e) => e.message)).toContain(
+        `stage triage names no model, so it runs harness claude-code's default: model ${defaultHarnessModel("claude-code")} isn't allowed by team policy v2 (it allows providers openai)`,
+      );
+    // Allowed, the default is pinned for the stage start.
+    const allowed = await under({ allow: { providers: ["anthropic", "openai"] } });
+    if (!allowed.ok) throw new Error(JSON.stringify(allowed.error));
+    expect(allowed.value.get("dev.issue-to-pr")?.harnessModels).toEqual({
+      "claude-code": defaultHarnessModel("claude-code"),
+    });
   });
 });

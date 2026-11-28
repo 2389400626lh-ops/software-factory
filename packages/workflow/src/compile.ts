@@ -120,6 +120,13 @@ export type RunConfig = {
   /** What each floor raised in this workflow, for `factory explain`. Absent when none did. */
   floors?: FloorRaise[];
   /**
+   * P2-F76 (P2-R1 H4): when the pinned policy restricts models or providers, the default model of
+   * each harness a stage may run with, as compile's harness registry gave it
+   * (`CompileOptions.harnessModel`). The stage start checks the model a stage that names none
+   * runs against the policy with it. Absent otherwise.
+   */
+  harnessModels?: Record<string, string>;
+  /**
    * Wave 4 (P2-40b): for each spawn stage, the workflow its children run as this factory resolved
    * it (`name@version`), and the JSON type of each param that workflow declares, so a task list's
    * params are checked whole before any child is created. Absent without a spawn stage.
@@ -158,6 +165,13 @@ export type CompileOptions = {
   onFloor?: (raise: FloorRaise) => void;
   /** How messages name the policy (`factory validate` names the file). Default `team policy v<n>`. */
   policyLabel?: string;
+  /**
+   * P2-F76 (P2-R1 H4): the harness registry, the model a harness runs when no layer names one
+   * (`defaultHarnessModel` in @agentrail/agent-stage). Under a policy that restricts models, a
+   * stage that names none is checked against its harness's default; without the registry it is
+   * refused, since what it would run can't be checked.
+   */
+  harnessModel?: (harness: string) => string | undefined;
 };
 
 const pointer = (path: ReadonlyArray<string | number>) =>
@@ -857,7 +871,7 @@ async function compileOne(
 
   // Team policy floors (ADR-0019 §4): raised in copies of what the run reads, or refused.
   const view = ctx.options.teamPolicy;
-  let floored: Pick<RunConfig, "teamPolicy" | "policy" | "floors"> = {};
+  let floored: Pick<RunConfig, "teamPolicy" | "policy" | "floors" | "harnessModels"> = {};
   let effectiveDefinition = definition;
   let effectiveGates = gates;
   let effectiveApprovals = approvals;
@@ -892,6 +906,7 @@ async function compileOne(
         file: ctx.profileFiles.get(name) ?? entry.file,
         path: ["metadata", "name"],
       }),
+      ...(ctx.options.harnessModel === undefined ? {} : { harnessModel: ctx.options.harnessModel }),
     });
     for (const r of out.raises) ctx.options.onFloor?.(r);
     for (const r of out.refusals) ctx.errAt(r.file, r.path, r.code, r.message);
@@ -926,6 +941,7 @@ async function compileOne(
       teamPolicy,
       policy: view.policy.spec,
       ...(out.raises.length === 0 ? {} : { floors: out.raises }),
+      ...(out.harnessModels === undefined ? {} : { harnessModels: out.harnessModels }),
     };
   }
   const config: RunConfig = {

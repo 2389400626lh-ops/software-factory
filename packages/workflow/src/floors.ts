@@ -142,11 +142,7 @@ export function harnessRefusal(allow: PolicyAllow | undefined, harness: string, 
 /** Why a model isn't allowed, in a sentence, or undefined when it is. */
 export function modelRefusal(allow: PolicyAllow | undefined, model: string, label: string) {
   if (modelAllowed(allow, model)) return undefined;
-  const parts = [
-    allow?.providers === undefined ? undefined : `providers ${allow.providers.join(", ")}`,
-    allow?.models === undefined ? undefined : `models ${allow.models.join(", ")}`,
-  ].filter((p) => p !== undefined);
-  return `model ${model} isn't allowed by ${label} (it allows ${parts.join("; ")})`;
+  return `model ${model} isn't allowed by ${label} (it allows ${allowedModels(allow)})`;
 }
 
 // ─── Applying the floors to one workflow ────────────────────────────────────────────────────────
@@ -178,6 +174,12 @@ export type FloorInput = {
   agents: Readonly<Record<string, AgentDefinition>>;
   profiles: Readonly<Record<string, TaskProfileSpec>>;
   profileAt: (name: string) => Where;
+  /**
+   * The harness registry (P2-R1 H4): the model a harness runs when no layer names one
+   * (`defaultHarnessModel` in @agentrail/agent-stage, which the executor uses). Absent: a stage
+   * that names no model can't be checked, so a policy that restricts models refuses it.
+   */
+  harnessModel?: (harness: string) => string | undefined;
 };
 
 export type FloorOutput = {
@@ -185,9 +187,29 @@ export type FloorOutput = {
   approvals: Record<string, ApprovalPolicySpec>;
   autonomy?: Autonomy;
   profiles: Record<string, TaskProfileSpec>;
+  /**
+   * When the policy restricts models or providers: the default model of each harness a stage may
+   * run with (each literal one, the fallback, and every harness the policy allows), so the
+   * decider checks the model a stage that names none actually runs (`RunConfig.harnessModels`).
+   */
+  harnessModels?: Record<string, string>;
   raises: FloorRaise[];
   refusals: FloorRefusal[];
 };
+
+/** Whether a policy restricts which models run: it lists models or providers. */
+export const restrictsModels = (allow: PolicyAllow | undefined) =>
+  allow?.models !== undefined || allow?.providers !== undefined;
+
+/** What a model restriction allows, for a sentence: `providers a, b; models x`. */
+export function allowedModels(allow: PolicyAllow | undefined): string {
+  return [
+    allow?.providers === undefined ? undefined : `providers ${allow.providers.join(", ")}`,
+    allow?.models === undefined ? undefined : `models ${allow.models.join(", ")}`,
+  ]
+    .filter((p) => p !== undefined)
+    .join("; ");
+}
 
 const pointer = (path: ReadonlyArray<string | number>) =>
   path.length === 0
@@ -465,17 +487,41 @@ export function applyFloors(input: FloorInput): FloorOutput {
           FALLBACK_HARNESS,
           `stage ${st.id} names no harness, so it uses the default`,
         );
+      // No layer names a model: the stage runs its harness's default, which must be allowed too
+      // (P2-R1 H4). A templated harness is checked when the stage starts.
+      const harness = resolved ?? FALLBACK_HARNESS;
+      const model = body.model ?? agent?.model ?? wf.model ?? fd.model;
+      if (model !== undefined || !restrictsModels(allow) || isTemplate(harness)) return;
+      const fallback = input.harnessModel?.(harness);
+      if (fallback === undefined)
+        refuse({
+          ...stage(i, "id"),
+          code: "team_policy_not_allowed",
+          message: `stage ${st.id} names no model, and compile doesn't know the default model of harness ${harness}: ${v} allows only ${allowedModels(allow)}, so it can't run unchecked`,
+        });
+      else
+        checkModel(
+          stage(i, "id"),
+          fallback,
+          `stage ${st.id} names no model, so it runs harness ${harness}'s default`,
+        );
     });
     for (const [name, gate] of Object.entries(gates))
       if (gate.kind === "llm_judge") {
         const where = input.gateAt(name);
-        checkModel(
-          { file: where.file, path: [...where.path, "model"] },
-          (gate as { model?: string }).model,
-          `gate ${name}`,
-        );
+        const model = (gate as { model?: string }).model;
+        // A judge that names no model picks any the judge catalog has (P2-R1 H4).
+        if (model === undefined && restrictsModels(allow))
+          refuse({
+            ...where,
+            code: "team_policy_not_allowed",
+            message: `gate ${name} names no model, so its judge may use any model the judge catalog has; ${v} allows only ${allowedModels(allow)}`,
+          });
+        else
+          checkModel({ file: where.file, path: [...where.path, "model"] }, model, `gate ${name}`);
       }
   }
+  const harnessModels = restrictsModels(allow) ? defaultsOf(input) : undefined;
 
   // 7. Task profiles: the allowed ones only; one named as a literal outside them is refused.
   const profiles: Record<string, TaskProfileSpec> = {};
@@ -516,9 +562,35 @@ export function applyFloors(input: FloorInput): FloorOutput {
     approvals,
     ...(autonomy === undefined ? {} : { autonomy }),
     profiles,
+    ...(harnessModels === undefined || Object.keys(harnessModels).length === 0
+      ? {}
+      : { harnessModels }),
     raises,
     refusals,
   };
+}
+
+/**
+ * The default model of each harness a stage of the workflow may run with, by the registry: every
+ * literal harness a stage resolves to, the fallback, and every harness the policy allows (a
+ * templated harness must be one of them when the policy lists them).
+ */
+function defaultsOf(input: FloorInput): Record<string, string> {
+  const named = new Set<string>(input.spec.allow?.harnesses ?? []);
+  const wf = input.workflowDefaults ?? {};
+  for (const st of input.stages) {
+    const body = st.kind === "agent" ? st : st.kind === "fanout" ? st.stage : undefined;
+    if (body === undefined) continue;
+    const agent = input.agents[body.agent ?? st.id]?.meta;
+    const harness = body.harness ?? agent?.harness ?? wf.harness ?? input.factoryDefaults.harness;
+    named.add(harness === undefined || isTemplate(harness) ? FALLBACK_HARNESS : harness);
+  }
+  const out: Record<string, string> = {};
+  for (const harness of [...named].sort()) {
+    const model = input.harnessModel?.(harness);
+    if (model !== undefined) out[harness] = model;
+  }
+  return out;
 }
 
 function describeScope(scope: Autonomy["scope"]) {
